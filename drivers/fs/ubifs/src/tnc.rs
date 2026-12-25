@@ -61,14 +61,13 @@ impl Tnc {
         // smallest key the parent's branch allows)
         let mut stack: Vec<(Leaf, Option<u16>)> = Vec::new();
         stack.push((root, None));
-        let mut visited = 0usize;
+        // Every node of the index, leaves included, has its own place in the
+        // main area: one that names more bytes than that has names a node
+        // twice, or loops. This also bounds the map.
+        let main_bytes =
+            u64::from(media.leb_cnt.saturating_sub(main_first)) * u64::from(media.leb_size);
+        let mut named_bytes = u64::from(root.len).next_multiple_of(8);
         while let Some((br, want_level)) = stack.pop() {
-            visited += 1;
-            // Every index node is at least `min_idx_node_sz`, so a tree
-            // bigger than the main area holds is a loop.
-            if visited as u64 > u64::from(media.leb_cnt) * u64::from(media.leb_size) / 32 {
-                return Err(FsError::InvalidData);
-            }
             let node = media.read_node(UBIFS_IDX_NODE, br.len, br.lnum, br.offs)?;
             let child_cnt = u32::from(le16(&node, idx::CHILD_CNT));
             let level = le16(&node, idx::LEVEL);
@@ -99,6 +98,10 @@ impl Tnc {
                     || child.offs & 7 != 0
                     || u64::from(child.offs) + u64::from(child.len) > u64::from(media.leb_size)
                 {
+                    return Err(FsError::InvalidData);
+                }
+                named_bytes += u64::from(child.len).next_multiple_of(8);
+                if named_bytes > main_bytes {
                     return Err(FsError::InvalidData);
                 }
                 let kt = key.key_type();

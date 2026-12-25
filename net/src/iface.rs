@@ -10,6 +10,7 @@
 //! Stage-1: single global iface keyed by name. Multi-NIC routing
 //! lands when a real consumer needs it.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1843,17 +1844,19 @@ pub(crate) fn forget_configuration(name: &str) {
     crate::ipv6::route::remove_interface(name);
     crate::ipv6::ndp::remove_interface(name);
     crate::ipv6_stack::remove_interface(name);
+    // `inetdev_destroy`: the `conf` values go with the device.
+    narf_lib::sysctl::ipv4::forget_device_conf(name);
 }
 
-/// Remove a registered interface by name. Any snapshots copied before this
-/// call retain only the permanent in-tree dispatch trampoline; their cookie
-/// resolves fail-closed once the owning device context is removed.
-pub fn unregister(name: &str) -> bool {
+/// Take the device `name` off the interface list (`unlist_netdevice`) and end
+/// its native packet paths. Returns the device as it was, on the heap. Like the
+/// other parts of [`unregister`], it is out of line for the depth of that
+/// function's stack.
+#[inline(never)]
+fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
-    let Some(entries) = g.as_mut() else {
-        return false;
-    };
+    let entries = g.as_mut()?;
     let native: Vec<_> = entries
         .iter_mut()
         .filter(|entry| entry.name == name)
@@ -1862,46 +1865,63 @@ pub fn unregister(name: &str) -> bool {
     let old = entries
         .iter()
         .find(|entry| entry.name == name)
-        .map(snapshot);
-    let before = entries.len();
+        .map(|entry| Box::new(snapshot(entry)));
     entries.retain(|entry| entry.name != name);
-    let removed = entries.len() != before;
     drop(g);
-    if let Some(old) = old.as_ref() {
+    if let Some(old) = old.as_deref() {
         monitor::invalidate(old);
     }
     drop(_capture);
     for retirement in native {
         retirement.notify();
     }
-    if removed {
-        // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
-        // state of the device's RX queues goes with it.
-        if let Some(old) = old.as_ref() {
-            crate::rps::remove_device(old.ifindex);
-            crate::xps::netdev_xps_release(old.ifindex);
-            crate::macsec::netdev_unregister(old);
-        }
-        forget_configuration(name);
-        crate::arp_cache::remove_interface(name);
-        crate::tcp_stack::neigh_del_timers_on(name);
-        net_sysfs_notify(NetSysfsEvent::Removed(name));
-        // `unregister_netdevice_many_notify`: an up device is closed
-        // first (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
-        // NETDEV_UNREGISTER.
-        if let Some(dev) = old.as_ref() {
-            use crate::netdev_notifier as nn;
-            if dev.link_up {
-                nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
-                nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
-            }
-            nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
-            // The notifiers unlinked the device's upper / lower devices
-            // (Linux WARNs on any left); drop whatever remains.
-            crate::netdev_adj::netdev_unregistered(dev.ifindex);
-        }
+    old
+}
+
+/// The RPS and XPS state of a gone device's queues.
+#[inline(never)]
+fn forget_queues(ifindex: u32) {
+    crate::rps::remove_device(ifindex);
+    crate::xps::netdev_xps_release(ifindex);
+}
+
+/// `unregister_netdevice_many_notify`: an up device is closed first
+/// (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+/// NETDEV_UNREGISTER.
+#[inline(never)]
+fn notify_unregister(dev: &NetIfaceSnapshot) {
+    use crate::netdev_notifier as nn;
+    if dev.link_up {
+        nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+        nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
     }
-    removed
+    nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+    // The notifiers unlinked the device's upper / lower devices
+    // (Linux WARNs on any left); drop whatever remains.
+    crate::netdev_adj::netdev_unregistered(dev.ifindex);
+}
+
+/// Remove a registered interface by name. Any snapshots copied before this
+/// call retain only the permanent in-tree dispatch trampoline; their cookie
+/// resolves fail-closed once the owning device context is removed.
+///
+/// On the kernel's deepest call path: the work is in functions of its own,
+/// whose stack is given back before the next one runs.
+#[inline(never)]
+pub fn unregister(name: &str) -> bool {
+    let Some(old) = unlist(name) else {
+        return false;
+    };
+    // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
+    // state of the device's RX queues goes with it.
+    forget_queues(old.ifindex);
+    crate::macsec::netdev_unregister(&old);
+    forget_configuration(name);
+    crate::arp_cache::remove_interface(name);
+    crate::tcp_stack::neigh_del_timers_on(name);
+    net_sysfs_notify(NetSysfsEvent::Removed(name));
+    notify_unregister(&old);
+    true
 }
 
 /// Number of registered interfaces.
@@ -5200,17 +5220,28 @@ pub fn get_addrs(iface_name: &str) -> alloc::vec::Vec<(crate::ipv4::Ipv4Addr, u8
 /// This is the `inet_addr_type_table() == RTN_LOCAL` test that `__inet_bind`
 /// (`net/ipv4/af_inet.c:494`) and the loopback-delivery decision need.
 pub fn is_local_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
-    if ip[0] == 127 {
+    ip[0] == 127 || is_configured_addr_in(net_ns_id, ip)
+}
+
+/// `inet_lookup_ifaddr_rcu`: `ip` is configured on an interface of
+/// `net_ns_id`. Of 127.0.0.0/8 that is only what `lo` has been given.
+pub(crate) fn is_configured_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
+    // Asked of the source of every received packet: nothing is copied unless
+    // the address is somebody's.
+    let on_loopback = NAMESPACE_LOOPBACKS
+        .lock()
+        .get(&net_ns_id)
+        .is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip));
+    if on_loopback {
         return true;
     }
-    if namespace_loopback(net_ns_id).is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip)) {
-        return true;
-    }
-    snapshot_all_in(net_ns_id).iter().any(|i| {
-        i.ipv4 == ip
-            || crate::ifaddr::iface_addrs(&i.name)
-                .iter()
-                .any(|a| a.addr.0 == ip)
+    let holders = crate::ifaddr::holders(crate::ipv4::Ipv4Addr(ip));
+    let g = IFACES.lock();
+    g.as_ref().is_some_and(|ifaces| {
+        ifaces
+            .iter()
+            .filter(|e| e.net_ns_id == net_ns_id)
+            .any(|e| e.ipv4 == ip || holders.contains(&e.name))
     })
 }
 

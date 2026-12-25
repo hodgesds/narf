@@ -152,7 +152,7 @@ fn install(
         n.state_insert(xc);
         Ok(())
     } else {
-        n.state_add(xc).map_err(|_| {
+        n.state_add_beside(xc, true).map_err(|_| {
             xc.kill();
             super::device::state_release(xc);
             EEXIST

@@ -311,6 +311,7 @@ fn fork_against_unmap(shared: bool, pages: usize) -> Result<(), &'static str> {
     unsafe {
         parent.map_huge_region(HugeRegion {
             base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE | sharing,
             size: M2,

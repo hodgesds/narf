@@ -46,7 +46,7 @@ fn ec_gate_waiter_sleeps_until_release() -> TestResult {
         return TestResult::Fail("EC transaction mutex held at test start");
     }
     STATE.store(WAITING, Ordering::Release);
-    narf_scheduler::spawn_stackful(async {
+    let task = async {
         // The harness masks interrupts; a kernel task runs with them on.
         // SAFETY: a task on its own stack holding no lock. The switch back to
         // the harness restores the harness's own mask.
@@ -56,7 +56,9 @@ fn ec_gate_waiter_sleeps_until_release() -> TestResult {
             Err(_) => TIMED_OUT,
         };
         STATE.store(state, Ordering::Release);
-    });
+    };
+    // Here and nowhere else: another CPU would take it away from the rounds.
+    narf_scheduler::spawn_stackful_pinned(task, narf_scheduler::affinity::CpuId::BOOT.0);
     let asleep = poll_until(|| WAITERS.waiter_count() == 1);
     let state = STATE.load(Ordering::Acquire);
     HELD.store(false, Ordering::Release);
@@ -163,3 +165,75 @@ fn plain_waiter_runs_the_holder_on_its_cpu() -> TestResult {
     }
 }
 kernel_test_in!("aml/ec-gate", plain_waiter_runs_the_holder_on_its_cpu);
+
+/// A plain task that holds an AML mutex, or is loading a table, polls no other
+/// task on top of itself while it waits for something else: that one may want
+/// what it holds, and could not let it go on.
+fn plain_holder_polls_no_other_task() -> TestResult {
+    const PENDING: u32 = 0;
+    const KEPT_ALONE: u32 = 1;
+    const POLLED_UNDER_MUTEX: u32 = 2;
+    const POLLED_UNDER_LOAD: u32 = 3;
+    const NOT_POLLED_AFTER: u32 = 4;
+    const NO_LOCK: u32 = 5;
+    static OTHER_RAN: AtomicU32 = AtomicU32::new(0);
+    static STATE: AtomicU32 = AtomicU32::new(PENDING);
+
+    if !on_boot_cpu_outside_tasks() {
+        return TestResult::Skip("must run on the boot CPU outside any task");
+    }
+    let fixture = crate::sync::SyncFixture::mutex("\\_NARF_SYNC_NESTING");
+    OTHER_RAN.store(0, Ordering::Release);
+    STATE.store(PENDING, Ordering::Release);
+    narf_scheduler::spawn(async {
+        let path = "\\_NARF_SYNC_NESTING";
+        // Queued behind this poll: only a nested round can run it in here.
+        narf_scheduler::spawn(async { OTHER_RAN.store(1, Ordering::Release) });
+        let masked = !narf_arch::interrupts_enabled();
+        // SAFETY: a plain task's poll holding no lock; masked again below.
+        unsafe { narf_arch::enable_interrupts() };
+        let polled = || {
+            for _ in 0..ROUNDS {
+                crate::sync::contention_yield();
+            }
+            OTHER_RAN.load(Ordering::Acquire) != 0
+        };
+        let state = if crate::sync::acquire(path, 0) != Ok(true) {
+            NO_LOCK
+        } else {
+            let under_mutex = polled();
+            let _ = crate::sync::release(path);
+            let load = crate::table_load::serialize();
+            let under_load = polled();
+            let loading = load.is_ok();
+            drop(load);
+            if under_mutex {
+                POLLED_UNDER_MUTEX
+            } else if !loading {
+                NO_LOCK
+            } else if under_load {
+                POLLED_UNDER_LOAD
+            } else if !polled() {
+                NOT_POLLED_AFTER
+            } else {
+                KEPT_ALONE
+            }
+        };
+        if masked {
+            // SAFETY: restores the harness's mask.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+        STATE.store(state, Ordering::Release);
+    });
+    poll_until(|| STATE.load(Ordering::Acquire) != PENDING);
+    drop(fixture);
+    match STATE.load(Ordering::Acquire) {
+        KEPT_ALONE => TestResult::Pass,
+        PENDING => TestResult::Fail("the holding task never ran"),
+        POLLED_UNDER_MUTEX => TestResult::Fail("a mutex holder polled another task on top of it"),
+        POLLED_UNDER_LOAD => TestResult::Fail("a table load polled another task on top of it"),
+        NOT_POLLED_AFTER => TestResult::Fail("after the release the other task never ran"),
+        _ => TestResult::Fail("the fixture's mutex or the table-load serial was not free"),
+    }
+}
+kernel_test_in!("aml/ec-gate", plain_holder_polls_no_other_task);

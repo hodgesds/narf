@@ -256,12 +256,13 @@ pub(super) fn sendmsg_on_socket(
     if !ancillary.fds.is_empty() && sock.domain != crate::socket::AF_UNIX {
         return SendMsgResult::Error(EINVAL);
     }
-    // A blocking AF_UNIX stream send must queue the entire iovec payload,
-    // waiting in place for its peer to drain whenever a bounded stream ring
-    // fills. SCM_RIGHTS and an explicit SCM_CREDENTIALS record ride on the
-    // first queued unit only.
-    if sock.domain == crate::socket::AF_UNIX
-        && sock.kind == crate::socket::SOCK_STREAM
+    // A blocking AF_UNIX, MPTCP or AF_VSOCK stream send must queue the entire
+    // iovec payload, waiting in place for its peer to drain whenever a bounded
+    // stream ring fills. SCM_RIGHTS and an explicit SCM_CREDENTIALS record ride
+    // on the first queued unit only; the other two families' control messages
+    // are for the checks further down.
+    if sock.sends_in_units()
+        && (sock.domain == crate::socket::AF_UNIX || ctrl_len_u64 == 0)
         && dest.is_none()
         // `do_send` owns AF_UNIX's MSG_OOB rejection.  Do not bypass it with
         // the blocking continuation path.
@@ -405,7 +406,7 @@ pub(super) fn sendmsg_on_socket(
     }
 }
 
-/// Finish a blocking AF_UNIX stream `sendmsg` with
+/// Finish a blocking AF_UNIX, MPTCP or AF_VSOCK stream `sendmsg` with
 /// [`handler_sys_socket_send::unix_stream_send_loop`], which waits in place,
 /// so `done` and the fds' first-unit-only attachment survive every wait.
 /// The generic `sendmsg_on_socket` path intentionally remains one attempt so
@@ -432,7 +433,7 @@ fn unix_stream_sendmsg_all(
                 _ => alloc::vec::Vec::new(),
             };
             let cred = (done == 0).then_some(explicit_cred).flatten();
-            let n = sock.unix_sendmsg(&total[done..], unit_fds, cred)?;
+            let n = sock.stream_sendmsg(&total[done..], unit_fds, cred)?;
             if n > 0 {
                 fds = None;
             }
