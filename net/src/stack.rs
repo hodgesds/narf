@@ -353,6 +353,7 @@ impl AdminHandle {
             prefix_len,
             ifa_flags & IFA_F_NOPREFIXROUTE == 0,
         );
+        crate::route::address_added(&self.iface_name);
         Ok(())
     }
 
@@ -365,6 +366,7 @@ impl AdminHandle {
         }
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
+        crate::route::address_added(&self.iface_name);
         Ok(())
     }
 
@@ -443,9 +445,13 @@ impl AdminHandle {
         };
         let alias = crate::route::FibAlias {
             tos: route.tos,
+            // `fib_check_nh`.
+            linkdown: iface.no_carrier(),
             ..new.into()
         };
-        crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)
+        crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)?;
+        crate::route::recheck_device(&iface);
+        Ok(())
     }
 
     /// `fib_table_delete` on this interface: remove the first route that `key`

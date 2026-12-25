@@ -660,7 +660,17 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     } else {
         RTN_UNICAST
     }); // rtm_type
-    body.extend_from_slice(&0u32.to_le_bytes()); // rtm_flags
+        // `fib_nexthop_info`: rtm_flags.
+    const RTNH_F_DEAD: u32 = 1;
+    const RTNH_F_LINKDOWN: u32 = 16;
+    let mut rtm_flags = 0;
+    if alias.unusable() {
+        rtm_flags |= RTNH_F_DEAD;
+    }
+    if alias.linkdown {
+        rtm_flags |= RTNH_F_LINKDOWN;
+    }
+    body.extend_from_slice(&rtm_flags.to_ne_bytes());
 
     // Linux omits RTA_DST for the default route (/0).
     if route.dst.prefix_len != 0 {

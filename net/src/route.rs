@@ -53,7 +53,14 @@ use alloc::vec::Vec;
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::per_net::PerNet;
-use crate::prefix_trie::PrefixTrie;
+use crate::prefix_trie::{At, PrefixTrie};
+
+mod nexthop;
+
+pub(crate) use nexthop::{
+    address_added, carrier_changed, device_down, gateway_changed, gateways_forgotten,
+    recheck_device,
+};
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -133,11 +140,24 @@ pub struct FibAlias {
     /// `rtm_tos`: a route with one is for packets with this type of service
     /// only, and is looked at before those with none.
     pub tos: u8,
+    /// RTNH_F_LINKDOWN: the device has no carrier.
+    pub(crate) linkdown: bool,
+    /// The gateway does not answer (NUD_FAILED). Kept for a default route that
+    /// is not the only one.
+    pub(crate) silent: bool,
+    /// `fa_default`: which of the default routes was taken last.
+    pub(crate) default_at: i32,
 }
 
 impl From<Route> for FibAlias {
     fn from(route: Route) -> Self {
-        Self { route, tos: 0 }
+        Self {
+            route,
+            tos: 0,
+            linkdown: false,
+            silent: false,
+            default_at: -1,
+        }
     }
 }
 
@@ -159,11 +179,23 @@ impl FibAlias {
             && a.protocol == b.protocol
     }
 
-    /// What `fib_table_lookup` asks of a route of the longest prefix.
-    fn serves(&self, flow: &Flow4<'_>) -> bool {
+    /// `fib_dscp_masked_match`.
+    fn serves_tos(&self, tos: u8) -> bool {
         /// `INET_DSCP_LEGACY_TOS_MASK`.
         const TOS_MASK: u8 = 0x1c;
-        (self.tos == 0 || self.tos == flow.tos & TOS_MASK)
+        self.tos == 0 || self.tos == tos & TOS_MASK
+    }
+
+    /// Whether the route goes unused because its device has no carrier, where
+    /// such are ignored.
+    pub(crate) fn unusable(&self) -> bool {
+        self.linkdown && narf_lib::sysctl::ipv4::ignores_routes_with_linkdown(&self.route.iface)
+    }
+
+    /// What `fib_table_lookup` asks of a route of the longest prefix.
+    fn serves(&self, flow: &Flow4<'_>) -> bool {
+        self.serves_tos(flow.tos)
+            && !self.unusable()
             && (!flow.onlink || self.route.scope >= Scope::Link)
             && flow.oif.is_none_or(|name| self.route.iface == name)
     }
@@ -185,6 +217,9 @@ pub(crate) struct Flow4<'a> {
     /// `flowi4_scope` is RT_SCOPE_LINK (SO_DONTROUTE): only a route to a
     /// destination on the link will do.
     pub(crate) onlink: bool,
+    /// A packet that is forwarded: `ip_mkroute_input` takes the first default
+    /// route whatever its gateway does.
+    pub(crate) input: bool,
 }
 
 impl Flow4<'_> {
@@ -197,6 +232,7 @@ impl Flow4<'_> {
             mark: 0,
             tos: 0,
             onlink: false,
+            input: false,
         }
     }
 }
@@ -334,9 +370,14 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
         }
     }
     // Behind the older ones of its rank.
+    let mut place = 0;
     table.insert(key(dst.addr), dst.prefix_len, alias, |held| {
-        held.partition_point(|a| a.rank() <= rank)
+        place = held.partition_point(|a| a.rank() <= rank);
+        place
     });
+    if dst.prefix_len == 0 {
+        nexthop::default_added(table, place);
+    }
 }
 
 /// `fib_table_insert`: add `alias` as an `RTM_NEWROUTE` with `nlflags` asks.
@@ -380,6 +421,9 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
                 }
                 None => {
                     table.items_mut(node)[first] = alias;
+                    if dst.prefix_len == 0 {
+                        nexthop::default_added(table, first);
+                    }
                     Ok(())
                 }
             };
@@ -395,6 +439,9 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         return Err(ENOENT as i32);
     }
     table.insert(key(dst.addr), dst.prefix_len, alias, |_| place);
+    if dst.prefix_len == 0 {
+        nexthop::default_added(table, place);
+    }
     Ok(())
 }
 
@@ -606,18 +653,32 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
     let Flow4 {
         net_ns_id, mark, ..
     } = *flow;
-    let find = |fib: &Fib, id: u8| table_lookup(fib.table(id)?, flow).cloned();
+    let find = |fib: &mut Fib, id: u8| {
+        let table = fib.table_mut(id)?;
+        let (node, mut at) = table_lookup(table, flow)?;
+        let held = table.items_mut(node);
+        // `fib_select_path`.
+        if held.len() > 1
+            && held[at].route.dst.prefix_len == 0
+            && flow.oif.is_none()
+            && flow.preferred.is_none()
+            && !flow.input
+        {
+            at = nexthop::select_default(held, at, flow);
+        }
+        Some(held[at].clone())
+    };
     let fib = ROUTE_TABLE.of(net_ns_id);
     if mark == 0 {
-        let fib = fib.lock();
+        let mut fib = fib.lock();
         return [TABLE_LOCAL, TABLE_MAIN, TABLE_DEFAULT]
             .into_iter()
-            .find_map(|id| find(&fib, id));
+            .find_map(|id| find(&mut fib, id));
     }
     // Lock order: the rules, then the routes.
     let rules = FIB_RULES.of(net_ns_id);
     let rules = rules.lock();
-    let fib = fib.lock();
+    let mut fib = fib.lock();
     let of_rules = |priorities: core::ops::RangeInclusive<u32>| {
         rules
             .iter()
@@ -630,27 +691,28 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
         .chain(of_rules(MAIN_PRIORITY..=DEFAULT_PRIORITY - 1))
         .chain(core::iter::once(TABLE_DEFAULT))
         .chain(of_rules(DEFAULT_PRIORITY..=u32::MAX));
-    tables.find_map(|id| find(&fib, id))
+    tables.find_map(|id| find(&mut fib, id))
 }
 
 /// `fib_table_lookup`: the route of the longest prefix that has one for
 /// `flow`. Of those with its metric, one out of `flow.preferred` goes first.
-fn table_lookup<'a>(table: &'a PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<&'a FibAlias> {
+fn table_lookup(table: &PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<(At, usize)> {
     let mut at = table.longest(key(flow.dst));
     while let Some(node) = at {
-        let mut serving = table.items(node).iter().filter(|a| a.serves(flow));
+        let held = table.items(node);
+        let mut serving = (0..held.len()).filter(|at| held[*at].serves(flow));
         if let Some(best) = serving.next() {
             // Only equally ranked routes can use the arrival device as a
             // tiebreaker.
             let liked = flow
                 .preferred
-                .filter(|name| *name != best.route.iface)
+                .filter(|name| *name != held[best].route.iface)
                 .and_then(|name| {
                     serving
-                        .take_while(|a| a.rank() == best.rank())
-                        .find(|a| a.route.iface == name)
+                        .take_while(|at| held[*at].rank() == held[best].rank())
+                        .find(|at| held[*at].route.iface == name)
                 });
-            return Some(liked.unwrap_or(best));
+            return Some((node, liked.unwrap_or(best)));
         }
         at = table.shorter(node);
     }

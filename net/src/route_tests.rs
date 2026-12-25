@@ -11,10 +11,11 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::ipv4::Ipv4Addr;
 use crate::prefix_trie::PrefixTrie;
 use crate::route::{
-    alias_list_in, fib_rule_add, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
-    route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
-    route_lookup_raw_in, snapshot_in, table_exists_in, table_insert, FibAlias, FibRule, Flow4,
-    Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT, TABLE_LOCAL, TABLE_MAIN,
+    alias_list_in, carrier_changed, fib_rule_add, held_in, lookup_raw, only_through_gateway_in,
+    remove_namespace, route_add, route_delete_in, route_delete_matching_in, route_list_in,
+    route_lookup_marked_in, route_lookup_raw_in, snapshot_in, table_exists_in, table_insert,
+    FibAlias, FibRule, Flow4, Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT,
+    TABLE_LOCAL, TABLE_MAIN,
 };
 
 /// Made-up numbers, the same in every run (xorshift64*).
@@ -406,3 +407,168 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/route", type_of_service_and_scope_choose_a_route);
+
+/// `fib_select_default`: of two default routes of one metric the first is taken
+/// until its gateway has failed to answer, and again once that is forgotten.
+/// While both have failed, each is taken in turn. A forwarded packet takes the
+/// first (`ip_mkroute_input`).
+fn a_silent_gateway_gives_way_to_another_default() -> TestResult {
+    use crate::arp_cache;
+    const NS: u64 = 0x5eed_0007_0000_0015;
+    const DEV: &str = "fibgw0";
+    let gateways = [[192, 0, 2, 1], [192, 0, 2, 2]];
+    let gateway_for = |input| {
+        lookup_raw(&Flow4 {
+            input,
+            ..Flow4::to(NS, Ipv4Addr([198, 51, 100, 9]))
+        })
+        .and_then(|a| a.route.gateway)
+        .map(|gateway| gateway.0)
+    };
+    // The gateways of three packets, one after the other.
+    let taken = || [(); 3].map(|()| gateway_for(false));
+    let fail = |ip| {
+        arp_cache::mark_incomplete(DEV, ip);
+        loop {
+            arp_cache::__force_retrans_due(DEV, ip);
+            if arp_cache::poll_resolution(DEV, ip) != arp_cache::ResolutionStep::Retransmit {
+                break;
+            }
+        }
+    };
+    let run = || {
+        for gateway in gateways {
+            let mut r = route(NS, [0; 4], 0, TABLE_MAIN, 7);
+            r.iface = String::from(DEV);
+            r.gateway = Some(Ipv4Addr(gateway));
+            r.scope = Scope::Universe;
+            let flags = crate::netlink_route::NLM_F_CREATE | crate::netlink_route::NLM_F_APPEND;
+            table_insert(r.into(), flags, true).map_err(|_| "default route")?;
+        }
+        if taken() != [Some(gateways[0]); 3] {
+            return Err("the first default route is not taken");
+        }
+        arp_cache::mark_incomplete(DEV, gateways[0]);
+        if taken() != [Some(gateways[0]); 3] {
+            return Err("packets left a gateway that is being asked for its address");
+        }
+        fail(gateways[0]);
+        if taken() != [Some(gateways[1]); 3] {
+            return Err("a gateway that does not answer was taken");
+        }
+        if gateway_for(true) != Some(gateways[0]) {
+            return Err("a forwarded packet does not take the first default route");
+        }
+        fail(gateways[1]);
+        let both = taken();
+        if both[0] == both[1] || both[1] == both[2] {
+            return Err("gateways that do not answer are not tried in turn");
+        }
+        arp_cache::insert(DEV, gateways[1], [2, 0, 0, 0, 0, 2]);
+        if taken() != [Some(gateways[1]); 3] {
+            return Err("the only gateway that answers was not taken");
+        }
+        arp_cache::remove(DEV, gateways[0]);
+        if taken() != [Some(gateways[0]); 3] {
+            return Err("the first default route did not come back");
+        }
+        Ok(())
+    };
+    let r = run();
+    remove_namespace(NS);
+    arp_cache::remove_interface(DEV);
+    result(r)
+}
+kernel_test_in!("net/route", a_silent_gateway_gives_way_to_another_default);
+
+/// `fib_sync_down_dev`, `fib_sync_up` with RTNH_F_LINKDOWN: a route out of a
+/// device without carrier only goes unused where `ignore_routes_with_linkdown`
+/// says so.
+fn routes_follow_the_carrier_of_their_device() -> TestResult {
+    use narf_lib::sysctl::ipv4::{forget_device_conf, set_device_ignore_linkdown};
+    const NS: u64 = 0x5eed_0007_0000_0016;
+    const DEV: &str = "fibtest0";
+    let ip = Ipv4Addr([198, 51, 100, 9]);
+    let metric = || route_lookup_raw_in(NS, ip).map(|r| r.metric);
+    let run = || {
+        route_add(route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 1));
+        let mut other = route(NS, [198, 51, 0, 0], 16, TABLE_MAIN, 2);
+        other.iface = String::from("fibtest1");
+        route_add(other);
+        carrier_changed(NS, DEV, false);
+        if metric() != Some(1) || alias_list_in(NS).iter().filter(|a| a.linkdown).count() != 1 {
+            return Err("a route out of a device without carrier is not kept as such");
+        }
+        set_device_ignore_linkdown(DEV, 1);
+        if metric() != Some(2) {
+            return Err("ignore_routes_with_linkdown was not obeyed");
+        }
+        carrier_changed(NS, DEV, true);
+        if metric() != Some(1) || alias_list_in(NS).iter().any(|a| a.linkdown) {
+            return Err("a route did not come back with its device");
+        }
+        Ok(())
+    };
+    let r = run();
+    forget_device_conf(DEV);
+    remove_namespace(NS);
+    result(r)
+}
+kernel_test_in!("net/route", routes_follow_the_carrier_of_their_device);
+
+/// `fib_netdev_event`: the routes out of a device go when it is set down
+/// (`fib_disable_ip`), those of other devices stay, and those to the prefixes
+/// of its addresses come back when it is up (`fib_add_ifaddr`).
+fn the_routes_of_a_device_set_down_go() -> TestResult {
+    use crate::iface;
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    const DEV: &str = "fibdown0";
+    let net = |third: u8| Ipv4Net {
+        addr: Ipv4Addr([198, 18, third, 0]),
+        prefix_len: 24,
+    };
+    // Prefix, metric and whether the device has no carrier.
+    let held = || -> Vec<(Ipv4Net, u32, bool)> {
+        alias_list_in(0)
+            .iter()
+            .filter(|a| a.route.iface == DEV)
+            .map(|a| (a.route.dst, a.route.metric, a.linkdown))
+            .collect()
+    };
+    iface::register(DEV, [2, 0, 0, 0, 0x66, 1], discard);
+    let run = || {
+        iface::set_link_state(DEV, true);
+        for (third, host, prefix_route) in [(1, 1, true), (1, 2, true), (2, 1, false)] {
+            iface::add_addr_with(DEV, [198, 18, third, host], 24, prefix_route);
+        }
+        let mut through = route(0, net(3).addr.0, 24, TABLE_MAIN, 9);
+        through.iface = String::from(DEV);
+        through.gateway = Some(Ipv4Addr([198, 18, 1, 9]));
+        route_add(through);
+        if held() != [(net(1), 0, false), (net(3), 9, false)] {
+            return Err("the device does not have its two routes");
+        }
+        let others = held_in(0) - 2;
+        iface::set_link_state(DEV, false);
+        if !held().is_empty() || held_in(0) != others {
+            return Err("not exactly the routes of the device went with it");
+        }
+        // The driver tells of its carrier for the first time.
+        iface::set_link_metadata(DEV, false, None, None);
+        iface::set_link_state(DEV, true);
+        if held() != [(net(1), 0, true)] {
+            return Err("the route to the prefix of an address did not come back");
+        }
+        iface::set_link_metadata(DEV, true, None, None);
+        if held() != [(net(1), 0, false)] {
+            return Err("a route did not follow the carrier of its device");
+        }
+        Ok(())
+    };
+    let r = run();
+    iface::unregister(DEV);
+    result(r)
+}
+kernel_test_in!("net/route", the_routes_of_a_device_set_down_go);

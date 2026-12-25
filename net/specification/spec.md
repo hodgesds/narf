@@ -1428,7 +1428,17 @@ of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
 have one), then the lowest metric; SO_DONTROUTE takes no route of universe
 scope. RTM_DELROUTE takes the first route that has the type of service, and the
 type, scope, preferred source, metric, gateway, device and protocol as far as
-the request names them. A lookup takes at most 33 steps however many routes there are, and allocates
+the request names them. The routes out of a device go when it is set down
+(`fib_sync_down_dev`, `fib_flush`), and those to the prefixes of its addresses
+come back when it is up (`fib_add_ifaddr`); a request that gives an address to a
+device that is down makes no route. A route out of a device without carrier
+(RTNH_F_LINKDOWN) goes unused only where
+`net.ipv4.conf.<dev>.ignore_routes_with_linkdown` is set. Of several default
+routes of one metric a packet from here takes the first whose gateway has not
+failed to answer, and while all have, each in turn (`fib_select_default`); a
+forwarded packet takes the first (`ip_mkroute_input`). LINUX-GAP: Linux also
+passes by a gateway that is being asked for its address, for new flows only;
+here packets are looked up one by one. A lookup takes at most 33 steps however many routes there are, and allocates
 nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A

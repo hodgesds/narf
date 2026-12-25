@@ -159,6 +159,7 @@ pub fn try_forward_from(
     // ── Route ──
     let flow = route::Flow4 {
         tos: packet[1],
+        input: true,
         ..route::Flow4::to(net_ns_id, dst)
     };
     let route = match route::route_lookup_flow(&flow) {

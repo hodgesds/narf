@@ -191,9 +191,31 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.log_martians`, seeding new devices.
     pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    fn count_rp_filter_devices(g: &BTreeMap<String, DevConf>) {
+    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. Kept, and obeyed by
+    /// nothing: only the device's own value counts
+    /// (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_CONF_GET`).
+    pub static IGNORE_LINKDOWN_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
+    pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// Devices whose own `ignore_routes_with_linkdown` is not 0, kept as
+    /// [`RP_FILTER_DEVICES`] is.
+    static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
+
+    /// Count again the devices that have something a packet path asks for.
+    fn count_devices(g: &BTreeMap<String, DevConf>) {
         let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
+        let n = g.values().filter(|d| d.ignore_linkdown != 0).count() as u32;
+        IGNORE_LINKDOWN_DEVICES.store(n, Ordering::Release);
+    }
+
+    /// Whether a route out of `iface` goes unused while that has no carrier.
+    /// Takes no lock while no device is set so (the Linux default).
+    pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
+        IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
+            && device_ignore_linkdown_value(iface) != 0
     }
 
     /// `IN_DEV_RPFILTER(in_dev)` for `iface`: the larger of `conf.all` and
@@ -218,6 +240,7 @@ pub mod ipv4 {
         accept_local: u32,
         route_localnet: u32,
         log_martians: u32,
+        ignore_linkdown: u32,
     }
 
     impl DevConf {
@@ -230,6 +253,7 @@ pub mod ipv4 {
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
                 log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+                ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
             }
         }
     }
@@ -455,7 +479,7 @@ pub mod ipv4 {
             return;
         }
         g.insert(String::from(iface), DevConf::seeded());
-        count_rp_filter_devices(&g);
+        count_devices(&g);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
@@ -480,7 +504,32 @@ pub mod ipv4 {
                 g.insert(String::from(iface), conf);
             }
         }
-        count_rp_filter_devices(&g);
+        count_devices(&g);
+    }
+
+    /// The raw per-interface `ignore_routes_with_linkdown` value.
+    pub fn device_ignore_linkdown_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.ignore_linkdown,
+            None => IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.ignore_routes_with_linkdown`.
+    pub fn set_device_ignore_linkdown(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.ignore_linkdown = v,
+            None => {
+                let conf = DevConf {
+                    ignore_linkdown: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+        count_devices(&g);
     }
 
     /// Whether `iface` has settings of its own: from its registration until it
@@ -580,7 +629,7 @@ pub mod ipv4 {
     pub fn forget_device_conf(iface: &str) {
         let mut g = DEV_CONF.lock();
         g.remove(iface);
-        count_rp_filter_devices(&g);
+        count_devices(&g);
     }
 
     /// True iff echo requests must be ignored outright.
@@ -621,6 +670,9 @@ pub mod ipv4 {
         LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         DEV_CONF.lock().clear();
         RP_FILTER_DEVICES.store(0, Ordering::Release);
+        IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
+        IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
+        IGNORE_LINKDOWN_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
         ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
     }

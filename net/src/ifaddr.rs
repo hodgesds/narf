@@ -24,7 +24,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -108,7 +108,8 @@ pub fn iface_add_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
 /// with IFA_F_NOPREFIXROUTE, whose owner (NetworkManager) installs its own
 /// at the device's metric.
 pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, prefix_route: bool) {
-    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    let dev = crate::iface::lookup(iface_name);
+    let ns = dev.as_ref().map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
     let addrs = g.entry(String::from(iface_name)).or_default();
@@ -123,6 +124,28 @@ pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, pre
     }
     let new = prefix_source(addrs, address);
     crate::route::update_connected_route(ns, iface_name, address, old, new);
+    drop(g);
+    if let Some(dev) = dev {
+        if dev.no_carrier() {
+            crate::route::carrier_changed(ns, iface_name, false);
+        }
+        crate::route::recheck_device(&dev);
+    }
+}
+
+/// `fib_inetdev_event`, NETDEV_UP: the routes to the prefixes of the addresses
+/// of `iface_name` are there again (`fib_add_ifaddr` for each address).
+pub(crate) fn device_up(net_ns_id: u64, iface_name: &str) {
+    let g = IFACE_ADDRS.lock();
+    let mut seen = BTreeSet::new();
+    for b in g.get(iface_name).into_iter().flatten() {
+        // Only the first address of a prefix has a route ([`prefix_source`]).
+        let first = seen.insert((b.address.network().0, b.address.prefix_len));
+        if first && b.prefix_route {
+            let source = Some(b.address.addr);
+            crate::route::update_connected_route(net_ns_id, iface_name, b.address, source, source);
+        }
+    }
 }
 
 /// Replace the primary in place. A delete followed by an append would

@@ -1512,6 +1512,8 @@ fn ipv4_noprefixroute_address_installs_no_prefix_route() -> narf_kernel_test::Te
     const IFA_F_NOPREFIXROUTE: u32 = 0x200;
     let name = "rtnl-v4-nopfx0";
     crate::iface::register(name, [0x02, 0, 0, 0, 7, 1], discard);
+    // `fib_add_ifaddr` gives only a device that is up a prefix route.
+    crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
     let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
