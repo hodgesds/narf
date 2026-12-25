@@ -42,6 +42,7 @@ A mount uses only a boot sector with both signatures, no FAT geometry
 no allocation bitmap; a bitmap too short for the clusters is `EIO`. The
 volume's sector may be larger than the device's block (up to
 4096 bytes), and all sector numbers are the volume's; a smaller one is `EIO`.
+A named mount of a device whose blocks are above 4096 bytes is `EINVAL`.
 A volume longer than its device mounts read-write. A cluster past the end of
 the device is `EIO` (`BlockError::InvalidRange`), which does not count as an
 error of the volume for `errors=`, and is never allocated: when no other is

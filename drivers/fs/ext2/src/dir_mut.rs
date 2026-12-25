@@ -1003,12 +1003,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Single record filling the whole block.
         let rec_len = if self.superblock.has_metadata_csum() {
             self.add_directory_checksum_tail(&mut blockbuf)?;
-            (bs - 12) as u16
+            bs - 12
         } else {
-            bs as u16
+            bs
         };
         blockbuf[0..4].copy_from_slice(&target_inode_no.to_le_bytes());
-        blockbuf[4..6].copy_from_slice(&rec_len.to_le_bytes());
+        blockbuf[4..6].copy_from_slice(&super::dir::rec_len_to_disk(rec_len));
         blockbuf[6] = name.len() as u8;
         blockbuf[7] = file_type;
         blockbuf[8..8 + name.len()].copy_from_slice(name);
@@ -1358,8 +1358,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         splice::make_empty_dir(&mut blockbuf, new_ino, parent_inode_no);
         if self.superblock.has_metadata_csum() {
             let dotdot = super::dir::rec_len_for(1) as usize;
-            let rec_len = (bs - dotdot - 12) as u16;
-            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len.to_le_bytes());
+            let rec_len = super::dir::rec_len_to_disk(bs - dotdot - 12);
+            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len);
             self.add_directory_checksum_tail(&mut blockbuf)?;
         }
         if let Err(e) = self
@@ -2155,7 +2155,7 @@ mod dx {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::super::dir::rec_len_for;
+    use super::super::dir::{rec_len_for, rec_len_to_disk};
     use super::super::htree;
 
     fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -2226,7 +2226,7 @@ mod dx {
     /// `(limit, count)` header.
     pub fn new_node(bs: usize, limit: u16) -> Vec<u8> {
         let mut b = vec![0u8; bs];
-        b[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&rec_len_to_disk(bs));
         b[htree::DX_NODE_ENTRIES_OFF..htree::DX_NODE_ENTRIES_OFF + 2]
             .copy_from_slice(&limit.to_le_bytes());
         b
@@ -2315,7 +2315,7 @@ mod dx {
             } else {
                 len
             };
-            out[pos + 4..pos + 6].copy_from_slice(&(rec_len as u16).to_le_bytes());
+            out[pos + 4..pos + 6].copy_from_slice(&rec_len_to_disk(rec_len));
             pos += len;
         }
         out

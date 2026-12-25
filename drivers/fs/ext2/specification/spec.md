@@ -21,9 +21,10 @@ NARF.
 ## 2. Assumptions
 
 - The underlying block device exposes a `BlockDevice` whose
-  `logical_block_size()` divides 1024. (The ext2 superblock starts at
+  `logical_block_size()` is a power of two no larger than the
+  filesystem's block, else the mount is `EINVAL`. (The ext2 superblock starts at
   byte 1024; with a 512-byte LBS the superblock sits at LBA 2; with a
-  1024-byte or 4096-byte LBS it sits at LBA 1 or LBA 0 respectively.)
+  1024-byte LBS it sits at LBA 1, and with a larger one inside LBA 0.)
 - The VFS wrapper handles path resolution and capability derivation.
 - Variable-size metadata and data buffers use heap `Vec<u8>` slices copied
   through the volume's registered cap-bound `DmaBuffer`. Fixed 1024-byte
@@ -556,8 +557,11 @@ A device without `BlockFeature::Discard` fails the ioctl with
     - Recovery holds at most 2^20 revoke records (ENOMEM beyond).
     - On a read-only device an `s_errno` is noted in memory only; Linux
       attempts the superblock write.
-- **Block-size flexibility.** Block size is `1024 << s_log_block_size`;
-  the driver does not hard-code 4096.
+- **Block-size flexibility.** Block size is `1024 << s_log_block_size`,
+  up to 64 KiB; the driver does not hard-code 4096. A `rec_len` of 0 or
+  0xFFFF is 65536. The `verity` and `encrypt` features take no block above
+  the page (`EINVAL`), as in Linux. Writes that touch one block take turns
+  (`BlockClaims`), so pages of one block written back at once lose nothing.
 - **Damaged-group containment.** Allocation scans treat a checksum-invalid
   bitmap as unavailable space in that group; targeted frees still fail closed
   because silently leaking a known allocation is safer than clearing an
