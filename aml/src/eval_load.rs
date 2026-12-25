@@ -91,7 +91,7 @@ pub(super) fn load_table(
     }
     let data = eval_term_arg(buf, cur, state)?;
     let [signature, oem_id, oem_table_id, root_path, parameter_path] = strings;
-    let serial = table_load::serialize();
+    let serial = table_load::serialize()?;
     let Some(found) = table_load::find(&signature, &oem_id, &oem_table_id)? else {
         return Ok(Value::Integer(0));
     };

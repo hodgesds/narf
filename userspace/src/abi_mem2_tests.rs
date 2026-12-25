@@ -64,7 +64,7 @@ fn smoke_abi_mem2_set_mempolicy_bind_nodemask_pos() -> TestResult {
     with_setup(|| {
         // mode=MPOL_BIND(2), nodemask=&mask (node 0 selected).
         let mask: u64 = 0x1;
-        let args = a1(2, &mask as *const u64 as u64);
+        let args = a2(2, &mask as *const u64 as u64, 64);
         match call(Syscall::SetMempolicy.raw(), args) {
             Some(0) => Ok(()),
             Some(_) => Err("set_mempolicy(BIND, nodemask) should return 0"),
@@ -88,7 +88,7 @@ fn smoke_abi_mem2_set_mempolicy_flagged_mode_pos() -> TestResult {
         let mask = 1u64;
         match call(
             Syscall::SetMempolicy.raw(),
-            a1(0x8003, &mask as *const u64 as u64),
+            a2(0x8003, &mask as *const u64 as u64, 64),
         ) {
             Some(0) => Ok(()),
             Some(_) => Err("set_mempolicy(STATIC_NODES|INTERLEAVE) should return 0"),
@@ -108,7 +108,7 @@ fn smoke_abi_mem2_relative_nodes_tracks_cpuset() -> TestResult {
         let mask = 1u64; // relative ordinal 0 => first allowed node => node 1
         let set = call(
             Syscall::SetMempolicy.raw(),
-            a1(0x4003, &mask as *const u64 as u64),
+            a2(0x4003, &mask as *const u64 as u64, 64),
         );
         let mut node = -1i32;
         let get = call(
@@ -143,7 +143,7 @@ fn smoke_abi_mem2_get_mempolicy_mode_writeback_pos() -> TestResult {
         let mask = 1u64;
         if call(
             Syscall::SetMempolicy.raw(),
-            a1(2, &mask as *const u64 as u64),
+            a2(2, &mask as *const u64 as u64, 64),
         ) != Some(0)
         {
             return Err("set_mempolicy precondition failed");

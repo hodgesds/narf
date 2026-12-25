@@ -50,6 +50,7 @@ struct AnonymousSharedFile {
     len: u64,
     inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
     overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
+    policy: narf_memory::SharedPolicy,
 }
 
 impl AnonymousSharedFile {
@@ -58,11 +59,15 @@ impl AnonymousSharedFile {
             len,
             inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
             overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
+            policy: narf_memory::SharedPolicy::new(),
         }
     }
 
-    fn allocate_zeroed() -> Result<narf_memory::PhysFrame, FsError> {
-        let frame = narf_memory::frame::alloc_frame().map_err(|_| FsError::OutOfMemory)?;
+    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
+        // Where the memory policy puts it (`shmem_get_pgoff_policy`).
+        let index = index as u64;
+        let frame = narf_memory::alloc_shared_anonymous_frame(self.policy.at(index), index)
+            .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
         if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
@@ -83,7 +88,7 @@ impl AnonymousSharedFile {
         if existing != 0 {
             return Ok(existing);
         }
-        let frame = Self::allocate_zeroed()?;
+        let frame = self.allocate_zeroed(index)?;
         let candidate = frame.start_address().raw();
         match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(candidate),
@@ -102,7 +107,7 @@ impl AnonymousSharedFile {
         backing
             .reserve_slot(index)
             .map_err(|_| FsError::OutOfMemory)?;
-        let frame = Self::allocate_zeroed()?;
+        let frame = self.allocate_zeroed(index)?;
         let phys = frame.start_address();
         *backing
             .get_mut(index)
@@ -146,6 +151,11 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn mmap_is_ram(&self) -> bool {
+        true
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        f(&self.policy);
         true
     }
 
@@ -898,6 +908,113 @@ pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<Shar
     });
     bucket.futex_view.prepare(&owners);
     result
+}
+
+/// The interleave position of the page at `va` in a mapping of a file
+/// (`get_vma_policy`): its page offset in the file, which is the same in every
+/// mapping of it, moved on by the inode number for tmpfs (`shmem_get_policy`).
+/// `None` for private anonymous memory. Shared anonymous memory has no inode
+/// number here, so it starts at 0.
+pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let page = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let inode = match &mapping.provenance {
+        Some(file) if mapping.ops.is_shmem() => file.inode,
+        _ => 0,
+    };
+    Some(inode.wrapping_add(page))
+}
+
+/// The policy that `ops` has of its own for its page `index`, and the page's
+/// interleave position, for a mapping of the file that is not there yet
+/// ([`shared_policy_at`], [`interleave_position`]).
+pub(crate) fn file_page_policy(
+    ops: &Arc<dyn FileOps>,
+    index: u64,
+) -> (Option<narf_memory::RangePolicy>, u64) {
+    let mut policy = None;
+    let _ = ops.with_shared_policy(&mut |shared| policy = shared.at(index));
+    let inode = if ops.is_shmem() { ops.ino() } else { 0 };
+    (policy, inode.wrapping_add(index))
+}
+
+/// The policy at `va` of a mapping whose policies belong to its file
+/// (`shmem_get_policy`): `Some(None)` when the file has none for the page,
+/// `None` when a policy there belongs to the mapping.
+pub(crate) fn shared_policy_at(
+    address_space_id: u64,
+    va: u64,
+) -> Option<Option<narf_memory::RangePolicy>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let index = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let mut policy = None;
+    let shared = mapping
+        .ops
+        .with_shared_policy(&mut |shared| policy = shared.at(index));
+    shared.then_some(policy)
+}
+
+/// The pages `[first, last)` of a file that keeps its own policies, and where
+/// they are mapped.
+pub(crate) struct PolicyFile {
+    ops: Arc<dyn FileOps>,
+    base: u64,
+    first: u64,
+    last: u64,
+}
+
+/// The files mapped in `[start, end)` that keep their own policies, in address
+/// order, for [`set_shared_policy`]. The error is no memory for the list.
+pub(crate) fn shared_policy_files(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
+    let mut files = Vec::new();
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Ok(files);
+    };
+    let owners = bucket.lock();
+    let from = owners.partition_point(|m| m.base.saturating_add(m.len) <= start);
+    for m in owners[from..].iter().take_while(|m| m.base < end) {
+        if !m.ops.with_shared_policy(&mut |_| {}) {
+            continue;
+        }
+        files
+            .try_reserve(1)
+            .map_err(|_| narf_memory::SharedPolicyFull)?;
+        let base = m.base.max(start);
+        let to = m.base.saturating_add(m.len).min(end);
+        let first = m.file_offset.wrapping_add(base - m.base) >> 12;
+        files.push(PolicyFile {
+            ops: Arc::clone(&m.ops),
+            base,
+            first,
+            last: first.saturating_add(to.saturating_sub(base) >> 12),
+        });
+    }
+    Ok(files)
+}
+
+/// Give those pages of `files` the policy `policy` (`shmem_set_policy`). A file
+/// that has no room for another policy ends it: the error is the address of its
+/// mapping, and the ones before it are done. Call it with no lock held: a file
+/// with many policies has them all copied.
+pub(crate) fn set_shared_policy(
+    files: &[PolicyFile],
+    policy: Option<narf_memory::RangePolicy>,
+) -> Result<(), u64> {
+    for file in files {
+        let mut done = Ok(());
+        file.ops
+            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
+    }
+    Ok(())
 }
 
 /// Retain the actual owner for mmap identity tests, outside the futex hot path.
@@ -2655,7 +2772,10 @@ fn demand_frame_inner(
     };
     if private_copy {
         let watch = FillWatch::start();
-        let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+        // The mapping keeps this copy, so its own policy places it.
+        let phys = crate::handlers::load_file_demand_page(&ops, offset, || {
+            narf_memory::alloc_private_file_frame(address_space_id, page)
+        })?;
         note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
@@ -2693,7 +2813,7 @@ fn demand_frame_inner(
         return crate::killable_wait::mmap_fault(&ops, offset)
             .map_err(|_: crate::killable_wait::Killed| FileFaultError::Bus)?
             .ok_or(FileFaultError::Bus)?
-            .map_err(fault_error)
+            .map_err(|error| fault_error(&ops, error))
             .map(|phys| {
                 note_file_fault(fault_task, watch.was_read());
                 (phys, None)
@@ -2714,17 +2834,18 @@ fn demand_frame_inner(
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
         }
+        // A page of the file's cache, which only the task's policy places.
         let candidate =
-            crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+            crate::handlers::load_file_demand_page(&ops, offset, narf_memory::alloc_cache_frame)?;
         let mut candidates = Vec::new();
         if candidates.try_reserve_exact(1).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
-            return Err(FileFaultError::NoMemory);
+            return Err(FileFaultError::NoMemory(None));
         }
         candidates.push(candidate);
         attempts += 1;
@@ -2744,7 +2865,7 @@ fn demand_frame_inner(
             checked,
         ) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
@@ -2912,10 +3033,15 @@ fn fault_around(
 }
 
 /// `vmf_error`: `-ENOMEM` waits for reclaim and retries (`VM_FAULT_OOM`);
-/// every other filesystem error is `VM_FAULT_SIGBUS`.
-fn fault_error(error: FsError) -> FileFaultError {
+/// every other filesystem error is `VM_FAULT_SIGBUS`. `ops` is the file whose
+/// page was refused: shared memory waits where the policy at the address puts
+/// the page, a regular file's cache where the task's own does.
+pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultError {
     match error {
-        FsError::OutOfMemory => FileFaultError::NoMemory,
+        FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
+            FileFaultError::NoMemory(None)
+        }
+        FsError::OutOfMemory => FileFaultError::NoMemory(narf_memory::request_cache_room()),
         _ => FileFaultError::Bus,
     }
 }
@@ -2989,7 +3115,11 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
             if candidates.try_reserve_exact(1).is_err() {
                 break;
             }
-            let candidate = match crate::handlers::load_file_demand_page(ops, page) {
+            let candidate = match crate::handlers::load_file_demand_page(
+                ops,
+                page,
+                narf_memory::alloc_cache_frame,
+            ) {
                 Ok(frame) => frame,
                 Err(_) => break,
             };
