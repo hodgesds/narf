@@ -1549,6 +1549,9 @@ mod tests {
             "fs-iso9660-no-builtin".to_string(),
             "fs-fat-no-builtin".to_string(),
             "fs-exfat-no-builtin".to_string(),
+            "sound-hda-no-builtin".to_string(),
+            "sound-acp-no-builtin".to_string(),
+            "sound-snd-dummy-no-builtin".to_string(),
         ];
         expected.extend(WIRELESS_KEYS.iter().map(|key| {
             format!(
@@ -1848,15 +1851,16 @@ mod tests {
                 ("video", "uvcvideo") => "narf-drivers-usb/uvc-module-only".to_string(),
                 ("virtio", "blk") => "narf-drivers-virtio/virtio-blk-module-only".to_string(),
                 ("fs", key) => format!("fs-{key}-no-builtin"),
+                ("sound", key) => format!("sound-{}-no-builtin", key.replace('_', "-")),
                 _ => format!("narf-drivers-{group}/{key}"),
             };
-            // Accel/bluetooth/thunderbolt/video/virtio "m" keys DO emit their no-builtin
+            // Accel/bluetooth/thunderbolt/video/virtio/fs/sound "m" keys DO emit their no-builtin
             // suppression feature (that is what keeps the linked
             // built-in from binding); every other "m" key must
             // emit no built-in feature at all.
             if matches!(
                 group,
-                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio" | "fs"
+                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio" | "fs" | "sound"
             ) {
                 assert!(
                     resolved.features.contains(&builtin),
@@ -2388,6 +2392,7 @@ mod tests {
             ("video", "uvcvideo") => "drivers/video/uvcvideo".to_string(),
             ("virtio", "blk") => "drivers/virtio/blk".to_string(),
             ("fs", key) => format!("drivers/fs/{key}"),
+            ("sound", "snd_dummy") => "drivers/audio/snd-dummy".to_string(),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
