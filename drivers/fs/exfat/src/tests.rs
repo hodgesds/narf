@@ -600,6 +600,46 @@ fn smoke_exfat_mount_ramblock_round_trip() -> TestResult {
 }
 kernel_test_in!("drivers/fs/exfat", smoke_exfat_mount_ramblock_round_trip);
 
+/// `exfat_create`, `exfat_mkdir`: whoever makes a file or a directory, it has the
+/// owner and mode of the mount.
+fn smoke_exfat_new_entries_have_the_owner_of_the_mount() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, NewDirAttrs};
+    use narf_lib::id::DomainId;
+
+    use crate::mount_opts::ExfatOpts;
+    use crate::volume::ExfatVolume;
+
+    let img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    let opts = ExfatOpts::defaults(1000, 100, 0o022);
+    let mounted = ExfatVolume::mount_with_opts(device, DomainId::DRIVER_0, opts);
+    let volume = match poll_once(mounted) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("ExfatVolume::mount_with_opts failed"),
+    };
+    let root = volume.root();
+    match poll_once(root.create_with_attrs("own.txt", 0o400, 0, 0)) {
+        Some(Ok(file)) if file.owners() == (1000, 100) && file.stat().mode.perms == 0o755 => {}
+        _ => return TestResult::Fail("a new file has not the owner and mode of the mount"),
+    }
+    let attrs = NewDirAttrs {
+        perms: 0o700,
+        uid: 0,
+        gid: 0,
+    };
+    match poll_once(root.mkdir_with_attrs("own", attrs)) {
+        Some(Ok(dir)) if dir.dir_owners() == (1000, 100) && dir.dir_mode() == 0o755 => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("a new directory has not the owner and mode of the mount"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_new_entries_have_the_owner_of_the_mount
+);
+
 /// `exfat_statfs`: the cluster is the block, the heap's clusters are
 /// `f_blocks` (`num_clusters - 2`), the clear bits of the Allocation Bitmap
 /// are `f_bfree` and `f_bavail` (`exfat_count_used_clusters`), and names are
@@ -1423,6 +1463,69 @@ fn smoke_exfat_write_path_round_trip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/exfat", smoke_exfat_write_path_round_trip);
+
+/// `lock_rename`'s trap, as the tree is now: a directory does not move below
+/// itself, also where one between the two came there by an earlier rename, and
+/// nothing takes the place of a directory that it is in.
+fn smoke_exfat_rename_keeps_a_tree() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    const RENAME_EXCHANGE: u32 = 2;
+    let img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let (Some(Ok(up)), Some(Ok(mv))) = (poll_once(root.mkdir("up")), poll_once(root.mkdir("mv")))
+    else {
+        return TestResult::Fail("mkdir up, mv failed");
+    };
+    let Some(Ok(deep)) = poll_once(mv.mkdir("deep")) else {
+        return TestResult::Fail("mkdir mv/deep failed");
+    };
+    if !matches!(poll_once(deep.create("file")), Some(Ok(_))) {
+        return TestResult::Fail("create mv/deep/file failed");
+    }
+    if poll_once(root.rename_to("mv", deep.as_ref(), "mv", 0)) != Some(Err(FsError::InvalidData)) {
+        return TestResult::Fail("a directory moved below itself");
+    }
+
+    // up/mv/deep: `deep` was looked up when `mv` was in the root.
+    if poll_once(root.rename_to("mv", up.as_ref(), "mv", 0)) != Some(Ok(())) {
+        return TestResult::Fail("moving mv to up/mv failed");
+    }
+    if poll_once(root.rename_to("up", deep.as_ref(), "up", 0)) != Some(Err(FsError::InvalidData)) {
+        return TestResult::Fail("a directory moved below one that was moved into it");
+    }
+    let onto = |flags| poll_once(deep.rename_to("file", root.as_ref(), "up", flags));
+    if onto(0) != Some(Err(FsError::Busy))
+        || onto(RENAME_EXCHANGE) != Some(Err(FsError::InvalidData))
+    {
+        return TestResult::Fail("a directory was replaced by what is in it");
+    }
+
+    // With `mv` back in the root, `up` is no longer above `deep`.
+    if poll_once(up.rename_to("mv", root.as_ref(), "mv", 0)) != Some(Ok(())) {
+        return TestResult::Fail("moving up/mv back failed");
+    }
+    if poll_once(root.rename_to("up", deep.as_ref(), "up", 0)) != Some(Ok(())) {
+        return TestResult::Fail("a directory did not move below one that had left it");
+    }
+    let Some(Ok(up)) = poll_once(deep.lookup_dir_async("up")) else {
+        return TestResult::Fail("lookup mv/deep/up failed");
+    };
+    if poll_once(root.rename_to("mv", up.as_ref(), "mv", 0)) != Some(Err(FsError::InvalidData)) {
+        return TestResult::Fail("a directory moved below itself after other moves");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/exfat", smoke_exfat_rename_keeps_a_tree);
 
 /// A dirty volume, and one whose medium reported failures, mounts read-write
 /// as on Linux. Both flags are left for fsck: `sync` does not clear them.

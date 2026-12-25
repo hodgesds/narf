@@ -58,6 +58,21 @@ steal-policy selector before queue initialization. Absent or unknown values
 retain the existing NUMA-aware default; runtime policy installation remains
 capability-gated by the scheduler.
 
+`kthreads=any|boot` says where a kernel task runs whose spawner names no CPU
+(`narf_scheduler::set_kthreads_default`, read before the scheduler starts).
+`any` is the default, as in Linux. `boot` puts these tasks on the boot CPU, one
+at a time: if a freeze goes away with it, two kernel tasks that run at once are
+the cause. Tasks that name their CPUs stay there either way. A kernel-test boot
+takes `boot` unless the argument is given, because its tests run their own CPU's
+queue by hand.
+
+The tasks that initcalls spawn without naming a CPU stay on the boot CPU until
+all initcalls are done. Then the frame calls `narf_scheduler::release_boot_tasks`,
+once on every boot path: before the executor of the boot CPU starts, before the
+kernel tests, and before `boot-smoke` waits for the tasks. So measured boot,
+which an initcall spawns early in the last stage, sees every firmware blob that
+later initcalls load.
+
 ```rust
 pub struct CpuLocal {
     id: CpuId,
@@ -559,8 +574,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - Each AP receives one contiguous 64 KiB kernel stack before `CPU_ON`. The AP
   entry trampoline uses its physical top with the MMU off, then rebases the
   empty stack to the high direct map before entering Rust. Before entering its
-  scheduler loop the AP moves to a guarded 64 KiB `KernelStack`
-  (`run_executor_on_guarded_stack`, both arches); the boot block is abandoned.
+  scheduler loop the AP moves to a guarded `KernelStack` as large as the boot
+  CPU's stack, 128 KiB (64 KiB on x86_64) (`run_executor_on_guarded_stack`,
+  both arches), since a kernel task polled there may run on any CPU; the boot
+  block is abandoned.
   AP executor and IRQ work must never run on a single-page boot stack.
 - **Stack alignment:** SP must be 16-byte aligned at EL1 vector entry;
   the vector prologue enforces this before any push.

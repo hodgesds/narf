@@ -491,13 +491,16 @@ impl CoolingDevice for PwmFan {
         // Update the coalesced target. The in-flight worker (if
         // any) re-reads on each iteration so this update will be
         // applied without spawning a new task.
-        self.target_level.store(level, Ordering::Release);
+        // Sequentially consistent, as the claim below and the worker's
+        // release and second look: either the claim sees the slot free, or
+        // the worker sees this level.
+        self.target_level.store(level, Ordering::SeqCst);
         // Try to claim the worker slot. If a worker is already
         // running, this returns Err and we just leave the target
         // for it to pick up.
         if self
             .worker_inflight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
@@ -563,8 +566,8 @@ impl CoolingDevice for PwmFan {
                 // If the racer set the target between our load and
                 // our store(false), they'll see worker_inflight =
                 // true and skip; we re-acquire below and apply.
-                inflight.store(false, Ordering::Release);
-                let cur = target.load(Ordering::Acquire);
+                inflight.store(false, Ordering::SeqCst);
+                let cur = target.load(Ordering::SeqCst);
                 if cur == lvl {
                     return;
                 }

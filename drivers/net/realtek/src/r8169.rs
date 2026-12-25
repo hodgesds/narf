@@ -550,6 +550,9 @@ pub struct RtlNic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
     irq_vector: IrqSafeSpinLock<Option<u8>>,
     /// Live MSI-X table — kept alive so the device's MSI-X enable
@@ -723,6 +726,7 @@ impl RtlNic {
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up: false,
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             irq_vector: IrqSafeSpinLock::new(None),
             msix: IrqSafeSpinLock::new(None),
             msi: IrqSafeSpinLock::new(None),
@@ -744,6 +748,17 @@ impl RtlNic {
     /// The current station address.
     pub fn mac(&self) -> [u8; 6] {
         *self.mac.lock()
+    }
+
+    /// The address the chip shows at probe, before the reset of
+    /// [`RtlNic::open`]; all zeros when it shows no valid one. Only the
+    /// choice of the interface name (`ifname=`) goes by it.
+    fn probed_mac(&self) -> [u8; 6] {
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: probe owns BAR2 exclusively; the open has not started.
+        let (addr, _) =
+            unsafe { crate::rtl8168::mac::init_mac_address(&mut regs, self.ver(), || [0; 6]) };
+        addr
     }
 
     /// Whether the asynchronous open has completed.
@@ -1740,6 +1755,9 @@ impl RtlNic {
         // — the epoch lets it report `TxTimeout` instead of a
         // success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // `rtl8169_cleanup` disables NAPI first, `rtl_reset_work` enables it
+        // again once the rings are fresh.
+        let _stopped = self.poll_gate.stop();
         let result = self.reset_work().await;
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -1902,6 +1920,7 @@ impl RtlNic {
             return Ok(());
         }
         if self.is_up() {
+            let _stopped = self.poll_gate.stop();
             run_sync(self.down());
         }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
@@ -1918,6 +1937,7 @@ impl RtlNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let ver = self.ver();
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2.
@@ -1991,6 +2011,7 @@ impl RtlNic {
     /// bus layer owns PCI power states).
     pub fn shutdown(&self) {
         if self.is_up() {
+            let _stopped = self.poll_gate.stop();
             run_sync(self.down());
         }
         let mut regs = crate::features::MmioRegs(&self.mmio);
@@ -2131,27 +2152,43 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
     // The rest of probe and `rtl8169_up` wait on the chip (the OOB
     // hand-over can take seconds), so they run as a task; the netdev
-    // is published once the controller is up, as Linux registers it
-    // at the end of probe.
+    // is published once the controller is up. Its name is taken here:
+    // Linux's probe ends with `register_netdev`, so the ports are numbered
+    // in probe order, whichever open ends first.
+    let probed_mac = dev.probed_mac();
+    let reserved = narf_net::iface::reserve_ethernet_name(probed_mac);
     // `.shutdown = rtl_shutdown`: quiesce the chip and restore the
     // permanent MAC before reboot / power-off (idempotent by name).
     narf_power::system::register_shutdown_hook("r8169", shutdown_all);
     narf_scheduler::spawn(async move {
         match dev.open().await {
-            Ok(()) => publish_controller(&dev, index),
-            Err(e) => log_line(format_args!("  r8169: open failed: {:?}", e)),
+            Ok(()) => {
+                // An `ifname=` goes by the address that the open settled on.
+                let name = if dev.mac() == probed_mac {
+                    reserved
+                } else {
+                    narf_net::iface::release_reserved_name(reserved);
+                    "eth%d"
+                };
+                publish_controller(&dev, index, name);
+            }
+            Err(e) => {
+                narf_net::iface::release_reserved_name(reserved);
+                log_line(format_args!("  r8169: open failed: {:?}", e));
+            }
         }
     });
     Ok(())
 }
 
-/// Publish an opened controller to the stack and start its pumps.
-fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
-    // Publish to the kernel-side stack (issue #784): a dynamic `eth%d`
-    // name + carrier metadata via the shared helper, keyed by the
-    // `CONTROLLERS` index so each port's send path resolves to its
-    // own NIC (i40e pattern).
-    let name = crate::publish::publish_netdev_with_context(
+/// Publish an opened controller to the stack as `name` (reserved at probe,
+/// or `eth%d`) and start its pumps.
+fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
+    // Publish to the kernel-side stack (issue #784): the name + carrier
+    // metadata via the shared helper, keyed by the `CONTROLLERS` index so
+    // each port's send path resolves to its own NIC (i40e pattern).
+    let name = crate::publish::publish_named_netdev(
+        name,
         dev.mac(),
         index as u64,
         r8169_send_frame,
@@ -2325,10 +2362,16 @@ fn spawn_pumps(
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
-    let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        r8169_napi_pump(d1, rx_prod).await;
-    });
+    // NAPI polls on the CPU that takes the interrupt.
+    let pump = r8169_napi_pump(device.clone(), rx_prod);
+    match device.irq_vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+        }
+        None => {
+            narf_scheduler::spawn_with_spec(pump, narf_net::napi::polled_pump_spec());
+        }
+    }
 
     let d2 = device.clone();
     narf_scheduler::spawn(async move {
@@ -2368,6 +2411,12 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
         let waiter = device.irq_vector().map(|v| {
             narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(IDLE_WAIT_MS))
         });
+        // Out while a reset, suspend or resume runs on another CPU: those
+        // rewrite the rings and use the same OCP window.
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_time::sleep_ms(1).await;
+            continue;
+        };
         let status = device.ack_isr();
         if status == 0xffff {
             // `(status & 0xffff) == 0xffff` -> IRQ_NONE: not our chip
@@ -2376,6 +2425,7 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
                 last_sample = crate::publish::LinkSample::DOWN;
                 crate::publish::publish_link(device.ifname(), last_sample);
             }
+            drop(pass);
             narf_time::sleep_ms(IDLE_WAIT_MS).await;
             continue;
         }
@@ -2399,6 +2449,7 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
             work += 1;
             deliver_rx(&device, &mut rx_prod, pkt, csum);
         }
+        drop(pass);
         if work == NAPI_BUDGET {
             // Budget exhausted: poll again before sleeping.
             drop(waiter);
@@ -3243,6 +3294,7 @@ mod tests {
                 wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
                 link_up: true,
                 suspended: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 irq_vector: IrqSafeSpinLock::new(None),
                 msix: IrqSafeSpinLock::new(None),
                 msi: IrqSafeSpinLock::new(None),

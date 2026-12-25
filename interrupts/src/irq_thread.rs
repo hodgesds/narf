@@ -11,8 +11,8 @@
 //!
 //! A driver's bottom half — the task that loops on
 //! [`crate::wait::wait_for_irq`] — is spawned with [`spawn_irq_thread`]
-//! instead of a plain `narf_scheduler::spawn`, which would pin it to the
-//! boot CPU. The task starts on the vector's effective CPU and, as Linux's
+//! instead of a plain `narf_scheduler::spawn`, which would leave it on any
+//! CPU. The task starts on the vector's effective CPU and, as Linux's
 //! `irq_thread` does through `irq_thread_check_affinity` each time it
 //! wakes, re-pins itself whenever the vector's placement changes
 //! ([`crate::affinity::thread_affinity_generation`]: a `/proc/irq` write,
