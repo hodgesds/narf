@@ -34,6 +34,7 @@
 //! - `kernel/events/core.c`: `perf_bp_event`, `perf_event_modify_breakpoint`
 
 use super::*;
+use core::cell::UnsafeCell;
 use core::sync::atomic::fence;
 use narf_arch::x86_64::debugreg::{self, PerfBreakpoint};
 use narf_linux_perf_uapi::{
@@ -294,7 +295,7 @@ impl Core {
         }
         let every = self.attr.sample_type & PERF_SAMPLE_PERIOD != 0;
         let now = narf_time::local_clock();
-        let (samples, period) = self.meter.lock().hit(now, every);
+        let (samples, period) = self.meter.lock().hit(now, 1, every);
         let mut signal = false;
         for _ in 0..samples {
             let spent = rate::take_from_budget(&self.limit);
@@ -312,7 +313,12 @@ impl Core {
             if direct {
                 self.signalled.fetch_add(1, Ordering::AcqRel);
             }
-            let staged = capture_sample(cpu, &overflow, Some((self.id, self.needs, self.clock)));
+            let staged = capture_sample(
+                cpu,
+                &overflow,
+                Some((self.id, self.needs, self.clock)),
+                None,
+            );
             if direct && !staged {
                 self.take_signalled();
             }
@@ -621,7 +627,7 @@ fn breakpoints_of(contexts: &context::Contexts, cpu: usize, wait: bool) -> Optio
         };
         if !event.enabled.load(Ordering::Acquire)
             || event.is_detached()
-            || (event.target_cpu >= 0 && event.target_cpu as usize != cpu)
+            || (event.target_cpu() >= 0 && event.target_cpu() as usize != cpu)
         {
             continue;
         }

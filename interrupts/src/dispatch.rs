@@ -45,6 +45,7 @@ use core::task::Waker;
 
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tracepoint;
 
 /// Number of logical vectors. Sized to cover the x86_64 IDT range;
 /// the aarch64 ITS path stays under 256 LPIs by Stage-3 convention.
@@ -622,12 +623,11 @@ fn handle_irq(vector: u8, s: &'static Slot) {
             let g = s.handlers.lock();
             chain_was_nonempty = !g.is_empty();
             for h in g.iter() {
-                match (h.handler)(h.cookie) {
-                    IrqStatus::Handled => {
-                        any_handled = true;
-                    }
-                    IrqStatus::None => {}
-                }
+                tracepoint::irq_handler_entry(u32::from(vector), h.name);
+                let status = (h.handler)(h.cookie);
+                let handled = matches!(status, IrqStatus::Handled);
+                tracepoint::irq_handler_exit(u32::from(vector), handled);
+                any_handled |= handled;
             }
             // Linux `note_interrupt`, under the same lock that serialises
             // the chain (Linux's `desc->lock`): a handled interrupt on a

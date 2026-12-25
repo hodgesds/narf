@@ -18,6 +18,7 @@ extern crate alloc;
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::net::SocketAddr;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -3849,6 +3850,54 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_syn_timeouts_are_linear_then_back_off
 );
+
+/// A connect of the host to itself that the netfilter hooks dropped waits
+/// like any other that nobody answers: a socket without TCP_SYNCNT keeps
+/// 0, which stands for the sysctl, the SYN is on its timer from the start, and `ETIMEDOUT` ends it.
+/// Nothing reaches a device.
+fn smoke_unheard_connect_times_out() -> TestResult {
+    reset("tcp-unheard", [10, 80, 1, 1]);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    let from = SocketAddr::from(([127, 0, 0, 1], 40_211));
+    let to = SocketAddr::from(([127, 0, 0, 1], 81));
+    let options = tcp_core::ConnectOptions::default();
+    let Ok(id) = tcp_core::connect_unheard_in(0, from, to, options) else {
+        return TestResult::Fail("the connect was not started");
+    };
+    let started = __with_tcb(id, |t| {
+        (
+            t.syn_retries,
+            t.snd_nxt.wrapping_sub(t.iss),
+            t.flightsize,
+            t.retx_queue.len(),
+            t.loss.timer == XmitTimer::Rto,
+            t.loss.retrans_stamp.is_some(),
+        )
+    });
+    if started != Some((0, 1, 1, 1, true, true)) {
+        return TestResult::Fail("the first SYN does not count as sent");
+    }
+    let _ = __with_tcb_mut(id, |t| t.syn_retries = 1);
+    for _ in 0..5 {
+        force_rto(id);
+        if lookup_tcb(id).is_none() {
+            return TestResult::Fail("the connect was given up too early");
+        }
+    }
+    if !tcp_frames(&drain()).is_empty() {
+        return TestResult::Fail("a SYN that nobody hears went to a device");
+    }
+    force_rto(id);
+    if lookup_tcb(id).is_some() {
+        return TestResult::Fail("the connect outlived its SYN timeouts");
+    }
+    if tcp_core::take_sock_error(id) != narf_lib::errno::ETIMEDOUT as i32 {
+        return TestResult::Fail("the connect did not end with ETIMEDOUT");
+    }
+    tcp_core::release(id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_unheard_connect_times_out);
 
 /// The peer closed its window over data in flight. Its retransmissions are
 /// window probes then: they back off, but are not timeouts, and the

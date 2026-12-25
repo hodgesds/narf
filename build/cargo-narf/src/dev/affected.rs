@@ -1754,10 +1754,10 @@ pub fn plan_with_modules(
         || p.run_firmware_boot
         || code_files.iter().any(|f| {
             f.starts_with("firmware/fdt/")
-                || f == "bus/src/dt_match.rs"
-                || f == "configs/embedded.toml"
-                || f == "build/cargo-narf/src/dev/embedded_census.rs"
-                || f == "build/cargo-narf/src/dev/embedded_budget.rs"
+                || *f == "bus/src/dt_match.rs"
+                || *f == "configs/embedded.toml"
+                || *f == "build/cargo-narf/src/dev/embedded_census.rs"
+                || *f == "build/cargo-narf/src/dev/embedded_budget.rs"
                 || names_any(f, &["dt", "fdt"])
         });
     // Judged by the changed crates: `seeds` also names `narf-verification`

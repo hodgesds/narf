@@ -654,6 +654,57 @@ pub unsafe fn pmu::clear_dirty_counters();
 #[cfg(target_arch = "x86_64")]
 pub const x86_64::cr::CR4_PCE: u64;
 
+// Counters of other PMUs than the core one (pmu_extra.rs): `alloc_extra` has
+// one count on this CPU for what the event says, and gives a PmuCounter of the
+// kind `Extra` that is read, sampled and released like any other. A register
+// that counts by itself (`FreeCounter`: the TSC, APERF, ...) takes nothing and
+// counts from the reading at that moment. `MsrEvent` is the `msr` PMU's table
+// (msr.c); an event is present if CPUID says so and the register can be read.
+pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
+    -> Result<pmu::PmuCounter, pmu::PmuError>;
+pub fn pmu::PmuCounter::runs_by_itself(&self) -> bool;   // of such a register
+// `FreeEvents` is such a PMU's table on this machine, by event number.
+// `ExtraEvent::wraps` says that somebody has to look at the counter from time to
+// time.
+// The energy counters (pmu_rapl.rs, rapl.c): `init` finds, by the CPU's model or
+// on AMD by CPUID, the registers behind `power` and `power_core` and their units.
+pub fn pmu_rapl::init() -> Option<pmu_rapl::Rapl>;
+// The idle-state residencies (pmu_cstate.rs, intel/cstate.c), by the CPU's model
+// and never under a hypervisor.
+pub fn pmu_cstate::init() -> Option<pmu_cstate::Cstates>;
+// AMD's counters outside the cores (pmu_uncore.rs, amd/uncore.c). `init` finds
+// them by CPUID, `Uncore::event` is event_init. The units are shared, so the
+// caller says which one (`instance`) and has one CPU of it use the event. A
+// memory controller's counter stops at its end and is set back in time by
+// `pmu::rebase`, to be called with each reading that was counted.
+pub fn pmu_uncore::init() -> Option<pmu_uncore::Uncore>;
+pub fn pmu::rebase(counter: &pmu::PmuCounter, now: u64) -> u64;
+// AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
+// the core PMU's, for every function above that takes a slot. `init` finds the
+// units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this
+// CPU's units in the NMI. `lvt_offset` names the extended LVT entry that the
+// caller has to route. A unit's count is as of its last overflow or stop.
+pub fn pmu_ibs::init() -> Option<pmu_ibs::IbsModel>;
+pub fn pmu_ibs::lvt_offset() -> Option<u8>;
+pub fn pmu_ibs::handle_interrupt(user_mode: bool, client: &mut impl pmu_ibs::IbsClient) -> u32;
+pub fn pmu::hold_slot(slot: usize) -> bool;    // stop a unit for the tick, then start_slot
+pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
+// AMD's branch records, version 2 (pmu_lbr.rs). `PmuCounter::branches` has a
+// sampling counter use them: they run from `arm_sampling` to `pause_sampling`,
+// with the filter of the counter that was armed last. `PmiClient::begin` is the
+// interrupt's chance to read them (`read_stack`, NMI-safe if `read` is); the
+// switch to a task and the first counter that wants them clear them
+// (`on_switch_in`). What the hardware filter does not tell apart
+// comes from the branch instruction, which `read` copies; fused instructions
+// before it are stepped over by their length (insn_len.rs).
+pub fn pmu_lbr::depth() -> usize;    // 0 without them
+pub fn pmu_lbr::BranchFilter::new(branch_sample_type: u64)
+    -> Result<pmu_lbr::BranchFilter, pmu::PmuError>;
+pub fn pmu_lbr::in_use() -> bool;
+pub fn pmu_lbr::on_switch_in();
+pub fn pmu_lbr::read_stack(read: impl FnMut(u64, &mut [u8]) -> usize) -> pmu_lbr::BranchStack;
+pub fn insn_len::Instruction::new(code: &[u8]) -> Option<insn_len::Instruction<'_>>;
+
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,
 // HwEvent. pmu_events: per-PMU tables (intel_perfmon_event_map,
@@ -725,7 +776,8 @@ pub unsafe fn pmi::program_lvt_pc(lapic_base: usize, vector: u8, nmi: bool, mask
 pub mod pmu {
     pub enum PmuError { NoPmu, NoFreeCounter, Stale, Unreachable }
     pub struct ArmPmu { pub name: String, pub type_: u32, pub cpus: CpuMask,
-                        pub has_irq: bool, pub caps: pmu_events::PmuCaps }
+                        pub has_irq: bool, pub caps: pmu_events::PmuCaps,
+                        pub mux_interval: narf_lib::perf_pmu::MuxInterval }
     pub struct PmuDesc { pub name: String, pub cpus: CpuMask, pub has_irq: bool,
                          pub cache_map: pmu_events::CacheMap }
     pub fn register(desc: PmuDesc) -> Option<&'static ArmPmu>;
