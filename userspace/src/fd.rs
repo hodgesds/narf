@@ -1502,7 +1502,11 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    kept: Option<Arc<KeptFile>>,
 }
+
+/// Where the file goes that a kernel-internal open opened ([`reserve_kept`]).
+pub(crate) type KeptFile = IrqSafeSpinLock<Option<FdEntry>>;
 
 impl FdReservation {
     /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
@@ -1529,7 +1533,13 @@ impl FdReservation {
         self.fd
     }
 
+    /// `None`: the file did not get the number. So it is for one that is kept
+    /// ([`reserve_kept`]).
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
+        if let Some(kept) = &self.kept {
+            *kept.lock() = Some(entry);
+            return None;
+        }
         let installed = with_table(self.task_id, |table| {
             table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
@@ -1561,7 +1571,18 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        kept: None,
     })
+}
+
+/// [`reserve`] for an open whose file is for the kernel alone (`filp_open`): it
+/// goes to the second of the two and never has a descriptor, so that no thread
+/// can put another one in its place.
+pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>)> {
+    let kept = Arc::new(KeptFile::new(None));
+    let mut reservation = reserve(task_id)?;
+    reservation.kept = Some(Arc::clone(&kept));
+    Some((reservation, kept))
 }
 
 /// Install two descriptors that must both exist, or neither.
