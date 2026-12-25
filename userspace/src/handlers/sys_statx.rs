@@ -363,9 +363,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // MORE than was asked for (and systemd relies on that for STATX_MNT_ID,
     // below), but it also clears result_mask bits it could not fill, whereas
     // NARF has no source for STATX_BTIME, nor for STATX_DIOALIGN but on a
-    // block device, and simply never advertises them. A caller asking only for STATX_BTIME therefore gets
-    // a successful statx with that bit clear rather than an error — which
-    // is legal, just less informative than Linux.
+    // block device, and simply never advertises them. A caller asking only
+    // for STATX_BTIME therefore gets a successful statx with that bit clear
+    // rather than an error — which is legal, just less informative than
+    // Linux.
     let filled = STATX_TYPE
         | STATX_MODE
         | STATX_NLINK

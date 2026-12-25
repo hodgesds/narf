@@ -5767,13 +5767,14 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 /// command that times out can never leave the device DMA-ing into a
 /// recycled page (audit #2: pre-fix every read/write call did
 /// `alloc_coherent(4096)` and dropped the result at function end). If the
-/// 128 KiB contiguous allocation fails the scratch falls back to one page;
-/// transfers are then split per page. The caller holds `slot`'s gate,
-/// which is what serialises the contents.
+/// 128 KiB contiguous allocation fails the scratch falls back to one block of
+/// the largest size, then to one page; transfers are then split to that size.
+/// The caller holds `slot`'s gate, which is what serialises the contents.
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
     let mut g = slot.scratch.lock();
     if g.is_none() {
         *g = alloc_coherent(NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_0)
+            .or_else(|_| alloc_coherent(narf_block::MAX_BLOCK_SIZE as usize, DomainId::DRIVER_0))
             .or_else(|_| alloc_coherent(PAGE_SIZE as usize, DomainId::DRIVER_0))
             .ok()
             .map(|b| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(b)));

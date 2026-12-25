@@ -698,6 +698,23 @@ fn large_blocks() -> Result<(), &'static str> {
     }
     upper_ioctl(LOOP_SET_BLOCK_SIZE, 65536).map_err(|_| "large blocks on large blocks")?;
     upper_ioctl(LOOP_SET_DIRECT_IO, 1).map_err(|_| "aligned direct I/O refused")?;
+    // It ends with an offset inside a block of the disk underneath.
+    let set_offset = |offset: u64| {
+        {
+            let mut mem = upper_ctx.mem.lock();
+            mem[..LOOP_INFO64_SIZE].fill(0);
+            put64(&mut mem, 24, offset);
+        }
+        upper_ioctl(LOOP_SET_STATUS64, 0)
+    };
+    set_offset(4096).map_err(|_| "offset refused")?;
+    if flags_of(&*upper, &upper_ctx)? & LO_FLAGS_DIRECT_IO != 0
+        || upper_ioctl(LOOP_SET_DIRECT_IO, 1) != Err(FsError::InvalidData)
+    {
+        return Err("direct I/O from inside a block of the disk underneath");
+    }
+    set_offset(65536).map_err(|_| "offset of a block refused")?;
+    upper_ioctl(LOOP_SET_DIRECT_IO, 1).map_err(|_| "direct I/O from a block refused")?;
     // 512-byte blocks need none of that, so the flag goes.
     upper_ioctl(LOOP_SET_BLOCK_SIZE, 512).map_err(|_| "small blocks again")?;
     if flags_of(&*upper, &upper_ctx)? & LO_FLAGS_DIRECT_IO != 0 {

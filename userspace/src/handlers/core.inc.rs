@@ -5188,10 +5188,7 @@ pub fn __test_linux_stat_mtim(
 /// `st_blksize`: the page size, but `io_min` for a block device
 /// (`bdev_statx`).
 #[inline(never)]
-fn stat_block_size<T: From<u16> + TryFrom<u32>>(
-    kind: narf_filesystem::FileType,
-    rdev: u64,
-) -> T {
+fn stat_block_size<T: From<u16> + TryFrom<u32>>(kind: narf_filesystem::FileType, rdev: u64) -> T {
     (kind == narf_filesystem::FileType::Block)
         .then(|| narf_filesystem::block_node::limits_of(rdev))
         .flatten()

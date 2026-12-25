@@ -230,18 +230,26 @@ impl LoopState {
         }
     }
 
-    /// `lo_can_use_dio`.
+    /// `lo_can_use_dio`: whether every block of the device is whole blocks of
+    /// what is below.
     fn can_use_dio(&self) -> bool {
-        (self.backing.as_ref()).is_some_and(|backing| self.block_size >= backing.min_dio)
+        self.backing.as_ref().is_some_and(|backing| {
+            self.block_size >= backing.min_dio
+                && self.offset % u64::from(backing.min_dio.max(1)) == 0
+        })
     }
 
-    /// `loop_update_limits` and `loop_update_dio`: take on `block_size`, or the
-    /// default for `None`, and stop direct I/O where it is too small for that.
-    fn set_block_size(&mut self, block_size: Option<u32>) {
-        self.block_size = block_size.unwrap_or_else(|| self.default_block_size());
+    /// `loop_update_dio`: stop direct I/O where it can not be used any more.
+    fn update_dio(&mut self) {
         if !self.can_use_dio() {
             self.flags &= !LO_FLAGS_DIRECT_IO;
         }
+    }
+
+    /// `loop_update_limits`: take on `block_size`, or the default for `None`.
+    fn set_block_size(&mut self, block_size: Option<u32>) {
+        self.block_size = block_size.unwrap_or_else(|| self.default_block_size());
+        self.update_dio();
         self.refresh_capacity();
     }
 
@@ -674,6 +682,7 @@ fn change_backing(device: &Arc<LoopDevice>, file: Arc<dyn FileOps>) -> Result<()
             backing.file_name = old.file_name;
         }
         let old = state.backing.replace(backing);
+        state.update_dio();
         (old, state.flags & LO_FLAGS_PARTSCAN != 0)
     };
     if let Some(old) = old {
@@ -1104,6 +1113,8 @@ fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
         state.size_limit = info.size_limit;
         state.flags = (info.flags & SET_STATUS_SETTABLE)
             | (state.flags & !(SET_STATUS_SETTABLE & SET_STATUS_CLEARABLE));
+        // For the new offset.
+        state.update_dio();
         state.refresh_capacity();
         info.flags & LO_FLAGS_PARTSCAN != 0 && !was_partscan
     };
