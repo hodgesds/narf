@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::KernelCharge;
 
 use crate::time_ns::{TimeNamespace, CLONE_NEWTIME};
 
@@ -666,6 +667,7 @@ pub fn initial_net_ns() -> &'static Arc<NetNamespace> {
             id: init_ns_id::NET,
             owner: None,
             root: (0, 0),
+            _memory: KernelCharge::default(),
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
@@ -888,6 +890,8 @@ pub struct NetNamespace {
     /// root while it had none: whose this one's proc files are
     /// (`proc_net_ns_init`).
     root: (u32, u32),
+    /// `net_cachep` is SLAB_ACCOUNT. Given back last, with the namespace.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<NetInner>,
 }
 
@@ -909,7 +913,13 @@ impl NetNamespace {
     /// nothing else — matches Linux `unshare(CLONE_NEWNET)` shape
     /// where every other device must be moved in explicitly.
     pub fn new_with_loopback() -> Arc<Self> {
-        Self::new_with_loopback_in(None)
+        Self::new_with_loopback_in(None, KernelCharge::default())
+    }
+
+    /// Memory for one namespace more, charged to the cgroup of the current task.
+    /// `None` when that has no room for it (`copy_net_ns`: -ENOMEM).
+    pub fn memory() -> Option<KernelCharge> {
+        KernelCharge::current((size_of::<Self>() + narf_net::NETWORK_NAMESPACE_MEMORY) as u64)
     }
 
     /// The user namespace this one belongs to (`net->user_ns`).
@@ -924,8 +934,12 @@ impl NetNamespace {
     }
 
     /// [`Self::new_with_loopback`] recording the creating task's user
-    /// namespace, per `copy_net_ns`'s `net->user_ns = get_user_ns(user_ns)`.
-    pub fn new_with_loopback_in(owner: Option<Arc<UserNamespace>>) -> Arc<Self> {
+    /// namespace, per `copy_net_ns`'s `net->user_ns = get_user_ns(user_ns)`, with
+    /// the memory that [`Self::memory`] gave.
+    pub fn new_with_loopback_in(
+        owner: Option<Arc<UserNamespace>>,
+        memory: KernelCharge,
+    ) -> Arc<Self> {
         let lo = NetIfaceStub {
             name: String::from("lo"),
             mac: [0u8; 6],
@@ -941,6 +955,7 @@ impl NetNamespace {
             id: alloc_ns_id(),
             owner,
             root: root.unwrap_or((0, 0)),
+            _memory: memory,
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
@@ -1282,10 +1297,11 @@ pub fn unshare_uts(task: u64) {
     }
 }
 
-/// Install a fresh per-task net namespace (just `lo`).
-pub fn unshare_net(task: u64) {
+/// Install a fresh per-task net namespace (just `lo`), with the memory that
+/// [`NetNamespace::memory`] gave.
+pub fn unshare_net(task: u64, memory: KernelCharge) {
     let parent = current_net_ns(task).map_or(0, |ns| ns.id());
-    let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task));
+    let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task), memory);
     narf_net::alt_proto::vsock_net_init(parent, fresh.id());
     setns_net(task, fresh);
 }

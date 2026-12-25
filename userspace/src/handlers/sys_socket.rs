@@ -43,7 +43,17 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
+    // `inet_create`: -ENOBUFS when `sk_alloc` has no memory.
+    let Some(memory) = crate::socket::SocketFile::memory() else {
+        ctx.set_return(errno_ret(if domain == crate::socket::AF_UNIX {
+            ENOMEM
+        } else {
+            ENOBUFS
+        }));
+        return;
+    };
     let sock = crate::socket::SocketFile::with_protocol(domain, kind, proto);
+    sock.set_memory(memory);
     if sock_nonblock {
         // SocketFile carries the shared open-file-description view used by
         // F_GETFL/F_SETFL across dup and SCM_RIGHTS. Keep it in sync with the

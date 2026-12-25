@@ -422,6 +422,26 @@ pub struct NetIfaceEntry {
     pub(crate) sw_netstats: bool,
     /// User space asked for the device and gave its name ([`Claim::User`]).
     requested: bool,
+    /// `alloc_netdev_mqs` allocates with GFP_KERNEL_ACCOUNT. Empty for the
+    /// device of a driver.
+    _memory: ObjMemory,
+}
+
+/// What a device takes, its counters for each CPU included.
+const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>() + size_of::<RxCounters>();
+
+/// What the network keeps for a namespace from its start: its `lo`.
+pub(crate) const NAMESPACE_MEMORY: usize =
+    size_of::<NamespaceLoopbackEntry>() + size_of::<RxCounters>();
+
+/// Memory for the device of `claim` (`ENOMEM`). Not part of [`register_inner`],
+/// which is on the kernel's deepest call path.
+#[inline(never)]
+fn device_memory(claim: Claim) -> Result<ObjMemory, i32> {
+    match claim {
+        Claim::User { .. } => ObjMemory::take(DEVICE_MEMORY, narf_lib::errno::ENOMEM as i32),
+        Claim::Driver => Ok(ObjMemory::default()),
+    }
 }
 
 impl NetIfaceEntry {
@@ -1553,6 +1573,7 @@ fn register_inner(
     requested_ifindex: u32,
     claim: Claim,
 ) -> Result<String, (String, i32)> {
+    let memory = device_memory(claim).map_err(|errno| (String::from(name), errno))?;
     let _capture = monitor::PUBLISH.lock();
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
@@ -1768,6 +1789,7 @@ fn register_inner(
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
         sw_netstats: false,
         requested: matches!(claim, Claim::User { .. }),
+        _memory: memory,
     };
     v.insert(at, entry);
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
@@ -3024,6 +3046,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         tx_headroom: 0,
         sw_netstats: false,
         requested: false,
+        _memory: ObjMemory::default(),
     }
 }
 

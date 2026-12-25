@@ -1335,6 +1335,8 @@ pub struct SocketFile {
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
+    /// The socket itself, see [`Self::memory`].
+    own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
     /// (`sock->file->f_cred`).
     landlock: Option<Arc<crate::landlock::Domain>>,
@@ -2535,6 +2537,21 @@ impl SocketFile {
             }
         }
         *self.memcg.lock() = memcg;
+        // `kmem_cache_charge(newsk, __GFP_NOFAIL)`.
+        let own = narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64);
+        self.set_memory(own);
+    }
+
+    /// Memory for one socket more, charged to the cgroup of the current task:
+    /// the slabs of sockets are SLAB_ACCOUNT (`proto_register`). `None` when it
+    /// has no room for it.
+    pub(crate) fn memory() -> Option<narf_memory::KernelCharge> {
+        narf_memory::KernelCharge::current(size_of::<Self>() as u64)
+    }
+
+    /// Keep what [`Self::memory`] gave for this socket until it is gone.
+    pub(crate) fn set_memory(&self, memory: narf_memory::KernelCharge) {
+        let _before = core::mem::replace(&mut *self.own_memory.lock(), memory);
     }
 
     /// Called at every point a socket is wired to a kernel TCB (listen,
@@ -2825,6 +2842,7 @@ impl SocketFile {
                     .then(SockMemcg::current)
                     .unwrap_or_default(),
             ),
+            own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
             unix_pending_accept: AtomicBool::new(pending_accept),
@@ -12141,6 +12159,10 @@ impl SocketFile {
                         return SocketOpResult::Err(error);
                     }
                 }
+                // `unix_create1` for the other end.
+                let Some(memory) = SocketFile::memory() else {
+                    return SocketOpResult::Err(SockError::NoMemory);
+                };
                 // Mint two ring buffers; one direction each.
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
@@ -12155,6 +12177,7 @@ impl SocketFile {
                     true,
                     None,
                 );
+                server_end.set_memory(memory);
                 {
                     let mut srv_state = server_end.state.lock();
                     *srv_state = SocketState::UnixConnected {

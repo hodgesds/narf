@@ -172,6 +172,19 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `copy_net_ns`: -ENOMEM for a network namespace that the memory cgroup of
+    // the caller has no room for.
+    #[cfg(feature = "container")]
+    let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
+        let Some(memory) = crate::namespaces::NetNamespace::memory() else {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        };
+        memory
+    } else {
+        Default::default()
+    };
+
     // ucount enforcement (#4120): charge every requested namespace
     // kind against its max_*_namespaces sysctl for the caller's
     // real uid before mutating anything; a refusal is -ENOSPC.
@@ -258,7 +271,7 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
             any = true;
         }
         if flags & crate::namespaces::CLONE_NEWNET != 0 {
-            crate::namespaces::unshare_net(task);
+            crate::namespaces::unshare_net(task, net_memory);
             any = true;
         }
         if flags & crate::namespaces::CLONE_NEWIPC != 0 {

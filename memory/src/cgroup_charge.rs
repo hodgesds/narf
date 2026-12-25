@@ -308,6 +308,14 @@ impl KernelCharge {
         let (id, _) = charged.ok()?;
         Some(Self { id, bytes })
     }
+
+    /// [`Self::current`] past any `memory.max` (`__GFP_NOFAIL`), for an object
+    /// that is there already and changes its owner.
+    #[must_use]
+    pub fn current_anyway(bytes: u64) -> Self {
+        let id = charge_current_chain(bytes, true).map_or(0, |(id, _)| id);
+        Self { id, bytes }
+    }
 }
 
 impl Drop for KernelCharge {

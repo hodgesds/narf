@@ -172,6 +172,11 @@ impl KernelCharge {
     pub fn current(_bytes: u64) -> Option<Self> {
         Some(Self(()))
     }
+
+    #[must_use]
+    pub fn current_anyway(_bytes: u64) -> Self {
+        Self(())
+    }
 }
 
 /// Per-arch offset that maps a physical RAM address to its

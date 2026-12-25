@@ -6,7 +6,7 @@
 
 //! The memory of a queued AF_UNIX message is charged to the memory cgroup of
 //! the task that sent it, that of a UDP datagram to the one of the socket it
-//! waits at.
+//! waits at. What a program has the network keep is charged to its own.
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -378,6 +378,210 @@ fn smoke_tcp_loopback_is_charged_to_the_accepters_cgroup() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_tcp_loopback_is_charged_to_the_accepters_cgroup
+);
+
+/// Run `f` as the task in the test cgroup.
+fn as_member<T>(f: impl FnOnce() -> T) -> T {
+    narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+    let result = f();
+    narf_memory::install_cgroup_pid_provider(|| None);
+    result
+}
+
+/// The answer to one rtnetlink request in namespace `net` by the task in the
+/// test cgroup, which administers it: 0 or a negative errno.
+#[cfg(feature = "container")]
+fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
+    // NLM_F_REQUEST and NLM_F_ACK, and for what makes something, whose kinds
+    // are multiples of four, NLM_F_EXCL and NLM_F_CREATE.
+    let flags: u16 = if kind % 4 == 0 { 0x605 } else { 5 };
+    let mut message = vec![0u8; 16];
+    message[4..6].copy_from_slice(&kind.to_ne_bytes());
+    message[6..8].copy_from_slice(&flags.to_ne_bytes());
+    message.extend_from_slice(fixed);
+    for (kind, value) in attrs {
+        message.extend_from_slice(&(value.len() as u16 + 4).to_ne_bytes());
+        message.extend_from_slice(&kind.to_ne_bytes());
+        message.extend_from_slice(value);
+        message.resize(message.len().next_multiple_of(4), 0);
+    }
+    let len = message.len() as u32;
+    message[..4].copy_from_slice(&len.to_ne_bytes());
+    let options = narf_net::netlink_route::ReplyOptions {
+        net_admin: true,
+        ..Default::default()
+    };
+    let replies = as_member(|| {
+        narf_net::netlink_route::build_replies_with_options_in(net, &message, None, options)
+    });
+    replies
+        .ok()
+        .and_then(|replies| <[u8; 4]>::try_from(replies.last()?.get(16..20)?).ok())
+        .map_or(i32::MIN, i32::from_ne_bytes)
+}
+
+/// `make` in namespace `net` is charged, `unmake` gives it back, and `make` is
+/// `refused` when there is no memory for it.
+#[cfg(feature = "container")]
+fn charged_while_kept(
+    make: impl Fn() -> i32,
+    unmake: impl Fn() -> i32,
+    refused: i32,
+) -> Result<(), &'static str> {
+    let before = current()?;
+    check(make() == 0, "could not make the object")?;
+    check(current()? > before, "the object is not charged")?;
+    check(unmake() == 0, "could not take the object away")?;
+    check(current()? == before, "the object stayed charged")?;
+    write_file(MAX, b"0")?;
+    let answer = make();
+    write_file(MAX, b"max")?;
+    check(
+        answer == refused && current()? == before,
+        "an object past memory.max was made, or refused with another errno",
+    )
+}
+
+#[cfg(feature = "container")]
+fn network_objects() -> Result<(), &'static str> {
+    use crate::namespaces::NetNamespace;
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_DELLINK: u16 = 17;
+    const RTM_SETLINK: u16 = 19;
+    const RTM_NEWADDR: u16 = 20;
+    const RTM_DELADDR: u16 = 21;
+    const RTM_NEWROUTE: u16 = 24;
+    const RTM_DELROUTE: u16 = 25;
+    const RTM_NEWRULE: u16 = 32;
+    const RTM_DELRULE: u16 = 33;
+    const ENOBUFS: i32 = -105;
+    const ENOMEM: i32 = -12;
+    const NAME: (u16, &[u8]) = (3, b"memdummy0\0");
+    // With the IFLA_INFO_KIND "dummy".
+    const LINKINFO: (u16, &[u8]) = (18, b"\x09\0\x01\0dummy");
+    let before = current()?;
+    let memory = as_member(NetNamespace::memory).ok_or("no memory for a namespace")?;
+    let namespace = NetNamespace::new_with_loopback_in(None, memory);
+    check(
+        current()? >= before + narf_net::NETWORK_NAMESPACE_MEMORY,
+        "a network namespace is not charged",
+    )?;
+    let net = namespace.id();
+    let ask = |kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]| rtnetlink(net, kind, fixed, attrs);
+
+    // `struct ifinfomsg`.
+    let link = [NAME, LINKINFO];
+    let add_link = || ask(RTM_NEWLINK, &[0; 16], &link);
+    let del_link = || ask(RTM_DELLINK, &[0; 16], &[NAME]);
+    charged_while_kept(add_link, del_link, ENOMEM)?;
+
+    // `struct fib_rule_hdr` with FR_ACT_TO_TBL; FRA_PRIORITY and FRA_FWMARK.
+    let rule = [2, 0, 0, 0, 100, 0, 0, 1, 0, 0, 0, 0];
+    let which: [(u16, &[u8]); 2] = [(6, &[7, 0, 0, 0]), (10, &[9, 0, 0, 0])];
+    let add_rule = || ask(RTM_NEWRULE, &rule, &which);
+    let del_rule = || ask(RTM_DELRULE, &rule, &which);
+    charged_while_kept(add_rule, del_rule, ENOMEM)?;
+
+    check(add_link() == 0, "no device")?;
+    let ifindex = narf_net::iface::ifindex_of("memdummy0")
+        .ok_or("no device")?
+        .to_ne_bytes();
+    // `struct ifaddrmsg`; IFA_LOCAL.
+    let mut on = [2, 24, 0, 0, 0, 0, 0, 0];
+    on[4..].copy_from_slice(&ifindex);
+    let addr4: [(u16, &[u8]); 1] = [(2, &[10, 73, 1, 2])];
+    let add_addr = || ask(RTM_NEWADDR, &on, &addr4);
+    let del_addr = || ask(RTM_DELADDR, &on, &addr4);
+    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+    let mut on = on;
+    on[..2].copy_from_slice(&[10, 64]);
+    let ip6 = [0x20, 1, 0xd, 0xb8, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let addr6: [(u16, &[u8]); 1] = [(2, &ip6)];
+    let add_addr = || ask(RTM_NEWADDR, &on, &addr6);
+    let del_addr = || ask(RTM_DELADDR, &on, &addr6);
+    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+
+    // `struct rtmsg` for the main table, on the link; RTA_DST and RTA_OIF.
+    let up = {
+        let mut up = [0u8; 16];
+        up[4..8].copy_from_slice(&ifindex);
+        up[8] = 1;
+        up[12] = 1;
+        up
+    };
+    check(ask(RTM_SETLINK, &up, &[]) == 0, "the device is not up")?;
+    let route = |family: u8, len: u8| [family, len, 0, 0, 254, 4, 253, 1, 0, 0, 0, 0];
+    let to4: [(u16, &[u8]); 2] = [(1, &[10, 74, 0, 0]), (4, &ifindex)];
+    let add_route = || ask(RTM_NEWROUTE, &route(2, 16), &to4);
+    let del_route = || ask(RTM_DELROUTE, &route(2, 16), &to4);
+    charged_while_kept(add_route, del_route, ENOBUFS)?;
+    let net6 = [0x20, 1, 0xd, 0xb8, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let to6: [(u16, &[u8]); 2] = [(1, &net6), (4, &ifindex)];
+    let add_route = || ask(RTM_NEWROUTE, &route(10, 64), &to6);
+    let del_route = || ask(RTM_DELROUTE, &route(10, 64), &to6);
+    charged_while_kept(add_route, del_route, ENOMEM)?;
+
+    // What is left goes with the namespace.
+    check(
+        add_route() == 0 && add_rule() == 0,
+        "could not make the objects again",
+    )?;
+    check(del_link() == 0, "could not take the device away")?;
+    drop(namespace);
+    check(
+        current()? == before,
+        "a namespace that ended is still charged",
+    )
+}
+
+/// `GFP_KERNEL_ACCOUNT` and `SLAB_ACCOUNT`: a network namespace and the devices,
+/// addresses, routes and rules in it are charged to the cgroup of the task that
+/// makes them for as long as they are there, and refused with Linux's errno when
+/// it has no memory.
+#[cfg(feature = "container")]
+fn smoke_network_configuration_is_charged_to_its_makers_cgroup() -> TestResult {
+    in_test_group(network_objects)
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_network_configuration_is_charged_to_its_makers_cgroup
+);
+
+fn socket_objects() -> Result<(), &'static str> {
+    let before = current()?;
+    let open = |domain: u16| {
+        as_member(|| {
+            let args = a2(u64::from(domain), u64::from(SOCK_DGRAM), 0);
+            call(Syscall::Socket.raw(), args)
+        })
+        .ok_or("no answer to socket")
+    };
+    for (domain, refused) in [(AF_UNIX, -12), (AF_INET, -105)] {
+        let fd = open(domain)?;
+        let held = current()?;
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        check(
+            fd >= 0 && held >= before + size_of::<SocketFile>(),
+            "an open socket is not charged",
+        )?;
+        check(current()? == before, "a closed socket stayed charged")?;
+        write_file(MAX, b"0")?;
+        let answer = open(domain)?;
+        write_file(MAX, b"max")?;
+        check(answer == refused, "a socket past memory.max was made")?;
+    }
+    Ok(())
+}
+
+/// `SLAB_ACCOUNT` of the socket slabs: a socket is charged to the cgroup of the
+/// task that opens it until it is closed.
+fn smoke_sockets_are_charged_to_their_openers_cgroup() -> TestResult {
+    in_test_group(socket_objects)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_sockets_are_charged_to_their_openers_cgroup
 );
 
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
