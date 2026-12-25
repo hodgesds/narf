@@ -382,7 +382,10 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         child_spec.affinity.allowed = allowed;
     }
     trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
-    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork) {
+    // The CPUs of the parent's cpuset, which the child will be in as well.
+    let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
+        .unwrap_or(child_spec.affinity.allowed);
+    if let Some(cpu) = fork_cpu(place, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let pending_child = match child_state {
