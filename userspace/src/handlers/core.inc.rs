@@ -18528,7 +18528,7 @@ pub(crate) fn cgroup_post_fork(
     child_tgid: u64,
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
-    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
+    narf_filesystem::cgroupfs::post_fork(child_tid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
     }
