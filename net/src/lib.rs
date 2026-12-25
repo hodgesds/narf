@@ -69,6 +69,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     netlink_route::link_ops::remove_namespace(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
+    local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
@@ -129,6 +130,9 @@ pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;
 pub(crate) mod l2_fdb;
+pub mod local_ports;
+#[cfg(any(test, feature = "kernel-test"))]
+mod local_ports_tests;
 pub mod macsec;
 pub mod macvlan;
 #[cfg(any(test, feature = "kernel-test"))]

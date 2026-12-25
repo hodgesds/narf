@@ -7,7 +7,8 @@
 use alloc::string::String;
 
 use super::{
-    ask_soon, find_in, redirected, Flow6, Group, NextHop, Route, PREF_MEDIUM, ROUTES, RTPROT_KERNEL,
+    ask_soon, find_in, redirected, Flow6, Group, NextHop, Oif, Route, PREF_MEDIUM, ROUTES,
+    RTPROT_KERNEL,
 };
 use crate::ipv6::addrs::{self, LOOPBACK};
 use crate::netlink_route::{RTN_LOCAL, RTN_MULTICAST};
@@ -53,7 +54,7 @@ pub(crate) fn taken_in(
     let found = {
         let tables = ROUTES.of(net_ns_id);
         let mut tables = tables.lock();
-        match tables.lookup(dst, oif, flow, &mut ask) {
+        match tables.lookup(dst, Oif::first(oif), flow, &mut ask) {
             Some(Ok((id, node, at))) => {
                 let held = tables.table(id).map(|table| table.items(node));
                 held.map(|held| (Group::around(id, held, at), held[at].route.clone()))

@@ -332,12 +332,12 @@ impl Tables {
 
     /// `fib6_rule_lookup`: the place of the route to `dst` in the first table,
     /// in the order of the rules, that has one, or the errno of the rule that
-    /// refuses the packets. With `oif`, a route out of another device is taken
-    /// only if none of these tables has one out of that.
+    /// refuses the packets. With [`Oif::First`], a route out of another device is
+    /// taken only if none of these tables has one out of that.
     fn lookup(
         &mut self,
         dst: &[u8; 16],
-        oif: Option<&str>,
+        oif: Oif<'_>,
         flow: &Flow6<'_>,
         ask: &mut bool,
     ) -> Option<Result<Place, i32>> {
@@ -348,7 +348,7 @@ impl Tables {
         } = self;
         let mut elsewhere: Option<Result<Place, i32>> = None;
         let found = rules.lookup(
-            || flow.for_rules(dst, oif),
+            || flow.for_rules(dst, oif.name()),
             |id, rule| {
                 let table = if id == TABLE_MAIN {
                     &mut *main
@@ -364,7 +364,7 @@ impl Tables {
                     }
                     None => Ok((id, node, at)),
                 };
-                if oif.is_some_and(|oif| found.route.iface != oif) {
+                if matches!(oif, Oif::First(name) if found.route.iface != name) {
                     elsewhere.get_or_insert(answer);
                     return None;
                 }
@@ -850,6 +850,57 @@ pub fn lookup(dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
     lookup_in(0, dst, scope_iface)
 }
 
+/// What an output device (`flowi6_oif`) means to a lookup.
+#[derive(Clone, Copy)]
+enum Oif<'a> {
+    /// None was given.
+    Any,
+    /// Of the routes that are equally good, one out of this device
+    /// (`rt6_score_route`).
+    Prefer(&'a str),
+    /// A route out of this device, also a less specific one, before the others.
+    First(&'a str),
+    /// No route out of another device counts (`RT6_LOOKUP_F_IFACE`).
+    Only(&'a str),
+}
+
+impl<'a> Oif<'a> {
+    fn first(name: Option<&'a str>) -> Self {
+        name.map_or(Self::Any, Self::First)
+    }
+
+    /// `flowi6_oif`.
+    fn name(self) -> Option<&'a str> {
+        match self {
+            Self::Any => None,
+            Self::Prefer(name) | Self::First(name) | Self::Only(name) => Some(name),
+        }
+    }
+}
+
+/// [`find_in`] for a socket bound to the device `oif`: the most specific route
+/// out of that device (`ip6_route_output_flags` with `sk_bound_dev_if`).
+/// Without one, `dst` is not reachable.
+pub(crate) fn find_on_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: &str,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::Only(oif), flow)
+}
+
+/// [`find_in`] for an answer that no socket sends (`tcp_v6_send_response`):
+/// `oif` decides between routes that are equally good.
+pub(crate) fn find_preferring_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: &str,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::Prefer(oif), flow)
+}
+
 /// [`lookup`] in a namespace, for packets of which only the destination is
 /// known: where several routes share them, all go one way.
 pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
@@ -877,18 +928,28 @@ pub fn find_in(
     scope_iface: Option<&str>,
     flow: &Flow6<'_>,
 ) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::first(scope_iface), flow)
+}
+
+/// The next hop of the route to `dst`, or where a redirect moved it.
+fn first_hop(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
     // Link-local — always direct, scope required.
     if super::addrs::scope_of(dst) == AddrScope::LinkLocal {
-        let direct = scope_iface.map(|iface| NextHop::Direct(String::from(iface)));
+        let direct = oif.name().map(|iface| NextHop::Direct(String::from(iface)));
         return direct.ok_or(None);
     }
     // Multicast — always direct on whatever iface the caller named.
     if dst[0] == 0xFF {
-        if let Some(iface) = scope_iface {
+        if let Some(iface) = oif.name() {
             return Ok(NextHop::Direct(String::from(iface)));
         }
         // That of the route to the group, else of some route.
-        return match table_lookup(net_ns_id, dst, None, flow) {
+        return match table_lookup(net_ns_id, dst, Oif::Any, flow) {
             Ok((iface, _)) => Ok(NextHop::Direct(iface)),
             Err(None) => {
                 let routes = ROUTES.of(net_ns_id);
@@ -901,7 +962,7 @@ pub fn find_in(
             Err(refused) => Err(refused),
         };
     }
-    let (iface, gateway) = table_lookup(net_ns_id, dst, scope_iface, flow)?;
+    let (iface, gateway) = table_lookup(net_ns_id, dst, oif, flow)?;
     let Some(router) = gateway else {
         return Ok(NextHop::Direct(iface));
     };
@@ -923,7 +984,7 @@ pub fn find_in(
 fn table_lookup(
     net_ns_id: u64,
     dst: &[u8; 16],
-    oif: Option<&str>,
+    oif: Oif<'_>,
     flow: &Flow6<'_>,
 ) -> Result<(String, Option<[u8; 16]>), NoRoute> {
     let mut ask = false;
@@ -947,41 +1008,43 @@ fn table_lookup(
     found
 }
 
-/// `ip6_pol_route`: the place in one table of the route to `dst`. Where the flow
-/// would leave by another device than `oif`, it takes the route out of `oif` if
-/// there is one (`rt6_device_match`).
+/// `ip6_pol_route`: the place in one table of the route that the packets of
+/// `flow` take to `dst` (`fib6_table_lookup`, `fib6_select_path`). One of several
+/// that share the packets is picked out of any device but with [`Oif::Only`].
 fn pol_route(
     g: &mut Fib6,
     dst: &[u8; 16],
-    oif: Option<&str>,
+    oif: Oif<'_>,
     flow: &Flow6<'_>,
     ask: &mut bool,
 ) -> Option<(At, usize)> {
-    let (node, at) = choose(g, dst, None, ask)?;
+    let best = match oif {
+        Oif::First(_) => Oif::Any,
+        oif => oif,
+    };
+    let (node, at) = choose(g, dst, best, ask)?;
     let held = g.items(node);
-    let at = if held.len() > 1 {
+    let picked = if held.len() > 1 {
         let hash = flow.multipath_hash(dst);
         let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
         change::select_path(held, at, hash, answering)
     } else {
         at
     };
-    if oif.is_some_and(|oif| held[at].route.iface != oif) {
-        return choose(g, dst, oif, ask).or(Some((node, at)));
+    let leaves_by = |name: &str| held[picked].route.iface == name;
+    match oif {
+        Oif::Only(name) if !leaves_by(name) => Some((node, at)),
+        Oif::First(name) if !leaves_by(name) => {
+            choose(g, dst, Oif::Only(name), ask).or(Some((node, picked)))
+        }
+        _ => Some((node, picked)),
     }
-    Some((node, at))
 }
 
 /// The place of the route to `dst`: one through a router that does not answer
 /// only if there is no other, not even a less specific one. A router
 /// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
-/// With `oif`, only routes out of that device count.
-fn choose(
-    routes: &mut Fib6,
-    dst: &[u8; 16],
-    oif: Option<&str>,
-    ask: &mut bool,
-) -> Option<(At, usize)> {
+fn choose(routes: &mut Fib6, dst: &[u8; 16], oif: Oif<'_>, ask: &mut bool) -> Option<(At, usize)> {
     let now = monotonic_ns();
     let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
         select_up(routes, dst, oif, now, Some(ask))
@@ -996,7 +1059,7 @@ fn choose(
 fn select_up(
     routes: &mut Fib6,
     dst: &[u8; 16],
-    oif: Option<&str>,
+    oif: Oif<'_>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<(At, usize)> {
@@ -1012,11 +1075,12 @@ fn select_up(
 
 /// `find_rr_leaf` for the routes of one prefix: of those with the lowest
 /// metric, else of all others, the first of the highest preference that has
-/// not expired. With `ask`, one whose router is silent does not count, and
-/// `ask` is set if that router is to be asked again (`rt6_probe`).
+/// not expired, one out of the device that `oif` prefers before others. With
+/// `ask`, one whose router is silent does not count, and `ask` is set if that
+/// router is to be asked again (`rt6_probe`).
 fn find_rr_leaf(
     routes: &mut [NamespacedRoute],
-    oif: Option<&str>,
+    oif: Oif<'_>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<usize> {
@@ -1027,7 +1091,7 @@ fn find_rr_leaf(
         let mut best: Option<(usize, u8)> = None;
         for at in range {
             let r = &mut routes[at];
-            if r.unusable() || oif.is_some_and(|o| r.route.iface != o) {
+            if r.unusable() || matches!(oif, Oif::Only(name) if r.route.iface != name) {
                 continue;
             }
             // `fib6_check_expired`.
@@ -1043,7 +1107,8 @@ fn find_rr_leaf(
                 continue;
             }
             // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
-            let score = r.route.pref ^ 2;
+            let preferred = matches!(oif, Oif::Prefer(name) if r.route.iface == name);
+            let score = ((r.route.pref ^ 2) << 1) | u8::from(preferred);
             if best.is_none_or(|(_, highest)| score > highest) {
                 best = Some((at, score));
             }
@@ -1237,7 +1302,7 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(u32, Route, Option<u32>)> {
         }
     }
     for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
-        let place = routes.lookup(&dst, None, &Flow6::default(), &mut false);
+        let place = routes.lookup(&dst, Oif::Any, &Flow6::default(), &mut false);
         let Some(Ok((id, node, at))) = place else {
             continue;
         };
@@ -1377,7 +1442,7 @@ mod silent_router_tests {
             (SINCE + ROUTER_PROBE_NS + 1, false),
         ] {
             let mut ask = false;
-            let found = find_rr_leaf(&mut routes, None, now, Some(&mut ask));
+            let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
             if found.is_some() {
                 return TestResult::Fail("a silent router counted as one that answers");
             }
@@ -1385,7 +1450,7 @@ mod silent_router_tests {
                 return TestResult::Fail("a silent router is not asked again once a minute");
             }
         }
-        if find_rr_leaf(&mut routes, None, SINCE, None) != Some(0) {
+        if find_rr_leaf(&mut routes, Oif::Any, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");
         }
         TestResult::Pass
