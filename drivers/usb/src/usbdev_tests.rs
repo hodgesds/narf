@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::usbdev::{
     self, alloc_devnum, devpath, free_devnum, interfaces_of, Interface, Owner, UsbDevSpec,
 };
-use crate::xhci::PortSpeed;
+use crate::xhci::{PortSpeed, Topology};
 
 /// A configuration descriptor: header, then `(number, alt, class,
 /// subclass, protocol, endpoints)` interface descriptors, each followed
@@ -66,10 +66,16 @@ kernel_test_in!(
 
 fn smoke_usbdev_devpath_from_route() -> TestResult {
     let cases = [
-        (1u8, 0u32, "1"),
+        (1u8, 0u64, "1"),
         (2, 0x3, "2.3"),
         (2, 0x13, "2.3.1"),
         (4, 0x0f2, "4.2.15"),
+        // A route string says 15 for port 20 as well.
+        (
+            4,
+            Topology::for_downstream(0x2, 1, 20).route_string,
+            "4.2.20",
+        ),
     ];
     for (rh, route, want) in cases {
         if devpath(rh, route) != want {

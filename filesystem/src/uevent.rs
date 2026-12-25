@@ -115,6 +115,15 @@ pub struct UeventEnv {
     pub extras: Vec<(String, String)>,
 }
 
+/// A string that a device, its firmware or user space supplied, as the value of
+/// a variable in the text of a `uevent` attribute. An event takes its variables
+/// from the lines of that text, so the value is one line; like any string of an
+/// event it ends at its first NUL.
+pub fn uevent_value(value: &str) -> String {
+    let end = value.find('\0').unwrap_or(value.len());
+    value[..end].replace('\n', " ")
+}
+
 impl UeventEnv {
     /// Render to newline-separated `KEY=value` text, `\n\n` terminated.
     /// Format mirrors Linux `lib/kobject_uevent.c:uevent_net_broadcast_untagged`
@@ -143,14 +152,19 @@ impl UeventEnv {
         let action = self.action.as_str();
         let mut buf: Vec<u8> = Vec::new();
         // Header: "action@devpath\0"
+        // These are C strings on Linux: each ends at its first NUL, and a
+        // record holds one variable.
+        let c_str = |s: &str, buf: &mut Vec<u8>| {
+            buf.extend(s.bytes().take_while(|b| *b != 0));
+        };
         buf.extend_from_slice(action.as_bytes());
         buf.push(b'@');
-        buf.extend_from_slice(self.devpath.as_bytes());
+        c_str(&self.devpath, &mut buf);
         buf.push(0);
         let kv = |k: &str, v: &str, buf: &mut Vec<u8>| {
-            buf.extend_from_slice(k.as_bytes());
+            c_str(k, buf);
             buf.push(b'=');
-            buf.extend_from_slice(v.as_bytes());
+            c_str(v, buf);
             buf.push(0);
         };
         kv("ACTION", action, &mut buf);

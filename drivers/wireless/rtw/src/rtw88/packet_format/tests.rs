@@ -165,3 +165,50 @@ kernel_test_in!(
     "drivers/wireless/rtw88/packet",
     smoke_rtw8822ce_packet_metadata_extent_and_profile_refusals
 );
+
+/// The Null frame of a connection poll: sent for its CCX report at the lowest
+/// rate, on the VO ring where that is open, and in no other form.
+fn smoke_rtw8822ce_connection_poll_null_frame_descriptor() -> TestResult {
+    const AP: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    let wmm = DataProfile {
+        qos: true,
+        ..DataProfile::LEGACY
+    };
+    let voice = DataProfile { acs: ACS_VO, ..wmm };
+    for (qos, profile, queue, qsel) in [
+        (false, DataProfile::LEGACY, Queue::Data, 0),
+        (true, wmm, Queue::Data, 0),
+        (true, voice, Queue::Voice, 7),
+    ] {
+        let frame = narf_wireless::conn_monitor::null_frame(OWN, AP, qos);
+        let Ok((actual, ring)) = transmit_profile(&frame, OWN, 0, Some(4), profile) else {
+            return TestResult::Fail("a Null frame was refused");
+        };
+        if ring != queue || (word(&actual, 4) >> 8) & 31 != qsel {
+            return TestResult::Fail("Null frame ring or QSEL");
+        }
+        if word(&actual, 8) & (1 << 19) == 0 || word(&actual, 24) & 0xff != 4 {
+            return TestResult::Fail("a Null frame without a CCX request says nothing");
+        }
+        if word(&actual, 12) != 1 << 8 | 1 << 10 || word(&actual, 16) != 0 {
+            return TestResult::Fail("Null frame not at the lowest rate");
+        }
+        if transmit_profile(&frame, OWN, 0, None, profile).is_ok() {
+            return TestResult::Fail("a Null frame went out without a report");
+        }
+        let mut asleep = frame.clone();
+        asleep[1] |= 0x10;
+        if transmit_profile(&asleep, OWN, 0, Some(4), profile).is_ok() {
+            return TestResult::Fail("a power-management Null frame was admitted");
+        }
+    }
+    let qos = narf_wireless::conn_monitor::null_frame(OWN, AP, true);
+    if transmit_profile(&qos, OWN, 0, Some(4), DataProfile::LEGACY).is_ok() {
+        return TestResult::Fail("a QoS Null frame was admitted without WMM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/packet",
+    smoke_rtw8822ce_connection_poll_null_frame_descriptor
+);
