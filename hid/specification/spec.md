@@ -105,6 +105,15 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   with a maximum read as unsigned unless the minimum is negative; the older
   `usages`, `usage_min` / `usage_max` and signed maxima stay as they were
   for the decoders written against them.
+- `quirks` (Linux `hid-quirks.c`): `ignored(id, details)` is `hid_ignore`,
+  asked before a device is started; `lookup(id, version)` is
+  `hid_lookup_quirk`, the `HID_QUIRK_*` flags (`quirks::NOGET`,
+  `MULTI_INPUT`, ...) of a device by bus, vendor and product.
+  `set_dynamic` holds up to `MAX_BOOT_QUIRKS` devices from
+  `usbhid.quirks`, which come before the table, and
+  `set_ignore_special_drivers` is `hid.ignore_special_drivers`.
+  `takes_special_driver(id)` is whether a device may get what one maker's
+  driver does.
 - `group::scan_group(descriptor, vendor, product) -> HidGroup` —
   Linux `hid_scan_report()` as a pure function
   (`drivers/hid/hid-core.c:934-998`, v7.4-rc5): assigns Generic /

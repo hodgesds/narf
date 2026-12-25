@@ -95,6 +95,7 @@ pub mod group;
 pub mod keyboard;
 pub mod pen;
 pub mod ptp;
+pub mod quirks;
 pub mod report;
 pub mod sensor;
 pub mod touchscreen;
