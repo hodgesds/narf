@@ -111,7 +111,6 @@ fn fixture() -> (Pool, Engine<Fake>) {
         consumed: [0; 2],
         host_interrupts: false,
         overflows: 0,
-        streak: 0,
     };
     (pool, e)
 }
@@ -234,38 +233,26 @@ kernel_test_in!(
 );
 
 fn ih_phoenix_overflow_invalid_pointer_and_lost_ownership_fail_closed() -> TestResult {
-    for case in 0..6 {
+    for case in 0..4 {
         let (_pool, mut e) = fixture();
         e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
         push(&mut e, 0, 1);
         let error = match case {
             0 => {
-                // Overflow at the streak bound is a storm, not a recovery.
-                e.streak = OVERFLOW_STREAK;
-                e.io.regs.insert(OSS + 0x84 * 4, 33);
-                Error::Overflow(0)
-            }
-            1 => {
                 e.io.regs.insert(OSS + 0x90 * 4, 1);
                 Error::Overflow(1)
             }
-            2 => {
+            1 => {
                 e.io.regs.insert(OSS + 0x84 * 4, 4);
                 Error::Protocol
             }
-            3 => {
+            2 => {
                 e.io.regs.insert(OSS + 0x90 * 4, 16384);
                 Error::Protocol
             }
-            4 => {
+            _ => {
                 e.io.regs.insert(OSS + 0x83 * 4, 32);
                 Error::Protocol
-            }
-            _ => {
-                // The clear does not take: still overflowing after the pulse.
-                e.io.sticky = true;
-                e.io.regs.insert(OSS + 0x84 * 4, 33);
-                Error::Overflow(0)
             }
         };
         assert_eq!(e.drain().unwrap_err(), error);
@@ -277,12 +264,37 @@ fn ih_phoenix_overflow_invalid_pointer_and_lost_ownership_fail_closed() -> TestR
         let writes = e.io.writes.len();
         assert_eq!(e.drain().unwrap_err(), Error::Busy);
         assert_eq!(e.io.writes.len(), writes);
+        // The reset that brings a failed ring back starts by disabling it.
+        assert_eq!(e.disable(), Ok(()));
+        assert_eq!(e.state, State::Prepared);
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/ih-phoenix",
     ih_phoenix_overflow_invalid_pointer_and_lost_ownership_fail_closed
+);
+
+/// `ih_v6_0_get_wptr` recovers every overflow: one whose clear does not take
+/// is recovered again by the next drain and never ends the ring.
+fn ih_phoenix_overflow_that_does_not_clear_keeps_the_ring() -> TestResult {
+    let (_pool, mut e) = fixture();
+    e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
+    push(&mut e, 0, 1);
+    e.io.sticky = true;
+    e.io.regs.insert(OSS + 0x84 * 4, 33);
+    for round in 1..=20 {
+        assert!(e.drain().unwrap().lost);
+        assert_eq!((e.state, e.overflows), (State::Ready, round));
+    }
+    e.io.sticky = false;
+    assert!(e.drain().unwrap().lost);
+    assert!(!e.drain().unwrap().lost);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-phoenix",
+    ih_phoenix_overflow_that_does_not_clear_keeps_the_ring
 );
 
 fn ih_phoenix_ring0_overflow_resumes_after_wptr_like_linux_and_reports_loss() -> TestResult {
@@ -315,11 +327,10 @@ fn ih_phoenix_ring0_overflow_resumes_after_wptr_like_linux_and_reports_loss() ->
     assert_eq!(events[16].ih_ring, 1);
     assert_eq!(e.rptr, [128 + 16 * 32, 32]);
     assert_eq!(e.io.regs[&(OSS + 0x83 * 4)], 128 + 16 * 32);
-    assert_eq!((e.overflows, e.streak), (1, 1));
-    // The backlog drains normally; a clean drain ends the streak.
+    assert_eq!(e.overflows, 1);
+    // The backlog drains normally.
     let next = e.drain().unwrap();
     assert!(!next.lost && next.pending);
-    assert_eq!(e.streak, 0);
     assert_eq!(e.state, State::Ready);
     TestResult::Pass
 }
@@ -328,29 +339,29 @@ kernel_test_in!(
     ih_phoenix_ring0_overflow_resumes_after_wptr_like_linux_and_reports_loss
 );
 
-fn ih_phoenix_overflow_racing_the_copy_discards_the_batch_then_storms_fail_closed() -> TestResult {
+fn ih_phoenix_overflow_racing_the_copy_discards_every_such_batch() -> TestResult {
     let (_pool, mut e) = fixture();
     e.initialize(0x8_0000_0000..0xc_0000_0000).unwrap();
     push(&mut e, 0, 1);
     push(&mut e, 1, 2);
     e.io.overflow_on_copy = true;
-    for round in 1..=OVERFLOW_STREAK {
+    for round in 1..=20 {
         let batch = e.drain().unwrap();
         // Possibly torn vectors are never handed out; ring1 stays unread.
         assert!(batch.lost && batch.pending && batch.is_empty());
         assert_eq!(e.consumed, [0, 0]);
         assert_eq!(e.rptr[1], 0);
         assert_eq!(e.io.regs[&(OSS + 0x8f * 4)], 0);
-        assert_eq!((e.overflows, e.streak), (u64::from(round), round));
+        assert_eq!((e.state, e.overflows), (State::Ready, round));
     }
-    assert_eq!(e.drain().unwrap_err(), Error::Overflow(0));
-    assert_eq!(e.state, State::Failed(Error::Overflow(0)));
-    assert_eq!(e.io.regs[&(OSS + 0x80 * 4)] & 0x20001, 0);
+    // The ring serves again once the writer no longer laps the copy.
+    e.io.overflow_on_copy = false;
+    assert!(!e.drain().unwrap().is_empty());
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/ih-phoenix",
-    ih_phoenix_overflow_racing_the_copy_discards_the_batch_then_storms_fail_closed
+    ih_phoenix_overflow_racing_the_copy_discards_every_such_batch
 );
 
 fn ih_phoenix_refuses_inherited_hardware_before_any_write() -> TestResult {

@@ -1697,11 +1697,11 @@ file whatever position the call names (`generic_write_checks`): `pwrite64`,
 `pwritev*` and an `io_submit` write too; `sendfile`, `splice` and
 `copy_file_range` refuse such a descriptor. `RWF_APPEND` and `RWF_NOAPPEND` of
 `pwritev2` say the same, or the opposite, for one write; the latter is `EPERM` on
-an append-only file opened with `O_APPEND`. No write changes an immutable file
-(`EPERM`), on any filesystem, also through a descriptor from before the flag; Linux
-refuses that one on ext4 and F2FS and lets it write on tmpfs and Btrfs. An append-only file is opened for writing with `O_APPEND` alone, keeps
-its length and cannot be mapped shared through a descriptor open for writing
-(`EACCES`); as on Linux, a descriptor from before the flag goes on writing.
+an append-only file opened with `O_APPEND`. An append-only file is opened for
+writing with `O_APPEND` alone, keeps its length and cannot be mapped shared through
+a descriptor open for writing (`EACCES`). A descriptor from before the append-only
+or the immutable flag goes on writing, except where the filesystem refuses that for
+an immutable file, as ext4 does (`EPERM`).
 
 Before the contents of a regular file change, by any write, `fallocate`,
 `truncate`, `ftruncate` or `O_TRUNC`, it loses `security.capability`, whoever the
@@ -2030,7 +2030,8 @@ the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
 a creator's included and 0 for one it does not own, which `move_pages(2)`
-compares with the mappings it found. It also
+compares with the mappings it found. `frame_position` is the page's place in an
+interleave cycle, the handle plus its index in the segment. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry. Every
@@ -2859,10 +2860,38 @@ cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
-is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
-`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
+another node. What is wrong with one page is its status (`-EFAULT` without a
+mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+`MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
+failure of the call. A node without memory ends it with `ENODEV`, one outside
+`cpuset.mems` with `EACCES`, and a page that found no memory there with the
+number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
+between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
+covers private anonymous pages, pages read back from swap, copy-on-write
+copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
+and shared anonymous and tmpfs pages (the mapping's policy, else the task's),
+and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
+`MAP_POPULATE` pages by the task's policy, since a new mapping has none, unless
+the mapped tmpfs file has one of its own. When every node a binding or
+`cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
+nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
+wait for it and try again, up to 16 times. A copy-on-write break waits for one
+cycle, then takes a page from any node, where Linux would run its OOM killer. A range
+policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
+(`shmem_set_policy`): every process that maps the file follows it, reads it
+with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
+file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
+a file with 65536 ranges of different policies, the mappings before it bound.
+A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
+System V segment are made in `shmget`, by the creator's policy and cpuset, where
+Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+An interleaved segment starts its cycle at its own number, as tmpfs files do.
+`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
+after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the
+others go on without the page.
+`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
 entering the corresponding IRQ-safe global maps. Each writer raises its gate
@@ -2870,7 +2899,15 @@ before table publication and the gates are never lowered, so this optimization
 can add conservative slow-path lookups but can never hide live policy state.
 `get_mempolicy(2)` rejects unknown/conflicting flags, undersized nodemask
 buffers, and addresses supplied without `MPOL_F_ADDR`; address+node
-queries fault in valid lazy pages and report their actual SRAT node.
+queries fault in valid lazy pages and report their actual SRAT node. An
+address without a policy of its own answers `MPOL_DEFAULT`, not the task's
+policy. The mask it writes is the user's own under the static and relative
+flags, else the nodes in use; words past the kernel's are cleared
+and a failed copy is `EFAULT`.
+A node mask is read as Linux `get_nodes` does: `maxnode` is one more than its
+bits, it may be up to a page long if every id the kernel does not have
+(`MAX_NUMNODES`, 16) is clear, and an id without memory is left out of the
+policy rather than refused.
 `MPOL_F_STATIC_NODES` preserves physical node identities across cpuset
 changes; `MPOL_F_RELATIVE_NODES` maps user-mask ordinals into the current
 `cpuset.mems.effective` set and folds oversized ordinals as Linux does.
@@ -2879,20 +2916,25 @@ nearest member of its preferred set by SLIT distance and falls back only
 after preferred nodes are exhausted.
 `MPOL_WEIGHTED_INTERLEAVE` distributes new base-page and hardware-huge-page
 allocations according to the global per-node weights, while still intersecting
-the policy mask with `cpuset.mems`. Weights are configured through Linux's
+the policy mask with `cpuset.mems`. Both interleave modes only name the node to
+try first: when it is full, the page comes from the nearest node of the cpuset,
+in the policy's mask or not (`policy_nodemask` gives them no mask). Weights are configured through Linux's
 `/sys/kernel/mm/mempolicy/weighted_interleave/nodeN` ABI.
 Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
 `auto` attribute. A manual node-weight write disables automatic mode.
 A page fault under ordinary or weighted interleave takes its position in the
-placement cycle from the faulting address (its page number), as Linux does
-for a mapping: neither the order of the faults nor a fault that finds its
-page already there changes the pattern, and a page read ahead from swap
-takes the position of its own address. Hugetlb mappings, which are filled at
-`mmap` time, use a task-owned sequence position instead (Linux takes the
-address there too); it survives CPU migration and is reclaimed with the
-task. CPU-local allocator state does not determine a process's placement
-cycle.
+placement cycle from the page's place in its mapping, as Linux
+`get_vma_policy` does: the page number for private anonymous memory, the page
+offset in the file for a file mapping (moved on by the inode number for
+tmpfs), so every mapping of a file agrees. Neither the order of the faults
+nor a fault that finds its page already there changes the pattern, and a page
+read ahead from swap takes the position of its own address. A hugetlb mapping
+takes each huge page's index in the mapped file, from the offset given to
+`mmap` on (`huge_node`), and a part cut off keeps its pages' places. The task-owned
+sequence position (`il_prev`), which survives CPU migration and is reclaimed
+with the task, is for pages without a mapping. CPU-local allocator state does
+not determine a process's placement cycle.
 `MPOL_F_NUMA_BALANCING` is accepted only with `MPOL_BIND` or
 `MPOL_PREFERRED_MANY`. A bounded periodic scan protects one eligible base page
 per task every 256 running timer ticks. Its next access restores the mapping
@@ -2900,15 +2942,24 @@ and, when the accessing CPU's node is inside the effective policy/cpuset mask,
 migrates the private page there. Shared, locked, lazy, and policy-ineligible
 pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
-range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
-`MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+range: an interleaved page goes to the node its place in the mapping names,
+by weight under weighted interleave, any other to the policy's nearest node,
+and the rest of the binding, or of the cpuset for any other mode, is the
+fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
+outside the mask as `EIO`; without a MOVE flag one page outside it is enough,
+and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; with it a
+System V page that other processes map moves too, for all of them, where
+`MPOL_MF_MOVE` only moves one with a single mapping. LINUX-GAP: the pages of
+tmpfs, memfd and shared anonymous memory do not move, and count for
+`MPOL_MF_STRICT`.
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
 policy of what they unmap; every new mapping (`mmap`, including a
 replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
-the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
+gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
 child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
@@ -2917,9 +2968,9 @@ the new one unchanged, which matters for a mapping that refuses splits:
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`. Whatever its flags, `mbind` of a range with a
+hole is `EFAULT` and binds nothing; a return to `MPOL_DEFAULT` only needs one
+mapping in the range (`queue_pages_test_walk`).
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
@@ -3081,6 +3132,12 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
+and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
+under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
+`MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
+mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
+the files in it.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -3370,10 +3427,30 @@ new event's records to the ring of the event `group_fd` names, as
 event's group; `group_fd` must still be a perf event (`EBADF`).
 `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
 checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
-cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
-id of the task's cgroup. A kernel built without the `cgroup` feature answers
-as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
-inherit as its leader does (`EINVAL`).
+cgroup directory (`EBADF` if it is none, `ENOENT` once the cgroup is removed),
+and `PERF_SAMPLE_CGROUP` samples the id of the task's cgroup. A kernel built
+without the `cgroup` feature answers as Linux without `CONFIG_CGROUP_PERF`: both
+are `EINVAL`. A member that names a cgroup must name its leader's (`EINVAL`);
+one that is an event of the CPU joins the group of a cgroup event and counts
+with it, though its `time_enabled` is that of the CPU and goes on while no task of
+the cgroup runs (`perf_event_time`). A member must inherit as its leader does
+(`EINVAL`).
+
+An event of the root cgroup is an event of its CPU: every task and the idle task
+are in the root. An event of another cgroup is on while a task of that cgroup or
+of one below it runs on the event's CPU. The task-switch hook switches it, and
+so does the CPU's mux timer, at once, when a running task is moved to another
+cgroup (`perf_cgroup_attach`) and when the event is enabled from another CPU.
+
+The overflow handler takes no lock for the cgroup id. Each task holds a copy of
+the id of its cgroup (`Task::cgroup_id`), which every move of the task renews,
+and the handler reads that of the task its CPU executes. For a kernel task, or
+between two tasks, it leaves the id open and the drain looks it up; a kernel
+task is in the root. `attr.cgroup` asks for a `PERF_RECORD_CGROUP` with the id
+and the path of each cgroup as it is made (`perf_event_cgroup`), on the events of
+the CPU that makes it and on those of the task. `name_to_handle_at` on a cgroup
+directory gives the same id in an 8-byte handle, by which perf finds the cgroups
+that exist already.
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
 check on the attr alone (size, reserved words, `sample_type` past
@@ -3413,18 +3490,22 @@ same scheduled time. Hardware `exclude_kernel` and
 `exclude_user` selectors program x86 USR/OS or aarch64 PMCCFILTR/PMEVTYPER
 P/U exclusions on allocation and preserve them across overflow rearming.
 Software CPU/task-clock sampling uses pinned hard hrtimers independently of
-PMU overflow support. Frequency requests convert once to nanoseconds
-(`1_000_000_000 / Hz`, with Linux's 10 microsecond minimum timer interval).
+PMU overflow support. Frequency requests convert once, at open, to a period in
+nanoseconds (`1_000_000_000 / Hz`, `perf_swevent_init_hrtimer`). The timer goes
+on by that period or 10 microseconds, whichever is longer, while
+`PERF_SAMPLE_PERIOD` reports the period of the open as it was given. A start
+runs the timer for what was left of the interval at the last stop, or 10
+microseconds when the timer was late then (`perf_swevent_start_hrtimer`).
 Task timers stop off-CPU and retain each task's remaining interval across
 migration; inherited descendants have independent intervals. Per-CPU timers
 remain attached to the requested CPU. Timer callbacks capture the interrupted
 IP, privilege, CPU, registers and bounded resident user stack into the existing
 deferred sample queue; callbacks without an interrupted context never invent
-one. Privilege exclusions filter samples, while clock counts retain the
+one. Privilege exclusions and `exclude_idle` filter samples, while clock counts retain the
 scheduled-time semantics above. Disable and final close cancel timers before
-their stable storage is freed. `PERF_EVENT_IOC_PERIOD` updates a disabled
-software sampler (interpreting the value as Hz for frequency-mode events);
-updating a live sampler returns an error.
+their stable storage is freed. `PERF_EVENT_IOC_PERIOD` on a clock takes
+nanoseconds, also when the event was opened with a frequency, and works on a
+running one: its timer starts a whole interval of the new period at once.
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
 observable error state, for which `read(2)` returns EOF. Only a group leader
@@ -3576,7 +3657,8 @@ into a bounded 64-entry per-CPU ring without allocation or user faults
 (`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
 frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
 of each size per CPU, allocated by the first event that can need the size and
-kept). A sample for which no buffer is free is lost and counted. The locks
+kept). A sample for which no buffer is free is lost and counted. All of it is
+captured before the counters go on, where the PMU has a global control. The locks
 involved, those of the running address space, are only tried, in the clock and
 PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
 address alone and the stack copy is empty. A dedicated task is
@@ -3589,12 +3671,20 @@ references under the registry lock, then releases it before record encoding,
 readiness callbacks, refresh expiry or reference destruction. It emits
 `PERF_RECORD_SAMPLE`/`LOST`, advances `data_head` with release ordering, and wakes
 poll/epoll readers.
-If that IRQ ring is full, loss is aggregated by the event ID active on each
-overflowed physical counter, so later counter reuse cannot transfer loss to a
-different event.
-Task-scoped samples are admitted by task/inheritance ownership; system-wide
-samples are admitted by the pending slot's source CPU matching the event's
-owning CPU, without requiring a synthetic target task.
+If that IRQ ring is full, or no buffer is free, loss is aggregated by the event
+ID active on each overflowed physical counter, so later counter reuse cannot
+transfer loss to a different event; 256 events, and as many tracepoints, can lose records on one
+CPU between two drains and have each loss counted. Staged samples are written
+oldest first, to the event that took them even if it was disabled or its task
+has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
+of an event that is on, and the close of an event's descriptor have them in the
+ring before they return. An exiting thread's events leave its CPU first, then
+what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
+events' `POLLHUP` (`perf_event_exit_task_context`).
+A tracepoint record names no event. It is for each event of that tracepoint that
+was enabled when the record was made: a task's event if it tracks the task, a
+system-wide one if the record was made on its CPU, and a cgroup event if, on its
+CPU, the task was in its cgroup then or is in one below it.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.
@@ -3651,9 +3741,10 @@ that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
-Its argument adds real-overflow credits and enables the event; each hardware
-overflow or admitted timer sample consumes one credit, and consuming the last
-credit synchronously stops the event source and leaves `POLL_HUP` for the
+Its argument adds real-overflow credits (`event_limit`) and enables the event;
+each hardware overflow or admitted timer sample consumes one credit. The
+overflow that takes the last one stops the counter or timer at once, in the
+interrupt; the drain then disables the event and leaves `POLL_HUP` for the
 SIGIO of its O_ASYNC owners (`poll` does not report it, as in Linux). A later
 refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
@@ -3710,11 +3801,15 @@ private scheduler TaskIds remain internal to event matching and memory lookup.
 task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
 1 GiB hardware leaf size (or `0` when the IP is unmapped). The two weight
 union views are mutually exclusive.
-On x86_64, `PERF_EVENT_IOC_PERIOD` synchronously validates and installs a new
-nonzero hardware sampling period while the event is disabled. Updating a live
-or remotely active x86_64 event returns an error until a synchronous cross-CPU
-PMU control path exists; NARF does not defer the update and report false
-success.
+`PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
+disabled or running on whatever CPU, where a call on that CPU
+(`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle; a
+counter that the event leaves meanwhile keeps nothing of the old period. An
+event with a frequency takes a new frequency, up to
+`kernel.perf_event_max_sample_rate`; any other a new period. `EINVAL` is for an
+event that does not sample, 0, a frequency above the limit, a period with its
+top bit set, and one that the CPU's `limit_period` hook would lengthen; `EFAULT`
+for a bad pointer.
 On aarch64, fixed-period `PERF_COUNT_HW_CPU_CYCLES` sampling uses the
 architectural 64-bit cycle counter, a firmware-discovered level-sensitive
 PMUv3 PPI, and the same deferred mmap-ring producer. The end-to-end QEMU gate
@@ -3723,12 +3818,6 @@ visible mmap sample. Instructions, cache misses, branch instructions, branch
 misses, and raw architectural event numbers are admitted only when the
 corresponding PMCEID bit proves that the PMUv3 implementation supports them.
 Their programmable-counter overflows use the same PPI and deferred producer.
-Frequency mode adjusts the real next-overflow reload period from observed
-overflow timing. `PERF_EVENT_IOC_PERIOD` synchronously rearms an active
-current-CPU aarch64 counter or validates a disabled/switched-out event against
-a temporary real counter. A remotely active event returns an error until a
-synchronous IPI rendezvous exists. Sampling periods below 10,000 events return
-an error to prevent an interrupt storm.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
 and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
 carry the fd's recorded path and stable filesystem inode; anonymous mappings
@@ -3836,17 +3925,34 @@ scheduled time, sum every live descendant, and retire each final value before
 the exit sweep removes those ledgers, so short-lived threads remain in the
 terminal count. Live reads include the current un-folded slice
 and syscall span; timer preemption folds the slice and pauses the syscall span
-across the off-CPU interval. Frequency mode
-starts from the calibrated TSC-rate estimate and, after each real overflow,
-adjusts the following reload period from observed elapsed time toward
-`sample_freq`; each correction is bounded to fourfold to prevent a delayed
-drain from creating an interrupt storm. `PERF_SAMPLE_PERIOD` reports the period
+across the off-CPU interval. Frequency mode, the throttle and the refresh budget work in the overflow
+interrupt itself (`perf_sample_rate.rs`, Linux `__perf_event_account_interrupt`),
+from per-CPU atomics that the scheduling code fills before a counter starts; the
+handler refers to no event. An event with a frequency starts with the period 1.
+At each overflow less than two ticks after the last, and once a tick
+(`perf_event_task_tick`, called from the timer interrupt before the preemption
+point), its period goes an eighth of the way to
+`count * 10^9 / (nsec * sample_freq)` (`perf_adjust_period`). Nothing else bounds
+it: a period may be as short as asked for, because an event that has
+`max_samples_per_tick` overflows in a tick is throttled. Its whole group stops
+until the next tick, or until its leader is scheduled in again or gets a new
+period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
+`PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
+trailer) in the order of the samples. `max_samples_per_tick` is
+`kernel.perf_event_max_sample_rate` over the tick rate, and
+`perf_sample_event_took` lowers both when the overflow interrupts take more of
+the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
+Linux's line about it. `perf_event_open` refuses a frequency above the limit
+with `EINVAL`. `PERF_SAMPLE_PERIOD` reports the period
 that caused that overflow, not the next adaptive period.
 `PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
 dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
 per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
 oversize/full-queue events increment the matching event's loss count. Upstream
 perf discovers this source as `narf_trace` and selects it with `id=<config>`.
+Which hits make a sample follows `perf_swevent_event`: none for an event
+without a period, each one (with the period 1) for an event that samples its
+period and has no frequency, else every `sample_period`th.
 Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
 NARF does not patch a probe merely because an event fd was opened.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
@@ -3896,8 +4002,10 @@ ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
 `PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
 CPU-wide events, direct attribution to task-bound events through the
 `note_sw_event` hook — fault entry for page faults, trap-handler heal sites
-for minor/major, the switch hook for context switches and migrations, the
-cgroup move commit for cgroup switches). All seven are counting-only:
+for minor/major, the switch hook for context switches, migrations and cgroup
+switches). A cgroup switch is a context switch between tasks of different
+cgroups, counted for the outgoing one; the idle task is in the root, and moving
+a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
 sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY

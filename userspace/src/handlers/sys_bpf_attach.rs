@@ -427,12 +427,16 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
 // ── BPF_CGROUP_DEVICE (cgroup v2 device controller) ─────────────────
 
 /// `cgroup_get_from_fd`: the cgroup v2 directory `fd` names, `EBADF` for an
-/// fd that is not one or whose cgroup is gone.
+/// fd that is not one and `ENOENT` when its cgroup is gone
+/// (`css_tryget_online_from_dir`).
 #[cfg(feature = "cgroup")]
 pub(crate) fn cgroup_from_fd(fd: u32) -> Result<Arc<narf_filesystem::cgroupfs::Cgroup>, i64> {
-    cgroup_of_fd(current_task_id(), fd)
-        .filter(|cgroup| cgroup.is_online())
-        .ok_or(-EBADF)
+    let cgroup = cgroup_of_fd(current_task_id(), fd).ok_or(-EBADF)?;
+    if cgroup.is_online() {
+        Ok(cgroup)
+    } else {
+        Err(-ENOENT)
+    }
 }
 
 /// `bpf_prog_get_type(fd, BPF_PROG_TYPE_CGROUP_DEVICE)`.

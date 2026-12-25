@@ -221,11 +221,6 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
     } else {
         endpoint.description.offset()
     };
-    // The inode's flags, as in `sys_write`.
-    if immutable_check(endpoint.ops.inode_flags(), false).is_err() {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
     // RLIMIT_FSIZE, as `generic_write_checks` applies it to the whole iov
     // run: the limit is a property of the file position, not of any one
     // iovec, so it shortens the total and the loop below stops early.
@@ -291,6 +286,7 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
             endpoint.description.status_flags(),
         )
         .with_sb_flags(endpoint.description.sb_flags())
+        .with_inode_flags(endpoint.ops.inode_flags())
         .with_rwf(rwf);
         let outcome = match write_step(&endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),

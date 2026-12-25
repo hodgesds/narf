@@ -39,6 +39,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
+use narf_filesystem::page_cache::wait_for_folio;
 use narf_filesystem::writeback::dirty_throttle::balance_dirty_pages_ratelimited;
 use narf_filesystem::writeback::{
     self, InodeWritebackOps, WbInode, WritebackControl, I_DIRTY_DATASYNC, I_DIRTY_SYNC,
@@ -340,11 +341,13 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             // file still open, 1 for a directory past `dir_nlink`'s limit.
             nlink: inode.map_or(0, |i| u32::from(i.links_count)),
             tracked: inode.is_some(),
+            flags: inode.map(|i| i.user_flags()),
+            statx_flags: super::fileattr::STATX,
         }
     }
 
     /// Lazily fetch + cache the inode from disk.
-    async fn load_inode(&self) -> Result<Inode, FsError> {
+    pub(crate) async fn load_inode(&self) -> Result<Inode, FsError> {
         let cached = self.state.lock().inode;
         if let Some(i) = cached {
             return Ok(i);
@@ -659,6 +662,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // so starting from the disk copy would punch the old tree and
         // then persist that stale inode over the new one.
         let mut inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         let Some(end) = clip(inode.size) else {
             return Ok(());
         };
@@ -713,6 +717,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.check_not_swapfile()?;
         let inode_no = self.state.lock().inode_no;
         let mut inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         if !self.volume.extent_mapped(&inode) {
             return Err(FsError::Unsupported);
         }
@@ -752,6 +757,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.check_not_swapfile()?;
         let inode_no = self.state.lock().inode_no;
         let mut inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         if inode.is_dir() || inode.is_special() {
             return Err(FsError::InvalidPath);
         }
@@ -862,6 +868,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let _update = self.volume.lock_inode_updates().await?;
         self.check_not_swapfile()?;
         let mut inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         let new_size = validate(&self.volume, &inode)?;
         self.write_back_dirty_locked(start_page, u64::MAX).await?;
         self.mapping.remove_from(start_page);
@@ -978,7 +985,11 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// and taking the lock is written before the pages under it are dropped
     /// (Linux holds `i_rwsem` across both). Nothing is under writeback while
     /// the lock is held, so there is nothing to wait for.
-    async fn write_back_dirty_locked(&self, first_page: u64, end_page: u64) -> Result<(), FsError> {
+    pub(crate) async fn write_back_dirty_locked(
+        &self,
+        first_page: u64,
+        end_page: u64,
+    ) -> Result<(), FsError> {
         let Some((start, end)) = Self::page_range_bytes(first_page, end_page) else {
             return Ok(());
         };
@@ -1301,6 +1312,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     ) -> Result<(), FsError> {
         let _update = self.volume.lock_inode_updates().await?;
         let mut inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         if let Some(ns) = atime_ns {
             inode.set_atime(self.volume.inode_time(ns));
         }
@@ -1340,6 +1352,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if inode.is_dir() || inode.is_special() {
             return Err(FsError::InvalidPath);
         }
+        inode.check_not_immutable()?;
         let before = inode;
         let remaps = self.remaps();
         let result = self.write_file(&mut inode, offset, buf).await;
@@ -1646,8 +1659,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
         self.wb.mark_dirty(I_DIRTY_SYNC);
     }
 
+    /// `ext4_page_mkwrite`: a store into an immutable file is SIGBUS, however
+    /// old the mapping is.
     fn refuses_mapped_stores(&self) -> bool {
         self.swapfile.load(core::sync::atomic::Ordering::Acquire)
+            || FileOps::inode_flags(self) & narf_filesystem::FS_IMMUTABLE_FL != 0
     }
 }
 
@@ -1699,6 +1715,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let mut done = 0usize;
+            let mut waits = 0;
             loop {
                 let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
                 let written = self
@@ -1709,6 +1726,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     Ok(n) => {
                         done += n;
                         if n != 0 {
+                            waits = 0;
                             balance_dirty_pages_ratelimited(&self.wb).await;
                         }
                         // After a short run the next one finds out why: for
@@ -1717,6 +1735,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                             return Ok(done);
                         }
                     }
+                    // Every node the task may use, or its memory cgroup, is
+                    // full. Wait here, with the volume's locks let go.
+                    Err(FsError::OutOfMemory) if wait_for_folio(&mut waits) => {}
                     Err(error) if done == 0 => return Err(error),
                     Err(_) => return Ok(done),
                 }
@@ -2047,6 +2068,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if inode.is_dir() || inode.is_special() {
                 return Err(FsError::InvalidPath);
             }
+            inode.check_removable()?;
             // `inode_newsize_ok`: a swap file may grow, which moves no block.
             if len <= inode.size {
                 self.check_not_swapfile()?;
@@ -2145,6 +2167,18 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         })
     }
 
+    fn inode_flags(&self) -> u32 {
+        self.cached_inode().map_or(0, |inode| inode.user_flags())
+    }
+
+    fn fileattr_get<'a>(&'a self, _fsx: bool) -> FsFuture<'a, narf_filesystem::FileAttr> {
+        Box::pin(self.read_fileattr())
+    }
+
+    fn fileattr_set<'a>(&'a self, attr: narf_filesystem::FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(self.apply_fileattr(attr))
+    }
+
     fn owners(&self) -> (u32, u32) {
         self.state
             .lock()
@@ -2157,6 +2191,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
+            inode.check_not_immutable()?;
             inode.uid = uid;
             inode.gid = gid;
             if !inode.is_dir() {
@@ -2179,6 +2214,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
+            inode.check_not_immutable()?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
             inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
@@ -2440,43 +2476,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 }
                 return Ok(out.into_iter().skip(cursor).take(max).collect());
             }
-            let mut out: Vec<(String, FileType)> = Vec::new();
-            let mut unknown_types = Vec::new();
-            let mut idx = 0usize;
-            self.walk_dir(&inode, |name, ino, ft| {
-                if ino == 0 {
-                    return true;
-                }
-                if idx >= cursor {
-                    let typ = match ft {
-                        ftype::DIR => FileType::Dir,
-                        ftype::SYMLINK => FileType::Symlink,
-                        ftype::SOCK => FileType::Socket,
-                        ftype::CHRDEV => FileType::Special,
-                        ftype::BLKDEV => FileType::Block,
-                        ftype::FIFO => FileType::Fifo,
-                        ftype::REGULAR => FileType::File,
-                        // Without the filetype feature, the on-disk dirent
-                        // carries only the inode number and name length.
-                        ftype::UNKNOWN => {
-                            unknown_types.push((out.len(), ino));
-                            FileType::File
-                        }
-                        _ => FileType::File,
-                    };
-                    out.push((String::from(name), typ));
-                    if out.len() >= max {
-                        return false;
-                    }
-                }
-                idx += 1;
-                true
-            })
-            .await?;
-            for (index, ino) in unknown_types {
-                out[index].1 = Self::inode_file_type(&self.volume.read_inode(ino).await?);
-            }
-            Ok(out)
+            self.volume
+                .dir_read(self.inode_no, move || self.enumerate_once(cursor, max))
+                .await
         })
     }
 
@@ -2512,6 +2514,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
+            inode.check_not_immutable()?;
             inode.mode = (inode.mode & S_IFMT) | (perms & 0o7777);
             inode.touch_ctime(self.volume.current_time());
             self.volume.write_inode(inode_no, &inode).await?;
@@ -2528,6 +2531,18 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(self.apply_times(atime_ns, mtime_ns))
     }
 
+    fn dir_inode_flags(&self) -> u32 {
+        FileOps::inode_flags(self)
+    }
+
+    fn dir_fileattr_get<'a>(&'a self, _fsx: bool) -> FsFuture<'a, narf_filesystem::FileAttr> {
+        Box::pin(self.read_fileattr())
+    }
+
+    fn dir_fileattr_set<'a>(&'a self, attr: narf_filesystem::FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(self.apply_fileattr(attr))
+    }
+
     fn dir_owners(&self) -> (u32, u32) {
         self.state
             .lock()
@@ -2540,6 +2555,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await?;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.load_inode().await?;
+            inode.check_not_immutable()?;
             inode.uid = uid;
             inode.gid = gid;
             inode.touch_ctime(self.volume.current_time());
@@ -2770,6 +2786,53 @@ const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
 impl<B: BlockDevice + 'static> Ext2Node<B> {
+    /// [`DirOps::enumerate_async`] of a directory that is not encrypted, once,
+    /// whatever changes meanwhile.
+    async fn enumerate_once(
+        &self,
+        cursor: usize,
+        max: usize,
+    ) -> Result<Vec<(String, FileType)>, FsError> {
+        let inode = self.load_inode().await?;
+        let mut out: Vec<(String, FileType)> = Vec::new();
+        let mut unknown_types = Vec::new();
+        let mut idx = 0usize;
+        self.walk_dir(&inode, |name, ino, ft| {
+            if ino == 0 {
+                return true;
+            }
+            if idx >= cursor {
+                let typ = match ft {
+                    ftype::DIR => FileType::Dir,
+                    ftype::SYMLINK => FileType::Symlink,
+                    ftype::SOCK => FileType::Socket,
+                    ftype::CHRDEV => FileType::Special,
+                    ftype::BLKDEV => FileType::Block,
+                    ftype::FIFO => FileType::Fifo,
+                    ftype::REGULAR => FileType::File,
+                    // Without the filetype feature, the on-disk dirent
+                    // carries only the inode number and name length.
+                    ftype::UNKNOWN => {
+                        unknown_types.push((out.len(), ino));
+                        FileType::File
+                    }
+                    _ => FileType::File,
+                };
+                out.push((String::from(name), typ));
+                if out.len() >= max {
+                    return false;
+                }
+            }
+            idx += 1;
+            true
+        })
+        .await?;
+        for (index, ino) in unknown_types {
+            out[index].1 = Self::inode_file_type(&self.volume.read_inode(ino).await?);
+        }
+        Ok(out)
+    }
+
     /// [`DirOps::readdir_async`], once, whatever changes meanwhile.
     async fn readdir_once(&self, pos: u64, max: usize) -> Result<Vec<ReaddirEntry>, FsError> {
         let inode = self.load_inode().await?;
@@ -2902,6 +2965,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // The cached inode, not the disk copy a deferred write is ahead
         // of: the ACL mode calculation must see the live mode/owner.
         let inode = self.load_inode().await?;
+        inode.check_not_immutable()?;
         let st = self.volume.xattr_load(inode_no).await?;
         let is_acl = index == xattr::INDEX_ACL_ACCESS || index == xattr::INDEX_ACL_DEFAULT;
         let (entries, mode) = if is_acl {
