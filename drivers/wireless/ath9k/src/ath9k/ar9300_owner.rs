@@ -1832,7 +1832,6 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
 /// probe-time `mci_enabled` flag; the MCI engine itself (setup, GPM
 /// handling, profile flush) is still owner-wiring work (#2028).
 fn wow_suspend(o: &mut Owner) -> Result<bool, narf_power::device_pm::DeviceSuspendError> {
-    use narf_power::device_pm::DeviceSuspendError;
     let (Some(mut wow), Some(config)) = (o.wow, WOWLAN.lock().clone()) else {
         return Ok(false);
     };
