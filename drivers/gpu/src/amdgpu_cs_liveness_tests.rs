@@ -594,3 +594,26 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/fence-wait",
     cs_job_fence_wait_parks_on_the_engines_wait
 );
+
+/// `amdgpu_sync_test_fence`: a move, a clear and another device's work have no
+/// owner, and a job always comes after them. It skips its own space's fences,
+/// and for an explicit buffer those of every space.
+fn cs_syncs_to_what_has_no_owner_even_for_explicit_buffers() -> TestResult {
+    for (owner, explicit, waits) in [
+        (None, false, true),
+        (None, true, true),
+        (Some(7), false, false),
+        (Some(7), true, false),
+        (Some(8), false, true),
+        (Some(8), true, false),
+    ] {
+        if syncs_to(owner, 7, explicit) != waits {
+            return TestResult::Fail("implicit sync takes the wrong fences");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_syncs_to_what_has_no_owner_even_for_explicit_buffers
+);

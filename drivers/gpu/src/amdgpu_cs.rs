@@ -1259,6 +1259,15 @@ struct SubmissionAdmission<'a> {
     implicit: Vec<Arc<dyn narf_filesystem::DrmFence>>,
 }
 
+/// `amdgpu_sync_test_fence`: whether a job of the space `own` waits for a fence
+/// of `owner` that it finds on a buffer. A move, a clear or another device's
+/// work has no owner, and every job waits for it. Of the others a job skips
+/// those of its own space (`AMDGPU_SYNC_NE_OWNER`), and for an `explicit`
+/// buffer all (`AMDGPU_SYNC_EXPLICIT`).
+fn syncs_to(owner: Option<u64>, own: u64, explicit: bool) -> bool {
+    owner.is_none_or(|owner| !explicit && owner != own)
+}
+
 /// Sample foreign fences outside placement admission. Validate every sampled
 /// generation under the card gate before publishing the job's own fences.
 async fn admit_submission<'a>(
@@ -1279,14 +1288,13 @@ async fn admit_submission<'a>(
         for &object in objects {
             let snapshot = object.dma_buf().resv.snapshot();
             pending.extend(snapshot.pending(DmaResvUsage::Kernel).cloned());
-            if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) == 0 {
-                implicit.extend(
-                    snapshot
-                        .pending(DmaResvUsage::Bookkeep)
-                        .filter(|f| f.owner() != Some(vm.owner()))
-                        .cloned(),
-                );
-            }
+            let explicit = object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) != 0;
+            implicit.extend(
+                snapshot
+                    .pending(DmaResvUsage::Read)
+                    .filter(|f| syncs_to(f.owner(), vm.owner(), explicit))
+                    .cloned(),
+            );
             snapshots.push(snapshot);
         }
         if pending.is_empty() {

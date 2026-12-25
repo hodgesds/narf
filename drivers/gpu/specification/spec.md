@@ -5046,12 +5046,15 @@ placement lease and claiming exclusive backing for a move use the same per-objec
 handles, PRIME exports and BO lists do not pin placement by themselves.
 `VmState::for_card` registers weak shared VM state for coordinated rebinding;
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
-requires the card's placement guard: it waits for every affected VM's last job
-on each ring and for reservation fences before releasing GPU address leases.
-A move by the card's transfer engine waits for KERNEL fences alone; its
-replaced backing is then kept (`amdgpu_cs::hold_for_jobs`) until the last job
+requires the card's placement guard: before it copies, by the card's transfer
+engine or by the CPU, it waits for every fence of the reservation (BOOKKEEP, as
+`amdgpu_ttm_prepare_job`) and for the end of every affected VM's last job on each
+ring, so the copy has what they wrote. An engine's move runs under one KERNEL
+fence in the reservation, from before its first chunk until the move is over.
+The replaced backing is kept (`amdgpu_cs::hold_for_jobs`) until the last job
 of every space that maps the buffer is gone (`Submitter::gone`), whether or
-not a job listed the buffer. A strict VRAM allocation waits for those jobs, up
+not a job listed the buffer. The guard is held until the copy is done, where
+Linux queues the copy and the page-table update behind it. A strict VRAM allocation waits for those jobs, up
 to five seconds under the card's gate, before it takes the range of a buffer
 it evicted; after that it evicts only buffers no job can reach. When no engine
 takes a move after all, the CPU copy is refused while such a job is left.
@@ -15330,12 +15333,12 @@ paths; only the tables differ.
   Implicit sync (amdgpu_cs_sync_rings / amdgpu_cs_submit): the ioctl
   samples each listed BO reservation before taking placement admission and
   validates the snapshot generations and VM kernel-fence epoch under the gate. It
-  collects every unsignalled fence on the reservation of each listed BO
-  and of the user-fence BO as scheduler-side dependencies instead of
-  waiting for them, except fences of the open's own address space
-  (`DrmFence::owner` == `VmState::owner`,
-  `AMDGPU_SYNC_NE_OWNER`); on `EXPLICIT_SYNC` buffers only KERNEL fences
-  are collected; the job
+  collects every unsignalled KERNEL, WRITE and READ fence on the reservation of
+  each listed BO and of the user-fence BO as scheduler-side dependencies instead
+  of waiting for them, except fences of the open's own address space
+  (`DrmFence::owner` == `VmState::owner`, `AMDGPU_SYNC_NE_OWNER`) and, on
+  `EXPLICIT_SYNC` buffers, of any address space. What has no owner (a move, a
+  clear, another device's work) always counts (`amdgpu_sync_test_fence`). The job
   then becomes each of those BOs' WRITE fence. A BO the job does not list
   gets no fence, as in Linux. The `WAIT_FOR_SUBMIT` timeline wait is the
   only dependency wait left in the ioctl (5 s cap); kernel fences stay in

@@ -119,6 +119,25 @@ struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
     fence: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    /// The next moves leave no fence behind.
+    settled: AtomicBool,
+    /// The last move ran under a KERNEL fence of its buffer.
+    fenced: AtomicBool,
+}
+impl Engine {
+    fn begin(&self, object: &GemObject) {
+        let resv = &object.dma_buf().resv;
+        let kernel = narf_filesystem::dma_buf::DmaResvUsage::Kernel;
+        self.fenced
+            .store(!resv.fences(kernel).is_empty(), Ordering::Release);
+        let fence = if self.settled.load(Ordering::Acquire) {
+            FakeFence::signalled()
+        } else {
+            FakeFence::new()
+        };
+        *self.fence.lock() = Some(fence.clone());
+        resv.add_fence(fence, kernel);
+    }
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -126,6 +145,8 @@ impl Default for Engine {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             fence: IrqSafeSpinLock::new(None),
+            settled: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
         }
     }
 }
@@ -143,12 +164,7 @@ impl VramTransfer for Engine {
                 return Err(FsError::InvalidData);
             }
             self.reads.fetch_add(1, Ordering::AcqRel);
-            let fence = FakeFence::new();
-            *self.fence.lock() = Some(fence.clone());
-            object
-                .dma_buf()
-                .resv
-                .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+            self.begin(&object);
             let bytes = alloc::vec![0x5au8; source.byte_len as usize];
             // SAFETY: the destination is the mover's private, newly
             // allocated system backing of this size.
@@ -168,12 +184,7 @@ impl VramTransfer for Engine {
                 return Err(FsError::InvalidData);
             }
             self.writes.fetch_add(1, Ordering::AcqRel);
-            let fence = FakeFence::new();
-            *self.fence.lock() = Some(fence.clone());
-            object
-                .dma_buf()
-                .resv
-                .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+            self.begin(&object);
             Ok(())
         })
     }
@@ -638,10 +649,26 @@ kernel_test_in!(
     visible_vram_moves_go_through_the_engine
 );
 
-/// Promotion of a buffer with an unsignalled job fence outstanding
-/// completes without waiting for idle, and the replaced source backing
-/// stays allocated until the fences signal — then a lookup frees it.
-fn in_flight_promotion_completes_without_an_idle_wait() -> TestResult {
+/// Poll a move of `object` once. True if it is still waiting; the buffer then
+/// stays where it is.
+fn move_waits(object: &Arc<GemObject>, to_vram: bool) -> bool {
+    use core::future::Future;
+    let was = object.system();
+    let card = object.card().unwrap();
+    let mut moving = core::pin::pin!(async {
+        let gate = lock_placement(card).await;
+        crate::amdgpu_vm::relocate(&gate, object, to_vram).await
+    });
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    moving.as_mut().poll(&mut cx).is_pending() && object.system() == was
+}
+
+/// `amdgpu_ttm_prepare_job`: a move copies what the jobs before it wrote. It
+/// waits for each fence of the buffer's reservation, BOOKKEEP ones included,
+/// runs under a KERNEL fence there, and keeps the replaced backing until the
+/// engine's own fence signals.
+fn a_move_comes_after_the_fences_of_its_buffer() -> TestResult {
+    use narf_filesystem::dma_buf::DmaResvUsage;
     const CARD: u32 = 0x4b04;
     let fx = setup(CARD);
     let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
@@ -649,35 +676,41 @@ fn in_flight_promotion_completes_without_an_idle_wait() -> TestResult {
     let Ok((_, object)) = fx.make(vram | gtt, 0) else {
         return TestResult::Fail("VRAM buffer");
     };
-    // A job still reading the buffer: an unsignalled Write fence.
-    let job = FakeFence::new();
-    object
-        .dma_buf()
-        .resv
-        .add_fence(job.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    let resv = &object.dma_buf().resv;
     let before = fx.pool.available();
-    if fx.relocate(&object, false).is_err() || !object.system() {
-        return TestResult::Fail("in-flight demotion did not complete");
+    for usage in [DmaResvUsage::Write, DmaResvUsage::Bookkeep] {
+        let job = FakeFence::new();
+        resv.add_fence(job.clone(), usage);
+        if !move_waits(&object, false) || fx.engine.reads.load(Ordering::Acquire) != 0 {
+            return TestResult::Fail("a copy ran before the buffer's jobs");
+        }
+        if !resv.fences(DmaResvUsage::Kernel).is_empty() {
+            return TestResult::Fail("a move that was given up left its fence");
+        }
+        job.signal();
     }
-    // The old VRAM backing is retained while the job and the move fence
-    // are outstanding.
+    if fx.relocate(&object, false).is_err()
+        || !object.system()
+        || !fx.engine.fenced.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("the move did not run under its fence");
+    }
     if fx.pool.available() != before {
-        return TestResult::Fail("in-flight demotion freed its source early");
+        return TestResult::Fail("the source went before the engine was done");
     }
-    job.signal();
     let Some(fence) = fx.engine.fence.lock().clone() else {
-        return TestResult::Fail("demotion left no move fence");
+        return TestResult::Fail("the engine left no fence");
     };
     fence.signal();
     object.prune_retired();
-    if fx.pool.available() != before + 4096 {
-        return TestResult::Fail("retired source was not freed once its fences signalled");
+    if fx.pool.available() != before + 4096 || !resv.fences(DmaResvUsage::Kernel).is_empty() {
+        return TestResult::Fail("the source or the move's fence outlived the move");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    in_flight_promotion_completes_without_an_idle_wait
+    a_move_comes_after_the_fences_of_its_buffer
 );
 
 /// Lookup promotion of a NO_CPU_ACCESS buffer in GTT refuses the CPU
@@ -793,10 +826,11 @@ fn map_page(state: &GemState, vm: &crate::amdgpu_vm::VmState, handle: u32) -> Re
     )
 }
 
-/// A moved buffer's old backing stays allocated until every job of every
-/// address space that maps it has left the hardware: also a job that did not
-/// list the buffer, and one that reported an error before its ring stopped.
-/// With no such job left, a move frees the old backing with its own fence.
+/// A move waits for the jobs of every address space that maps the buffer, also
+/// for one that did not list it. The old backing stays allocated until they
+/// have left the hardware, also after one that reported an error before its
+/// ring stopped. With no such job left, a move frees the old backing with its
+/// own fence.
 fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
     const CARD: u32 = 0x4b09;
     let fx = setup(CARD);
@@ -821,14 +855,14 @@ fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
         }
         object.prune_retired();
     };
-    if fx.relocate(&object, false).is_err() || !object.system() {
-        return TestResult::Fail("a buffer of a running space did not move");
-    }
-    end_move();
-    if fx.pool.available() != held {
-        return TestResult::Fail("the old backing went while a job could reach it");
+    if !move_waits(&object, false) || fx.engine.reads.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a copy ran before a job that can write the buffer");
     }
     jobs.failed.store(true, Ordering::Release);
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("a buffer of a failed job did not move");
+    }
+    end_move();
     crate::amdgpu_cs::retire(CARD, &|ticket| {
         crate::amdgpu_cs::Submitter::retired(&*jobs, ticket)
     });
@@ -897,15 +931,16 @@ fn an_allocation_waits_for_the_jobs_of_what_it_evicts() -> TestResult {
         if create.as_mut().poll(&mut cx).is_ready() {
             return TestResult::Fail("an allocation did not wait for the evicted range's job");
         }
-        if !object.system() {
-            return TestResult::Fail("the mapped buffer was not evicted");
+        if object.system() {
+            return TestResult::Fail("the mapped buffer was evicted under its job");
         }
-        if let Some(fence) = fx.engine.fence.lock().clone() {
-            fence.signal();
-        }
+        fx.engine.settled.store(true, Ordering::Release);
         jobs.done.store(true, Ordering::Release);
         narf_scheduler::block_on_spin(create)
     };
+    if !object.system() {
+        return TestResult::Fail("the mapped buffer was not evicted");
+    }
     if created != Some(Ok(0)) {
         return TestResult::Fail("the evicted range was not handed on after its job");
     }
@@ -920,9 +955,9 @@ kernel_test_in!(
     an_allocation_waits_for_the_jobs_of_what_it_evicts
 );
 
-/// The CPU copy that is left when no engine takes a move waits for the jobs
-/// as well: it is refused while one can still reach the buffer.
-fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
+/// The CPU copy that is left when no engine takes a move is refused while a
+/// failed job may still be on its ring.
+fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
     #[derive(Debug)]
     struct Withdrawn;
     impl VramTransfer for Withdrawn {
@@ -953,9 +988,14 @@ fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
         return TestResult::Fail("mapping the buffer");
     }
     vm.note_job(1);
+    if !move_waits(&object, false) {
+        return TestResult::Fail("a move did not wait for a running job");
+    }
+    jobs.failed.store(true, Ordering::Release);
     if fx.relocate(&object, false) != Err(FsError::Busy) || object.system() {
         return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
     }
+    jobs.failed.store(false, Ordering::Release);
     jobs.done.store(true, Ordering::Release);
     if fx.relocate(&object, false).is_err() || !object.system() {
         return TestResult::Fail("an idle buffer did not move by CPU copy");
@@ -964,5 +1004,5 @@ fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    a_move_no_engine_takes_is_refused_while_a_job_runs
+    a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring
 );

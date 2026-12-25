@@ -14786,11 +14786,10 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         if run(cs_cmd, &mut c.req).is_err() {
             return Some("CS with a BO list");
         }
-        // Scheduler-side dependencies: a CS that lists a buffer carrying
-        // another owner's unsignalled fence and names an unsignalled
-        // in-syncobj fence returns at once, with both fences travelling
-        // with the job — the ioctl no longer waits for full GPU
-        // completion of either before queueing.
+        // Scheduler-side dependencies: a CS that names an unsignalled
+        // in-syncobj fence returns at once, with the fence travelling with
+        // the job. A BOOKKEEP fence of a listed buffer does not
+        // (amdgpu_sync_resv: KERNEL, WRITE and READ alone).
         let pending_h = {
             let mut t = syncobjs.lock();
             t.create_with_fence(crate::drm::syncobj::BinaryFence::new())
@@ -14833,8 +14832,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
             }
         }
         let got = fake.deps.lock().clone();
-        if got.len() != 2 || !got.contains(&Some(0xdead)) {
-            return Some("both unsignalled fences travel with the job");
+        if got.len() != 1 || got.contains(&Some(0xdead)) {
+            return Some("the syncobj's fence alone travels with the job");
         }
         let (_keep, bad) = list(handle + 7);
         let mut c = cs_with(&[(u::AMDGPU_CHUNK_ID_BO_HANDLES, bad)]);
@@ -15009,7 +15008,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
                 return Some("GEM_WAIT_IDLE with a pending reservation fence");
             }
         }
-        // EXPLICIT_SYNC buffers skip the wait.
+        // A job that lists an EXPLICIT_SYNC buffer still comes after what has
+        // no owner there: a move, or another device's work.
         let mut create = [0u8; 32];
         create[0..8].copy_from_slice(&GPU_PAGE_SIZE.to_le_bytes());
         create[16..24].copy_from_slice(&(u::AMDGPU_GEM_DOMAIN_GTT as u64).to_le_bytes());
@@ -15041,7 +15041,10 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
                 core::future::Future::poll(job.as_mut(), &mut cx),
                 core::task::Poll::Ready(Ok(_))
             ) {
-                return Some("an EXPLICIT_SYNC buffer does not wait");
+                return Some("a job with an EXPLICIT_SYNC buffer returns at once");
+            }
+            if !fake.deps.lock().contains(&Some(0xdead)) {
+                return Some("another device's fence travels with the queued job");
             }
         }
         // The engine gives up on the last job: WAIT_CS reports ETIME, the

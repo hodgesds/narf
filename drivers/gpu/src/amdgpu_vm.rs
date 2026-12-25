@@ -728,28 +728,98 @@ async fn settle(
     Ok(())
 }
 
+/// Wait under the placement gate until each of `jobs` has ended. The times to
+/// give up are those of [`settle`].
+async fn jobs_ended(
+    card: u32,
+    engine: &dyn crate::amdgpu_cs::Submitter,
+    jobs: &[u64],
+    deadline: u64,
+) -> Result<(), FsError> {
+    for &ticket in jobs {
+        while !engine.gone(ticket) && !engine.signalled(ticket) {
+            if crate::amdgpu_cs::resetting(card) {
+                return Err(FsError::Canceled);
+            }
+            crate::amdgpu_gem::ensure_placement_live(card)?;
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(FsError::Busy);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+        }
+    }
+    Ok(())
+}
+
+/// The fence of a move, in its buffer's reservation from before the first copy
+/// until the copy is there or given up: what `amdgpu_move_blit` returns, over
+/// all chunks. A mapping, an export's `sync_file` and another device's job find
+/// it there. It signals when the move is over, however that ends; a chunk that
+/// is still queued then has its own fence beside it.
+struct MoveFence(alloc::sync::Arc<Moved>);
+#[derive(Debug, Default)]
+struct Moved(core::sync::atomic::AtomicBool);
+impl MoveFence {
+    fn publish(object: &crate::amdgpu_gem::GemObject) -> Self {
+        let moved = alloc::sync::Arc::new(Moved::default());
+        object.dma_buf().resv.add_fence(
+            moved.clone(),
+            narf_filesystem::dma_buf::DmaResvUsage::Kernel,
+        );
+        Self(moved)
+    }
+}
+impl Drop for MoveFence {
+    fn drop(&mut self) {
+        self.0 .0.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+impl narf_filesystem::DrmFence for Moved {
+    fn is_signalled(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+    fn wait(&self, timeout_ms: u64) -> bool {
+        let deadline = narf_time::Deadline::after_ms(timeout_ms);
+        // Iteration ceiling (#963): it only fires if the clock does not
+        // advance as modelled.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ms, 100);
+        let mut iterations = 0u64;
+        while !self.is_signalled() {
+            iterations += 1;
+            if iterations >= ceiling || deadline.expired() {
+                return false;
+            }
+            narf_scheduler::block_on_spin(narf_time::SleepUntil::new(
+                narf_time::Deadline::after_us(100).as_instant(),
+            ));
+        }
+        true
+    }
+    fn driver_name(&self) -> &str {
+        "amdgpu"
+    }
+}
+
 /// Move a BO and rebind every registered VM which maps it. Waiting occurs
 /// before releasing any address lease; cancellation leaves mappings
 /// untouched. CPU leases and unregistered VM mappings still pin backing.
 ///
-/// Two move paths, as in Linux's TTM: when the card has a transfer engine
-/// for the direction, the move is a single async SDMA copy with a move
-/// fence, and it does NOT wait for the buffer to go idle — only for its
-/// KERNEL fences (a clear still landing, a prior move), so a buffer in
-/// flight every frame can still be promoted. The replaced source backing
-/// is retained until the buffer's outstanding fences signal (see
-/// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement))
-/// and until every job of every address space that maps the buffer has left
-/// the hardware (`amdgpu_cs::hold_for_jobs`): a job reaches whatever its
-/// space maps, listed by its submission or not, and keeps the translations
-/// it started with. When no engine can move the buffer, the CPU copy runs
-/// instead, and it waits for idle first: a CPU copy cannot run under a live
-/// reader.
+/// The copy comes after every fence of the buffer's reservation
+/// (`amdgpu_ttm_prepare_job`: `amdgpu_sync_resv` up to BOOKKEEP) and after the
+/// last job of every address space that maps the buffer, listed by its
+/// submission or not: it copies what they wrote. The gate keeps later jobs
+/// out, so these are all. When the card has a transfer engine for the
+/// direction, the move is an SDMA copy under a [`MoveFence`]; otherwise the
+/// CPU copies.
 ///
-/// LINUX-GAP: Linux queues the copy behind the jobs of the buffer's
-/// reservation (`amdgpu_ttm_prepare_job`, BOOKKEEP), so it copies what they
-/// wrote. Here the copy does not wait for them, and what a job writes to
-/// the buffer while it is copied can be missing from the new backing.
+/// A job can report an error before its ring has stopped, so the end of the
+/// waiting does not free the replaced backing: it is retained until the
+/// buffer's outstanding fences signal (see
+/// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement))
+/// and those jobs have left the hardware (`amdgpu_cs::hold_for_jobs`).
+///
+/// LINUX-GAP: the gate is held until the copy is done. Linux queues the copy
+/// and the page-table update behind it, and goes on.
 pub(crate) async fn relocate(
     gate: &crate::amdgpu_gem::PlacementGuard,
     object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
@@ -791,8 +861,7 @@ pub(crate) async fn relocate(
             bindings.extend(mapped.into_iter().map(|(m, e)| (vm.clone(), m, e)));
         }
     }
-    // Decide the move path before waiting: an engine copy needs no idle
-    // wait, a CPU copy does. A GFX12 DCC buffer moves through the card's
+    // Decide the move path. A GFX12 DCC buffer moves through the card's
     // engine whatever its VRAM (amdgpu_ttm_copy_mem_to_mem's decompressing
     // read and compressing write), as an above-BAR one does; never by CPU
     // copy. A visible-VRAM buffer moves through the engine too when the
@@ -816,45 +885,26 @@ pub(crate) async fn relocate(
         }
     };
     let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
-    if engine_move {
-        // Async move: wait only for KERNEL fences — a clear still landing,
-        // a prior move — never for the jobs still reading the source.
-        settle(
-            card,
-            object
-                .dma_buf()
-                .resv
-                .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
-            deadline,
-        )
-        .await?;
-    } else {
-        if let Some(engine) = crate::amdgpu_cs::submitter(card) {
-            for &ticket in &jobs {
-                if engine.gone(ticket) {
-                    continue;
-                }
-                if !engine.wait(ticket, deadline).await? {
-                    return Err(FsError::Busy);
-                }
-                if let Some(error) = engine.error(ticket) {
-                    return Err(error);
-                }
-            }
-            crate::amdgpu_cs::retire(card, &|ticket| engine.gone(ticket));
-        } else if !jobs.is_empty() {
-            return Err(FsError::NoDevice);
+    let before = object
+        .dma_buf()
+        .resv
+        .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep);
+    if let Some(engine) = crate::amdgpu_cs::submitter(card) {
+        jobs_ended(card, engine.as_ref(), &jobs, deadline).await?;
+        // The CPU does not copy what a failed job left.
+        let failed = jobs
+            .iter()
+            .filter(|&&ticket| !engine_move && !engine.gone(ticket))
+            .find_map(|&ticket| engine.error(ticket));
+        if let Some(error) = failed {
+            return Err(error);
         }
-        settle(
-            card,
-            object
-                .dma_buf()
-                .resv
-                .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep),
-            deadline,
-        )
-        .await?;
+        crate::amdgpu_cs::retire(card, &|ticket| engine.gone(ticket));
+    } else if !engine_move && !jobs.is_empty() {
+        return Err(FsError::NoDevice);
     }
+    settle(card, before, deadline).await?;
+    let moving = engine_move.then(|| MoveFence::publish(object));
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
     let mut leases: Vec<_> = bindings
@@ -935,8 +985,8 @@ pub(crate) async fn relocate(
         }
     };
     // No engine took the move after all. The copy that is left is the CPU's,
-    // which needs the buffer idle, and this path has not waited for the jobs
-    // that can reach it. NoSpace lets a caller that must have VRAM reclaim.
+    // which needs the buffer idle: no failed job may still be on its ring.
+    // NoSpace lets a caller that must have VRAM reclaim.
     if staged.is_none() && engine_move && !engine && !crate::amdgpu_cs::jobs_gone(card, &jobs) {
         return Err(if to_vram {
             FsError::NoSpace
@@ -947,6 +997,7 @@ pub(crate) async fn relocate(
     for (vm, mapping, _) in &bindings {
         vm.prepare_move(mapping)?;
     }
+    drop(moving);
     // No await after this point. The gate keeps all registered PTE users
     // idle; another CPU acquiring a CPU lease makes relocate refuse Busy.
     let rebind = Rebind {
