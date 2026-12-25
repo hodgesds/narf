@@ -1065,29 +1065,22 @@ fn sadinfo(n: &NetXfrm, seq: u32, portid: u32) -> Vec<u8> {
 }
 
 fn spdinfo(n: &NetXfrm, seq: u32, portid: u32) -> Vec<u8> {
-    let (cnt, h4, h6) = {
+    let (cnt, buckets, [h4, h6]) = {
         let spd = n.spd.lock();
-        (
-            [
-                spd.pols[0].len() as u32,
-                spd.pols[1].len() as u32,
-                spd.pols[2].len() as u32,
-            ],
-            spd.hthresh4,
-            spd.hthresh6,
-        )
+        let pols = &spd.pols;
+        (pols.count(), pols.buckets(), pols.thresholds())
     };
     let scnt = super::sock::policy_counts(n.net_ns_id);
     let mut info = [0u8; SPDINFO_LEN];
     for i in 0..3 {
-        wr_u32(&mut info, 4 * i, cnt[i]);
+        wr_u32(&mut info, 4 * i, cnt[i] as u32);
         wr_u32(&mut info, 12 + 4 * i, scnt[i]);
     }
     let mut m = Msg::new(XFRM_MSG_NEWSPDINFO, 0, seq, portid, &0u32.to_ne_bytes());
     m.attr(XFRMA_SPD_INFO, &info);
     let mut h = [0u8; 8];
-    wr_u32(&mut h, 0, 8);
-    wr_u32(&mut h, 4, 1 << 20);
+    wr_u32(&mut h, 0, buckets as u32);
+    wr_u32(&mut h, 4, super::hash::MAX_BUCKETS as u32);
     m.attr(XFRMA_SPD_HINFO, &h);
     m.attr(XFRMA_SPD_IPV4_HTHRESH, &[h4.0, h4.1]);
     m.attr(XFRMA_SPD_IPV6_HTHRESH, &[h6.0, h6.1]);
@@ -1125,12 +1118,9 @@ fn set_spdinfo(r: &Req) -> Result<(), i32> {
         b = &b[align4(len).min(b.len())..];
     }
     let mut spd = r.n.spd.lock();
-    if let Some(h) = h4 {
-        spd.hthresh4 = h;
-    }
-    if let Some(h) = h6 {
-        spd.hthresh6 = h;
-    }
+    let [now4, now6] = spd.pols.thresholds();
+    spd.pols
+        .set_thresholds([h4.unwrap_or(now4), h6.unwrap_or(now6)]);
     Ok(())
 }
 

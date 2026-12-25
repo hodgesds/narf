@@ -45,7 +45,7 @@ pub(crate) struct PrefixTrie<T> {
     len: usize,
 }
 
-fn mask(len: u8) -> u128 {
+pub(crate) fn mask(len: u8) -> u128 {
     match len {
         0 => 0,
         len => u128::MAX << (128 - u32::from(len)),

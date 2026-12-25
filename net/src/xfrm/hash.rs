@@ -156,6 +156,11 @@ impl<T: Hashed<N>, const N: usize> Table<T, N> {
         slot.item
     }
 
+    /// The entry at `at`, to change what is not in its keys.
+    pub(super) fn item_mut(&mut self, at: u32) -> &mut T {
+        &mut self.slots[at as usize].item
+    }
+
     /// Take out the entries for which `gone` holds.
     pub(super) fn drain(&mut self, mut gone: impl FnMut(&T) -> bool) -> Vec<T> {
         let mut out = Vec::new();

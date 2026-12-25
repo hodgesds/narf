@@ -2560,6 +2560,14 @@ encapsulations).
   of these an SA for any source (`::`, `0.0.0.0`). A tunnel template without a
   source stands for the source of the route to its peer (`xfrm_get_saddr`).
   `states`, GETSA and `SADB_DUMP` list the newest first.
+- **Finding a policy** (`spd.rs`). A policy whose selector has at least as many
+  bits of the local and of the remote address as `XFRMA_SPD_IPV4_HTHRESH` /
+  `XFRMA_SPD_IPV6_HTHRESH` say (32/32 and 128/128 at first; NEWSPDINFO moves
+  the policies there are) is in a hash chain of these bits. The others are,
+  for each direction, type, family and `if_id`, in a radix tree of destination
+  prefixes with one of source prefixes at each; a lookup visits only prefixes
+  the packet is in. Of the policies that fit, a packet-offload one counts
+  first, then the lowest priority, then the oldest. Indexes are hashed too.
 - **Transforms.** `replay.rs` is the legacy, bitmap and ESN windows.
   `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
   `narf_crypto::api` transforms; keys are `Zeroizing` and freed with

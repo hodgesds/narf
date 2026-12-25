@@ -688,10 +688,9 @@ fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
         };
         let new = |p: &[u8]| errno(&req(ns, &msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, p, &[])));
         check!(new(&policy(1, 1)) == 0, "NEWPOLICY");
-        {
-            let mut spd = n.spd.lock();
-            let first = spd.pols[usize::from(XFRM_POLICY_OUT)][0].clone();
-            spd.pols[usize::from(XFRM_POLICY_IN)] = alloc::vec![first; full - 1];
+        let (_, first) = n.policies().remove(0);
+        for _ in 1..full {
+            n.spd.lock().pols.add(XFRM_POLICY_IN, first.clone());
         }
         super::active_add(full - 1);
         check!(new(&policy(1, 2)) == ENOMEM, "no room for a policy");

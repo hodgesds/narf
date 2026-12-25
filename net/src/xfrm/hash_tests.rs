@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use super::device::{DevOffload, XFRM_DEV_OFFLOAD_PACKET};
 use super::hash::{Hashed, Table};
 use super::output::resolve_for_test;
 use super::policy::{XfrmPolicy, XfrmTmpl};
@@ -470,3 +471,205 @@ kernel_test_in!(
     "net/ipsec",
     smoke_xfrm_tunnel_without_a_source_goes_by_the_route
 );
+
+/// An address of `family` that shares its first bits with many others.
+fn near(n: &mut Numbers, family: u16) -> XAddr {
+    let mut a = XAddr::default();
+    let last = if family == AF_INET { 3 } else { 15 };
+    for at in [0, last / 3, last / 3 * 2] {
+        a[at] = (n.below(4) as u8) << 6;
+    }
+    a[last] = n.below(4) as u8;
+    a
+}
+
+fn some_policy(n: &mut Numbers) -> (u8, Arc<XfrmPolicy>) {
+    let family = if n.below(3) == 0 { AF_INET6 } else { AF_INET };
+    let step = if family == AF_INET { 8 } else { 32 };
+    let port = n.below(3) == 0;
+    let info = UserpolicyInfo {
+        sel: Selector {
+            daddr: near(n, family),
+            saddr: near(n, family),
+            dport: n.below(2) as u16,
+            dport_mask: if port { 0xffff } else { 0 },
+            family,
+            prefixlen_d: n.below(5) as u8 * step,
+            prefixlen_s: n.below(5) as u8 * step,
+            ..Selector::default()
+        },
+        priority: n.below(4) as u32,
+        dir: n.below(3) as u8,
+        ..UserpolicyInfo::default()
+    };
+    let m = n.below(2) as u32;
+    let mark = Mark {
+        v: n.below(2) as u32 & m,
+        m,
+    };
+    let ptype = if n.below(4) == 0 {
+        XFRM_POLICY_TYPE_SUB
+    } else {
+        XFRM_POLICY_TYPE_MAIN
+    };
+    let pol = XfrmPolicy::new(&info, &[], ptype, mark, n.below(2) as u32);
+    if n.below(12) == 0 {
+        *pol.xdo.lock() = Some(DevOffload {
+            // No device has it.
+            ifindex: u32::MAX - 1,
+            net_ns_id: 0,
+            dir: info.dir,
+            ty: XFRM_DEV_OFFLOAD_PACKET,
+            flags: 0,
+            handle: 0,
+        });
+    }
+    (info.dir, pol)
+}
+
+/// What comes first in a lookup.
+fn order(pol: &XfrmPolicy) -> (u64, u64) {
+    if pol.packet_offload() {
+        (0, u64::MAX - pol.insert_pos())
+    } else {
+        (1 + u64::from(pol.priority), pol.insert_pos())
+    }
+}
+
+/// The policy for a packet, the one with an index and the one with a selector
+/// are those that reading the whole SPD gives, among many policies with
+/// prefixes within each other: as they come, replace each other, go, and with
+/// other thresholds for which of them are hashed.
+fn smoke_xfrm_policies_are_found_as_in_a_list() -> TestResult {
+    in_ns(0x92, |ns| {
+        let n = super::net(ns);
+        let mut numbers = Numbers(0x5350_4431);
+        let mut list: Vec<(u8, Arc<XfrmPolicy>)> = Vec::new();
+        for round in 0..4 {
+            for _ in 0..200 {
+                let (dir, pol) = some_policy(&mut numbers);
+                let same = list.iter().position(|(d, p)| {
+                    *d == dir
+                        && p.ptype == pol.ptype
+                        && p.if_id == pol.if_id
+                        && p.sel == pol.sel
+                        && p.mark == pol.mark
+                });
+                if let Some(at) = same {
+                    check!(
+                        matches!(n.policy_insert(dir, &pol, true), Err(EEXIST)),
+                        "one like it is there"
+                    );
+                    let (_, old) = list.remove(at);
+                    let index = old.index();
+                    let replaced = n.policy_insert(dir, &pol, false);
+                    check!(
+                        matches!(replaced, Ok(Some(ref o)) if Arc::ptr_eq(o, &old)),
+                        "it takes the place of the one like it"
+                    );
+                    check!(pol.index() == index, "and its index");
+                } else {
+                    check!(
+                        matches!(n.policy_insert(dir, &pol, true), Ok(None)),
+                        "a new policy"
+                    );
+                }
+                list.push((dir, pol));
+            }
+            compare_policies(&n, &list, &mut numbers)?;
+            for _ in 0..100 {
+                let at = numbers.below(list.len() as u64) as usize;
+                let (dir, old) = list[at].clone();
+                if numbers.below(2) == 0 {
+                    let new = old.with_tmpls(Vec::new());
+                    check!(n.policy_replace(dir, &old, &new).is_ok(), "a copy goes in");
+                    check!(n.policy_replace(dir, &old, &new).is_err(), "once");
+                    list[at].1 = new;
+                } else {
+                    check!(n.policy_delete(dir, &old), "a policy goes");
+                    check!(!n.policy_delete(dir, &old), "and only once");
+                    list.remove(at);
+                }
+            }
+            compare_policies(&n, &list, &mut numbers)?;
+            let thresholds = [
+                [(16, 8), (64, 32)],
+                [(0, 32), (0, 128)],
+                [(0, 0), (0, 0)],
+                [(32, 32), (128, 128)],
+            ][round];
+            n.spd.lock().pols.set_thresholds(thresholds);
+            compare_policies(&n, &list, &mut numbers)?;
+        }
+        let subs = |(_, p): &&(u8, Arc<XfrmPolicy>)| p.ptype == XFRM_POLICY_TYPE_SUB;
+        check!(
+            n.policy_flush(XFRM_POLICY_TYPE_SUB) == list.iter().filter(subs).count(),
+            "all of one type go"
+        );
+        list.retain(|(_, p)| p.ptype != XFRM_POLICY_TYPE_SUB);
+        compare_policies(&n, &list, &mut numbers)
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_policies_are_found_as_in_a_list);
+
+/// Ask `n` for policies in every way, and `list` for the same.
+fn compare_policies(
+    n: &super::NetXfrm,
+    list: &[(u8, Arc<XfrmPolicy>)],
+    numbers: &mut Numbers,
+) -> Result<(), &'static str> {
+    let mut sorted: Vec<_> = list
+        .iter()
+        .map(|(d, p)| (*d, order(p), p.index()))
+        .collect();
+    sorted.sort_unstable();
+    let all = n.policies();
+    check!(
+        all.iter()
+            .map(|(d, p)| (*d, order(p), p.index()))
+            .eq(sorted.iter().copied()),
+        "all policies, in order"
+    );
+    let count = n.spd.lock().pols.count();
+    for (dir, count) in (0u8..).zip(count) {
+        check!(
+            count == list.iter().filter(|(d, _)| *d == dir).count(),
+            "how many there are for a direction"
+        );
+    }
+    for (dir, p) in list.iter().step_by(5) {
+        let found = n.policy_byid(&p.mark, p.if_id, p.ptype, *dir, p.index(), false);
+        check!(found.is_ok_and(|f| Arc::ptr_eq(&f, p)), "by index");
+        let found = n.policy_bysel(&p.mark, p.if_id, p.ptype, *dir, &p.sel, false);
+        check!(found.is_ok_and(|f| Arc::ptr_eq(&f, p)), "by selector");
+    }
+    let mut hits = 0;
+    for _ in 0..300 {
+        let family = if numbers.below(3) == 0 {
+            AF_INET6
+        } else {
+            AF_INET
+        };
+        let fl = Flow {
+            family,
+            daddr: near(numbers, family),
+            saddr: near(numbers, family),
+            dport: numbers.below(2) as u16,
+            mark: numbers.below(2) as u32,
+            ..Flow::default()
+        };
+        let (dir, if_id) = (numbers.below(3) as u8, numbers.below(2) as u32);
+        for ptype in [XFRM_POLICY_TYPE_MAIN, XFRM_POLICY_TYPE_SUB] {
+            let want = list
+                .iter()
+                .filter(|(d, p)| *d == dir && p.matches(&fl, family, ptype, if_id))
+                .min_by_key(|(_, p)| order(p))
+                .map(|(_, p)| p.index());
+            let found = n.policy_lookup_bytype(ptype, dir, &fl, family, if_id);
+            check!(found.map(|p| p.index()) == want, "for a packet");
+            hits += usize::from(want.is_some());
+        }
+    }
+    check!(hits > 50, "many packets have a policy");
+    Ok(())
+}

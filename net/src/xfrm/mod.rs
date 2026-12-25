@@ -61,6 +61,7 @@ pub mod policy;
 pub mod replay;
 pub mod selector;
 pub mod sock;
+mod spd;
 pub mod state;
 pub mod uapi;
 
@@ -190,15 +191,8 @@ pub fn remove_namespace(net_ns_id: u64) {
         device::state_release(x);
     }
     active_sub(states.len());
-    let pols = {
-        let mut spd = n.spd.lock();
-        let mut all = Vec::new();
-        for d in spd.pols.iter_mut() {
-            all.append(d);
-        }
-        all
-    };
-    for p in &pols {
+    let pols = n.spd.lock().pols.drain(|_| true);
+    for (_, p) in &pols {
         device::policy_release(p);
     }
     active_sub(pols.len());
