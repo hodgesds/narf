@@ -214,7 +214,15 @@ fn charge_current_chain(bytes: u64, force: bool) -> Result<(MemcgId, u64), (Memc
     // `fn(u64, u64, bool) -> Result<MemcgId, MemcgId>`; the round trip
     // through `usize` preserves the function pointer.
     let f: fn(u64, u64, bool) -> Result<MemcgId, MemcgId> = unsafe { core::mem::transmute(ptr) };
-    match f(pid, bytes, force) {
+    // A refusal may be for pages that the CPUs keep ready for sockets.
+    let charged = f(pid, bytes, force).or_else(|full| {
+        if crate::sock_memcg::drain(full) {
+            f(pid, bytes, force)
+        } else {
+            Err(full)
+        }
+    });
+    match charged {
         Ok(id) => Ok((id, pid)),
         Err(id) => {
             DENIALS.fetch_add(1, Ordering::Relaxed);
@@ -229,7 +237,13 @@ fn charge_current_chain(bytes: u64, force: bool) -> Result<(MemcgId, u64), (Memc
 /// See [`crate::memcg::MemcgOps::charge`].
 pub(crate) fn charge_memcg(id: MemcgId, bytes: u64) -> Result<MemcgId, MemcgId> {
     let pid = current_charge_pid().unwrap_or(0);
-    let charged = crate::memcg::charge(id, bytes, pid);
+    let charged = crate::memcg::charge(id, bytes, pid).or_else(|full| {
+        if crate::sock_memcg::drain(full) {
+            crate::memcg::charge(id, bytes, pid)
+        } else {
+            Err(full)
+        }
+    });
     if matches!(charged, Ok(id) if id != 0) {
         USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }
