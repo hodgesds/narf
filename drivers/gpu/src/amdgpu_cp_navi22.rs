@@ -674,6 +674,14 @@ pub(crate) mod pm4 {
             0,
         ]
     }
+    /// `gfx_v10_0_ring_emit_fence` with AMDGPU_FENCE_FLAG_64BIT and no interrupt.
+    pub(crate) fn release_mem_64(address: u64, value: u64) -> [u32; 8] {
+        let mut words = release_mem(address, value as u32);
+        // linux: PACKET3_RELEASE_MEM_DATA_SEL(2) | PACKET3_RELEASE_MEM_INT_SEL(0)
+        words[2] = 2 << 29;
+        words[6] = (value >> 32) as u32;
+        words
+    }
     /// `PACKET3(SET_BASE, 2)` CE partition base from `gfx_v10_0_cp_gfx_start`.
     pub(crate) fn ce_partition_base() -> [u32; 4] {
         // linux-lit: 3=PACKET3_BASE_INDEX(CE_PARTITION_BASE)
@@ -833,6 +841,23 @@ pub(crate) mod pm4 {
             seq,
             6, // linux: SDMA_PKT_HEADER_OP(SDMA_OP_TRAP)
             0, // linux: SDMA_PKT_TRAP_INT_CONTEXT_INT_CONTEXT(0)
+        ]
+    }
+    /// `sdma_v5_2_ring_emit_fence` with AMDGPU_FENCE_FLAG_64BIT and no
+    /// interrupt: a FENCE for each half, the low one first.
+    pub(crate) fn sdma_fence_64(address: u64, value: u64) -> [u32; 8] {
+        let high = address + 4;
+        [
+            // linux: SDMA_PKT_HEADER_OP(SDMA_OP_FENCE) | SDMA_PKT_FENCE_HEADER_MTYPE(0x3)
+            5 | (3 << 16),
+            address as u32,
+            (address >> 32) as u32,
+            value as u32,
+            // linux: SDMA_PKT_HEADER_OP(SDMA_OP_FENCE) | SDMA_PKT_FENCE_HEADER_MTYPE(0x3)
+            5 | (3 << 16),
+            high as u32,
+            (high >> 32) as u32,
+            (value >> 32) as u32,
         ]
     }
     /// SDMA_OP_INDIRECT, VMID0, no CSA (`sdma_v5_2_ring_emit_ib`).

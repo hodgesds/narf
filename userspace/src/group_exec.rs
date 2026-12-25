@@ -185,6 +185,15 @@ pub(crate) fn condemned(task: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// `task` has given its new program to the main thread's task ([`hand_over`]) and
+/// only the task ends: in Linux the thread itself goes on.
+pub(crate) fn handed_over(task: u64) -> bool {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.image_ready.load(Ordering::SeqCst) && t.group_exec.exec_task() == Some(task)
+    })
+    .unwrap_or(false)
+}
+
 /// Start the exit of `task`'s whole group. False if `task` should exit alone,
 /// because another thread's exec has condemned it.
 pub(crate) fn begin_group_exit(task: u64) -> bool {
@@ -289,6 +298,9 @@ pub(crate) fn hand_over(
 /// observers, and leave the stack for good — or, for a leader whose group
 /// lives on, sleep until the group is dead or an exec wants the task back.
 pub(crate) fn finish_exit(ctx: &mut dyn TrapContext, pid: u64, task: u64) -> ! {
+    // `do_exit` runs `perf_event_exit_task` before `exit_files`, so a ring that
+    // this task's files hold has its last records.
+    crate::perf_event::exit_task(pid, task);
     // `do_exit` runs `exit_files` before `exit_notify`: by the time the parent
     // sees a zombie, a pipe this was the last writer of is closed and every
     // filesystem has been told about its files.

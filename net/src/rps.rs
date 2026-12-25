@@ -565,6 +565,14 @@ pub fn rx_queue_default_mask(net_ns_id: u64, ifindex: u32, queue: u16) {
     }
 }
 
+/// `net_rx_queue_update_kobjects` for a new device that sysfs does not have.
+#[inline(never)]
+pub(crate) fn register_queues(net_ns_id: u64, ifindex: u32, name: &str) {
+    for queue in 0..real_num_rx_queues(name) {
+        rx_queue_default_mask(net_ns_id, ifindex, queue);
+    }
+}
+
 /// `netif_set_real_num_rx_queues(dev, rxq)` after a channel change from
 /// `old` to `new` RX queues on device `name`: `net_rx_queue_update_kobjects`
 /// releases the queues past `new` (`rx_queue_release` frees their

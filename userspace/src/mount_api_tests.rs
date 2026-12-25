@@ -46,6 +46,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
             FsContext {
                 fsname: String::from("mount-release-probe"),
                 created: Some(Arc::new(ReleaseProbe(released.clone()))),
+                active: None,
                 options: BTreeMap::new(),
                 sb_flags: 0,
                 sb_mask: 0,
@@ -135,10 +136,12 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
                     flags: 0,
                     devname: None,
                     propagation: MountPropagation::default(),
+                    active: None,
                 }],
                 flags: narf_filesystem::mnt_flags::READONLY,
                 devname: None,
                 propagation: MountPropagation::default(),
+                active: None,
             },
         )
     });
@@ -219,6 +222,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
                 flags: 0,
                 devname: None,
                 propagation: MountPropagation::default(),
+                active: None,
             },
         )
     });
@@ -257,3 +261,99 @@ kernel_test_in!(
     "userspace/mount-api",
     smoke_mount_operation_pins_attrs_after_concurrent_close
 );
+
+/// A mount that is not attached keeps its superblock active, as one in a mount
+/// table does (`mnt->mnt.mnt_sb`): an unmount of what it was copied from does not
+/// shut that down, closing its descriptor does. An `O_PATH` one keeps only that of
+/// the mount it is on.
+fn smoke_detached_mount_keeps_its_superblock() -> TestResult {
+    const TOP: &str = "/__narf_detached_top";
+    const BELOW: &str = "/__narf_detached_top/below";
+    let auth = narf_filesystem::bootstrap_mount_authority();
+    let registry = narf_filesystem::registry();
+    let active = |fs: &Arc<dyn FsInstance>| narf_filesystem::active_of(&**fs).is_some();
+    for (purpose, want) in [
+        (CloneFor::Detached, [true, true]),
+        (CloneFor::Walk, [true, false]),
+    ] {
+        let mounted =
+            ["top", "below"].map(|name| Arc::new(narf_filesystem::MemFs::new(name)) as Arc<_>);
+        let [top, below]: &[Arc<dyn FsInstance>; 2] = &mounted;
+        let _ = crate::handlers::poll_blocking(top.root().mkdir("below"));
+        let (Ok(on_top), Ok(on_below)) = (
+            registry.mount_arc(&auth, TOP, top.clone()),
+            registry.mount_arc(&auth, BELOW, below.clone()),
+        ) else {
+            return TestResult::Fail("mount failed");
+        };
+        let tree = registry.clone_mount_tree(TOP, true, purpose);
+        let unmounted =
+            registry.unmount(&on_below, BELOW).is_ok() && registry.unmount(&on_top, TOP).is_ok();
+        let Some(mount) = tree.ok().and_then(MountObject::from_tree) else {
+            return TestResult::Fail("the mounts were not copied");
+        };
+        if !unmounted {
+            return TestResult::Fail("unmount failed");
+        }
+        let root = MountRoot::of(&mount.fs);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        with_mounts(|mounts| mounts.insert(id, mount));
+        let file = MountObjectFile::new(id, root);
+        if [active(top), active(below)] != want {
+            return TestResult::Fail("a copied mount keeps the wrong superblocks");
+        }
+        // As `move_mount` does; what it attached may be unmounted before the
+        // descriptor is closed.
+        drop(with_mounts(|mounts| mounts.remove(&id)));
+        if [active(top), active(below)] != [true, false] {
+            return TestResult::Fail("the descriptor of an attached mount does not keep it");
+        }
+        drop(file);
+        if active(top) || active(below) {
+            return TestResult::Fail("closing the mount left its superblock active");
+        }
+    }
+    let _ = narf_filesystem::__test_flush_deactivations();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/mount-api",
+    smoke_detached_mount_keeps_its_superblock
+);
+
+/// So does a filesystem context, from `FSCONFIG_CMD_CREATE` on: what was made
+/// and never mounted is shut down with the last descriptor.
+fn smoke_fscontext_keeps_its_superblock() -> TestResult {
+    let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("context"));
+    let Ok(active) = narf_filesystem::activate_created(&fs, Some("none")) else {
+        return TestResult::Fail("a new filesystem did not become active");
+    };
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    with_contexts(|contexts| {
+        contexts.insert(
+            id,
+            FsContext {
+                fsname: String::from("context"),
+                created: Some(fs.clone()),
+                active: Some(active),
+                options: BTreeMap::new(),
+                sb_flags: 0,
+                sb_mask: 0,
+                uid: 0,
+                gid: 0,
+                phase: CtxPhase::AwaitingMount,
+            },
+        )
+    });
+    let file = FsContextFile { id };
+    let held = narf_filesystem::active_of(&*fs).is_some();
+    drop(file);
+    if !held || narf_filesystem::active_of(&*fs).is_some() {
+        return TestResult::Fail("the superblock does not go with the context");
+    }
+    if !narf_filesystem::__test_flush_deactivations() || Arc::strong_count(&fs) != 1 {
+        return TestResult::Fail("a filesystem that was never mounted was not shut down");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/mount-api", smoke_fscontext_keeps_its_superblock);

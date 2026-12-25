@@ -161,8 +161,24 @@ fn park_inherited_state_for(devices: &[BusDevice]) {
             continue;
         }
         if let Ok((_, cap)) = claim_device_cap(&authority, device.addr) {
-            let _ = crate::pci::park_inherited_mastering(&cap, device);
-            let _ = crate::pci::park_inherited_interrupts(&cap, device);
+            let mastering = crate::pci::park_inherited_mastering(&cap, device);
+            let interrupts = crate::pci::park_inherited_interrupts(&cap, device);
+            // Per-driver reset audit (#4268): record what was
+            // inherited armed, whether parking read back clear,
+            // and the DMA-drain verdict the probe gate consumes.
+            let parked = mastering.is_ok() && interrupts.is_ok();
+            let drain = if mastering == Ok(true) {
+                crate::pci::drain_inherited_dma(&cap, device)
+            } else {
+                crate::reset_audit::DrainVerdict::NotChecked
+            };
+            crate::reset_audit::record_inherited(
+                device,
+                mastering == Ok(true),
+                interrupts == Ok(true),
+                parked,
+                drain,
+            );
         }
     }
 }

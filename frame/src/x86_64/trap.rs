@@ -1708,6 +1708,33 @@ fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState
     }
 }
 
+/// `perf_sw_event` with the registers of `frame` and the address `addr`: run
+/// `note`, which notes a software event, so that a sample of it has both.
+fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
+    if !narf_lib::perf::enabled() {
+        return note();
+    }
+    let state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.rip, Some(&state), || {
+        narf_lib::perf::with_event_address(addr, note);
+    });
+}
+
+/// Count a page fault of the running task that was healed without I/O.
+fn account_minor_fault() {
+    narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+}
+
+/// The address of the last page fault.
+fn read_cr2() -> u64 {
+    let cr2: u64;
+    // SAFETY: reading CR2 at CPL 0 is always defined.
+    unsafe {
+        core::arch::asm!("mov {v}, cr2", v = out(reg) cr2, options(nomem, nostack, preserves_flags));
+    }
+    cr2
+}
+
 /// Rewrite `frame` so `iretq` resumes kernel code at `pc` on `sp` with
 /// interrupts masked (the overflow test's task-retire continuation).
 fn resume_kernel_at(frame: &mut TrapFrame, pc: u64, sp: u64) {
@@ -1904,8 +1931,9 @@ const fn scheduler_user_return_allowed(cs: u64, vector: u64) -> bool {
 /// It is a user task's data breakpoint, hit by the kernel's own access to the
 /// watched user address (copy to or from user memory), or by user code just
 /// before it entered the kernel. The breakpoint traps after the access
-/// completes: note it in the task's virtual DR6 for its tracer and carry on at
-/// the interrupted instruction, which may be the first of a kernel entry. The
+/// completes: note it in the task's virtual DR6 for its tracer, or count it for
+/// the perf event that made it, and carry on at the interrupted instruction,
+/// which may be the first of a kernel entry. The
 /// kernel uses no #DB of its own, so one with another reason, or none, has
 /// nothing to do.
 fn debug_kernel(frame: &mut TrapFrame) {
@@ -1918,6 +1946,14 @@ fn debug_kernel(frame: &mut TrapFrame) {
     super::debug_trap_tests::observe(frame);
     // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
     let dr6 = unsafe { debugreg::kernel_trap() };
+    let (perf, bits) = debugreg::perf_hits(dr6);
+    let dr6 = dr6 & !bits;
+    if perf != 0 {
+        let state = interrupted_state(frame);
+        narf_interrupts::with_interrupted_state(frame.rip, Some(&state), || {
+            narf_userspace::perf_event::on_kernel_breakpoints(perf);
+        });
+    }
     if dr6 & DR_TRAP_BITS != 0 {
         narf_scheduler::stackful::note_current_user_breakpoints(dr6 & DR_TRAP_BITS);
     }
@@ -2287,10 +2323,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // task-bound page-faults event tracking the task is attributed
         // through the hook. MIN/MAJ are counted at the resolution site,
         // once the fault is known to have healed.
-        narf_lib::perf::note_sw_event(
-            narf_userspace::handlers::current_task_id(),
-            narf_lib::perf::SW_PAGE_FAULTS,
-        );
+        // `do_user_addr_fault`: "perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1,
+        // regs, address)".
+        note_fault_event(frame, read_cr2(), || {
+            narf_lib::perf::note_sw_event(
+                narf_userspace::handlers::current_task_id(),
+                narf_lib::perf::SW_PAGE_FAULTS,
+            );
+        });
         // PF error code (Intel SDM Vol. 3 §4.7):
         //   bit 0 (P): set if fault was a present-page violation
         //   bit 1 (W): set if write
@@ -2321,6 +2361,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     return;
                 }
             }
+        }
+        // `trace_page_fault_entries`. Not on a stack that has run out.
+        if from_user {
+            narf_lib::tracepoint::page_fault_user(cr2, frame.rip, ec);
+        } else {
+            narf_lib::tracepoint::page_fault_kernel(cr2, frame.rip, ec);
         }
 
         // DIAG (stall-watchdog): detect a fault LOOP — the same CPU faulting on
@@ -2405,7 +2451,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if refusing_key.is_none() && p_clear && (from_user || cr2_in_user_half) {
             if from_user && narf_userspace::handlers::handle_numa_hint_fault(cr2) {
                 // A NUMA hinting fault heals without I/O: a minor fault.
-                narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+                note_fault_event(frame, cr2, account_minor_fault);
                 return;
             }
             if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -2495,10 +2541,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     }
                     if grown.is_ok() {
                         // Stack growth heals without I/O: a minor fault.
-                        narf_lib::kstat::account_fault(
-                            narf_userspace::handlers::current_task_id(),
-                            false,
-                        );
+                        note_fault_event(frame, cr2, account_minor_fault);
                         return;
                     }
                 }
@@ -2542,10 +2585,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     }
                     if remapped.is_ok() {
                         // A COW split heals without I/O: a minor fault.
-                        narf_lib::kstat::account_fault(
-                            narf_userspace::handlers::current_task_id(),
-                            false,
-                        );
+                        note_fault_event(frame, cr2, account_minor_fault);
                         if from_user {
                             drop(as_arc);
                             crate::bare::reclaim_wait::throttle_over_high();
@@ -2575,10 +2615,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // task whether or not a signal handler is installed: count it here,
         // before delivery is decided below.
         if frame.vector == 17 {
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_ALIGNMENT_FAULTS,
-            );
+            note_fault_event(frame, 0, || {
+                narf_lib::perf::note_sw_event(
+                    narf_userspace::handlers::current_task_id(),
+                    narf_lib::perf::SW_ALIGNMENT_FAULTS,
+                );
+            });
         }
         if let Some(hook) = narf_userspace::sync_signal_hook() {
             let vector = frame.vector;

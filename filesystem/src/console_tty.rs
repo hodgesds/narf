@@ -1589,6 +1589,28 @@ pub fn vt_perm(port: &TtyPort) -> bool {
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
 }
 
+/// `VT_WAITACTIVE` and `VT_WAITEVENT` on the tty `port`, which sleep; `None` for any
+/// other ioctl.
+pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<'static, u64>> {
+    match cmd {
+        crate::devfs_pty::VT_WAITACTIVE => {
+            let allowed = vt_perm(port);
+            Some(Box::pin(async move {
+                if !allowed {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
+                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
+                crate::vt::wait_active(target).await?;
+                Ok(0)
+            }))
+        }
+        crate::devfs_vt::VT_WAITEVENT => {
+            Some(Box::pin(crate::devfs_vt::wait_event_ioctl(arg as usize)))
+        }
+        _ => None,
+    }
+}
+
 /// The ioctls about the keyboard and the font of a VT that `vt_k_ioctl` has
 /// beside the modes. A UART has none.
 pub fn keyboard_ioctl(port: &TtyPort, cmd: u32, arg: usize) -> Result<u64, crate::FsError> {
@@ -1643,8 +1665,9 @@ pub fn tiocgsid() -> u64 {
 
 /// The framebuffer console's text grid changed (installed by the userspace
 /// crate as `narf_console`'s grid hook). Linux's `vc_do_resize` does the
-/// same for each VT: rows and columns become its winsize, and its foreground
-/// process group gets SIGWINCH. The serial line is unaffected.
+/// same for each VT: rows and columns become its winsize, its foreground
+/// process group gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`. The serial
+/// line is unaffected.
 pub fn grid_changed(cols: u16, rows: u16) {
     for port in vt_ports() {
         port.resize(WinSize {
@@ -1654,6 +1677,7 @@ pub fn grid_changed(cols: u16, rows: u16) {
             ypixel: 0,
         });
     }
+    crate::vt::post_resize();
 }
 
 /// Test-only: clear the line disciplines of `ttyS0` and the VTs and set them

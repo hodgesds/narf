@@ -285,6 +285,28 @@ impl Slot {
     fn reg_wait(&mut self, reg: u32, reference: u32, mask: u32) -> Result<(), Error> {
         self.push(&[8 | 3 << 28, reg << 2, 0, reference, mask, 0xfff << 16 | 10])
     }
+    /// sdma_v7_0_ring_emit_reg_write_reg_wait. The wait on `reg0` in between
+    /// always passes: it takes the cycle in which `reg1`, an engine's ACK,
+    /// drops what the engine's last request left there.
+    fn reg_write_reg_wait(
+        &mut self,
+        reg0: u32,
+        reg1: u32,
+        reference: u32,
+        mask: u32,
+    ) -> Result<(), Error> {
+        self.wreg(reg0, reference)?;
+        self.reg_wait(reg0, 0, 0)?;
+        self.reg_wait(reg1, mask, mask)
+    }
+    /// sdma_v7_0_ring_emit_fence with AMDGPU_FENCE_FLAG_64BIT: an uncached
+    /// FENCE for each half, the low one first.
+    fn fence_64(&mut self, address: u64, value: u64) -> Result<(), Error> {
+        for (at, half) in [(address, value), (address + 4, value >> 32)] {
+            self.push(&[0x30005, at as u32, (at >> 32) as u32, half as u32])?;
+        }
+        Ok(())
+    }
 }
 /// One kernel SDMA operation on VMID0 (framebuffer-aperture) addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,10 +456,12 @@ fn kernel_words(
 /// sdma_v7_0's frame for one client job, as amdgpu_vm_flush and
 /// amdgpu_ib_schedule emit it on the ring:
 ///
+/// - when `job.gart_flush`, a flush of VMID 0 through the same engine;
 /// - when `job.flush`, the pipeline sync (sdma_v7_0_ring_emit_pipeline_sync:
 ///   poll the fence word until it equals `seq - 1`) and the VM flush
 ///   (gmc_v12_0_emit_flush_gpu_tlb on the GFX hub through engine 11:
-///   context page-table base, then invalidate request and ACK wait);
+///   context page-table base, then the invalidate request, a read of it and
+///   the ACK wait);
 /// - when `job.map_pasid`, the PASID mapping (IH_VMID_0_LUT + vmid at
 ///   OSSSYS dword base `oss`);
 /// - when `job.mem_sync`, a GCR_REQ cache flush (sdma_v7_0_ring_emit_mem_sync);
@@ -446,6 +470,7 @@ fn kernel_words(
 /// - each IB as sdma_v7_0_ring_emit_ib: NOPs so the 6-dword INDIRECT packet
 ///   ends on an 8-dword boundary (the slot starts on one), the VMID in the
 ///   header, a 32-byte aligned base and no CSA;
+/// - when `job.user_fence`, the 64-bit fence there (two FENCE packets);
 /// - the fence (sdma_v7_0_ring_emit_fence: uncached 32-bit FENCE of `seq`
 ///   to `fence`), then NOPs (zero) to the slot's end.
 ///
@@ -472,6 +497,17 @@ fn job_words(
         pos: 0,
     };
     let vmid = u32::from(job.vmid);
+    if let Some((address, value)) = job.gart_flush {
+        let hub = &crate::amdgpu_vmhub_regs::GFXHUB_V12_0;
+        let eng = hub.eng_distance * INV_ENGINE;
+        slot.reg_write_reg_wait(
+            gc + hub.inv_eng0_req + eng,
+            gc + hub.inv_eng0_ack + eng,
+            crate::amdgpu_vmhub_regs::invalidate_req(0, 0),
+            1,
+        )?;
+        slot.fence_64(address, value)?;
+    }
     if job.flush {
         slot.push(&[
             8 | 3 << 28 | 1 << 31,
@@ -489,11 +525,12 @@ fn job_words(
         }
         slot.wreg(gc + hub.ctx0_pt_base_lo + ctx, job.pd_addr as u32)?;
         slot.wreg(gc + hub.ctx0_pt_base_hi + ctx, (job.pd_addr >> 32) as u32)?;
-        slot.wreg(
+        slot.reg_write_reg_wait(
             gc + hub.inv_eng0_req + eng,
+            gc + hub.inv_eng0_ack + eng,
             crate::amdgpu_vmhub_regs::invalidate_req(job.vmid, 0),
+            1 << vmid,
         )?;
-        slot.reg_wait(gc + hub.inv_eng0_ack + eng, 1 << vmid, 1 << vmid)?;
         if hub.semaphore {
             slot.wreg(gc + hub.inv_eng0_sem + eng, 0)?;
         }
@@ -531,21 +568,10 @@ fn job_words(
             0,
         ])?;
     }
-    slot.push(&[0x30005, fence as u32, (fence >> 32) as u32, seq])?;
     if let Some((address, ticket)) = job.user_fence {
-        // The job's own fence first, then the user fence, high dword
-        // first: a client polling the slot sees the ticket only after the
-        // IBs ran, and never a newer low half under an older high half.
-        // SDMA_OP_WRITE / SUBOP_WRITE_LINEAR of one dword each.
-        slot.push(&[
-            2,
-            (address + 4) as u32,
-            ((address + 4) >> 32) as u32,
-            0,
-            (ticket >> 32) as u32,
-        ])?;
-        slot.push(&[2, address as u32, (address >> 32) as u32, 0, ticket as u32])?;
+        slot.fence_64(address, ticket)?;
     }
+    slot.push(&[0x30005, fence as u32, (fence >> 32) as u32, seq])?;
     Ok(slot.words)
 }
 #[derive(Debug)]

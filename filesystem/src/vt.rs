@@ -211,6 +211,7 @@ fn notify_switch(old: u32, target: u32) {
     }
     crate::sysfs::notify_tty_active();
     ACTIVE_CHANGED.notify(1);
+    post_event(VT_EVENT_SWITCH, old, target);
     narf_console::notify_vt_switch(target);
 }
 
@@ -346,22 +347,133 @@ pub fn release_display(vt: u32, response: u64) -> Result<(), ()> {
     Ok(())
 }
 
+/// `VT_WAITEVENT`'s events (`include/uapi/linux/vt.h`).
+const VT_EVENT_SWITCH: u32 = 0x01;
+const VT_EVENT_RESIZE: u32 = 0x08;
+const VT_MAX_EVENT: u32 = 0x0F;
+
+/// `struct vt_event`, without the padding: an event, the VT that it was on and the
+/// one that it is on now.
+type VtEvent = [u32; 3];
+
+/// `vt_events`: who waits for which events, and what came, by the id of the wait.
+static EVENT_WAITS: IrqSafeSpinLock<BTreeMap<u64, (u32, Option<VtEvent>)>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+static EVENT_POSTED: Readiness = Readiness::new(0);
+
+/// `vt_event_post`. A wait that has not ended yet has the last event that it is
+/// for. Runs under no VT lock.
+fn post_event(event: u32, old: u32, new: u32) {
+    let mut wake = false;
+    for (mask, got) in EVENT_WAITS.lock().values_mut() {
+        if *mask & event != 0 {
+            *mask = event;
+            *got = Some([event, old, new]);
+            wake = true;
+        }
+    }
+    if wake {
+        EVENT_POSTED.notify(1);
+    }
+}
+
+/// The text of every VT has another size (`vc_do_resize`).
+pub(crate) fn post_resize() {
+    for vt in (1..=MAX_VT).filter(|&vt| is_allocated(vt)) {
+        post_event(VT_EVENT_RESIZE, vt, vt);
+    }
+}
+
+/// `vt_event_wait`.
+struct WaitEvent {
+    id: u64,
+    signals: crate::killable::SignalWatch,
+}
+
+impl Future for WaitEvent {
+    type Output = Result<VtEvent, crate::FsError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _ = EVENT_POSTED.arm(self.id, 1, cx.waker());
+        self.signals.arm(cx.waker());
+        let got = EVENT_WAITS.lock().get(&self.id).and_then(|wait| wait.1);
+        if let Some(got) = got {
+            return Poll::Ready(Ok(got));
+        }
+        if self.signals.interrupted() {
+            return Poll::Ready(Err(crate::FsError::Interrupted));
+        }
+        self.signals.sleep_interruptible();
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitEvent {
+    fn drop(&mut self) {
+        EVENT_POSTED.disarm(self.id);
+        EVENT_WAITS.lock().remove(&self.id);
+    }
+}
+
+/// `VT_WAITEVENT`: sleep until one of the events in `mask` comes, or a signal
+/// (`EINTR`). A bit that is no event is `EINVAL`. The screen is never blanked, so
+/// `VT_EVENT_BLANK` and `VT_EVENT_UNBLANK` do not come.
+pub(crate) async fn wait_event(mask: u32) -> Result<VtEvent, crate::FsError> {
+    if mask & !VT_MAX_EVENT != 0 {
+        return Err(crate::FsError::InvalidData);
+    }
+    let wait = WaitEvent {
+        id: NEXT_WAITER.fetch_add(1, Ordering::Relaxed),
+        signals: crate::killable::SignalWatch::new(),
+    };
+    EVENT_WAITS.lock().insert(wait.id, (mask, None));
+    wait.await
+}
+
+/// `VT_RESIZE`: `cols` columns and `rows` rows for the text of every VT, 0 for as
+/// many as it has. `EINVAL` if the screen has no room for them.
+pub(crate) fn resize(cols: u16, rows: u16) -> Result<(), crate::FsError> {
+    /// `VC_MAXCOL`, `VC_MAXROW`.
+    const MOST: u16 = 32767;
+    if cols > MOST || rows > MOST {
+        return Err(crate::FsError::InvalidData);
+    }
+    match narf_console::resize_vt_text(u32::from(cols), u32::from(rows)) {
+        Some(true) => Ok(()),
+        Some(false) => Err(crate::FsError::InvalidData),
+        // `dummycon` has nothing to say about it.
+        None => {
+            let or_same = |new: u16, old: u16| if new == 0 { old } else { new };
+            let was = crate::console_tty::vt_port(1).winsize();
+            let (cols, rows) = (or_same(cols, was.cols), or_same(rows, was.rows));
+            if (cols, rows) != (was.cols, was.rows) {
+                crate::console_tty::grid_changed(cols, rows);
+            }
+            Ok(())
+        }
+    }
+}
+
 struct WaitActive {
     target: u32,
     id: u64,
+    signals: crate::killable::SignalWatch,
 }
 
 impl Future for WaitActive {
     type Output = Result<(), crate::FsError>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Register before checking, so completion cannot race past the wait.
         let _ = ACTIVE_CHANGED.arm(self.id, 1, cx.waker());
+        self.signals.arm(cx.waker());
         if active_vt() == self.target {
             ACTIVE_CHANGED.disarm(self.id);
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
+            return Poll::Ready(Ok(()));
         }
+        if self.signals.interrupted() {
+            return Poll::Ready(Err(crate::FsError::Interrupted));
+        }
+        self.signals.sleep_interruptible();
+        Poll::Pending
     }
 }
 
@@ -371,7 +483,8 @@ impl Drop for WaitActive {
     }
 }
 
-/// Sleep until the requested VT is active. No state/IRQ lock crosses await;
+/// Sleep until the requested VT is active, or a signal comes (`EINTR`). No state/IRQ
+/// lock crosses await;
 /// the future unregisters its durable wake on completion or cancellation.
 pub fn wait_active(target: u32) -> crate::FsFuture<'static, ()> {
     if !(1..=MAX_VT).contains(&target) {
@@ -380,6 +493,7 @@ pub fn wait_active(target: u32) -> crate::FsFuture<'static, ()> {
     alloc::boxed::Box::pin(WaitActive {
         target,
         id: NEXT_WAITER.fetch_add(1, Ordering::Relaxed),
+        signals: crate::killable::SignalWatch::new(),
     })
 }
 

@@ -67,6 +67,7 @@ use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
 use narf_ipc::{channel, Consumer, Producer};
+use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // Driver-runtime abstraction — same import shape works for the
 // kernel runtime (`feature = "kernel"`, default) and a future
@@ -2311,12 +2312,11 @@ const IRQ_MASK: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020;
 /// The receive filter at open. LINUX-GAP: Linux builds the hash from
 /// the device's multicast list, which on an up interface always holds
 /// the stack's own groups (IPv6 all-nodes / solicited-node, IGMP
-/// all-hosts). NARF's IPv6/IGMP stack does not register its groups
-/// through `dev_hw_addr_add`, so a hash built from the list would
-/// filter IPv6 neighbour discovery; the driver therefore accepts all
-/// multicast (`IFF_ALLMULTI`'s program) until the stack registers
-/// its groups.
-fn default_rx_mode(ver: u32) -> crate::rtl8168::mac::RxMode {
+/// all-hosts) and those of sockets. NARF's stack does not register all
+/// of them (`STACK_REGISTERS_MC_GROUPS`), so a hash built from the list
+/// would filter some; the driver therefore accepts all multicast
+/// (`IFF_ALLMULTI`'s program) until it does.
+pub(crate) fn default_rx_mode(ver: u32) -> crate::rtl8168::mac::RxMode {
     crate::rtl8168::mac::rx_mode(ver, false, true, &[])
 }
 
@@ -2608,16 +2608,11 @@ impl narf_net::iface::DeviceControl for RtlMtuControl {
     }
 }
 
-/// Whether NARF's stack registers its own multicast groups (IPv6
-/// all-nodes / solicited-node, IGMP) through `dev_hw_addr_add`. It does
-/// not yet, so the driver keeps accepting all multicast; see
-/// [`default_rx_mode`] (LINUX-GAP).
-const STACK_REGISTERS_MC_GROUPS: bool = false;
-
 /// The receive filter for a stack request: Linux's `rtl_set_rx_mode`
 /// computation, with all-multicast forced while the stack's own groups
-/// are not in the list (LINUX-GAP, see [`default_rx_mode`]).
-fn rx_mode_for(
+/// are not in the list (LINUX-GAP, see [`default_rx_mode`]). The RTL8126
+/// and RTL8127 use it too.
+pub(crate) fn rx_mode_for(
     ver: u32,
     promisc: bool,
     allmulti: bool,

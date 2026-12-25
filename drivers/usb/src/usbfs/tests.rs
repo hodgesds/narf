@@ -1218,7 +1218,7 @@ kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_node_names_and_metadata);
 fn smoke_usbfs_root_hub() -> TestResult {
     reset();
     let Some(hub) = usbdev::root_hubs().first().copied() else {
-        return TestResult::Skip("no xHCI root hub");
+        return TestResult::Skip("no root hub");
     };
     let file = __open_for_test(Target::RootHub(hub), None, true);
     let other = __open_for_test(Target::RootHub(hub), None, true);
@@ -1259,7 +1259,7 @@ fn smoke_usbfs_root_hub() -> TestResult {
             char::decode_utf16(s[2..].chunks(2).map(|w| u16::from_le_bytes([w[0], w[1]])))
                 .map(|c| c.unwrap_or('?'))
                 .collect();
-        if text != "xHCI Host Controller" {
+        if text != crate::usb_sysfs::hcd_of(hub.controller).product {
             return Err("the root hub's product string is hcd.c's");
         }
         if hub.ports >= 1 {
