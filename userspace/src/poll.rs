@@ -79,54 +79,28 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
         // deadlocks the task — libinput/libwayland nest event loops, so a
         // `poll()` over an inner-epoll fd would otherwise hang. Mirrors
         // `poll_fd_readiness` / `EpollInstance::poll_readiness`.
-        let files: Vec<Option<(Arc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
-            fds.iter()
-                .map(|item| {
-                    if item.fd < 0 {
-                        None
-                    } else {
-                        let entry = t.get(item.fd as u32)?;
-                        Some((entry.ops.clone(), t.offset(item.fd as u32)?))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
         let mut n_ready = 0usize;
-        for (item, slot) in fds.iter_mut().zip(files.iter()) {
-            if item.fd < 0 {
-                // POSIX: negative fd → ignored, revents = 0.
-                item.revents = 0;
-                continue;
-            }
-            match slot {
-                None => {
-                    // fd not open → POLLNVAL regardless of events.
-                    item.revents = POLL_NVAL as u16;
-                    n_ready += 1;
-                }
-                Some((o, offset)) => {
-                    let mask = o.poll_readiness_at(*offset);
-                    // OR in ERR/HUP/NVAL so they're always returned
-                    // even if the caller didn't ask for them (POSIX).
-                    let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
-                    let want = item.events | always;
-                    let ready = (mask as u16) & want;
-                    item.revents = ready;
-                    if ready != 0 {
-                        // This poll result is about to be returned to the
-                        // caller, so it owns any per-open change edge in the
-                        // readiness mask. In particular, procfs mountinfo
-                        // reports POLLPRI|POLLERR once per namespace change;
-                        // leaving that edge pending after ppoll() makes GLib
-                        // rescan the mount table in a zero-timeout loop.
-                        // Passive probes use installed_poll_files_ready()
-                        // instead and deliberately do not acknowledge.
-                        o.acknowledge_poll_readiness(ready as u32);
-                        n_ready += 1;
-                    }
-                }
-            }
+        for part in fds.chunks_mut(POLL_CHUNK) {
+            let files: Vec<Option<(Arc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
+                part.iter()
+                    .map(|item| {
+                        if item.fd < 0 {
+                            None
+                        } else {
+                            let entry = t.get(item.fd as u32)?;
+                            Some((entry.ops.clone(), t.offset(item.fd as u32)?))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+            // The readiness given to the caller takes any per-open change edge
+            // in it. In particular, procfs mountinfo reports POLLPRI|POLLERR
+            // once per namespace change; leaving that edge pending after
+            // ppoll() makes GLib rescan the mount table in a zero-timeout
+            // loop. Passive probes use installed_poll_files_ready() instead
+            // and deliberately do not acknowledge.
+            n_ready += scan_files(part, &files);
         }
 
         if n_ready > 0 {
@@ -200,40 +174,60 @@ pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Result<Vec<PollFd>, 
     Ok(out)
 }
 
-/// Write `revents` back to the user `pollfd` array at `ptr`.
-///
-/// Best-effort: a fault leaves the result alone (the caller already
-/// has the ready count). Like the parse, the writeback goes through
-/// the fault-guarded copy, never a bare store: the array was mapped
-/// at parse time, but a sibling thread can `munmap` it before the
-/// writeback, and a bare `write_unaligned` would take the same fatal
-/// current-EL abort the parse used to take.
-///
-/// Only the `revents` slots are written: the array is re-read first
-/// so a concurrent user edit of `fd`/`events` survives the
-/// writeback, matching Linux's writeback of just the `revents`
-/// fields.
+/// Write `revents` back to the user `pollfd` array at `ptr`. `Err` is an errno:
+/// `EFAULT` where the array cannot be written (`do_sys_poll`).
 ///
 /// # Safety
 /// Same pointer-validity contract as `parse_pollfds`.
-pub unsafe fn write_pollfds(ptr: *mut u8, fds: &[PollFd]) {
-    if fds.is_empty() {
-        return;
+pub unsafe fn write_pollfds(ptr: *mut u8, fds: &[PollFd]) -> Result<(), i64> {
+    // SAFETY: the caller's contract is that of `write_revents`.
+    unsafe { write_revents(ptr as u64, fds.len(), |i| fds[i].revents) }
+}
+
+/// Write `revents(i)` to each of the `count` entries of the user `pollfd`
+/// array at `ptr`.
+///
+/// Like the parse, the writeback goes through the fault-guarded copy, never a
+/// bare store: the array was mapped at parse time, but a sibling thread can
+/// `munmap` it before the writeback.
+///
+/// Only the `revents` slots change: each part of the array is read again first
+/// so a concurrent user edit of `fd`/`events` survives the writeback, matching
+/// Linux's writeback of just the `revents` fields.
+///
+/// # Safety
+/// The address space of the array is active. The copies check the range.
+unsafe fn write_revents(ptr: u64, count: usize, revents: impl Fn(usize) -> u16) -> Result<(), i64> {
+    let mut room = [0u8; POLL_CHUNK * 8];
+    for first in (0..count).step_by(POLL_CHUNK) {
+        let at = ptr.wrapping_add(first as u64 * 8);
+        let bytes = &mut room[..(count - first).min(POLL_CHUNK) * 8];
+        // SAFETY: a guarded copy, see `parse_pollfds`.
+        unsafe { crate::handlers::copy_from_user(bytes, at) }.map_err(|errno| errno as i64)?;
+        for (i, entry) in bytes.chunks_exact_mut(8).enumerate() {
+            entry[6..].copy_from_slice(&revents(first + i).to_ne_bytes());
+        }
+        // SAFETY: as above.
+        unsafe { crate::handlers::copy_to_user(at, bytes) }.map_err(|errno| errno as i64)?;
     }
-    let Some(len) = fds.len().checked_mul(8) else {
-        return;
-    };
-    // SAFETY: same guarded-copy contract as `parse_pollfds`; a racing
-    // `munmap` reports Err and the writeback is skipped instead of
-    // faulting the kernel.
-    let Ok(mut bytes) = (unsafe { crate::handlers::copy_from_user_vec(ptr as u64, len) }) else {
-        return;
-    };
-    for (i, item) in fds.iter().enumerate() {
-        bytes[i * 8 + 6..i * 8 + 8].copy_from_slice(&item.revents.to_ne_bytes());
-    }
-    // SAFETY: as above; the writeback is best-effort.
-    let _ = unsafe { crate::handlers::copy_to_user(ptr as u64, &bytes) };
+    Ok(())
+}
+
+/// The end of `do_sys_poll`: `revents` go back, then `result`, the count or an
+/// error, unless the array cannot be written.
+fn finish_poll(
+    ctx: &mut dyn TrapContext,
+    ptr: *mut u8,
+    fds: &[PollFd],
+    result: Result<usize, i64>,
+) {
+    // SAFETY: the pointer and the length of the parse step; the user address
+    // space is still active.
+    let written = unsafe { write_pollfds(ptr, fds) };
+    ctx.set_return(match written.and(result) {
+        Ok(ready) => SyscallReturn::ok(ready as u64),
+        Err(errno) => to_ret(errno),
+    });
 }
 
 // ── Syscall body ────────────────────────────────────────────────────
@@ -252,13 +246,13 @@ use crate::syscall::{SyscallReturn, TrapContext};
 /// Linux ref: `fs/select.c`:do_sys_poll (GPL-2.0-or-later, kernel.org).
 pub fn sys_poll(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
-    let timeout_ms = args.arg2 as i64;
+    let timeout_ms = args.arg2 as i32; // `int timeout_msecs`
     let timeout_ns = if timeout_ms < 0 {
         None
     } else {
         Some((timeout_ms as u64).saturating_mul(1_000_000))
     };
-    poll_common(ctx, args.arg0 as *mut u8, args.arg1 as usize, timeout_ns);
+    poll_common(ctx, args.arg0 as *mut u8, args.arg1 as u32, timeout_ns);
 }
 
 /// Convert a validated `ppoll(2)` timespec to its exact relative timeout.
@@ -352,7 +346,7 @@ pub fn sys_ppoll(ctx: &mut dyn TrapContext) {
     };
     let entry_rip = ctx.rip();
 
-    poll_common(ctx, args.arg0 as *mut u8, args.arg1 as usize, timeout_ns);
+    poll_common(ctx, args.arg0 as *mut u8, args.arg1 as u32, timeout_ns);
 
     // A parked call rewound RIP to re-execute, under the same mask; any other
     // return completed it.
@@ -390,25 +384,39 @@ fn write_ppoll_remaining(ptr: u64, deadline_ns: u64) {
 /// path keeps using `do_poll`). Same per-fd rules as `do_poll`: negative fd
 /// ignored, closed fd → POLLNVAL, open fd → `poll_readiness() & (events|ERR|HUP|NVAL)`.
 pub(crate) fn poll_scan(task_id: u64, fds: &mut [PollFd]) -> usize {
-    let files = resolve_poll_files(task_id, fds);
     let mut n_ready = 0usize;
-    for (item, slot) in fds.iter_mut().zip(files.iter()) {
+    for at in (0..fds.len()).step_by(POLL_CHUNK) {
+        let files = resolve_poll_files(task_id, fds, at);
+        n_ready += scan_files(&mut fds[at..], &files);
+    }
+    n_ready
+}
+
+/// `do_pollfd` for each of `fds` that `files` has a slot for, `None` being a
+/// closed descriptor.
+fn scan_files(fds: &mut [PollFd], files: &[Option<(Arc<dyn FileOps>, u64)>]) -> usize {
+    let mut n_ready = 0usize;
+    for (item, slot) in fds.iter_mut().zip(files) {
         if item.fd < 0 {
+            // POSIX: negative fd → ignored, revents = 0.
             item.revents = 0;
             continue;
         }
         match slot {
             None => {
+                // fd not open → POLLNVAL regardless of events.
                 item.revents = POLL_NVAL as u16;
                 n_ready += 1;
             }
             Some((o, offset)) => {
                 let mask = o.poll_readiness_at(*offset);
+                // ERR/HUP/NVAL are always returned, even if the caller didn't
+                // ask for them (POSIX).
                 let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
                 let ready = (mask as u16) & (item.events | always);
                 item.revents = ready;
                 if ready != 0 {
-                    // `poll_scan` is used only by paths that immediately
+                    // The scans are used only by paths that immediately
                     // return this result to the poll caller. Retire a
                     // source-local edge now; readiness-only park probes must
                     // use installed_poll_files_ready(), which is passive.
@@ -421,12 +429,22 @@ pub(crate) fn poll_scan(task_id: u64, fds: &mut [PollFd]) -> usize {
     n_ready
 }
 
-/// The file (and current offset) each slot of `fds` polls. The scan, the
+/// How many descriptors a poll resolves at a time, so that what it allocates
+/// for that does not grow with their number.
+const POLL_CHUNK: usize = 64;
+
+/// The file (and current offset) that `fds` polls from index `at` on, for up to
+/// [`POLL_CHUNK`] slots. The scan, the
 /// wait-queue registration and its teardown all use this one resolution, so a
 /// poll registers on, rechecks, and finally leaves exactly the files it holds
 /// (Linux `do_sys_poll` resolves each fd once and `poll_freewait` removes the
 /// entries from the same files' queues).
-fn resolve_poll_files(task_id: u64, fds: &[PollFd]) -> Vec<Option<(Arc<dyn FileOps>, u64)>> {
+fn resolve_poll_files(
+    task_id: u64,
+    fds: &[PollFd],
+    at: usize,
+) -> Vec<Option<(Arc<dyn FileOps>, u64)>> {
+    let part = &fds[at..fds.len().min(at + POLL_CHUNK)];
     // Snapshot ops under the lock, poll OUTSIDE it — a nested epoll fd's
     // `poll_readiness` re-enters the fd-table lock (see `do_poll`).
     //
@@ -439,10 +457,10 @@ fn resolve_poll_files(task_id: u64, fds: &[PollFd]) -> Vec<Option<(Arc<dyn FileO
     // re-polls at once and spins.
     let entry_files = crate::task::task_get_local(task_id).and_then(|t| {
         let held = t.poll_files.lock();
-        (held.len() == fds.len()).then(|| held.clone())
+        (held.len() == fds.len()).then(|| held[at..at + part.len()].to_vec())
     });
     let files: Vec<Option<(Arc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
-        fds.iter()
+        part.iter()
             .enumerate()
             .map(|(i, item)| {
                 if item.fd < 0 {
@@ -482,17 +500,19 @@ fn poll_nearest_deadline(task_id: u64, fds: &[PollFd]) -> Option<u64> {
     // Snapshot ops under the fd-table lock, query `poll_deadline` OUTSIDE
     // it — an epoll fd forwards to its children through `fd::with_table`
     // (same re-entrancy as `poll_readiness`; see `poll_scan`).
-    let ops: Vec<Arc<dyn FileOps>> = fd::with_table(task_id, |t| {
-        fds.iter()
-            .filter(|item| item.fd >= 0)
-            .filter_map(|item| t.get(item.fd as u32).map(|e| e.ops.clone()))
-            .collect()
-    })
-    .unwrap_or_default();
     let mut best: Option<u64> = None;
-    for o in &ops {
-        if let Some(d) = o.poll_deadline() {
-            best = Some(best.map_or(d, |b: u64| b.min(d)));
+    for part in fds.chunks(POLL_CHUNK) {
+        let ops: Vec<Arc<dyn FileOps>> = fd::with_table(task_id, |t| {
+            part.iter()
+                .filter(|item| item.fd >= 0)
+                .filter_map(|item| t.get(item.fd as u32).map(|e| e.ops.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+        for o in &ops {
+            if let Some(d) = o.poll_deadline() {
+                best = Some(best.map_or(d, |b: u64| b.min(d)));
+            }
         }
     }
     best
@@ -563,8 +583,9 @@ fn record_poll_wait(uc: &crate::user_task::UserTaskCtx, fds: &[PollFd]) {
 
 /// A parked poll/ppoll/select that signal delivery just completed as -EINTR
 /// (`abort_restart_pending_park_state`) never re-executes, so its return-path
-/// teardown runs here: write ppoll's remaining time back, disarm the
-/// readiness cells its park armed and release the entry-time file references.
+/// teardown runs here: write poll's `revents` (none) and ppoll's remaining time
+/// back, disarm the readiness cells its park armed and release the entry-time
+/// file references.
 /// Left held, the task's NEXT poll of the same length took them as its own
 /// resolution (`install_poll_files`) and waited on the old call's files.
 pub(crate) fn abort_interrupted(task_id: u64, uc: &crate::user_task::UserTaskCtx) {
@@ -574,13 +595,51 @@ pub(crate) fn abort_interrupted(task_id: u64, uc: &crate::user_task::UserTaskCtx
     if ppoll_timeout != 0 && deadline != 0 {
         write_ppoll_remaining(ppoll_timeout, deadline);
     }
+    let pollfds = uc.poll_fds_ptr.swap(0, Ordering::AcqRel);
     if let Some(t) = crate::task::task_get_local(task_id) {
-        let files = t.poll_files.lock().clone();
-        for (ops, _, _) in files.iter().flatten() {
-            ops.disarm_readiness(task_id);
+        if pollfds != 0 {
+            let count = t.poll_files.lock().len();
+            // SAFETY: the array of the call that the running task was parked
+            // in. A fault leaves the result alone.
+            let _ = unsafe { write_revents(pollfds, count, |_| 0) };
+        }
+        let mut at = 0;
+        loop {
+            let files = held_poll_files(&t, at);
+            if files.is_empty() {
+                break;
+            }
+            for (ops, _, _) in files.iter().flatten() {
+                ops.disarm_readiness(task_id);
+            }
+            at += files.len();
         }
     }
     clear_poll_wait_record(task_id, uc);
+}
+
+/// The end of a wait that a task's own death cut short, before `exit_files`.
+/// Linux returns out of `do_poll`, `do_select` or `ep_poll` first, and
+/// `poll_freewait` drops the files they waited on, so an exited task that is not
+/// collected yet holds none. The file references go outside the lock; user
+/// memory is not written.
+pub(crate) fn release_waits(task_id: u64) {
+    let Some(t) = crate::task::task_get_local(task_id) else {
+        return;
+    };
+    let files = core::mem::take(&mut *t.poll_files.lock());
+    for (ops, _, _) in files.iter().flatten() {
+        ops.disarm_readiness(task_id);
+    }
+    let selected = t.select_park.lock().take();
+    drop((files, selected));
+    t.uctx
+        .poll_wait_nfds
+        .store(0, core::sync::atomic::Ordering::Release);
+    t.uctx
+        .epoll_wait_fd
+        .store(0, core::sync::atomic::Ordering::Release);
+    crate::epoll::abort_task_wait(&t.uctx.epoll_wait_node);
 }
 
 /// Clear the watchdog poll-park record on a poll return path, and RELEASE the
@@ -599,6 +658,7 @@ pub(crate) fn abort_interrupted(task_id: u64, uc: &crate::user_task::UserTaskCtx
 pub(crate) fn clear_poll_wait_record(task_id: u64, uc: &crate::user_task::UserTaskCtx) {
     use core::sync::atomic::Ordering;
     uc.poll_wait_nfds.store(0, Ordering::Release);
+    uc.poll_fds_ptr.store(0, Ordering::Release);
     if let Some(t) = crate::task::task_get_local(task_id) {
         let mut held = t.poll_files.lock();
         if !held.is_empty() {
@@ -611,11 +671,13 @@ pub(crate) fn clear_poll_wait_record(task_id: u64, uc: &crate::user_task::UserTa
     }
 }
 
-/// Resolve every fd of a blocking poll ONCE, at syscall entry, and hold the
-/// resulting file references for the duration of the call (see
-/// [`crate::task::Task::poll_files`]). No-op when a resolution is already
-/// held — the park re-executes this syscall on every wake, and re-resolving
-/// then is precisely the bug this prevents.
+/// Up to [`POLL_CHUNK`] of the files that a blocking poll of `task` holds, from
+/// index `at` on; empty past the last.
+fn held_poll_files(task: &crate::task::Task, at: usize) -> Vec<crate::task::PollFileSlot> {
+    let held = task.poll_files.lock();
+    held.iter().skip(at).take(POLL_CHUNK).cloned().collect()
+}
+
 /// Authoritative park re-check for a non-epoll `poll(2)`/`select` waiter: are
 /// ANY of the task's installed poll files ready for their interest RIGHT NOW?
 ///
@@ -632,52 +694,61 @@ pub(crate) fn clear_poll_wait_record(task_id: u64, uc: &crate::user_task::UserTa
 /// a poll-file set. Snapshots under the lock and polls OUTSIDE it: a nested
 /// epoll fd's `poll_readiness_at` re-enters the fd table (see `poll_scan`).
 pub(crate) fn installed_poll_files_ready(task_id: u64) -> bool {
-    let Some(files) = crate::task::task_get_local(task_id).map(|t| t.poll_files.lock().clone())
-    else {
+    let Some(t) = crate::task::task_get_local(task_id) else {
         return false;
     };
-    if files.is_empty() {
-        return false;
-    }
     let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
-    // `.flatten()` skips the `None` slots — an ignored negative-fd entry (poll
-    // skips it), never ready.
-    for (ops, offset, events) in files.iter().flatten() {
-        let mask = ops.poll_readiness_at(*offset) as u16;
-        if mask & ((*events as u16) | always) != 0 {
-            return true;
+    let mut at = 0;
+    loop {
+        let files = held_poll_files(&t, at);
+        if files.is_empty() {
+            return false;
         }
+        // `.flatten()` skips the `None` slots — an ignored negative-fd entry
+        // (poll skips it), never ready.
+        for (ops, offset, events) in files.iter().flatten() {
+            let mask = ops.poll_readiness_at(*offset) as u16;
+            if mask & ((*events as u16) | always) != 0 {
+                return true;
+            }
+        }
+        at += files.len();
     }
-    false
 }
 
-pub(crate) fn install_poll_files(task_id: u64, fds: &[PollFd]) {
+/// Resolve every fd of a blocking poll ONCE, at syscall entry, and hold the
+/// resulting file references for the duration of the call (see
+/// [`crate::task::Task::poll_files`]). No-op when a resolution is already
+/// held — the park re-executes this syscall on every wake, and re-resolving
+/// then is precisely the bug this prevents.
+///
+/// `ENOMEM` when there is no memory to hold them (`do_sys_poll`).
+pub(crate) fn install_poll_files(task_id: u64, fds: &[PollFd]) -> Result<(), i64> {
     let Some(t) = crate::task::task_get_local(task_id) else {
-        return;
+        return Ok(());
     };
     {
         let held = t.poll_files.lock();
         if held.len() == fds.len() {
-            return;
+            return Ok(());
         }
     }
-    let resolved: Vec<crate::task::PollFileSlot> = fd::with_table(task_id, |tbl| {
-        fds.iter()
-            .map(|item| {
-                if item.fd < 0 {
-                    None
-                } else {
-                    let entry = tbl.get(item.fd as u32)?;
-                    Some((
-                        entry.ops.clone(),
-                        tbl.offset(item.fd as u32)?,
-                        item.events as u32,
-                    ))
-                }
-            })
-            .collect()
-    })
-    .unwrap_or_default();
+    let mut resolved: Vec<crate::task::PollFileSlot> = Vec::new();
+    resolved.try_reserve_exact(fds.len()).map_err(|_| ENOMEM)?;
+    let _ = fd::with_table(task_id, |tbl| {
+        resolved.extend(fds.iter().map(|item| {
+            if item.fd < 0 {
+                None
+            } else {
+                let entry = tbl.get(item.fd as u32)?;
+                Some((
+                    entry.ops.clone(),
+                    tbl.offset(item.fd as u32)?,
+                    item.events as u32,
+                ))
+            }
+        }));
+    });
     if resolved.len() == fds.len() {
         // Swap under the lock, drop the OLD resolution OUTSIDE it —
         // releasing the last reference to a file can run a destructor
@@ -690,6 +761,7 @@ pub(crate) fn install_poll_files(task_id: u64, fds: &[PollFd]) {
         };
         drop(old);
     }
+    Ok(())
 }
 
 /// Result of arming a poll set's durable readiness cells.
@@ -734,30 +806,32 @@ pub(crate) fn arm_readiness_cells(
     fds: &[PollFd],
     waker: &core::task::Waker,
 ) -> ReadinessArms {
-    let files = resolve_poll_files(task_id, fds);
     let mut any_ready = false;
     let mut all_armed = true;
     let mut needs_rescan = false;
-    for (pfd, slot) in fds.iter().zip(files.iter()) {
-        if pfd.fd < 0 {
-            continue;
-        }
-        let Some((ops, _)) = slot else {
-            // Closed with no held file: `poll_scan` reports POLLNVAL and the
-            // poll returns before it can park.
-            all_armed = false;
-            continue;
-        };
-        let interest = (pfd.events as u32) | POLL_ERR | POLL_HUP | POLL_NVAL;
-        match ops.arm_readiness(task_id, interest, waker) {
-            Some(poll) => {
-                if poll.is_ready() {
-                    any_ready = true;
-                }
+    for at in (0..fds.len()).step_by(POLL_CHUNK) {
+        let files = resolve_poll_files(task_id, fds, at);
+        for (pfd, slot) in fds[at..].iter().zip(files.iter()) {
+            if pfd.fd < 0 {
+                continue;
             }
-            None => {
+            let Some((ops, _)) = slot else {
+                // Closed with no held file: `poll_scan` reports POLLNVAL and
+                // the poll returns before it can park.
                 all_armed = false;
-                needs_rescan |= ops.poll_requires_rescan();
+                continue;
+            };
+            let interest = (pfd.events as u32) | POLL_ERR | POLL_HUP | POLL_NVAL;
+            match ops.arm_readiness(task_id, interest, waker) {
+                Some(poll) => {
+                    if poll.is_ready() {
+                        any_ready = true;
+                    }
+                }
+                None => {
+                    all_armed = false;
+                    needs_rescan |= ops.poll_requires_rescan();
+                }
             }
         }
     }
@@ -772,13 +846,15 @@ pub(crate) fn arm_readiness_cells(
 /// Called on every non-park return (ready / timeout / EINTR) so a woken-but-
 /// returned poll leaves no stale waiter behind (Linux `poll_freewait`).
 fn disarm_readiness_cells(task_id: u64, fds: &[PollFd]) {
-    let files = resolve_poll_files(task_id, fds);
-    for (pfd, slot) in fds.iter().zip(files.iter()) {
-        if pfd.fd < 0 {
-            continue;
-        }
-        if let Some((ops, _)) = slot {
-            ops.disarm_readiness(task_id);
+    for at in (0..fds.len()).step_by(POLL_CHUNK) {
+        let files = resolve_poll_files(task_id, fds, at);
+        for (pfd, slot) in fds[at..].iter().zip(files.iter()) {
+            if pfd.fd < 0 {
+                continue;
+            }
+            if let Some((ops, _)) = slot {
+                ops.disarm_readiness(task_id);
+            }
         }
     }
 }
@@ -873,6 +949,10 @@ pub(crate) enum KernelPollWait {
         deadline_ns: Option<u64>,
     },
     Interrupted {
+        deadline_ns: Option<u64>,
+    },
+    /// The files of the set cannot be held for the wait.
+    OutOfMemory {
         deadline_ns: Option<u64>,
     },
     /// The task was parked after its RIP was rewound. The syscall must return
@@ -998,7 +1078,10 @@ pub(crate) fn poll_wait_kernel(
     // `notify` cannot be lost and unrelated fd activity cannot spin it.
     uctx.epoll_park_gen
         .store(narf_net::readiness::generation(), Ordering::Release);
-    install_poll_files(task_id, fds);
+    if install_poll_files(task_id, fds).is_err() {
+        finish_kernel_poll_wait(task_id, fds, uctx);
+        return KernelPollWait::OutOfMemory { deadline_ns };
+    }
     let ready = poll_scan(task_id, fds);
     if ready != 0 {
         finish_kernel_poll_wait(task_id, fds, uctx);
@@ -1089,20 +1172,27 @@ pub(crate) fn poll_wait_kernel(
     KernelPollWait::Parked
 }
 
-fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns: Option<u64>) {
+/// Whether `task` is back in a poll of `nfds` entries that it waited in:
+/// `do_sys_poll` looks at RLIMIT_NOFILE once, as the call starts.
+fn poll_resumes(task: u64, nfds: usize) -> bool {
+    crate::task::task_get_local(task).is_some_and(|t| t.poll_files.lock().len() == nfds)
+}
+
+fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: u32, timeout_ns: Option<u64>) {
     use core::sync::atomic::Ordering;
     // `fs/select.c::do_sys_poll` answers an over-large nfds with -EINVAL and a
     // faulting `struct pollfd[]` with -EFAULT. The old `-1` sentinel reached
     // userspace as EPERM, an errno poll(2) never returns, so a caller could
     // neither retry nor degrade on it.
 
-    // Upper bound on nfds to prevent OOM from hostile input.
-    if nfds > 1_048_576 {
+    let task = current_task_id();
+    if u64::from(nfds) > crate::handlers::task_nofile_limit(task)
+        && !poll_resumes(task, nfds as usize)
+    {
         ctx.set_return(to_ret(EINVAL));
         return;
     }
-
-    let task = current_task_id();
+    let nfds = nfds as usize;
 
     // `poll(NULL, 0, timeout)` is legal, and its WAIT is real: `do_sys_poll`
     // has no fds to watch, so it simply sleeps on the timeout and returns 0
@@ -1196,9 +1286,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
             }
         });
         let n = do_poll_until(task, &mut fds, deadline_ns);
-        // SAFETY: same pointer/length as the parse step; user AS still active.
-        unsafe { write_pollfds(ptr, &fds) };
-        ctx.set_return(SyscallReturn::ok(n as u64));
+        finish_poll(ctx, ptr, &fds, Ok(n));
         return;
     }
 
@@ -1259,7 +1347,15 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
     // Resolve the fd set ONCE for this blocking poll and hold the files for
     // the whole call, so a sibling thread's close() cannot turn it into a
     // POLLNVAL return (Linux `do_sys_poll`). No-op on a park re-execution.
-    install_poll_files(task, &fds);
+    if let Err(errno) = install_poll_files(task, &fds) {
+        // SAFETY: `current_user_task()` returned Some, checked in `can_park`.
+        unsafe {
+            (*uctx_ptr).sleep_deadline_ns.store(0, Ordering::Release);
+            (*uctx_ptr).blocking_deadline_ns.store(0, Ordering::Release);
+        }
+        ctx.set_return(to_ret(errno));
+        return;
+    }
 
     // One readiness pass. Count it: this is the park path's own readiness
     // question, and the stall watchdog compares its answer against this
@@ -1309,9 +1405,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
             (*uctx_ptr).blocking_deadline_ns.store(0, Ordering::Release);
             clear_poll_wait_record(task, &*uctx_ptr);
         }
-        // SAFETY: same pointer/length as the parse step.
-        unsafe { write_pollfds(ptr, &fds) };
-        ctx.set_return(SyscallReturn::ok(ready as u64));
+        finish_poll(ctx, ptr, &fds, Ok(ready));
         return;
     }
 
@@ -1325,9 +1419,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
                 (*uctx_ptr).blocking_deadline_ns.store(0, Ordering::Release);
                 clear_poll_wait_record(task, &*uctx_ptr);
             }
-            // SAFETY: same pointer/length.
-            unsafe { write_pollfds(ptr, &fds) };
-            ctx.set_return(SyscallReturn::ok(0));
+            finish_poll(ctx, ptr, &fds, Ok(0));
             return;
         }
     }
@@ -1341,7 +1433,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
         // registers as they are now, and sigreturn restores exactly those —
         // set after, the caller got the syscall number back instead.
         if crate::handlers::has_interrupting_signal(task) {
-            ctx.set_return(to_ret(EINTR));
+            finish_poll(ctx, ptr, &fds, Err(EINTR));
             if let Some(h) = crate::signal_delivery_hook() {
                 let _ = h(ctx, crate::Syscall::Poll.raw());
             }
@@ -1367,9 +1459,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
                         (*uctx_ptr).blocking_deadline_ns.store(0, Ordering::Release);
                         clear_poll_wait_record(task, &*uctx_ptr);
                     }
-                    // SAFETY: same pointer/length as the parse step.
-                    unsafe { write_pollfds(ptr, &fds) };
-                    ctx.set_return(SyscallReturn::ok(n as u64));
+                    finish_poll(ctx, ptr, &fds, Ok(n));
                     return;
                 }
                 ArmedScan::Park(arms) => arms,
@@ -1389,6 +1479,7 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
             // re-evaluated from the watchdog tick. Refreshed on every
             // re-execution; cleared on every return path.
             record_poll_wait(uc, &fds);
+            uc.poll_fds_ptr.store(ptr as u64, Ordering::Release);
             let wake_deadline = poll_wake_deadline(
                 task,
                 &fds,
@@ -1413,7 +1504,5 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
     // No yield hook (early boot): can't block — report nothing ready.
     #[cfg(feature = "syscall-trace")]
     crate::syscall::syscall_trace_account_park(crate::syscall::SyscallTraceParkEvent::NoHook);
-    // SAFETY: same pointer/length.
-    unsafe { write_pollfds(ptr, &fds) };
-    ctx.set_return(SyscallReturn::ok(0));
+    finish_poll(ctx, ptr, &fds, Ok(0));
 }

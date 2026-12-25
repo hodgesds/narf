@@ -7660,6 +7660,79 @@ fn smoke_abi_fsx_stat_reports_exact_mtime_ns() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_stat_reports_exact_mtime_ns);
 
+/// `may_linkat` with `fs.protected_hardlinks`: another user's file may get a
+/// name only when the caller may read and write it and it is no special or
+/// privileged file. Without the switch any file may, and one's own always.
+fn smoke_abi_fsx_protected_hardlinks() -> TestResult {
+    const SWITCH: &str = "/proc/sys/fs/protected_hardlinks\0";
+    let set = |value: &[u8]| -> Result<(), &'static str> {
+        let Some(fd) = call_open(SWITCH.as_ptr() as u64, 1).filter(|fd| *fd >= 0) else {
+            return Err("open of fs.protected_hardlinks failed");
+        };
+        let wrote = call(
+            Syscall::Write.raw(),
+            a2(fd as u64, value.as_ptr() as u64, value.len() as u64),
+        );
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if wrote != Some(value.len() as i64) {
+            return Err("write of fs.protected_hardlinks failed");
+        }
+        Ok(())
+    };
+    let files: [(&str, u64, Option<i64>); 5] = [
+        ("/hl/open\0", 0o666, Some(0)),
+        ("/hl/readable\0", 0o644, Some(EPERM)),
+        ("/hl/suid\0", 0o4777, Some(EPERM)),
+        ("/hl/sgid\0", 0o2777, Some(EPERM)),
+        ("/hl/locks\0", 0o2666, Some(0)),
+    ];
+    let seeds: [(&str, &[u8]); 5] = [
+        ("open", b"x"),
+        ("readable", b"x"),
+        ("suid", b"x"),
+        ("sgid", b"x"),
+        ("locks", b"x"),
+    ];
+    let link_all = |suffix: &str| {
+        files.map(|(path, _, _)| {
+            let new = alloc::format!("{}{suffix}\0", path.trim_end_matches('\0'));
+            call_link(path.as_ptr() as u64, new.as_ptr() as u64)
+        })
+    };
+    with_memfs("/hl", "hl", &seeds, || {
+        for (path, mode, _) in files {
+            if call_chmod(path.as_ptr() as u64, mode) != Some(0) {
+                return Err("chmod of a test file failed");
+            }
+        }
+        if call_chmod(c"/hl".as_ptr() as u64, 0o777) != Some(0) {
+            return Err("chmod of the test directory failed");
+        }
+        set(b"0\n")?;
+        let result = (|| {
+            set(b"1\n")?;
+            // The owner, who is root here.
+            if link_all("-root").iter().any(|made| *made != Some(0)) {
+                return Err("the owner could not link a file");
+            }
+            drop_to_unprivileged_uid()?;
+            if link_all("-user") != files.map(|(_, _, want)| want) {
+                return Err("links to another user's files were not decided as may_linkat does");
+            }
+            Ok(())
+        })();
+        restore_ipc_privilege(FAKE_TASK);
+        set(b"0\n")?;
+        result?;
+        drop_to_unprivileged_uid()?;
+        if link_all("-off").iter().any(|made| *made != Some(0)) {
+            return Err("a link was refused with the switch off");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_hardlinks);
+
 /// `link(2)` on a filesystem with no hard-link operation is EPERM
 /// (`fs/namei.c::vfs_link`: `if (!dir->i_op->link) return -EPERM;`), as on
 /// Linux's kernfs-backed sysfs. NARF answered EINVAL (the generic

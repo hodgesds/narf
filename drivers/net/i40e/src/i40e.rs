@@ -131,6 +131,8 @@ pub mod ring;
 mod rss;
 mod runtime;
 pub use runtime::{I40eNic, RecoveryStatus};
+mod rx_mode;
+pub use rx_mode::RxMode;
 pub mod vsi;
 /// Wake-on-LAN (issue #792): pure gates + wire formats.
 pub mod wol;
@@ -499,6 +501,10 @@ pub enum AqOpcode {
     UpdateVsiParameters = 0x0211,
     /// Add a MAC/VLAN filter to a VSI (indirect).
     AddMacvlan = 0x0250,
+    /// Remove a MAC/VLAN filter from a VSI (indirect).
+    RemoveMacvlan = 0x0251,
+    /// Set the promiscuous modes of a VSI (direct).
+    SetVsiPromiscuousModes = 0x0254,
     /// Enable the link and restart auto-negotiation (direct).
     SetLinkRestartAn = 0x0605,
 }
@@ -1381,6 +1387,8 @@ pub(super) struct Hardware {
     /// `Hardware` and its queue pairs, and `configure` re-applies
     /// the stored per-queue `rx_max_frame`.
     mtu: IrqSafeSpinLock<u32>,
+    /// What the firmware knows of the receive mode ([`I40eNic::set_rx_mode`]).
+    synced: IrqSafeSpinLock<rx_mode::Synced>,
     rss: rss::RssConfig,
     reset_discarded: u64,
     interrupts: Option<interrupts::Interrupts>,
@@ -1575,6 +1583,7 @@ impl Hardware {
             hmc: ManuallyDrop::new(hmc),
             queues: ManuallyDrop::new(queues),
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
+            synced: IrqSafeSpinLock::new(rx_mode::Synced::default()),
             rss: rss::RssConfig::default(),
             reset_discarded: 0,
             interrupts: Some(interrupts),
@@ -1672,6 +1681,9 @@ impl Hardware {
         // Without these the VSI drops everything: a perfect match on
         // our own address, plus broadcast for ARP.
         self.aq_add_default_mac_filters(self.vsi_seid, self.mac)?;
+        // They are all the filters after a reset, which also ended every
+        // promiscuous mode.
+        *self.synced.lock() = rx_mode::Synced::default();
 
         // Ask the PHY to bring the link up. On an empty SFP+ cage
         // this succeeds and the link still stays down, which is why
@@ -1978,6 +1990,22 @@ impl Hardware {
         buf_in: Option<&[u8]>,
         buf_len: u16,
     ) -> Result<(alloc::vec::Vec<u8>, AqDesc), I40eError> {
+        let (bytes, wb) = self.aq_exchange(opcode, params, buf_in, buf_len)?;
+        let rc = AqError::from_retval(wb.retval);
+        if !rc.is_ok() {
+            return Err(I40eError::AdminQueueError(rc));
+        }
+        Ok((bytes, wb))
+    }
+
+    /// [`Self::aq_send`] that leaves the firmware's `retval` to the caller.
+    fn aq_exchange(
+        &self,
+        opcode: AqOpcode,
+        params: [u8; 16],
+        buf_in: Option<&[u8]>,
+        buf_len: u16,
+    ) -> Result<(alloc::vec::Vec<u8>, AqDesc), I40eError> {
         let mut transaction = self.aq_transaction()?;
         // The lock is held for the *whole* transaction — slot claim,
         // descriptor write, doorbell, and the wait for DD — not just
@@ -2058,11 +2086,15 @@ impl Hardware {
         let wb = unsafe { read_desc(&self.atq, slot) };
         transaction.complete = true;
         drop(slot_g);
-        let rc = AqError::from_retval(wb.retval);
-        if !rc.is_ok() {
-            return Err(I40eError::AdminQueueError(rc));
-        }
-        let bytes = self.atq_buf_bytes(slot, (buf_len as usize).min(wb.datalen as usize));
+        // `i40e_asq_send_command` copies the whole buffer back. Here an answer
+        // to a question ends where the firmware says; a buffer that was sent
+        // keeps what the firmware did not write over.
+        let len = if buf_in.is_some() {
+            buf_len
+        } else {
+            buf_len.min(wb.datalen)
+        };
+        let bytes = self.atq_buf_bytes(slot, len.into());
         Ok((bytes, wb))
     }
 
@@ -2675,11 +2707,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     Ok(())
 }
 
-// ── MTU control hook ────────────────────────────────────────────────
+// ── MTU and receive mode control hook ───────────────────────────────
 
-/// `DeviceControl` adapter for the stack's MTU switch (issue #802):
-/// the hook only acts on MTU — MAC, promiscuous and multicast pass
-/// through untouched. Installed by `probe` after the netdev is
+/// LINUX-GAP: the stack does not put every multicast group it listens to on the
+/// device's list, so all of them are received.
+const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
+
+/// `DeviceControl` adapter for the stack's MTU switch (issue #802) and
+/// receive mode. LINUX-GAP: a new MAC address passes through untouched
+/// (`i40e_set_mac`). Installed by `probe` after the netdev is
 /// published.
 #[derive(Debug)]
 pub struct I40eMtuControl {
@@ -2688,7 +2724,20 @@ pub struct I40eMtuControl {
 
 impl narf_net::iface::DeviceControl for I40eMtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        self.nic.set_mtu(config.mtu)
+        if let Err(e) = self.nic.set_mtu(config.mtu) {
+            // A PF that is being rebuilt takes no MTU, but a receive mode, which
+            // `ndo_set_rx_mode` cannot refuse.
+            let dev = narf_net::iface::lookup(self.nic.ifname());
+            if dev.is_none_or(|dev| dev.mtu != config.mtu) {
+                return Err(e);
+            }
+        }
+        self.nic.set_rx_mode(RxMode {
+            promiscuous: config.promiscuous,
+            all_multicast: config.all_multicast || ALWAYS_ALL_MULTICAST,
+            addresses: config.addresses.iter().map(|a| a.addr).collect(),
+        });
+        Ok(())
     }
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)

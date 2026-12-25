@@ -16,6 +16,9 @@ narf-lib          = { path = "../../lib" }
 narf-console      = { path = "../../console" }
 narf-init         = { path = "../../init" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
+narf-bus          = { path = "../../bus" }
+narf-drivers-spi  = { path = "../spi" }
+narf-drivers-i2c  = { path = "../i2c" }
 
 [features]
 kernel-test = []

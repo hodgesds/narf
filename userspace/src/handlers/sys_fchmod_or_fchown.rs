@@ -11,13 +11,19 @@ use super::*;
 /// `fchown` use `fdget`, which does not hand out O_PATH files (-EBADF),
 /// while the `AT_EMPTY_PATH` arm of `fchmodat2` / `fchownat` resolves the
 /// descriptor as a path and accepts them (probed on Linux 6.18).
-fn fd_ops(fd: u32, allow_path: bool) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+fn fd_file(
+    fd: u32,
+    allow_path: bool,
+) -> Option<(
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    alloc::sync::Arc<fd::OpenFileDescription>,
+)> {
     fd::with_table(current_task_id(), |table| {
         let entry = table.get(fd)?;
         if !allow_path && table.status_flags(fd).unwrap_or(0) & crate::fd::O_PATH != 0 {
             return None;
         }
-        Some(entry.ops.clone())
+        Some((entry.ops.clone(), table.description(fd)?))
     })
     .flatten()
 }
@@ -49,10 +55,14 @@ pub(crate) fn sys_fchmod(ctx: &mut dyn TrapContext) {
 /// the `AT_EMPTY_PATH` arm of `fchmodat2`.
 pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_path: bool) {
     let task = current_task_id();
-    let Some(ops) = fd_ops(fd, allow_path) else {
+    let Some((ops, file)) = fd_file(fd, allow_path) else {
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    if let Err(errno) = mnt_want_write_file(&file) {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
     // `fuse_setattr`, ahead of `setattr_prepare`.
     if let Err(errno) = attr_permission(&*ops) {
         ctx.set_return(errno_ret(errno));
@@ -83,26 +93,30 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
 
 pub(crate) fn sys_fchown(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
-    let Some((uid, gid)) = chown_ids_from_user(current_task_id(), a.arg1 as u32, a.arg2 as u32)
-    else {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    };
-    fchown_fd(ctx, a.arg0 as u32, uid, gid, false);
+    let ids = chown_ids_from_user(current_task_id(), a.arg1 as u32, a.arg2 as u32);
+    fchown_fd(ctx, a.arg0 as u32, ids, false);
 }
 
 /// `chown_common` on the file behind a descriptor. Shared by `fchown` and
-/// the `AT_EMPTY_PATH` arm of `fchownat`.
+/// the `AT_EMPTY_PATH` arm of `fchownat`. `ids` is what [`chown_ids_from_user`]
+/// made of the caller's.
 pub(crate) fn fchown_fd(
     ctx: &mut dyn TrapContext,
     fd: u32,
-    requested_uid: u32,
-    requested_gid: u32,
+    ids: Option<(u32, u32)>,
     allow_path: bool,
 ) {
     let task = current_task_id();
-    let Some(ops) = fd_ops(fd, allow_path) else {
+    let Some((ops, file)) = fd_file(fd, allow_path) else {
         ctx.set_return(errno_ret(EBADF));
+        return;
+    };
+    if let Err(errno) = mnt_want_write_file(&file) {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
+    let Some((requested_uid, requested_gid)) = ids else {
+        ctx.set_return(errno_ret(EINVAL));
         return;
     };
     // `fuse_setattr`, ahead of `setattr_prepare`.
