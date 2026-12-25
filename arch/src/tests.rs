@@ -8582,147 +8582,707 @@ fn smoke_mte_tag_round_trip() -> TestResult {
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/mte", smoke_mte_tag_round_trip);
 
-/// Arm period for the PMUv3 round-trip smokes below.
-///
-/// The round trips validate register access — preload and interrupt
-/// control — not overflow delivery: each smoke arms a counter and
-/// immediately pauses it again from the same thread. The period must
-/// therefore be one that cannot elapse inside the arm→pause window.
-/// Arming a small period (the programmable smoke used the 10_000-cycle
-/// `MIN_SAMPLE_PERIOD` floor) on a live, firmware-routed counter is an
-/// interrupt-rate livelock under QEMU TCG: the PMU clocks are
-/// virtual-time-paced and can advance past a small period inside a
-/// single IRQ round trip, so the overflow PPI is pending again before
-/// the test thread executes another instruction and the pause is never
-/// reached — the #987 livelock through the programmable door (PR #993
-/// run 40293088530: the aarch64 kernel-test core group burned its whole
-/// 900 s cap in the programmable smoke with IRQs live; on the previous
-/// head the same boot passed only because an unrelated smoke had leaked
-/// a masked IRQ state that suppressed delivery). `u32::MAX` cycles
-/// cannot elapse in the window, on hardware or under TCG.
+/// Period of the PMUv3 smokes below that program a counter and stop it again
+/// without waiting for its overflow. A PMU interrupt per few instructions
+/// leaves the test no time to get on (#987, PR #993), so the period is one
+/// that cannot elapse in between, on hardware or under TCG.
 #[cfg(target_arch = "aarch64")]
-const PMUV3_ROUND_TRIP_ARM_PERIOD: u64 = u32::MAX as u64;
+const PMUV3_ROUND_TRIP_PERIOD: u64 = (i32::MAX as u64) >> 1;
+
+/// CPU cycles at every exception level.
+#[cfg(target_arch = "aarch64")]
+fn pmuv3_cycles() -> crate::aarch64::pmu_events::EventConfig {
+    use crate::aarch64::pmu_events::{EventConfig, CPU_CYCLES, INCLUDE_EL2};
+    EventConfig {
+        config_base: u64::from(CPU_CYCLES) | INCLUDE_EL2,
+        ..EventConfig::default()
+    }
+}
+
+/// Whether `done` becomes true within a second.
+#[cfg(target_arch = "aarch64")]
+fn pmuv3_wait(mut done: impl FnMut() -> bool) -> bool {
+    use crate::aarch64::timer;
+    let start = timer::read_cntpct();
+    let ticks = timer::frequency_hz().max(1);
+    loop {
+        if done() {
+            return true;
+        }
+        if timer::read_cntpct().wrapping_sub(start) > ticks {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// `alloc`, `start`, `update` and `stop` of one counter: it advances, keeps
+/// its count when stopped, and is free again after `release`.
+#[cfg(target_arch = "aarch64")]
+fn pmuv3_round_trip(
+    counter: crate::aarch64::pmu::Counter,
+    period: crate::aarch64::pmu::SamplePeriod,
+) -> Result<(), &'static str> {
+    use crate::aarch64::pmu;
+    let result = (|| {
+        if pmu::start(&counter, period).is_err() {
+            return Err("the counter does not start");
+        }
+        if !pmuv3_wait(|| pmu::update(&counter).is_ok() && pmu::count(&counter) != 0) {
+            return Err("a running counter does not advance");
+        }
+        if pmu::stop(&counter).is_err() {
+            return Err("the counter does not stop");
+        }
+        let stopped = pmu::count(&counter);
+        let left = pmu::sampling_state(&counter).map_or(0, |state| state.left);
+        if period.period != 0 && (left as u64).wrapping_add(stopped) != period.period {
+            return Err("the count is not what the period lost");
+        }
+        for _ in 0..1_000 {
+            core::hint::spin_loop();
+        }
+        if pmu::update(&counter).is_err() || pmu::count(&counter) != stopped {
+            return Err("a stopped counter goes on");
+        }
+        Ok(())
+    })();
+    pmu::release(counter);
+    result?;
+    if pmu::used_counters(narf_lib::percpu::current_cpu()) & (1u64 << counter.idx) != 0 {
+        return Err("a released counter is still in use");
+    }
+    // Its next owner may have the same number: an old handle is not valid.
+    if pmu::update(&counter).is_ok() || pmu::count(&counter) != 0 {
+        return Err("a released counter still counts for its old owner");
+    }
+    Ok(())
+}
 
 #[cfg(target_arch = "aarch64")]
 fn smoke_pmuv3_cycle_counter_round_trip() -> TestResult {
     use crate::aarch64::pmu;
-    if !pmu::available() {
-        return TestResult::Skip("PMUv3 not exposed by this CPU");
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
     }
-    // SAFETY: kernel smoke runs at EL1 and remains on its current CPU.
-    let counter = match unsafe { pmu::alloc_cycle_counter() } {
-        Ok(counter) => counter,
-        Err(_) => return TestResult::Fail("PMUv3 cycle counter allocation failed"),
-    };
-    // SAFETY: the counter remains live and current-CPU-owned.
-    if unsafe { pmu::read(&counter) }.is_err() {
-        return TestResult::Fail("PMUv3 cycle counter read failed");
-    }
-    // SAFETY: same live current-CPU counter. This validates that preload and
-    // interrupt control registers are accessible without claiming delivery.
-    let arm_failed = unsafe { pmu::arm_sampling(&counter, PMUV3_ROUND_TRIP_ARM_PERIOD) }.is_err();
-    // SAFETY: same live current-CPU counter remains owned by this smoke.
-    let pause_failed = unsafe { pmu::pause_sampling(&counter) }.is_err();
-    if arm_failed || pause_failed {
-        return TestResult::Fail("PMUv3 sampling arm/pause failed");
-    }
-    // SAFETY: same live current-CPU counter.
-    if unsafe { pmu::release(counter) }.is_err() {
-        return TestResult::Fail("PMUv3 cycle counter release failed");
-    }
-    TestResult::Pass
+    narf_lib::sync::without_interrupts(|| {
+        for period in [
+            pmu::SamplePeriod::COUNTING,
+            pmu::SamplePeriod::new(PMUV3_ROUND_TRIP_PERIOD),
+        ] {
+            let Ok(counter) = pmu::alloc(&pmuv3_cycles()) else {
+                return TestResult::Fail("no counter for CPU cycles");
+            };
+            if let Err(what) = pmuv3_round_trip(counter, period) {
+                return TestResult::Fail(what);
+            }
+        }
+        TestResult::Pass
+    })
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/pmu", smoke_pmuv3_cycle_counter_round_trip);
 
+/// CPU cycles count in an event counter while the cycle counter is taken, 32
+/// bits wide and, where the PMU can, 64.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_event_counter_round_trip() -> TestResult {
+    use crate::aarch64::pmu;
+    let Some(caps) = pmu::pmus().next().map(|pmu| pmu.caps) else {
+        return TestResult::Skip("no PMUv3 registered");
+    };
+    if caps.counters == 0 || caps.avoid_pmccntr {
+        return TestResult::Skip("no event counter, or cycles never use another");
+    }
+    narf_lib::sync::without_interrupts(|| {
+        let Ok(cycle) = pmu::alloc(&pmuv3_cycles()) else {
+            return TestResult::Fail("no counter for CPU cycles");
+        };
+        let mut result = TestResult::Pass;
+        for long in [false, true] {
+            // A pair of counters needs the CHAIN event.
+            if long && !caps.has_long_event() {
+                continue;
+            }
+            let mut config = pmuv3_cycles();
+            config.long = long;
+            let Ok(counter) = pmu::alloc(&config) else {
+                result = TestResult::Fail("no event counter for CPU cycles");
+                break;
+            };
+            if cycle.idx == pmu::CYCLE_IDX && counter.idx == pmu::CYCLE_IDX {
+                result = TestResult::Fail("two events got the cycle counter");
+            }
+            let period = pmu::SamplePeriod::new(PMUV3_ROUND_TRIP_PERIOD);
+            if let Err(what) = pmuv3_round_trip(counter, period) {
+                result = TestResult::Fail(what);
+                break;
+            }
+        }
+        pmu::release(cycle);
+        result
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_event_counter_round_trip);
+
+/// The type register gets the exception levels the event leaves out.
 #[cfg(target_arch = "aarch64")]
 fn smoke_pmuv3_privilege_filters() -> TestResult {
+    use crate::aarch64::pmu_events::{EXCLUDE_EL0, EXCLUDE_EL1};
     use crate::aarch64::{pmu, sysreg};
-    if !pmu::available() {
-        return TestResult::Skip("PMUv3 not exposed by this CPU");
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
     }
-    // SAFETY: kernel smoke remains at EL1 on its current CPU.
-    let cycle = match unsafe { pmu::alloc_cycle_counter_filtered(false, true) } {
-        Ok(counter) => counter,
-        Err(_) => return TestResult::Fail("user-only cycle allocation failed"),
-    };
-    // SAFETY: PMUv3 is available and this smoke owns the cycle counter.
-    let cycle_filter = unsafe { sysreg::read_pmccfiltr_el0() };
-    // P excludes EL1 and U excludes EL0.
-    if cycle_filter & (1 << 31) == 0 || cycle_filter & (1 << 30) != 0 {
-        return TestResult::Fail("PMCCFILTR user-only bits are incorrect");
-    }
-    // SAFETY: same current-CPU ownership.
-    if unsafe { pmu::release(cycle) }.is_err() {
-        return TestResult::Fail("filtered cycle release failed");
-    }
-
-    if !pmu::event_supported(0x11) {
-        return TestResult::Skip("architectural programmable cycles unavailable");
-    }
-    // SAFETY: kernel smoke remains at EL1 on its current CPU.
-    let programmable = match unsafe { pmu::alloc_programmable_filtered(0x11, true, false) } {
-        Ok(counter) => counter,
-        Err(_) => return TestResult::Fail("kernel-only programmable allocation failed"),
-    };
-    // SAFETY: allocation left its owned selector selected.
-    let event_type = unsafe { sysreg::read_pmxevtyper_el0() };
-    if event_type & (1 << 31) != 0 || event_type & (1 << 30) == 0 {
-        return TestResult::Fail("PMEVTYPER kernel-only bits are incorrect");
-    }
-    // SAFETY: same current-CPU ownership.
-    if unsafe { pmu::release_programmable(programmable) }.is_err() {
-        return TestResult::Fail("filtered programmable release failed");
-    }
-    TestResult::Pass
+    narf_lib::sync::without_interrupts(|| {
+        for exclude in [EXCLUDE_EL1, EXCLUDE_EL0] {
+            let mut config = pmuv3_cycles();
+            config.config_base |= exclude;
+            let Ok(counter) = pmu::alloc(&config) else {
+                return TestResult::Fail("no counter for CPU cycles");
+            };
+            let started = pmu::start(&counter, pmu::SamplePeriod::COUNTING).is_ok();
+            // SAFETY: this CPU has a PMUv3 and owns the counter, at EL1 with
+            // interrupts masked.
+            let filter = unsafe {
+                if counter.idx == pmu::CYCLE_IDX {
+                    sysreg::read_pmccfiltr_el0()
+                } else {
+                    sysreg::write_pmselr_el0(u64::from(counter.idx));
+                    sysreg::read_pmxevtyper_el0()
+                }
+            };
+            pmu::release(counter);
+            if !started || filter & (EXCLUDE_EL0 | EXCLUDE_EL1) != exclude {
+                return TestResult::Fail("the exception level filter is wrong");
+            }
+        }
+        TestResult::Pass
+    })
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/pmu", smoke_pmuv3_privilege_filters);
 
+/// What the interrupt handler passes on to the perf core.
 #[cfg(target_arch = "aarch64")]
-fn smoke_pmuv3_programmable_counter_round_trip() -> TestResult {
-    use crate::aarch64::pmu;
-    if pmu::programmable_counter_count() == 0 {
-        return TestResult::Skip("PMUv3 programmable counters not exposed");
+#[derive(Default)]
+struct Pmuv3Overflows {
+    slots: u32,
+    last_period: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl crate::aarch64::pmu::OverflowClient for Pmuv3Overflows {
+    fn overflow(&mut self, slot: usize, last_period: u64) {
+        self.slots |= 1 << slot;
+        self.last_period = last_period;
     }
-    // ARMv8 architectural event 0x11 counts CPU cycles through a
-    // programmable slot, independently validating PMSELR/PMXEVTYPER and
-    // PMXEVCNTR rather than reusing the dedicated cycle counter.
-    // SAFETY: kernel smoke runs at EL1 and remains on its current CPU.
-    let counter = match unsafe { pmu::alloc_programmable(0x11) } {
-        Ok(counter) => counter,
-        Err(_) => return TestResult::Fail("PMUv3 programmable allocation failed"),
-    };
-    // SAFETY: the counter remains live and current-CPU-owned.
-    if unsafe { pmu::start_programmable(&counter) }.is_err() {
-        return TestResult::Fail("PMUv3 programmable start failed");
+
+    fn deliver(&mut self) {}
+}
+
+/// The interrupt handler, called with interrupts masked once the counter has
+/// overflowed: the count goes on, the period that ended is told and the
+/// overflow is acknowledged.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_handles_overflow() -> TestResult {
+    use crate::aarch64::{pmu, sysreg};
+    const PERIOD: u64 = 1_000_000;
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
     }
-    // SAFETY: the counter remains live and current-CPU-owned.
-    let before = unsafe { pmu::read_programmable(&counter) }.unwrap_or(0);
-    for _ in 0..1_000 {
-        core::hint::black_box(());
+    narf_lib::sync::without_interrupts(|| {
+        let Ok(counter) = pmu::alloc(&pmuv3_cycles()) else {
+            return TestResult::Fail("no counter for CPU cycles");
+        };
+        let bit = 1u32 << counter.idx;
+        let mut overflows = Pmuv3Overflows::default();
+        let started = pmu::start(&counter, pmu::SamplePeriod::new(PERIOD)).is_ok();
+        let overflowed = started
+            && pmuv3_wait(|| {
+                let _ = pmu::update(&counter);
+                pmu::handle_irq(&mut overflows);
+                overflows.slots & bit != 0
+            });
+        let _ = pmu::stop(&counter);
+        let count = pmu::count(&counter);
+        let left = pmu::sampling_state(&counter).map_or(i64::MAX, |state| state.left);
+        // SAFETY: this CPU has a PMUv3, at EL1.
+        let pending = unsafe { sysreg::read_pmovsclr_el0() } & u64::from(bit);
+        pmu::release(counter);
+        if !overflowed {
+            return TestResult::Fail("the period does not end in an overflow");
+        }
+        if overflows.last_period != PERIOD {
+            return TestResult::Fail("the sample does not have the period that ended");
+        }
+        if count < PERIOD || left > PERIOD as i64 {
+            return TestResult::Fail("the interrupt loses what the counter counted");
+        }
+        if pending != 0 {
+            return TestResult::Fail("the overflow of a stopped counter is pending");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_handles_overflow);
+
+/// The overflow of a counter that no event has is acknowledged and reported to
+/// nobody.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_ignores_unowned_overflow() -> TestResult {
+    use crate::aarch64::{pmu, sysreg};
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
     }
-    // SAFETY: the counter remains live and current-CPU-owned.
-    let after = unsafe { pmu::read_programmable(&counter) }.unwrap_or(before);
-    if after <= before {
-        return TestResult::Fail("PMUv3 programmable cycle event did not advance");
+    narf_lib::sync::without_interrupts(|| {
+        let bit = 1u64 << pmu::CYCLE_IDX;
+        if pmu::used_counters(narf_lib::percpu::current_cpu()) & bit != 0 {
+            return TestResult::Skip("the cycle counter is in use");
+        }
+        // SAFETY: this CPU has a PMUv3, at EL1; the counter is nobody's and
+        // its interrupt is off.
+        unsafe { sysreg::write_pmovsset_el0(bit) };
+        let mut overflows = Pmuv3Overflows::default();
+        let handled = pmu::handle_irq(&mut overflows);
+        // SAFETY: as above.
+        let pending = unsafe { sysreg::read_pmovsclr_el0() } & bit;
+        if !handled || pending != 0 {
+            return TestResult::Fail("the overflow of an unowned counter is not acknowledged");
+        }
+        if overflows.slots != 0 {
+            return TestResult::Fail("the overflow of an unowned counter is somebody's sample");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_ignores_unowned_overflow);
+
+/// What the perf core does to a counter by its slot: a stop, of one counter or
+/// of all, keeps the count and what is left of the period; a new period begins
+/// at once and whole; and the frequency control begins one only if the running
+/// one is much longer. The end of a throttle does not start a counter that its
+/// event is about to leave.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_slot_control() -> TestResult {
+    use crate::aarch64::pmu::{self, sampling};
+    // Longer than any of the counters holds, so that none of these ends here.
+    const PERIOD: u64 = 1 << 40;
+    const SHORT: u64 = 1 << 20;
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
     }
-    // SAFETY: same live current-CPU counter; the smoke only validates register access.
-    let arm_failed =
-        unsafe { pmu::arm_programmable(&counter, PMUV3_ROUND_TRIP_ARM_PERIOD) }.is_err();
-    // SAFETY: same live current-CPU counter remains owned by this smoke.
-    let pause_failed = unsafe { pmu::pause_programmable(&counter) }.is_err();
-    if arm_failed || pause_failed {
-        return TestResult::Fail("PMUv3 programmable sampling arm/pause failed");
+    let result = narf_lib::sync::without_interrupts(|| {
+        let Ok(counter) = pmu::alloc(&pmuv3_cycles()) else {
+            return Err("no counter for CPU cycles");
+        };
+        let (cpu, slot) = (counter.cpu as usize, counter.sample_slot());
+        let count = || sampling::slot_count(cpu, slot);
+        let left = || pmu::sampling_state(&counter).map_or(0, |state| state.left as u64);
+        let stands_still = || {
+            let count_now = count();
+            for _ in 0..1_000 {
+                core::hint::spin_loop();
+            }
+            count() == count_now
+        };
+        let result = (|| {
+            if pmu::start(&counter, pmu::SamplePeriod::new(PERIOD)).is_err()
+                || !pmuv3_wait(|| count() != 0)
+            {
+                return Err("the counter of a slot does not count");
+            }
+            sampling::stop_slot(slot);
+            let stopped = count();
+            if !stands_still() || left().wrapping_add(stopped) != PERIOD {
+                return Err("a stopped slot counts, or lost part of its period");
+            }
+            sampling::start_slot(slot);
+            if !pmuv3_wait(|| count() > stopped) {
+                return Err("a slot does not go on after a stop");
+            }
+            let control = sampling::disable_all();
+            if control == 0 || sampling::disable_all() != 0 || !stands_still() {
+                return Err("a disabled PMU counts");
+            }
+            let disabled = count();
+            sampling::enable_all(control);
+            if !pmuv3_wait(|| count() > disabled) {
+                return Err("the PMU does not go on");
+            }
+            sampling::stop_slot(slot);
+            if left().wrapping_add(count()) != PERIOD {
+                return Err("a disabled PMU lost part of a period");
+            }
+            let before = count();
+            if !sampling::restart_slot(slot, Some(PERIOD / 2)) {
+                return Err("a sampling slot takes no new period");
+            }
+            sampling::stop_slot(slot);
+            if sampling::slot_period(cpu, slot) != PERIOD / 2
+                || sampling::slot_last_period(cpu, slot) != PERIOD / 2
+                || left().wrapping_add(count() - before) != PERIOD / 2
+            {
+                return Err("a new period does not begin at once and whole");
+            }
+            sampling::start_slot(slot);
+            sampling::set_slot_period(slot, PERIOD / 8);
+            if sampling::slot_last_period(cpu, slot) != PERIOD / 2 {
+                return Err("a little shorter period cut the running one off");
+            }
+            sampling::set_slot_period(slot, SHORT);
+            if sampling::slot_last_period(cpu, slot) != SHORT {
+                return Err("a much shorter period waits for the end of the running one");
+            }
+            if pmu::stop(&counter).is_err() {
+                return Err("the counter does not stop");
+            }
+            sampling::start_slot(slot);
+            if sampling::restart_slot(slot, None) || !stands_still() {
+                return Err("a counter runs again that its event is leaving");
+            }
+            Ok(())
+        })();
+        pmu::release(counter);
+        result
+    });
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(what) => TestResult::Fail(what),
     }
-    // SAFETY: the counter remains live and current-CPU-owned.
-    if unsafe { pmu::release_programmable(counter) }.is_err() {
-        return TestResult::Fail("PMUv3 programmable release failed");
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_slot_control);
+
+/// A CPU that loses its registers goes on counting where it was, and the PMU
+/// is reset in between.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_survives_power_down() -> TestResult {
+    use crate::aarch64::{pmu, sysreg};
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
+    }
+    narf_lib::sync::without_interrupts(|| {
+        let Ok(counter) = pmu::alloc(&pmuv3_cycles()) else {
+            return TestResult::Fail("no counter for CPU cycles");
+        };
+        let bit = 1u64 << counter.idx;
+        let period = pmu::SamplePeriod::new(PMUV3_ROUND_TRIP_PERIOD);
+        let started = pmu::start(&counter, period).is_ok();
+        pmu::cpu_pm_enter();
+        let before = pmu::count(&counter);
+        // SAFETY: this CPU has a PMUv3, at EL1 with interrupts masked; what
+        // the registers hold is lost anyway.
+        let (running, reset) = unsafe {
+            let running = sysreg::read_pmcntenset_el0() & bit;
+            sysreg::write_pmovsset_el0(bit);
+            pmu::cpu_pm_exit();
+            (running, sysreg::read_pmovsclr_el0() & bit == 0)
+        };
+        let resumed = pmuv3_wait(|| {
+            let _ = pmu::update(&counter);
+            pmu::count(&counter) > before
+        });
+        pmu::release(counter);
+        if !started || running != 0 {
+            return TestResult::Fail("a counter runs while its CPU powers down");
+        }
+        if !reset {
+            return TestResult::Fail("the PMU is not reset when the CPU is back");
+        }
+        if !resumed {
+            return TestResult::Fail("the counter does not go on when the CPU is back");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_survives_power_down);
+
+/// EL0 has access to the counters while an event that asked for it has one and
+/// `kernel.perf_user_access` is on, and no longer.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_user_access() -> TestResult {
+    use crate::aarch64::{pmu, sysreg};
+    if pmu::pmus().next().is_none() {
+        return TestResult::Skip("no PMUv3 registered");
+    }
+    // PMUSERENR_EL0.{EN, SW, CR, ER}.
+    // SAFETY: the CPU has a PMUv3, at EL1.
+    let access = || unsafe { sysreg::read_pmuserenr_el0() } & 0xf;
+    let before = pmu::user_access();
+    let mut user = pmuv3_cycles();
+    user.user_read = true;
+    let start = |counter: &pmu::Counter| pmu::start(counter, pmu::SamplePeriod::COUNTING);
+    let result = narf_lib::sync::without_interrupts(|| {
+        pmu::set_user_access(false);
+        let Ok(counter) = pmu::alloc(&user) else {
+            return Err("no counter for CPU cycles");
+        };
+        let result = (|| {
+            if start(&counter).is_err() {
+                return Err("the counter does not start");
+            }
+            if access() != 0 {
+                return Err("EL0 has access although it is off");
+            }
+            pmu::set_user_access(true);
+            if pmu::stop(&counter).is_err() || start(&counter).is_err() {
+                return Err("the counter does not start again");
+            }
+            // ER, and CR but on a CPU whose cycle counter is not used.
+            if access() & !(1 << 2) != 1 << 3 {
+                return Err("EL0 cannot read the counters");
+            }
+            pmu::set_user_access(false);
+            if access() != 0 {
+                return Err("turning the access off does not take it away");
+            }
+            pmu::set_user_access(true);
+            if pmu::stop(&counter).is_err() || start(&counter).is_err() {
+                return Err("the counter does not start again");
+            }
+            Ok(())
+        })();
+        pmu::release(counter);
+        result?;
+        if access() != 0 {
+            return Err("EL0 keeps the access of an event that is gone");
+        }
+        Ok(())
+    });
+    pmu::set_user_access(before);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(what) => TestResult::Fail(what),
+    }
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_user_access);
+
+/// The arithmetic of `armpmu_event_set_period`.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_period_arithmetic() -> TestResult {
+    use crate::aarch64::pmu::next_period;
+    const NARROW: u64 = u32::MAX as u64;
+    // (left, period, max_period) and what comes of it: the new `left`, the
+    // distance to program and whether a period ended.
+    let cases = [
+        // Not over yet: the rest of the period.
+        ((400, 1000, NARROW), (400, 400, false)),
+        // Over, by a bit: the next one is shorter by as much.
+        ((0, 1000, NARROW), (1000, 1000, true)),
+        ((-100, 1000, NARROW), (900, 900, true)),
+        // Over by more than a period: a new one.
+        ((-1000, 1000, NARROW), (1000, 1000, true)),
+        ((-5000, 1000, NARROW), (1000, 1000, true)),
+        // Longer than a 32-bit counter: in pieces of half of it.
+        ((1 << 40, 1 << 40, NARROW), (1 << 40, NARROW >> 1, false)),
+        ((1 << 40, 1 << 40, u64::MAX), (1 << 40, 1 << 40, false)),
+        ((0, i64::MAX, u64::MAX), (i64::MAX, u64::MAX >> 1, true)),
+    ];
+    for ((left, period, max), expected) in cases {
+        if next_period(left, period, max) != expected {
+            return TestResult::Fail("a period is not split as armpmu_event_set_period does");
+        }
     }
     TestResult::Pass
 }
 #[cfg(target_arch = "aarch64")]
-kernel_test_in!("arch/pmu", smoke_pmuv3_programmable_counter_round_trip);
+kernel_test_in!("arch/pmu", smoke_pmuv3_period_arithmetic);
+
+/// A PMU with six 32-bit event counters that counts what Armv8.0 requires.
+#[cfg(target_arch = "aarch64")]
+fn pmuv3_test_caps() -> crate::aarch64::pmu_events::PmuCaps {
+    crate::aarch64::pmu_events::PmuCaps {
+        pmuver: 1,
+        counters: 6,
+        // SW_INCR, the L1 cache events, INST_RETIRED, BR_MIS_PRED,
+        // CPU_CYCLES, CHAIN and BR_RETIRED.
+        pmceid: 0x2_4003_011b,
+        ..Default::default()
+    }
+}
+
+/// `armv8pmu_get_event_idx`.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_counter_placement() -> TestResult {
+    use crate::aarch64::pmu_events::{EventConfig, PmuCaps, CYCLE_IDX, INST_RETIRED};
+    let v8 = pmuv3_test_caps();
+    let v8_5 = PmuCaps { pmuver: 6, ..v8 };
+    let cycles = pmuv3_cycles();
+    let instructions = EventConfig {
+        config_base: u64::from(INST_RETIRED),
+        ..cycles
+    };
+    let long = |config: EventConfig| EventConfig {
+        long: true,
+        ..config
+    };
+    let user = |config: EventConfig| EventConfig {
+        user_read: true,
+        ..config
+    };
+    // The PMU, the counters in use, the event, and the counter it gets with
+    // the counters in use then.
+    let cases = [
+        (v8, 0, cycles, Some((CYCLE_IDX, 0x8000_0000))),
+        (v8, 0x8000_0000, cycles, Some((0, 0x8000_0001))),
+        (v8, 0x3f, instructions, None),
+        (v8, 0, instructions, Some((0, 0x1))),
+        // A pair: the event below, its carry in the counter above.
+        (v8, 0, long(instructions), Some((1, 0x3))),
+        (v8, 0x2, long(instructions), Some((3, 0xe))),
+        (v8, 0x2a, long(instructions), None),
+        (v8, 0, long(cycles), Some((CYCLE_IDX, 0x8000_0000))),
+        (v8, 0x8000_0000, long(cycles), Some((1, 0x8000_0003))),
+        // One 64-bit counter.
+        (v8_5, 0, long(instructions), Some((0, 0x1))),
+        // User space reads one counter, never a pair.
+        (v8, 0x8000_0000, long(user(cycles)), None),
+        (v8, 0x8000_0000, user(cycles), Some((0, 0x8000_0001))),
+        (
+            v8_5,
+            0x8000_0000,
+            long(user(cycles)),
+            Some((0, 0x8000_0001)),
+        ),
+        (
+            PmuCaps {
+                avoid_pmccntr: true,
+                ..v8
+            },
+            0,
+            cycles,
+            Some((0, 0x1)),
+        ),
+    ];
+    for (caps, taken, config, expected) in cases {
+        let mut used = taken;
+        let idx = caps.get_event_idx(&mut used, &config);
+        if idx.map(|idx| (idx, used)) != expected || (idx.is_none() && used != taken) {
+            return TestResult::Fail("an event gets another counter than on Linux");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_counter_placement);
+
+/// `__armv8_pmuv3_map_event` and `armv8pmu_set_event_filter`.
+#[cfg(target_arch = "aarch64")]
+fn smoke_pmuv3_event_mapping() -> TestResult {
+    use crate::aarch64::pmu_events::{
+        event_config, CacheMap, EventAttr, EventType, MapError, PmuCaps, EXCLUDE_EL0, EXCLUDE_EL1,
+        INCLUDE_EL2,
+    };
+    let caps = pmuv3_test_caps();
+    let attr = |ty: EventType, config: u64| EventAttr {
+        ty,
+        config,
+        config1: 0,
+        exclude_user: false,
+        exclude_kernel: false,
+        exclude_hv: false,
+        exclude_host: false,
+        task: true,
+    };
+    let event = |caps: &PmuCaps, map: CacheMap, attr: EventAttr| {
+        event_config(caps, map, &attr).map(|config| config.event())
+    };
+    use EventType::{Hardware, HwCache, Raw};
+    let generic = CacheMap::Generic;
+    let without_br_retired = PmuCaps {
+        pmceid: 0x4003_111b,
+        ..caps
+    };
+    let cases = [
+        (caps, generic, attr(Hardware, 0), Ok(0x11)),
+        (caps, generic, attr(Hardware, 1), Ok(0x08)),
+        // PERF_COUNT_HW_BRANCH_INSTRUCTIONS: BR_RETIRED, else PC_WRITE_RETIRED.
+        (caps, generic, attr(Hardware, 4), Ok(0x21)),
+        (without_br_retired, generic, attr(Hardware, 4), Ok(0x0c)),
+        // Bus cycles are not in PMCEID, reference cycles in no map.
+        (caps, generic, attr(Hardware, 6), Err(MapError::NoEntry)),
+        (caps, generic, attr(Hardware, 9), Err(MapError::NoEntry)),
+        (caps, generic, attr(Hardware, 10), Err(MapError::Invalid)),
+        // L1-dcache-load-misses; LLC-loads are not in PMCEID.
+        (caps, generic, attr(HwCache, 0x1_0000), Ok(0x03)),
+        (caps, generic, attr(HwCache, 0x2), Err(MapError::NoEntry)),
+        (caps, generic, attr(HwCache, 0x7), Err(MapError::Invalid)),
+        (caps, generic, attr(HwCache, 0x300), Err(MapError::Invalid)),
+        // The model's own map serves what the common one does not have.
+        (caps, generic, attr(HwCache, 0x100), Err(MapError::NoEntry)),
+        (caps, CacheMap::A57, attr(HwCache, 0x100), Ok(0x41)),
+        // A raw event is the user's business, but for CHAIN.
+        (caps, generic, attr(Raw, 0x1b), Ok(0x1b)),
+        (caps, generic, attr(Raw, 0x1e), Err(MapError::Invalid)),
+    ];
+    for (caps, map, attr, expected) in cases {
+        if event(&caps, map, attr) != expected {
+            return TestResult::Fail("an event maps to another one than on Linux");
+        }
+    }
+
+    let filters = |change: fn(&mut EventAttr)| {
+        let mut attr = attr(Hardware, 0);
+        change(&mut attr);
+        event_config(&caps, generic, &attr).map_or(0, |config| config.config_base & !0xffff)
+    };
+    if filters(|_| ()) != INCLUDE_EL2
+        || filters(|attr| attr.exclude_hv = true) != 0
+        || filters(|attr| attr.exclude_kernel = true) != INCLUDE_EL2 | EXCLUDE_EL1
+        || filters(|attr| attr.exclude_user = true) != INCLUDE_EL2 | EXCLUDE_EL0
+    {
+        return TestResult::Fail("an exclude bit sets another filter than on Linux");
+    }
+
+    // config1: long, rdpmc, threshold.
+    let with = |caps: &PmuCaps, attr: EventAttr, config1: u64, task: bool| {
+        event_config(
+            caps,
+            generic,
+            &EventAttr {
+                config1,
+                task,
+                ..attr
+            },
+        )
+    };
+    let (cycles, instructions) = (attr(Hardware, 0), attr(Hardware, 1));
+    let wide = PmuCaps { pmuver: 6, ..caps };
+    if with(&caps, instructions, 0x1, true).map(|config| config.long) != Ok(true)
+        || with(&caps, instructions, 0x2, true).map(|config| config.user_read) != Ok(true)
+        || with(&caps, instructions, 0x2, false) != Err(MapError::Invalid)
+        || with(&caps, instructions, 0x3, true) != Err(MapError::Unsupported)
+        || with(&caps, cycles, 0x3, true).is_err()
+        || with(&wide, instructions, 0x3, true).is_err()
+    {
+        return TestResult::Fail(
+            "config1:long or config1:rdpmc is taken differently than on Linux",
+        );
+    }
+    // PMMIR_EL1.THWIDTH = 4: thresholds up to 15. Compare 2, count 1.
+    let threshold = PmuCaps {
+        pmmir: 4 << 20,
+        ..caps
+    };
+    let config1 = (15 << 5) | (2 << 3) | (1 << 2);
+    if with(&caps, cycles, 1 << 5, true) != Err(MapError::Invalid)
+        || with(&threshold, cycles, 16 << 5, true) != Err(MapError::Invalid)
+        || with(&threshold, cycles, config1, true).map(|config| config.config_base >> 32)
+            != Ok((5 << 29) | 15)
+        || with(&threshold, cycles, config1, true)
+            .is_ok_and(|config| config.can_use_pmccntr(&threshold))
+    {
+        return TestResult::Fail("config1:threshold is taken differently than on Linux");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/pmu", smoke_pmuv3_event_mapping);
 
 // ── arch/s3 — S3 resume-context layout + EFER capture ──────────────
 //

@@ -132,14 +132,10 @@ pub trait TpmDevice: Send + Sync {
     /// edge that prepares the TPM for power loss. The operand
     /// reuses [`StartupType`]: `Clear` discards state (the
     /// reboot / power-off teardown the platform shutdown hook
-    /// submits, #942), `State` saves it for a resume. The
-    /// `State` form's sequencing — Shutdown(STATE) on suspend
-    /// entry, Startup(STATE) on resume, and the CLEAR fallback
-    /// when the state-saving shutdown fails — is owned by the
-    /// power-suspend program (#1003) and lives in the suspend
-    /// service, not here; this method is the raw operation, with
-    /// no response-code folding. Provided, over the canonical
-    /// codec, like `startup`.
+    /// submits, #942), `State` saves it for a resume (the
+    /// platform transport submits it on suspend). This method is
+    /// the raw operation, with no response-code folding. Provided,
+    /// over the canonical codec, like `startup`.
     async fn shutdown(&self, shutdown_type: StartupType) -> Result<(), TpmError> {
         let req = crate::tpm2::shutdown(shutdown_type.su());
         let resp = self.submit_raw(&req).await?;

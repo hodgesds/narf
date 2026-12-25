@@ -2895,7 +2895,7 @@ fn smoke_drm_virtgpu_prime_import_survives_handle_close() -> TestResult {
     let mut card = make_test_card();
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x44, 4 * 4096);
     if card
-        .register_virtgpu_import(7, Arc::clone(&resource))
+        .register_virtgpu_import(SMOKE_MASTER_ID, 7, Arc::clone(&resource))
         .is_err()
     {
         return TestResult::Fail("failed to register VirtGPU PRIME import");
@@ -3235,14 +3235,17 @@ fn smoke_drm_second_gem_close_keeps_a_framebuffers_resource() -> TestResult {
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4 * 4096);
     let fb = {
         let mut card = ms.lock();
-        if card.register_virtgpu_import(7, resource).is_err() {
+        if card
+            .register_virtgpu_import(SMOKE_MASTER_ID, 7, resource)
+            .is_err()
+        {
             return TestResult::Fail("failed to register the VirtGPU import");
         }
         let Ok(fb) = card.addfb2(64, 64, 0x3432_5258, 256, 7) else {
             return TestResult::Fail("ADDFB2 of the VirtGPU import");
         };
         // The driver's own GEM_CLOSE: the handle's reference goes.
-        card.remove_virtgpu_import(7);
+        card.close_virtgpu_handle(7);
         fb
     };
     let mut close = [7u32, 0];
@@ -3267,6 +3270,62 @@ fn smoke_drm_second_gem_close_keeps_a_framebuffers_resource() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_ioctl",
     smoke_drm_second_gem_close_keeps_a_framebuffers_resource
+);
+
+/// ADDFB2 names one of the calling open's own handles: a virtio-gpu resource
+/// that another open holds is ENOENT there, and its holder's framebuffer works.
+/// So is one whose handle was closed, though a framebuffer keeps it.
+fn smoke_drm_addfb2_of_another_opens_resource_is_enoent() -> TestResult {
+    let idx = register_test_card();
+    let Some(ms) = crate::drm_registry::mode_state(idx) else {
+        return TestResult::Fail("no mode state");
+    };
+    let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x47, 4 * 4096);
+    let registered = ms
+        .lock()
+        .register_virtgpu_import(SMOKE_MASTER_ID, 7, resource)
+        .is_ok();
+    let addfb2 = |open: u64| {
+        let mut arg = [0u8; 104];
+        arg[4..8].copy_from_slice(&64u32.to_le_bytes());
+        arg[8..12].copy_from_slice(&64u32.to_le_bytes());
+        arg[12..16].copy_from_slice(&0x3432_5258u32.to_le_bytes());
+        arg[20..24].copy_from_slice(&7u32.to_le_bytes());
+        arg[36..40].copy_from_slice(&256u32.to_le_bytes());
+        let result = crate::drm_ioctl_bridge::dispatch_card(
+            idx,
+            open,
+            crate::drm_uapi::DRM_IOCTL_MODE_ADDFB2,
+            arg.as_mut_ptr() as usize,
+            /*render*/ false,
+        );
+        let fb = u32::from_le_bytes(arg[0..4].try_into().unwrap());
+        (result, fb)
+    };
+    let (other, _) = addfb2(SMOKE_MASTER_ID + 1);
+    let (own, fb) = addfb2(SMOKE_MASTER_ID);
+    ms.lock().close_virtgpu_handle(7);
+    let (closed, _) = addfb2(SMOKE_MASTER_ID);
+    let removed = ms.lock().rmfb(fb).is_ok();
+    let gone = ms.lock().virtgpu_import(7).is_none();
+    crate::drm_registry::unplug(idx);
+    if !registered {
+        return TestResult::Fail("failed to register the VirtGPU import");
+    }
+    if other != Err(FsError::NotFound) {
+        return TestResult::Fail("ADDFB2 took another open's resource");
+    }
+    if closed != Err(FsError::NotFound) {
+        return TestResult::Fail("ADDFB2 took a resource by a closed handle");
+    }
+    if own != Ok(0) || !removed || !gone {
+        return TestResult::Fail("ADDFB2 of the open's own resource");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_addfb2_of_another_opens_resource_is_enoent
 );
 
 // ── 15c. Dumb backing is refcounted: survives GEM_CLOSE while fb-held ──

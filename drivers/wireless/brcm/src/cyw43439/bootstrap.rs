@@ -23,6 +23,7 @@ pub fn register() {
         });
     }
     narf_drivers_sdio::native::register_pci_driver();
+    narf_drivers_sdio::native::register_dt_driver();
 }
 
 /// A parked whole-card owner. Missing provisioning is retryable; once the

@@ -137,6 +137,125 @@ kernel_test_in!(
     smoke_vt_process_handoff_waits_for_release
 );
 
+/// `/dev/vcs*` and `VT_DISALLOCATE` over a text console of two rows and three
+/// columns.
+fn smoke_vt_text_devices_and_disallocate() -> TestResult {
+    use crate::console_tty::{vt_port, OpenTty};
+    use crate::devfs_vt::{DevVcs, VcsKind};
+    use crate::{FileOps, FsError};
+    use narf_console::{VtText, VtTextOps};
+    static TEXT: IrqSafeSpinLock<([u8; 6], (u32, u32))> = IrqSafeSpinLock::new(([0; 6], (0, 0)));
+    static FREED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+    static OPS: VtTextOps = VtTextOps {
+        size: || Some((3, 2)),
+        read: |_| {
+            let (chars, cursor) = *TEXT.lock();
+            Some(VtText {
+                cols: 3,
+                rows: 2,
+                cursor,
+                chars: chars.to_vec(),
+            })
+        },
+        write: |_, first, bytes, _| {
+            TEXT.lock().0[first..first + bytes.len()].copy_from_slice(bytes);
+        },
+        set_cursor: |_, col, row| TEXT.lock().1 = (col, row),
+        free: |vt| FREED.lock().push(vt),
+    };
+    let _hooks = Hooks::install();
+    *TEXT.lock() = (*b"ab\0cd\0", (2, 1));
+    FREED.lock().clear();
+    let saved = narf_console::__test_swap_vt_text_ops(Some(&OPS));
+    allocate(7);
+    let file = |kind| DevVcs::new(kind, 7);
+    let read = |kind, offset: u64, len: usize| {
+        let mut buf = alloc::vec![0u8; len];
+        let n = narf_scheduler::block_on_spin(file(kind).read(offset, &mut buf))?;
+        buf.truncate(n);
+        Ok::<_, FsError>(buf)
+    };
+    let write = |kind, offset: u64, bytes: &[u8]| {
+        narf_scheduler::block_on_spin(file(kind).write(offset, bytes))
+    };
+    let text = read(VcsKind::Text, 1, 64);
+    let attr = read(VcsKind::Attr, 0, 8);
+    let unicode = [read(VcsKind::Unicode, 20, 64), read(VcsKind::Unicode, 1, 4)];
+    let end = [
+        file(VcsKind::Attr).llseek_pos(0, 2, 0),
+        file(VcsKind::Text).llseek_pos(7, 0, 0),
+    ];
+    let written = [
+        write(VcsKind::Text, 5, b"xyz"),
+        write(VcsKind::Text, 7, b"x"),
+        // Column 0, row 0; then "E" with an attribute, and half of a cell.
+        write(VcsKind::Attr, 2, &[0, 0, b'E', 0x70, b'F']),
+        write(VcsKind::Unicode, 0, &[0; 4]),
+    ];
+    let after = *TEXT.lock();
+
+    // The first poll reports a change, one after a read does not.
+    let watched = file(VcsKind::Text);
+    let mut byte = [0u8; 1];
+    let changed = |file: &DevVcs| file.poll_readiness() & crate::POLL_PRI != 0;
+    let first = changed(&watched);
+    let _ = narf_scheduler::block_on_spin(watched.read(0, &mut byte));
+    let read_since = changed(&watched);
+    let _ = write(VcsKind::Text, 0, b"z");
+    let polled = [first, read_since, changed(&watched)];
+
+    let open = OpenTty::new(vt_port(7));
+    let busy = disallocate(7);
+    drop(open);
+    let freed = (disallocate(7), is_allocated(7), disallocate(64));
+    let gone = [
+        narf_scheduler::block_on_spin(watched.read(0, &mut byte)),
+        narf_scheduler::block_on_spin(watched.write(0, b"z")),
+    ];
+    let hung_up = watched.poll_readiness() & crate::POLL_HUP != 0
+        && watched.llseek_pos(0, 0, 0) == Some(Err(6));
+    let _ = narf_console::__test_swap_vt_text_ops(saved);
+
+    if text.as_deref() != Ok(b"b cd ".as_slice())
+        || attr.as_deref() != Ok([2, 3, 2, 1, b'a', 7, b'b', 7].as_slice())
+        || unicode[0].as_deref() != Ok(u32::from(b' ').to_ne_bytes().as_slice())
+        || unicode[1].is_ok()
+    {
+        return TestResult::Fail("a /dev/vcs* file does not show the text of its VT");
+    }
+    if end != [Some(Ok(16)), Some(Err(22))] {
+        return TestResult::Fail("lseek on /dev/vcs* does not know the size of the screen");
+    }
+    if written
+        != [
+            Ok(1),
+            Err(FsError::InvalidData),
+            Ok(5),
+            Err(FsError::OperationNotSupported),
+        ]
+        || after != (*b"EF\0cdx", (0, 0))
+    {
+        return TestResult::Fail("a write to /dev/vcs* did not change the text as it should");
+    }
+    if busy != Err(FsError::Busy)
+        || freed != (Ok(()), false, Err(FsError::NoDeviceAddress))
+        || FREED.lock().as_slice() != [7]
+    {
+        return TestResult::Fail("VT_DISALLOCATE must free a VT that nobody has open, only");
+    }
+    if polled != [true, false, true] {
+        return TestResult::Fail("poll on /dev/vcs* must report what changed since the read");
+    }
+    if gone != [Err(FsError::NoDeviceAddress); 2] || !hung_up {
+        return TestResult::Fail("the file of a VT that was forgotten still worked");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_text_devices_and_disallocate
+);
+
 /// `change_console`: a VT in graphics mode that nobody controls is not left.
 /// The request is accepted, and has no effect until the VT is in text mode.
 fn smoke_vt_in_graphics_mode_is_not_left() -> TestResult {
@@ -378,7 +497,7 @@ fn smoke_vt_wait_cancellation_and_ioctl() -> TestResult {
     if count.0.load(Ordering::Relaxed) != 1 || ioctl.as_mut().poll(&mut cx) != Poll::Ready(Ok(0)) {
         return TestResult::Fail("async ioctl did not wake after activation");
     }
-    if narf_scheduler::block_on_spin(wait_active(0)) != Err(FsError::InvalidData) {
+    if narf_scheduler::block_on_spin(wait_active(0)) != Err(FsError::NoDeviceAddress) {
         return TestResult::Fail("invalid wait target accepted");
     }
     TestResult::Pass

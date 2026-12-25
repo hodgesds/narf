@@ -303,8 +303,8 @@ fn smoke_input_from_evdev_covers_standard_codes() -> TestResult {
     use crate::KeyCode;
     // Spot-check the boundary cases that hand-coded ranges trip on:
     // 0/1 (Reserved/Escape), 70/71 (last contiguous / first keypad
-    // gap), 84..=86 (Linux gap → must be Unknown not UB), 87/88 (F11/
-    // F12), 100/101 (RightAlt yes, 101=KEY_LINEFEED no), 127 (Menu),
+    // gap), 84 (Linux gap → must be Unknown not UB), 86 (the 102nd key),
+    // 87/88 (F11/F12), 100/101 (RightAlt yes, 101=KEY_LINEFEED no), 127 (Menu),
     // 0x110 (BTN_LEFT, not a KeyCode → Unknown).
     let cases: &[(u16, KeyCode)] = &[
         (0, KeyCode::Reserved),
@@ -315,15 +315,19 @@ fn smoke_input_from_evdev_covers_standard_codes() -> TestResult {
         (71, KeyCode::Kp7),
         (83, KeyCode::KpDot),
         (84, KeyCode::Unknown),
-        (86, KeyCode::Unknown),
+        (86, KeyCode::Key102nd),
         (87, KeyCode::F11),
         (88, KeyCode::F12),
+        (89, KeyCode::Ro),
         (100, KeyCode::RightAlt),
         (101, KeyCode::Unknown),
         (102, KeyCode::Home),
         (111, KeyCode::Delete),
+        (124, KeyCode::Yen),
         (125, KeyCode::LeftMeta),
         (127, KeyCode::Menu),
+        (183, KeyCode::F13),
+        (194, KeyCode::F24),
         (0x110, KeyCode::Unknown),
         (0xFFFF, KeyCode::Unknown),
     ];
@@ -402,6 +406,33 @@ fn smoke_input_push_key_stamps_live_modifiers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input", smoke_input_push_key_stamps_live_modifiers);
+
+fn smoke_input_modifier_is_held_by_both_keys() -> TestResult {
+    use crate::{
+        __reset_modifiers_for_test, current_modifiers, update_modifiers, KeyCode, Modifiers,
+    };
+    __reset_modifiers_for_test();
+    for (left, right, modifier) in [
+        (KeyCode::LeftShift, KeyCode::RightShift, Modifiers::SHIFT),
+        (KeyCode::LeftCtrl, KeyCode::RightCtrl, Modifiers::CTRL),
+        (KeyCode::LeftAlt, KeyCode::RightAlt, Modifiers::ALT),
+        (KeyCode::LeftMeta, KeyCode::RightMeta, Modifiers::META),
+    ] {
+        let both = update_modifiers(left, true) | update_modifiers(right, true);
+        let one = update_modifiers(left, false);
+        let none = update_modifiers(right, false);
+        if both != modifier
+            || one != modifier
+            || none != Modifiers::EMPTY
+            || current_modifiers() != Modifiers::EMPTY
+        {
+            __reset_modifiers_for_test();
+            return TestResult::Fail("a modifier is not held until both of its keys are up");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_modifier_is_held_by_both_keys);
 
 fn smoke_input_kind_default_domain() -> TestResult {
     use narf_drivers::BoundKind;
@@ -2351,6 +2382,8 @@ fn smoke_input_key_to_ascii_us_layout() -> TestResult {
         (K::Key1, shift_caps, Some(b'!')),
         (K::Slash, caps, Some(b'/')),
         (K::Slash, M::SHIFT, Some(b'?')),
+        (K::Key102nd, none, Some(b'<')),
+        (K::Key102nd, M::SHIFT, Some(b'>')),
         (K::Backspace, none, Some(0x7f)),
         (K::Enter, none, Some(b'\n')),
         (K::Escape, none, Some(0x1b)),

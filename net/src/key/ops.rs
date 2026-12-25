@@ -359,13 +359,23 @@ fn msg2state(ns: u64, hdr: &Hdr, exts: &Exts<'_>) -> Result<Arc<XfrmState>, i32>
     XfrmState::build(ns, cfg)
 }
 
+/// `pfkey_msg2xfrm_state` and `pfkey_spdadd` say -ENOBUFS when there is no
+/// memory for the state or the policy.
+fn no_room(e: i32) -> i32 {
+    if e == crate::xfrm::state::ENOMEM {
+        ENOBUFS
+    } else {
+        e
+    }
+}
+
 /// `pfkey_add`: SADB_ADD (`xfrm_state_add`) and SADB_UPDATE
 /// (`xfrm_state_update`, which completes a larval state).
 fn add(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, exts: &Exts<'_>) -> Result<(), i32> {
     let n = net(sk);
     let x = msg2state(sk.net_ns_id, hdr, exts)?;
     let event = if hdr.ty == SADB_ADD {
-        n.state_add(&x)?;
+        n.state_add(&x).map_err(no_room)?;
         XFRM_MSG_NEWSA
     } else {
         n.state_update(&x)?;
@@ -631,7 +641,7 @@ fn spdadd(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, exts: &Exts<'_>) -> Result<(
     let mut pol = XfrmPolicy::new(&info, &[], XFRM_POLICY_TYPE_MAIN, Mark::default(), 0);
     Arc::get_mut(&mut pol).ok_or(ENOBUFS)?.tmpls = tmpls;
     let excl = hdr.ty != SADB_X_SPDUPDATE;
-    net(sk).policy_insert(dir, &pol, excl)?;
+    net(sk).policy_insert(dir, &pol, excl).map_err(no_room)?;
     let event = if excl {
         XFRM_MSG_NEWPOLICY
     } else {

@@ -827,6 +827,9 @@ pub(super) fn check_locked_after_removal() -> Verdict {
         ),
         "no key after removal"
     );
+    drop(mk);
+    drop(key);
+    ensure!(kr.len() == 1, "the key goes with its last inode");
     // A v1 master key shorter than the mode's key never unlocks.
     let kr = Keyring::new();
     let _ = kr.add(KeySpec::Descriptor(V1_DESC), &mk_v1()[..32], 0);
