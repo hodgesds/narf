@@ -42,10 +42,8 @@ narf_drivers_gpu::amdgpu_dcn401_dml::pstate::search_config # display/NIC configu
 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prepare_media_transport # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
 narf_drivers_wireless_brcm::brcmfmac::native_runtime::provision_using::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
 narf_drivers_wireless_ath11k::ath11k::pci::mhi_task::{{closure}} # async closure state machine held by value across awaits; shrink by boxing the future
-narf_drivers_wireless_ath11k::ath11k::iface::register_ahb # driver probe/attach cold path; large bring-up state by value, runs once at bind
 miniz_oxide::deflate::core::HuffmanOxide::optimize_table # compression workspace kept on stack by design; bounded, no recursion through it
 <narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot as narf_drivers_gpu::amdgpu_navi48_boot::teardown::Backend>::step::{{closure}} # GPU cold-boot/bring-up cold path on the init stack; boxing the boot state is tracked shrink work
-narf_drivers_wireless_ath11k::ath11k::iface::register_pci_netdev # driver probe/attach cold path; large bring-up state by value, runs once at bind
 narf_userspace::abi_test_support::with_memfs # kernel-test harness setup frame; test-only composition, not shipped behaviour
 narf_drivers_wireless_ath10k::ath10k::pci::boot_task::{{closure}} # probe/boot async state machine holding bmi, firmware image and boot session by value across download awaits; shrink by boxing the boot session or splitting stages
 narf_drivers_net_ixgbe::ixgbe::Ixgbe::bring_up_with_config # driver probe/attach cold path; large bring-up state by value, runs once at bind

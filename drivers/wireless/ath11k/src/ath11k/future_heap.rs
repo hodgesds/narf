@@ -70,7 +70,8 @@ impl<T, F> Future for HeapFuture<'_, T, F> {
     type Output = T;
 
     // Keep reconstruction/control polling separate under fat LTO too.
-    // This indirection is used only outside packet/IRQ fast paths.
+    // For infrequent recovery, and for a netdev's two workers, whose task
+    // calls its poll through a pointer anyway.
     #[inline(never)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().inner.0.as_mut().poll(cx)

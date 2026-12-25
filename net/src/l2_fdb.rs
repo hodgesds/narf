@@ -28,7 +28,21 @@ use narf_scheduler::workqueue;
 /// so the memory learning may use (about 40 MiB) is bounded here. An address
 /// that is not learned is flooded, as every unknown address is.
 const LEARNED_CEILING: usize = 1 << 20;
+/// What a table may learn at the ceiling too, however many tables there are:
+/// about 40 KiB, for which its device has to be there.
+const TABLE_SHARE: usize = 1024;
 static LEARNED: AtomicUsize = AtomicUsize::new(0);
+static TABLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a table that holds `held` learned entries may learn one more when
+/// `tables` tables hold `all`. No table takes the place of another: up to an
+/// equal part of the ceiling each one learns whatever the others hold. All
+/// together stop at twice the ceiling, but for [`TABLE_SHARE`] of each table.
+fn may_learn(held: usize, all: usize, tables: usize) -> bool {
+    all < LEARNED_CEILING
+        || held < TABLE_SHARE
+        || (all < 2 * LEARNED_CEILING && held < LEARNED_CEILING / tables.max(1))
+}
 
 /// Entries a table walk looks at while it holds the table's lock.
 const WALK_BATCH: usize = 1024;
@@ -69,6 +83,7 @@ pub(crate) fn now_ms() -> u64 {
 
 impl<D: Copy> Fdb<D> {
     pub(crate) fn new() -> Self {
+        TABLES.fetch_add(1, Ordering::Relaxed);
         Self {
             table: IrqSafeSpinLock::new(Table {
                 entries: BTreeMap::new(),
@@ -97,10 +112,11 @@ impl<D: Copy> Fdb<D> {
         if full(limits.learned, table.learned) || full(limits.total, table.entries.len()) {
             return;
         }
-        if LEARNED.fetch_add(1, Ordering::Relaxed) >= LEARNED_CEILING {
-            LEARNED.fetch_sub(1, Ordering::Relaxed);
+        let all = LEARNED.load(Ordering::Relaxed);
+        if !may_learn(table.learned, all, TABLES.load(Ordering::Relaxed)) {
             return;
         }
+        LEARNED.fetch_add(1, Ordering::Relaxed);
         table.learned += 1;
         table.entries.insert(
             mac,
@@ -209,6 +225,7 @@ impl<D> Table<D> {
 impl<D> Drop for Table<D> {
     fn drop(&mut self) {
         self.forget_learned(self.learned);
+        TABLES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -332,4 +349,34 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("net/fdb", smoke_fdb_limits);
+
+    /// A table learns its part of the ceiling whatever other tables hold, and
+    /// no more than that once they hold all of it.
+    fn smoke_fdb_tables_do_not_crowd_each_other_out() -> TestResult {
+        let part = LEARNED_CEILING / 8;
+        if !may_learn(LEARNED_CEILING - 1, LEARNED_CEILING - 1, 8)
+            || !may_learn(part - 1, LEARNED_CEILING, 8)
+            || may_learn(part, LEARNED_CEILING, 8)
+            || may_learn(part - 1, 2 * LEARNED_CEILING, 8)
+        {
+            return TestResult::Fail("a table's part of the ceiling is not kept for it");
+        }
+        if !may_learn(TABLE_SHARE - 1, 2 * LEARNED_CEILING, LEARNED_CEILING)
+            || may_learn(TABLE_SHARE, 2 * LEARNED_CEILING, LEARNED_CEILING)
+        {
+            return TestResult::Fail("many tables leave one without its share");
+        }
+        // As if another table held the whole ceiling.
+        LEARNED.fetch_add(LEARNED_CEILING, Ordering::Relaxed);
+        let fdb: Fdb<u32> = Fdb::new();
+        fdb.learn(mac(1), 5, 0, FdbLimits::default());
+        let learned = fdb.lookup(&mac(1)) == Some(5);
+        drop(fdb);
+        LEARNED.fetch_sub(LEARNED_CEILING, Ordering::Relaxed);
+        if !learned {
+            return TestResult::Fail("a new table learned nothing because of another");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/fdb", smoke_fdb_tables_do_not_crowd_each_other_out);
 }

@@ -101,6 +101,27 @@ impl core::fmt::Debug for Dentry {
     }
 }
 
+impl Drop for Dentry {
+    /// `dput`: a directory whose last child goes may go with it, and so may the
+    /// one above.
+    #[inline(never)]
+    fn drop(&mut self) {
+        drop_above(self.parent.take());
+    }
+}
+
+/// Let go of `above` and, where that was the last reference to it, of what is
+/// above it. That is a loop, as a path can be as deep as there is memory.
+///
+/// Out of line like the drop: each entry's own drop comes back here once, with no
+/// parent, and the stack-frame gate takes no function that calls itself.
+#[inline(never)]
+fn drop_above(mut above: Option<Arc<Dentry>>) {
+    while let Some(mut dentry) = above.and_then(Arc::into_inner) {
+        above = dentry.parent.take();
+    }
+}
+
 impl Dentry {
     pub(crate) fn root(directory: Arc<dyn DirOps>) -> Arc<Self> {
         Self::new_root(directory, true)
@@ -1559,6 +1580,17 @@ fn pins_target(dentry: &Dentry, targets: &[usize]) -> bool {
 /// Unhash cache-only dentries of bucket `bucket_index` that [`pins_target`];
 /// referenced paths remain live. Returns how many went.
 fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
+    evict_from_bucket(bucket_index, true, |dentry| pins_target(dentry, targets))
+}
+
+/// Unhash the dentries of bucket `bucket_index` that `matches` picks, with
+/// `unused` only those that nothing but the cache holds. Returns how many went.
+fn evict_from_bucket(
+    bucket_index: usize,
+    unused: bool,
+    matches: impl Fn(&Dentry) -> bool,
+) -> usize {
+    let may_go = |dentry: &Arc<Dentry>| !unused || Arc::strong_count(dentry) == 2;
     loop {
         let guard = narf_rcu::pin();
         let current = DENTRY_BUCKETS[bucket_index].load(&guard);
@@ -1568,16 +1600,16 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
         let generation = bucket.generation;
         let replace = bucket.replace;
         let mut next = bucket.entries.clone();
-        let mut unused = Vec::new();
+        let mut gone = Vec::new();
         next.retain(|dentry| {
-            if pins_target(dentry, targets) && Arc::strong_count(dentry) == 2 {
-                unused.push(dentry.clone());
+            if matches(dentry) && may_go(dentry) {
+                gone.push(dentry.clone());
                 false
             } else {
                 true
             }
         });
-        let evicted = unused.len();
+        let evicted = gone.len();
         drop(guard);
         if evicted == 0 {
             return 0;
@@ -1597,10 +1629,10 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
         if bucket.generation != generation {
             continue;
         }
-        if unused.iter().any(|dentry| Arc::strong_count(dentry) != 2) {
+        if !gone.iter().all(may_go) {
             continue;
         }
-        for dentry in unused {
+        for dentry in &gone {
             dentry.unhash();
         }
         DENTRY_BUCKETS[bucket_index].store(next, &guard);
@@ -1634,6 +1666,31 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize {
         narf_rcu::sync_async().await;
     }
     evicted
+}
+
+/// `shrink_dcache_for_umount`: drop every dentry of the superblock whose root
+/// directory is `root`, and return once none is left. They hold its inodes, and
+/// those the filesystem with its device. No mount of it is left, and no
+/// directory of it is in use.
+///
+/// LINUX-GAP: a lookup by path that began before the last mount went holds no
+/// reference on it, and may still add a name after this, which stays until
+/// others push it out.
+pub(crate) async fn shrink_dcache_for_umount(root: Arc<dyn DirOps>) {
+    let superblock = directory_key(&*root).0;
+    // A filesystem whose directories do not name their superblock has one
+    // object for each, and `root` is above every name.
+    let is_of = |dentry: &Dentry| {
+        core::iter::successors(Some(dentry), |dentry| dentry.parent.as_deref())
+            .filter_map(Dentry::directory_ref)
+            .any(|directory| directory_key(directory).0 == superblock)
+    };
+    for bucket in 0..DENTRY_BUCKET_COUNT {
+        evict_from_bucket(bucket, false, is_of);
+    }
+    drop(root);
+    // Retired buckets still hold them, and names that went earlier.
+    narf_rcu::barrier().await;
 }
 
 mod tests {
@@ -2206,6 +2263,40 @@ mod tests {
         })())
     }
     kernel_test_in!("filesystem/dcache", smoke_dpath_renders_nested_path);
+
+    /// The last reference to the end of a path takes the way there with it,
+    /// however long that is.
+    fn smoke_dentry_drop_of_a_deep_path() -> TestResult {
+        const DEPTH: usize = 50_000;
+        let fs = crate::MemFs::new("dentry-deep");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        let mut end = Arc::clone(&root);
+        for _ in 0..DEPTH {
+            end = reference_directory(&end, "d", Arc::clone(&dir));
+        }
+        let middle = {
+            let mut at = Arc::clone(&end);
+            for _ in 0..DEPTH / 2 {
+                let Some(above) = at.parent.clone() else {
+                    return TestResult::Fail("a dentry lost its parent");
+                };
+                at = above;
+            }
+            at
+        };
+        drop(end);
+        // What somebody still has stays, with all that is above it.
+        if Arc::strong_count(&middle) != 1 || Arc::strong_count(&root) != 2 {
+            return TestResult::Fail("the wrong part of a path was freed");
+        }
+        drop(middle);
+        if Arc::strong_count(&root) != 1 {
+            return TestResult::Fail("a path stayed when its end was dropped");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dentry_drop_of_a_deep_path);
 
     fn smoke_dpath_root_renders_slash() -> TestResult {
         verdict((|| {

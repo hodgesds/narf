@@ -788,6 +788,9 @@ pub struct VtTextOps {
     pub set_cursor: fn(u32, u32, u32),
     /// Forget the text of a VT that is not shown.
     pub free: fn(u32),
+    /// Give the text of every VT so many columns and rows, 0 for as many as it has.
+    /// The answer is how many it has then; `None` if there is no room for them.
+    pub resize: fn(u32, u32) -> Option<(u32, u32)>,
 }
 
 static VT_TEXT_OPS: AtomicPtr<VtTextOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -894,6 +897,24 @@ pub fn set_vt_cursor(vt: u32, col: u32, row: u32) {
         (ops.set_cursor)(vt, col, row);
         vt_text_changed(vt);
     }
+}
+
+/// Give the text of every VT `cols` columns and `rows` rows, 0 for as many as it has
+/// (`vc_resize`), and tell the ttys ([`set_text_grid_hook`]). `None` without a
+/// framebuffer console, and false if that has no room for them.
+pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool> {
+    let ops = vt_text_ops()?;
+    let before = (ops.size)()?;
+    let Some(size) = (ops.resize)(cols, rows) else {
+        return Some(false);
+    };
+    if size != before {
+        set_text_grid(size.0, size.1);
+        for vt in 1..VT_TEXT_GEN.len() as u32 {
+            vt_text_changed(vt);
+        }
+    }
+    Some(true)
 }
 
 /// Forget the text of VT `vt` (`vc_deallocate`), unless it is shown.

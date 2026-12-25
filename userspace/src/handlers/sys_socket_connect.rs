@@ -124,9 +124,9 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
 }
 
 /// A blocking connect(2) to a listener of this host whose accept queue is full.
-/// Linux drops the SYN and sends it again after 1, 2, 4 seconds and so on, at
-/// most 120, TCP_SYNCNT times; then the connect is ETIMEDOUT. This one looks
-/// again when a connection was accepted, and every second. SO_SNDTIMEO and
+/// Linux drops the SYN and sends it again, as often as TCP_SYNCNT or
+/// `net.ipv4.tcp_syn_retries` allows; then the connect is ETIMEDOUT. This one
+/// looks again when a connection was accepted, and every second. SO_SNDTIMEO and
 /// signals end it as in [`inet_wait_for_connect`].
 #[cold]
 fn wait_for_accept_queue(
@@ -135,9 +135,7 @@ fn wait_for_accept_queue(
     resumed: Option<u64>,
 ) {
     const SECOND: u64 = 1_000_000_000;
-    let syn_limit = (0..=sock.tcp_syncnt())
-        .map(|sent| (SECOND << sent.min(7)).min(120 * SECOND))
-        .sum::<u64>();
+    let syn_limit = narf_net::tcp::recovery::syn_timeout_ns(sock.tcp_syncnt());
     let timeo = crate::socket::timeo_ns(sock.sndtimeo());
     let (limit, expired) = match timeo {
         Some(timeo) if timeo < syn_limit => (timeo, EINPROGRESS),
