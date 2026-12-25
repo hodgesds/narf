@@ -65,7 +65,9 @@
 //! interfaces bind through usbhid ([`crate::hid::raw`]) as they do
 //! on xHCI, and everything else is offered to the USB class-driver
 //! registry with a [`crate::device::USBDevice`], exactly as the
-//! xHCI cascade offers it. Disconnect detaches class bindings
+//! xHCI cascade offers it. Each device is registered with
+//! [`crate::usbdev`] first, and stays unconfigured until
+//! [`crate::usb_authorization`] allows it. Disconnect detaches class bindings
 //! (`dispatch_unbind`), tears the endpoint queues out of the
 //! schedules and frees the address for reuse under a fresh
 //! generation, so stale `USBDevice` handles fail closed.
@@ -82,8 +84,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
@@ -94,8 +94,13 @@ use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::attach::AttachOutcome;
 use crate::device::UsbError;
-use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed};
+use crate::hub::{HubDescriptor, PortWalk};
+use crate::usb_authorization::{self, Job};
+use crate::usb_port::{may_attempt, note_attempt, HubId};
+use crate::usbdev::{Owner, UsbDev};
+use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Route, Topology};
 
 /// Which legacy controller flavour a [`LegacyController`] drives.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -127,7 +132,7 @@ impl Kind {
 /// space so `(controller, slot)` keys in the class registry and
 /// module datapath never alias an xHCI device.
 pub const LEGACY_ID_BASE: u8 = crate::xhci::MAX_CONTROLLERS as u8;
-const MAX_LEGACY_CONTROLLERS: usize = 16;
+pub(crate) const MAX_LEGACY_CONTROLLERS: usize = 16;
 // USB addresses are 1..=127; slot id == USB address on legacy
 // controllers (there is no slot context indirection).
 
@@ -382,8 +387,8 @@ struct Device {
     speed: PortSpeed,
     ep0_mps: u16,
     endpoints: BTreeMap<u8, Endpoint>,
-    /// Hub downstream port count when this device is a hub.
-    hub_ports: Option<u8>,
+    /// The hub descriptor when a hub is bound here.
+    hub: Option<HubDescriptor>,
     /// EHCI split-transaction parent: (hub address, hub port)
     /// for a low/full-speed device behind a high-speed hub.
     tt: Option<(u8, u8)>,
@@ -1562,7 +1567,7 @@ impl LegacyController {
             speed,
             ep0_mps,
             endpoints: BTreeMap::new(),
-            hub_ports: None,
+            hub: None,
             tt,
         };
         let ep0_cfg = EndpointConfig {
@@ -1597,7 +1602,7 @@ impl LegacyController {
                     speed: dev.speed,
                     ep0_mps: dev.ep0_mps,
                     endpoints: BTreeMap::new(),
-                    hub_ports: dev.hub_ports,
+                    hub: dev.hub,
                     tt: dev.tt,
                 },
                 Endpoint {
@@ -1640,7 +1645,7 @@ impl LegacyController {
                 speed: dev.speed,
                 ep0_mps: dev.ep0_mps,
                 endpoints: BTreeMap::new(),
-                hub_ports: dev.hub_ports,
+                hub: dev.hub,
                 tt: dev.tt,
             };
             for cfg in eps {
@@ -2181,6 +2186,46 @@ impl LegacyController {
             }
         }
         stages
+    }
+
+    /// [`Self::submit`] of a transfer that counts as a URB of the device's
+    /// (`urbnum`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(
+        &self,
+        slot: u8,
+        generation: u64,
+        dci: u8,
+        setup: Option<[u8; 8]>,
+        is_in: bool,
+        len: usize,
+        out_data: &[u8],
+    ) -> Result<LegacyToken, UsbError> {
+        let token = self.submit(slot, generation, dci, setup, is_in, len, out_data)?;
+        crate::usb_sysfs_ext::count_urb(self.id, slot);
+        Ok(token)
+    }
+
+    /// Post a control transfer on endpoint 0, after the one that is there:
+    /// the supervisor, class drivers and usbfs share it.
+    pub async fn submit_control(
+        &self,
+        slot: u8,
+        generation: u64,
+        setup: [u8; 8],
+        is_in: bool,
+        len: usize,
+        out_data: &[u8],
+    ) -> Result<LegacyToken, UsbError> {
+        let deadline = narf_time::Deadline::after_ms(5000);
+        loop {
+            match self.post(slot, generation, 1, Some(setup), is_in, len, out_data) {
+                Err(UsbError::HardwareError(0xF0)) if !deadline.expired() => {
+                    narf_time::sleep_ms(1).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Post one transfer. `setup` makes it a control transfer
@@ -3094,7 +3139,7 @@ impl LegacyController {
         if let Some(token) = self.pending_token(slot, generation, dci) {
             return Ok(token.serial);
         }
-        let token = self.submit(slot, generation, dci, None, true, len, &[])?;
+        let token = self.post(slot, generation, dci, None, true, len, &[])?;
         Ok(token.serial)
     }
 
@@ -3123,7 +3168,7 @@ impl LegacyController {
         if self.pending_token(slot, generation, dci).is_some() {
             return Err(UsbError::HardwareError(0xF0));
         }
-        self.submit(slot, generation, dci, None, false, data.len(), data)?;
+        self.post(slot, generation, dci, None, false, data.len(), data)?;
         Ok(())
     }
 
@@ -3187,7 +3232,7 @@ impl LegacyController {
                     speed: dev.speed,
                     ep0_mps: dev.ep0_mps,
                     endpoints: BTreeMap::new(),
-                    hub_ports: dev.hub_ports,
+                    hub: dev.hub,
                     tt: dev.tt,
                 },
                 Endpoint {
@@ -3227,25 +3272,78 @@ enum PortOutcome {
 }
 
 impl LegacyController {
-    fn port_connected(&self, port: u8) -> bool {
+    /// The status register of root port `port`, UHCI's 16 bits widened.
+    fn port_status(&self, port: u8) -> (u64, u32) {
+        let index = usize::from(port - 1);
         match self.kind {
             Kind::Ehci => {
-                let off = self.op(crate::ehci::op_regs::PORTSC_BASE + usize::from(port - 1) * 4);
-                self.regs.read32(off) & crate::ehci::PortSc::CURRENT_CONNECT_STATUS != 0
+                let off = self.op(crate::ehci::op_regs::PORTSC_BASE + index * 4);
+                (off, self.regs.read32(off))
             }
             Kind::Ohci => {
-                let off =
-                    (crate::ohci::regs::HC_RH_PORT_STATUS_BASE + usize::from(port - 1) * 4) as u64;
-                self.regs.read32(off) & crate::ohci::HcRhPortStatus::CURRENT_CONNECT_STATUS != 0
+                let off = (crate::ohci::regs::HC_RH_PORT_STATUS_BASE + index * 4) as u64;
+                (off, self.regs.read32(off))
             }
             Kind::Uhci => {
-                let off = if port == 1 {
-                    crate::uhci::regs::PORTSC1
-                } else {
-                    crate::uhci::regs::PORTSC2
-                } as u64;
-                self.regs.read16(off) & crate::uhci::PortSc::CURRENT_CONNECT_STATUS != 0
+                let off = (crate::uhci::regs::PORTSC1 + index * 2) as u64;
+                (off, u32::from(self.regs.read16(off)))
             }
+        }
+    }
+
+    fn port_connected(&self, port: u8) -> bool {
+        let bit = match self.kind {
+            Kind::Ehci => crate::ehci::PortSc::CURRENT_CONNECT_STATUS,
+            Kind::Ohci => crate::ohci::HcRhPortStatus::CURRENT_CONNECT_STATUS,
+            Kind::Uhci => u32::from(crate::uhci::PortSc::CURRENT_CONNECT_STATUS),
+        };
+        self.port_status(port).1 & bit != 0
+    }
+
+    /// Whether root port `port` is enabled. A reset enables it, and it is
+    /// disabled when its device goes.
+    fn port_enabled(&self, port: u8) -> bool {
+        let bit = match self.kind {
+            Kind::Ehci => crate::ehci::PortSc::PORT_ENABLED,
+            Kind::Ohci => crate::ohci::HcRhPortStatus::PORT_ENABLE_STATUS,
+            Kind::Uhci => u32::from(crate::uhci::PortSc::PORT_ENABLE),
+        };
+        self.port_status(port).1 & bit != 0
+    }
+
+    /// `usb_port_is_power_on` for root port `port`, `None` if there is no
+    /// such port. UHCI ports are always powered.
+    pub(crate) fn port_powered(&self, port: u8) -> Option<bool> {
+        if !(1..=self.n_ports).contains(&port) {
+            return None;
+        }
+        Some(match self.kind {
+            Kind::Ehci => self.port_status(port).1 & crate::ehci::PortSc::PORT_POWER != 0,
+            Kind::Ohci => {
+                self.port_status(port).1 & crate::ohci::HcRhPortStatus::PORT_POWER_STATUS != 0
+            }
+            Kind::Uhci => true,
+        })
+    }
+
+    /// Switch the power of root port `port` (`ehci_port_power`,
+    /// `ohci_hub_control`). An EHCI without port power control and UHCI have
+    /// no switch.
+    pub(crate) fn set_port_power(&self, port: u8, on: bool) {
+        use crate::ehci::PortSc;
+        if self.port_powered(port).is_none() {
+            return;
+        }
+        let (off, status) = self.port_status(port);
+        match self.kind {
+            Kind::Ehci if crate::ehci::HcsParams(self.regs.read32(0x04)).ppc() => {
+                let keep = status & !PortSc::RWC_MASK & !PortSc::PORT_POWER;
+                let power = if on { PortSc::PORT_POWER } else { 0 };
+                self.regs.write32(off, keep | power);
+            }
+            // SetPortPower and ClearPortPower.
+            Kind::Ohci => self.regs.write32(off, if on { 1 << 8 } else { 1 << 9 }),
+            Kind::Ehci | Kind::Uhci => {}
         }
     }
 
@@ -3441,7 +3539,7 @@ impl LegacyController {
             speed: dev.speed,
             ep0_mps: dev.ep0_mps,
             endpoints: BTreeMap::new(),
-            hub_ports: dev.hub_ports,
+            hub: dev.hub,
             tt: dev.tt,
         };
         for (dci, ep) in &snapshots {
@@ -3450,6 +3548,42 @@ impl LegacyController {
         inner.devices.insert(to, dev);
         self.rebuild_schedules(&mut inner);
         true
+    }
+
+    /// The descriptor of the hub in `slot`, `None` if none is bound there.
+    pub(crate) fn hub_descriptor(&self, slot: u8) -> Option<HubDescriptor> {
+        self.inner.lock().devices.get(&slot)?.hub
+    }
+
+    fn set_hub(&self, slot: u8, hub: Option<HubDescriptor>) {
+        if let Some(dev) = self.inner.lock().devices.get_mut(&slot) {
+            dev.hub = hub;
+        }
+    }
+
+    /// Cancel what is posted on the endpoints of `slot` and drop them, for a
+    /// device that loses its configuration.
+    async fn drop_configuration(&self, slot: u8, generation: u64) {
+        let dcis: Vec<u8> = {
+            let inner = self.inner.lock();
+            inner
+                .devices
+                .get(&slot)
+                .filter(|d| d.generation == generation)
+                .map(|d| d.endpoints.keys().copied().filter(|dci| *dci > 1).collect())
+                .unwrap_or_default()
+        };
+        for dci in &dcis {
+            if let Some(token) = self.pending_token(slot, generation, *dci) {
+                let _ = self.stop_token(&token).await;
+            }
+        }
+        let _ = self.drop_endpoints(slot, generation, &dcis).await;
+    }
+
+    /// The route of the device in `slot`.
+    fn route(&self, slot: u8) -> Route {
+        route_in(&self.inner.lock().devices, slot)
     }
 
     /// `udev->level` of the device in `slot`.
@@ -3481,18 +3615,69 @@ fn level_in(devices: &BTreeMap<u8, Device>, slot: u8) -> u32 {
     level
 }
 
+/// The hub ports on the way from the root port to `slot` among `devices`.
+fn route_in(devices: &BTreeMap<u8, Device>, slot: u8) -> Route {
+    let mut ports = Vec::new();
+    let mut at = slot;
+    while let Some((hub, port)) = devices.get(&at).and_then(|d| d.parent) {
+        ports.push(port);
+        // There are 127 addresses, so a longer path does not exist.
+        if ports.len() > 127 {
+            break;
+        }
+        at = hub;
+    }
+    let mut route = 0;
+    // MAX_TOPO_LEVEL leaves at most five.
+    for (tier, port) in (0u32..5).zip(ports.iter().rev()) {
+        route = Topology::for_downstream(route, tier, *port).route_string;
+    }
+    route
+}
+
 struct Bound {
     usb: crate::device::USBDevice,
     root_port: u8,
     #[allow(dead_code)]
     parent: Option<(u8, u8)>,
     hub_ports: Option<u8>,
-    /// Its port on the root hub, and the hub ports after it (`devpath`).
-    devpath: String,
     /// Downstream slots by hub port.
     children: BTreeMap<u8, u8>,
     /// Hub ports released/failed, with retry tick (ms).
     hub_retry: BTreeMap<u8, u64>,
+    descriptor: [u8; 18],
+    configs: Vec<Vec<u8>>,
+    route: Route,
+    /// The device's registry record, which backs sysfs and usbfs.
+    rec: Option<Arc<UsbDev>>,
+}
+
+impl Bound {
+    /// Whether a driver may bind interface `iface`.
+    fn may_bind(&self, iface: u8) -> bool {
+        self.rec
+            .as_deref()
+            .is_none_or(|rec| usb_authorization::interface_authorized(rec, iface))
+    }
+
+    /// Record the interfaces of `cfg` that the driver of `outcome` holds.
+    fn claim(&self, cfg: &[u8], outcome: &AttachOutcome) {
+        if let Some(rec) = &self.rec {
+            for (iface, driver) in crate::attach::claims_for(outcome, cfg, false) {
+                let _ = rec.claim(iface, Owner::Driver(driver));
+            }
+        }
+    }
+
+    /// Whether a kernel driver holds the device.
+    fn driven(&self) -> bool {
+        self.hub_ports.is_some()
+            || self.rec.as_ref().is_some_and(|rec| {
+                rec.claims()
+                    .iter()
+                    .any(|(_, owner)| matches!(owner, Owner::Driver(_)))
+            })
+    }
 }
 
 fn now_ms() -> u64 {
@@ -3544,9 +3729,10 @@ fn config_endpoints(cfg: &[u8]) -> Vec<EndpointConfig> {
 /// Enumerate one reset device. The caller has reset the port
 /// once and learned `speed`; this performs the descriptor-8
 /// read at address 0, a second reset through `reset_again`
-/// (root or hub port), SET_ADDRESS, full descriptors,
-/// SET_CONFIGURATION and endpoint configuration. Returns the
-/// bound slot + descriptors, or `None` after cleaning up.
+/// (root or hub port), SET_ADDRESS and the full descriptors.
+/// Returns the addressed slot and its device and configuration
+/// descriptors, or `None` after cleaning up. [`configure`] goes
+/// on once the device is authorized.
 #[allow(clippy::too_many_arguments)]
 async fn enumerate(
     controller: &Arc<LegacyController>,
@@ -3556,7 +3742,7 @@ async fn enumerate(
     tt: Option<(u8, u8)>,
     bound: &BTreeMap<u8, Bound>,
     reset_again: ResetAgain<'_>,
-) -> Option<(u8, [u8; 18], Vec<u8>)> {
+) -> Option<(u8, [u8; 18], Vec<Vec<u8>>)> {
     let _ = bound;
     controller.alloc_device(0, root_port, parent, speed, tt)?;
     let dev0 = crate::device::USBDevice::new_legacy(controller.clone(), 0, root_port, speed);
@@ -3623,46 +3809,40 @@ async fn enumerate(
         controller.remove_device(addr).await;
         return None;
     }
-    // Configuration descriptor (first configuration).
-    let mut cfg_head = [0u8; 9];
-    if dev
-        .control_in(0x80, 6, 0x0200, 0, &mut cfg_head)
-        .await
-        .unwrap_or(0)
-        < 9
-    {
+    // usb_get_configuration: every configuration, at most
+    // USB_MAXCONFIG. The first one is needed.
+    let mut configs = Vec::new();
+    for index in 0..descriptor[17].clamp(1, 8) {
+        match read_config(&dev, index).await {
+            Some(cfg) => configs.push(cfg),
+            None => break,
+        }
+    }
+    if configs.is_empty() {
         controller.remove_device(addr).await;
         return None;
     }
-    let total = u16::from_le_bytes([cfg_head[2], cfg_head[3]]) as usize;
+    Some((addr, descriptor, configs))
+}
+
+/// Configuration descriptor `index` in full.
+async fn read_config(dev: &crate::device::USBDevice, index: u8) -> Option<Vec<u8>> {
+    let value = 0x0200 | u16::from(index);
+    let mut head = [0u8; 9];
+    if dev.control_in(0x80, 6, value, 0, &mut head).await.ok()? < 9 {
+        return None;
+    }
+    let total = u16::from_le_bytes([head[2], head[3]]) as usize;
     if !(9..=4096).contains(&total) {
-        controller.remove_device(addr).await;
         return None;
     }
     let mut cfg = alloc::vec![0u8; total];
-    let n = dev
-        .control_in(0x80, 6, 0x0200, 0, &mut cfg)
-        .await
-        .unwrap_or(0);
+    let n = dev.control_in(0x80, 6, value, 0, &mut cfg).await.ok()?;
     if n < 9 {
-        controller.remove_device(addr).await;
         return None;
     }
-    cfg.truncate(n.max(9).min(total));
-    let cfg_value = cfg_head[5];
-    if dev
-        .control_out(0x00, 9, u16::from(cfg_value), 0, &[])
-        .await
-        .is_err()
-    {
-        controller.remove_device(addr).await;
-        return None;
-    }
-    let eps = config_endpoints(&cfg);
-    if !eps.is_empty() {
-        let _ = dev.configure_endpoints(&eps).await;
-    }
-    Some((addr, descriptor, cfg))
+    cfg.truncate(n);
+    Some(cfg)
 }
 
 enum ResetAgain<'a> {
@@ -3719,36 +3899,16 @@ async fn hub_port_reset(hub: &Bound, port: u8) -> Option<PortSpeed> {
     None
 }
 
-/// `get_hub_descriptor`. From 16 ports up the bitmap at its end has more
-/// than one byte.
-async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<crate::hub::HubDescriptor> {
-    let mut buf = [0u8; 12];
-    let mut n = usb
-        .control_in(0xA0, 6, 0x2900, 0, &mut buf[..9])
-        .await
-        .ok()?;
-    if n == 9 && (16..=31).contains(&buf[2]) {
-        let len = 8 + usize::from(buf[2] / 8);
-        n = usb
-            .control_in(0xA0, 6, 0x2900, 0, &mut buf[..len])
-            .await
-            .ok()?;
-    }
-    crate::hub::HubDescriptor::decode(buf.get(..n)?)
-}
-
-/// Dispatch an enumerated device: hub walk, HID interfaces, and
-/// the class-driver registry.
-#[allow(clippy::too_many_arguments)]
-async fn dispatch(
+/// Take in an enumerated device (`usb_new_device`): register it, which
+/// shows it in sysfs and usbfs, and configure it if it is authorized.
+async fn new_device(
     controller: &Arc<LegacyController>,
     slot: u8,
     root_port: u8,
     parent: Option<(u8, u8)>,
-    devpath: String,
     speed: PortSpeed,
     descriptor: [u8; 18],
-    cfg: Vec<u8>,
+    configs: Vec<Vec<u8>>,
 ) -> Bound {
     let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
     let pid = u16::from_le_bytes([descriptor[10], descriptor[11]]);
@@ -3765,16 +3925,105 @@ async fn dispatch(
         speed,
         root_port
     ));
+    // usb_dev_authorized, decided before the device becomes visible.
+    let route = controller.route(slot);
+    let admitted = crate::usbdev::legacy_busnum(controller.id).is_none_or(|bus| {
+        usb_authorization::admit(bus, (controller.id, root_port, route), &descriptor)
+    });
+    let rec = crate::usbdev::register_legacy(
+        &usb,
+        controller.bus_addr,
+        descriptor,
+        configs.clone(),
+        crate::usbdev::Placement {
+            root_port,
+            route,
+            speed,
+            parent_slot: parent.map(|(hub, _)| hub),
+            lanes: (1, 1),
+        },
+    )
+    .await;
+    let authorized = rec.as_deref().map_or(admitted, usb_authorization::confirm);
     let mut bound = Bound {
         usb,
         root_port,
         parent,
         hub_ports: None,
-        devpath,
         children: BTreeMap::new(),
         hub_retry: BTreeMap::new(),
+        descriptor,
+        configs,
+        route,
+        rec,
     };
-    if descriptor[4] == 0x09 {
+    if authorized {
+        configure(controller, &mut bound).await;
+    }
+    bound
+}
+
+/// Choose and set a configuration, show its interfaces and bind drivers
+/// (`usb_generic_driver_probe`). A device that refuses stays unconfigured.
+async fn configure(controller: &Arc<LegacyController>, bound: &mut Bound) {
+    let value = match &bound.rec {
+        Some(rec) => crate::attach::choose_configuration(rec),
+        None => bound.configs.first().and_then(|c| c.get(5).copied()),
+    };
+    let Some(value) = value else {
+        return;
+    };
+    if bound
+        .usb
+        .control_out(0x00, 9, u16::from(value), 0, &[])
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(cfg) = bound.configs.iter().find(|c| c.get(5) == Some(&value)) else {
+        return;
+    };
+    let cfg = cfg.clone();
+    let eps = config_endpoints(&cfg);
+    if !eps.is_empty() {
+        let _ = bound.usb.configure_endpoints(&eps).await;
+    }
+    if let Some(rec) = &bound.rec {
+        rec.set_config_value(value);
+        crate::usb_sysfs::publish_interfaces(rec);
+    }
+    bind_drivers(controller, bound, &cfg).await;
+}
+
+/// Fetch the hub descriptor: the nine bytes that every hub has, or all of
+/// a hub with more than 15 ports.
+async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<HubDescriptor> {
+    let mut buf = [0u8; 12];
+    let mut n = usb
+        .control_in(0xA0, 6, 0x2900, 0, &mut buf[..9])
+        .await
+        .ok()?;
+    if n == 9 && (16..=31).contains(&buf[2]) {
+        let len = 8 + usize::from(buf[2] / 8);
+        n = usb
+            .control_in(0xA0, 6, 0x2900, 0, &mut buf[..len])
+            .await
+            .ok()?;
+    }
+    HubDescriptor::decode(buf.get(..n)?)
+}
+
+/// Bind the drivers of a configured device: hub walk, or the class-driver
+/// registry and, for the HID interfaces, usbhid. An interface that is not
+/// authorized binds nothing (`usb_probe_interface`).
+async fn bind_drivers(controller: &Arc<LegacyController>, bound: &mut Bound, cfg: &[u8]) {
+    let slot = bound.usb.slot_id();
+    if bound.descriptor[4] == 0x09 {
+        let iface = crate::hub::find_hub_interface(cfg).unwrap_or(0);
+        if !bound.may_bind(iface) {
+            return;
+        }
         if controller.topo_level(slot) >= crate::attach::MAX_TOPO_LEVEL {
             // `hub_probe` failed with -E2BIG: the device stays configured
             // without a driver.
@@ -3784,45 +4033,202 @@ async fn dispatch(
                 controller.id,
                 slot
             ));
-            return bound;
+            return;
         }
         // Hub: fetch hub descriptor, power downstream ports.
-        if let Some(desc) = hub_descriptor(&bound.usb).await {
-            let ports = desc.num_ports;
-            bound.hub_ports = Some(ports);
-            {
-                let mut inner = controller.inner.lock();
-                if let Some(dev) = inner.devices.get_mut(&slot) {
-                    dev.hub_ports = Some(ports);
-                }
-            }
-            for port in 1..=ports {
-                // SET_FEATURE(PORT_POWER=8).
-                let _ = bound
-                    .usb
-                    .control_out(0x23, 3, 8, u16::from(port), &[])
-                    .await;
-            }
-            narf_time::sleep_ms(50).await;
-            return bound;
+        let Some(desc) = hub_descriptor(&bound.usb).await else {
+            return;
+        };
+        let ports = desc.num_ports;
+        bound.hub_ports = Some(ports);
+        controller.set_hub(slot, Some(desc));
+        for port in 1..=ports {
+            // SET_FEATURE(PORT_POWER=8).
+            let _ = bound
+                .usb
+                .control_out(0x23, 3, 8, u16::from(port), &[])
+                .await;
+        }
+        if let Some(rec) = &bound.rec {
+            let _ = rec.claim(iface, Owner::Driver("hub"));
+            crate::usb_port::publish_hub_ports(rec, &desc);
+        }
+        // hub_power_on_good_delay.
+        narf_time::sleep_ms((u64::from(desc.poweron_time_2ms) * 2).max(100)).await;
+        return;
+    }
+    // Class-driver registry (rtl8xxxu, module drivers, ...). A driver there
+    // takes every interface that is not HID, so all of them have to be
+    // authorized. It does not see HID interfaces that are not.
+    let interfaces = crate::usbdev::interfaces_of(cfg);
+    let may_bind = |number: u8| bound.may_bind(number);
+    let whole = interfaces
+        .iter()
+        .all(|i| i.class == 0x03 || may_bind(i.number));
+    if whole && interfaces.iter().any(|i| may_bind(i.number)) {
+        let dev = Arc::new(bound.usb.clone());
+        let view = crate::usb_intf::strip_interfaces(cfg, may_bind);
+        if crate::class_registry::dispatch_probe(dev, &view, bound.parent) {
+            bound.claim(cfg, &AttachOutcome::UsbClassDriver);
         }
     }
-    let hid = crate::hid::raw::bind_legacy(
-        &bound.usb,
-        controller.bus_addr(),
-        &descriptor,
-        &cfg,
-        &bound.devpath,
-        parent,
-    )
-    .await;
-    if hid > 0 && crate::hid::raw::is_only_hid(&cfg) {
-        return bound;
+    if let Some(rec) = &bound.rec {
+        Box::pin(crate::hid::raw::bind_unclaimed(rec)).await;
     }
-    // Class-driver registry (rtl8xxxu, module drivers, ...).
-    let dev = Arc::new(bound.usb.clone());
-    let _ = crate::class_registry::dispatch_probe(dev, &cfg, parent);
-    bound
+}
+
+/// Take every kernel driver off the device in `slot`; a hub's devices are
+/// disconnected (`hub_disconnect`).
+async fn unbind_drivers(
+    controller: &Arc<LegacyController>,
+    bound: &mut BTreeMap<u8, Bound>,
+    slot: u8,
+) {
+    unbind_class_drivers(controller, bound, slot).await;
+    crate::hid::raw::detach(controller.id, slot).await;
+    if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
+        let _ = rec.release_drivers(|_, _| false);
+    }
+}
+
+/// [`unbind_drivers`] but for usbhid, which binds per interface.
+async fn unbind_class_drivers(
+    controller: &Arc<LegacyController>,
+    bound: &mut BTreeMap<u8, Bound>,
+    slot: u8,
+) {
+    // Children first (hub subtree).
+    let children: Vec<u8> = bound
+        .get_mut(&slot)
+        .map(|b| core::mem::take(&mut b.children).into_values().collect())
+        .unwrap_or_default();
+    for child in children {
+        Box::pin(detach_bound(controller, bound, child)).await;
+    }
+    let Some(b) = bound.get_mut(&slot) else {
+        return;
+    };
+    b.hub_retry.clear();
+    if b.hub_ports.take().is_some() {
+        controller.set_hub(slot, None);
+        if let Some(rec) = &b.rec {
+            crate::usb_port::remove_hub_ports(rec);
+        }
+    }
+    crate::class_registry::dispatch_unbind(controller.id, slot);
+    if let Some(rec) = &b.rec {
+        let _ = rec.release_drivers(|iface, owner| {
+            *owner == Owner::Driver("usbhid")
+                && crate::hid::raw::binds_interface(controller.id, slot, iface)
+        });
+    }
+}
+
+/// `usb_deauthorize_device`: the device loses its drivers, its usbfs users
+/// and its configuration. It stays addressed and registered.
+async fn unconfigure(
+    controller: &Arc<LegacyController>,
+    bound: &mut BTreeMap<u8, Bound>,
+    slot: u8,
+) {
+    let Some(rec) = bound.get(&slot).and_then(|b| b.rec.clone()) else {
+        return;
+    };
+    for (iface, owner) in rec.claims() {
+        if matches!(owner, Owner::File(_)) {
+            crate::usbfs::disconnect_interface(&rec, iface).await;
+        }
+    }
+    unbind_drivers(controller, bound, slot).await;
+    controller.drop_configuration(slot, rec.generation).await;
+    if let Some(b) = bound.get(&slot) {
+        let _ = b.usb.control_out(0x00, 9, 0, 0, &[]).await;
+    }
+    rec.set_config_value(0);
+}
+
+/// Carry out the `authorized` and `drivers_probe` writes that wait for
+/// `controller` ([`usb_authorization::run_pending`] on xHCI).
+async fn run_authorization(controller: &Arc<LegacyController>, bound: &mut BTreeMap<u8, Bound>) {
+    let id = controller.id;
+    for (busnum, on) in usb_authorization::root_hub_work(id) {
+        crate::usb_intf::configure_root_hub(busnum, on);
+        usb_authorization::with_bus(busnum, |b| b.applied = on);
+    }
+    for (loc, on) in usb_authorization::device_work(id) {
+        let slot = bound
+            .iter()
+            .find(|(_, b)| (b.root_port, b.route) == (loc.1, loc.2))
+            .map(|(slot, _)| *slot);
+        if let Some(slot) = slot {
+            if on {
+                if let Some(b) = bound.get_mut(&slot) {
+                    configure(controller, b).await;
+                }
+            } else {
+                usb_authorization::forget_below(id, loc.1, loc.2);
+                unconfigure(controller, bound, slot).await;
+            }
+        }
+        usb_authorization::mark_applied(loc, on);
+    }
+    for job in usb_authorization::take_jobs(id) {
+        let (Job::Unbind(key, iface) | Job::Probe(key, iface)) = job;
+        let unbind = matches!(job, Job::Unbind(..));
+        if key.1 == 0 {
+            // The root hub, keyed by its bus.
+            if unbind {
+                crate::usb_intf::unbind_root_hub(key.2 as u8);
+            } else {
+                let _ = crate::usb_intf::probe_root_hub(key.2 as u8);
+            }
+            continue;
+        }
+        let Some(rec) = bound
+            .get(&key.1)
+            .and_then(|b| b.rec.clone())
+            .filter(|rec| rec.generation == key.2)
+        else {
+            continue;
+        };
+        if unbind {
+            let owner = rec.owner(iface);
+            if owner == Some(Owner::Driver("usbhid"))
+                && crate::hid::raw::unbind_interface(id, key.1, iface).await
+            {
+                continue;
+            }
+            match owner {
+                Some(Owner::File(_)) => {
+                    crate::usbfs::disconnect_interface(&rec, iface).await;
+                    continue;
+                }
+                // A class driver holds every interface that is not HID. What
+                // is still authorized is bound again below.
+                Some(Owner::Driver(_)) => unbind_class_drivers(controller, bound, key.1).await,
+                None => continue,
+            }
+        } else if rec.owner(iface).is_some() {
+            continue;
+        }
+        let Some(cfg) = rec.active_config().map(<[u8]>::to_vec) else {
+            continue;
+        };
+        if let Some(b) = bound
+            .get_mut(&key.1)
+            .filter(|b| !b.driven() && rec.claims().is_empty())
+        {
+            bind_drivers(controller, b, &cfg).await;
+        } else if !unbind {
+            // usbhid binds an interface on its own.
+            let offset = crate::hid::raw::hid_interface_offsets(&cfg)
+                .into_iter()
+                .find(|&at| cfg.get(at + 2) == Some(&iface));
+            if let Some(offset) = offset {
+                let _ = crate::hid::raw::bind_interface(&rec, &cfg, offset).await;
+            }
+        }
+    }
 }
 
 /// Detach one bound device and its subtree.
@@ -3831,17 +4237,10 @@ async fn detach_bound(
     bound: &mut BTreeMap<u8, Bound>,
     slot: u8,
 ) {
-    // Children first (hub subtree).
-    let children: Vec<u8> = bound
-        .get(&slot)
-        .map(|b| b.children.values().copied().collect())
-        .unwrap_or_default();
-    for child in children {
-        Box::pin(detach_bound(controller, bound, child)).await;
-    }
-    if bound.remove(&slot).is_some() {
-        crate::hid::raw::detach(controller.id, slot);
-        crate::class_registry::dispatch_unbind(controller.id, slot);
+    unbind_drivers(controller, bound, slot).await;
+    if let Some(b) = bound.remove(&slot) {
+        let _ = crate::usbdev::remove(controller.id, slot);
+        usb_authorization::port_disconnected(controller.id, b.root_port, b.route);
         controller.remove_device(slot).await;
         log_line(format_args!(
             "  {}{}: slot {} detached",
@@ -3865,10 +4264,28 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     loop {
         controller.reap();
         crate::hid::raw::pump_legacy(controller.id).await;
+        // The ports of a deauthorized or hub-less root hub, and disabled
+        // ones, count as empty.
+        let bus = crate::usbdev::legacy_busnum(controller.id);
+        // `usb_hc_died`: a controller that stopped or is gone has no devices.
+        let bus_on = !controller.halted()
+            && bus.is_none_or(|b| {
+                usb_authorization::root_hub_authorized(b) && crate::usb_intf::root_hub_active(b)
+            });
+        let in_use: Vec<u8> = (1..=controller.n_ports)
+            .filter(|&p| {
+                bus_on
+                    && controller.port_connected(p)
+                    && !bus
+                        .is_some_and(|b| crate::usb_port::root_port_disabled(controller.id, b, p))
+            })
+            .collect();
         // Root disconnects.
         let mut gone: Vec<(u8, u8)> = Vec::new();
         for (port, slot) in &root_slot {
-            if !controller.port_connected(*port) {
+            // A port that is disabled again has lost its device, whether or
+            // not the next one is there already (`port_event`).
+            if !in_use.contains(port) || !controller.port_enabled(*port) {
                 gone.push((*port, *slot));
             }
         }
@@ -3876,6 +4293,19 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
             root_slot.remove(&port);
             detach_bound(&controller, &mut bound, slot).await;
         }
+        usb_authorization::root_ports_seen(controller.id, &in_use);
+        if let Some(busnum) = bus {
+            let empty: Vec<u8> = (1..=controller.n_ports)
+                .filter(|&p| !controller.port_connected(p))
+                .collect();
+            Box::pin(crate::usb_port::apply_legacy_root_power(
+                &controller,
+                busnum,
+                &empty,
+            ))
+            .await;
+        }
+        run_authorization(&controller, &mut bound).await;
         // Companion-released ports: reclaim after disconnect.
         root_companion.retain(|port| {
             if controller.port_connected(*port) {
@@ -3890,10 +4320,17 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
             if root_slot.contains_key(&port) || root_companion.contains(&port) {
                 continue;
             }
-            if !controller.port_connected(port) {
+            if !in_use.contains(&port) {
                 continue;
             }
             if root_retry.get(&port).copied().unwrap_or(0) > now_ms() {
+                continue;
+            }
+            let port_id = bus.map(|busnum| HubId::Root {
+                controller: controller.id,
+                busnum,
+            });
+            if !port_id.is_none_or(|id| may_attempt(id, port)) {
                 continue;
             }
             // Debounce.
@@ -3919,22 +4356,28 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                     )
                     .await
                     {
-                        Some((slot, descriptor, cfg)) => {
-                            let b = dispatch(
+                        Some((slot, descriptor, configs)) => {
+                            let b = Box::pin(new_device(
                                 &controller,
                                 slot,
                                 port,
                                 None,
-                                format!("{port}"),
                                 speed,
                                 descriptor,
-                                cfg,
-                            )
+                                configs,
+                            ))
                             .await;
                             bound.insert(slot, b);
                             root_slot.insert(port, slot);
+                            if let Some(id) = port_id {
+                                note_attempt(id, port, true);
+                            }
                         }
                         None => {
+                            usb_authorization::attach_failed((controller.id, port, 0));
+                            if let Some(id) = port_id {
+                                note_attempt(id, port, false);
+                            }
                             root_retry.insert(port, now_ms() + 1000);
                         }
                     }
@@ -3951,6 +4394,14 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
             let Some(hub_ports) = bound.get(&hub_slot).and_then(|b| b.hub_ports) else {
                 continue;
             };
+            // Ports with a device, or whose status could not be read.
+            let mut in_use: Vec<u8> = Vec::new();
+            let mut empty: Vec<u8> = Vec::new();
+            let mut walk = PortWalk::default();
+            let hub_id = HubId::Hub {
+                controller: controller.id,
+                slot: hub_slot,
+            };
             for port in 1..=hub_ports {
                 let child = bound
                     .get(&hub_slot)
@@ -3959,10 +4410,33 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                     Some(hub) => hub_port_status(hub, port).await,
                     None => None,
                 };
-                let Some(status) = status else { continue };
-                let connected = status & 1 != 0;
+                let Some(status) = status else {
+                    in_use.push(port);
+                    continue;
+                };
+                let bit = 1u64 << (port & 63);
+                walk.read |= bit;
+                if status & (1 << 8) != 0 {
+                    walk.powered |= bit;
+                }
+                if status & (1 << 19) != 0 {
+                    walk.over_current |= bit;
+                    if let Some(hub) = bound.get(&hub_slot) {
+                        // Clear C_PORT_OVER_CURRENT.
+                        let _ = hub.usb.control_out(0x23, 1, 19, u16::from(port), &[]).await;
+                    }
+                }
+                if status & 1 == 0 {
+                    empty.push(port);
+                }
+                let connected = status & 1 != 0
+                    && !crate::usb_port::hub_port_disabled(controller.id, hub_slot, port);
+                if connected {
+                    in_use.push(port);
+                }
                 if let Some(child_slot) = child {
-                    if !connected {
+                    // As at a root port: a disabled port has another device.
+                    if !connected || status & (1 << 1) == 0 {
                         if let Some(hub) = bound.get_mut(&hub_slot) {
                             hub.children.remove(&port);
                         }
@@ -3978,6 +4452,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                     .and_then(|b| b.hub_retry.get(&port).copied())
                     .unwrap_or(0)
                     > now_ms()
+                    || !may_attempt(hub_id, port)
                 {
                     continue;
                 }
@@ -4021,33 +4496,54 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                     .await
                 };
                 match result {
-                    Some((slot, descriptor, cfg)) => {
-                        let devpath = bound.get(&hub_slot).map_or_else(
-                            || format!("{port}"),
-                            |hub| format!("{}.{port}", hub.devpath),
-                        );
-                        let b = dispatch(
+                    Some((slot, descriptor, configs)) => {
+                        let b = Box::pin(new_device(
                             &controller,
                             slot,
                             root_port,
                             Some((hub_slot, port)),
-                            devpath,
                             speed,
                             descriptor,
-                            cfg,
-                        )
+                            configs,
+                        ))
                         .await;
                         bound.insert(slot, b);
                         if let Some(hub) = bound.get_mut(&hub_slot) {
                             hub.children.insert(port, slot);
                         }
+                        note_attempt(hub_id, port, true);
                     }
                     None => {
+                        note_attempt(hub_id, port, false);
                         if let Some(hub) = bound.get_mut(&hub_slot) {
+                            let child = Topology::for_downstream(
+                                hub.route,
+                                crate::attach::route_tier(hub.route),
+                                port,
+                            );
+                            usb_authorization::attach_failed((
+                                controller.id,
+                                root_port,
+                                child.route_string,
+                            ));
                             hub.hub_retry.insert(port, now_ms() + 1000);
                         }
                     }
                 }
+            }
+            if let Some(hub) = bound.get(&hub_slot) {
+                usb_authorization::hub_ports_seen(
+                    controller.id,
+                    (
+                        hub.root_port,
+                        hub.route,
+                        crate::attach::route_tier(hub.route),
+                    ),
+                    hub_ports,
+                    &in_use,
+                );
+                crate::usb_port::note_hub_walk(controller.id, hub_slot, &walk);
+                Box::pin(crate::usb_port::apply_legacy_hub_power(&hub.usb, &empty)).await;
             }
         }
         narf_time::sleep_ms(10).await;
@@ -4088,7 +4584,7 @@ mod legacy_tests {
                     speed: PortSpeed::High,
                     ep0_mps: 64,
                     endpoints: BTreeMap::new(),
-                    hub_ports: None,
+                    hub: None,
                     tt: None,
                 },
             );
@@ -4106,6 +4602,31 @@ mod legacy_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/legacy", device_level_counts_the_hubs_above);
+
+    fn device_route_lists_the_hub_ports() -> TestResult {
+        let mut devices = BTreeMap::new();
+        for (addr, parent) in [(1u8, None), (2, Some((1, 3))), (3, Some((2, 20)))] {
+            devices.insert(
+                addr,
+                Device {
+                    generation: 1,
+                    root_port: 1,
+                    parent,
+                    speed: PortSpeed::High,
+                    ep0_mps: 64,
+                    endpoints: BTreeMap::new(),
+                    hub: None,
+                    tt: None,
+                },
+            );
+        }
+        let ports = |a| [0, 1, 2].map(|tier| crate::xhci::route_port(route_in(&devices, a), tier));
+        if [1, 2, 3].map(ports) != [[0, 0, 0], [3, 0, 0], [3, 20, 0]] {
+            return TestResult::Fail("wrong route");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/legacy", device_route_lists_the_hub_ports);
 
     fn smoke_legacy_stages_and_config() -> TestResult {
         if Kind::Ehci.prog_if() != 0x20
@@ -4454,6 +4975,138 @@ mod legacy_tests {
         "drivers/usb/legacy",
         cancelled_transfer_keeps_the_data_toggle
     );
+
+    /// On a bus that takes no new device, a device is registered and stays
+    /// unconfigured, without a driver, and is asked nothing.
+    #[cfg(feature = "kernel-test")]
+    fn unauthorized_device_stays_unconfigured() -> TestResult {
+        fn reset() {
+            narf_filesystem::sysfs::__reset_for_test();
+            crate::usbdev::__reset_for_test();
+            crate::usb_sysfs::__reset_for_test();
+            crate::usb_sysfs_ext::__reset_for_test();
+            crate::usb_power::__reset_for_test();
+            usb_authorization::__reset_for_test();
+        }
+        let Some((c, _window)) = rig(Kind::Ehci) else {
+            return TestResult::Skip("no DMA memory");
+        };
+        let c = Arc::new(c);
+        if c.alloc_device(5, 1, None, PortSpeed::High, None).is_none() {
+            return TestResult::Fail("device not allocated");
+        }
+        reset();
+        crate::usb_sysfs::publish_root_hub_at(
+            "devices/pci0000:00/0000:00:1d.7",
+            "0000:00:1d.7",
+            &crate::usbdev::RootHub {
+                controller: c.id,
+                busnum: 7,
+                usb3: false,
+                ports: 1,
+            },
+        );
+        let policy = crate::usb_sysfs::kobj_lookup("devices/pci0000:00/0000:00:1d.7/usb7")
+            .and_then(|k| k.attr_store("authorized_default", b"0"));
+        let mut descriptor = [0u8; 18];
+        descriptor[0] = 18;
+        descriptor[1] = 1;
+        descriptor[17] = 1;
+        let cfg = alloc::vec![
+            9, 2, 25, 0, 1, 1, 0, 0x80, 50, // config
+            9, 4, 0, 0, 1, 3, 1, 1, 0, // boot keyboard
+            7, 5, 0x81, 3, 8, 0, 10,
+        ];
+        let bound = narf_scheduler::block_on_spin(new_device(
+            &c,
+            5,
+            1,
+            None,
+            PortSpeed::High,
+            descriptor,
+            alloc::vec![cfg],
+        ));
+        let config = bound.rec.as_ref().map(|rec| rec.config_value());
+        let driven = bound.driven();
+        let transfers = c.inner.lock().next_serial;
+        drop(bound);
+        reset();
+        if !matches!(policy, Some(Ok(()))) {
+            return TestResult::Fail("the bus did not take its policy");
+        }
+        if config != Some(0) {
+            return TestResult::Fail("device not registered, or configured");
+        }
+        if driven || transfers != 1 {
+            return TestResult::Fail("an unauthorized device was driven");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "kernel-test")]
+    kernel_test_in!("drivers/usb/legacy", unauthorized_device_stays_unconfigured);
+
+    /// Endpoint 0 has several users: a control transfer waits for the one
+    /// that is posted.
+    fn control_transfers_wait_their_turn() -> TestResult {
+        let Some((c, _window)) = rig(Kind::Ehci) else {
+            return TestResult::Skip("no DMA memory");
+        };
+        let Some(generation) = c.alloc_device(5, 1, None, PortSpeed::High, None) else {
+            return TestResult::Fail("device not allocated");
+        };
+        let set_config = [0, 9, 1, 0, 0, 0, 0, 0];
+        let Ok(first) = c.submit(5, generation, 1, Some(set_config), false, 0, &[]) else {
+            return TestResult::Fail("transfer not posted");
+        };
+        let mut polls = 0;
+        let mut early = false;
+        let mut second = Box::pin(c.submit_control(5, generation, set_config, false, 0, &[]));
+        let second = narf_scheduler::block_on_spin(core::future::poll_fn(|cx| {
+            polls += 1;
+            if polls == 2 {
+                // The controller has carried the first one out.
+                let inner = c.inner.lock();
+                let ep = inner.devices.get(&5).and_then(|d| d.endpoints.get(&1));
+                if let Some(posted) = ep.and_then(|ep| ep.pending.as_ref()) {
+                    for td in &posted.tds {
+                        inner.arena.write32(inner.arena.slot_phys(*td) + 8, 0);
+                    }
+                }
+                drop(inner);
+                early = c.poll_token(&first, None) != Ok(Some(0));
+            }
+            core::future::Future::poll(second.as_mut(), cx)
+        }));
+        if polls < 2 || early {
+            return TestResult::Fail("the first transfer was not finished first");
+        }
+        match second {
+            Ok(token) if c.pending_token(5, generation, 1) == Some(token) => TestResult::Pass,
+            _ => TestResult::Fail("the second transfer was refused"),
+        }
+    }
+    kernel_test_in!("drivers/usb/legacy", control_transfers_wait_their_turn);
+
+    /// `disable` switches a root port's power where there is a switch.
+    fn root_port_power_can_be_switched() -> TestResult {
+        for kind in KINDS {
+            let Some((c, _window)) = rig(kind) else {
+                return TestResult::Skip("no DMA memory");
+            };
+            // EHCI HCSPARAMS: port power control.
+            c.regs.write32(0x04, 1 << 4);
+            c.set_port_power(1, true);
+            let on = c.port_powered(1);
+            c.set_port_power(1, false);
+            let off = c.port_powered(1);
+            let switched = kind != Kind::Uhci;
+            if on != Some(true) || off != Some(!switched) || c.port_powered(2).is_some() {
+                return TestResult::Fail("wrong port power");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/legacy", root_port_power_can_be_switched);
 
     fn stopped_controller_releases_memory_at_once() -> TestResult {
         let Some((c, _window)) = rig(Kind::Ehci) else {

@@ -154,9 +154,10 @@ also consult upstream Linux GPL sources.
   skeleton QHs), runs the controller, and a per-controller
   supervisor enumerates root and hub downstream ports
   (debounce, reset, address assignment, descriptors,
-  `SET_CONFIGURATION`, endpoint configuration), binds HID
-  interfaces through usbhid (`hid::raw::bind_legacy`) and pumps
-  them, and offers other devices to the class-driver registry. EHCI root ports that train
+  `SET_CONFIGURATION`, endpoint configuration), offers the
+  device to the class-driver registry, and binds its HID
+  interfaces through usbhid (`hid::raw::bind_unclaimed`) and
+  pumps them. EHCI root ports that train
   full/low-speed are released to a companion OHCI/UHCI via
   `PORTSC.PortOwner`; with no companion they are logged and
   left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
@@ -181,6 +182,15 @@ also consult upstream Linux GPL sources.
   they were unlinked in. An endpoint with a cancelled transfer refuses
   a new one until then, and goes on with the data toggle that the
   controller left.
+  Each legacy controller is a bus of its own, numbered after the
+  xHCI buses that are there at boot (`usbdev::root_hubs`; a bus keeps
+  its number for good, `usb_register_bus`), with a root hub in sysfs that
+  names its driver (`usb_sysfs::Hcd`). Its devices are registered
+  with `usbdev`, so sysfs, usbfs and the authorization attributes
+  cover them as they do xHCI devices; `legacy::run_authorization`
+  carries the writes out. Control transfers on one device wait for each
+  other (`submit_control`). A controller that stopped or is gone loses its
+  devices (`usb_hc_died`), and so does a port that is no longer enabled.
 
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most
@@ -312,6 +322,9 @@ also consult upstream Linux GPL sources.
   key/modifier transitions to both the console ring and `/dev/input/eventN`.
   Unplug, controller recovery and binding destruction release held keys and
   remove the evdev node. The USB identity comes from the Device Descriptor.
+  The node declares the three lock LEDs. A change of them wakes the supervisor,
+  which sends the boot output report (`hid::sync_leds`, SET_REPORT); on the older
+  controllers the report loop does.
 - HID boot-interface selectors return an endpoint together with its owning
   alternate-zero interface. Declared boot interfaces take precedence over
   subclass-zero compatibility matches; a declared boot mouse prevents its
@@ -363,6 +376,14 @@ also consult upstream Linux GPL sources.
   wait). The sync backend bridges to the async xHCI control path
   with `block_on_spin` (the `btusb` precedent — the halting
   `block_on` would panic inside the supervisor's executor poll).
+  That backend serves the bind, the reset and system sleep. The
+  report pump never waits for the device: a report that needs
+  registers read back goes to the binding's worker (`hid::rmi_work`,
+  Linux `attn_fifo`: 16 reports, 1 s for each read attempt), which
+  uses awaited transfers and holds no spin lock while it waits. The
+  reset and system sleep wait for its read to end (Linux
+  `page_mutex`) before they take the pump away. What is queued when
+  the pad goes to sleep is dropped (`rmi_disable_irq`).
   The pump (`hid::rmi_elan::PumpState::emit_contacts`) issues a
   fresh monotonic tracking id per new contact (Linux
   `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849) and
@@ -1613,9 +1634,9 @@ also consult upstream Linux GPL sources.
     and authenticators alike. A boot keyboard whose report descriptor cannot
     be used is bound by the boot protocol. Else the device stays addressed for usbfs
     (`AttachOutcome::Unbound`). The supervisor counts both as claimed.
-- `hid::raw` is usbhid, on every host controller: `bind_interface` for xHCI
-  and `bind_legacy` for EHCI, OHCI and UHCI, whose supervisors pump it with
-  `pump_legacy` (a halted endpoint is cleared and armed again). DWC2 has no
+- `hid::raw` is usbhid, on every host controller (`bind_interface`). An
+  xHCI's supervisor pumps it with `pump_all`, that of an EHCI, OHCI or UHCI
+  with `pump_legacy` (a halted endpoint is cleared and armed again). DWC2 has no
   enumeration yet, so nothing binds there. The bound device is offered to
   hid-generic (`HidDevice::bind`) for its evdev nodes.
   - Before anything is sent, `narf_hid::quirks::ignored` says whether the
@@ -1647,10 +1668,12 @@ also consult upstream Linux GPL sources.
     `register_binder_interface`, PTP and RMI4 / Elan touch pads and Wacom
     tablets with `publish` and `tee`. So every HID interface has a
     `/dev/hidrawN`.
-  - Devices of EHCI, OHCI and UHCI are not in the device registry or in
-    sysfs, so their HID devices hang off the platform parent.
   - `unbind_interface` releases one interface's binding (usbfs
-    DISCONNECT).
+    DISCONNECT, a deauthorized interface) and `detach` those of a device.
+    The interface's pump gate stays closed from then on
+    (`PumpGate::UNBOUND`), and on EHCI, OHCI and UHCI the armed transfers
+    are taken back; on xHCI they go with the endpoints. `drivers_probe` and
+    usbfs CONNECT bind the interface again.
 - `usbfs` is Linux `drivers/usb/core/devio.c`:
   - **Nodes:** `/dev/bus/usb/BBB/DDD` for every root hub (devnum 1) and
     registered device, from a devfs provider (`usbfs-devfs`,

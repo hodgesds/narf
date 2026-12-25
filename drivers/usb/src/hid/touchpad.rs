@@ -116,6 +116,17 @@ struct XhciFeatureIo<'a> {
     iface: u8,
 }
 
+/// What a SET_REPORT sends for report `report_id`: a numbered report starts
+/// with its id (`usbhid_set_raw_report`).
+fn set_report_data(report_id: u8, body: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(body.len() + 1);
+    if report_id != 0 {
+        data.push(report_id);
+    }
+    data.extend_from_slice(body);
+    data
+}
+
 #[async_trait]
 impl MtFeatureIo for XhciFeatureIo<'_> {
     async fn get_feature(&self, report_id: u8, buf: &mut [u8]) -> Result<usize, MtFeatureError> {
@@ -143,7 +154,7 @@ impl MtFeatureIo for XhciFeatureIo<'_> {
                 // wValue = (report-type << 8) | report-id. Feature = 3.
                 (3u16 << 8) | u16::from(report_id),
                 u16::from(self.iface),
-                body,
+                &set_report_data(report_id, body),
             )
             .await
             .map_err(|_| MtFeatureError::Io)?;
@@ -766,9 +777,9 @@ impl TouchpadSystemPm {
         for xhci in crate::xhci::controllers() {
             let mut failed = power_touchpads(xhci.as_ref(), suspend).await;
             failed += if suspend {
-                crate::hid::rmi_elan::suspend_touchpads(xhci.id())
+                crate::hid::rmi_elan::suspend_touchpads(xhci.id()).await
             } else {
-                crate::hid::rmi_elan::resume_touchpads(xhci.id())
+                crate::hid::rmi_elan::resume_touchpads(xhci.id()).await
             };
             if failed > 0 {
                 let _ = writeln!(
@@ -1105,6 +1116,17 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/touchpad",
         smoke_usb_touchpad_mt_attach_and_pump
+    );
+
+    fn numbered_feature_report_starts_with_its_id() -> TestResult {
+        if set_report_data(4, &[3, 0]) != [4, 3, 0] || set_report_data(0, &[3, 0]) != [3, 0] {
+            return TestResult::Fail("wrong data stage of SET_REPORT");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        numbered_feature_report_starts_with_its_id
     );
 
     fn smoke_usb_touchpad_mode_feature_report_is_mode_3() -> TestResult {

@@ -4,21 +4,24 @@
 //   drivers/hid/hid-rmi.c
 // Linux kernel credits: see LICENSES.md.
 
-//! Who may read a touchpad's interrupt-IN endpoint.
+//! Who may read a HID interface's interrupt-IN endpoint.
 //!
 //! Linux has one reader, the completion handler of the interrupt-IN URB,
 //! which hands a register read its answer. Here the supervisor's pump polls
-//! the endpoint, and a register read of an RMI4 pad polls it for its own
-//! answer. Whoever talks to the pad outside the pump holds the gate, so that
-//! the pump neither takes that answer nor delivers reports of a pad that is
-//! going to sleep.
+//! the endpoint, and so does a register read for the reset or system sleep of
+//! an RMI4 pad, for its own answer. Whoever talks to the pad like that holds
+//! the gate, so that the pump neither takes that answer nor delivers reports
+//! of a pad that is going to sleep. The register reads for a report get their
+//! answers from the pump ([`super::rmi_work`]). usbhid closes the gate of an
+//! interface that it lets go of ([`super::raw`]).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Keeps the pump of one touchpad away while [`Self::hold`] is in force.
+/// Keeps the pump of one interface away while [`Self::hold`] is in force.
 #[derive(Debug, Default)]
 pub struct PumpGate {
-    /// The [`Self::SLEEP`] / [`Self::SETUP`] holds in force.
+    /// The [`Self::SLEEP`], [`Self::SETUP`] and [`Self::UNBOUND`] holds in
+    /// force.
     held: AtomicU32,
     /// The pump is reading.
     pumping: AtomicBool,
@@ -29,6 +32,8 @@ impl PumpGate {
     pub const SLEEP: u32 = 1 << 0;
     /// While the pad is configured again.
     pub const SETUP: u32 = 1 << 1;
+    /// From the unbinding of the interface on.
+    pub const UNBOUND: u32 = 1 << 2;
 
     /// A gate that lets the pump in.
     #[must_use]
@@ -39,7 +44,7 @@ impl PumpGate {
         }
     }
 
-    /// The pump asks to read the pad; it may until the pass is dropped.
+    /// The pump asks to read the endpoint; it may until the pass is dropped.
     /// `None` while the gate is held or another pump is reading.
     #[must_use]
     pub fn enter(&self) -> Option<PumpPass<'_>> {
@@ -48,7 +53,7 @@ impl PumpGate {
         }
         // From here on dropping the pass clears `pumping` again.
         let pass = PumpPass(self);
-        if self.held(Self::SLEEP | Self::SETUP) {
+        if self.held(u32::MAX) {
             return None;
         }
         Some(pass)
@@ -75,7 +80,7 @@ impl PumpGate {
     }
 }
 
-/// The pump's leave to read a pad ([`PumpGate::enter`]).
+/// The pump's leave to read the endpoint ([`PumpGate::enter`]).
 #[derive(Debug)]
 pub struct PumpPass<'a>(&'a PumpGate);
 
@@ -109,6 +114,10 @@ mod tests {
         gate.release(PumpGate::SLEEP);
         if gate.enter().is_none() {
             return TestResult::Fail("the pump stayed out after the last release");
+        }
+        gate.hold(PumpGate::UNBOUND);
+        if gate.enter().is_some() {
+            return TestResult::Fail("the pump read an interface that was let go of");
         }
         TestResult::Pass
     }

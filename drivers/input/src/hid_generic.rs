@@ -21,7 +21,6 @@
 //!
 //! LINUX-GAPs:
 //! - no force feedback through the PID page;
-//! - no autorepeat events (`EV_REP`), which the input core does not make;
 //! - touch devices are read as I2C-HID reads them. There are as many fingers
 //!   as one report has places for, a touch screen's frame is one report, a
 //!   touch pad's buttons follow the Win8 rule whatever its class, and
@@ -854,24 +853,10 @@ struct HidGeneric {
 }
 
 impl Drop for HidGeneric {
-    /// `hidinput_disconnect`.
+    /// `hidinput_disconnect`. The input core lets go of the keys that are down.
     fn drop(&mut self) {
-        self.release_console_keys();
         for (id, _) in &self.nodes {
             ROUTER.unregister_device(*id);
-        }
-    }
-}
-
-impl HidGeneric {
-    /// `input_dev_release_keys`, for the console: a keyboard that goes away
-    /// while Shift is down does not leave it down. The nodes let go of their
-    /// own keys.
-    fn release_console_keys(&self) {
-        for (_, node) in &self.nodes {
-            (1..btn::BTN_0)
-                .filter(|&code| node.is_key_down(code))
-                .for_each(|code| console(code, false));
         }
     }
 }
@@ -1582,12 +1567,9 @@ const HAT: [(i32, i32); 9] = [
 const MAX_VOLUME_STEPS: u32 = 127;
 
 /// The in-kernel console types on every keyboard.
-fn console(code: u16, pressed: bool) {
-    match KeyCode::from_evdev(code) {
-        KeyCode::Unknown => {}
-        key => {
-            let _ = push_key(key, pressed);
-        }
+fn console(key: KeyCode, pressed: bool) {
+    if key != KeyCode::Unknown {
+        let _ = push_key(key, pressed);
     }
 }
 
@@ -1709,7 +1691,7 @@ impl<'a> Frame<'a> {
         match usage.target {
             Target::Nothing | Target::Vendor | Target::Hat | Target::Charge | Target::Charging => {}
             Target::Key(code) => self.key(layout, usage.hid, code, value != 0),
-            Target::Fixed(code) => self.press(layout, usage.hid, code, value != 0),
+            Target::Fixed(code) => self.press(layout, (usage.hid, code), code, value != 0),
             Target::Rel(code) => self.emit(EventType::Rel, code, value),
             Target::Wheel { detents, hi_res } => {
                 // "Windows reports one wheel click as value 120."
@@ -1842,38 +1824,39 @@ impl<'a> Frame<'a> {
 
     fn key(&mut self, layout: &Field, hid: u32, default: u16, pressed: bool) {
         let code = self.node.keycode_for(hid, default);
-        if code == key::KEY_RESERVED {
-            // Mapped to nothing, or never a key.
-            return;
-        }
-        self.press(layout, hid, code, pressed);
-        if pressed {
-            self.node.settle_press(hid, default, code);
+        // Else it is mapped to nothing, or never was a key.
+        if code != key::KEY_RESERVED {
+            self.press(layout, (hid, default), code, pressed);
         }
     }
 
     /// `input_report_key`, for a key that no scancode stands for.
     fn report_key(&mut self, code: u16, pressed: bool) {
         if self.node.is_key_down(code) != pressed {
+            let typed = self.node.console_key(code);
             self.emit(EventType::Key, code, i32::from(pressed));
-            console(code, pressed);
+            console(typed, pressed);
         }
     }
 
-    /// Key `code` of usage `hid`, whatever the keymap says.
-    fn press(&mut self, layout: &Field, hid: u32, code: u16, pressed: bool) {
+    /// Key `code` of the usage `hid`, whose own key is `default` unless the
+    /// keymap has another.
+    fn press(&mut self, layout: &Field, (hid, default): (u32, u16), code: u16, pressed: bool) {
         if self.node.is_key_down(code) == pressed {
             return;
         }
+        let typed = self.node.console_key(code);
         // "report the usage code as scancode if the key status has changed"
         self.emit(EventType::Msc, msc::MSC_SCAN, hid as i32);
         self.emit(EventType::Key, code, i32::from(pressed));
-        console(code, pressed);
+        console(typed, pressed);
         if pressed && layout.flags.contains(FieldFlags::RELATIVE) {
             // Such a key is never reported released.
             self.sync();
             self.emit(EventType::Key, code, 0);
-            console(code, false);
+            console(typed, false);
+        } else if pressed {
+            self.node.settle_press(hid, default, code);
         }
     }
 

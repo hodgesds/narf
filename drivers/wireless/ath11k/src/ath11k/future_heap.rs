@@ -29,8 +29,8 @@ impl<F: Future> Future for HeapFuture<F> {
     type Output = F::Output;
 
     // Fat LTO must not merge the child's large reconstruction poll frame
-    // into the caller's MLME/recovery poll. The indirection is confined to
-    // infrequent recovery, outside the packet fast path.
+    // into the caller's MLME/recovery poll. For infrequent recovery, and for a
+    // netdev's two workers, whose task calls its poll through a pointer anyway.
     #[inline(never)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().inner.as_mut().poll(cx)

@@ -154,9 +154,10 @@ use narf_input_driver::{
     rmi4_platform::RmiDevicePlatformData,
 };
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
-use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
+use narf_scheduler::workqueue::{self, WorkFn, WorkFuture, WorkRef, WorkStruct};
 
 use crate::attach::{mark_port_activity, AttachOutcome};
+use crate::hid::rmi_work::{RmiPort, RmiWork, UsbRmiPort};
 use crate::hid::{
     generic,
     identity::{apply_identity, resolve_usb_identity, BindTopology},
@@ -626,23 +627,24 @@ impl UsbHidIo {
     }
 
     /// Issue one SET_REPORT control transfer (HID 1.11 §7.2.2).
-    /// `report_type`: 1 = Output, 3 = Feature. `report[0]` is the
-    /// report ID: it rides in `wValue` and is stripped from the
-    /// data stage, mirroring the touchpad Mode-Feature-Report
-    /// write. Empty reports are a caller bug, not a STALL.
+    /// `report_type`: 2 = Output, 3 = Feature. `report[0]` is the
+    /// report ID: it rides in `wValue`, and in the data stage
+    /// unless it is 0 (Linux `usbhid_set_raw_report`). Empty
+    /// reports are a caller bug, not a STALL.
     fn set_report(&mut self, report_type: u16, report: &[u8]) -> Result<(), TransportError> {
         if report.is_empty() {
             return Err(TransportError::Short);
         }
         let xhci = self.xhci().ok_or(TransportError::NotReady)?;
         let report_id = report[0] as u16;
+        let body = if report_id == 0 { &report[1..] } else { report };
         narf_scheduler::block_on_spin(xhci.control_out(
             self.slot_id,
             touchpad::RT_HOST_TO_DEV_CLASS_IFACE,
             touchpad::HID_REQ_SET_REPORT,
             (report_type << 8) | report_id,
             self.interface as u16,
-            &report[1..],
+            body,
         ))
         .map_err(|_| TransportError::Short)?;
         Ok(())
@@ -673,24 +675,37 @@ impl HidIo for UsbHidIo {
     /// endpoint (the Linux `hid_hw_output_report` path); the
     /// `OUTPUT_SET_REPORT` quirk (Acer Switch 5) and the
     /// no-OUT-endpoint case both route through SET_REPORT(Output)
-    /// instead, matching Linux `hid-rmi.c`'s quirk branch. The
-    /// staged TRB is fire-and-forget: ordering with the later
-    /// read-data response is enforced by the device, and the
-    /// completion event is drained opportunistically so the
-    /// transfer-event queue cannot grow across probe writes.
+    /// instead, matching Linux `hid-rmi.c`'s quirk branch. Returns
+    /// once the report went out.
     fn output_report(&mut self, report: &[u8]) -> Result<(), TransportError> {
         if report.is_empty() {
             return Err(TransportError::Short);
         }
         if self.quirks.contains(DeviceQuirks::OUTPUT_SET_REPORT) || self.out_dci.is_none() {
-            return self.set_report(1, report);
+            return self.set_report(2, report);
         }
         let xhci = self.xhci().ok_or(TransportError::NotReady)?;
         let dci = self.out_dci.unwrap_or(0);
+        let len = report.len() as u32;
+        // A completion that an earlier report left is not this one's.
+        while let Ok(Some(_)) = xhci.poll_interrupt_out(self.slot_id, dci, len) {}
         xhci.arm_interrupt_out(self.slot_id, dci, report)
             .map_err(|_| TransportError::Short)?;
-        let _ = xhci.poll_interrupt_out(self.slot_id, dci, report.len() as u32);
-        Ok(())
+        // The endpoint has one buffer, so the next report waits for this one
+        // (`usbhid_output_report`).
+        let mut sent = Ok(None);
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                sent = xhci.poll_interrupt_out(self.slot_id, dci, len);
+                !matches!(sent, Ok(None))
+            },
+            narf_time::Deadline::after_ms(1_000),
+        );
+        match sent {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(TransportError::Timeout),
+            Err(_) => Err(TransportError::Short),
+        }
     }
 
     /// Send a Feature report via `SET_REPORT(HID_FEATURE_REPORT)`.
@@ -1016,6 +1031,43 @@ impl RmiProbe {
     }
 }
 
+/// Data registers that hold the F$30 button bitmap.
+fn f30_data_len(probe: &RmiProbe) -> usize {
+    (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1)
+}
+
+/// The register blocks (address, length) that [`pump_rmi_report`] reads
+/// back for `report`: the 2D data unless the report holds it, and the F$30
+/// buttons.
+fn attention_reads(probe: &RmiProbe, report: &[u8]) -> Vec<(u16, usize)> {
+    let mut reads = Vec::new();
+    let Some(attn) = AttnReport::decode(report) else {
+        return reads;
+    };
+    let sources = attn.interrupt_sources;
+    let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
+    let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
+    if f12_mask != 0 && sources & f12_mask != 0 {
+        if let Some(f12) = &probe.f12 {
+            if sources != f12_mask || attn.data.len() < F12_OBJECT_SIZE {
+                reads.push((f12.data_addr(), probe.f12_max_objects() * F12_OBJECT_SIZE));
+            }
+        }
+    } else if f11_mask != 0 && sources & f11_mask != 0 {
+        if let Some(f11) = &probe.f11 {
+            if sources != f11_mask {
+                reads.push((f11.data_addr(), TouchpadReport::frame_size(5)));
+            }
+        }
+    }
+    if let Some(f30) = probe.f30.as_ref().filter(|_| !probe.f30_gpio_disabled) {
+        if sources & probe.source_mask_for(F30_GPIO_LED) != 0 {
+            reads.push((f30.data_addr(), f30_data_len(probe)));
+        }
+    }
+    reads
+}
+
 /// Read the F$30 button bitmap when its interrupt source fired.
 /// Returns `Some((left, right, middle))` on a clean read, `None`
 /// when F$30 is absent, silent, or the register read fails (the
@@ -1038,8 +1090,7 @@ fn read_rmi_buttons(
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
         return None;
     }
-    let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
-    let mut buf = alloc::vec![0u8; nbytes];
+    let mut buf = alloc::vec![0u8; f30_data_len(probe)];
     if transport.read_block(f30.data_addr(), &mut buf).is_err() {
         return None;
     }
@@ -1354,19 +1405,21 @@ impl Default for PumpState {
 //
 // F$12 (modern 2D sensor) takes precedence — a device never
 // exposes both F$11 and F$12 as its touch sensor. Single-source
-// ATTN reports carry the packed data inline; multi-source ATTN
-// reports re-read the function's Data registers through the
-// transport (the packed layout across functions is not
-// self-describing).
+// ATTN reports carry the packed data inline; for multi-source ATTN
+// reports the function's Data registers are read back (Linux takes
+// each function's bytes out of the report, one after the other:
+// `drvdata->attn_data`). The binding's worker has read them by then
+// ([`attention_reads`], [`run_rmi_work`]).
 
 /// Decode one RMI ATTN report into contacts + button state, then
-/// emit. Register re-reads (multi-source ATTN, F$30 buttons) run
-/// under the transport lock; emission happens after the lock is
-/// dropped. Returns the number of events pushed.
+/// emit. Register blocks (multi-source ATTN, F$30 buttons) come
+/// from `registers`, which has them already
+/// ([`crate::hid::rmi_work::Registers`]). Returns the number of
+/// events pushed.
 fn pump_rmi_report(
     binding: &RmiElanBinding,
     probe: &RmiProbe,
-    transport: &RmiTransport,
+    registers: &mut dyn Rmi4Transport,
     report: &[u8],
 ) -> usize {
     let Some(attn) = AttnReport::decode(report) else {
@@ -1380,80 +1433,75 @@ fn pump_rmi_report(
     // the Elan-native path shares that emitter and its contacts
     // are already flipped in `ElanFinger::decode`.
     let max_y = probe.sensor_axis_maxima().1 as i32;
-    let (contacts, btn) = {
-        let mut t = transport.lock();
-        let t: &mut dyn Rmi4Transport = &mut **t;
-        let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
-        let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
-        let mut contacts: Vec<PumpContact> = Vec::new();
-        if f12_mask != 0 && sources & f12_mask != 0 {
-            if let Some(f12) = &probe.f12 {
-                let single_source = sources == f12_mask;
-                let nobj = attn.data.len() / F12_OBJECT_SIZE;
-                let decoded = if single_source && nobj > 0 {
-                    decode_f12_data1(attn.data, nobj).ok()
-                } else {
-                    // Multi-source ATTN: read Data 1 back from the
-                    // register — `probe.f12_max_objects()` objects,
-                    // decoded at probe time from the F$12 Data-1
-                    // descriptor (fallback 5).
-                    let nobj = probe.f12_max_objects();
-                    let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-                    match t.read_block(f12.data_addr(), &mut buf) {
-                        Ok(()) => decode_f12_data1(&buf, nobj).ok(),
-                        Err(_) => None,
-                    }
-                };
-                if let Some(objs) = decoded {
-                    contacts = objs
-                        .iter()
-                        .map(|o| PumpContact {
-                            present: o.present && o.is_touching_finger(),
-                            x: o.x as i32,
-                            y: flip_y_axis(o.y as i32, max_y),
-                            pressure: o.z as i32,
-                        })
-                        .collect();
+    let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
+    let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
+    let mut contacts: Vec<PumpContact> = Vec::new();
+    if f12_mask != 0 && sources & f12_mask != 0 {
+        if let Some(f12) = &probe.f12 {
+            let single_source = sources == f12_mask;
+            let nobj = attn.data.len() / F12_OBJECT_SIZE;
+            let decoded = if single_source && nobj > 0 {
+                decode_f12_data1(attn.data, nobj).ok()
+            } else {
+                // Multi-source ATTN: read Data 1 back from the
+                // register — `probe.f12_max_objects()` objects,
+                // decoded at probe time from the F$12 Data-1
+                // descriptor (fallback 5).
+                let nobj = probe.f12_max_objects();
+                let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
+                match registers.read_block(f12.data_addr(), &mut buf) {
+                    Ok(()) => decode_f12_data1(&buf, nobj).ok(),
+                    Err(_) => None,
                 }
-            }
-        } else if f11_mask != 0 && sources & f11_mask != 0 {
-            if let Some(f11) = &probe.f11 {
-                let single_source = sources == f11_mask;
-                // F$11 frame: `TouchpadReport::frame_size` —
-                // `ceil(n/4)` finger-state bytes + 5 bytes per
-                // finger (5 fingers max, matching the sibling lane).
-                // The old `1 + 5 * 5` read-back buffer was one
-                // state byte short, so the multi-source
-                // read-back never parsed (issue #2773); a short
-                // single-source ATTN now reports its complete
-                // fingers instead of dropping the frame
-                // (`TouchpadReport::parse`).
-                let decoded = if single_source {
-                    TouchpadReport::parse(attn.data, 5).ok()
-                } else {
-                    let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(5)];
-                    match t.read_block(f11.data_addr(), &mut buf) {
-                        Ok(()) => TouchpadReport::parse(&buf, 5).ok(),
-                        Err(_) => None,
-                    }
-                };
-                if let Some(rep) = decoded {
-                    contacts = rep
-                        .fingers
-                        .iter()
-                        .map(|f| PumpContact {
-                            present: f.present,
-                            x: f.x as i32,
-                            y: flip_y_axis(f.y as i32, max_y),
-                            pressure: 0,
-                        })
-                        .collect();
-                }
+            };
+            if let Some(objs) = decoded {
+                contacts = objs
+                    .iter()
+                    .map(|o| PumpContact {
+                        present: o.present && o.is_touching_finger(),
+                        x: o.x as i32,
+                        y: flip_y_axis(o.y as i32, max_y),
+                        pressure: o.z as i32,
+                    })
+                    .collect();
             }
         }
-        let btn = read_rmi_buttons(t, probe, sources);
-        (contacts, btn)
-    };
+    } else if f11_mask != 0 && sources & f11_mask != 0 {
+        if let Some(f11) = &probe.f11 {
+            let single_source = sources == f11_mask;
+            // F$11 frame: `TouchpadReport::frame_size` —
+            // `ceil(n/4)` finger-state bytes + 5 bytes per
+            // finger (5 fingers max, matching the sibling lane).
+            // The old `1 + 5 * 5` read-back buffer was one
+            // state byte short, so the multi-source
+            // read-back never parsed (issue #2773); a short
+            // single-source ATTN now reports its complete
+            // fingers instead of dropping the frame
+            // (`TouchpadReport::parse`).
+            let decoded = if single_source {
+                TouchpadReport::parse(attn.data, 5).ok()
+            } else {
+                let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(5)];
+                match registers.read_block(f11.data_addr(), &mut buf) {
+                    Ok(()) => TouchpadReport::parse(&buf, 5).ok(),
+                    Err(_) => None,
+                }
+            };
+            if let Some(rep) = decoded {
+                contacts = rep
+                    .fingers
+                    .iter()
+                    .map(|f| PumpContact {
+                        present: f.present,
+                        x: f.x as i32,
+                        y: flip_y_axis(f.y as i32, max_y),
+                        pressure: 0,
+                    })
+                    .collect();
+            }
+        }
+    }
+    let btn = read_rmi_buttons(registers, probe, sources);
     // F$12 coordinates are full-range u16 (0..=0xFFFF); F$11
     // coordinates are 12-bit (0..=0x0FFF). Normalise against the
     // range of the sensor that actually produced this frame.
@@ -1506,26 +1554,26 @@ fn pump_rmi_report(
 /// contexts (workqueue sync work, sysfs write path — never inside
 /// executor poll), so the `UsbHidIo::set_feature` →
 /// `block_on_spin` bridge is safe here, the same bridge the bind
-/// path uses. The locks are taken sequentially, never nested —
-/// the same discipline the deleted pump sync used.
+/// path uses. No lock is held while the device answers
+/// ([`ElanIo::with`]), and callers go one after the other.
 fn mute_led_drive_hook(binding: &Arc<RmiElanBinding>) -> Arc<dyn Fn(bool) + Send + Sync> {
     let binding = Arc::clone(binding);
     Arc::new(move |on: bool| {
-        let Some(want) = binding.mute_led.lock().pending_drive(on) else {
-            return;
-        };
         let RmiElanKind::Elan { io, .. } = &binding.kind else {
             return;
         };
         // `elan::set_mute_led` is generic over `T: ElanHidIo`
         // and cannot take the boxed `dyn` transport; use the
         // pending-drive / mark-driven pair around the trait
-        // method directly — the same split the deleted pump sync
-        // used, and the same body `elan::set_mute_led` runs.
-        let body = elan::encode_mute_led(want);
-        if io.lock().set_feature(&body).is_ok() {
-            binding.mute_led.lock().mark_driven(want);
-        }
+        // method directly, with the same body.
+        let _ = io.with(|io| {
+            let Some(want) = binding.mute_led.lock().pending_drive(on) else {
+                return;
+            };
+            if io.set_feature(&elan::encode_mute_led(want)).is_ok() {
+                binding.mute_led.lock().mark_driven(want);
+            }
+        });
     })
 }
 
@@ -1638,10 +1686,11 @@ fn pump_elan_report(binding: &RmiElanBinding, max_y: u16, report: &[u8]) -> usiz
 
 // ── Binding ──────────────────────────────────────────────────────────
 
-/// The register transport of an RMI4 pad. A transfer polls the bus for its
-/// answer, so interrupts stay on while the lock is held: it is taken by tasks
-/// only (the pump, the reset work, system sleep), and [`PumpGate`] keeps the
-/// pump off it while one of the others works.
+/// The register transport of an RMI4 pad for its reset and system sleep. A
+/// transfer polls the bus for its answer, so interrupts stay on while the
+/// lock is held. Who does more with it than take a report that was put aside
+/// has the pad to themselves (`RmiWork::bus`) and keeps the pump away
+/// ([`PumpGate`]).
 pub struct RmiTransport(SpinLock<Box<dyn Rmi4Transport + Send + Sync>>);
 
 impl RmiTransport {
@@ -1663,15 +1712,17 @@ impl fmt::Debug for RmiTransport {
 
 /// The vendor half of a bound touchpad.
 pub enum RmiElanKind {
-    /// Synaptics RMI4-over-HID: probed PDT + the transport the
-    /// pump re-reads registers through (multi-source ATTN, F$30
-    /// buttons). The transport is boxed behind the trait so the
-    /// binding type stays concrete across backends. The probe is
+    /// Synaptics RMI4-over-HID: probed PDT, the transport for the
+    /// reset and system sleep, and the work that reads registers
+    /// for reports (multi-source ATTN, F$30 buttons). The transport
+    /// is boxed behind the trait so the binding type stays
+    /// concrete across backends. The probe is
     /// boxed too: inline it made this variant far larger than
     /// `Elan` (`clippy::large_enum_variant`).
     Rmi {
         probe: Box<RmiProbe>,
         transport: RmiTransport,
+        work: Box<RmiWork>,
         /// HID-layer physical buttons (`HAS_PHYS_BUTTONS`, issue
         /// #2781): `Some` only for a quirked device whose
         /// descriptor declares Mouse / Pointer buttons. Its
@@ -1687,9 +1738,44 @@ pub enum RmiElanKind {
     /// and never touches it).
     Elan {
         params: ElanDeviceParams,
-        io: IrqSafeSpinLock<Box<dyn ElanHidIo + Send + Sync>>,
+        io: ElanIo,
         quirks: ElanQuirks,
     },
+}
+
+/// The backend of an Elan binding. A transfer waits for the device, so its
+/// caller takes the backend out and waits without the lock.
+pub struct ElanIo(IrqSafeSpinLock<Option<Box<dyn ElanHidIo + Send + Sync>>>);
+
+impl fmt::Debug for ElanIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ElanIo").finish_non_exhaustive()
+    }
+}
+
+impl ElanIo {
+    fn new(io: Box<dyn ElanHidIo + Send + Sync>) -> Self {
+        Self(IrqSafeSpinLock::new(Some(io)))
+    }
+
+    /// Run `f` with the backend, after other callers. `None` if one of them
+    /// keeps it for longer than a control transfer may take.
+    fn with<R>(&self, f: impl FnOnce(&mut (dyn ElanHidIo + Send + Sync)) -> R) -> Option<R> {
+        // Held over a wait: nobody who wants the backend is polled on top.
+        let _nested = narf_scheduler::sleep_pumps::block_nested();
+        let mut taken = None;
+        narf_scheduler::responsive_spin_until(
+            || {
+                taken = self.0.lock().take();
+                taken.is_some()
+            },
+            narf_time::Deadline::after_ms(5_000),
+        );
+        let mut io = taken?;
+        let result = f(&mut *io);
+        *self.0.lock() = Some(io);
+        Some(result)
+    }
 }
 
 // Manual `Debug`: the boxed trait objects (`dyn Rmi4Transport` /
@@ -1721,6 +1807,7 @@ impl fmt::Debug for RmiElanKind {
 /// [`RMI_ELAN_DEVICES`] registry; the supervisor's pump cycle
 /// drains reports off each.
 pub struct RmiElanBinding {
+    pub controller: u8,
     pub slot_id: u8,
     pub in_dci: u8,
     pub interface_num: u8,
@@ -1763,6 +1850,7 @@ pub struct RmiElanBinding {
 impl fmt::Debug for RmiElanBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RmiElanBinding")
+            .field("controller", &self.controller)
             .field("slot_id", &self.slot_id)
             .field("in_dci", &self.in_dci)
             .field("interface_num", &self.interface_num)
@@ -2231,6 +2319,13 @@ async fn probe_and_register(
                 quirks,
             );
             let mut transport = HidRmiTransport::new(io, out_size, quirks);
+            let port = UsbRmiPort {
+                controller: xhci_dev.id(),
+                slot_id,
+                generation: xhci_dev.device_generation(slot_id).ok_or(NOT_BOUND)?,
+                interface: interface_num,
+                out_dci: out_dci.filter(|_| !quirks.contains(DeviceQuirks::OUTPUT_SET_REPORT)),
+            };
             // Report-ID validation, ATTN mode-set, page 0, then the
             // PDT walk — in that order (Linux `rmi_probe` +
             // `rmi_input_configured`). A failed probe restores
@@ -2263,6 +2358,7 @@ async fn probe_and_register(
             // #2787); read before the probe moves into `kind`.
             let pump_slots = probe.sensor_slots();
             let binding = Arc::new(RmiElanBinding {
+                controller: xhci_dev.id(),
                 slot_id,
                 in_dci,
                 interface_num,
@@ -2270,6 +2366,7 @@ async fn probe_and_register(
                 kind: RmiElanKind::Rmi {
                     probe: Box::new(probe),
                     transport: RmiTransport::new(Box::new(transport)),
+                    work: Box::new(RmiWork::new(out_size, port)),
                     phys_buttons,
                     old_nosleep: IrqSafeSpinLock::new(None),
                 },
@@ -2335,13 +2432,14 @@ async fn probe_and_register(
             }
             let (evdev_id, evdev_node) = ROUTER.register_device(caps);
             let binding = Arc::new(RmiElanBinding {
+                controller: xhci_dev.id(),
                 slot_id,
                 in_dci,
                 interface_num,
                 hub_port: topo.hub_port,
                 kind: RmiElanKind::Elan {
                     params,
-                    io: IrqSafeSpinLock::new(Box::new(io) as Box<dyn ElanHidIo + Send + Sync>),
+                    io: ElanIo::new(Box::new(io)),
                     quirks,
                 },
                 gate: PumpGate::new(),
@@ -2407,51 +2505,79 @@ fn rmi_reset_attn_mode(
     rmi4_core::configure_functions(transport, &probe.core_probe()).map(|_| ())
 }
 
-/// Put one RMI touchpad to sleep (Linux `rmi_suspend` →
+/// Put one touchpad to sleep (Linux `rmi_suspend` →
 /// `rmi_driver_suspend` → `rmi_f01_suspend`): F$01 enters sensor sleep
 /// with NOSLEEP cleared, and the old NOSLEEP bit is kept for the resume.
+/// The pump and the worker leave the pad alone from here to the resume.
 /// An Elan touchpad has no suspend step (Linux `hid-elan.c`).
-fn suspend_binding(binding: &RmiElanBinding) -> Result<(), TransportError> {
+async fn suspend_binding(binding: &Arc<RmiElanBinding>) -> Result<(), TransportError> {
     let RmiElanKind::Rmi {
         probe,
         transport,
+        work,
         old_nosleep,
         ..
     } = &binding.kind
     else {
+        binding.gate.hold(PumpGate::SLEEP);
         return Ok(());
     };
-    // No touchpad here is a wake source (`device_may_wakeup`).
-    let saved = rmi4_core::suspend_f01(&mut **transport.lock(), &probe.core_probe(), false)?;
-    *old_nosleep.lock() = Some(saved);
+    // The worker's reads get their answers from the pump, so they end first.
+    let mut page = work.bus().await;
+    binding.gate.hold(PumpGate::SLEEP);
+    *page = None;
+    let saved = {
+        let mut transport = transport.lock();
+        // The worker may have moved the page.
+        transport.reset_transport();
+        // No touchpad here is a wake source (`device_may_wakeup`).
+        rmi4_core::suspend_f01(&mut **transport, &probe.core_probe(), false)
+    };
     deliver_aside(binding);
+    // `rmi_disable_irq` empties the FIFO, whatever the functions answered. A
+    // release may have been in it, so nothing stays pressed over the sleep.
+    work.clear();
+    let _ = binding
+        .pump
+        .lock()
+        .release_all(binding.x_range, binding.y_range, &binding.evdev_node);
+    *old_nosleep.lock() = Some(saved?);
     Ok(())
 }
 
-/// Wake one RMI touchpad (Linux `rmi_post_resume`): ATTN mode and every
+/// Wake one touchpad (Linux `rmi_post_resume`): ATTN mode and every
 /// function's configuration first, then `rmi_driver_resume`, whose
 /// `rmi_f01_resume` returns F$01 to normal operation with the saved
 /// NOSLEEP bit. `rmi_f11_resume` does nothing here, as `rmi_hid_pdata`
 /// sets no rezero wait.
-fn resume_binding(binding: &RmiElanBinding) -> Result<(), TransportError> {
+async fn resume_binding(binding: &Arc<RmiElanBinding>) -> Result<(), TransportError> {
     let RmiElanKind::Rmi {
         probe,
         transport,
+        work,
         old_nosleep,
         ..
     } = &binding.kind
     else {
+        binding.gate.release(PumpGate::SLEEP);
         return Ok(());
     };
+    let mut page = work.bus().await;
+    *page = None;
     let saved = old_nosleep.lock().take();
-    let mut transport = transport.lock();
-    rmi_reset_attn_mode(probe, &mut **transport)?;
-    if let Some(nosleep) = saved {
-        rmi4_core::resume_f01(&mut **transport, &probe.core_probe(), nosleep)?;
+    let result = {
+        let mut transport = transport.lock();
+        rmi_reset_attn_mode(probe, &mut **transport).and_then(|()| match saved {
+            Some(nosleep) => rmi4_core::resume_f01(&mut **transport, &probe.core_probe(), nosleep),
+            None => Ok(()),
+        })
+    };
+    if result.is_ok() {
+        deliver_aside(binding);
     }
-    drop(transport);
-    deliver_aside(binding);
-    Ok(())
+    binding.gate.release(PumpGate::SLEEP);
+    drop(page);
+    result
 }
 
 /// Linux `schedule_work(&hdata->reset_work)`: put the pad back in ATTN mode
@@ -2463,42 +2589,43 @@ fn queue_reset(binding: &RmiElanBinding) {
     let _ = unsafe { workqueue::queue_work(workqueue::system_long_wq(), &RESET_WORK) };
 }
 
-static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work_fn));
+static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Async(reset_work_fn));
 
 /// `rmi_reset_work`, for every pad that asked.
-fn reset_work_fn(_: WorkRef) {
-    for (_, bindings) in RMI_ELAN_DEVICES.each() {
-        let bindings: Vec<Arc<RmiElanBinding>> = bindings.lock().clone();
+fn reset_work_fn(_: WorkRef) -> WorkFuture {
+    Box::pin(async {
+        let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES
+            .each()
+            .flat_map(|(_, bindings)| bindings.lock().clone())
+            .collect();
         for binding in &bindings {
-            run_reset(binding);
+            run_reset(binding).await;
         }
-    }
+    })
 }
 
 /// The reset one pad asked for with [`queue_reset`], if it did.
-fn run_reset(binding: &RmiElanBinding) {
+async fn run_reset(binding: &Arc<RmiElanBinding>) {
     if !binding.reset_wanted.swap(false, Ordering::AcqRel) {
         return;
     }
     let RmiElanKind::Rmi {
-        probe, transport, ..
+        probe,
+        transport,
+        work,
+        ..
     } = &binding.kind
     else {
         return;
     };
+    // The worker's reads get their answers from the pump, so they end first.
+    let mut page = work.bus().await;
     binding.gate.hold(PumpGate::SETUP);
-    // The resume of a pad that is asleep, or going to be, does the same. A
-    // suspend holds the gate before it takes the transport, so under the
-    // transport's lock the answer stays true for as long as it matters.
-    let awake = {
-        let mut transport = transport.lock();
-        let awake = !binding.gate.held(PumpGate::SLEEP);
-        if awake {
-            let _ = rmi_reset_attn_mode(probe, &mut **transport);
-        }
-        awake
-    };
-    if awake {
+    // The resume of a pad that is asleep does the same. Suspend and resume
+    // take the bus too, so the answer stays true for as long as it matters.
+    if !binding.gate.held(PumpGate::SLEEP) {
+        *page = None;
+        let _ = rmi_reset_attn_mode(probe, &mut **transport.lock());
         deliver_aside(binding);
     }
     binding.mouse_gate.lock().restore_finished();
@@ -2516,56 +2643,122 @@ fn mouse_mode_seen(binding: &RmiElanBinding) {
     }
 }
 
-/// Pump the reports that came in while the transport waited for register
+/// Take the reports that came in while the transport waited for register
 /// data on the same endpoint: a button-up among them is sent only once. The
 /// caller is the pump or holds [`PumpGate`].
-fn deliver_aside(binding: &RmiElanBinding) -> usize {
+fn deliver_aside(binding: &Arc<RmiElanBinding>) -> usize {
     let RmiElanKind::Rmi { transport, .. } = &binding.kind else {
         return 0;
     };
     let mut pushed = 0;
-    // Each of them may read registers, and so put more aside.
     for _ in 0..rmi::RMI_ASIDE_MAX {
         let Some(report) = transport.lock().take_aside() else {
             break;
         };
-        pushed += pump_report(binding, &report);
+        pushed += deliver_report(binding, &report);
     }
     pushed
 }
 
 /// Suspend every touchpad bound on `controller`; returns how many
 /// refused.
-pub(crate) fn suspend_touchpads(controller: u8) -> usize {
+pub(crate) async fn suspend_touchpads(controller: u8) -> usize {
     let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES.of(controller).lock().clone();
-    bindings
-        .iter()
-        .filter(|b| {
-            // First of all: the register reads below wait for their answers
-            // on the endpoint that the pump polls.
-            b.gate.hold(PumpGate::SLEEP);
-            suspend_binding(b).is_err()
-        })
-        .count()
+    let mut failed = 0;
+    for binding in &bindings {
+        failed += usize::from(suspend_binding(binding).await.is_err());
+    }
+    failed
 }
 
 /// Resume every touchpad bound on `controller`; returns how many
 /// refused.
-pub(crate) fn resume_touchpads(controller: u8) -> usize {
+pub(crate) async fn resume_touchpads(controller: u8) -> usize {
     let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES.of(controller).lock().clone();
-    bindings
-        .iter()
-        .filter(|b| {
-            let failed = resume_binding(b).is_err();
-            b.gate.release(PumpGate::SLEEP);
-            failed
-        })
-        .count()
+    let mut failed = 0;
+    for binding in &bindings {
+        failed += usize::from(resume_binding(binding).await.is_err());
+    }
+    failed
 }
 
 // ── Pump + registry ──────────────────────────────────────────────────
 
-/// Dispatch one raw interrupt-IN report to the vendor pump.
+/// Handle the reports queued on `binding`: read the registers a report
+/// needs, then decode it (`rmi_irq_fn`). Ends with the queue.
+async fn run_rmi_work(binding: &RmiElanBinding, port: &impl RmiPort) {
+    let RmiElanKind::Rmi { probe, work, .. } = &binding.kind else {
+        return;
+    };
+    loop {
+        // Kept until the report is decoded: a suspend waits for that too
+        // (`disable_irq`).
+        let mut page = work.bus().await;
+        let Some(report) = work.next() else {
+            return;
+        };
+        work.fetch(port, &mut page, &attention_reads(probe, &report))
+            .await;
+        if work.stopped() {
+            // The device went away, and its node with it.
+            return;
+        }
+        let _ = pump_report(binding, &report);
+    }
+}
+
+/// Start the worker of `binding`, whose queue just got its first report.
+fn start_rmi_work(binding: &Arc<RmiElanBinding>) {
+    let RmiElanKind::Rmi { work, .. } = &binding.kind else {
+        return;
+    };
+    let port = work.port();
+    let binding = Arc::clone(binding);
+    narf_scheduler::spawn(async move { run_rmi_work(&binding, &port).await });
+}
+
+/// Take one report off the pump's hands. A report that has to wait for the
+/// device, or for an earlier one that does, is queued for the worker; the
+/// second value says that the worker has to be started. Every other report
+/// is decoded here. Returns the number of events pushed.
+fn take_report(binding: &RmiElanBinding, report: &[u8]) -> (usize, bool) {
+    let RmiElanKind::Rmi {
+        probe,
+        work,
+        phys_buttons,
+        ..
+    } = &binding.kind
+    else {
+        return (pump_report(binding, report), false);
+    };
+    let phys = phys_buttons
+        .as_ref()
+        .is_some_and(|p| p.decode(report).is_some());
+    if !phys && report.first() == Some(&rmi::RMI_READ_DATA_REPORT_ID) {
+        work.read_data(report);
+        return (0, false);
+    }
+    let waits = !phys && !attention_reads(probe, report).is_empty();
+    if waits || work.busy() {
+        (0, work.submit(report))
+    } else {
+        (pump_report(binding, report), false)
+    }
+}
+
+/// Hand a report to the raw users of the interface, then [`take_report`], and
+/// start the worker if it has to be.
+fn deliver_report(binding: &Arc<RmiElanBinding>, report: &[u8]) -> usize {
+    super::raw::tee(binding.controller, binding.slot_id, report);
+    let (pushed, start) = take_report(binding, report);
+    if start {
+        start_rmi_work(binding);
+    }
+    pushed
+}
+
+/// Dispatch one raw interrupt-IN report to the vendor pump. The registers
+/// that it needs have been read ([`take_report`]).
 fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
     if report.is_empty() {
         return 0;
@@ -2573,7 +2766,7 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
     match &binding.kind {
         RmiElanKind::Rmi {
             probe,
-            transport,
+            work,
             phys_buttons,
             ..
         } => {
@@ -2616,7 +2809,9 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             // a temporary of the `match`.
             let action = dispatch_report(report, false, &mut binding.mouse_gate.lock(), now_ms);
             match action {
-                DispatchAction::Attn => pump_rmi_report(binding, probe, transport, report),
+                DispatchAction::Attn => {
+                    pump_rmi_report(binding, probe, &mut work.registers(), report)
+                }
                 DispatchAction::ScheduleAttnRestore => {
                     queue_reset(binding);
                     binding.pump.lock().release_all(
@@ -2656,13 +2851,9 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                 Ok(Some(n)) => {
                     reports += 1;
                     binding.pump_recovery.lock().on_success();
-                    super::raw::tee(
-                        xhci_dev.id(),
-                        binding.slot_id,
-                        &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)],
-                    );
-                    total += pump_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
+                    // What came in during the probe goes first.
                     total += deliver_aside(binding);
+                    total += deliver_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -2757,6 +2948,9 @@ pub fn unregister_rmi_elan_evdev(controller: u8, slot_id: u8) {
     let mut g = RMI_ELAN_DEVICES.of(controller).lock();
     if let Some(pos) = g.iter().position(|b| b.slot_id == slot_id) {
         let binding = g.remove(pos);
+        if let RmiElanKind::Rmi { work, .. } = &binding.kind {
+            work.stop();
+        }
         ROUTER.unregister_device(binding.evdev_id);
         crate::hid::saturating_sub(&ATTACHED_RMI_ELAN_COUNT, 1);
     }
@@ -2839,11 +3033,11 @@ pub fn set_mute_led_for_slot(controller: u8, slot_id: u8, on: bool) -> bool {
     if !quirks.contains(ElanQuirks::HAS_LED) {
         return false;
     }
-    let mut g = io.lock();
     // `elan::set_mute_led` is generic over `T: ElanHidIo` (implicitly
     // `Sized`), so it cannot take `&mut dyn ElanHidIo` here; call the
     // trait method directly — identical body (encode + `set_feature`).
-    g.set_feature(&elan::encode_mute_led(on)).is_ok()
+    io.with(|io| io.set_feature(&elan::encode_mute_led(on)).is_ok())
+        .unwrap_or(false)
 }
 
 #[doc(hidden)]
@@ -3158,9 +3352,18 @@ pub(crate) mod tests {
         // Caps and pump sized to the advertised object count
         // (issue #2787), mirroring the production bind path.
         let pump_slots = probe.sensor_slots();
+        // No device has generation 0.
+        let port = UsbRmiPort {
+            controller: 0,
+            slot_id: 7,
+            generation: 0,
+            interface: 0,
+            out_dci: None,
+        };
         let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref(), &probe.f30_buttons);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
+            controller: 0,
             slot_id: 7,
             in_dci: 3,
             interface_num: 0,
@@ -3168,6 +3371,7 @@ pub(crate) mod tests {
             kind: RmiElanKind::Rmi {
                 probe: Box::new(probe),
                 transport: RmiTransport::new(Box::new(transport)),
+                work: Box::new(RmiWork::new(19, port)),
                 phys_buttons,
                 old_nosleep: IrqSafeSpinLock::new(None),
             },
@@ -3209,13 +3413,14 @@ pub(crate) mod tests {
         let caps = elan_caps(&params, has_led);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
+            controller: 0,
             slot_id: 7,
             in_dci: 3,
             interface_num: 0,
             hub_port: None,
             kind: RmiElanKind::Elan {
                 params,
-                io: IrqSafeSpinLock::new(io),
+                io: ElanIo::new(io),
                 quirks,
             },
             gate: PumpGate::new(),
@@ -4212,6 +4417,28 @@ pub(crate) mod tests {
         smoke_rmi_usb_pump_mouse_mode_rearm_releases
     );
 
+    /// [`super::pump_report`], after the registers that the report needs were
+    /// read from the binding's own transport.
+    fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
+        if let RmiElanKind::Rmi {
+            probe,
+            transport,
+            work,
+            ..
+        } = &binding.kind
+        {
+            let mut blocks = Vec::new();
+            for (addr, len) in attention_reads(probe, report) {
+                let mut block = alloc::vec![0u8; len];
+                if transport.lock().read_block(addr, &mut block).is_ok() {
+                    blocks.push((addr, block));
+                }
+            }
+            work.store(blocks);
+        }
+        super::pump_report(binding, report)
+    }
+
     /// F$01 control 0 and the interrupt-enable mask, read back through the
     /// binding's own transport.
     fn f01_ctrl(binding: &RmiElanBinding) -> Option<[u8; 2]> {
@@ -4269,11 +4496,11 @@ pub(crate) mod tests {
         let untouched = f01_ctrl(&binding);
         // A pad that is asleep is left to its resume.
         binding.gate.hold(PumpGate::SLEEP);
-        run_reset(&binding);
+        narf_scheduler::block_on_spin(run_reset(&binding));
         let asleep = f01_ctrl(&binding);
         binding.gate.release(PumpGate::SLEEP);
         queue_reset(&binding);
-        run_reset(&binding);
+        narf_scheduler::block_on_spin(run_reset(&binding));
         let regs = f01_ctrl(&binding);
         let pump_back = binding.gate.enter().is_some();
         ROUTER.unregister_device(binding.evdev_id);
@@ -4346,10 +4573,10 @@ pub(crate) mod tests {
             return TestResult::Fail("no RMI binding over fake HID");
         };
         let ready = set_f01_ctrl(&binding, [F01_CONFIGURED | F01_NOSLEEP, 0x0F]);
-        let suspended = suspend_binding(&binding).is_ok();
+        let suspended = narf_scheduler::block_on_spin(suspend_binding(&binding)).is_ok();
         let asleep = f01_ctrl(&binding).map(|r| r[0]);
         let lost = set_f01_ctrl(&binding, [0, 0]);
-        let resumed = resume_binding(&binding).is_ok();
+        let resumed = narf_scheduler::block_on_spin(resume_binding(&binding)).is_ok();
         let awake = f01_ctrl(&binding);
         ROUTER.unregister_device(binding.evdev_id);
         if !(ready && suspended && lost && resumed) {
@@ -4514,6 +4741,142 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_attn_pump_multi_source_ten_objects
+    );
+
+    /// The device side of the worker's transfers: a fake whose read-data
+    /// reports reach the binding as the pump would hand them over.
+    struct WorkPort<'a> {
+        binding: &'a RmiElanBinding,
+        io: IrqSafeSpinLock<FakeUsbHidIo>,
+    }
+
+    impl RmiPort for WorkPort<'_> {
+        async fn output(&self, report: &[u8]) -> Result<(), TransportError> {
+            let mut io = self.io.lock();
+            io.output_report(report)?;
+            let mut buf = [0u8; 64];
+            while let Ok(n) = io.poll_input_report(&mut buf) {
+                let _ = take_report(self.binding, &buf[..n]);
+            }
+            Ok(())
+        }
+    }
+
+    /// A device that takes reports and answers none.
+    struct SilentPort;
+
+    impl RmiPort for SilentPort {
+        async fn output(&self, _report: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    /// The pump does not wait for the device: a report that needs registers
+    /// is queued, later ones queue behind it, and the worker decodes them
+    /// in order.
+    fn report_that_needs_registers_is_left_to_the_worker() -> TestResult {
+        let Some(binding) = rmi_binding_over_fake() else {
+            return TestResult::Fail("no RMI binding over fake HID");
+        };
+        let fail = |msg: &'static str| {
+            ROUTER.unregister_device(binding.evdev_id);
+            TestResult::Fail(msg)
+        };
+        init_global_ring(32);
+        __reset_global_ring_for_test();
+        // F$12 and F$30 sources: both functions are read back.
+        let multi = [rmi::RMI_ATTN_REPORT_ID, 0x0E];
+        // The F$12 source alone, with one absent object.
+        let single = [rmi::RMI_ATTN_REPORT_ID, 0x06, 0, 0, 0, 0, 0, 0, 0, 0];
+        if take_report(&binding, &multi) != (0, true)
+            || take_report(&binding, &single) != (0, false)
+            || pop_touch().is_some()
+        {
+            return fail("the pump must queue both reports and start one worker");
+        }
+        let port = WorkPort {
+            binding: &binding,
+            io: IrqSafeSpinLock::new(FakeUsbHidIo::new(rmi_page_image())),
+        };
+        narf_scheduler::block_on_spin(run_rmi_work(&binding, &port));
+        for _ in 0..10 {
+            if !matches!(pop_touch(), Some(t) if t.state == TouchState::Down) {
+                return fail("the worker must report the ten objects it read");
+            }
+        }
+        if !matches!(pop_touch(), Some(t) if t.state == TouchState::Up) {
+            return fail("the second report must follow the first");
+        }
+        // With the queue empty a report that needs nothing is decoded at
+        // once.
+        let down = [rmi::RMI_ATTN_REPORT_ID, 0x06, 1, 0, 1, 0, 2, 0x40, 5, 6];
+        if take_report(&binding, &down) != (1, false) {
+            return fail("a self-contained report must not wait for a worker");
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        report_that_needs_registers_is_left_to_the_worker
+    );
+
+    /// What is queued when the pad goes to sleep is dropped. After an unbind
+    /// nothing is queued, and a read ends without an answer.
+    fn reports_end_with_the_sleep_or_the_unbind() -> TestResult {
+        let Some(binding) = rmi_binding_over_fake() else {
+            return TestResult::Fail("no RMI binding over fake HID");
+        };
+        let fail = |msg: &'static str| {
+            ROUTER.unregister_device(binding.evdev_id);
+            TestResult::Fail(msg)
+        };
+        let RmiElanKind::Rmi { work, .. } = &binding.kind else {
+            return fail("not an RMI binding");
+        };
+        let port = WorkPort {
+            binding: &binding,
+            io: IrqSafeSpinLock::new(FakeUsbHidIo::new(rmi_page_image())),
+        };
+        init_global_ring(32);
+        __reset_global_ring_for_test();
+        let multi = [rmi::RMI_ATTN_REPORT_ID, 0x0E];
+        if take_report(&binding, &multi) != (0, true) {
+            return fail("the report must be queued for the worker");
+        }
+        if narf_scheduler::block_on_spin(suspend_binding(&binding)).is_err() {
+            return fail("the suspend failed");
+        }
+        narf_scheduler::block_on_spin(run_rmi_work(&binding, &port));
+        if work.busy() || pop_touch().is_some() {
+            return fail("a report from before the sleep must be dropped");
+        }
+        if narf_scheduler::block_on_spin(resume_binding(&binding)).is_err() {
+            return fail("the resume failed");
+        }
+        if take_report(&binding, &multi) != (0, true) {
+            return fail("a report after the resume must be queued again");
+        }
+        narf_scheduler::block_on_spin(run_rmi_work(&binding, &port));
+        if !matches!(pop_touch(), Some(t) if t.state == TouchState::Down) {
+            return fail("a report after the resume must be decoded");
+        }
+        work.stop();
+        if take_report(&binding, &[rmi::RMI_ATTN_REPORT_ID, 0x0E]) != (0, false)
+            || work.next().is_some()
+        {
+            return fail("an unbound device must queue nothing");
+        }
+        narf_scheduler::block_on_spin(work.fetch(&SilentPort, &mut None, &[(0x80, 8)]));
+        if work.registers().read_block(0x80, &mut [0; 8]).is_ok() {
+            return fail("a read without an answer must give no data");
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        reports_end_with_the_sleep_or_the_unbind
     );
 
     /// Twelve-object page image for issue #2787: the base

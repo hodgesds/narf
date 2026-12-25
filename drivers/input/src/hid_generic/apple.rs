@@ -555,7 +555,7 @@ impl Special for Apple {
                 if code == own {
                     return false;
                 }
-                frame.press(layout, usage.hid, code, value != 0);
+                frame.press(layout, (usage.hid, default), code, value != 0);
                 true
             }
             _ => false,

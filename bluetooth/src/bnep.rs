@@ -532,7 +532,7 @@ pub fn add_connection(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let pattern = if device.is_empty() { "bnep%d" } else { device };
-    let ifname = narf_net::iface::try_register_with_context(pattern, local, id, bnep_xmit, 0)
+    let ifname = narf_net::iface::try_register_with_context(0, pattern, local, id, bnep_xmit, 0)
         .map_err(BnepError::Netdev)?;
     narf_net::iface::set_driver_info(&ifname, "bnep", None, String::new());
     narf_net::iface::set_link_metadata(&ifname, true, None, None);

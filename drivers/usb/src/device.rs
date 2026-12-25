@@ -114,15 +114,14 @@ impl UsbError {
     }
 }
 
-/// How long a control request waits for the one before it.
+/// How long a control request on an xHCI waits for the one before it.
 const CONTROL_TURN_MS: u64 = 1_000;
 
 /// Whether to ask again after `error`, a moment later: endpoint 0 has a
-/// request of somebody else's. Linux queues the next one, and the controllers'
-/// drivers here refuse it.
+/// request of somebody else's. Linux queues the next one, and the xHCI driver
+/// here refuses it ([`LegacyController::submit_control`] waits by itself).
 pub(crate) async fn next_turn(error: UsbError, patience: &narf_time::Deadline) -> bool {
-    let busy = matches!(error, UsbError::HardwareError(0xF0 | 0xFE));
-    if !busy || patience.expired() {
+    if error != UsbError::from_xhci(XhciError::NotReady) || patience.expired() {
         return false;
     }
     narf_time::sleep_ms(1).await;
@@ -336,15 +335,9 @@ impl USBDevice {
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
                 let setup = Self::setup(bm_request_type, b_request, w_value, w_index, out.len());
-                let token = c.submit(
-                    self.slot_id,
-                    self.generation,
-                    1,
-                    Some(setup),
-                    true,
-                    out.len(),
-                    &[],
-                )?;
+                let token = c
+                    .submit_control(self.slot_id, self.generation, setup, true, out.len(), &[])
+                    .await?;
                 c.wait_token(&token, Some(out), 5000).await
             }
         }
@@ -396,15 +389,16 @@ impl USBDevice {
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
                 let setup = Self::setup(bm_request_type, b_request, w_value, w_index, data.len());
-                let token = c.submit(
-                    self.slot_id,
-                    self.generation,
-                    1,
-                    Some(setup),
-                    false,
-                    data.len(),
-                    data,
-                )?;
+                let token = c
+                    .submit_control(
+                        self.slot_id,
+                        self.generation,
+                        setup,
+                        false,
+                        data.len(),
+                        data,
+                    )
+                    .await?;
                 c.wait_token(&token, None, 5000).await
             }
         }
@@ -464,7 +458,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -476,7 +470,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -543,7 +537,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -555,7 +549,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -627,7 +621,7 @@ impl USBDevice {
                 .await
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
-                let token = c.submit(
+                let token = c.post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -648,7 +642,7 @@ impl USBDevice {
                 .await
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
-                let token = c.submit(
+                let token = c.post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -699,6 +693,16 @@ impl USBDevice {
             Backend::Legacy(c) => {
                 let _ = len;
                 c.poll_interrupt_out(self.slot_id, self.generation, dci)
+            }
+        }
+    }
+
+    /// Take back the interrupt transfer that is posted on endpoint `dci`
+    /// (`usb_kill_urb`). On an xHCI it goes with its endpoint.
+    pub async fn disarm_interrupt(&self, dci: u8) {
+        if let Backend::Legacy(c) = &self.backend {
+            if let Some(token) = c.pending_token(self.slot_id, self.generation, dci) {
+                let _ = c.stop_token(&token).await;
             }
         }
     }
@@ -757,7 +761,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -769,7 +773,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -912,6 +916,21 @@ pub fn find_by_port(controller: u8, port: u8) -> Option<USBDevice> {
     let c = crate::legacy::controller_by_id(controller)?;
     let slot_id = c.slot_for_port(port)?;
     let (port, speed) = c.device_info(slot_id)?;
+    Some(USBDevice::new_legacy(c, slot_id, port, speed))
+}
+
+/// The device addressed in `slot` of controller `controller` (unified id
+/// space).
+pub(crate) fn in_slot(
+    controller: u8,
+    slot_id: u8,
+    port: u8,
+    speed: PortSpeed,
+) -> Option<USBDevice> {
+    if let Some(c) = xhci::controller_by_id(controller) {
+        return Some(USBDevice::new(c, slot_id, port, speed));
+    }
+    let c = crate::legacy::controller_by_id(controller)?;
     Some(USBDevice::new_legacy(c, slot_id, port, speed))
 }
 

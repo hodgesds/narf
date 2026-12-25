@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
-    bus_name, hid_interface_offsets, hid_name, hid_phys, is_only_hid, leds_off, max_input_report,
-    name_of, parse_interface, phys_of, with_id_byte, BOOT_KEYBOARD,
+    hid_interface_offsets, hid_name, hid_phys, leds_off, max_input_report, parse_interface,
+    slot_name, with_id_byte, BOOT_KEYBOARD,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -58,9 +58,6 @@ fn smoke_raw_interface_walk() -> TestResult {
     }
     if (kbd.subclass, kbd.protocol, fido.protocol) != (1, 1, 0) {
         return TestResult::Fail("the boot keyboard's interface says so");
-    }
-    if is_only_hid(&cfg) {
-        return TestResult::Fail("the CCID interface is for another driver");
     }
     if kbd.in_ep.kind != EndpointKind::InterruptIn || kbd.in_ep.max_packet != 8 {
         return TestResult::Fail("keyboard interrupt IN must be ep 1, 8 bytes");
@@ -191,23 +188,20 @@ kernel_test_in!("drivers/usb/hid/raw", smoke_raw_usbhid_identity);
 /// Devices of EHCI, OHCI and UHCI controllers have the identity they would
 /// have on an xHCI one.
 fn smoke_raw_usbhid_identity_on_every_controller() -> TestResult {
-    let ids = (0x046d, 0xc31c);
-    if name_of(Some("Logitech"), Some("USB Keyboard"), ids) != "Logitech USB Keyboard"
-        || name_of(None, None, ids) != "HID 046d:c31c"
-    {
-        return TestResult::Fail("the name is manufacturer and product, or the ids");
-    }
-    let controller = bus_name(narf_bus::BusAddr::Pcie(narf_bus::PcieAddr {
+    let controller = slot_name(narf_bus::BusAddr::Pcie(narf_bus::PcieAddr {
         segment: 0,
         bus: 0,
         device: 0x1d,
         function: 7,
     }));
     // Port 3 of a hub on port 1 of the root hub.
-    if phys_of(&controller, "1.3", 0) != "usb-0000:00:1d.7-1.3/input0" {
+    let mut keyboard = device(Some("Logitech"), Some("USB Keyboard"));
+    keyboard.devpath = usbdev::devpath(1, 3);
+    if hid_phys(&controller, &keyboard, 0) != "usb-0000:00:1d.7-1.3/input0" {
         return TestResult::Fail("phys names the controller and the ports from there");
     }
-    if phys_of(&controller, &"1.".repeat(40), 0).len() != 63 {
+    keyboard.devpath = "1.".repeat(40);
+    if hid_phys(&controller, &keyboard, 0).len() != 63 {
         return TestResult::Fail("phys has room for 63 characters");
     }
     TestResult::Pass

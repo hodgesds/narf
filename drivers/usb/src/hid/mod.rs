@@ -88,6 +88,7 @@ pub mod raw;
 mod raw_tests;
 pub mod report_descriptor;
 pub mod rmi_elan;
+pub mod rmi_work;
 pub mod touchpad;
 pub mod wacom;
 pub mod wacom_features;
@@ -385,6 +386,11 @@ impl BootKeyboard {
         raw[0] = report.modifiers;
         raw[2..].copy_from_slice(&report.keys);
         keyboard::process_boot_report(&mut self.input, &raw)
+    }
+
+    /// The LED output report to send, if the LEDs changed.
+    pub(crate) fn leds_due(&mut self) -> Option<u8> {
+        self.input.leds_due().map(keyboard::LedState::as_byte)
     }
 
     /// Reset the diff baseline — the next report is treated as if
@@ -858,6 +864,34 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
         }
     });
     total
+}
+
+/// `hid_output_report` for the LEDs of the boot keyboards: SET_REPORT with output
+/// report 0, for each whose evdev node has other LEDs than it was told of.
+pub(crate) async fn sync_leds(xhci_dev: &Xhci) {
+    let due: Vec<(u8, u8, u8)> = KEYBOARDS
+        .of(xhci_dev.id())
+        .lock()
+        .iter_mut()
+        .filter_map(|kbd| Some((kbd.slot_id, kbd.interface_num, kbd.leds_due()?)))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    // `usb_autopm_get_interface_async`: its port may have been suspended.
+    resume_suspended_hub_ports(xhci_dev).await;
+    for (slot, interface, leds) in due {
+        let _ = xhci_dev
+            .control_out(
+                slot,
+                keyboard::RT_HOST_TO_DEV_CLASS_IFACE,
+                keyboard::HID_REQ_SET_REPORT,
+                keyboard::HID_REPORT_TYPE_OUTPUT << 8,
+                u16::from(interface),
+                &[leds],
+            )
+            .await;
+    }
 }
 
 /// Run `pump` on every binding of one controller's `registry` without

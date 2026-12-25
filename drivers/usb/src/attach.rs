@@ -1037,6 +1037,9 @@ pub async fn try_attach_via_hub(
 /// `hdev->maxchild` of the hub in `slot_id` of `controller`: the port count
 /// its hub descriptor gave, `None` when that slot is not a bound hub.
 pub(crate) fn hub_num_ports(controller: u8, slot_id: u8) -> Option<u8> {
+    if let Some(c) = crate::legacy::controller_by_id(controller) {
+        return c.hub_descriptor(slot_id).map(|hub| hub.num_ports);
+    }
     HUBS.of(controller)
         .lock()
         .iter()
@@ -1057,7 +1060,7 @@ pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     let controller = xhci_dev.id();
     // 1. Class bindings.
     unbind_classes(controller, slot_id);
-    hid::raw::detach(controller, slot_id);
+    hid::raw::detach(controller, slot_id).await;
 
     // 2. Hub subtree, then the hub's own registry entry.
     unbind_hub_subtree(xhci_dev, slot_id).await;
@@ -1700,7 +1703,7 @@ pub(crate) async fn unbind_interface_forced(
         Some(Owner::Driver("usbhid")) if hid::raw::binds_interface(controller, dev.slot, iface) => {
             resume_for_change(xhci_dev, dev).await;
             let dcis = interface_dcis(xhci_dev, dev, &[iface]);
-            hid::raw::unbind_interface(controller, dev.slot, iface);
+            hid::raw::unbind_interface(controller, dev.slot, iface).await;
             let _ = drop_endpoints(xhci_dev, dev, &dcis).await;
         }
         Some(Owner::Driver("hub")) => {
@@ -1755,7 +1758,7 @@ pub(crate) async fn probe_interface(xhci_dev: &Xhci, dev: &Arc<crate::usbdev::Us
         .into_iter()
         .find(|&o| config.get(o + 2) == Some(&iface))
     {
-        let _ = hid::raw::bind_interface(xhci_dev, dev, &config, offset).await;
+        let _ = hid::raw::bind_interface(dev, &config, offset).await;
     }
     // LINUX-GAP: another interface is bound, so a whole-device class
     // binder cannot probe this one.
@@ -1906,7 +1909,7 @@ async fn settle_outcome(
             }
         }
         crate::usb_sysfs::publish_interfaces(&usb);
-        hid::raw::bind_unclaimed(xhci_dev, &usb).await;
+        hid::raw::bind_unclaimed(&usb).await;
         return outcome;
     }
     if let Some(value) = choose_configuration(&usb) {
@@ -1926,7 +1929,7 @@ async fn settle_outcome(
             crate::usb_sysfs::publish_interfaces(&usb);
         }
     }
-    if hid::raw::bind_unclaimed(xhci_dev, &usb).await > 0 {
+    if hid::raw::bind_unclaimed(&usb).await > 0 {
         return AttachOutcome::RawHid;
     }
     // LINUX-GAP: a keyboard whose report descriptor cannot be used still

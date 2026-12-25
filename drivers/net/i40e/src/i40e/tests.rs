@@ -1136,6 +1136,12 @@ fn smoke_i40e_new_aq_opcodes() -> TestResult {
     if AqOpcode::AddMacvlan as u16 != 0x0250 {
         return TestResult::Fail("add_macvlan opcode wrong");
     }
+    if AqOpcode::RemoveMacvlan as u16 != 0x0251 {
+        return TestResult::Fail("remove_macvlan opcode wrong");
+    }
+    if AqOpcode::SetVsiPromiscuousModes as u16 != 0x0254 {
+        return TestResult::Fail("set_vsi_promiscuous_modes opcode wrong");
+    }
     if AqOpcode::SetLinkRestartAn as u16 != 0x0605 {
         return TestResult::Fail("set_link_restart_an opcode wrong");
     }

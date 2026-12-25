@@ -798,6 +798,12 @@ pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
     dev.release(ifnum, &Owner::File(id));
 }
 
+/// Whether `dev` is on an xHCI, where usbhid programs the endpoints it binds
+/// and leaves its transfer to whoever drops them.
+fn on_xhci(dev: &UsbDev) -> bool {
+    crate::xhci::controller_by_id(dev.controller).is_some()
+}
+
 impl UsbfsFile {
     /// Open `target`. `pipe` is built from the controller for a device.
     fn open(
@@ -812,8 +818,8 @@ impl UsbfsFile {
         let pipe: Option<Arc<dyn Pipe>> = match &target {
             Target::RootHub(_) => None,
             Target::Device(d) => {
-                let c = crate::xhci::controller_by_id(d.controller).ok_or(FsError::NoDevice)?;
-                let dev = crate::device::USBDevice::new(c, d.slot, d.root_port, d.speed);
+                let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed)
+                    .ok_or(FsError::NoDevice)?;
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
@@ -1281,11 +1287,15 @@ fn root_hub_control(hub: &RootHub, setup: [u8; 8], data: &mut [u8]) -> Result<us
                 (3, index @ 1..=3) => {
                     let text = match index {
                         // The controller's PCI name, as the sysfs `serial`.
-                        1 => crate::xhci::controller_by_id(hub.controller)
-                            .map(|c| crate::hid::raw::pci_slot_name(&c))
+                        1 => crate::usb_sysfs::bus_addr_of(hub.controller)
+                            .map(crate::hid::raw::slot_name)
                             .unwrap_or_default(),
-                        2 => String::from("xHCI Host Controller"),
-                        _ => alloc::format!("Linux {} xhci-hcd", crate::usb_sysfs::KERNEL_RELEASE),
+                        2 => String::from(crate::usb_sysfs::hcd_of(hub.controller).product),
+                        _ => alloc::format!(
+                            "Linux {} {}",
+                            crate::usb_sysfs::KERNEL_RELEASE,
+                            crate::usb_sysfs::hcd_of(hub.controller).name
+                        ),
                     };
                     let mut out = alloc::vec![0u8, 3];
                     for unit in text.encode_utf16() {
@@ -2086,13 +2096,16 @@ impl Shared {
                 let Target::Device(dev) = &self.target else {
                     return Err(EBUSY);
                 };
-                if !crate::hid::raw::unbind_interface(dev.controller, dev.slot, ifnum) {
+                if !crate::hid::raw::unbind_interface(dev.controller, dev.slot, ifnum).await {
                     // LINUX-GAP: device-wide kernel bindings cannot be
                     // released per interface.
                     return Err(EBUSY);
                 }
-                // Discard the armed interrupt TRB the binding left behind.
-                if let (Some(pipe), Some(config)) = (self.pipe.as_deref(), dev.active_config()) {
+                // Discard the armed interrupt TRB the binding left behind. An
+                // EHCI, OHCI or UHCI has none, and its endpoints keep their
+                // data toggles.
+                let pipe = self.pipe.as_deref().filter(|_| on_xhci(dev));
+                if let (Some(pipe), Some(config)) = (pipe, dev.active_config()) {
                     if let Some(alt) = desc::find_alt(config, ifnum, dev.alt_setting(ifnum)) {
                         let eps: Vec<u8> = alt
                             .endpoints
@@ -2170,10 +2183,7 @@ impl Shared {
         let Target::Device(dev) = &self.target else {
             return false;
         };
-        let (Some(c), Some(config)) = (
-            crate::xhci::controller_by_id(dev.controller),
-            dev.active_config(),
-        ) else {
+        let Some(config) = dev.active_config() else {
             return false;
         };
         let Some(offset) = crate::hid::raw::hid_interface_offsets(config)
@@ -2183,7 +2193,7 @@ impl Shared {
             return false;
         };
         // The binding programs its own endpoints.
-        if let Some(pipe) = self.pipe.as_deref() {
+        if let Some(pipe) = self.pipe.as_deref().filter(|_| on_xhci(dev)) {
             if let Some(alt) = desc::find_alt(config, iface, 0) {
                 let eps: Vec<u8> = alt
                     .endpoints
@@ -2196,7 +2206,7 @@ impl Shared {
                 }
             }
         }
-        crate::hid::raw::bind_interface(&c, dev, config, offset)
+        crate::hid::raw::bind_interface(dev, config, offset)
             .await
             .is_ok()
     }

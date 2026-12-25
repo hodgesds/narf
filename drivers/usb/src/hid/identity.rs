@@ -166,9 +166,9 @@ pub(crate) async fn fetch_product_string(xhci: &Xhci, slot_id: u8, index: u8) ->
     decode_usb_string_descriptor(&buf[..n])
 }
 
-/// [`fetch_product_string`] of a device on any host controller, without the
-/// quirks of single devices.
-pub(crate) async fn fetch_string(usb: &crate::device::USBDevice, index: u8) -> Option<String> {
+/// [`fetch_product_string`] of a device behind any host controller
+/// (`usb_string_sub`).
+pub(crate) async fn device_string(usb: &crate::device::USBDevice, index: u8) -> Option<String> {
     if index == 0 {
         return None;
     }
@@ -181,11 +181,15 @@ pub(crate) async fn fetch_string(usb: &crate::device::USBDevice, index: u8) -> O
         _ => 0x0409,
     };
     let value = 0x0300 | u16::from(index);
+    let quirks = crate::usb_quirks::of((usb.controller_id(), usb.slot_id(), usb.generation()));
     let mut buf = [0u8; 255];
-    let mut n = usb
-        .control_in(0x80, USB_REQ_GET_DESCRIPTOR, value, langid, &mut buf)
-        .await
-        .unwrap_or(0);
+    let mut n = 0;
+    if quirks & crate::usb_quirks::flags::STRING_FETCH_255 == 0 {
+        n = usb
+            .control_in(0x80, USB_REQ_GET_DESCRIPTOR, value, langid, &mut buf)
+            .await
+            .unwrap_or(0);
+    }
     if n < 2 {
         // Some want to be asked for the length first.
         let _ = usb
@@ -200,6 +204,9 @@ pub(crate) async fn fetch_string(usb: &crate::device::USBDevice, index: u8) -> O
             .ok()?;
     }
     let n = n.min(usize::from(buf[0])) & !1;
+    if n < 2 {
+        return None;
+    }
     buf[0] = n as u8;
     decode_usb_string_descriptor(&buf[..n])
 }

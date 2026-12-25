@@ -7,7 +7,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_bpf_isa::Insn;
 use narf_bpf_verifier::kfunc::Context;
@@ -60,6 +60,9 @@ pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 
 /// Linux `BPF_PROG_TYPE_CGROUP_DEVICE`.
 pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+
+/// Linux `BPF_PROG_TYPE_TRACEPOINT`.
+pub const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
 
 const SKB_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::skb_packet"),
@@ -192,6 +195,8 @@ pub enum LoadError {
     NoRegistry,
     /// Empty program, or more than [`MAX_INSNS`] slots.
     BadSize(usize),
+    /// The memory cgroup of the task that loads is at its limit. `ENOMEM`.
+    NoMemory,
     /// The verifier rejected it.
     Rejected(VerifyError),
     /// The program needs more stack than the current provider offers.
@@ -314,6 +319,8 @@ pub struct BpfProg {
     /// packet (`bpf_helper_changes_pkt_data`), which a sockmap stream
     /// parser may not (`sock_map_prog_attach_check`).
     sk_changes_pkt_data: bool,
+    /// [`Self::max_ctx_offset`].
+    max_ctx_offset: u32,
     /// Whether the program calls `bpf_xdp_adjust_head`/`_tail`.
     ///
     /// Set at load from the verifier's resolved kfunc-call sites. When true the
@@ -390,6 +397,9 @@ pub struct BpfProg {
     /// concurrent syscalls. Object identity, not the fd used for the binding,
     /// makes repeated binds idempotent.
     bound_maps: IrqSafeSpinLock<Vec<Arc<crate::map::BpfMap>>>,
+    /// The program's memory, charged to the cgroup of the task that loaded it
+    /// until the program goes, whoever drops it.
+    _charge: crate::map::KernelCharge,
 }
 
 /// Owned copy of one typed-probe schema used during verification and dispatch.
@@ -725,12 +735,24 @@ impl BpfProg {
         }
         let sk_msg = metadata.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_MSG);
         let sk_skb = metadata.linux_prog_type == Some(crate::sockmap::BPF_PROG_TYPE_SK_SKB);
+        let tracepoint = metadata.linux_prog_type == Some(BPF_PROG_TYPE_TRACEPOINT);
+        if tracepoint && req.context != Context::Atomic {
+            return Err(LoadError::Rejected(VerifyError::NotImplemented(
+                "a tracepoint program cannot sleep",
+            )));
+        }
         if (sk_msg || sk_skb) && (req.context != Context::Atomic || struct_ops.is_some()) {
             return Err(LoadError::SockmapContext);
         }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
+        // `bpf_prog_alloc`: GFP_KERNEL_ACCOUNT, in whole pages.
+        let footprint = core::mem::size_of::<Self>() + core::mem::size_of_val(&req.insns[..]);
+        let charge = crate::map::KernelCharge::current(
+            (footprint as u64).next_multiple_of(narf_memory::frame::PAGE_SIZE),
+        )
+        .ok_or(LoadError::NoMemory)?;
         let registry = crate::kfunc::registry().ok_or(LoadError::NoRegistry)?;
         reject_unrunnable(&req.insns)?;
         let tag = calculate_tag(&req.insns);
@@ -821,6 +843,8 @@ impl BpfProg {
                 &crate::sockmap::SK_MSG_CTX
             } else if sk_skb {
                 &crate::sockmap::SK_SKB_CTX
+            } else if tracepoint {
+                &TRACEPOINT_CTX
             } else {
                 &CTX_SCALARS
             },
@@ -847,6 +871,7 @@ impl BpfProg {
         // which is a kfunc call.
         let mut uses_xdp_adjust = false;
         let mut sk_changes_pkt_data = false;
+        let mut max_ctx_offset = 0;
         let stack_bytes = match narf_bpf_verifier::verify(&prog) {
             Ok(v) => {
                 if v.max_stack_bytes > MAX_STACK_BYTES {
@@ -910,6 +935,23 @@ impl BpfProg {
                     return Err(LoadError::SockmapContext);
                 }
                 sk_changes_pkt_data = calls(crate::sockmap::changes_pkt_data);
+                // bpf_tracing_func_proto has no helper for a packet: "program
+                // of this type cannot use helper".
+                if tracepoint {
+                    let mut calls = v.kfunc_calls.iter();
+                    if let Some(call) = calls.find(|c| crate::kfuncs::is_xdp_only(c.id)) {
+                        return Err(LoadError::Rejected(VerifyError::UnknownKfunc {
+                            at: call.insn_index,
+                            id: call.id,
+                        }));
+                    }
+                }
+                // tp_prog_is_valid_access: "if (off < sizeof(void *) ...)
+                // return false;".
+                if tracepoint && !v.ctx_reads.is_empty() && v.ctx_reads.start < 8 {
+                    return Err(LoadError::Rejected(VerifyError::OutOfBounds { at: 0 }));
+                }
+                max_ctx_offset = v.ctx_reads.end;
                 subprogs = v.subprogs;
                 typed_load_sites = v.typed_load_sites;
                 v.max_stack_bytes.max(1)
@@ -933,6 +975,11 @@ impl BpfProg {
                 // verifier's resolved call sites, which this path has none of.
                 if sk_msg || sk_skb {
                     return Err(LoadError::SockmapContext);
+                }
+                if tracepoint {
+                    return Err(LoadError::Rejected(VerifyError::NotImplemented(
+                        "tracepoint programs require complete verification",
+                    )));
                 }
                 if struct_ops.is_some() {
                     return Err(LoadError::Rejected(VerifyError::NotImplemented(
@@ -960,6 +1007,7 @@ impl BpfProg {
             context: req.context,
             struct_ops,
             sk_changes_pkt_data,
+            max_ctx_offset,
             uses_xdp_adjust,
             typed_probe,
             typed_load_sites,
@@ -972,6 +1020,7 @@ impl BpfProg {
             map_indices: req.map_indices,
             _load_references: req.load_references,
             bound_maps: IrqSafeSpinLock::new(Vec::new()),
+            _charge: charge,
             runs: AtomicU64::new(0),
             stats_runs: AtomicU64::new(0),
             run_time_ns: AtomicU64::new(0),
@@ -1334,6 +1383,7 @@ impl BpfProg {
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_CGROUP_DEVICE)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_TRACEPOINT)
             || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
@@ -1366,6 +1416,41 @@ impl BpfProg {
         if !self.is_sockmap_prog() || self.context != Context::Atomic {
             return None;
         }
+        self.run_wide(ctx, ctx_len, region)
+    }
+
+    /// Run a `BPF_PROG_TYPE_TRACEPOINT` program on a tracepoint's `record`, of
+    /// which it can load the first words (`trace_call_bpf`). For any context but
+    /// an NMI; `None` as for [`Self::run_atomic`].
+    pub fn run_tracepoint(&self, record: &[u8]) -> Option<Outcome> {
+        if self.linux_prog_type != Some(BPF_PROG_TYPE_TRACEPOINT) || self.context != Context::Atomic
+        {
+            return None;
+        }
+        let mut ctx = [0u64; MAX_HOOK_CTX_WORDS];
+        for (to, from) in ctx.iter_mut().zip(record.chunks(8)) {
+            let mut word = [0u8; 8];
+            word[..from.len()].copy_from_slice(from);
+            *to = u64::from_ne_bytes(word);
+        }
+        self.run_wide(ctx, MAX_HOOK_CTX_WORDS, &mut [])
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// The end of what the program loads from its context
+    /// (`prog->aux->max_ctx_offset`).
+    #[must_use]
+    pub const fn max_ctx_offset(&self) -> usize {
+        self.max_ctx_offset as usize
+    }
+
+    /// Run with up to [`MAX_HOOK_CTX_WORDS`] words of context.
+    fn run_wide(
+        &self,
+        ctx: [u64; MAX_HOOK_CTX_WORDS],
+        ctx_len: usize,
+        region: &mut [u8],
+    ) -> Option<(Outcome, [u64; MAX_HOOK_CTX_WORDS])> {
         let ctx_len = ctx_len.min(MAX_HOOK_CTX_WORDS);
         let mut ctx = ctx;
         for w in ctx.iter_mut().skip(ctx_len) {
@@ -1819,6 +1904,7 @@ impl BpfProg {
         if self.typed_probe.is_some()
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
             || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_TRACEPOINT)
             || self.is_sockmap_prog()
             || self.struct_ops.is_some()
         {
@@ -2396,8 +2482,25 @@ impl BpfProg {
     }
 }
 
+/// What [`set_unload_hook`] installed, or 0.
+static UNLOAD_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Have `hook` called with every program whose last reference goes, before the
+/// program does (`perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_UNLOAD, 0)` in
+/// `__bpf_prog_put`). It runs wherever that reference is dropped.
+pub fn set_unload_hook(hook: fn(&BpfProg)) {
+    UNLOAD_HOOK.store(hook as usize, Ordering::Release);
+}
+
 impl Drop for BpfProg {
     fn drop(&mut self) {
+        let hook = UNLOAD_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: only `set_unload_hook` writes this word, from a function
+            // of this type.
+            let hook: fn(&BpfProg) = unsafe { core::mem::transmute(hook) };
+            hook(self);
+        }
         // Prune the id entry. The registry holds a `Weak`, so a lookup racing
         // this teardown already fails rather than resurrecting anything — this
         // is about the table not growing by one slot per program for the whole
@@ -2448,6 +2551,19 @@ impl narf_net::raw_sock::SkFilterProg for BpfProg {
         self.run_socket_filter(skb).unwrap_or(0)
     }
 }
+
+/// The context of a `BPF_PROG_TYPE_TRACEPOINT` program: the start of the
+/// record, whose fields have 1, 2, 4 or 8 bytes. No tracepoint has a longer
+/// fixed part.
+static TRACEPOINT_CTX: [narf_bpf_verifier::ArgDesc; MAX_HOOK_CTX_WORDS] =
+    [narf_bpf_verifier::ArgDesc {
+        kind: narf_bpf_verifier::TypeKind::Scalar {
+            bits: 64,
+            signed: false,
+        },
+        domain: narf_bpf_verifier::ValidityDomain::Static,
+        flags: narf_bpf_verifier::ArgFlags::PACKED_CTX,
+    }; MAX_HOOK_CTX_WORDS];
 
 /// The four scalar fields of the probe context tuple.
 static CTX_SCALARS: [narf_bpf_verifier::ArgDesc; MAX_CTX_WORDS] =
