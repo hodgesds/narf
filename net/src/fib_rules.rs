@@ -179,12 +179,12 @@ pub(crate) struct RuleFlow<'a> {
 /// first rule that asks for it.
 #[derive(Default)]
 struct Names {
-    iif: OnceCell<u128>,
-    oif: OnceCell<u128>,
+    iif: OnceCell<[u8; 16]>,
+    oif: OnceCell<[u8; 16]>,
 }
 
 /// Whether `rule` names the device `key` of namespace `net_ns_id`, or any.
-fn names_device(rule: &str, known: &OnceCell<u128>, net_ns_id: u64, key: &str) -> bool {
+fn names_device(rule: &str, known: &OnceCell<[u8; 16]>, net_ns_id: u64, key: &str) -> bool {
     use crate::iface::meta_of;
     use crate::nft_expr::ifname;
     rule.is_empty() || ifname(rule) == *known.get_or_init(|| meta_of(net_ns_id, key).1)

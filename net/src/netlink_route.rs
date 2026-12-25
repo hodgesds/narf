@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 // ── netlink message header (struct nlmsghdr) ────────────────────────────
@@ -692,15 +693,16 @@ fn build_newaddr_v6(
 /// RTA_MULTIPATH.
 fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u32) -> Vec<u8> {
     let route = &alias.route;
-    let mut body = Vec::new();
-    body.push(AF_INET); // rtm_family
-    body.push(route.dst.prefix_len); // rtm_dst_len
-    body.push(0); // rtm_src_len
-    body.push(alias.tos); // rtm_tos
-    body.push(table_byte(route.table)); // rtm_table
-    body.push(route.protocol); // rtm_protocol, as installed
-    body.push(route.scope as u8); // rtm_scope
-    body.push(alias.kind); // rtm_type
+    let mut body = vec![
+        AF_INET,                 // rtm_family
+        route.dst.prefix_len,    // rtm_dst_len
+        0,                       // rtm_src_len
+        alias.tos,               // rtm_tos
+        table_byte(route.table), // rtm_table
+        route.protocol,          // rtm_protocol, as installed
+        route.scope as u8,       // rtm_scope
+        alias.kind,              // rtm_type
+    ];
 
     // `fib_nexthop_info`: rtm_flags. Those of several next hops are with them.
     const RTNH_F_DEAD: u32 = 1;
