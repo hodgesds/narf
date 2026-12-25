@@ -46,6 +46,7 @@ use super::{
 use super::stats::{self, RTM_GETSTATS};
 use crate::iface::walk::{base_seq, Counted};
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
+use crate::prefix_trie as trie;
 
 pub use crate::netlink_dump::ExtAck;
 
@@ -663,15 +664,27 @@ struct Dump<'a> {
 }
 
 /// `cb->args`: where the next pass goes on. Each table uses what it needs.
-#[derive(Default)]
 struct Place {
     devices: devices::Place,
+    routes: trie::Place,
     /// Of a device's messages, or of a list: how many are done, or the number of
     /// the last one, and the last one itself.
     index: usize,
     last: Option<[u8; 16]>,
     /// The first part of a listing with two is done.
     begun: bool,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self {
+            devices: devices::Place::default(),
+            routes: trie::Place::start_of(0),
+            index: 0,
+            last: None,
+            begun: false,
+        }
+    }
 }
 
 impl Dump<'_> {
@@ -1436,45 +1449,37 @@ fn legacy_rtm_flags(req: &[u8]) -> u32 {
     }
 }
 
-/// The IPv4 routes NARF exposes, including the synthetic loopback route.
-fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::FibAlias> {
-    let mut routes = crate::route::alias_list_in(net_ns_id);
+/// The route to 127.0.0.0/8 of a namespace whose table has none: links and
+/// addresses always show `lo`, also during early boot before net init installs the
+/// canonical entry. Only the local-table entry counts: a 127/8 route on lo in
+/// another table does not stand in for it.
+fn missing_loopback_route(net_ns_id: u64) -> Option<crate::route::FibAlias> {
     // A namespace's own `lo` gets its local routes from `fib_add_ifaddr`:
     // `local 127.0.0.0/8` only once 127.0.0.1/8 is configured and the
     // device is up.
     if let Some(lo) = crate::iface::namespace_loopback(net_ns_id) {
         if !lo.up || !lo.ipv4.contains(&([127, 0, 0, 1], 8)) {
-            return routes;
+            return None;
         }
     }
-    // Link/address dumps always expose loopback. Mirror that invariant in
-    // route dumps even during early boot before net init installs the
-    // canonical loopback FIB entry.
-    // Only the local-table entry counts: a 127/8 route on lo in another
-    // table does not stand in for it.
-    if !routes.iter().map(|a| &a.route).any(|r| {
-        r.iface == "lo"
-            && r.table == crate::route::TABLE_LOCAL
-            && r.dst.addr.0 == [127, 0, 0, 0]
-            && r.dst.prefix_len == 8
-    }) {
-        let route = crate::route::Route {
-            net_ns_id,
-            dst: crate::route::Ipv4Net {
-                addr: crate::ipv4::Ipv4Addr([127, 0, 0, 0]),
-                prefix_len: 8,
-            },
-            gateway: None,
-            iface: alloc::string::String::from("lo"),
-            src_hint: Some(crate::ipv4::Ipv4Addr([127, 0, 0, 1])),
-            metric: 0,
-            scope: crate::route::Scope::Host,
-            table: crate::route::TABLE_LOCAL,
-            protocol: crate::route::RTPROT_KERNEL,
-        };
-        routes.push(route.into());
+    if crate::route::has_loopback_in(net_ns_id) {
+        return None;
     }
-    routes
+    let route = crate::route::Route {
+        net_ns_id,
+        dst: crate::route::Ipv4Net {
+            addr: crate::ipv4::Ipv4Addr([127, 0, 0, 0]),
+            prefix_len: 8,
+        },
+        gateway: None,
+        iface: alloc::string::String::from("lo"),
+        src_hint: Some(crate::ipv4::Ipv4Addr([127, 0, 0, 1])),
+        metric: 0,
+        scope: crate::route::Scope::Host,
+        table: crate::route::TABLE_LOCAL,
+        protocol: crate::route::RTPROT_KERNEL,
+    };
+    Some(route.into())
 }
 
 /// `inet_dump_fib` (net/ipv4/fib_frontend.c).
@@ -1489,7 +1494,6 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     if filter.flags & RTM_F_PREFIX != 0 {
         return Ok(());
     }
-    let routes = ipv4_routes(d.net_ns_id);
     if filter.table_id != 0 {
         // `fib_get_table`: local and main always exist (the local table's
         // creation creates main); other tables exist from their first route
@@ -1508,33 +1512,54 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         return Ok(());
     }
     let flags = filter.entry_flags();
-    let links = enumerate_in(d.net_ns_id).0;
-    let mut messages = Vec::new();
-    for alias in &routes {
-        let route = &alias.route;
-        if filter.table_id != 0 && route.table != filter.table_id {
-            continue;
+    let only = (filter.table_id != 0).then_some(filter.table_id);
+    let mut numbers = Numbers::new(d.net_ns_id);
+    loop {
+        let (routes, more) = crate::route::aliases_from(d.net_ns_id, d.place.routes, only);
+        for (behind, alias) in routes {
+            push_alias(d, &filter, flags, &alias, &mut numbers)?;
+            d.place.routes = behind;
         }
-        let link = links.iter().find(|link| link.name == route.iface);
-        let ifindex = match link {
-            Some(link) => link.ifindex,
-            // It refuses its packets, and has no device.
-            None if route.iface.is_empty() => 0,
-            None => continue,
-        };
-        // `fib_info_nh_uses_dev`: any of its next hops will do.
-        let mut oifs = alias.hops.iter().map(|hop| {
-            let link = links.iter().find(|link| link.name == hop.iface);
-            link.map_or(0, |link| link.ifindex)
-        });
-        if !filter.matches(route.protocol, alias.kind, ifindex)
-            && !oifs.any(|oif| filter.matches(route.protocol, alias.kind, oif))
-        {
-            continue;
+        d.reader.cond_resched();
+        match more {
+            Some(more) => d.place.routes = more,
+            None => break,
         }
-        messages.push(build_newroute(alias, ifindex, d.seq, 0));
     }
-    d.push_rest(messages.into_iter(), flags)
+    if only.is_none_or(|only| only == crate::route::TABLE_LOCAL) {
+        if let Some(alias) = missing_loopback_route(d.net_ns_id) {
+            push_alias(d, &filter, flags, &alias, &mut numbers)?;
+        }
+    }
+    Ok(())
+}
+
+/// `fn_trie_dump_leaf` for one route, if `filter` lets it pass.
+fn push_alias(
+    d: &mut Dump<'_>,
+    filter: &FibDumpFilter,
+    flags: u16,
+    alias: &crate::route::FibAlias,
+    numbers: &mut Numbers,
+) -> Result<(), i32> {
+    let route = &alias.route;
+    let ifindex = match numbers.of(&route.iface) {
+        Some(ifindex) => ifindex,
+        // It refuses its packets, and has no device.
+        None if route.iface.is_empty() => 0,
+        None => return Ok(()),
+    };
+    // `fib_info_nh_uses_dev`: any of its next hops will do.
+    let mut oifs = alias
+        .hops
+        .iter()
+        .map(|hop| numbers.of(&hop.iface).unwrap_or(0));
+    if !filter.matches(route.protocol, alias.kind, ifindex)
+        && !oifs.any(|oif| filter.matches(route.protocol, alias.kind, oif))
+    {
+        return Ok(());
+    }
+    d.push(build_newroute(alias, ifindex, d.seq, 0), flags)
 }
 
 /// `inet6_dump_fib` (net/ipv6/ip6_fib.c).
@@ -1563,76 +1588,100 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         return Ok(());
     }
     let flags = filter.entry_flags();
-    let links = enumerate_in(d.net_ns_id).0;
-    let mut messages = Vec::new();
-    let ifindex_of = |route: &crate::ipv6::route::Route| {
-        let link = links.iter().find(|link| link.name == route.iface)?;
-        Some(link.ifindex)
-    };
-    let link_of = |route: &crate::ipv6::route::Route, kind: u8| {
-        ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, kind, *ifindex))
-    };
-    if filter.dump_routes {
-        for group in crate::ipv6::route::list_groups_in(d.net_ns_id) {
-            if !shown(group.table) {
+    let only = (filter.table_id != 0).then_some(filter.table_id);
+    let mut numbers = Numbers::new(d.net_ns_id);
+    while filter.dump_routes && !d.place.begun {
+        let (groups, more) = crate::ipv6::route::groups_from(d.net_ns_id, d.place.routes, only);
+        for (behind, group) in groups {
+            // The parts of one with many next hops, but for those that went out.
+            let parts = group_messages(d.seq, &filter, &group, &mut numbers);
+            d.push_rest(parts.into_iter(), flags)?;
+            d.place.index = 0;
+            d.place.routes = behind;
+        }
+        match more {
+            Some(more) => d.place.routes = more,
+            None => d.place.begun = true,
+        }
+        d.reader.cond_resched();
+    }
+    while filter.dump_exceptions {
+        let last = d.place.last;
+        let Some((last, exceptions)) = crate::ipv6::route::exceptions_from(d.net_ns_id, last)
+        else {
+            break;
+        };
+        let mut messages = Vec::new();
+        for (table, route, mtu) in exceptions.iter().filter(|(table, ..)| shown(*table)) {
+            let ifindex = numbers
+                .of(&route.iface)
+                .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex));
+            let Some(ifindex) = ifindex else {
                 continue;
-            }
-            // `rt6_dump_route`: a filter that one of several next hops passes
-            // shows the whole route.
-            let passes = group
-                .routes
-                .iter()
-                .any(|sibling| link_of(&sibling.route, group.kind).is_some());
-            let hops: Vec<_> = group
-                .routes
-                .iter()
-                .filter_map(|sibling| {
-                    Some(Hop6 {
-                        route: &sibling.route,
-                        ifindex: ifindex_of(&sibling.route)?,
-                        weight: sibling.weight,
-                        flags: sibling.flags,
-                    })
-                })
-                .collect();
-            if passes {
-                // An attribute holds 64 KiB, and programs read 32 KiB at once:
-                // a route with more next hops is shown in parts.
-                for hops in hops.chunks(1024) {
-                    let node = Node6 {
-                        table: group.table,
-                        kind: group.kind,
-                        rtm_flags: 0,
-                        mtu: None,
-                        hops,
-                        packets: None,
-                    };
-                    messages.push(build_route_v6(&node, d.seq, 0));
-                }
-            }
+            };
+            let exception = Node6 {
+                table: *table,
+                kind: RTN_UNICAST,
+                rtm_flags: RTM_F_CLONED,
+                mtu: *mtu,
+                hops: &[Hop6 {
+                    route,
+                    ifindex,
+                    weight: 1,
+                    flags: 0,
+                }],
+                packets: None,
+            };
+            messages.push(build_route_v6(&exception, d.seq, 0));
         }
+        d.push_rest(messages.into_iter(), flags)?;
+        d.place.index = 0;
+        d.place.last = Some(last);
+        d.reader.cond_resched();
     }
-    if filter.dump_exceptions {
-        for (table, route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
-            if let Some(ifindex) = link_of(&route, RTN_UNICAST).filter(|_| shown(table)) {
-                let exception = Node6 {
-                    table,
-                    kind: RTN_UNICAST,
-                    rtm_flags: RTM_F_CLONED,
-                    mtu,
-                    hops: &[Hop6 {
-                        route: &route,
-                        ifindex,
-                        weight: 1,
-                        flags: 0,
-                    }],
-                    packets: None,
-                };
-                messages.push(build_route_v6(&exception, d.seq, 0));
-            }
-        }
+    Ok(())
+}
+
+/// `rt6_dump_route` for `group`, if `filter` lets it pass: one of several next
+/// hops that does shows the whole route.
+fn group_messages(
+    seq: u32,
+    filter: &FibDumpFilter,
+    group: &crate::ipv6::route::Group,
+    numbers: &mut Numbers,
+) -> Vec<Vec<u8>> {
+    /// The next hops of one message, less than 32 KiB.
+    const HOPS: usize = 1024;
+    let hops: Vec<Hop6<'_>> = group
+        .routes
+        .iter()
+        .filter_map(|sibling| {
+            Some(Hop6 {
+                route: &sibling.route,
+                ifindex: numbers.of(&sibling.route.iface)?,
+                weight: sibling.weight,
+                flags: sibling.flags,
+            })
+        })
+        .collect();
+    let passes = |hop: &Hop6<'_>| filter.matches(hop.route.protocol, group.kind, hop.ifindex);
+    if !hops.iter().any(passes) {
+        return Vec::new();
     }
-    d.push_rest(messages.into_iter(), flags)
+    // An attribute holds 64 KiB, and programs read 32 KiB at once: a route with
+    // more next hops is shown in parts.
+    let part = |hops: &[Hop6<'_>]| {
+        let node = Node6 {
+            table: group.table,
+            kind: group.kind,
+            rtm_flags: 0,
+            mtu: None,
+            hops,
+            packets: None,
+        };
+        build_route_v6(&node, seq, 0)
+    };
+    hops.chunks(HOPS).map(part).collect()
 }
 
 /// `ipmr_rtm_dumproute` / `ip6mr_rtm_dumproute`: the default multicast
