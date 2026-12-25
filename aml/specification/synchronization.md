@@ -151,8 +151,9 @@ on that CPU gets to release. It does not poll them while it holds a Mutex or the
 table-load serial itself: a task polled on top of it that wants the same one
 could not let it go on. The tasks that evaluate AML have their own stack
 wherever they can wait. `Load` and `LoadTable` wait for a running load as long
-as for a Mutex with no timeout, then abort with `ExecutionLimit`. Early boot and IRQ-masked contexts keep bounded
-responsive polling; no executor-reentrant block_on is used.
+as for the interpreter, 30 seconds, then abort with `ExecutionLimit`. Early boot
+and IRQ-masked contexts keep bounded responsive polling; no executor-reentrant
+block_on is used.
 
 ### EC transactions (`oregion::acquire_ec_txn_gate`)
 

@@ -323,22 +323,27 @@ pub(crate) fn begin_method<'a>(
         .is_none()
         .then(narf_lib::percpu::current_cpu);
     let mut attempt = None;
+    // Made with the claim, so that it is given back when the wait fails after
+    // it: the caller may not get the interpreter again.
+    let mut run = None;
     sync::wait_until(u16::MAX, narf_time::Deadline::after_ms(WAIT_MS), || {
         attempt = try_begin(path, owner, current, polled_on);
-        Ok(attempt.is_some())
+        run = attempt.map(|how| MethodRun {
+            path,
+            owner: (how != Attempt::Below).then_some(owner),
+        });
+        Ok(run.is_some())
     })?;
+    let run = run.ok_or(AmlError::ExecutionLimit)?;
     if attempt == Some(Attempt::Below) {
-        return Ok(MethodRun { path, owner: None });
+        return Ok(run);
     }
     // A thread starts at the level of the method it was created for
     // (acpi_ps_parse_aml); a recursive call changes nothing.
     if declared && (attempt == Some(Attempt::First) || !nested) {
         sync::set_sync_level(level);
     }
-    Ok(MethodRun {
-        path,
-        owner: Some(owner),
-    })
+    Ok(run)
 }
 
 /// `acpi_ds_auto_serialize_method`: whether the body holds an operator that

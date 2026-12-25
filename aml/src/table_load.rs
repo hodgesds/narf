@@ -91,15 +91,18 @@ pub(crate) fn serialize() -> Result<LoadSerial, AmlError> {
 
 fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError> {
     let owner = execution_owner();
+    // Made with the claim, so that it is given back when the wait fails after
+    // it: the caller may not get the interpreter again.
+    let mut serial = None;
     wait_until(u16::MAX, deadline, || {
         let mut loading = LOADING.lock();
-        let free = loading.is_none();
-        if free {
+        if loading.is_none() {
             *loading = Some(owner);
+            serial = Some(LoadSerial);
         }
-        Ok(free)
+        Ok(serial.is_some())
     })?;
-    Ok(LoadSerial)
+    serial.ok_or(AmlError::ExecutionLimit)
 }
 
 /// Register the install handler and return the tables installed before it,
