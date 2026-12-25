@@ -3251,6 +3251,11 @@ fn open_impl_reserved(
         return;
     }
 
+    // `open_last_lookups` -> `fsnotify_create`.
+    if created {
+        crate::fsnotify::hooks::created(path, false);
+    }
+
     // `do_dentry_open` -> `get_write_access`.
     if opens_w && mnt_len == 0 {
         if let Err(errno) = reservation.get_write_access(&ops, mount_active_at(task, path)) {
@@ -3308,6 +3313,7 @@ fn open_impl_reserved(
     // `truncate(2)`, the size change also clears set-user/group-ID. A
     // backend without a size op (`Unsupported` — synthetic attribute files
     // written with `echo > …`) keeps opening as before.
+    let mut truncated = 0;
     if flags & 0o1000 != 0 && !created {
         match truncate_on_open(
             task,
@@ -3316,8 +3322,7 @@ fn open_impl_reserved(
             mount_active_at(task, path),
             landlock_denied,
         ) {
-            Ok(true) => crate::mqueue::notify_modify_path(path),
-            Ok(false) => {}
+            Ok(done) => truncated = done,
             Err(errno) => {
                 ctx.set_return(errno_ret(errno));
                 return;
@@ -3427,7 +3432,6 @@ fn open_impl_reserved(
         return;
     }
 
-    let is_dir = ops.as_dir().is_some();
     let new_fd = match reservation.install(crate::fd::FdEntry {
         ops,
         offset: 0,
@@ -3440,18 +3444,13 @@ fn open_impl_reserved(
             return;
         }
     };
-    // Inotify: emit IN_CREATE (new file) + IN_OPEN against any matching
-    // watch, then record the normalized pathname in the fd identity table.
-    // All three publications finish before the syscall returns. The path is
-    // looked up there while its walk is still held, so that the file gets its
-    // reference on the mount it was found on.
+    // `fsnotify_open`, and `fsnotify_change` for a file that was truncated, which
+    // comes after that. The path is looked up while its walk is still held, so that
+    // the file gets its reference on the mount it was found on.
     {
         let fd_mount_id = fast_create_mount_id.or_else(|| current_mount_id_at(path));
-        if created {
-            crate::mqueue::notify_create(path, false);
-        }
-        crate::mqueue::notify_open(path, is_dir);
         crate::mqueue::register_fd_path(task, new_fd, path, fd_mount_id);
+        crate::fsnotify::hooks::changed_fd(task, new_fd, truncated);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
@@ -3577,7 +3576,8 @@ fn inode_flags_refuse_open(
 
 /// `handle_truncate` for an `O_TRUNC` open of the file `ops`, which is at `path`
 /// if it has a name, on the superblock `active`, and which [`crate::landlock`]
-/// denied the rights `denied` with. Returns whether the file was truncated.
+/// denied the rights `denied` with. Returns what to tell of the truncation, if the
+/// file was truncated.
 /// Errors are POSITIVE errnos.
 #[inline(never)]
 fn truncate_on_open(
@@ -3586,10 +3586,10 @@ fn truncate_on_open(
     path: Option<&str>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     denied: u32,
-) -> Result<bool, i64> {
+) -> Result<u32, i64> {
     let stat = ops.stat();
     if stat.mode.file_type != narf_filesystem::FileType::File {
-        return Ok(false);
+        return Ok(0);
     }
     let _writer = crate::fd::get_write_access(ops, active.as_deref())?;
     // `security_file_truncate`.
@@ -3597,10 +3597,11 @@ fn truncate_on_open(
         return Err(EACCES);
     }
     swapfile_check(ops.as_ref())?;
-    file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
+    let changed_mode = file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
+    let truncated = truncate_event(changed_mode);
     // An empty file is truncated like any other, with nothing to cut off.
     if stat.size == 0 {
-        return Ok(true);
+        return Ok(truncated);
     }
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
@@ -3611,10 +3612,21 @@ fn truncate_on_open(
         Some(Ok(())) => {
             let sb_flags = active.as_ref().map_or(0, |sb| sb.sb_flags());
             XattrTarget::File(ops.clone()).sync_if_asked(sb_flags)?;
-            Ok(true)
+            Ok(truncated)
         }
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(0),
         Some(Err(error)) => Err(copy_fs_errno(error)),
+    }
+}
+
+/// `fsnotify_change` for a truncation, which may have taken the set-user-ID bit
+/// away as well.
+fn truncate_event(changed_mode: bool) -> u32 {
+    use crate::fsnotify::bits;
+    if changed_mode {
+        bits::MODIFY | bits::ATTRIB
+    } else {
+        bits::MODIFY
     }
 }
 
@@ -3658,6 +3670,7 @@ fn open_again(
         write: opens_w,
         exec: false,
     };
+    let mut truncated = 0;
     // An `O_PATH` open has no `security_file_open`.
     if !opath {
         if opens_w {
@@ -3671,8 +3684,7 @@ fn open_again(
                 if flags & 0o1000 != 0 {
                     let active = source.mount_reference();
                     match truncate_on_open(task, &ops, None, active, denied) {
-                        Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
-                        Ok(false) => {}
+                        Ok(done) => truncated = done,
                         Err(errno) => {
                             ctx.set_return(errno_ret(errno));
                             return;
@@ -3701,6 +3713,7 @@ fn open_again(
     match new_fd {
         Some(fd) => {
             crate::mqueue::register_fd_reopened(task, fd, &source);
+            crate::fsnotify::hooks::changed_fd(task, fd, truncated);
             ctx.set_return(SyscallReturn::ok(fd as u64));
         }
         None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
@@ -3869,7 +3882,8 @@ fn open_fifo(
 
     // The file is open on `_path` from here on, whether or not this open
     // goes on to wait for a peer.
-    crate::mqueue::register_fd_path(task, new_fd, _path, current_mount_id_at(_path));
+    let path = alloc::string::String::from(_path);
+    crate::mqueue::register_fd_path_owned(task, new_fd, path, current_mount_id_at(_path));
 
     // Opening either direction changes the FIFO peer condition. Blocking
     // openers use the normal deduplicated I/O-waker registry below; publish
@@ -3883,10 +3897,16 @@ fn open_fifo(
         || (can_read && shared.writer_count() > 0)
         || (can_write && shared.reader_count() > 0);
     if peer_ready {
+        crate::fsnotify::hooks::opened(task, new_fd);
         ctx.set_return(SyscallReturn::ok(new_fd as u64));
         return;
     }
 
+    // `fsnotify_open` comes after `fifo_open`, so nobody is told of an open that
+    // a signal ends, nor of the close of it.
+    if let Some(file) = fd::lookup(task, new_fd) {
+        file.description.set_unnotified(true);
+    }
     // Blocking open with no peer yet: stash the fd and park until the peer
     // opens (or the ~1ms wheel backstop re-checks). The handle stays installed
     // so its open count is visible to the peer across the park.
@@ -3929,6 +3949,10 @@ fn resume_fifo_open(ctx: &mut dyn TrapContext, fd: u32) {
                     .store(0, core::sync::atomic::Ordering::Release);
             }
         }
+        if let Some(file) = fd::lookup(task, fd) {
+            file.description.set_unnotified(false);
+        }
+        crate::fsnotify::hooks::opened(task, fd);
         ctx.set_return(SyscallReturn::ok(fd as u64));
         return;
     }
@@ -4111,106 +4135,7 @@ fn fifo_park_or_finish(ctx: &mut dyn TrapContext, fd: u32) {
 
 // ── Read — arg0=fd, arg1=buf, arg2=len ─────────────────────────────
 
-/// Drain fanotify events and copy their metadata transactionally with respect
-/// to object-fd publication. Linux removes the event even when copy_to_user
-/// faults, but reserves and installs the embedded fd only after all event data
-/// copied successfully; an EFAULT must not leak a reachable descriptor.
-fn fanotify_read_to_user(
-    task: u64,
-    gid: u64,
-    max: usize,
-    copy: impl FnOnce(&[u8]) -> Result<(), u64>,
-) -> Result<usize, u64> {
-    let cap = max / crate::mqueue::FAN_EVENT_METADATA_LEN;
-    if cap == 0 {
-        return Ok(0);
-    }
-    let events = crate::mqueue::fanotify_drain(gid, cap);
-    let mut resolved = alloc::vec::Vec::with_capacity(events.len());
-    let mut fd_count = 0usize;
-    for event in events {
-        // `create_fd` opens the marked object itself as the reader
-        // (`dentry_open`), who may not be allowed to: the event then comes
-        // without a descriptor, as it does in a group that reports none.
-        let object = event.object.as_ref().and_then(|object| object.open());
-        let opened = object.and_then(|(ops, superblock)| {
-            let denied = fanotify_landlock(task, &event.path, &*ops).ok()?;
-            Some((ops, superblock, denied))
-        });
-        fd_count += usize::from(opened.is_some());
-        resolved.push((opened, event.mask, event.pid));
-    }
-    // Reserving the batch is `get_unused_fd_flags` repeated: if the task's
-    // RLIMIT_NOFILE cannot cover every object in this drain, the read fails
-    // -EMFILE and the queue keeps its events, rather than delivering metadata
-    // that names descriptors which were never installed.
-    let Some(reserved) = fd::with_table_alloc(task, |table| table.reserve_fds(fd_count)).flatten()
-    else {
-        return Err(EMFILE as u64);
-    };
-    if reserved.len() != fd_count {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(EFAULT as u64);
-    }
-    let mut reserved_iter = reserved.iter().copied();
-    let mut installs = alloc::vec::Vec::with_capacity(fd_count);
-    let mut mounts = alloc::vec::Vec::with_capacity(fd_count);
-    let mut staging =
-        alloc::vec::Vec::with_capacity(resolved.len() * crate::mqueue::FAN_EVENT_METADATA_LEN);
-    for (opened, mask, pid) in resolved {
-        let fd = match opened {
-            Some((ops, superblock, denied)) => {
-                let fd = reserved_iter
-                    .next()
-                    .expect("one reservation per resolved fanotify object");
-                mounts.push((fd, superblock));
-                installs.push((fd, ops, denied));
-                fd as i32
-            }
-            None => -1,
-        };
-        let meta = crate::mqueue::build_fan_metadata(mask, fd, pid);
-        staging.extend_from_slice(&meta);
-    }
-    if let Err(errno) = copy(&staging) {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(errno);
-    }
-    let installed = fd::with_table(task, |table| {
-        let entries = installs
-            .into_iter()
-            .map(|(fd, ops, denied)| {
-                let entry = fd::FdEntry {
-                    ops,
-                    offset: 0,
-                    flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
-                };
-                (fd, entry, denied)
-            })
-            .collect();
-        let installed = table.install_reserved_batch(entries);
-        if installed {
-            for (fd, superblock) in mounts {
-                if let Some(description) = table.description(fd) {
-                    description.hold_mount(Some(superblock));
-                }
-            }
-        }
-        installed
-    });
-    if installed != Some(true) {
-        let _ = fd::with_table(task, |table| table.release_reserved(&reserved));
-        return Err(EFAULT as u64);
-    }
-    // LINUX-GAP: these descriptors do not say which file they are
-    // (`file->f_path`). With a name they would make events of their own, which
-    // `FMODE_NONOTIFY` prevents in Linux, so Landlock lets nobody open one again.
-    // Everyone else is asked for the inode's own permissions (`may_reopen`).
-    Ok(staging.len())
-}
-
-/// Require every page in a fanotify metadata destination to belong to the
+/// Require every page that a fanotify event is copied to to belong to the
 /// active user address space before entering the guarded copy. x86 keeps a
 /// supervisor-only low-memory identity map live while user CR3 is active;
 /// STAC disables SMAP, so a shape-valid low pointer with no user VMA could
@@ -4249,25 +4174,6 @@ fn validate_fanotify_copy_range(ptr: u64, len: usize) -> Result<(), u64> {
         return Ok(());
     }
     Err(EFAULT as u64)
-}
-
-/// `security_file_open` for an object that `task` is to read by an event's
-/// descriptor: which optional rights the open file does not get.
-fn fanotify_landlock(
-    task: u64,
-    abs: &str,
-    ops: &dyn narf_filesystem::FileOps,
-) -> Result<u32, i64> {
-    let open = crate::landlock::OpenFor {
-        read: true,
-        ..Default::default()
-    };
-    let dir = ops.as_dir();
-    let found = match dir.as_deref() {
-        Some(dir) => crate::landlock::Found::Dir(dir),
-        None => crate::landlock::Found::File(ops),
-    };
-    crate::landlock::file_open(task, abs, found, open)
 }
 
 // ── Dup family + fcntl ─────────────────────────────────────────────
@@ -4724,6 +4630,7 @@ fn mknod_create(
             if dirsync_parent(path, parent).is_err() {
                 return errno_ret(EIO);
             }
+            crate::fsnotify::hooks::created(path, false);
             SyscallReturn::ok(0)
         }
         // The filesystem has no such nodes: `vfs_mknod`'s EPERM without a
@@ -4837,7 +4744,7 @@ pub(crate) fn create_unix_socket_node(
             Ok(file) => {
                 // `IS_DIRSYNC(dir)`, best-effort.
                 let _ = dirsync_parent(path_ref, &*parent);
-                crate::mqueue::notify_create(path_ref, false);
+                crate::fsnotify::hooks::created(path_ref, false);
                 let inode = file.inode_key();
                 made = superblock.filter(|_| inode.ino != 0).map(|superblock| {
                     let key = unix_inode_key(&superblock, inode);
@@ -6442,7 +6349,7 @@ fn link_impl(
         )));
         match outcome {
             Some(Ok(())) => {
-                crate::mqueue::notify_create(&new_path, false);
+                crate::fsnotify::hooks::linked(&new_path);
                 ctx.set_return(SyscallReturn::ok(0));
             }
             Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
@@ -6477,7 +6384,7 @@ fn link_impl(
     ));
     match outcome {
         Some(Ok(())) => {
-            crate::mqueue::notify_create(&new_path, false);
+            crate::fsnotify::hooks::linked(&new_path);
             ctx.set_return(SyscallReturn::ok(0));
         }
         // link(2) errno map: missing source → ENOENT, existing dest →
@@ -6667,7 +6574,7 @@ fn link_fd_node_impl(
             if dirsync_parent(new_path, &*dir).is_err() {
                 return -EIO;
             }
-            crate::mqueue::notify_create(new_path, false);
+            crate::fsnotify::hooks::linked(new_path);
             0
         }
         // `fs/namei.c::vfs_link`, and `may_create_dentry` before it.
@@ -7022,6 +6929,11 @@ impl CopyFdEndpoint {
         self.status_flags & crate::fd::O_APPEND != 0
     }
 
+    /// `fsnotify_modify`: something was written.
+    fn modified(&self) {
+        crate::fsnotify::hooks::modified(&self.description, &*self.ops);
+    }
+
     fn is_pipe(&self) -> bool {
         self.ops.stat().mode.file_type == narf_filesystem::FileType::Fifo
     }
@@ -7347,7 +7259,7 @@ fn write_tty(
     let (done, end) = write_tty_locked(ctx, target, lock, nonblocking, count, copy);
     lock.unlock();
     if done != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     (done, end)
 }
@@ -7497,7 +7409,7 @@ fn copy_fd_to_tty(
         Err(Some(error)) if total == 0 => Some(Err(CopyFdError::Fs(error))),
         _ => {
             if total != 0 {
-                crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+                output.modified();
             }
             Some(Ok(total))
         }
@@ -7991,7 +7903,7 @@ fn copy_fd_to_fd(
     }
 
     if total != 0 {
-        crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+        output.modified();
     }
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
@@ -10014,33 +9926,47 @@ fn drop_file_caps(
 /// `fs/inode.c::file_remove_privs`, and what `do_truncate` asks of
 /// `notify_change` for the same reason: a regular file whose contents change
 /// loses its capabilities, and its set-user-ID and set-group-ID bits
-/// ([`kill_suidgid`]). `path` is where the file is, if it has a name.
+/// ([`kill_suidgid`]). `path` is where the file is, if it has a name. Whether its
+/// mode changed.
 #[inline(never)]
 fn file_remove_privs(
     file: &dyn narf_filesystem::FileOps,
     path: Option<&str>,
     task: u64,
-) -> Result<(), narf_filesystem::FsError> {
+) -> Result<bool, narf_filesystem::FsError> {
     let mode = file.stat().mode;
     // "!S_ISREG(inode->i_mode)" — only regular files carry these as
     // privilege, and only they are stripped.
     if mode.file_type != narf_filesystem::FileType::File {
-        return Ok(());
+        return Ok(false);
     }
     drop_file_caps(file, path)?;
     kill_suidgid(file, mode.perms, task)
 }
 
-/// [`file_remove_privs`] for a write through `endpoint`.
+/// [`file_remove_privs`] for a write through `endpoint`, whose `notify_change` is
+/// told of apart from the write.
 #[inline(never)]
 fn endpoint_remove_privs(
     endpoint: &CopyFdEndpoint,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
+    if endpoint_drop_privs(endpoint, task)? {
+        let attrib = crate::fsnotify::bits::ATTRIB;
+        crate::fsnotify::hooks::changed_file(&endpoint.description, &*endpoint.ops, attrib);
+    }
+    Ok(())
+}
+
+/// [`file_remove_privs`] for the file of `endpoint`.
+fn endpoint_drop_privs(
+    endpoint: &CopyFdEndpoint,
+    task: u64,
+) -> Result<bool, narf_filesystem::FsError> {
     let file = endpoint.ops.as_ref();
     let mode = file.stat().mode;
     if mode.file_type != narf_filesystem::FileType::File {
-        return Ok(());
+        return Ok(false);
     }
     endpoint.description.without_file_caps(file, || {
         let name = endpoint.description.name();
@@ -10082,17 +10008,18 @@ fn kill_suidgid(
     file: &dyn narf_filesystem::FileOps,
     mode: u16,
     task: u64,
-) -> Result<(), narf_filesystem::FsError> {
+) -> Result<bool, narf_filesystem::FsError> {
     let kill = droppable_suidgid(file, mode, task);
     // A CAP_FSETID holder keeps the bits — that is the capability's entire
     // definition.
     if kill == 0 || task_capable(task, CAP_FSETID) {
-        return Ok(());
+        return Ok(false);
     }
     match poll_blocking(file.set_perms(mode & !kill)) {
         // A filesystem that cannot change a mode shows one that no write
         // could take away.
-        Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+        Some(Ok(())) => Ok(true),
+        Some(Err(narf_filesystem::FsError::Unsupported)) => Ok(false),
         Some(Err(error)) => Err(error),
         None => Err(narf_filesystem::FsError::Interrupted),
     }
@@ -12124,7 +12051,7 @@ pub(crate) fn do_utimes(
             })
             .flatten();
             match file {
-                Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
+                Some(file) => utimes_fd(ctx, task, file, times),
                 None => ctx.set_return(errno_ret(EBADF)),
             }
             return;
@@ -12179,7 +12106,6 @@ pub(crate) fn do_utimes(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let mut is_dir = false;
     if let Some(target) = target.as_ref() {
         // A pipe or a socket, which a `/proc` link led to: see `utimes_fd`.
         let modelled = open_file_at(&path).is_none_or(|(file, _)| has_modelled_owner(&*file));
@@ -12193,13 +12119,8 @@ pub(crate) fn do_utimes(
             ctx.set_return(errno_ret(errno));
             return;
         }
-        is_dir = match target {
-            XattrTarget::File(file) => file.as_dir().is_some(),
-            XattrTarget::Dir(_) => true,
-        };
     }
-    // inotify: a successful timestamp change is IN_ATTRIB on the path.
-    crate::mqueue::notify_attrib(&path, is_dir);
+    crate::fsnotify::hooks::changed(&path, utimes_event(atime.is_some(), mtime.is_some()));
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -12215,11 +12136,22 @@ fn has_modelled_owner(ops: &dyn narf_filesystem::FileOps) -> bool {
         )
 }
 
+/// `fsnotify_change` for a change of the times: of both it is `utimes(2)`, and of
+/// one what else changes that.
+fn utimes_event(atime: bool, mtime: bool) -> u32 {
+    use crate::fsnotify::bits;
+    match (atime, mtime) {
+        (true, true) => bits::ATTRIB,
+        (true, false) => bits::ACCESS,
+        (false, true) => bits::MODIFY,
+        (false, false) => 0,
+    }
+}
+
 /// `vfs_utimes` on the file behind a descriptor.
 fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
-    fd: u32,
     (ops, description): (
         alloc::sync::Arc<dyn narf_filesystem::FileOps>,
         alloc::sync::Arc<fd::OpenFileDescription>,
@@ -12249,8 +12181,8 @@ fn utimes_fd(
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // inotify: a timestamp change is IN_ATTRIB on the fd's file.
-    crate::mqueue::notify_attrib_fd(task, fd, &*ops);
+    let event = utimes_event(atime.is_some(), mtime.is_some());
+    crate::fsnotify::hooks::changed_file(&description, &*ops, event);
     ctx.set_return(SyscallReturn::ok(0));
 }
 
@@ -14467,7 +14399,7 @@ fn transfer_iovecs_at(
     }
 
     if is_write && total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     Ok((start, total))
 }

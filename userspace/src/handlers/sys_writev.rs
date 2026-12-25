@@ -407,7 +407,7 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

@@ -288,6 +288,7 @@ pub mod nr {
     pub const PERF_EVENT_OPEN: u32 = 336;
     pub const RECVMMSG: u32 = 337;
     pub const FANOTIFY_INIT: u32 = 338;
+    pub const FANOTIFY_MARK: u32 = 339;
     pub const PRLIMIT64: u32 = 340;
     pub const NAME_TO_HANDLE_AT: u32 = 341;
     pub const OPEN_BY_HANDLE_AT: u32 = 342;
@@ -823,7 +824,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         FSTATFS64 => super::misc::statfs(ctx, true, true),
         SYSINFO => super::misc::sysinfo(ctx),
         TRUNCATE | FTRUNCATE | TRUNCATE64 | FTRUNCATE64 | FALLOCATE | FADVISE64 | FADVISE64_64
-        | READAHEAD | SYNC_FILE_RANGE => super::misc::split_offsets(ctx, nr),
+        | READAHEAD | SYNC_FILE_RANGE | FANOTIFY_MARK => super::misc::split_offsets(ctx, nr),
         PREADV => super::misc::preadv(ctx, Syscall::Preadv, false),
         PWRITEV => super::misc::preadv(ctx, Syscall::Pwritev, false),
         PREADV2 => super::misc::preadv(ctx, Syscall::Preadv2, true),

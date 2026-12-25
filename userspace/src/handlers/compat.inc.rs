@@ -3577,7 +3577,6 @@ pub(crate) fn user_path_lookup(
 /// The namespace that following `raw` ends at, a link of `/proc/<pid>/ns`: as no
 /// name leads to it, [`user_path_lookup`] does not find it.
 #[cfg(feature = "container")]
-#[allow(dead_code)] // for a later part
 pub(crate) fn namespace_at(
     task: u64,
     dirfd: i64,
@@ -4191,7 +4190,6 @@ struct DirFdFile {
 }
 
 /// The directory `dir` as an open file of it.
-#[allow(dead_code)] // for a later part
 pub(crate) fn directory_file(
     dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
 ) -> alloc::sync::Arc<dyn narf_filesystem::FileOps> {
@@ -21310,34 +21308,34 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         table.install_raw(
             Syscall::InotifyInit1,
             "inotify_init1",
-            RawFnHandler(crate::mqueue::sys_inotify_init1),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_init1),
         );
         table.install_raw(
             Syscall::InotifyInit,
             "inotify_init",
-            RawFnHandler(crate::mqueue::sys_inotify_init_no_flags),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_init_no_flags),
         );
         table.install_raw(
             Syscall::InotifyAddWatch,
             "inotify_add_watch",
-            RawFnHandler(crate::mqueue::sys_inotify_add_watch),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_add_watch),
         );
         table.install_raw(
             Syscall::InotifyRmWatch,
             "inotify_rm_watch",
-            RawFnHandler(crate::mqueue::sys_inotify_rm_watch),
+            RawFnHandler(crate::fsnotify::inotify::sys_inotify_rm_watch),
         );
         // Batch 23: fanotify — events delivered through the same fs_notify
         // dispatch as inotify, each carrying an open fd to the object.
         table.install_raw(
             Syscall::FanotifyInit,
             "fanotify_init",
-            RawFnHandler(crate::mqueue::sys_fanotify_init),
+            RawFnHandler(crate::fsnotify::fanotify::syscalls::sys_fanotify_init),
         );
         table.install_raw(
             Syscall::FanotifyMark,
             "fanotify_mark",
-            RawFnHandler(crate::mqueue::sys_fanotify_mark),
+            RawFnHandler(crate::fsnotify::fanotify::syscalls::sys_fanotify_mark),
         );
         // Batch 24: Landlock — path-based access control, enforced at open.
         table.install_raw(

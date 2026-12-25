@@ -507,15 +507,14 @@ static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLoc
 /// A file that the kernel changed the contents of.
 #[derive(Debug)]
 pub struct ModifiedFile<'a> {
-    /// Where it is in some mount namespace. The same path leads elsewhere in
-    /// another one, so it goes with what is there.
-    pub path: &'a str,
-    /// The filesystem it is on ([`FsInstance::backing_identity`]).
-    pub superblock: usize,
+    /// The filesystem it is on ([`FsInstance::inode_identity`]).
+    pub inodes: usize,
     /// The inode number of the directory it is in.
     pub dir: u64,
     /// Its own inode number.
     pub ino: u64,
+    /// Its name in that directory.
+    pub name: &'a str,
 }
 
 /// What [`set_modify_notifier`] takes.
@@ -8737,13 +8736,6 @@ impl MountView {
         Some((Arc::clone(&self.root), below.trim_start_matches('/')))
     }
 
-    /// [`FsInstance::backing_identity`] of the filesystem it is a mount of.
-    /// `None` once that is shut down.
-    pub fn superblock_id(&self) -> Option<usize> {
-        let active = self.superblock.upgrade()?;
-        active.filesystem().map(|fs| fs.backing_identity())
-    }
-
     /// An active reference on the filesystem it is a mount of. `None` once that is
     /// shut down.
     pub fn superblock(&self) -> Option<Arc<SuperActive>> {
@@ -9405,35 +9397,6 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
         .filter_map(|ns| ns.upgrade())
         .collect();
     private.iter().find_map(|ns| ns.store().flags_of(id))
-}
-
-/// Every mount, in any mount namespace, of a filesystem called `name`, with its
-/// path. The copies of one that other namespaces have at the same path count
-/// once.
-#[cfg(feature = "cgroup")]
-pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
-    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
-    let mut collect = |registry: &VfsRegistry| {
-        for mount in registry.inner.lock().iter() {
-            if mount.fs.name() == name
-                && !found
-                    .iter()
-                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
-            {
-                found.push((mount.path.clone(), mount.fs.clone()));
-            }
-        }
-    };
-    collect(&REGISTRY);
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
-        .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    for ns in private {
-        collect(ns.store());
-    }
-    found
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.

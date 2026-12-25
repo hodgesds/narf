@@ -131,7 +131,7 @@ pub(super) fn write_at(
     }
 
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.modified();
     }
     Ok(total)
 }

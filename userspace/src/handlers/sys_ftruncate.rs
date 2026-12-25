@@ -84,10 +84,13 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     }
     // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_KILL_PRIV`
     // alongside the size change, for the same reason a write does.
-    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
-        ctx.set_return(errno_ret(copy_fs_errno(error)));
-        return;
-    }
+    let changed_mode = match endpoint_drop_privs(&endpoint, task) {
+        Ok(changed_mode) => changed_mode,
+        Err(error) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            return;
+        }
+    };
 
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
@@ -100,8 +103,9 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     };
     match outcome {
         Some(Ok(())) => {
-            // inotify: truncate changes file content → IN_MODIFY.
-            crate::mqueue::notify_modify_fd(task, fd, &*endpoint.ops);
+            // `notify_change` -> `fsnotify_change`.
+            let event = truncate_event(changed_mode);
+            crate::fsnotify::hooks::changed_file(&endpoint.description, &*endpoint.ops, event);
             let sb_flags = endpoint.description.sb_flags();
             let synced = XattrTarget::File(endpoint.ops).sync_if_asked(sb_flags);
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));

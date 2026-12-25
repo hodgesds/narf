@@ -367,6 +367,7 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         cursor = next;
     }
 
+    crate::fsnotify::hooks::accessed(&description, &*ops);
     if written != 0 {
         description.set_offset(cursor);
         ctx.set_return(SyscallReturn::ok(written as u64));

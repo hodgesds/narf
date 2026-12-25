@@ -2060,11 +2060,10 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
-of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
-`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
-inode numbers of the directory and the file) and queues the event for watches at
-that path that are on that filesystem and inode.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
+boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
+the inode numbers of the directory and the file, and the file's name) once for all
+mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within

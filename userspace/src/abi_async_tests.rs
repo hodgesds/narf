@@ -2094,7 +2094,7 @@ struct Event {
 }
 
 /// Decode the queued records in `buf[..n]` into events. Mirrors the
-/// serialization in `mqueue::serialize_event`: 16-byte header
+/// serialization in `fsnotify::inotify`: 16-byte header
 /// (wd,mask,cookie,len) followed by `len` NUL-padded name bytes.
 fn decode_events(buf: &[u8], n: usize) -> alloc::vec::Vec<Event> {
     let mut out = alloc::vec::Vec::new();
@@ -2155,7 +2155,7 @@ fn read_events(ifd: u64) -> alloc::vec::Vec<Event> {
 fn smoke_abi_async_inotify_fire_create() -> TestResult {
     with_memfs("/ino", "ino", &[], || {
         let (ifd, wd) = watch(b"/ino\0", IN_CREATE)?;
-        // open(O_CREAT) a new child → the notify_create hook fires.
+        // open(O_CREAT) a new child.
         let path = b"/ino/newf\0";
         if call_open(path.as_ptr() as u64, O_CREAT | O_WRONLY).is_none() {
             return Err("create open failed");
@@ -2210,8 +2210,7 @@ kernel_test_in!(
 );
 
 /// Watch identity follows the resolved filesystem node, not the spelling the
-/// caller used.  A chrooted task names `/`, while mutation notifiers name that
-/// same directory by its host-view path.
+/// caller used: a chrooted task names `/` what others have another path for.
 fn smoke_abi_async_inotify_chroot_resolved_identity() -> TestResult {
     with_memfs("/ino-root", "ino-root", &[], || {
         if !crate::handlers::install_root_dir(FAKE_TASK, "/ino-root") {
@@ -2243,7 +2242,7 @@ kernel_test_in!(
 fn smoke_abi_async_inotify_fire_modify() -> TestResult {
     with_memfs("/ino", "ino", &[("f", b"....")], || {
         let (ifd, wd) = watch(b"/ino/f\0", IN_MODIFY)?;
-        // Open the file for writing and write → notify_modify_fd fires.
+        // Open the file for writing and write.
         let path = b"/ino/f\0";
         let fd = match call_open(path.as_ptr() as u64, O_WRONLY) {
             Some(fd) if fd >= 0 => fd as u64,
@@ -2262,11 +2261,10 @@ fn smoke_abi_async_inotify_fire_modify() -> TestResult {
 }
 kernel_test_in!("syscall_abi/async", smoke_abi_async_inotify_fire_modify);
 
-/// The watched-path filter (Linux `fsnotify()`'s no-mark early return) is
-/// exact across every watch lifecycle edge, and the write hook that now uses
-/// the written description still delivers. A watch makes its object and its
-/// children pass; `inotify_rm_watch` and the instance's last close make them
-/// fail again; a write to an unwatched sibling queues nothing.
+/// What an object has to be watched for (`i_fsnotify_mask`) is exact across every
+/// watch lifecycle edge. A watch on a directory asks for its children as well;
+/// `inotify_rm_watch` and the instance's last close take that back; a write to an
+/// unwatched sibling queues nothing.
 #[cfg(feature = "kernel-test")]
 fn smoke_abi_fsnotify_filter_follows_watch_lifetime() -> TestResult {
     with_memfs(
@@ -2274,9 +2272,15 @@ fn smoke_abi_fsnotify_filter_follows_watch_lifetime() -> TestResult {
         "inofast",
         &[("a", b"...."), ("b", b"....")],
         || {
-            use crate::mqueue::__test_event_maybe_watched as watched;
+            use crate::fsnotify::{bits, hooks, mark, object::Object};
+            let mask = |path: &str| {
+                let inode = hooks::inode_at(path);
+                inode.map_or(0, |inode| mark::mask_of(&Object::Inode(inode)))
+            };
+            let watched =
+                |path: &str| mask(path) != 0 || mask("/inofast") & bits::EVENT_ON_CHILD != 0;
             if watched("/inofast/a") || watched("/inofast/b") {
-                return Err("unwatched files passed the watched-path filter");
+                return Err("files that nobody watches have a mask");
             }
             let (ifd, wd) = watch(b"/inofast/a\0", IN_MODIFY)?;
             if !watched("/inofast/a") || watched("/inofast/b") {
@@ -2347,10 +2351,8 @@ kernel_test_in!(
     smoke_abi_fsnotify_filter_follows_watch_lifetime
 );
 
-/// Dispatch finds an instance's watches through its path index, so the index
-/// must answer exactly what a scan of every watch did. One write reaches a
-/// file watch and its directory's watch in the same instance, in descriptor
-/// order, the directory's naming the child. A removed watch stops receiving;
+/// One write reaches a file watch and its directory's watch in the same instance,
+/// in descriptor order, the directory's naming the child. A removed watch stops receiving;
 /// the path re-added gets a fresh descriptor that does receive, and adding it
 /// once more returns that descriptor. A rename reaches both watches the same
 /// way, the directory's with IN_MOVED_FROM and the file's with IN_MOVE_SELF.
@@ -2442,7 +2444,7 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
         // A filesystem-only test may have installed its observation callback
         // earlier in the shared kernel-test image. Restore the production
         // userspace bridge so this test covers actual inotify delivery.
-        narf_filesystem::set_modify_notifier(crate::mqueue::notify_modify_inode);
+        narf_filesystem::set_modify_notifier(crate::notify_modify_inode);
 
         narf_filesystem::cgroupfs::task_exited(PID);
         let _ = call_rmdir(dir.as_ptr() as u64);
@@ -2739,8 +2741,7 @@ fn smoke_abi_async_inotify_fire_attrib() -> TestResult {
         const AT_FDCWD: u64 = 0xffff_ffff_ffff_ff9c;
         let (ifd, wd) = watch(b"/ino/f\0", IN_ATTRIB)?;
         let path = b"/ino/f\0";
-        // fchmodat(AT_FDCWD, path, 0o600, 0) routes to sys_fchmodat, whose
-        // success branch fires notify_attrib on the file.
+        // fchmodat(AT_FDCWD, path, 0o600, 0) routes to sys_fchmodat.
         if call(
             Syscall::Fchmodat.raw(),
             a3(AT_FDCWD, path.as_ptr() as u64, 0o600, 0),
@@ -2964,14 +2965,12 @@ fn fan_mark_open(group: u64, dirfd: u64, path: Option<&[u8]>) -> Option<i64> {
     )
 }
 
-/// Read one FAN_OPEN event of `group`; its descriptor.
+/// Read one FAN_OPEN event of `group`; its descriptor. What reports file ids has
+/// one after the metadata.
 fn fan_event_fd(group: u64) -> Result<i32, &'static str> {
-    let mut event = [0u8; 24];
-    if call(
-        Syscall::Read.raw(),
-        a2(group, event.as_mut_ptr() as u64, event.len() as u64),
-    ) != Some(24)
-    {
+    let mut event = [0u8; 64];
+    let args = a2(group, event.as_mut_ptr() as u64, event.len() as u64);
+    if call(Syscall::Read.raw(), args).is_none_or(|read| read < 24) {
         return Err("a queued fanotify event was not read");
     }
     if u64::from_ne_bytes(event[8..16].try_into().unwrap()) != FAN_OPEN {
@@ -3089,8 +3088,8 @@ kernel_test_in!(
 );
 
 /// `may_open` is asked again when a file that no path leads to is opened
-/// through its descriptor: here one that a fanotify event handed out. A memfd
-/// is in no directory and stays open to whoever holds it.
+/// through its descriptor: here one that a fanotify event handed out for a file that
+/// was removed. A memfd is in no directory and stays open to whoever holds it.
 fn smoke_abi_async_unnamed_file_reopen_asks_the_inode() -> TestResult {
     let result = with_memfs("/fanr", "fanr", &[("f", b"x")], || {
         let reopen = |fd: u64, flags: u32| {
@@ -3105,6 +3104,9 @@ fn smoke_abi_async_unnamed_file_reopen_asks_the_inode() -> TestResult {
             return Err("fanotify_mark failed");
         }
         let _opened = open_path(path, 0)?;
+        if call_unlink(path.as_ptr() as u64) != Some(0) {
+            return Err("unlink failed");
+        }
         let fd = match fan_event_fd(group)? {
             fd if fd >= 0 => fd as u64,
             _ => return Err("a privileged group's event must carry a descriptor"),
@@ -3345,20 +3347,25 @@ fn smoke_abi_async_inotify_max_queued_events_overflows() -> TestResult {
 
     const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 
-    with_memfs("/inoq", "inoq", &[("f", b"....")], || {
+    with_memfs("/inoq", "inoq", &[("f", b"...."), ("g", b"....")], || {
         let restore = INOTIFY_MAX_QUEUED_EVENTS.load(Ordering::Relaxed);
         INOTIFY_MAX_QUEUED_EVENTS.store(2, Ordering::Relaxed);
 
         let result = (|| {
-            let (ifd, wd) = watch(b"/inoq/f\0", IN_MODIFY)?;
-            let path = b"/inoq/f\0";
-            let fd = match call_open(path.as_ptr() as u64, O_WRONLY) {
-                Some(fd) if fd >= 0 => fd as u64,
-                _ => return Err("open for write failed"),
+            let (ifd, _) = watch(b"/inoq/f\0", IN_MODIFY)?;
+            let other = a2(ifd, c"/inoq/g".as_ptr() as u64, IN_MODIFY);
+            if call(Syscall::InotifyAddWatch.raw(), other).is_none_or(|wd| wd < 1) {
+                return Err("inotify_add_watch failed");
+            }
+            let open = |path: &[u8]| match call_open(path.as_ptr() as u64, O_WRONLY) {
+                Some(fd) if fd >= 0 => Ok(fd as u64),
+                _ => Err("open for write failed"),
             };
-            // Six writes against a ceiling of two.
+            let files = [open(b"/inoq/f\0")?, open(b"/inoq/g\0")?];
+            // Six writes against a ceiling of two, to each file in turn: two in a row
+            // to the same one are a single event.
             let data = *b"XY";
-            for _ in 0..6 {
+            for fd in files.into_iter().cycle().take(6) {
                 if call(Syscall::Write.raw(), a2(fd, data.as_ptr() as u64, 2)) != Some(2) {
                     return Err("write failed");
                 }
@@ -3390,7 +3397,6 @@ fn smoke_abi_async_inotify_max_queued_events_overflows() -> TestResult {
             if !overflow[0].name.is_empty() {
                 return Err("IN_Q_OVERFLOW carried a name");
             }
-            let _ = wd;
             Ok(())
         })();
 

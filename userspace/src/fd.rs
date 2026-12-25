@@ -146,9 +146,9 @@ pub(crate) struct OpenFileDescription {
     /// [`Self::is_unnotified`].
     unnotified: AtomicBool,
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
-    /// program runs from: until the last use of the description is gone. Before
-    /// the superblock, as it holds the inode.
-    write_count: Option<Arc<WriteCount>>,
+    /// program runs from: until the last use of the description is gone. Held for
+    /// its drop, before the superblock, as it holds the inode.
+    _write_count: Option<Arc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -259,14 +259,10 @@ impl Drop for OpenFileDescription {
         // O_WRONLY and O_RDWR but not access mode 3), IN_CLOSE_NOWRITE
         // otherwise, and nothing for O_PATH (FMODE_NONOTIFY).
         let flags = self.status_flags.load(Ordering::Acquire);
-        // The file stops being listed under its name either way; an unlinked
-        // one has no name left for the event to carry.
-        if let Some(name) = names::unbind(self).filter(|name| name.leads_there()) {
-            if flags & O_PATH == 0 {
-                let accmode = flags & O_ACCMODE;
-                let writable = accmode == O_WRONLY || accmode == O_RDWR;
-                crate::mqueue::notify_close(&name, writable);
-            }
+        let accmode = flags & O_ACCMODE;
+        let writable = accmode == O_WRONLY || accmode == O_RDWR;
+        if let Some(name) = names::unbind(self) {
+            crate::fsnotify::hooks::closed(&name, writable, self.is_unnotified());
         }
     }
 }
@@ -458,12 +454,6 @@ impl OpenFileDescription {
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
     pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
-    }
-
-    /// What makes the file count as open for writing, for a mapping of it to hold
-    /// as well (`vma->vm_file`).
-    pub(crate) fn write_count(&self) -> Option<Arc<WriteCount>> {
-        self.write_count.clone()
     }
 
     /// The `s_flags` of the superblock this file was opened through
@@ -1084,7 +1074,7 @@ impl FdTable {
             signal_domain: IrqSafeSpinLock::new(None),
             cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
-            write_count,
+            _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
         })
     }

@@ -199,6 +199,54 @@ pub(super) fn transactional_stream_read(
     None
 }
 
+/// `fanotify_read` of the file `endpoint`, into each of the buffers `parts` (address
+/// and length) in turn. An event's descriptors are installed with it, once the
+/// caller has its metadata, so it is read in one piece. False for another file.
+pub(super) fn read_fanotify(
+    ctx: &mut dyn TrapContext,
+    endpoint: &super::CopyFdEndpoint,
+    parts: &[(u64, usize)],
+) -> bool {
+    use crate::fsnotify::fanotify::read::FanotifyFile;
+    let file = endpoint.ops.as_any();
+    let Some(file) = file.and_then(|file| file.downcast_ref::<FanotifyFile>()) else {
+        return false;
+    };
+    let mut total = 0;
+    for &(ptr, len) in parts {
+        let read = file.read_to(len, |at, bytes| {
+            let to = ptr + at as u64;
+            validate_fanotify_copy_range(to, bytes.len())?;
+            // SAFETY: the range was validated; the guarded copy catches a change of
+            // the protection meanwhile, before any descriptor is installed.
+            unsafe { copy_to_user(to, bytes) }
+        });
+        match read {
+            Ok(read) => {
+                total += read;
+                if read != len {
+                    break;
+                }
+            }
+            Err(_) if total != 0 => break,
+            Err(EAGAIN) if !endpoint.nonblocking() => {
+                if has_interrupting_signal(current_task_id()) {
+                    ctx.set_return(errno_ret(EINTR));
+                } else if !park_blocking_read(ctx, endpoint.ops.as_ref()) {
+                    ctx.set_return(errno_ret(EAGAIN));
+                }
+                return true;
+            }
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return true;
+            }
+        }
+    }
+    ctx.set_return(SyscallReturn::ok(total as u64));
+    true
+}
+
 /// `read(fd, buf, count)` with Linux `vfs_read` ordering and partial progress.
 pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
@@ -426,23 +474,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // fanotify descriptors synthesize metadata and install object fds while
-    // draining their private event queue; preserve that special read surface.
-    let fanotify_group = crate::mqueue::fanotify_active()
-        .then(|| crate::mqueue::fanotify_instance_of(task, fd_num))
-        .flatten();
-    if let Some(group) = fanotify_group {
-        let max = core::cmp::min(count, 64 * 1024);
-        let result = fanotify_read_to_user(task, group, max, |bytes| {
-            validate_fanotify_copy_range(user_ptr, bytes.len())?;
-            // SAFETY: destination was range-validated above; guarded copy
-            // catches a racing protection change before fds are published.
-            unsafe { copy_to_user(user_ptr, bytes) }
-        });
-        match result {
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
-            Err(errno) => ctx.set_return(errno_ret(errno as i64)),
-        }
+    if read_fanotify(ctx, &endpoint, &[(user_ptr, count)]) {
         return;
     }
     if endpoint

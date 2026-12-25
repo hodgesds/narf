@@ -10,10 +10,13 @@
 //! Each function returns at once unless somebody in the system wants such an event
 //! ([`mark::interested`]).
 
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_filesystem::{
-    AccessRequest, FileOps, FileType, HeldInode, InodeHold, MountView, SuperActive,
+    AccessRequest, DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey,
+    MountView, SuperActive,
 };
 
 use super::mark::{self, Lifetime};
@@ -21,7 +24,7 @@ use super::object::{self, Inode, Object};
 use super::{bits, tell, tell_with_parent, Event};
 use crate::fd::names::{self, FileName};
 use crate::fd::{OpenFileDescription, ResolvedFd};
-use crate::handlers::{self, current_task_id};
+use crate::handlers::{self, current_task_id, poll_blocking};
 
 /// What a caller named to have it watched: a `struct path`.
 pub(crate) struct Target {
@@ -378,6 +381,22 @@ fn superblock_gone(superblock: usize) {
 
 // ── A name ──────────────────────────────────────────────────────────
 
+/// What a path leads to, and where that is.
+struct Located {
+    inode: Inode,
+    is_dir: bool,
+    special: bool,
+    /// `None` for the root of a filesystem.
+    entry: Option<Entry>,
+}
+
+/// A name in a directory.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    directory: Inode,
+    name: String,
+}
+
 /// The inode at `path`, itself and not what it links to, for the calling task.
 /// May sleep.
 pub(crate) fn inode_at(path: &str) -> Option<Inode> {
@@ -397,7 +416,319 @@ fn object_at(path: &str, superblock: usize) -> Option<(Inode, FileType)> {
     Some((Inode { superblock, key }, kind))
 }
 
+/// [`inode_at`], and where that is.
+#[inline(never)]
+fn locate(path: &str) -> Option<Located> {
+    let (_, is_root, active) = handlers::mount_reference_at(current_task_id(), path)?;
+    let superblock = active.inode_identity();
+    let (inode, kind) = object_at(path, superblock)?;
+    let entry = if is_root {
+        let bound = handlers::current_fs_arc_at(path).and_then(|fs| names::bound_from(&*fs));
+        bound.map(|(key, name)| Entry {
+            directory: Inode { superblock, key },
+            name,
+        })
+    } else {
+        entry_at(path, superblock)
+    };
+    Some(Located {
+        inode,
+        is_dir: kind == FileType::Dir,
+        special: !matches!(kind, FileType::File | FileType::Dir | FileType::Symlink),
+        entry,
+    })
+}
+
+/// The name at `path`, whatever has it now, on the filesystem with the inodes
+/// `superblock`.
+fn entry_at(path: &str, superblock: usize) -> Option<Entry> {
+    handlers::current_resolve_parent_absolute(path, |_, parent, name| Entry {
+        directory: Inode {
+            superblock,
+            key: object::directory_key(&*parent),
+        },
+        name: String::from(name),
+    })
+}
+
+/// `fsnotify_change`, `fsnotify_xattr`: the inode at `path` was changed.
+#[inline]
+pub(crate) fn changed(path: &str, mask: u32) {
+    if mark::interested(mask) {
+        path_event(path, mask);
+    }
+}
+
+#[inline(never)]
+fn path_event(path: &str, mask: u32) {
+    if let Some((file, opened)) = handlers::open_file_at(path) {
+        // The end of a magic link, which no name leads to.
+        file_event(&opened, &*file, mask, false);
+        return;
+    }
+    let Some(at) = locate(path) else {
+        return;
+    };
+    let is_dir = if at.is_dir { bits::ISDIR } else { 0 };
+    let event = Event {
+        mask: mask | is_dir,
+        inode: Some(at.inode),
+        directory: at.entry.as_ref().map(|entry| entry.directory),
+        name: at.entry.as_ref().map(|entry| entry.name.as_str()),
+        superblock: Some(at.inode.superblock),
+        ..Event::default()
+    };
+    let _ = tell_with_parent(event, at.special);
+}
+
+/// Tell the directory of `entry` that it changed there.
+fn on_entry(entry: &Entry, inode: Option<Inode>, mask: u32, cookie: u32) {
+    if !mark::interested(mask) {
+        return;
+    }
+    let _ = tell(&Event {
+        mask,
+        inode,
+        directory: Some(entry.directory),
+        name: Some(&entry.name),
+        superblock: Some(entry.directory.superblock),
+        cookie,
+        ..Event::default()
+    });
+}
+
+/// `fsnotify_create`, `fsnotify_mkdir`: `path` is new.
+#[inline]
+pub(crate) fn created(path: &str, is_dir: bool) {
+    if mark::interested(bits::CREATE) {
+        new_entry(path, is_dir, false);
+    }
+}
+
+/// `fsnotify_link`: `path` is a new name of an inode that had others.
+#[inline]
+pub(crate) fn linked(path: &str) {
+    if mark::interested(bits::CREATE | bits::ATTRIB) {
+        new_entry(path, false, true);
+    }
+}
+
+#[inline(never)]
+fn new_entry(path: &str, is_dir: bool, linked: bool) {
+    let is_dir = if is_dir { bits::ISDIR } else { 0 };
+    let Some(at) = locate(path) else {
+        // Somebody has renamed or removed it since. That it was made is still to be
+        // told: Linux says so before anybody else can get at the directory.
+        let mount = handlers::mount_reference_at(current_task_id(), path);
+        if let Some(entry) =
+            mount.and_then(|(_, _, active)| entry_at(path, active.inode_identity()))
+        {
+            on_entry(&entry, None, bits::CREATE | is_dir, 0);
+        }
+        return;
+    };
+    if linked {
+        // `fsnotify_link_count`.
+        on_inode(at.inode, bits::ATTRIB);
+    }
+    if let Some(entry) = &at.entry {
+        on_entry(entry, Some(at.inode), bits::CREATE | is_dir, 0);
+    }
+}
+
+// ── Removal and renames ─────────────────────────────────────────────
+
+/// A name that is about to be removed or replaced, and what it leads to.
+pub(crate) struct Victim {
+    entry: Entry,
+    inode: Option<Inode>,
+    is_dir: bool,
+    /// The inode has no other name.
+    is_last: bool,
+}
+
+/// For the name `leaf` of `parent` on `fs`, before it is removed. `None` if nobody
+/// watches anything. May sleep.
+#[inline]
+pub(crate) fn victim(fs: &dyn FsInstance, parent: &dyn DirOps, leaf: &str) -> Option<Victim> {
+    if !mark::interested(u32::MAX) {
+        return None;
+    }
+    Some(find_victim(fs.inode_identity(), parent, leaf))
+}
+
+#[inline(never)]
+fn find_victim(superblock: usize, parent: &dyn DirOps, leaf: &str) -> Victim {
+    let entry = Entry {
+        directory: Inode {
+            superblock,
+            key: object::directory_key(parent),
+        },
+        name: String::from(leaf),
+    };
+    let file = poll_blocking(parent.lookup_async(leaf)).and_then(Result::ok);
+    let kind = file.as_ref().map(|file| file.stat().mode.file_type);
+    let (key, is_dir, is_last) = match file.filter(|_| kind != Some(FileType::Dir)) {
+        Some(file) => {
+            let attrs = file.inode_attrs();
+            let is_last = !attrs.tracked || attrs.nlink <= 1;
+            (Some(object::file_key(&*file)), false, is_last)
+        }
+        None => {
+            let dir = poll_blocking(parent.lookup_dir_async(leaf)).and_then(Result::ok);
+            let key = dir.as_ref().map(|dir| object::directory_key(&**dir));
+            (key, true, true)
+        }
+    };
+    Victim {
+        entry,
+        inode: key.map(|key| Inode { superblock, key }),
+        is_dir,
+        is_last,
+    }
+}
+
+impl Victim {
+    fn dir_bit(&self) -> u32 {
+        if self.is_dir {
+            bits::ISDIR
+        } else {
+            0
+        }
+    }
+
+    /// `vfs_unlink`, `vfs_rmdir`: the name is removed.
+    #[inline(never)]
+    pub(crate) fn removed(self) {
+        if let Some(inode) = self.inode {
+            if !self.is_dir {
+                // `fsnotify_link_count`.
+                on_inode(inode, bits::ATTRIB);
+            }
+            self.released();
+        }
+        // `d_delete_notify`.
+        on_entry(&self.entry, self.inode, bits::DELETE | self.dir_bit(), 0);
+    }
+
+    /// The inode lost this name.
+    fn released(&self) {
+        if let Some(inode) = self.inode.filter(|_| self.is_last) {
+            inode_unused(inode, self.is_dir);
+        }
+    }
+}
+
+/// A rename that is about to be done, or half of an exchange.
+pub(crate) struct Renaming {
+    from: Victim,
+    to: Entry,
+    replaced: Option<Victim>,
+}
+
+/// For the name `leaf` of `parent`, which the host path `path` leads to on the same
+/// mount, that is to become `new_leaf` of `new_parent`. `replaces` says that
+/// something is there, which goes. `None` if nobody watches anything. May sleep.
+#[inline]
+pub(crate) fn renaming(
+    path: &str,
+    (parent, leaf): (&dyn DirOps, &str),
+    (new_parent, new_leaf): (&dyn DirOps, &str),
+    replaces: bool,
+) -> Option<Renaming> {
+    if !mark::interested(u32::MAX) {
+        return None;
+    }
+    find_renaming(path, (parent, leaf), (new_parent, new_leaf), replaces)
+}
+
+#[inline(never)]
+fn find_renaming(
+    path: &str,
+    (parent, leaf): (&dyn DirOps, &str),
+    (new_parent, new_leaf): (&dyn DirOps, &str),
+    replaces: bool,
+) -> Option<Renaming> {
+    let (_, _, active) = handlers::mount_reference_at(current_task_id(), path)?;
+    let superblock = active.inode_identity();
+    let from = find_victim(superblock, parent, leaf);
+    let replaced = replaces.then(|| find_victim(superblock, new_parent, new_leaf));
+    Some(Renaming {
+        from,
+        to: Entry {
+            directory: Inode {
+                superblock,
+                key: object::directory_key(new_parent),
+            },
+            name: String::from(new_leaf),
+        },
+        replaced,
+    })
+}
+
+impl Renaming {
+    /// `fsnotify_move`, after the rename.
+    #[inline(never)]
+    pub(crate) fn done(self) {
+        static COOKIE: AtomicU32 = AtomicU32::new(0);
+        // `fsnotify_get_cookie`: one for both halves, whoever is told of them.
+        let cookie = COOKIE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let inode = self.from.inode;
+        let is_dir = self.from.dir_bit();
+        if mark::interested(bits::RENAME) {
+            let old = &self.from.entry;
+            let _ = tell(&Event {
+                mask: bits::RENAME | is_dir,
+                inode,
+                directory: Some(old.directory),
+                name: Some(&old.name),
+                renamed: Some((self.to.directory, &self.to.name)),
+                superblock: Some(old.directory.superblock),
+                ..Event::default()
+            });
+        }
+        on_entry(&self.from.entry, inode, bits::MOVED_FROM | is_dir, cookie);
+        on_entry(&self.to, inode, bits::MOVED_TO | is_dir, cookie);
+        let replaced = self.replaced.as_ref();
+        if let Some((gone, target)) = replaced.and_then(|gone| Some((gone, gone.inode?))) {
+            // `fsnotify_link_count`.
+            on_inode(target, bits::ATTRIB | gone.dir_bit());
+        }
+        if let Some(inode) = inode {
+            on_inode(inode, bits::MOVE_SELF | is_dir);
+        }
+        // The last reference to the replaced name goes at the end of the call.
+        if let Some(gone) = replaced {
+            gone.released();
+        }
+    }
+}
+
 // ── What the kernel does ────────────────────────────────────────────
+
+/// `kernfs_notify`: the kernel changed a file of its own. Does not sleep.
+pub fn notify_modify_inode(file: &narf_filesystem::ModifiedFile<'_>) {
+    if !mark::interested(bits::MODIFY) {
+        return;
+    }
+    let inode = |ino| Inode {
+        superblock: file.inodes,
+        key: InodeKey {
+            dev: 0,
+            space: 0,
+            ino,
+        },
+    };
+    let event = Event {
+        mask: bits::MODIFY,
+        inode: Some(inode(file.ino)),
+        directory: Some(inode(file.dir)),
+        name: Some(file.name),
+        superblock: Some(file.inodes),
+        ..Event::default()
+    };
+    let _ = tell_with_parent(event, false);
+}
 
 /// `mnt_notify`: these mounts came to a mount namespace, or left it.
 fn mounts_changed(changes: &[narf_filesystem::watch::MountChange]) {

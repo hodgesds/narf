@@ -66,9 +66,8 @@ pub mod errno;
 mod exec_lock;
 pub mod fd;
 mod file_caps;
-#[allow(dead_code)] // some of it is for later parts
 pub(crate) mod file_handle;
-#[allow(dead_code)] // for later parts
+#[allow(dead_code)] // some of it is for later parts
 pub(crate) mod fsnotify;
 mod futex_pi;
 pub mod futex_policy;
@@ -213,6 +212,7 @@ mod abi_fdio_tests;
 mod abi_file_privs_tests;
 mod abi_filemap_tests;
 mod abi_fsnotify_ns_tests;
+mod abi_fsnotify_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
 mod abi_futex_pi_tests;
@@ -325,14 +325,15 @@ mod tests;
 pub use interp::{lookup_interpreter, register_interpreter};
 
 pub use fd::{FdEntry, FdTable, FD_CLOEXEC};
+pub use fsnotify::hooks::notify_modify_inode;
 
 pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
-/// The last user of an address space is gone, or is about to be: its mappings no
-/// longer keep a file open for writing.
+/// The last user of an address space is gone, or is about to be: its mappings keep
+/// no file open any more.
 pub fn release_mapped_file_writers(address_space_id: u64) {
-    mapped_file::release_writers(address_space_id);
+    mapped_file::release_files(address_space_id);
 }
 
 /// Retire file-backed VMA ownership after memory has invalidated the last

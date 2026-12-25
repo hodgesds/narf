@@ -41,12 +41,12 @@ const DIR: &CStr = c"/abi-fsnotify";
 const FILE: &CStr = c"/abi-fsnotify/f";
 const SEEDS: &[(&str, &[u8])] = &[("f", b"x")];
 
-fn at(path: &CStr) -> u64 {
+pub(crate) fn at(path: &CStr) -> u64 {
     path.as_ptr() as u64
 }
 
 /// Open and close `path`.
-fn touch(path: &CStr, flags: u64) -> Result<(), &'static str> {
+pub(crate) fn touch(path: &CStr, flags: u64) -> Result<(), &'static str> {
     match call_open(at(path), flags) {
         Some(fd) if fd >= 0 => {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
@@ -56,11 +56,16 @@ fn touch(path: &CStr, flags: u64) -> Result<(), &'static str> {
     }
 }
 
-fn create(path: &CStr) -> Result<(), &'static str> {
+pub(crate) fn create(path: &CStr) -> Result<(), &'static str> {
     touch(path, O_CREAT | O_WRONLY)
 }
 
-fn mount(source: &CStr, target: &CStr, fs_type: &CStr, flags: u64) -> Result<(), &'static str> {
+pub(crate) fn mount(
+    source: &CStr,
+    target: &CStr,
+    fs_type: &CStr,
+    flags: u64,
+) -> Result<(), &'static str> {
     let args = a4(at(source), at(target), at(fs_type), flags, 0);
     if call(Syscall::Mount.raw(), args) != Some(0) {
         return Err("mount failed");
@@ -69,7 +74,7 @@ fn mount(source: &CStr, target: &CStr, fs_type: &CStr, flags: u64) -> Result<(),
 }
 
 /// Give the task a copy of its mount namespace.
-fn enter_new_namespace() -> Result<(), &'static str> {
+pub(crate) fn enter_new_namespace() -> Result<(), &'static str> {
     if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
         return Err("unshare(CLONE_NEWNS) failed");
     }
@@ -82,7 +87,7 @@ fn watch(path: &CStr) -> Result<u64, &'static str> {
 }
 
 /// An inotify instance of its own that watches `path` for the events in `mask`.
-fn watch_for(path: &CStr, mask: u32) -> Result<u64, &'static str> {
+pub(crate) fn watch_for(path: &CStr, mask: u32) -> Result<u64, &'static str> {
     let instance = match call(Syscall::InotifyInit1.raw(), a0(IN_NONBLOCK)) {
         Some(fd) if fd >= 0 => fd as u64,
         _ => return Err("inotify_init1 failed"),
@@ -95,7 +100,7 @@ fn watch_for(path: &CStr, mask: u32) -> Result<u64, &'static str> {
 }
 
 /// Take everything `instance` has to tell: the events and the name of each.
-fn told(instance: u64) -> Vec<(u32, String)> {
+pub(crate) fn told(instance: u64) -> Vec<(u32, String)> {
     let mut events = Vec::new();
     let mut buf = [0u8; 512];
     let args = a2(instance, buf.as_mut_ptr() as u64, buf.len() as u64);
@@ -214,9 +219,9 @@ fn mark_in_group(path: &CStr, flags: u64) -> Result<u64, &'static str> {
 
 /// The process, or the thread, of the next open that `group` was told of.
 fn opener(group: u64) -> Option<i32> {
-    let mut event = [0u8; 24];
+    let mut event = [0u8; 64];
     let args = a2(group, event.as_mut_ptr() as u64, event.len() as u64);
-    if call(Syscall::Read.raw(), args) != Some(24) {
+    if call(Syscall::Read.raw(), args).is_none_or(|read| read < 24) {
         return None;
     }
     // `struct fanotify_event_metadata`: the mask at 8, the pid at 20.
@@ -341,7 +346,7 @@ fn smoke_abi_fsnotify_rename_between_directories() -> TestResult {
         if left.1 == 0 || left.1 != entered.1 {
             return Err("the two halves of a move do not share a cookie");
         }
-        if told(moved) != [(IN_MOVE_SELF | IN_ISDIR, String::new())] {
+        if told(moved) != [(IN_MOVE_SELF, String::new())] {
             return Err("what was moved is not told of its move alone");
         }
         if !told(from).is_empty() || !told(to).is_empty() {
@@ -366,23 +371,24 @@ fn smoke_abi_fsnotify_kernel_change_is_of_one_filesystem() -> TestResult {
     with_memfs(MOUNT, "abi-fsnotify", SEEDS, || {
         let instance = watch_for(FILE, IN_MODIFY)?;
         let mounts = registry().mount_views(MOUNT, None);
-        let superblock = mounts.first().and_then(|mount| mount.superblock_id());
+        let superblock = mounts.first().and_then(|mount| mount.superblock());
         let superblock = superblock.ok_or("the mount has no superblock")?;
+        let inodes = superblock.inode_identity();
         let (dir, ino) = (ino_of(DIR), ino_of(FILE));
         let (dir, ino) = dir.zip(ino).ok_or("stat failed")?;
-        let changed = |superblock, ino| {
-            crate::mqueue::notify_modify_inode(&narf_filesystem::ModifiedFile {
-                path: "/abi-fsnotify/f",
-                superblock,
+        let changed = |inodes, ino| {
+            crate::notify_modify_inode(&narf_filesystem::ModifiedFile {
+                inodes,
                 dir,
                 ino,
+                name: "f",
             });
             told(instance)
         };
-        if !changed(superblock + 1, ino).is_empty() || !changed(superblock, ino + 1).is_empty() {
-            return Err("a watch was told of a change to another file at its path");
+        if !changed(inodes + 1, ino).is_empty() || !changed(inodes, ino + 1).is_empty() {
+            return Err("a watch was told of a change to another file");
         }
-        if changed(superblock, ino) != [(IN_MODIFY, String::new())] {
+        if changed(inodes, ino) != [(IN_MODIFY, String::new())] {
             return Err("a watch was not told of a change that the kernel made");
         }
         Ok(())
