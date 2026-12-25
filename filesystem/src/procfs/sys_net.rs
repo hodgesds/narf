@@ -986,6 +986,7 @@ pub fn register_all() {
     }
     conntrack_timeout!("generic_timeout", ct::GENERIC);
     conntrack_timeout!("icmp_timeout", ct::ICMP);
+    conntrack_timeout!("icmpv6_timeout", ct::ICMPV6);
     conntrack_timeout!("udp_timeout", ct::UDP);
     conntrack_timeout!("udp_timeout_stream", ct::UDP_STREAM);
     conntrack_timeout!("tcp_timeout_syn_sent", ct::TCP_SYN_SENT);
@@ -1840,6 +1841,7 @@ fn smoke_conntrack_keys() -> TestResult {
         ("nf_conntrack_tcp_loose", &ct::TCP_LOOSE),
         ("nf_conntrack_generic_timeout", &ct::GENERIC),
         ("nf_conntrack_icmp_timeout", &ct::ICMP),
+        ("nf_conntrack_icmpv6_timeout", &ct::ICMPV6),
         ("nf_conntrack_udp_timeout", &ct::UDP),
         ("nf_conntrack_udp_timeout_stream", &ct::UDP_STREAM),
         ("nf_conntrack_tcp_timeout_syn_sent", &ct::TCP_SYN_SENT),

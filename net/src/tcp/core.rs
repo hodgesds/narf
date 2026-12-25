@@ -45,6 +45,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
@@ -477,6 +478,10 @@ pub struct Tcb {
     /// open. IPv6 fills this on first data send. Data segments reuse the
     /// snapshot without taking the route-table and interface-registry locks.
     pub egress: Option<CachedEgress>,
+    /// A connect of this host to itself that the netfilter hooks do not let
+    /// through ([`connect_unheard_in`]): its segments meet the hooks on `lo`
+    /// and go nowhere.
+    unheard: bool,
     /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
     /// receive timestamps of unread data ([`super::tstamp`]).
     pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
@@ -677,7 +682,7 @@ fn emit_tcb_frame_on(
     charge: bool,
 ) -> Result<(), TxRefusal> {
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, priority, tstamp) = {
+    let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
         let mut tcb = arc.lock();
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
@@ -688,7 +693,13 @@ fn emit_tcb_frame_on(
         } else {
             None
         };
-        (tcb.net_ns_id, tcb.is_ipv6, tcb.priority, tstamp)
+        (
+            tcb.net_ns_id,
+            tcb.is_ipv6,
+            tcb.priority,
+            tstamp,
+            tcb.unheard,
+        )
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
     let mut info = crate::iface::TxSkbInfo {
@@ -708,14 +719,19 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Ok(());
     }
+    if unheard {
+        crate::netfilter::loopback_passes(net_ns_id, &frame.bytes()[crate::pkt::ETH_HDR_LEN..]);
+        discard(frame);
+        return Ok(());
+    }
     let accepted = if is_ipv6 {
+        let packet = &frame.bytes()[crate::pkt::ETH_HDR_LEN..];
+        let out = &crate::netfilter::HOOKS_OUT;
         // IPsec output for IPv6 (IPv4's is in `nf_tx_filter_in`).
-        !(crate::xfrm::active()
-            && crate::xfrm::output::local_out(
-                net_ns_id,
-                &frame.bytes()[crate::pkt::ETH_HDR_LEN..],
-                dev.mtu,
-            ) == crate::xfrm::output::Out::Consumed)
+        crate::netfilter::ipv6_passes(net_ns_id, out, "", iface_name, packet)
+            && !(crate::xfrm::active()
+                && crate::xfrm::output::local_out(net_ns_id, packet, dev.mtu)
+                    == crate::xfrm::output::Out::Consumed)
     } else {
         crate::tcp_stack::nf_tx_filter_in(
             net_ns_id,
@@ -1265,6 +1281,7 @@ impl Tcb {
             rcv_shutdown: false,
             send_shutdown: false,
             egress: None,
+            unheard: false,
             tstamp: None,
             tls_tx: None,
             urg_send_seq: None,
@@ -3093,6 +3110,172 @@ pub fn connect6_start_in(
     Ok(id)
 }
 
+/// The ends of a connection of this host to itself, IPv4-mapped addresses as
+/// IPv4. A source of the other IP version cannot be the packet's.
+fn loopback_ends(from: SocketAddr, to: SocketAddr) -> (SocketAddr, SocketAddr) {
+    let (mut src, dst) = (from.ip().to_canonical(), to.ip().to_canonical());
+    if src.is_ipv4() != dst.is_ipv4() {
+        src = dst;
+    }
+    (
+        SocketAddr::new(src, from.port()),
+        SocketAddr::new(dst, to.port()),
+    )
+}
+
+/// Whether netfilter chains of namespace `net_ns_id` see packets to `to`.
+pub fn loopback_is_hooked(net_ns_id: u64, to: IpAddr) -> bool {
+    if to.to_canonical().is_ipv4() {
+        crate::netfilter::filter::meets_ipv4(net_ns_id)
+    } else {
+        crate::netfilter::filter::meets_ipv6(net_ns_id)
+    }
+}
+
+/// Whether the netfilter hooks let the handshake of a connection of this host
+/// to itself through, which the socket layer makes without segments on `lo`:
+/// the SYN and its answer, a reset where nothing is `listening`, each out of
+/// `lo` and back in.
+///
+/// The last ACK is not shown to them: connection tracking would then keep the
+/// connection for days, since no FIN follows it.
+pub fn loopback_handshake_passes(
+    net_ns_id: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    listening: bool,
+) -> bool {
+    if !loopback_is_hooked(net_ns_id, to.ip()) {
+        return true;
+    }
+    let (from, to) = loopback_ends(from, to);
+    let iss = tsval_now();
+    let (answer, seq) = if listening {
+        (FLAG_SYN | FLAG_ACK, iss)
+    } else {
+        (FLAG_RST | FLAG_ACK, 0)
+    };
+    let ack = iss.wrapping_add(1);
+    loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN)
+        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer)
+}
+
+/// Whether the netfilter hooks let a segment without data out of `lo` and back
+/// in.
+fn loopback_segment_passes(
+    net_ns_id: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+) -> bool {
+    let (options, window) = if flags & FLAG_SYN != 0 {
+        let policy = SynOptionPolicy::from_sysctls();
+        let mss = u16::MAX - 40;
+        let options = encode_syn_options(mss, DEFAULT_WSCALE, tsval_now(), 0, policy);
+        (options, u16::MAX)
+    } else {
+        (Vec::new(), 0)
+    };
+    let (sport, dport) = (from.port(), to.port());
+    let mac = [0; 6];
+    let frame = match (from.ip(), to.ip()) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => build_frame(
+            mac,
+            mac,
+            src.octets(),
+            dst.octets(),
+            sport,
+            dport,
+            seq,
+            ack,
+            flags,
+            window,
+            options,
+            &[],
+            false,
+            0,
+        ),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => build_frame6(
+            mac,
+            mac,
+            src.octets(),
+            dst.octets(),
+            sport,
+            dport,
+            seq,
+            ack,
+            flags,
+            window,
+            options,
+            &[],
+            false,
+            0,
+        ),
+        // `loopback_ends` leaves none of these.
+        _ => return false,
+    };
+    crate::netfilter::loopback_passes(net_ns_id, &frame[ETH_HDR_LEN..])
+}
+
+/// [`connect_start_in`] for a connection of this host to itself whose
+/// handshake the netfilter hooks have just dropped
+/// ([`loopback_handshake_passes`]). The SYN is sent as often as `options` say,
+/// to the hooks alone, and the connect ends with `ETIMEDOUT`.
+pub fn connect_unheard_in(
+    net_ns_id: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    options: ConnectOptions,
+) -> Result<u32, i32> {
+    let (from, to) = loopback_ends(from, to);
+    let (sport, dport) = (from.port(), to.port());
+    let id = fresh_tcb_id();
+    let (id, arc) = {
+        let _bind = CONNECT_BIND_LOCK.lock();
+        let (taken, mut tcb) = match (from.ip(), to.ip()) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let (src, dst) = (src.octets(), dst.octets());
+                let key = conn_key(net_ns_id, dst, dport, src, sport);
+                let iss = secure_tcp_seq(net_ns_id, src, dst, sport, dport);
+                (
+                    conn_index_lookup(key).is_some(),
+                    Tcb::new_active(id, src, sport, dst, dport, [0; 6], iss),
+                )
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let (src, dst) = (src.octets(), dst.octets());
+                let key = (net_ns_id, dst, dport, src, sport);
+                let iss = secure_tcpv6_seq(net_ns_id, src, dst, sport, dport);
+                (
+                    conn_index6_lookup(key).is_some(),
+                    Tcb::new_active6(id, src, sport, dst, dport, [0; 6], iss),
+                )
+            }
+            _ => return Err(errno::ENETUNREACH as i32),
+        };
+        if taken {
+            return Err(errno::EADDRNOTAVAIL as i32);
+        }
+        tcb = tcb.with_net_ns(net_ns_id);
+        tcb.unheard = true;
+        tcb.priority = options.priority;
+        tcb.state = TcpState::SynSent;
+        tcb.syn_retries = options.syn_retries.clamp(1, 127);
+        install_tcb(tcb)
+    };
+    // The first SYN has met the hooks. As at the end of `send_syn`.
+    let mut t = arc.lock();
+    let iss = t.iss;
+    t.snd_nxt = iss.wrapping_add(1);
+    note_sent(&mut t);
+    queue_retransmit(&mut t, iss, 1, FLAG_SYN);
+    arm_retransmit_timer(&mut t);
+    drop(t);
+    Ok(id)
+}
+
 pub fn connect6_errno_in(
     net_ns_id: u64,
     remote_addr: [u8; 16],
@@ -4165,6 +4348,9 @@ pub fn set_max_pacing_rate(id: u32, rate: u64) -> Result<(), ()> {
 }
 
 fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
+    if t.unheard {
+        return iface::lookup_in(t.net_ns_id, "lo");
+    }
     if !t.is_ipv6 {
         if let Some(egress) = &t.egress {
             return iface::by_index_in(t.net_ns_id, egress.dev.ifindex);
@@ -6177,6 +6363,15 @@ fn send_stateless_rst6(
         false,
         0,
     );
+    if !crate::netfilter::ipv6_passes(
+        net_ns_id,
+        &crate::netfilter::HOOKS_OUT,
+        "",
+        &iface.name,
+        &frame[ETH_HDR_LEN..],
+    ) {
+        return;
+    }
     // It waits for an unknown neighbour, as every packet does.
     let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
         if let Some(mac) = mac {

@@ -184,6 +184,36 @@ kernel_test_in!(
     ct_expired_flows_go_as_new_ones_come
 );
 
+/// `nf_conntrack_net::count` counts IPv4 and IPv6 flows together, and room
+/// for one comes from either (`early_drop`).
+fn ct_tables_share_the_maximum() -> TestResult {
+    let (ipv4, ipv6) = conntrack::tables(4);
+    for n in 1..=4u8 {
+        let tuple = Tuple {
+            src_ip: [n; 16],
+            dst_ip: [9; 16],
+            src_port: 1,
+            dst_port: 53,
+            proto: 17,
+        };
+        kt_assert!(ipv6.insert_new(tuple, u64::from(n)).is_some());
+    }
+    kt_assert!(ipv4.insert_new(udp_tuple(1), 10).is_none());
+    kt_assert!(!ipv4.make_room(10));
+    // The first packet of a flow asks both, also one with a new address.
+    let room = |now| ipv6.make_room(now);
+    kt_assert!(ipv4.insert_with_room(udp_tuple(1), 10, &room).is_some());
+    kt_assert!(ipv4.insert_new(udp_tuple(2), 10).is_some());
+    kt_assert_eq!((ipv4.len(), ipv6.len()), (1, 3));
+    ipv6.clear();
+    for n in 3..=5 {
+        kt_assert!(ipv4.insert_new(udp_tuple(n), 11).is_some());
+    }
+    kt_assert_eq!(ipv4.len(), 4);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_tables_share_the_maximum);
+
 /// `nf_conntrack_init_start`.
 fn ct_table_is_sized_by_ram() -> TestResult {
     const MIB: u64 = 1 << 20;
@@ -218,7 +248,7 @@ impl Drop for Changed {
 /// as they are written.
 fn ct_obeys_its_sysctls() -> TestResult {
     const SECOND: u64 = 1_000_000_000;
-    let table = Conntrack::sized_by_ram();
+    let table = Conntrack::new(0);
     let _udp = Changed::to(&sysctl::UDP, 5);
     let _ = table.insert_new(udp_tuple(1), 0);
     let _ = table.insert_new(udp_tuple(2), 4 * SECOND);
@@ -382,96 +412,33 @@ kernel_test_in!(
     ct_state_firewall_admits_answers_only
 );
 
-/// `enum nf_ip_hook_priorities`: a base chain runs before or after tracking
-/// and address translation as its priority says, and sees the packet as it is
-/// there.
-fn chains_run_around_tracking_and_translation() -> TestResult {
-    use super::rules::BaseHook;
-    use crate::nft_expr::{CmpOp, Expr, Field};
+/// `udp_send_skb` over `lo`: a datagram from the host to itself meets the
+/// hooks on its way out, where a drop is the sender's error, and on its way
+/// in, where it is not.
+fn local_udp_meets_the_hooks() -> TestResult {
+    use crate::netlink_nft_tests::drop_all;
+    use crate::udp_sock::{udp_passes_loopback, UdpError};
 
-    const SERVER: [u8; 4] = [198, 51, 100, 1];
-    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
-    let ns = Ns::new(0x7566_7803);
-    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
-    let state = namespace::get(ns.0);
-    let address = |field: Field, address: [u8; 4]| Expr::Cmp {
-        field,
-        mask: u128::MAX,
-        op: CmpOp::Eq,
-        value: u128::from(u32::from_be_bytes(address)),
-    };
-    let established = Expr::Cmp {
-        field: Field::CtState,
-        mask: u128::MAX,
-        op: CmpOp::Eq,
-        value: u128::from(u32::from_be_bytes(2u32.to_ne_bytes())),
-    };
-    let created = state.filter.update(|ruleset| ruleset.create_table("t"));
-    kt_assert!(created.is_ok());
-    // A chain that counts the packets `matches` are true of.
-    let count = |name: &str, hook: HookPoint, priority: i32, matches: &[Expr]| {
-        let mut exprs = matches.to_vec();
-        exprs.push(Expr::Counter);
-        state.filter.update(|ruleset| {
-            let base = Some(BaseHook { hook, priority });
-            ruleset
-                .create_chain("t", name, base, Verdict::Accept)
-                .and_then(|chain| {
-                    ruleset.add_rule(
-                        "t",
-                        chain,
-                        exprs,
-                        Vec::new(),
-                        super::filter::RulePlace::Tail,
-                    )
-                })
-                .is_ok()
-        })
-    };
-    let counted = |name: &str| {
-        let tables = state.filter.snapshot();
-        let rule = tables
-            .first()
-            .and_then(|table| table.chain(name)?.rules.first());
-        rule.map_or(u64::MAX, |rule| rule.counter.read().0)
-    };
-    let (pre, post) = (HookPoint::PreRouting, HookPoint::PostRouting);
-    let to = |address_of: [u8; 4]| address(Field::Daddr4, address_of);
-    let from = |address_of: [u8; 4]| address(Field::Saddr4, address_of);
-    let ct = || established.clone();
-    kt_assert!(count("raw", pre, -300, &[ct()]));
-    kt_assert!(count("mangle", pre, -150, &[ct(), to(PUBLIC)]));
-    kt_assert!(count("filter", pre, 0, &[ct(), to(REMOTE)]));
-    kt_assert!(count("before", post, 0, &[from(REMOTE)]));
-    kt_assert!(count("after", post, 150, &[from(PUBLIC)]));
-    kt_assert!(count("answered", post, 150, &[ct(), from(PUBLIC)]));
-
-    // Through this host, from `REMOTE` to the server and back.
-    let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
-        let mut ctx = PktCtx::new_ipv4(pre, from, "", packet).with_net_ns(ns.0);
-        let accepted = super::nf_dispatch(&mut ctx) == Verdict::Accept;
-        let mut ctx = PktCtx::new_ipv4(post, from, to, packet).with_net_ns(ns.0);
-        accepted && super::nf_dispatch(&mut ctx) == Verdict::Accept
-    };
-    let mut syn = tcp((REMOTE, 1234), (SERVER, 80), SYN);
-    kt_assert!(pass(&mut syn, "lan", "wan"));
-    kt_assert_eq!(&syn[12..16], &PUBLIC[..]);
-    let port = u16::from_be_bytes([syn[20], syn[21]]);
-    kt_assert_eq!((counted("before"), counted("after")), (1, 1));
-    kt_assert_eq!(counted("answered"), 0);
-
-    let mut answer = tcp((SERVER, 80), (PUBLIC, port), SYN | ACK);
-    kt_assert!(pass(&mut answer, "wan", "lan"));
-    kt_assert_eq!(&answer[16..20], &REMOTE[..]);
-    kt_assert_eq!(counted("raw"), 0);
-    kt_assert_eq!((counted("mangle"), counted("filter")), (1, 1));
-
-    let mut ack = tcp((REMOTE, 1234), (SERVER, 80), ACK);
-    kt_assert!(pass(&mut ack, "lan", "wan"));
-    kt_assert_eq!(counted("answered"), 1);
+    const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+    let expected = [
+        (None, Ok(true)),
+        (Some(0), Ok(false)),
+        (Some(1), Ok(false)),
+        (Some(2), Ok(true)),
+        (Some(3), Err(UdpError::NotPermitted)),
+        (Some(4), Err(UdpError::NotPermitted)),
+    ];
+    for (hook, seen) in expected {
+        let ns = Ns::new(0x7566_7806);
+        if let Some(hook) = hook {
+            // NFPROTO_IPV4.
+            kt_assert!(drop_all(ns.0, 2, hook));
+        }
+        kt_assert_eq!(
+            udp_passes_loopback(ns.0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x"),
+            seen
+        );
+    }
     TestResult::Pass
 }
-kernel_test_in!(
-    "net/netfilter/filter",
-    chains_run_around_tracking_and_translation
-);
+kernel_test_in!("net/netfilter", local_udp_meets_the_hooks);

@@ -795,27 +795,34 @@ fn ipv6_route_adapter(
 fn conntrack_adapter(
     net_ns_id: u64,
 ) -> alloc::vec::Vec<narf_filesystem::procfs::net::ConntrackSnapshot> {
-    narf_net::netfilter::conntrack::snapshot_in(net_ns_id)
-        .into_iter()
-        .map(|c| narf_filesystem::procfs::net::ConntrackSnapshot {
+    use narf_net::netfilter::conntrack;
+
+    fn row<A: Into<core::net::IpAddr>>(
+        c: conntrack::ConntrackSnapshot<A>,
+    ) -> narf_filesystem::procfs::net::ConntrackSnapshot {
+        narf_filesystem::procfs::net::ConntrackSnapshot {
             l3proto: c.l3proto,
             l3proto_num: c.l3proto_num,
             l4proto: c.l4proto,
             l4proto_num: c.l4proto_num,
             timeout: c.timeout,
             state: c.state,
-            orig_src: c.orig_src,
-            orig_dst: c.orig_dst,
+            orig_src: c.orig_src.into(),
+            orig_dst: c.orig_dst.into(),
             orig_sport: c.orig_sport,
             orig_dport: c.orig_dport,
-            reply_src: c.reply_src,
-            reply_dst: c.reply_dst,
+            reply_src: c.reply_src.into(),
+            reply_dst: c.reply_dst.into(),
             reply_sport: c.reply_sport,
             reply_dport: c.reply_dport,
+            seen_reply: c.seen_reply,
             assured: c.assured,
             use_count: c.use_count,
-        })
-        .collect()
+        }
+    }
+    let flows = conntrack::snapshot_in(net_ns_id).into_iter().map(row);
+    let flows6 = conntrack::snapshot6_in(net_ns_id).into_iter().map(row);
+    flows.chain(flows6).collect()
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {

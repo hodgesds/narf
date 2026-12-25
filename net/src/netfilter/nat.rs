@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    conntrack, parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST,
+    conntrack, parse_tuple_ipv4, HookPoint, L3Proto, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST,
     IPV4_OFF_SRC, L4_OFF_DPORT, L4_OFF_SPORT,
 };
 
@@ -457,28 +457,34 @@ fn rewrite_dst_port(packet: &mut [u8], new_port: u16) {
 /// conntrack reply tuple so PRE_ROUTING can find the flow on the way
 /// back.
 pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.l3_proto != L3Proto::Ipv4 {
+        return Verdict::Accept;
+    }
     let tuple = match parse_tuple_ipv4(ctx.packet()) {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
-    };
+    let namespace = ctx.netfilter();
+    if namespace.is_none() && ctx.net_ns_id != 0 {
+        return Verdict::Accept;
+    }
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
-    let ct = namespace
-        .as_ref()
-        .map_or(conntrack::ct(), |namespace| &namespace.conntrack);
+    let (ct, ct6) = match &namespace {
+        Some(namespace) => (&namespace.conntrack, &namespace.conntrack6),
+        None => (conntrack::ct(), conntrack::ct6()),
+    };
     let rule = match nat.lookup_rule(ctx.iface_out, tuple.src_ip) {
         Some(r) => r,
         None => return Verdict::Accept,
     };
     // Find / create conntrack entry.
     let now = narf_scheduler::narf_time::monotonic_ns();
-    let Some(entry) = ct.lookup(&tuple).or_else(|| ct.insert_new(tuple, now)) else {
+    // The flows of IPv6 packets are counted with these (`early_drop`).
+    let other = |now| ct6.make_room(now);
+    let entry = ct
+        .lookup(&tuple)
+        .or_else(|| ct.insert_with_room(tuple, now, &other));
+    let Some(entry) = entry else {
         return Verdict::Drop; // the table is full
     };
     let id = entry.lock().id;
@@ -528,17 +534,17 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
 /// recorded egress mapping. Rewrites
 /// `(dst_ip, dst_port) → (orig_src_ip, orig_src_port)`.
 pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.l3_proto != L3Proto::Ipv4 {
+        return Verdict::Accept;
+    }
     let tuple = match parse_tuple_ipv4(ctx.packet()) {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
-    };
+    let namespace = ctx.netfilter();
+    if namespace.is_none() && ctx.net_ns_id != 0 {
+        return Verdict::Accept;
+    }
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
     if let Some((orig_ip, orig_port)) =
         nat.lookup_ingress(tuple.dst_ip, tuple.dst_port, tuple.proto)

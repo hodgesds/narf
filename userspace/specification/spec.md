@@ -414,8 +414,9 @@ socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
 handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
 is made at once, charged to the memory cgroup of the task that asks for it, and
-queued as the socket is read: it goes on while half of `SO_RCVBUF` is free, to
-its end, and until then another request for a dump is `EBUSY`. A dump whose
+queued as the socket is read, or for `NETLINK_NETFILTER` made part by part as it
+is read: it goes on while half of `SO_RCVBUF` is free, to its end, and until
+then another request for a dump is `EBUSY`. A dump whose
 first message finds no room is answered with `ENOBUFS` and goes on later in the
 same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
 datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
@@ -4443,6 +4444,20 @@ only a live `NetfilterAdminHandle` whose immutable namespace id equals the
 socket creator's network namespace. It rejects other netlink protocols,
 cross-namespace replay, revoked handles, and insufficient operation rights;
 no raw capability slot crosses the Linux socket ABI.
+A socket without such a handle goes by capabilities: each datagram needs
+CAP_NET_ADMIN over the socket's network namespace from its opener and its
+sender, listings included, and is one `EPERM` otherwise (`nfnetlink_rcv`,
+`netlink_net_capable`).
+
+A UDP datagram to an address of the host itself goes from socket to socket
+without a packet on `lo`, but meets the netfilter hooks that the packet would
+(`udp_passes_loopback` of `narf-net`): dropped on its way out, the send is
+`EPERM`; dropped on its way in, it is lost and the send succeeds.
+
+A TCP connect to a listener of the same host joins the two sockets only when the
+netfilter hooks let the handshake through as it would pass `lo`
+(`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
+answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
 
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.

@@ -42,9 +42,10 @@ pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
     connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
-    connect_start_in, connect_status, connect_wait, endpoints, endpoints6, getsockopt_cong,
-    getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending, listen_in, listen_on_in,
-    lookup_tcb, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
+    connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
+    getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
+    listen_in, listen_on_in, lookup_tcb, loopback_handshake_passes, loopback_is_hooked,
+    poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
     recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno, set_oobinline,
     setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error,
     tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
@@ -696,10 +697,7 @@ fn dispatch_l3_proto(
             handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), &eth, csum);
         }
         ETHERTYPE_IPV6 => {
-            // The IPv6 stack resolves its namespace from the iface name
-            // (`iface::lookup`, as in `handle_tcp6`/`handle_udp6`), so the
-            // arm passes the same `iface_name.unwrap_or("")` the IPv4 arm
-            // uses. A unicast packet whose destination is not assigned
+            // A unicast packet whose destination is not assigned
             // to this node is transit, mirroring the IPv4
             // `deliver_locally_in` gate in `handle_ipv4` — without it
             // the host would answer Echo Requests addressed to other
@@ -716,7 +714,8 @@ fn dispatch_l3_proto(
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
             if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
+                let iface = iface_name.unwrap_or("");
+                let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer

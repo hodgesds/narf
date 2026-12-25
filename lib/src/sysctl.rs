@@ -101,6 +101,7 @@ pub mod conntrack {
     // seconds a flow without packets is remembered.
     pub static GENERIC: AtomicU32 = AtomicU32::new(600);
     pub static ICMP: AtomicU32 = AtomicU32::new(30);
+    pub static ICMPV6: AtomicU32 = AtomicU32::new(30);
     pub static UDP: AtomicU32 = AtomicU32::new(30);
     /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
     pub static UDP_STREAM: AtomicU32 = AtomicU32::new(120);

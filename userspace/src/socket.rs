@@ -135,7 +135,7 @@ pub const NETLINK_SOCK_DIAG: u32 = 4;
 pub const NETLINK_XFRM: u32 = 6;
 /// `NETLINK_AUDIT` — the kernel audit status and rule-enumeration protocol.
 pub const NETLINK_AUDIT: u32 = 9;
-/// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
+/// `NETLINK_NETFILTER` — nfnetlink: nf_tables and conntrack listings.
 pub const NETLINK_NETFILTER: u32 = 12;
 /// `NETLINK_CRYPTO` — the crypto API registry (`crypto_user`), answered by
 /// `narf_net::netlink_crypto`.
@@ -1578,6 +1578,8 @@ pub struct SocketFile {
     /// namespaces that a request names.
     #[cfg(feature = "container")]
     opener_cred: IrqSafeSpinLock<crate::handlers::CapCred>,
+    /// Authority over the namespace's netfilter that a launcher handed to this
+    /// socket. Without it, CAP_NET_ADMIN decides for each request.
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
@@ -1589,7 +1591,7 @@ pub struct SocketFile {
     /// them has not all been read.
     netlink_congested: AtomicBool,
     /// The dump that this socket reads (`nlk->cb`).
-    netlink_dump: IrqSafeSpinLock<Option<netlink_queue::RunningDump>>,
+    netlink_dump: IrqSafeSpinLock<netlink_queue::RunningDump>,
     /// Sockets whose unicast to this one waits for room (`nlk->wait`).
     netlink_send_waiters: IrqSafeSpinLock<send_room::SendWaiters>,
     /// Membership in the KERNEL uevent multicast group (group 1) for a
@@ -2838,7 +2840,7 @@ impl SocketFile {
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
             netlink_congested: AtomicBool::new(false),
-            netlink_dump: IrqSafeSpinLock::new(None),
+            netlink_dump: IrqSafeSpinLock::new(netlink_queue::RunningDump::None),
             netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
@@ -9428,6 +9430,7 @@ impl SocketFile {
     }
 
     fn dispatch_netlink_netfilter(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        use narf_net::netlink_netfilter::{self, Answer, Sender};
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
@@ -9436,20 +9439,40 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                let admin = self.netfilter_admin.lock().clone();
-                for (request, answer) in netlink_queue::requests(buf, dest_portid, true) {
-                    let mut replies = answer.unwrap_or_else(|| {
-                        narf_net::netlink_netfilter::build_replies_authorized(
-                            self.net_ns_id(),
-                            request,
-                            admin.as_ref(),
-                        )
-                        // A batch with a malformed message.
-                        .unwrap_or_default()
-                    });
+                // `nfnetlink_rcv`: listings too need CAP_NET_ADMIN over the
+                // socket's network namespace, of its opener and of the
+                // sender.
+                let ns = self.net_ns_id();
+                let delegated = self.netfilter_admin.lock().clone();
+                let admin = delegated.or_else(|| {
+                    self.netlink_net_admin()
+                        .then(|| narf_net::netfilter::NetfilterAdminHandle::for_request(ns))
+                });
+                let task = netlink_queue::CurrentTask::new(self);
+                // It looks at every message itself, since that comes first.
+                for (request, _) in netlink_queue::requests(buf, dest_portid, true) {
+                    if task.rest() {
+                        break;
+                    }
+                    let answer = netlink_netfilter::answer(ns, request, admin.as_ref(), &task);
+                    let (mut replies, refused) = match answer {
+                        Answer::Messages(replies) => (replies, false),
+                        Answer::Refused(replies) => (replies, true),
+                        Answer::Dump(dump) => {
+                            let dump = netlink_queue::Waiting::Source(dump);
+                            self.start_netlink_dump(request, Some(dump), &task);
+                            continue;
+                        }
+                    };
+                    if self.netlink_cap_ack.load(Ordering::Acquire) {
+                        netlink_queue::cap_errors(&mut replies);
+                    }
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
                     if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
+                    }
+                    if refused {
+                        break;
                     }
                 }
                 narf_net::readiness::notify(0);
@@ -11072,6 +11095,9 @@ impl SocketFile {
                     Err(narf_net::icmp_sock::IcmpError2::InvalidHeader) => {
                         SocketOpResult::Err(SockError::InvalidArg)
                     }
+                    Err(narf_net::icmp_sock::IcmpError2::NotPermitted) => {
+                        SocketOpResult::Err(SockError::PermDenied)
+                    }
                     Err(narf_net::icmp_sock::IcmpError2::MsgTooLong)
                     | Err(narf_net::icmp_sock::IcmpError2::BufferTooSmall) => {
                         SocketOpResult::Err(SockError::MsgSize)
@@ -11444,6 +11470,21 @@ impl SocketFile {
                 };
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
+                    match narf_net::ipv6_stack::raw_passes_loopback(
+                        self.net_ns_id(),
+                        LOOPBACK_V6,
+                        protocol as u8,
+                        64,
+                        buf,
+                    ) {
+                        Ok(true) => {}
+                        // Dropped on its way in, which the sender does not see.
+                        Ok(false) => return SocketOpResult::Ok(buf.len() as u64),
+                        Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
+                            return SocketOpResult::Err(SockError::MsgSize);
+                        }
+                        Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+                    }
                     if protocol == IPPROTO_ICMPV6 && buf.len() >= 2 {
                         narf_net::ipv6::icmp6_sock::on_rx(
                             self.net_ns_id(),
@@ -11524,6 +11565,9 @@ impl SocketFile {
                         }
                         Err(narf_net::ipv6_stack::Icmp6SendError::NetworkUnreachable) => {
                             SocketOpResult::Err(SockError::NetUnreach)
+                        }
+                        Err(narf_net::ipv6_stack::Icmp6SendError::NotPermitted) => {
+                            SocketOpResult::Err(SockError::PermDenied)
                         }
                         Err(_) => SocketOpResult::Ok(buf.len() as u64),
                     }
@@ -12647,6 +12691,30 @@ impl SocketFile {
                                 }
                             }
                         }
+                        // A reset answers, if the netfilter hooks let it.
+                        let ns = self.net_ns_id();
+                        let to = ip.to_be_bytes();
+                        if narf_net::tcp_stack::loopback_is_hooked(ns, to.into()) {
+                            let (src_ip, src_port, claimed) = match self.inet_loopback_source(ip) {
+                                Ok(source) => source,
+                                Err(e) => return SocketOpResult::Err(e),
+                            };
+                            let from = (src_ip.to_be_bytes(), src_port).into();
+                            let unheard =
+                                self.inet_connect_hooks(from, (to, port).into(), false, |tcb_id| {
+                                    SocketState::InetWired {
+                                        tcb_id,
+                                        peer_addr: ip,
+                                        peer_port: port,
+                                    }
+                                });
+                            if claimed {
+                                self.inet_tcp_release_port();
+                            }
+                            if let Some(result) = unheard {
+                                return result;
+                            }
+                        }
                         return SocketOpResult::Err(SockError::ConnectionRefused);
                     }
                 };
@@ -12672,6 +12740,20 @@ impl SocketFile {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                let from = (src_ip.to_be_bytes(), src_port).into();
+                let to = (dst_ip.to_be_bytes(), port).into();
+                let unheard =
+                    self.inet_connect_hooks(from, to, true, |tcb_id| SocketState::InetWired {
+                        tcb_id,
+                        peer_addr: dst_ip,
+                        peer_port: port,
+                    });
+                if let Some(result) = unheard {
+                    if claimed {
+                        self.inet_tcp_release_port();
+                    }
+                    return result;
+                }
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end = SocketFile::with_protocol_in(
@@ -12935,6 +13017,38 @@ impl SocketFile {
         // the stack's notify reaches this socket's cell and its owner only.
         crate::handlers::set_tcb_owner(tcb_id, crate::handlers::current_task_id());
         SocketOpResult::Err(SockError::InProgress)
+    }
+
+    /// A connect of this host to itself, whose two ends are joined without
+    /// segments: the netfilter hooks see its handshake as it would pass `lo`.
+    /// `None` when they let it through. One that they drop is a handshake that
+    /// nobody hears: the socket is SS_CONNECTING with the TCB that `wired`
+    /// puts into its state, and ends with ETIMEDOUT.
+    fn inet_connect_hooks(
+        &self,
+        from: core::net::SocketAddr,
+        to: core::net::SocketAddr,
+        listening: bool,
+        wired: impl FnOnce(u32) -> SocketState,
+    ) -> Option<SocketOpResult> {
+        let ns = self.net_ns_id();
+        if narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, listening) {
+            return None;
+        }
+        let options = {
+            let o = self.options.lock();
+            narf_net::tcp_stack::ConnectOptions {
+                syn_retries: o.tcp_syncnt as u8,
+                priority: o.ext.priority,
+                ..Default::default()
+            }
+        };
+        Some(
+            match narf_net::tcp_stack::connect_unheard_in(ns, from, to, options) {
+                Ok(tcb_id) => self.inet_connect_begun(tcb_id, wired(tcb_id)),
+                Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+            },
+        )
     }
 
     /// `__inet_stream_connect`'s SS_UNCONNECTED + TCP_CLOSE case: a fresh or
@@ -14172,6 +14286,41 @@ impl SocketFile {
                 let listener = match listener {
                     Some(l) => l,
                     None => {
+                        // A reset answers for a port of this host where nothing
+                        // listens, if the netfilter hooks let it.
+                        let ns = self.net_ns_id();
+                        let dst_ip = if ip == [0u8; 16] {
+                            IN6ADDR_LOOPBACK
+                        } else {
+                            ip
+                        };
+                        if narf_net::tcp_stack::loopback_is_hooked(ns, dst_ip.into())
+                            && (dst_ip == IN6ADDR_LOOPBACK
+                                || narf_net::ipv6::addrs::is_local_in(ns, &dst_ip))
+                        {
+                            let (src_ip, src_port, claimed) =
+                                match self.inet6_loopback_source(dst_ip) {
+                                    Ok(source) => source,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                };
+                            let from = (src_ip, src_port).into();
+                            let unheard = self.inet_connect_hooks(
+                                from,
+                                (dst_ip, port).into(),
+                                false,
+                                |tcb_id| SocketState::Inet6Wired {
+                                    tcb_id,
+                                    peer_addr: dst_ip,
+                                    peer_port: port,
+                                },
+                            );
+                            if claimed {
+                                self.inet6_release_port();
+                            }
+                            if let Some(result) = unheard {
+                                return result;
+                            }
+                        }
                         let syn_retries = self.options.lock().tcp_syncnt as u8;
                         match narf_net::tcp_stack::connect6_start_in(
                             self.net_ns_id(),
@@ -14228,6 +14377,20 @@ impl SocketFile {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                let from = (src_ip, src_port).into();
+                let to = (dst_ip, port).into();
+                let unheard =
+                    self.inet_connect_hooks(from, to, true, |tcb_id| SocketState::Inet6Wired {
+                        tcb_id,
+                        peer_addr: dst_ip,
+                        peer_port: port,
+                    });
+                if let Some(result) = unheard {
+                    if claimed {
+                        self.inet6_release_port();
+                    }
+                    return result;
+                }
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end = SocketFile::with_protocol_in(
