@@ -4,8 +4,8 @@
 //! Synthetic images built to the upstream format
 //! (`images/pagemap.proto`, `PE_*` bits from
 //! `criu/include/pagemap.h` @ criu b4ebcc721708, the slice-0 pin):
-//! field numbers are the real ones, payloads hand-encoded. Not yet
-//! a real Linux `criu dump` fixture set — named remainder on #4157.
+//! field numbers are the real ones, payloads hand-encoded. Not
+//! a real Linux `criu dump` fixture set — follow-on validation.
 
 use narf_criu_image::mm_core::*;
 use narf_criu_image::pagemap::*;

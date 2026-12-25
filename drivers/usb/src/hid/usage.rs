@@ -131,9 +131,30 @@ pub const fn usage_to_keycode(usage: u8) -> KeyCode {
         0x62 => KeyCode::Kp0,
         0x63 => KeyCode::KpDot,
 
-        // 0x64 (non-US \) maps to Backslash on US layouts.
-        0x64 => KeyCode::Backslash,
+        // Non-US \: `KEY_102ND`.
+        0x64 => KeyCode::Key102nd,
         0x65 => KeyCode::Menu, // Application / Compose
+        0x67 => KeyCode::KpEqual,
+        0x68 => KeyCode::F13,
+        0x69 => KeyCode::F14,
+        0x6A => KeyCode::F15,
+        0x6B => KeyCode::F16,
+        0x6C => KeyCode::F17,
+        0x6D => KeyCode::F18,
+        0x6E => KeyCode::F19,
+        0x6F => KeyCode::F20,
+        0x70 => KeyCode::F21,
+        0x71 => KeyCode::F22,
+        0x72 => KeyCode::F23,
+        0x73 => KeyCode::F24,
+        0x85 => KeyCode::KpComma,
+        0x87 => KeyCode::Ro,
+        0x88 => KeyCode::KatakanaHiragana,
+        0x89 => KeyCode::Yen,
+        0x8A => KeyCode::Henkan,
+        0x8B => KeyCode::Muhenkan,
+        0x90 => KeyCode::Hangeul,
+        0x91 => KeyCode::Hanja,
 
         // 0xE0..=0xE7 are the modifier-byte equivalents — the boot
         // report already exposes them as the modifier mask, so no

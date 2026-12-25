@@ -25,6 +25,7 @@
 //! Nothing takes a socket lock while holding a group table.
 
 use super::*;
+use narf_filesystem::procfs::sys_net::{RMEM_MAX, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF, WMEM_MAX};
 
 const SOL_RAW: u32 = 255;
 const ICMP_FILTER: u32 = 1;
@@ -189,13 +190,6 @@ const SOCK_HZ: i64 = 100;
 const USEC_PER_SEC: i64 = 1_000_000;
 /// `MAX_SCHEDULE_TIMEOUT / HZ - 1`: a larger tv_sec means "forever".
 const TIMEO_MAX_SEC: i64 = i64::MAX / SOCK_HZ - 1;
-/// `sysctl_wmem_max` / `sysctl_rmem_max` defaults.
-const WMEM_MAX: u32 = 212_992;
-const RMEM_MAX: u32 = 212_992;
-/// `SOCK_MIN_SNDBUF` / `SOCK_MIN_RCVBUF` with the x86_64/arm64 skb size
-/// (`2 * (2048 + SKB_DATA_ALIGN(sizeof(struct sk_buff)))`).
-pub(super) const SOCK_MIN_SNDBUF: u32 = 4608;
-pub(super) const SOCK_MIN_RCVBUF: u32 = 2304;
 /// `sysctl_igmp_max_memberships` default.
 const IGMP_MAX_MEMBERSHIPS: usize = 20;
 /// `sizeof(struct group_req)` on LP64: u32 + pad + sockaddr_storage.

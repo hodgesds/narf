@@ -1775,9 +1775,11 @@ finish on their retained pins instead of being waited for in the callback;
 only the binder's own address space re-collects (another process's EXEC is
 ENOSYS, where Linux uses the binder's mm); an address + length overflow is
 EFAULT rather than -EOVERFLOW. i915 GEM_USERPTR registers the same notifier
-unless `I915_USERPTR_UNSYNCHRONIZED`. LINUX-GAP: amdgpu GEM_USERPTR does not
+(`I915_USERPTR_UNSYNCHRONIZED` is ENODEV). LINUX-GAP: amdgpu GEM_USERPTR does not
 yet use the notifier.
-An i915 READ_ONLY userptr shares the open's handle table on a native Xe card:
+An i915 READ_ONLY userptr is ENODEV on graphics 11 and 12, whose GPU writes
+through a read-only entry (`GtPlatform::has_read_only_ptes`); elsewhere it
+shares the open's handle table on a native Xe card:
 MAP of its handle needs DRM_XE_VM_BIND_FLAG_READONLY (else EINVAL), and no
 batch builder (`ResidentBatch::from_vm`, `fault_map`, `ExecRequest`) writes a
 writable page-table entry for a read-only object.
@@ -15298,7 +15300,10 @@ paths; only the tables differ.
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`
   (`dma_fence_chain`, with `find_seqno` / `query_point` and walk-time
   collection); `FenceArray` and the `to_drm_leaves` / `from_drm_leaves`
-  adapters bridge to sync_file leaves. `syncobj_ioctl::dispatch(nr, arg,
+  adapters bridge to sync_file leaves. A timeline point holds a plain fence
+  or a flat array, merged as `dma_fence_unwrap_merge` does (pending fences,
+  the latest of each context), and an exported or imported list names each
+  fence once. `syncobj_ioctl::dispatch(nr, arg,
   table, timeline, ctx)` (user opens; array waits park through
   `IoctlContext::restart_after`) and `dispatch_sync` (kernel callers, no fd
   ioctls, 15 s cap) serve CREATE, DESTROY, HANDLE_TO_FD / FD_TO_HANDLE
