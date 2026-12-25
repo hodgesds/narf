@@ -617,6 +617,12 @@ impl FileOps for MemFdFile {
         true
     }
 
+    /// The tmpfs file's. `secretmem_vm_ops` has no `set_policy`: there a policy
+    /// belongs to the mapping.
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.xattrs.is_some() && self.file.with_shared_policy(f)
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         true
     }

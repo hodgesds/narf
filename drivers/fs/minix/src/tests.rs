@@ -654,6 +654,110 @@ fn smoke_minix_create_file_then_delete() -> TestResult {
 }
 kernel_test_in!("drivers/fs/minix", smoke_minix_create_file_then_delete);
 
+/// `minix_create` after `inode_init_owner`: a new file has its owner and its
+/// whole mode on disk, and an owner that the format cannot hold makes no file.
+fn smoke_minix_new_file_is_born_with_owner_and_mode() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    // The largest gid of the version, and one that it cannot hold.
+    let cases = [
+        (build_minix3_image_writable(), 65535, 65536),
+        (build_minix1_image_writable(), 255, 256),
+    ];
+    for (image, gid, gid_too_large) in cases {
+        let device = RamBlockDevice::from_image(512, image);
+        let volume = match poll_once(MinixVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let root = volume.root();
+        for (uid, gid) in [(65536, 0), (0, gid_too_large)] {
+            let made = poll_once(root.create_with_attrs("large", 0o4755, uid, gid));
+            if !matches!(made, Some(Err(FsError::Overflow))) {
+                return TestResult::Fail("an owner that the format cannot hold was accepted");
+            }
+            if !matches!(
+                poll_once(root.lookup_async("large")),
+                Some(Err(FsError::NotFound))
+            ) {
+                return TestResult::Fail("a refused create left a file");
+            }
+        }
+        let own = match poll_once(root.create_with_attrs("own", 0o4600, 1000, gid)) {
+            Some(Ok(file)) => file,
+            _ => return TestResult::Fail("create_with_attrs failed"),
+        };
+        if own.owners() != (1000, gid) || own.stat().mode.perms != 0o4600 {
+            return TestResult::Fail("the new file has another owner or mode");
+        }
+        // A mount of its own reads the disk.
+        let again = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("second mount failed"),
+        };
+        match poll_once(again.root().lookup_async("own")) {
+            Some(Ok(file)) if file.owners() == (1000, gid) && file.stat().mode.perms == 0o4600 => {}
+            _ => return TestResult::Fail("the disk has another owner or mode"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_new_file_is_born_with_owner_and_mode
+);
+
+/// `add_nondir`, `minix_mkdir`: a new inode that cannot be written or named goes
+/// back, and a name that the format has no room for is ENAMETOOLONG.
+fn smoke_minix_failed_create_keeps_no_inode() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    let device = RamBlockDevice::from_image(512, build_minix3_image_writable());
+    let volume = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    // The number that the next new file gets.
+    let next = match poll_once(volume.alloc_inode()) {
+        Some(Ok(ino)) => ino,
+        _ => return TestResult::Fail("alloc_inode failed"),
+    };
+    if !matches!(poll_once(volume.free_inode(next)), Some(Ok(()))) {
+        return TestResult::Fail("free_inode failed");
+    }
+    // Not one zone is left for the contents of a directory or a symlink.
+    while matches!(poll_once(volume.alloc_zone()), Some(Ok(_))) {}
+
+    let long = "n".repeat(NameLen::N60.bytes() + 1);
+    let too_long = [
+        poll_once(root.create(&long)).map(|made| made.err()),
+        poll_once(root.mkdir(&long)).map(|made| made.err()),
+        poll_once(root.symlink(&long, "target")).map(|made| made.err()),
+        poll_once(root.rename("hi.txt", &long)).map(|moved| moved.err()),
+    ];
+    if (too_long.iter()).any(|error| !matches!(error, Some(Some(FsError::NameTooLong)))) {
+        return TestResult::Fail("a name of 61 bytes is not ENAMETOOLONG");
+    }
+    if !matches!(poll_once(root.mkdir("dir")), Some(Err(FsError::NoSpace)))
+        || !matches!(
+            poll_once(root.symlink("link", "target")),
+            Some(Err(FsError::NoSpace))
+        )
+    {
+        return TestResult::Fail("a full filesystem took a directory or a symlink");
+    }
+    match poll_once(volume.alloc_inode()) {
+        Some(Ok(ino)) if ino == next => TestResult::Pass,
+        _ => TestResult::Fail("a create that failed kept its inode"),
+    }
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_failed_create_keeps_no_inode);
+
 fn smoke_minix_mkdir_then_rmdir() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::{FsError, FsInstance};

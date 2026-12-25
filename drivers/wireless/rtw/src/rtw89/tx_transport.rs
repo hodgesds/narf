@@ -421,7 +421,11 @@ fn prepare_header_profile(
             | 0x00d0
             | 0x0008
             | 0x0088
-    ) || !fragments && fc & 0x0400 != 0
+            | 0x0048
+            | 0x00c8
+    ) || matches!(fc & 0x00fc, 0x0048 | 0x00c8)
+        && narf_wireless::conn_monitor::null_frame_qos(frame).is_none()
+        || !fragments && fc & 0x0400 != 0
         || fragments
             && (fc & 0x0400 == 0 && frame[22] & 15 == 0 || fc & 0x0400 != 0 && frame[22] & 15 == 15)
         || fc & 0x8000 != 0
@@ -459,6 +463,8 @@ fn prepare_header_profile(
         } else {
             26
         }
+    } else if fc & 0xfc == 0xc8 {
+        26
     } else {
         24
     };

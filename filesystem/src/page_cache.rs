@@ -362,6 +362,21 @@ pub struct PageKey {
     pub page_off: u64,
 }
 
+/// No folio could be had for a page that a write needs, `waits` times so far.
+/// Wait until there may be memory for one where the task's memory policy and its
+/// memory cgroup allow it, as `filemap_alloc_folio` with `GFP_KERNEL` does. Call
+/// it without a spinlock. `false`: give up with [`FsError::OutOfMemory`].
+pub fn wait_for_folio(waits: &mut u32) -> bool {
+    const MAX_TRIES: u32 = 16;
+    let again = match CacheFolio::try_alloc_order_zeroed(0) {
+        // There is one already, unless others keep taking it first.
+        Ok(_folio) => *waits < MAX_TRIES,
+        Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
+    };
+    *waits += 1;
+    again
+}
+
 /// A physically contiguous cache folio containing `2^order` pages.
 ///
 /// The bytes live in buddy frames reached through the kernel direct map,
@@ -387,30 +402,39 @@ impl CacheFolio {
     /// pages. Higher-order failure is recoverable: callers may retry with a
     /// smaller order or use an uncached bounded buffer.
     pub fn alloc_order_zeroed(order: u8) -> Option<Self> {
-        let page_count = 1usize.checked_shl(u32::from(order))?;
-        let len = PAGE_SIZE.checked_mul(page_count)?;
+        Self::try_alloc_order_zeroed(order).ok()
+    }
+
+    /// [`Self::alloc_order_zeroed`], with the reason for a refusal.
+    fn try_alloc_order_zeroed(order: u8) -> Result<Self, narf_memory::FrameAllocError> {
+        let len = 1usize
+            .checked_shl(u32::from(order))
+            .and_then(|pages| PAGE_SIZE.checked_mul(pages))
+            .ok_or(narf_memory::FrameAllocError::NotSupported)?;
+        // The task's memory policy and cpuset place the page (Linux
+        // `filemap_alloc_folio`).
         let frame = if order == 0 {
-            narf_memory::alloc_frame().ok()?
+            narf_memory::alloc_cache_frame()?
         } else {
-            narf_memory::alloc_pages_on(narf_memory::current_cpu_node(), order).ok()?
+            narf_memory::alloc_cache_pages(order)?
         };
         // Page cache is user memory: charge it to the memory cgroup of the
         // task bringing it in (Linux `filemap_add_folio` →
         // `mem_cgroup_charge`); its final free uncharges that cgroup.
-        if narf_memory::frame::charge_frame_to_current(frame, order).is_err() {
+        if let Err(error) = narf_memory::frame::charge_frame_to_current(frame, order) {
             if order == 0 {
                 narf_memory::free_frame(frame);
             } else {
                 narf_memory::free_pages(frame, order);
             }
-            return None;
+            return Err(error);
         }
         // SAFETY: the freshly-allocated contiguous run is exclusively owned
         // here and all `len` bytes are reachable through the direct map.
         unsafe {
             core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, len);
         }
-        Some(Self { frame, order })
+        Ok(Self { frame, order })
     }
 
     pub const fn order(&self) -> u8 {

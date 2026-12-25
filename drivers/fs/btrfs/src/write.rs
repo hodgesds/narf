@@ -8439,29 +8439,39 @@ fn require_live_dir_parent(body: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-/// What kind of inode [`create_node`] materialises: mode + directory-entry type,
-/// an optional device number (`mknod`), and optional inline content (a symlink
-/// target, stored as one inline `EXTENT_DATA`).
+/// What kind of inode [`create_node`] materialises: mode, owner and
+/// directory-entry type, an optional device number (`mknod`), and optional
+/// inline content (a symlink target, stored as one inline `EXTENT_DATA`). The
+/// inode has all of it from the moment its name is there
+/// (`btrfs_new_inode_prepare`, `btrfs_create_new_inode`).
 struct NewNode<'a> {
     mode: u32,
+    uid: u32,
+    gid: u32,
     ftype: u8,
     rdev: u64,
     inline: Option<&'a [u8]>,
 }
 
 /// Create an empty regular file `name` in directory `parent_ino` (default
-/// subvolume). Returns the new inode number and its freshly-built [`InodeItem`].
+/// subvolume), born with the permission and special bits `perms` and the
+/// owner `uid:gid`. Returns the new inode number and its freshly-built
+/// [`InodeItem`].
 pub async fn create_file<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     name: &str,
+    perms: u16,
+    (uid, gid): (u32, u32),
 ) -> Result<(u64, InodeItem), FsError> {
     create_node(
         vol,
         parent_ino,
         name,
         NewNode {
-            mode: 0o100644,
+            mode: 0o100000 | u32::from(perms & 0o7777), // S_IFREG
+            uid,
+            gid,
             ftype: format::FT_REG_FILE,
             rdev: 0,
             inline: None,
@@ -8485,6 +8495,8 @@ pub async fn mkdir_dir<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode: 0o040755,
+            uid: 0,
+            gid: 0,
             ftype: format::FT_DIR,
             rdev: 0,
             inline: None,
@@ -8520,6 +8532,8 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode: 0o120777, // S_IFLNK | 0777
+            uid: 0,
+            gid: 0,
             ftype: format::FT_SYMLINK,
             rdev: 0,
             inline: Some(target.as_bytes()),
@@ -8545,6 +8559,8 @@ pub async fn mknod_node<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode,
+            uid: 0,
+            gid: 0,
             ftype,
             rdev,
             inline: None,
@@ -8623,7 +8639,7 @@ async fn create_node<B: BlockDevice + 'static>(
     // empty files/dirs/device nodes own no bytes.
     let size = spec.inline.map(|d| d.len() as u64).unwrap_or(0);
     let ii = inode_item(
-        gen, spec.mode, size, size, 1, 0, 0, spec.rdev, ptime_sec, ptime_nsec,
+        gen, spec.mode, size, size, 1, spec.uid, spec.gid, spec.rdev, ptime_sec, ptime_nsec,
     );
     let di = dir_item_body(new_ino, gen, spec.ftype, name_bytes);
     let di_bucket = append_dir_item(existing_dir_item.as_deref(), name, &di)?;
@@ -8653,8 +8669,8 @@ async fn create_node<B: BlockDevice + 'static>(
         size,
         nbytes: size,
         mode: spec.mode,
-        uid: 0,
-        gid: 0,
+        uid: spec.uid,
+        gid: spec.gid,
         nlink: 1,
         rdev: spec.rdev,
         flags: 0,

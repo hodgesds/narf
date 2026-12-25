@@ -193,6 +193,46 @@ kernel_test_in!(
     "drivers/gpu/phoenix-client",
     phoenix_native_packets_align_commits_and_refuse_full_without_advancing
 );
+/// After a queue reset a full ring has room again. The graphics ring goes on
+/// where it was, the compute ring starts over. Forced fences are those of one
+/// ring, for jobs and VM updates.
+fn phoenix_reset_queues_take_packets_again() -> TestResult {
+    let (backend, bar) = fixture();
+    let offsets = {
+        let queues = backend.queues.lock();
+        [
+            queues.gfx.doorbell_offset(),
+            queues.compute.doorbell_offset(),
+        ]
+    };
+    let capacity = crate::amdgpu_ring::RING_SIZE_DW as u64;
+    let kinds = [
+        crate::amdgpu_mes::MesQueueType::Gfx,
+        crate::amdgpu_mes::MesQueueType::Compute,
+    ];
+    let rings = [Ring::Gfx, Ring::Compute].into_iter().zip(offsets);
+    for ((ring, offset), (pointer, kind)) in rings.zip([capacity, 256].into_iter().zip(kinds)) {
+        assert_eq!(backend.legacy_queue(ring).unwrap().queue_type, kind);
+        while backend.emit(ring, &[0xc0001000, 0]).is_ok() {}
+        // SAFETY: no engine runs the fixture's queues.
+        unsafe { backend.restore(ring) }.unwrap();
+        backend.emit(ring, &[0xc0001000, 0]).unwrap();
+        // SAFETY: inert fixture doorbell, bounded by the actual BAR2 map.
+        let doorbell = unsafe { core::ptr::read_volatile(bar.cpu_ptr_at::<u64>(offset)) };
+        assert_eq!(doorbell, pointer);
+    }
+    assert!(backend.legacy_queue(Ring::GfxSecondary).is_none());
+    backend.force_completion(Ring::Gfx, 9);
+    for (ring, seq) in [(Ring::Gfx, 9), (Ring::Compute, 0)] {
+        assert_eq!(backend.completed(ring), Some(seq));
+        assert_eq!(backend.vm_completed(ring), Some(seq));
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_queues_take_packets_again
+);
 fn phoenix_clock_reads_discovered_smuio13_bank1_and_honors_revocation() -> TestResult {
     let mut gpu = gpu();
     let mut words = alloc::vec![0u32; 0x20000];

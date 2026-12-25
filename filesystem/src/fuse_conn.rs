@@ -434,6 +434,7 @@ pub struct FuseConnection {
     no_flush: AtomicBool,
     no_syncfs: AtomicBool,
     no_access: AtomicBool,
+    no_create: AtomicBool,
     /// `sb->s_time_gran`, in nanoseconds: what the server said that it keeps
     /// times to.
     time_gran: AtomicU32,
@@ -511,6 +512,7 @@ impl FuseConnection {
             no_flush: AtomicBool::new(false),
             no_syncfs: AtomicBool::new(false),
             no_access: AtomicBool::new(false),
+            no_create: AtomicBool::new(false),
             time_gran: AtomicU32::new(1),
             inodes: IrqSafeSpinLock::new(BTreeMap::new()),
             attr_version: AtomicU64::new(1),
@@ -2432,7 +2434,7 @@ impl FuseInode {
             blocks: attr.blocks,
             mode: Mode {
                 file_type: self.file_type,
-                perms: (attr.mode & 0o777) as u16,
+                perms: (attr.mode & 0o7777) as u16,
             },
             mtime_cycles: crate::wall_ns_to_cycles(server_time(attr.mtime, attr.mtimensec)),
         }
@@ -3948,17 +3950,46 @@ impl DirOps for FuseDir {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `fuse_create_open`: the server is told the mode, the umask already
+    /// taken off, and gives the file its owner itself: the request says who
+    /// is asking. The flags of the open always have `O_CREAT`. `O_EXCL` is sent
+    /// too, as this is asked for a name that was not there: a server that finds
+    /// it taken answers EEXIST, and an open without `O_EXCL` walks again.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
+            let mode = S_IFREG | u32::from(perms & 0o7777);
+            // `fuse_atomic_open`: a server that has no FUSE_CREATE
+            // (`fc->no_create`) makes the file with FUSE_MKNOD, and it is
+            // opened like any other.
+            if self.conn.no_create.load(Ordering::Acquire) {
+                return self.make_node(name, mode, 0).await;
+            }
             let prefix = pod_as_bytes(&FuseCreateIn {
-                flags: 2, // O_RDWR
-                mode: S_IFREG | 0o644,
+                flags: 0o302, // O_RDWR | O_CREAT | O_EXCL
+                mode,
                 umask: 0,
                 open_flags: 0,
             });
             let sent = self.conn.sending();
-            let reply = self
+            let reply = match self
                 .named_request(FuseOpcode::Create, &prefix, &[name])
-                .await?;
+                .await
+            {
+                Err(FsError::Unsupported) => {
+                    self.conn.no_create.store(true, Ordering::Release);
+                    return self.make_node(name, mode, 0).await;
+                }
+                reply => reply?,
+            };
             let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
             let open_off = core::mem::size_of::<FuseEntryOut>();
             let open: FuseOpenOut =

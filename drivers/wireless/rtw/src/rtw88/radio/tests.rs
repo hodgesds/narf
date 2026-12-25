@@ -61,6 +61,10 @@ pub(super) struct RadioIo {
     pub(super) rx_dma_busy: bool,
     pub(super) reclaimed: bool,
     pub(super) quiesces: usize,
+    /// A retune owns the radio: no frame is taken (`pci_packet.rs`).
+    pub(super) retuning: bool,
+    /// How many times a retune finds frames in the TX queues first.
+    pub(super) retune_waits: u8,
 }
 impl RadioIo {
     pub(super) fn new() -> Self {
@@ -111,6 +115,8 @@ impl RadioIo {
             rx_dma_busy: false,
             reclaimed: false,
             quiesces: 0,
+            retuning: false,
+            retune_waits: 0,
         }
     }
     pub(super) fn reference() -> Self {
@@ -281,6 +287,52 @@ unsafe impl Io for RadioIo {
     fn station_gate(&mut self) -> Result<crate::rtw88::power_policy::Gate, Error> {
         self.station_allowed()?;
         self.gate.clone().ok_or(Error::State)
+    }
+    /// The PCI owner's retune of a base-only gate to its own channel.
+    #[allow(clippy::manual_async_fn)] // `#[async_trait]` impl: an `async fn` here would be boxed
+    fn station_retune_begin(
+        &mut self,
+        channel: u8,
+        grant: Option<Arc<crate::rtw88::qualification::Grant>>,
+    ) -> impl core::future::Future<Output = Result<bool, Error>> + Send {
+        async move {
+            self.station_allowed()?;
+            if grant.is_some()
+                || self.mailbox_pending
+                || self
+                    .gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.channel() != channel)
+            {
+                return Err(Error::State);
+            }
+            self.retuning = true;
+            self.base.regs[0x522] = 0xff;
+            let quiet = self.retune_waits == 0;
+            self.retune_waits = self.retune_waits.saturating_sub(1);
+            Ok(quiet)
+        }
+    }
+    #[allow(clippy::manual_async_fn)] // `#[async_trait]` impl: an `async fn` here would be boxed
+    fn station_retune_finish(
+        &mut self,
+        channel: u8,
+    ) -> impl core::future::Future<Output = Result<u64, Error>> + Send {
+        async move {
+            self.station_allowed()?;
+            if !self.retuning
+                || self.base.regs[0x522] != 0xff
+                || self
+                    .gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.channel() != channel)
+            {
+                return Err(Error::State);
+            }
+            self.retuning = false;
+            self.base.regs[0x522] = 0;
+            Ok(1)
+        }
     }
     fn station_rts_request(&mut self) -> Result<crate::rtw88::RtsRequest, Error> {
         self.station_allowed()?;
@@ -825,6 +877,9 @@ unsafe impl Io for RadioIo {
         frame: &[u8],
         report: bool,
     ) -> Result<u64, crate::rtw88::packet_core::Error> {
+        if self.retuning {
+            return Err(crate::rtw88::packet_core::Error::State);
+        }
         self.station_allowed()
             .map_err(|_| crate::rtw88::packet_core::Error::Access)?;
         self.packet_with(|core, port| core.submit(port, frame, report))

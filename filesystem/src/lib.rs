@@ -151,6 +151,7 @@ pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
+mod tmpfs_mpol;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
@@ -172,6 +173,7 @@ mod hidraw_tests;
 mod idmap_tests;
 mod memfs_tests;
 mod mqueuefs_tests;
+mod new_inode_tests;
 mod overlay_access_tests;
 mod overlayfs_tests;
 mod page_cache_tests;
@@ -1179,6 +1181,13 @@ pub enum FsError {
     /// lookup that ends this way must not be remembered as a miss: the name
     /// may well exist, and only the killed caller gets the error.
     Interrupted,
+    /// A signal of the calling task, or the freezer, ended an interruptible
+    /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
+    /// `read(2)` family runs the call again after the freeze and after a
+    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// to `EINTR` where a call cannot be run again, as in Linux's
+    /// `aio_rw_done`.
+    Restart,
     /// The operation needs an encryption key that is not available: an
     /// encrypted file opened, created in, or linked into while its master
     /// key is absent, or a key the keyring does not hold
@@ -2963,6 +2972,16 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// Hand `f` the memory policies of a shared-memory file, which `mbind` of
+    /// any mapping of it sets (`shmem_vm_ops.set_policy`). `false`, without a
+    /// call, when a policy belongs to the mapping alone. A file that shows
+    /// another one's pages hands out that one's. `f` may run under a lock and
+    /// must not sleep.
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        let _ = f;
+        false
+    }
+
     /// Whether [`FileOps::mmap_fault_async`] is a supported backing path.
     ///
     /// This is an explicit capability rather than a speculative call to
@@ -4112,11 +4131,16 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Create an empty file with its final mode and owner.
+    /// Create an empty file with its final mode and owner. The caller becomes
+    /// its owner and may pass set-user-ID bits, so no one may see the file
+    /// with another owner or mode first (`inode_init_owner` runs before
+    /// `d_instantiate`).
     ///
-    /// Backends that can initialise inode metadata atomically override this;
-    /// the default preserves compatibility by applying the metadata after the
-    /// ordinary create operation.
+    /// Every filesystem that keeps an owner or a mode for each file overrides
+    /// this and gives the inode both before its name is there. The default is
+    /// for one that keeps neither (FAT) or that sets them after
+    /// [`Self::create`]: if it refuses to, the file goes again and the
+    /// refusal is the answer.
     fn create_with_attrs<'a>(
         &'a self,
         name: &'a str,
@@ -4126,9 +4150,18 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create(name).await?;
-            let _ = file.set_owners(uid, gid).await;
-            let _ = file.set_perms(perms).await;
-            Ok(file)
+            let given = match file.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => file.set_perms(perms).await,
+                refused => refused,
+            };
+            match given {
+                Ok(()) | Err(FsError::Unsupported) => Ok(file),
+                Err(error) => {
+                    drop(file);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
         })
     }
 

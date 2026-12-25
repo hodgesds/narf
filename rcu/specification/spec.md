@@ -77,6 +77,7 @@ impl<T> Atomic<T> {
 pub fn pin() -> ReadGuard<'static>;        // QSBR / epoch variant
 pub fn defer_drop<T>(owned: Owned<T>, g: &ReadGuard);
 pub fn sync() -> impl Future<Output = ()>; // wait one grace period
+pub async fn barrier();                    // wait for every pending destructor
 pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> u64;
 ```
 
@@ -126,7 +127,10 @@ Global default per call site is chosen by the consumer; NARF picks:
   `pin()` masks interrupts while it looks its CPU up and bumps the
   counter; the guard keeps the CPU it is counted on. For the same reason
   a deferred-drop list is looked up with interrupts masked, and a
-  grace-period wait reports its CPU with them masked.
+  grace-period wait reports its CPU with them masked. The list has a lock
+  of its own, which another CPU takes only to take over the entries of an
+  offline one or for a barrier (§3.7). An NMI handler that retires an object
+  only tries that lock (§3.7).
 - `sync()` samples the global epoch, then awaits until every CPU has
   passed a quiescent boundary beyond that epoch. Written as:
 
@@ -161,7 +165,9 @@ Global default per call site is chosen by the consumer; NARF picks:
   target's handler calls `take_expedite_request()` and, when it returns
   true, `resched_current()`, so quiescence is reported at that CPU's next
   poll boundary, or by its next tick from user mode (§3.7). Quiescence is
-  never reported from an interrupt handler.
+  never reported from an interrupt handler. The same marks and interrupts
+  serve a grace period that deferred drops have waited for too long
+  ("Overdue grace periods", §3.7).
 - **Grace-period mode** (`rcu::gp_mode`, Linux `rcu_expedited` /
   `rcu_normal`): `sync()`/`sync_until`/`SyncFuture` take the expedited
   path while `rcu_expedited != 0`; `rcu_normal != 0` forces every wait,
@@ -286,7 +292,7 @@ This single call:
   all released.
 - Detaches this CPU's grace-period-expired `defer_drop` entries and
   hands them to the reclamation worker (below). It does **not** run
-  their destructors.
+  their destructors. Entries that must still wait are not visited.
 
 Only the top-level executor round reports. A round driven from inside
 another kernel frame (`scheduler::poll_one_round_nested`, the
@@ -321,10 +327,78 @@ pub fn report_quiescent_from_user_tick();
   reclamation worker. It runs no destructor. With no worker installed the
   entries stay queued for the next poll boundary.
 - It runs with interrupts masked, so its cost does not depend on how many
-  entries wait. They move as whole chains, by pointer (Linux
-  `rcu_segcblist_advance`): the tick seals the chain that has collected, hands
-  it over once its newest entry has expired, then seals the next. The other
-  CPUs' epochs are read only while a sealed chain waits.
+  entries wait: it moves whole segments (below).
+
+**Segments (Linux `rcu_segcblist`).** Every quiescent report looks at this
+CPU's waiting entries, so its cost must not depend on how many there are: a
+grace period that stays open would otherwise slow down every task switch.
+
+- A CPU keeps its entries in three segments, in the order they were retired:
+  two closed ones, each with the epoch its newest entry waits for, and one
+  that collects. A segment leaves as a whole, by pointer, once every CPU has
+  been quiescent in a later epoch than that. Entries that wait are never
+  visited.
+- The collecting segment is closed when an entry of a new epoch arrives or at
+  a report, if one of the two places is free. Steady retirement therefore
+  cannot keep older entries from leaving. While both places are taken, newer
+  epochs collect together and leave together.
+- A report with no entries, or with none retired before the open epoch, costs
+  two loads. Under an open grace period it first looks at the one CPU that held
+  the grace period up last time, and scans the others only when that one has
+  reported.
+- `advance_epoch_if_pending` opens an epoch only for an entry retired in the
+  current one. The older ones have the later epoch they need.
+- An explicit wait takes the entries retired before it one by one from the
+  front, also when newer ones share their segment.
+
+**Overdue grace periods (Linux `rcu_force_quiescent_state`).** A report that
+finds entries still waiting asks the CPUs that hold them up for a quiescent
+state, through the marks and the interrupt of an expedited grace period
+(§3.3): when the grace period is 100 ms old (`jiffies_to_sched_qs`), at once
+when the list has grown by 10 000 entries since it last did (`qhimark`), and
+every millisecond from 20 000 entries on (`qovld`). Linux has one grace-period
+kthread that asks for all CPUs. Here every CPU asks for its own entries, so
+they share one pace: a CPU asks only when no other has within the same 100 ms,
+or 1 ms from 20 000 entries on. One that is refused because of the age of its
+grace period tries again at its next report.
+
+Retiring an object also looks at the length of the list, as `call_rcu` does,
+unless the caller has interrupts masked. When the list has grown by `qhimark`,
+it opens the epoch the entries wait for and asks the CPUs in the way, the
+calling one included: a long poll that retires much is often all there is in
+the way, and reports nothing before it ends.
+
+The request makes the asked CPU reschedule. The switch away from a preempted
+kernel task is not a quiescent state (`scheduler/` §4), so that CPU reports
+when another task returns to its executor cooperatively, or when the tick
+interrupts user mode.
+
+LINUX-GAP: Linux's grace-period kthread checks the age. Here that waits for a
+report, so a CPU asks nobody because of the age while it does not itself reach
+a quiescent state.
+
+**Retiring from an NMI (Linux `CONFIG_RCU_DEFER`).** A CPU's list has a lock,
+which an NMI may find taken by the code it interrupted. Retiring an object
+therefore only tries the lock. When it is taken, the stamped entry goes on a
+lock-free list beside the bucket. Every holder of the lock moves such entries
+into the bucket when it takes the lock and looks again after it let go, and
+whoever staged one tries the lock once more. A full fence on both sides leaves
+no order in which neither sees to the entry. No context waits, and an entry is
+staged only until the holder is done, where Linux waits for an irq_work.
+`retire_box` allocates and is not for an NMI; `defer_drop`, `Atomic::store` and
+`Atomic::clear` are.
+
+**Idle CPUs (Linux `rcu_needs_cpu`).** Only the CPU that holds an entry opens
+the epoch it needs and hands it on. `needs_cpu()` tells whether any entry
+waits, and the executor keeps the tick of an idle CPU while one does. Each tick
+ends the halt, and the CPU opens an epoch, reports and looks at its entries on
+its way back to idle. A CPU without entries stops its tick as before.
+
+**CPU offline.** `migrate_callbacks(from)` (Linux
+`rcutree_migrate_callbacks`) moves what waits on an offline CPU to the calling
+CPU. `scheduler::cpu_take_offline` calls it once the CPU is parked. A CPU that
+was taken offline but still has power looks at what an interrupt retires on it
+afterwards when an interrupt ends its halt.
 
 A second, read-only hook exists for the scheduler:
 
@@ -388,31 +462,75 @@ rcu::set_reclaim_offload(workers: usize, wake: fn(worker: usize));
 rcu::clear_reclaim_offload();
 // Run every handed-off destructor; returns how many ran.
 rcu::run_offloaded_reclaim() -> usize;
-// Run the handed-off callbacks assigned to one worker.
+// Run the callbacks assigned to one worker for one turn.
 rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
 ```
 
-- With a hook installed, `report_quiescent` / `report_idle` splice
-  expired entries onto cache-line-separated intrusive worker queues and call
-  `wake(worker)` once until that queue is detached (coalesced). Install the
+- Installing the hook hands what inline batches left on any queue to the
+  workers and wakes them.
+- With a hook installed, `report_quiescent` / `report_idle` append
+  expired entries to cache-line-separated intrusive worker queues and call
+  `wake(worker)` once until that worker's next batch (coalesced). Install the
   hook once, after creating `1..=MAX_CPUS` workers; reconfiguration requires
   producers and workers to be stopped. The producing CPU modulo the fixed
-  worker count selects a queue in O(1), without allocation or a shared lock.
-  A consumer clears the queue's wake flag before atomically detaching it;
-  publication racing the detached batch therefore wakes another run.
+  worker count selects a queue in O(1), without allocation. The queue's lock
+  is held to append a chain or to take one entry, never while a destructor
+  runs. A batch clears the queue's wake flag before it takes its first entry;
+  publication racing the batch therefore wakes another run.
   The boot hook creates one persistent stackful task per initially online CPU.
   Each calls `run_offloaded_reclaim_for` on its own queue, so
   a destructor runs with interrupts enabled, holding nothing of its
   caller's, and can `cooperative_yield` on a busy device gate.
   Workers prefer separate CPUs but remain migratable: CPU hot-unplug cannot
   strand a queue, and newly online CPUs route to existing workers. Each worker
-  yields after a batch to let the executor report a real quiescent boundary.
-- Without a hook (early boot, kernel tests) drains run destructors
-  inline, as before.
+  yields after a turn to let the executor report a real quiescent boundary.
+- A worker's turn ends after 3 ms (`rcu_resched_ns`, the clock being read every
+  32 destructors), or when its queue is empty. The rest stays queued in order,
+  and the worker is woken again. As in Linux's `rcu_do_batch`, which applies
+  the count limit below in softirq context only, a worker has none: the timer
+  preempts it for other tasks.
+- Without a hook (early boot, kernel tests) each CPU has a queue of its own
+  and a drain runs one batch of it inline: 10 destructors (`blimit`), or one in
+  128 of a longer queue (`rcu_divisor`). Past 10 000 entries (`qhimark`) the
+  limit is 10 000 until 100 are left (`qlowmark`). A batch of more than 100
+  also ends after 3 ms. The next report goes on with the rest, and a CPU that
+  goes idle runs all of it.
+- The numbers here and under "Overdue grace periods" are defaults. `rcu::params`
+  holds the parameters that set them, with the types, limits and modes of
+  `kernel/rcu/tree.c`; the boot command line (`rcutree.<name>=`) and
+  `/sys/module/rcutree/parameters/` reach them (`filesystem/` §3):
+
+  | Parameter | Default | Sets |
+  | --- | --- | --- |
+  | `blimit` | 10 | destructors of an inline batch |
+  | `qhimark` | 10000 | what makes a flood, and the growth that pushes a grace period |
+  | `qlowmark` | 100 | what ends a flood |
+  | `qovld` | 20000 | the length from which a grace period is pushed all the time; negative: twice `qhimark`, 0: never |
+  | `rcu_divisor` | 7 | the least share of a long queue in one inline batch, 1 in `2^n` |
+  | `rcu_resched_ns` | 3000000 | the worker's turn and a long inline batch, 1 ms to 1 s |
+  | `jiffies_till_sched_qs` | not given | the age at which CPUs are asked for a quiescent state |
+  | `jiffies_till_first_fqs`, `jiffies_till_next_fqs` | 3, more on a large machine | that age when it is not given (first + 2 next, at least 100 ms); a third of the second is the interval past `qovld` |
+  | `jiffies_to_sched_qs` | 100 | nothing: shows the age in use |
+
+  LINUX-GAP: there is no grace-period kthread whose scans the two `fqs` delays
+  would space, because every report scans. The parameters of the grace-period
+  kthread, of `rcu_node` and of the torture tests do not exist.
 - The explicit grace-period waits (`sync`, `sync_until`,
   `SyncFuture`) keep their contract: they drain their own bucket and
   drain all worker queues before returning, so everything retired before
-  the wait has been dropped.
+  the wait has been dropped, except an entry that a worker is destroying at
+  that moment: its destructor has begun, and may still run when the wait
+  returns. That holds for what was retired on the caller's CPU.
+- `barrier().await` (Linux `rcu_barrier`) waits for all of it: when it returns,
+  the destructor of every object retired before the call has run to its end, on
+  whichever CPU the object was retired. An entry is in a bucket, on a queue or
+  in hand, and moves on under a lock, so the barrier looks at the buckets and
+  then at the queues. It waits a grace period and destroys what is left in the
+  buckets from before it. Then it empties each queue and waits for the entries
+  in hand: each counts in one of two groups of its queue until its destructor
+  has returned, and the barrier switches the groups, so that newer entries do
+  not keep it waiting. Barriers run one at a time. A destructor must not wait
+  for one. Linux's barrier starts no grace period of its own; this one does.
 
 Reclamation runs *inside the domain that owned the allocation* so
 the `Drop` impl sees the correct PKS/MTE rights.
@@ -423,6 +541,12 @@ the `Drop` impl sees the correct PKS/MTE rights.
   executor poll boundaries. (`SleepableGuard` is the carefully-
   designed exception.)
 - `Shared<'g, T>` never outlives its guard — lifetime-tagged.
+- A quiescent report never visits an entry that must still wait, and no
+  report executes more than one batch of destructors, except when a CPU with no
+  worker goes idle. A worker reports between two turns of bounded length.
+- An entry is in one bucket, staged beside it, on one queue or in one hand, and
+  moves between them only under a lock or by one atomic exchange. Retiring waits
+  for no lock.
 - An object queued for `defer_drop` is not actually dropped until
   every reader whose guard existed at the queue-time has either
   reported quiescence (QSBR / epoch) or released its reservation

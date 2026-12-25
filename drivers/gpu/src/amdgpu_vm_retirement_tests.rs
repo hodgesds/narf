@@ -21,6 +21,8 @@ struct Engine {
     completed: AtomicU32,
     failed: AtomicBool,
     expired: AtomicBool,
+    /// The failed jobs never reached the hardware.
+    never_ran: AtomicBool,
 }
 impl crate::amdgpu_cs::Submitter for Engine {
     fn submit<'a>(
@@ -37,6 +39,9 @@ impl crate::amdgpu_cs::Submitter for Engine {
     }
     fn retired(&self, ticket: u64) -> bool {
         self.completed.load(Ordering::Acquire) & (1 << (ticket >> 32)) != 0
+    }
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.never_ran.load(Ordering::Acquire)
     }
     fn error(&self, _: u64) -> Option<FsError> {
         self.failed
@@ -206,6 +211,44 @@ fn va_edits_preserve_tables_on_error_timeout_and_missing_engine() -> TestResult 
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     va_edits_preserve_tables_on_error_timeout_and_missing_engine
+);
+
+/// Jobs that failed before they reached the hardware do not keep a space's
+/// translations: an edit goes through at once, on both paths.
+fn va_edits_pass_jobs_that_never_ran() -> TestResult {
+    const CARD: u32 = 0xfeed_0469;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    engine.failed.store(true, Ordering::Release);
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    for parked in [false, true] {
+        engine.never_ran.store(false, Ordering::Release);
+        let (vm, gem, handle) = mapped(CARD);
+        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+        let address = req.as_ptr() as usize;
+        assert_eq!(
+            dispatch(CMD, address, &vm, &gem, None),
+            Err(FsError::TimedOut)
+        );
+        engine.never_ran.store(true, Ordering::Release);
+        if parked {
+            let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
+            assert_eq!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Some(Ok(0)))
+            );
+        } else {
+            assert_eq!(dispatch(CMD, address, &vm, &gem, None), Ok(0));
+        }
+        assert!(vm.lookup(strip_hole(VA)).is_none());
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_pass_jobs_that_never_ran
 );
 
 fn disjoint_map_keeps_running_jobs_and_snapshots_before_admission() -> TestResult {

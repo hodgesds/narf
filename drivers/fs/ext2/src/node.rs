@@ -39,6 +39,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
+use narf_filesystem::page_cache::wait_for_folio;
 use narf_filesystem::writeback::dirty_throttle::balance_dirty_pages_ratelimited;
 use narf_filesystem::writeback::{
     self, InodeWritebackOps, WbInode, WritebackControl, I_DIRTY_DATASYNC, I_DIRTY_SYNC,
@@ -1714,6 +1715,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let mut done = 0usize;
+            let mut waits = 0;
             loop {
                 let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
                 let written = self
@@ -1724,6 +1726,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     Ok(n) => {
                         done += n;
                         if n != 0 {
+                            waits = 0;
                             balance_dirty_pages_ratelimited(&self.wb).await;
                         }
                         // After a short run the next one finds out why: for
@@ -1732,6 +1735,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                             return Ok(done);
                         }
                     }
+                    // Every node the task may use, or its memory cgroup, is
+                    // full. Wait here, with the volume's locks let go.
+                    Err(FsError::OutOfMemory) if wait_for_folio(&mut waits) => {}
                     Err(error) if done == 0 => return Err(error),
                     Err(_) => return Ok(done),
                 }
