@@ -4521,10 +4521,12 @@ socket with `NETLINK_LISTEN_ALL_NSID`: the `UeventEar` says from which namespace
 event is heard, and `drain_heard` gives it once for each with the id of the
 namespace. What was unread before goes into its queue, up to 512 events; the reader is
 told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
-device by its key. `bonding_masters` is an attribute that every namespace has for
+device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
+number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
-`ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
+`ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
+device's number in its own network namespace, else the device's own; read live),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
 `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the

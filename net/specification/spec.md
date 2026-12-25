@@ -1496,8 +1496,10 @@ also in the namespace that `NETNSA_TARGET_NSID` names, or lists all. The kernel
 assigns the lowest free id where a message has to name a namespace
 (`peernet2id_alloc`): `IFLA_LINK_NETNSID` of a device whose lower device or peer is in
 another one (`RtnlLinkOps::get_link_net`), and `IFLA_NEW_NETNSID` in the `RTM_DELLINK`
-of a device that moved. `RTNLGRP_NSID` hears of each new id and of the end of one
-with its namespace, which is the first that the others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
+of a device that moved. `IFLA_LINK` is the number of the lower device or peer in its
+own namespace (`link_ops::dev_get_iflink`, also sysfs `iflink`). `RTNLGRP_NSID` hears
+of each new id and of the end of one with its namespace, which is the first that the
+others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
 `IFLA_TARGET_NETNSID` (`IFA_TARGET_NETNSID`) for the namespace to look in, which the
 sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` names the ifindex that the
 device has: one that a device there has is `EBUSY`, any other is `EOPNOTSUPP`, for

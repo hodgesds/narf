@@ -336,6 +336,15 @@ pub fn iflink_of(link: Option<DevUid>) -> Option<u32> {
     crate::iface::lookup_uid(link?).map(|dev| dev.ifindex)
 }
 
+/// `dev_get_iflink`: what a device's kind says, else its own number. It is one of
+/// the namespace of the device's link.
+#[must_use]
+pub fn dev_get_iflink(dev: &crate::iface::NetIfaceSnapshot) -> u32 {
+    ops_of(&dev.name)
+        .and_then(|ops| (ops.get_iflink)(&dev.name))
+        .unwrap_or(dev.ifindex)
+}
+
 /// `get_link_net` for a kind whose link is a device (`dev_net(real_dev)`).
 pub fn net_of_link(link: Option<DevUid>) -> Option<u64> {
     crate::iface::lookup_uid(link?).map(|dev| dev.net_ns_id)

@@ -936,6 +936,50 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_sysfs_class_net_attrs_are_linuxs);
 
+/// `iflink_show`: the number that the network stack has now for the device that an
+/// interface is stacked on, and the interface's own for one that is on none.
+fn smoke_sysfs_iflink_is_the_lower_device() -> TestResult {
+    use crate::sysfs::NetIfaceInfo;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static LOWER: AtomicU32 = AtomicU32::new(0);
+    fn devices() -> Vec<NetIfaceInfo> {
+        let dev = |name: &str, ifindex| NetIfaceInfo {
+            key: name.to_string(),
+            name: name.to_string(),
+            ifindex,
+            ..NetIfaceInfo::default()
+        };
+        alloc::vec![dev("eth0", 2), dev("eth0.97", 5)]
+    }
+    let iflink = |name: &str| -> Option<String> {
+        crate::sysfs::get_root()
+            .get_child("devices")?
+            .get_child("virtual")?
+            .get_child("net")?
+            .get_child(name)?
+            .attr_show("iflink")
+    };
+    crate::sysfs::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    crate::sysfs::install_net_iflink_hook(|key| {
+        (key == "eth0.97").then(|| LOWER.load(Ordering::Relaxed))
+    });
+    crate::sysfs::populate_net_class();
+    let mut verdict = TestResult::Pass;
+    for lower in [2, 77] {
+        LOWER.store(lower, Ordering::Relaxed);
+        if iflink("eth0.97") != Some(alloc::format!("{lower}\n"))
+            || iflink("eth0").as_deref() != Some("2\n")
+        {
+            verdict = TestResult::Fail("iflink is not the number of the lower device");
+        }
+    }
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    verdict
+}
+kernel_test_in!("filesystem", smoke_sysfs_iflink_is_the_lower_device);
+
 /// Network devices must be real kobjects below `/sys/devices`, with the
 /// `/sys/class/net` entries acting only as discovery symlinks. systemd-udevd
 /// rejects a class-only `DEVPATH`; NetworkManager then reports reason 71

@@ -222,6 +222,10 @@ fn install_proc_ext_hooks() {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(net_iface_info(nic, &narf_wireless::registry::list()))
     });
+    narf_filesystem::sysfs::install_net_iflink_hook(|key| {
+        let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
+        Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
+    });
     // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
     // to its netdev (the driver_info bus_info match the snapshot
     // hook above uses for pci_parent), in whatever network namespace it
