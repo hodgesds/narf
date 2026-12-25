@@ -12,7 +12,8 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE, TABLE_MAIN,
+    key, lookup_raw, refusal, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE,
+    TABLE_MAIN,
 };
 use crate::arp_cache;
 use crate::iface::NetIfaceSnapshot;
@@ -189,7 +190,8 @@ pub(crate) fn gateway_route(
         let fib = fib.lock();
         let table = fib.table(table)?;
         let (node, at) = table_lookup(table, &flow)?;
-        Some(table.items(node)[at].route.clone())
+        let found = &table.items(node)[at];
+        refusal(found.kind).is_none().then(|| found.route.clone())
     };
     let found = if table == TABLE_MAIN { None } else { own() };
     found

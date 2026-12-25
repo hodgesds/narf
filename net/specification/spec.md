@@ -1456,6 +1456,19 @@ those without a route that no rule names go when another is made. Table numbers
 have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
+**Routes that refuse packets.** A route of type blackhole, unreachable or
+prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
+`EACCES` (`fib_props`), which a socket gets and a forwarded packet's sender hears
+of as below, and one of type throw leaves the packets to the next rule. An IPv4
+one has no device, and a request that names a device, a gateway or several next
+hops for it is `EINVAL`; an IPv6 one is a route out of lo whatever it names, with
+metric 1024 unless given. Adding and deleting one needs CAP_NET_ADMIN over the
+namespace. A socket bound to a device passes them by, as in Linux: to IPv4 the
+destination is then on the link. Dumps show `rtm_type` as the request gave it,
+RTM_DELROUTE of an IPv4 route compares it, `/proc/net/route` marks unreachable
+and prohibit with RTF_REJECT and `*` as the device, and `/proc/net/ipv6_route`
+each with RTF_REJECT.
+
 **Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
 family with its routes and under their lock. A rule names packets by source and
 destination prefix, input device (`lo` for packets of this host), output device,
@@ -1478,9 +1491,10 @@ its connection, whose way is looked up again when SO_MARK or IP_TOS change
 (`tcp::core::set_route_by`), UDP, ping and raw sockets with each message, and
 their callers get the errno of a rule that refuses it. A passive connection goes
 by the mark and the user of its listener. A packet that came in gives its device,
-header, ports (none for a fragment) and mark; a forwarded one that a rule refuses
-is answered with ICMP net unreachable, host unreachable or, for `EACCES`,
-communication prohibited, and one for a blackhole not at all (`ip_error`).
+header, ports (none for a fragment) and mark; a forwarded one that a rule
+or a route refuses is answered with ICMP net unreachable, host unreachable or,
+for `EACCES`, communication prohibited, and one for a blackhole not at all
+(`ip_error`).
 `rp_filter` looks up the packet turned around, with its mark where
 `net.ipv4.conf.{all,<dev>}.src_valid_mark` is set. RTM_GETROUTE answers for the
 mark, user, protocol, ports and input device that it names.

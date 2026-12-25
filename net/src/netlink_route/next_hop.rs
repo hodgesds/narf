@@ -10,8 +10,8 @@ use alloc::string::String;
 
 use narf_lib::errno;
 
-use super::{EINVAL, ENETUNREACH, ENODEV};
-use crate::route::Scope;
+use super::{EINVAL, ENETUNREACH, ENODEV, RTN_LOCAL, RTN_UNICAST};
+use crate::route::{default_kind, refusal, Scope};
 
 const ENETDOWN: i32 = errno::ENETDOWN as i32;
 
@@ -36,6 +36,62 @@ pub(super) fn unsupported(request: &[u8]) -> bool {
     [RTA_MULTIPATH, RTA_VIA, RTA_ENCAP_TYPE, RTA_NH_ID]
         .iter()
         .any(|kind| super::find_attr(request, 12, *kind).is_some())
+}
+
+/// `fib_create_info`: the type of a new IPv4 route, which is that of its table
+/// if the request names none. Returns whether it refuses its packets
+/// (`fib_props`): such a route has no next hop, and here none may be named.
+#[inline(never)]
+pub(super) fn check_type4(
+    route: &mut crate::AdminIpv4Route,
+    has_device: bool,
+    msg: &mut Option<&'static str>,
+) -> Result<bool, i32> {
+    if route.kind == 0 {
+        route.kind = default_kind(route.table);
+        return Ok(false);
+    }
+    // `fib_props[].scope`: local; broadcast and anycast; NAT and xresolve.
+    let least = match route.kind {
+        RTN_LOCAL => 254,
+        3 | 4 => 253,
+        10 | 11 => 255,
+        _ => 0,
+    };
+    if least > route.scope as u8 {
+        *msg = Some("Invalid scope");
+        return Err(EINVAL);
+    }
+    let refuses = refusal(route.kind).is_some();
+    if refuses && (route.gateway.is_some() || has_device) {
+        *msg = Some("Gateway, device and multipath can not be specified for this route type");
+        return Err(EINVAL);
+    }
+    Ok(refuses)
+}
+
+/// `ip6_route_info_create`: the type of a new IPv6 route, unicast if the request
+/// names none. Returns whether it refuses its packets (`RTF_REJECT`): the
+/// gateway and the device of such a one do not count, it is a route out of lo.
+#[inline(never)]
+pub(super) fn check_type6(
+    route: &mut crate::AdminIpv6Route,
+    msg: &mut Option<&'static str>,
+) -> Result<bool, i32> {
+    /// `RTN_MAX`.
+    const RTN_MAX: u8 = 11;
+    if route.kind > RTN_MAX {
+        *msg = Some("Invalid route type");
+        return Err(EINVAL);
+    }
+    if route.kind == 0 {
+        route.kind = RTN_UNICAST;
+    }
+    let refuses = refusal(route.kind).is_some();
+    if refuses {
+        route.gateway = None;
+    }
+    Ok(refuses)
 }
 
 fn is_up(net_ns_id: u64, dev: &str) -> bool {

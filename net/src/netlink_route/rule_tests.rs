@@ -417,7 +417,8 @@ fn in_namespace6(net_ns_id: u64, f: impl FnOnce() -> Result<(), &'static str>) -
                 protocol: 4,
                 pref: crate::ipv6::route::PREF_MEDIUM,
             };
-            crate::ipv6::route::insert_in(net_ns_id, table, route, CREATE, true).is_ok()
+            crate::ipv6::route::insert_in(net_ns_id, table, RTN_UNICAST, route, CREATE, true)
+                .is_ok()
         });
     let result = if added {
         f()
@@ -726,3 +727,129 @@ kernel_test_in!(
     "net/netlink_route",
     a_received_ipv6_packet_is_looked_up_by_its_headers
 );
+
+/// The body of a route request of type `kind` for `table`, and its attributes.
+fn route_body(
+    family: u8,
+    len: u8,
+    table: u32,
+    kind: u8,
+    dst: &[u8],
+    attrs: &[(u16, &[u8])],
+) -> Vec<u8> {
+    let mut body = alloc::vec![family, len, 0, 0, 0, 4, 0, kind, 0, 0, 0, 0];
+    push_rtattr(&mut body, RTA_TABLE, &table.to_ne_bytes());
+    if len != 0 {
+        push_rtattr(&mut body, RTA_DST, dst);
+    }
+    for (attr, value) in attrs {
+        push_rtattr(&mut body, *attr, value);
+    }
+    body
+}
+
+/// Routes of the types that refuse packets (`fib_props`, `fib6_prop`): the errno,
+/// and for throw the next rule. They have no device to IPv4 and lo to IPv6.
+fn a_route_refuses_its_packets_by_type() -> TestResult {
+    use crate::ipv6::route::{find_in, Flow6, NextHop};
+    const NET: u64 = 0x6e73_7283;
+    const NEAR: [u8; 4] = [198, 51, 100, 0];
+    const DST6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let find4 = || fib_lookup(&Flow4::to(NET, Ipv4Addr(FAR))).map(|a| a.route.table);
+    let find6 = || match find_in(NET, &DST6, None, &Flow6::default()) {
+        Ok(NextHop::Direct(dev)) => Ok(dev),
+        Ok(_) => Err(None),
+        Err(why) => Err(why),
+    };
+    let types = [
+        (RTN_BLACKHOLE, EINVAL),
+        (RTN_UNREACHABLE, 113),
+        (RTN_PROHIBIT, 13),
+    ];
+    let v4 = in_namespace(NET, || {
+        for (kind, errno) in types {
+            let route = |kind| route_body(AF_INET, 24, TABLE_MAIN, kind, &NEAR, &[]);
+            if request_in(NET, RTM_NEWROUTE, CREATE, &route(kind)) != 0 {
+                return Err("an IPv4 route that refuses packets was refused");
+            }
+            if find4() != Err(Some(errno)) {
+                return Err("an IPv4 route refuses packets with another errno");
+            }
+            let shown = crate::route::snapshot_in(NET);
+            if !shown.iter().any(|r| r.dst == NEAR && r.iface == "*") {
+                return Err("an IPv4 route that refuses packets has a device");
+            }
+            if request_in(NET, RTM_DELROUTE, 0, &route(RTN_UNICAST)) != -ESRCH
+                || request_in(NET, RTM_DELROUTE, 0, &route(kind)) != 0
+                || find4() != Ok(TABLE_MAIN)
+            {
+                return Err("an IPv4 route is not deleted by its type");
+            }
+        }
+        let gateway = [(RTA_GATEWAY, &[192, 0, 2, 1][..])];
+        let with_hop = route_body(AF_INET, 24, TABLE_MAIN, RTN_PROHIBIT, &NEAR, &gateway);
+        if request_in(NET, RTM_NEWROUTE, CREATE, &with_hop) != -EINVAL {
+            return Err("an IPv4 route that refuses packets got a gateway");
+        }
+        // Table 100 has a default route, which packets thrown out do not take.
+        let first = body(AF_INET, FR_ACT_TO_TBL, 0, 100, &[]);
+        let throw = route_body(AF_INET, 24, 100, RTN_THROW, &NEAR, &[]);
+        if request_in(NET, RTM_NEWRULE, CREATE, &first) != 0 || find4() != Ok(100) {
+            return Err("a rule for all packets was refused");
+        }
+        if request_in(NET, RTM_NEWROUTE, CREATE, &throw) != 0 || find4() != Ok(TABLE_MAIN) {
+            return Err("an IPv4 throw route did not leave packets to the next rule");
+        }
+        Ok(())
+    });
+    if v4 != TestResult::Pass {
+        return v4;
+    }
+    in_namespace6(NET, || {
+        for (kind, errno) in types {
+            let route = route_body(AF_INET6, 128, TABLE_MAIN, kind, &DST6, &[]);
+            if request_in(NET, RTM_NEWROUTE, CREATE, &route) != 0 {
+                return Err("an IPv6 route that refuses packets was refused");
+            }
+            if find6() != Err(Some(errno)) {
+                return Err("an IPv6 route refuses packets with another errno");
+            }
+            let shown = crate::ipv6::route::list_groups_in(NET);
+            let of_lo = shown.iter().any(|group| {
+                let route = &group.routes[0];
+                (group.kind, route.iface.as_str(), route.metric) == (kind, "lo", 1024)
+            });
+            if !of_lo {
+                return Err("an IPv6 route that refuses packets is not shown as one");
+            }
+            if request_in(NET, RTM_DELROUTE, 0, &route) != 0 || find6().is_err() {
+                return Err("an IPv6 route that refuses packets was not deleted");
+            }
+            // With its device, as a dump shows it and `ip route flush` returns it.
+            let index = 1u32.to_ne_bytes();
+            let lo = [(RTA_OIF, &index[..])];
+            let route = route_body(AF_INET6, 128, TABLE_MAIN, kind, &DST6, &lo);
+            if request_in(NET, RTM_NEWROUTE, CREATE, &route) != 0
+                || find6() != Err(Some(errno))
+                || request_in(NET, RTM_DELROUTE, 0, &route) != 0
+                || find6().is_err()
+            {
+                return Err("an IPv6 route that refuses packets was refused with its device");
+            }
+        }
+        let first = body(AF_INET6, FR_ACT_TO_TBL, 0, 100, &[]);
+        let throw = route_body(AF_INET6, 128, 100, RTN_THROW, &DST6, &[]);
+        if request_in(NET, RTM_NEWRULE, CREATE, &first) != 0
+            || find6().as_deref() != Ok("rule6test0")
+        {
+            return Err("a rule for all IPv6 packets was refused");
+        }
+        if request_in(NET, RTM_NEWROUTE, CREATE, &throw) != 0
+            || find6().as_deref() != Ok("rule6main0")
+        {
+            return Err("an IPv6 throw route did not leave packets to the next rule");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_route_refuses_its_packets_by_type);

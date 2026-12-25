@@ -143,6 +143,9 @@ pub struct FibAlias {
     /// `rtm_tos`: a route with one is for packets with this type of service
     /// only, and is looked at before those with none.
     pub tos: u8,
+    /// `fa_type`, an `RTN_*`. A route that refuses its packets ([`refusal`]) has
+    /// no device: `route.iface` is empty.
+    pub(crate) kind: u8,
     /// RTNH_F_LINKDOWN: the device has no carrier.
     pub(crate) linkdown: bool,
     /// The gateway does not answer (NUD_FAILED). Kept for a default route that
@@ -154,9 +157,39 @@ pub struct FibAlias {
     pub(crate) default_at: i32,
 }
 
+/// The type of a route of `table` for which none is named.
+pub(crate) fn default_kind(table: u32) -> u8 {
+    if table == TABLE_LOCAL {
+        crate::netlink_route::RTN_LOCAL
+    } else {
+        crate::netlink_route::RTN_UNICAST
+    }
+}
+
+/// `fib_props[].error`, `fib6_prop`: the errno for the packets of a route of
+/// type `kind`. `EAGAIN` leaves them to the next rule (`RTN_THROW`).
+pub(crate) fn refusal(kind: u8) -> Option<i32> {
+    use crate::netlink_route::{RTN_BLACKHOLE, RTN_PROHIBIT, RTN_THROW, RTN_UNREACHABLE};
+    use narf_lib::errno::{EACCES, EAGAIN, EHOSTUNREACH, EINVAL};
+    match kind {
+        RTN_BLACKHOLE => Some(EINVAL as i32),
+        RTN_UNREACHABLE => Some(EHOSTUNREACH as i32),
+        RTN_PROHIBIT => Some(EACCES as i32),
+        RTN_THROW => Some(EAGAIN as i32),
+        _ => None,
+    }
+}
+
+/// What a table answers for a route that refuses its packets with `errno`: that,
+/// or to go on with the next rule (`fib_rules_lookup`).
+pub(crate) fn refused<T>(errno: i32) -> Option<Result<T, i32>> {
+    (errno != narf_lib::errno::EAGAIN as i32).then_some(Err(errno))
+}
+
 impl From<Route> for FibAlias {
     fn from(route: Route) -> Self {
         Self {
+            kind: default_kind(route.table),
             route,
             tos: 0,
             linkdown: false,
@@ -178,6 +211,7 @@ impl FibAlias {
     fn same_info(&self, other: &Self) -> bool {
         let (a, b) = (&self.route, &other.route);
         self.onlink == other.onlink
+            && self.kind == other.kind
             && a.gateway == b.gateway
             && a.iface == b.iface
             && a.src_hint == b.src_hint
@@ -202,9 +236,10 @@ impl FibAlias {
     /// What `fib_table_lookup` asks of a route of the longest prefix.
     fn serves(&self, flow: &Flow4<'_>) -> bool {
         self.serves_tos(flow.tos)
-            && (flow.any_carrier || !self.unusable())
             && (!flow.onlink || self.route.scope >= Scope::Link)
-            && flow.oif.is_none_or(|name| self.route.iface == name)
+            && (refusal(self.kind).is_some()
+                || ((flow.any_carrier || !self.unusable())
+                    && flow.oif.is_none_or(|name| self.route.iface == name)))
     }
 }
 
@@ -375,6 +410,8 @@ pub struct RouteMatch<'a> {
     pub gateway: Option<Ipv4Addr>,
     /// 0 (`RTPROT_UNSPEC`) matches any protocol.
     pub protocol: u8,
+    /// 0 (`RTN_UNSPEC`) matches any type.
+    pub kind: u8,
     pub tos: u8,
     /// RT_SCOPE_NOWHERE (255) is `None`.
     pub scope: Option<u8>,
@@ -395,6 +432,7 @@ impl RouteMatch<'_> {
                 .gateway
                 .is_none_or(|gateway| route.gateway == Some(gateway))
             && (self.protocol == 0 || route.protocol == self.protocol)
+            && (self.kind == 0 || alias.kind == self.kind)
     }
 }
 
@@ -790,15 +828,20 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
     let fib = ROUTE_TABLE.of(net_ns_id);
     let fib = fib.lock();
     let mut out = Vec::new();
-    for r in fib
+    for a in fib
         .table(TABLE_MAIN)
         .into_iter()
         .flat_map(|t| t.by_address())
-        .map(|a| &a.route)
     {
+        use crate::netlink_route::{RTN_PROHIBIT, RTN_UNREACHABLE};
+        let r = &a.route;
         // `fib_flag_trans`: RTF_UP is always set; RTF_GATEWAY when a gateway
-        // exists; RTF_HOST for a full prefix.
+        // exists; RTF_HOST for a full prefix; RTF_REJECT for two of the types
+        // that refuse their packets.
         let mut flags: u16 = 0x0001;
+        if matches!(a.kind, RTN_UNREACHABLE | RTN_PROHIBIT) {
+            flags |= 0x0200;
+        }
         if r.gateway.is_some() {
             flags |= 0x0002;
         }
@@ -808,7 +851,11 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
         let gateway = r.gateway.map(|g| g.0).unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
-            iface: r.iface.clone(),
+            iface: if r.iface.is_empty() {
+                String::from("*")
+            } else {
+                r.iface.clone()
+            },
             dst: r.dst.addr.0,
             gateway,
             flags,
@@ -879,6 +926,9 @@ pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
             let table = table_in(tables, id)?;
             let (node, mut at) = table_lookup(table, flow)?;
             let held = table.items_mut(node);
+            if let Some(errno) = refusal(held[at].kind) {
+                return refused(errno);
+            }
             let route = &held[at].route;
             if rule.is_some_and(|rule| rule.suppresses(route.dst.prefix_len, &route.iface)) {
                 return None;
@@ -914,6 +964,7 @@ fn table_lookup(table: &PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<(At, u
             // tiebreaker.
             let liked = flow
                 .preferred
+                .filter(|_| refusal(held[best].kind).is_none())
                 .filter(|name| *name != held[best].route.iface)
                 .and_then(|name| {
                     serving

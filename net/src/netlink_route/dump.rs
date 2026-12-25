@@ -28,13 +28,13 @@ use alloc::vec::Vec;
 
 use super::{
     build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
-    build_newroute_v6, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in,
-    frame_message, ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
-    EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI,
-    NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION,
-    RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP,
-    RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_LOCAL, RTN_UNICAST,
+    build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in, frame_message,
+    ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule, LinkInfo, NeighInfo,
+    Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG,
+    NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
+    NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
+    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 pub const ERANGE: i32 = 34;
@@ -1336,18 +1336,17 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         if filter.table_id != 0 && route.table != filter.table_id {
             continue;
         }
-        let Some(link) = links.iter().find(|link| link.name == route.iface) else {
-            continue;
+        let link = links.iter().find(|link| link.name == route.iface);
+        let ifindex = match link {
+            Some(link) => link.ifindex,
+            // It refuses its packets, and has no device.
+            None if route.iface.is_empty() => 0,
+            None => continue,
         };
-        let rt_type = if route.table == crate::route::TABLE_LOCAL {
-            RTN_LOCAL
-        } else {
-            RTN_UNICAST
-        };
-        if !filter.matches(route.protocol, rt_type, link.ifindex) {
+        if !filter.matches(route.protocol, alias.kind, ifindex) {
             continue;
         }
-        d.push(build_newroute(alias, link.ifindex, d.seq, 0), flags);
+        d.push(build_newroute(alias, ifindex, d.seq, 0), flags);
     }
     d.links = links;
     Ok(())
@@ -1384,18 +1383,22 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         let link = links.iter().find(|link| link.name == route.iface)?;
         Some(link.ifindex)
     };
-    let link_of = |route: &crate::ipv6::route::Route| {
-        ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
+    let link_of = |route: &crate::ipv6::route::Route, kind: u8| {
+        ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, kind, *ifindex))
     };
     if filter.dump_routes {
-        for (table, group) in crate::ipv6::route::list_groups_in(d.net_ns_id) {
-            if !shown(table) {
+        for group in crate::ipv6::route::list_groups_in(d.net_ns_id) {
+            if !shown(group.table) {
                 continue;
             }
             // `rt6_dump_route`: a filter that one of several next hops passes
             // shows the whole route.
-            let passes = group.iter().any(|route| link_of(route).is_some());
+            let passes = group
+                .routes
+                .iter()
+                .any(|route| link_of(route, group.kind).is_some());
             let hops: Vec<_> = group
+                .routes
                 .iter()
                 .filter_map(|route| Some((route, ifindex_of(route)?)))
                 .collect();
@@ -1403,16 +1406,24 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                 // An attribute holds 64 KiB, and programs read 32 KiB at once:
                 // a route with more next hops is shown in parts.
                 for hops in hops.chunks(1024) {
-                    d.push(build_newroute_v6(table, hops, d.seq, 0), flags);
+                    let node = Node6 {
+                        table: group.table,
+                        kind: group.kind,
+                        rtm_flags: 0,
+                        mtu: None,
+                        hops,
+                    };
+                    d.push(build_route_v6(&node, d.seq, 0), flags);
                 }
             }
         }
     }
     if filter.dump_exceptions {
         for (table, route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
-            if let Some(ifindex) = link_of(&route).filter(|_| shown(table)) {
+            if let Some(ifindex) = link_of(&route, RTN_UNICAST).filter(|_| shown(table)) {
                 let exception = Node6 {
                     table,
+                    kind: RTN_UNICAST,
                     rtm_flags: RTM_F_CLONED,
                     mtu,
                     hops: &[(&route, ifindex)],

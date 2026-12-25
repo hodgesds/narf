@@ -21,7 +21,7 @@ use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute
 use crate::fib_rules::{RuleFlow, THIS_HOST};
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::prefix_trie::At;
-use crate::route::{ports_of, RouteBy, TABLE_MAIN};
+use crate::route::{ports_of, refusal, RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
 #[derive(Copy, Clone, Debug)]
@@ -63,8 +63,8 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
         ..held.partition_point(|r| r.route.metric <= metric)
 }
 
-/// `fib6_add_rt2node`: add `route` to `table` as an RTM_NEWROUTE with `nlflags`
-/// asks.
+/// `fib6_add_rt2node`: add `route` of type `kind` (`RTN_*`) to `table` as an
+/// RTM_NEWROUTE with `nlflags` asks.
 ///
 /// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
 /// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
@@ -76,6 +76,7 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 pub(crate) fn insert_in(
     net_ns_id: u64,
     table: u32,
+    kind: u8,
     route: Route,
     nlflags: u16,
     any_iface: bool,
@@ -83,7 +84,10 @@ pub(crate) fn insert_in(
     let routes = ROUTES.of_mut(net_ns_id);
     let mut tables = routes.lock();
     let g = tables.new_table(table);
-    let entry = NamespacedRoute::new(net_ns_id, route, false);
+    let entry = NamespacedRoute {
+        kind,
+        ..NamespacedRoute::new(net_ns_id, route, false)
+    };
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
     let equals = node.map(|node| (node, of_metric(g.items(node), entry.route.metric)));
@@ -207,17 +211,19 @@ pub(crate) fn gateway_device_in(
 }
 
 /// The device of the route to `gateway` in one table, `Some(None)` if it leads
-/// through a gateway.
+/// through a gateway or refuses its packets.
 fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<String>> {
     let now = monotonic_ns();
     let mut up = g.longest(key(gateway));
     while let Some(node) = up {
-        let found = g.items(node).iter().map(|r| &r.route).find(|r| {
+        let found = g.items(node).iter().find(|r| {
+            let r = &r.route;
             (r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
                 && oif.is_none_or(|oif| r.iface == oif)
         });
         if let Some(r) = found {
-            return Some(r.gateway.is_none().then(|| r.iface.clone()));
+            let direct = r.route.gateway.is_none() && refusal(r.kind).is_none();
+            return Some(direct.then(|| r.route.iface.clone()));
         }
         up = g.shorter(node);
     }
@@ -390,33 +396,50 @@ fn address_at(packet: &[u8], at: usize) -> [u8; 16] {
     a
 }
 
-/// Every route as rtnetlink shows them, with the number of its table: siblings
-/// together, the others each for itself, in the order of [`super::list_all`].
-pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<(u32, Vec<Route>)> {
+/// A route as rtnetlink shows it.
+#[derive(Clone, Debug)]
+pub(crate) struct Group {
+    pub(crate) table: u32,
+    /// `fib6_type`.
+    pub(crate) kind: u8,
+    /// The siblings, or the one route.
+    pub(crate) routes: Vec<Route>,
+}
+
+/// Every route as rtnetlink shows them: siblings together, the others each for
+/// itself, in the order of [`super::list_all`].
+pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<Group> {
     let tables = ROUTES.of(net_ns_id);
     let tables = tables.lock();
     let mut groups = Vec::new();
     for (id, table) in tables.all() {
-        groups.extend(groups_of(table).into_iter().map(|group| (id, group)));
+        groups_of(id, table, &mut groups);
     }
-    groups
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
-fn groups_of(table: &Fib6) -> Vec<Vec<Route>> {
-    let mut groups: Vec<(bool, Vec<Route>)> = Vec::new();
+/// Add the routes of `table`, with whether they have siblings.
+fn groups_of(id: u32, table: &Fib6, groups: &mut Vec<(bool, Group)>) {
+    let start = groups.len();
     for r in table.inner_first() {
         let shares = r.shares();
         // Routes of one prefix are listed one after the other, by metric.
-        let group = groups.iter_mut().rev().take_while(|(_, group)| {
-            let first = &group[0];
+        let group = groups[start..].iter_mut().rev().take_while(|(_, group)| {
+            let first = &group.routes[0];
             first.prefix == r.route.prefix
                 && first.prefix_len == r.route.prefix_len
                 && first.metric == r.route.metric
         });
         match group.filter(|(other, _)| shares && *other).last() {
-            Some((_, group)) => group.push(r.route.clone()),
-            None => groups.push((shares, alloc::vec![r.route.clone()])),
+            Some((_, group)) => group.routes.push(r.route.clone()),
+            None => groups.push((
+                shares,
+                Group {
+                    table: id,
+                    kind: r.kind,
+                    routes: alloc::vec![r.route.clone()],
+                },
+            )),
         }
     }
-    groups.into_iter().map(|(_, group)| group).collect()
 }

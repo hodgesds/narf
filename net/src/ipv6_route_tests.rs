@@ -13,6 +13,7 @@ use crate::ipv6::route::{
     lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey, PREF_HIGH, PREF_LOW,
     PREF_MEDIUM, RTPROT_BOOT,
 };
+use crate::netlink_route::RTN_UNICAST;
 use crate::prefix_trie::PrefixTrie;
 use crate::route::TABLE_MAIN;
 use crate::route_tests::{mask, result, Numbers};
@@ -170,7 +171,7 @@ fn ipv6_route_flags_do_as_in_linux() -> TestResult {
         if iface.starts_with(|c: char| c.is_ascii_uppercase()) {
             r.gateway = None;
         }
-        insert_in(NS, TABLE_MAIN, r, flags, any_iface)
+        insert_in(NS, TABLE_MAIN, RTN_UNICAST, r, flags, any_iface)
             .err()
             .map_or(0, i64::from)
     };
@@ -225,7 +226,8 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, TABLE_MAIN, of(dev), flags, true).map_err(|_| "a sibling is refused")?;
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, of(dev), flags, true)
+                .map_err(|_| "a sibling is refused")?;
         }
         if !learn_in(NS, of("fib6m4")) {
             return Err("an advertised route is refused");
@@ -255,7 +257,7 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
             return Err("the siblings do not share the flows evenly");
         }
         let groups = list_groups_in(NS);
-        let sizes: Vec<usize> = groups.iter().map(|(_, routes)| routes.len()).collect();
+        let sizes: Vec<usize> = groups.iter().map(|group| group.routes.len()).collect();
         if sizes != [3, 1] {
             return Err("siblings are not shown as one route");
         }
@@ -311,7 +313,8 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
             let sibling = route(PREFIX, 32, dev, 7, PREF_MEDIUM);
-            insert_in(NS, TABLE_MAIN, sibling, flags, true).map_err(|_| "a sibling is refused")?;
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, sibling, flags, true)
+                .map_err(|_| "a sibling is refused")?;
         }
         let mut taken = [0u32; 2];
         for i in 0..200u128 {

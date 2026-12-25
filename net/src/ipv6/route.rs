@@ -51,9 +51,10 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet};
+use crate::netlink_route::RTN_UNICAST;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
-use crate::route::{NoRoute, TABLE_LOCAL, TABLE_MAIN};
+use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 
 mod change;
 
@@ -125,6 +126,9 @@ const ROUTER_PROBE_NS: u64 = 60_000_000_000;
 struct NamespacedRoute {
     net_ns_id: u64,
     route: Route,
+    /// `fib6_type`, an `RTN_*`. A route that refuses its packets
+    /// ([`refusal`]) is one out of lo (`RTF_REJECT`).
+    kind: u8,
     /// From a Router Advertisement (`RTF_ADDRCONF`). Another advertisement
     /// changes or removes it, and changes no route that is not one.
     learned: bool,
@@ -140,6 +144,7 @@ impl NamespacedRoute {
         Self {
             net_ns_id,
             route,
+            kind: RTN_UNICAST,
             learned,
             silent_since: None,
             ask: false,
@@ -315,7 +320,7 @@ impl Tables {
             others,
             rules,
         } = self;
-        let mut elsewhere: Option<Place> = None;
+        let mut elsewhere: Option<Result<Place, i32>> = None;
         let found = rules.lookup(
             || flow.for_rules(dst, oif),
             |id, rule| {
@@ -326,17 +331,21 @@ impl Tables {
                 };
                 let (node, at) = pol_route(table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];
-                if rule.is_some_and(|rule| !found.may_serve(rule, dst, flow)) {
-                    return None;
-                }
+                let answer = match refusal(found.kind) {
+                    Some(errno) => refused(errno)?,
+                    None if rule.is_some_and(|rule| !found.may_serve(rule, dst, flow)) => {
+                        return None;
+                    }
+                    None => Ok((id, node, at)),
+                };
                 if oif.is_some_and(|oif| found.route.iface != oif) {
-                    elsewhere.get_or_insert((id, node, at));
+                    elsewhere.get_or_insert(answer);
                     return None;
                 }
-                Some(Ok((id, node, at)))
+                Some(answer)
             },
         );
-        found.or(elsewhere.map(Ok))
+        found.or(elsewhere)
     }
 }
 
@@ -622,7 +631,8 @@ pub fn list_all_in(net_ns_id: u64) -> Vec<Route> {
         .collect()
 }
 
-/// The routes of the main table to exactly `prefix/prefix_len`.
+/// The routes of the main table to exactly `prefix/prefix_len`, but for those
+/// that refuse their packets.
 pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) -> Vec<Route> {
     let routes = ROUTES.of(net_ns_id);
     let tables = routes.lock();
@@ -630,8 +640,10 @@ pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) 
     let Some(node) = g.find(key(prefix), prefix_len) else {
         return Vec::new();
     };
-    let held = g.items(node).iter().map(|entry| &entry.route);
-    held.filter(|r| r.prefix == *prefix).cloned().collect()
+    let held = g.items(node).iter();
+    held.filter(|entry| entry.route.prefix == *prefix && refusal(entry.kind).is_none())
+        .map(|entry| entry.route.clone())
+        .collect()
 }
 
 /// How many routes and rules namespace `net_ns_id` has.
@@ -698,9 +710,14 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     let routes = ROUTES.of(net_ns_id);
     let g = routes.lock();
     let mut out = Vec::with_capacity(g.len());
-    for r in g.routes().map(|entry| &entry.route) {
+    for entry in g.routes() {
+        let r = &entry.route;
         let gateway = r.gateway.unwrap_or([0u8; 16]);
-        let mut flags: u32 = 0x0001; // RTF_UP
+        let mut flags: u32 = if refusal(entry.kind).is_some() {
+            0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
+        } else {
+            0x0001 // RTF_UP
+        };
         if r.gateway.is_some() {
             flags |= 0x0002; // RTF_GATEWAY
         }
@@ -809,7 +826,7 @@ pub fn find_in(
             Err(None) => {
                 let routes = ROUTES.of(net_ns_id);
                 let g = routes.lock();
-                let first = g.main.inner_first().next();
+                let first = g.main.inner_first().find(|r| refusal(r.kind).is_none());
                 first
                     .map(|r| NextHop::Direct(r.route.iface.clone()))
                     .ok_or(None)
