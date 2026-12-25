@@ -46,6 +46,7 @@ core::ptr::drop_in_place<narf_drivers_fs_btrfs::volume::BtrfsVolume<narf_block::
 core::ptr::drop_in_place<narf_drivers_thunderbolt::xdomain::PropDir> # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 core::ptr::drop_in_place<narf_drivers_wireless_iwlwifi::iwlwifi::security::Session> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_userspace::seccomp::SeccompFilter> # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 core::slice::sort::shared::pivot::median3_rec # core sort pivot selection on shrinking ranges; depth O(log n)
 core::slice::sort::stable::quicksort::quicksort # core stable sort partition recursion; smaller side recursed, depth O(log n)
 core::slice::sort::unstable::quicksort::quicksort # core unstable sort (pdqsort) partition recursion; depth O(log n), introsort-capped
@@ -87,6 +88,8 @@ narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_
 narf_memory::address_space::region_index::RegionIndex<V>::remove_index # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::visit_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::visit_range_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
+narf_modules::kabi_pci_firmware_abi::decode::build # firmware value decoding; depth is value nesting, checked by `visit` against MAX_DEPTH (4)
+narf_modules::kabi_pci_firmware_abi::decode::visit # firmware value decoding; depth is value nesting, capped by MAX_DEPTH (4)
 narf_modules::kabi_pci_firmware::encode::budget # firmware value encoding budget; depth is value nesting, capped by abi::MAX_DEPTH (4)
 narf_modules::kabi_platform::decode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
@@ -96,6 +99,7 @@ narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; dept
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU
 narf_time::timerqueue::check # red-black timer tree validation; depth is tree height, O(log n)
+narf_userspace::handlers::open_impl_reserved # an open that starts over at a /proc link's target or after a lost create; at most OPEN_JUMPS (4) and OPEN_CREATE_REWALKS (2) times
 narf_userspace::handlers::stat_ino_path_dir_aware_depth # pathname component walk with explicit depth parameter; depth is path component count
 narf_userspace::handlers::unix_socket_path_key_depth # pathname component walk with explicit depth parameter; depth is path component count
 narf_userspace::keyring::ring::Walk::descend # keyring search; depth is capped at MAX_DEPTH (6), as Linux's KEYRING_SEARCH_MAX_DEPTH
