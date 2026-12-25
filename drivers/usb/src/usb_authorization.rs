@@ -32,8 +32,9 @@
 //!   device: its interface and ports go and its devices are disconnected,
 //!   or they come back and its ports are enumerated again.
 //!
-//! The supervisor carries out each change ([`run_pending`]), since it owns
-//! the controller's enumeration state.
+//! The supervisor carries out each change ([`run_pending`], and
+//! `legacy::run_authorization` on EHCI, OHCI and UHCI), since it owns the
+//! controller's enumeration state.
 //!
 //! Gaps against Linux (each `// LINUX-GAP` below):
 //! - a store returns before the supervisor has acted;
@@ -88,20 +89,20 @@ static BUS_POLICY: IrqSafeSpinLock<Vec<(u8, u32)>> = IrqSafeSpinLock::new(Vec::n
 
 /// A bus's root hub state.
 #[derive(Copy, Clone, Debug)]
-struct Bus {
+pub(crate) struct Bus {
     busnum: u8,
     controller: u8,
     /// The root hub's `authorized`.
     authorized: bool,
     /// What the root hub's configuration reflects.
-    applied: bool,
+    pub(crate) applied: bool,
     /// `HCD_FLAG_INTF_AUTHORIZED`, set by `usb_add_hcd`.
     intf_default: bool,
 }
 
 static BUSES: IrqSafeSpinLock<Vec<Bus>> = IrqSafeSpinLock::new(Vec::new());
 
-fn with_bus<R>(busnum: u8, f: impl FnOnce(&mut Bus) -> R) -> R {
+pub(crate) fn with_bus<R>(busnum: u8, f: impl FnOnce(&mut Bus) -> R) -> R {
     let mut g = BUSES.lock();
     if let Some(b) = g.iter_mut().find(|b| b.busnum == busnum) {
         return f(b);
@@ -365,7 +366,7 @@ pub(crate) fn port_disconnected(controller: u8, root_port: u8, route: Route) {
 
 /// The devices below the hub at `(root_port, route)` were disconnected
 /// (the hub was unconfigured): their decisions end.
-fn forget_below(controller: u8, root_port: u8, route: Route) {
+pub(crate) fn forget_below(controller: u8, root_port: u8, route: Route) {
     let gone = |loc: &Loc| {
         loc.0 == controller && loc.1 == root_port && loc.2 != route && under(loc.2, route)
     };
@@ -401,7 +402,7 @@ fn request(loc: Loc, value: bool) {
 }
 
 /// The decisions on `controller` its devices do not reflect yet.
-fn device_work(controller: u8) -> Vec<(Loc, bool)> {
+pub(crate) fn device_work(controller: u8) -> Vec<(Loc, bool)> {
     DEVICES
         .lock()
         .iter()
@@ -410,7 +411,7 @@ fn device_work(controller: u8) -> Vec<(Loc, bool)> {
         .collect()
 }
 
-fn mark_applied(loc: Loc, value: bool) {
+pub(crate) fn mark_applied(loc: Loc, value: bool) {
     if let Some(d) = DEVICES.lock().iter_mut().find(|d| d.loc == loc) {
         d.applied = value;
     }
@@ -423,7 +424,7 @@ pub fn root_hub_authorized(busnum: u8) -> bool {
     with_bus(busnum, |b| b.authorized)
 }
 
-fn root_hub_work(controller: u8) -> Vec<(u8, bool)> {
+pub(crate) fn root_hub_work(controller: u8) -> Vec<(u8, bool)> {
     BUSES
         .lock()
         .iter()
@@ -518,7 +519,7 @@ fn drivers_probe(buf: &[u8]) -> Result<(), FsError> {
 }
 
 /// The interface jobs queued for `controller`.
-fn take_jobs(controller: u8) -> Vec<Job> {
+pub(crate) fn take_jobs(controller: u8) -> Vec<Job> {
     let mut g = JOBS.lock();
     let (mine, rest): (Vec<Job>, Vec<Job>) = g.drain(..).partition(|j| match j {
         Job::Unbind(k, _) | Job::Probe(k, _) => k.0 == controller,

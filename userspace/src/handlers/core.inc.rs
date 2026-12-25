@@ -1948,18 +1948,14 @@ unsafe fn mint_shared_ring_pair(
 /// numeric convention so a libc consumer's `<fcntl.h>` lines up.
 pub const O_CREAT: u64 = 0o100;
 
-/// Shared open path. Resolves `path_owned_raw` (relative paths against the
-/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
-/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
-/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
-/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
-/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+/// The process and the namespace that `path` names when it is
+/// `/proc/<pid>/ns/<flavour>`, for a `caller` whose procfs is at `proc_prefix`.
 #[cfg(feature = "container")]
-fn proc_namespace_fd_from_path(
+fn proc_namespace_link(
     caller: u64,
     path: &str,
     proc_prefix: &str,
-) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
+) -> Option<(u64, crate::namespaces::NsFlavour)> {
     use crate::namespaces::NsFlavour;
 
     let relative = path.strip_prefix(proc_prefix)?.strip_prefix('/')?;
@@ -2011,7 +2007,26 @@ fn proc_namespace_fd_from_path(
     if components.next().is_some() {
         return None;
     }
-    namespace_fd_for_task(target_task, flavour)
+    Some((target_task, flavour))
+}
+
+/// The namespace that the link `/proc/<pid>/ns/<flavour>` at `path` leads to;
+/// `Ok(None)` when `path` is no such link. `proc_ns_get_link`: following it
+/// takes ptrace access to its process, `EACCES` otherwise.
+#[cfg(feature = "container")]
+fn proc_namespace_fd_from_path(
+    caller: u64,
+    path: &str,
+    proc_prefix: &str,
+    creds: PtraceCreds,
+) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+    let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(caller, owner, creds) {
+        return Err(EACCES);
+    }
+    Ok(namespace_fd_for_task(owner, flavour))
 }
 
 /// `fs/open.c::build_open_how` + the flag half of `build_open_flags`, as the
@@ -2057,6 +2072,13 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// Shared open path. Resolves `path_owned_raw` (relative paths against the
+/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
+/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
+/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
+/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
+/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+///
 /// `start` is where the walk starts: see [`walk_path`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
@@ -2577,7 +2599,15 @@ fn open_impl_reserved(
     #[cfg(feature = "container")]
     if mnt_len == 0 && flags & 0o400000 == 0 {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
+        let found = proc_namespace_fd_from_path(task, path, &proc_prefix, PtraceCreds::Fs);
+        let nsfd = match found {
+            Ok(nsfd) => nsfd,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        if let Some(nsfd) = nsfd {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops,
@@ -2629,57 +2659,26 @@ fn open_impl_reserved(
                         return;
                     }
                 }
-                // Linux `vfs_tmpfile`: the anonymous inode is born with the
-                // CALLER's requested mode (& ~umask) and `inode_init_owner`
-                // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
-                // root:0600. Qt's QSaveFile/QTemporaryFile (KConfig's atomic
-                // config writer) creates via O_TMPFILE then `linkat()`s the node
-                // into place; a root:0600 temp made the plasmalogin greeter's own
-                // ~/.config/kdedefaults/* files unreadable to it (uid 957) once
-                // linked — KConfig reported "inaccessible config location" and the
-                // greeter never rendered.
-                let tmp_mode = if create_mode & 0o7777 != 0 {
-                    (create_mode & !current_umask()) & 0o7777
-                } else {
-                    0o600
-                };
                 let served = dir.create_served(
                     narf_filesystem::ServedCreate::Tmpfile {
                         flags: served_open_flags(flags),
                     },
                     (create_mode & 0o7777) as u16,
                 );
-                let owned_by_server = served.is_some();
-                let made = served.unwrap_or_else(|| dir.tmpfile(tmp_mode));
-                let node = match poll_blocking(made) {
-                    Some(Ok(node)) => node,
-                    Some(Err(error)) if owned_by_server => {
-                        ctx.set_return(errno_ret(copy_fs_errno(error)));
-                        return;
-                    }
-                    // `may_o_create`'s answers, and a server's that is gone.
-                    Some(Err(
-                        error @ (narf_filesystem::FsError::PermissionDenied
-                        | narf_filesystem::FsError::OperationNotPermitted
-                        | narf_filesystem::FsError::Overflow
-                        | narf_filesystem::FsError::NotConnected),
-                    )) => {
-                        ctx.set_return(errno_ret(copy_fs_errno(error)));
-                        return;
-                    }
-                    // The filesystem has no such operation after all, as a
-                    // server that answers `ENOSYS` to FUSE_TMPFILE.
-                    _ => {
-                        ctx.set_return(errno_ret(EOPNOTSUPP));
+                let made = match served {
+                    // The server gives it its owner and its mode.
+                    Some(served) => poll_blocking(served)
+                        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+                        .map_err(tmpfile_errno),
+                    None => make_tmpfile(&*dir, (create_mode & 0o7777) as u16),
+                };
+                let node = match made {
+                    Ok(node) => node,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
                         return;
                     }
                 };
-                // inode_init_owner: stamp the creating task's fsuid/fsgid so a
-                // later `linkat` materialises a file the creator actually owns.
-                if !owned_by_server {
-                    let accessor = current_accessor(task);
-                    let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
-                }
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
@@ -2934,6 +2933,10 @@ fn open_impl_reserved(
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                if noatime_refuses_open(task, flags, dirops.dir_owners()) {
+                    ctx.set_return(errno_ret(EPERM));
+                    return;
+                }
                 let dir = crate::landlock::Found::Dir(&*dirops);
                 match crate::landlock::file_open(task, path, dir, landlock_open) {
                     Ok(denied) => reservation.deny_landlock(denied),
@@ -3174,6 +3177,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::ConnectionRefused => 111, // ECONNREFUSED
                         narf_filesystem::FsError::ConnectionAborted => 103, // ECONNABORTED
+                        narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -3377,7 +3381,7 @@ fn open_impl_reserved(
             );
             if !special {
                 let active = mount_active_at(task, path);
-                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, flags)));
+                ctx.set_return(errno_ret(read_only_mount_errno(task, &ops, active, flags)));
                 return;
             }
         }
@@ -3424,7 +3428,9 @@ fn open_impl_reserved(
 
     // `do_open` asks for nothing of a file that this open has made, so one that
     // starts out immutable (`efivarfs`) can be filled.
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3860,6 +3866,8 @@ fn mode_permits_open(
 ///                 return -EPERM;
 /// }
 /// ```
+///
+/// [`noatime_refuses_open`] is the last of them.
 fn inode_flags_refuse_open(
     ops: &dyn narf_filesystem::FileOps,
     flags: u64,
@@ -3872,6 +3880,11 @@ fn inode_flags_refuse_open(
     (may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0)
         || (iflags & narf_filesystem::FS_APPEND_FL != 0
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
+}
+
+/// "O_NOATIME can only be set by the owner or superuser."
+fn noatime_refuses_open(task: u64, flags: u64, (uid, gid): (u32, u32)) -> bool {
+    flags & u64::from(crate::fd::O_NOATIME) != 0 && !inode_owner_or_capable(task, uid, gid)
 }
 
 /// `handle_truncate` for an `O_TRUNC` open of the file `ops`, which is at `path`
@@ -3926,6 +3939,7 @@ fn truncate_on_open(
 /// the mount comes before all of these (`do_open`).
 #[inline(never)]
 fn read_only_mount_errno(
+    task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     flags: u64,
@@ -3935,7 +3949,9 @@ fn read_only_mount_errno(
     if flags & O_TRUNC != 0 || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
         return EROFS;
     }
-    if inode_flags_refuse_open(&**ops, flags, true, true) {
+    if inode_flags_refuse_open(&**ops, flags, true, true)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return EPERM;
     }
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
@@ -3984,7 +4000,7 @@ fn may_reopen(
         // The mount that it was opened on, which the path need not lead to.
         if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let active = source.mount_reference();
-            return Err(read_only_mount_errno(file, active, flags));
+            return Err(read_only_mount_errno(task, file, active, flags));
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
@@ -4011,7 +4027,9 @@ fn may_reopen(
                 .map_err(|errno| -errno)?;
         }
     }
-    if inode_flags_refuse_open(ops, flags, want_w, may_write) {
+    if inode_flags_refuse_open(ops, flags, want_w, may_write)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return Err(EPERM);
     }
     Ok(())
@@ -4360,6 +4378,7 @@ fn fanotify_read_to_user(
         return Ok(0);
     }
     let events = crate::mqueue::fanotify_drain(gid, cap);
+    let file_flags = crate::mqueue::fanotify_file_flags(gid);
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
     for event in events {
@@ -4418,7 +4437,7 @@ fn fanotify_read_to_user(
                     ops,
                     offset: 0,
                     flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
+                    status_flags: crate::fd::O_RDONLY | file_flags & crate::fd::O_NOATIME,
                 };
                 (fd, entry, denied)
             })
@@ -4507,7 +4526,9 @@ fn fanotify_landlock(
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
 /// is looked up in the caller's mount namespace, where `name_to_handle_at`
 /// found it and where the descriptor's name is read. `Err` is a positive errno.
-fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
+///
+/// LINUX-GAP: of the flags that the caller gives, only `O_NOATIME` counts.
+fn fanotify_open_object(task: u64, abs: &str, flags: u64) -> Result<u32, i64> {
     // Without symlinks, as the descriptor is to have it for a name.
     let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
     let abs = abs.as_str();
@@ -4521,8 +4542,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
     })
     .ok_or(ESTALE)?;
-    // `do_open_by_handle_at` opens through `path_openat`, with its
-    // `security_file_open`.
+    // `do_open_by_handle_at` opens through `path_openat`, with its `may_open`
+    // and `security_file_open`.
+    if noatime_refuses_open(task, flags, ops.owners()) {
+        return Err(EPERM);
+    }
     let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
     let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
@@ -4531,7 +4555,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         ops,
         offset: 0,
         flags: 0,
-        status_flags: crate::fd::O_RDONLY,
+        status_flags: crate::fd::O_RDONLY | flags as u32 & crate::fd::O_NOATIME,
     };
     let fd = reservation.install(entry).ok_or(EMFILE)?;
     crate::mqueue::notify_open(abs, is_dir);
@@ -4816,6 +4840,33 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
         }
     }
     mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
+}
+
+/// `vfs_tmpfile`: `vfs_prepare_mode`, then `inode_init_owner` and
+/// `posix_acl_create`, as for a file with a name. The inode is born with the
+/// caller's mode and ids or not at all: Qt's QSaveFile/QTemporaryFile (KConfig's
+/// atomic config writer) `linkat()`s it into place and has to be able to read it
+/// there. `Err` is a positive errno.
+#[inline(never)]
+fn make_tmpfile(
+    dir: &dyn narf_filesystem::DirOps,
+    mode: u16,
+) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+    let inherited = inherit_acls_from_parent(dir, mode, false);
+    poll_blocking(dir.tmpfile(u32::from(inherited.mode), inherited.uid, inherited.gid))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+        .and_then(|node| init_access_acl(&*node, &inherited).map(|()| node))
+        .map_err(tmpfile_errno)
+}
+
+/// The errno of a tmpfile that was not made.
+fn tmpfile_errno(error: narf_filesystem::FsError) -> i64 {
+    match error {
+        // The filesystem has no such operation after all, as a server that
+        // answers `ENOSYS` to FUSE_TMPFILE.
+        narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
+        error => copy_fs_errno(error),
+    }
 }
 
 /// `fs/namei.c::may_mknod` — the node-type screen `do_mknodat` runs before
@@ -5575,10 +5626,17 @@ fn stat_linux_path(
     #[cfg(feature = "container")]
     if follow_final {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
-            let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
-            stat_linux_ops(ctx, &ops, out_ptr);
-            return;
+        match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
+            Ok(Some(nsfd)) => {
+                let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                stat_linux_ops(ctx, &ops, out_ptr);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
     }
     let walked = if follow_final && !dir_named {
@@ -6250,9 +6308,12 @@ fn unix_inode_key(
 /// if (!S_ISSOCK(inode->i_mode)) err = -ECONNREFUSED;
 /// ```
 ///
-/// That nothing is there is for the caller to find out. Errors are positive
-/// errnos.
-pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
+/// That nothing is there is for the caller to find out, and so is whether the
+/// socket is of its type, and with that whether its inode was accessed. Errors
+/// are positive errnos.
+pub(crate) fn unix_find_path(
+    path: &str,
+) -> Result<(Option<UnixNodeKey>, Option<UnixInode>), i64> {
     let task = current_task_id();
     // Kept until the end: what follows is looked up where this walk ended.
     let walked = walk_path(task, path, WalkStart::default())
@@ -6278,7 +6339,13 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Err(ECONNREFUSED);
         }
         if key.is_some() {
-            return Ok(key);
+            // Not again within a tick, whatever the mount.
+            let inode = node.atime_needs_update(false).then(|| UnixInode {
+                mnt_flags: current_mount_flags_at(&walked),
+                active: mount_active_at(task, &walked),
+                node,
+            });
+            return Ok((key, inode));
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
         dir_inode_permission(&*dir, true, || {
@@ -6295,7 +6362,24 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
     // one by now, nobody has checked it.
     match unix_node_key(&walked) {
         Some((_, _, _, name)) if name.is_empty() => Err(ECONNREFUSED),
-        key => Ok(key),
+        key => Ok((key, None)),
+    }
+}
+
+/// The inode of a socket that [`unix_find_path`] found, on its mount.
+pub(crate) struct UnixInode {
+    node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    mnt_flags: u64,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+}
+
+impl UnixInode {
+    /// `unix_find_bsd`: `if (sk->sk_type == type) touch_atime(&path);`
+    pub(crate) fn accessed(&self) {
+        narf_filesystem::atime::touch_atime(&*self.node, self.mnt_flags, || {
+            let active = self.active.as_ref();
+            active.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        });
     }
 }
 
@@ -6539,6 +6623,44 @@ fn cross_dir_rename(
     }
 }
 
+/// `may_linkat`: whether `task` may give `file` another name. The error is a
+/// positive errno.
+///
+/// "Inode writeback is not safe when the uid or gid are invalid." And with
+/// `fs.protected_hardlinks`, a file of another owner has to pass
+/// `safe_hardlink_source`: an ordinary file, neither set-user-ID nor an
+/// executable set-group-ID one, that the caller may read and write.
+#[inline(never)]
+fn may_linkat(task: u64, file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    let (uid, gid) = file.owners();
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return Err(EOVERFLOW);
+    }
+    if !narf_filesystem::procfs::sys_fs::protected_hardlinks()
+        || inode_owner_or_capable(task, uid, gid)
+    {
+        return Ok(());
+    }
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o0010;
+    let mode = file.stat().mode;
+    let read_write = narf_filesystem::AccessRequest {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let safe = mode.file_type == narf_filesystem::FileType::File
+        && mode.perms & S_ISUID == 0
+        && mode.perms & (S_ISGID | S_IXGRP) != S_ISGID | S_IXGRP
+        && node_permission(task, Some(file), mode.perms, uid, gid, false, read_write).is_ok();
+    if safe {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 // ── link / linkat — hard links ─────────────────────────────────────
 //
 // Cross-parent links are routed through `DirOps::link_to` when both
@@ -6616,13 +6738,11 @@ fn link_impl(
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
-    // `may_linkat`: "Inode writeback is not safe when the uid or gid are
-    // invalid."
-    if resolve_file_absolute_ext(&old_path, false)
-        .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
-    {
-        ctx.set_return(errno_ret(EOVERFLOW));
-        return;
+    if let Some(file) = resolve_file_absolute_ext(&old_path, false) {
+        if let Err(errno) = may_linkat(task, &*file) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     // `/` is in no directory, and is refused as one.
     let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
@@ -6881,9 +7001,8 @@ fn link_fd_node_impl(
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
-    // `may_linkat`.
-    if narf_filesystem::has_unmapped_id(node.owners()) {
-        return -EOVERFLOW;
+    if let Err(errno) = may_linkat(task, &*node) {
+        return -errno;
     }
     // `security_path_link`, before `vfs_link`.
     if let Err(errno) = landlock_link_fd(task, &description, &*node, new_path, &*dir) {
@@ -7040,6 +7159,9 @@ fn readlink_impl(
             return;
         }
     };
+    if file.stat().mode.file_type == narf_filesystem::FileType::Symlink {
+        accessed_at(&*file, &path);
+    }
     readlink_node(ctx, &file, buf_ptr, buf_len);
 }
 
@@ -7333,6 +7455,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::ConnectionRefused => narf_lib::errno::ECONNREFUSED,
         narf_filesystem::FsError::ConnectionAborted => narf_lib::errno::ECONNABORTED,
+        narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
@@ -7363,6 +7486,10 @@ fn read_pipe_user(
     loop {
         match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
+                // An anonymous pipe has no access time to show.
+                if n != 0 && matches!(pipe, crate::pipe::Endpoint::Named(_)) {
+                    endpoint.description.accessed(&*endpoint.ops);
+                }
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
             }
@@ -8237,6 +8364,12 @@ fn copy_fd_to_fd(
     if total != 0 {
         crate::mqueue::notify_modify_description(&output.description, &*output.ops);
     }
+
+    // `filemap_splice_read`; `pipe_read` where it gave something.
+    if total != 0 || !input.ops.is_stream() {
+        input.description.accessed(&*input.ops);
+    }
+
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams
@@ -14511,7 +14644,13 @@ fn write_step(
     if let Err(error) = endpoint_remove_privs(endpoint, task) {
         return Ok(Some(Err(error)));
     }
-    crate::killable_wait::write(&endpoint.ops, offset, payload, sync)
+    crate::killable_wait::write(
+        &endpoint.ops,
+        Some(endpoint.description.clone()),
+        offset,
+        payload,
+        sync,
+    )
 }
 
 /// `RWF_APPEND`: this write appends, whatever the file was opened with.
@@ -14739,7 +14878,9 @@ fn transfer_iovecs_at(
         }
     }
 
-    if is_write && total != 0 {
+    if !is_write {
+        endpoint.description.accessed(&*endpoint.ops);
+    } else if total != 0 {
         crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
     }
     Ok((start, total))
@@ -15669,7 +15810,7 @@ fn place_clone_into_cgroup(
     cgroup_fd: u32,
     child_linux_id: u64,
     thread: bool,
-) -> Result<(), u64> {
+) -> Result<narf_filesystem::cgroupfs::Fork, u64> {
     let target = cgroup_of_fd(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
     let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
     let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
@@ -15688,6 +15829,7 @@ fn place_clone_into_cgroup(
             narf_filesystem::FsError::Busy => 16,    // EBUSY
             narf_filesystem::FsError::BadFd => 9,    // EBADF
             narf_filesystem::FsError::Unsupported => 95, // EOPNOTSUPP
+            narf_filesystem::FsError::TryAgain => 11, // EAGAIN
             _ => 22,                                 // EINVAL
         }
     });
@@ -15699,7 +15841,7 @@ fn place_clone_into_cgroup(
             child_linux_id,
             crate::mqueue::fd_path(parent_task, cgroup_fd),
             target.cgroup_id(),
-            result
+            result.as_ref().map(|_| ())
         );
     }
     result
@@ -15726,7 +15868,7 @@ pub fn place_clone_into_cgroup_for_test(
     cgroup_fd: u32,
     child_pid: u64,
 ) -> Result<(), u64> {
-    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false)
+    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false).map(drop)
 }
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CLONE_PARENT: u64 = 0x0000_8000;
@@ -16414,6 +16556,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     } else {
         None
     };
+    let mut fork_signals =
+        (flags & CLONE_THREAD == 0).then(|| ForkSignals::begin(process_state_key(parent_pid)));
+    if signals_go_before_fork(ctx) {
+        return;
+    }
 
     let parent_as = match current_address_space() {
         Some(a) => a,
@@ -16461,18 +16608,23 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         return;
     }
     // `cgroup_can_fork` → `pids_can_fork`, threads included: the child would
-    // take a level of the parent's cgroup past pids.max. A CLONE_INTO_CGROUP
-    // child joins its target instead, whose controllers decide at placement.
+    // take a level of the parent's cgroup past pids.max. It is counted from
+    // here on, and no more if this call fails. A CLONE_INTO_CGROUP child joins
+    // its target instead, whose controllers decide at placement.
     #[cfg(feature = "cgroup")]
-    if flags & CLONE_INTO_CGROUP == 0 {
+    let mut cgroup_fork = if flags & CLONE_INTO_CGROUP == 0 {
         let task = current_task_id();
         let tgid = task_to_pid_raw(task).unwrap_or(task);
         let tid = task_to_linux_tid_raw(task).unwrap_or(tgid);
-        if !narf_filesystem::cgroupfs::can_fork(tgid, tid) {
+        let fork = narf_filesystem::cgroupfs::can_fork(tgid, tid);
+        if fork.is_none() {
             ctx.set_return(errno_ret(EAGAIN));
             return;
         }
-    }
+        fork
+    } else {
+        None
+    };
     // `sched_fork`: `if (dl_prio(p->prio)) return -EAGAIN;` — threads
     // included; a SCHED_DEADLINE reservation cannot be duplicated.
     if sched_fork_denied(current_task_id()) {
@@ -16872,7 +17024,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             allocated_linux_id,
             share_thread,
         ) {
-            Ok(()) => true,
+            Ok(fork) => {
+                cgroup_fork = Some(fork);
+                true
+            }
             Err(errno) => {
                 #[cfg(feature = "container")]
                 {
@@ -17035,7 +17190,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it. The generic AP-only user-task preference could stall a burst when
     // every AP is held by a parent entering __WCLONE wait4 and no child is
     // queued on the idle BSP, so every online allowed CPU counts.
-    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed, share_vm) {
+    // The CPUs of the creator's cpuset, which the child will be in as well.
+    let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
+        .unwrap_or(child_spec.affinity.allowed);
+    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {
@@ -17076,17 +17234,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // the TaskId raw, getpid translates TaskId → PID.
     if share_thread {
         #[cfg(feature = "cgroup")]
-        if !clone_into_cgroup_placed {
+        if let Some(fork) = cgroup_fork
+            .as_mut()
+            .filter(|_| !clone_into_cgroup_placed)
+        {
             let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
             let parent_tid = task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid);
-            narf_filesystem::cgroupfs::fork_thread_inherit(
-                parent_tid,
-                parent_tgid,
-                allocated_linux_id,
-            );
+            fork.join_thread(parent_tid, parent_tgid, allocated_linux_id);
         }
         register_thread_task_mapping(allocated_linux_id, child_tid.raw(), child_visible_pid);
     } else {
+        if let Some(fork) = &fork_signals {
+            fork.child_is(child_tid.raw());
+        }
         register_pid_task_mapping(child_visible_pid, child_tid.raw());
         // A clone() that creates a new process (not a thread) joins
         // the parent's cgroup. Threads share the process's membership
@@ -17096,12 +17256,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // became visible. Ordinary clones inherit here; explicitly placed
         // children retain the already-committed target membership.
         #[cfg(feature = "cgroup")]
-        if !clone_into_cgroup_placed {
+        if let Some(fork) = cgroup_fork
+            .as_mut()
+            .filter(|_| !clone_into_cgroup_placed)
+        {
             // cgroup membership is keyed by ProcessId — look the parent up by
             // its ProcessId, not the raw TaskId (see sys_fork). The child
             // starts in the cloning THREAD's cgroup, which may be threaded.
             let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-            narf_filesystem::cgroupfs::fork_inherit_thread(
+            fork.join_process(
                 task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid),
                 parent_tgid,
                 child_visible_pid,
@@ -17176,15 +17339,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }) == Some(true);
         assert!(installed, "reserved clone pidfd slot disappeared");
     }
-
-    // A child (process or thread) inherits its parent's process group,
-    // session, and controlling terminal (POSIX). pgid inheritance is what
-    // keeps a forked foreground job in the terminal's foreground pgrp so
-    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
-    // first console read; a job-control shell moves it out via setpgid.
-    // One fused call: one pass over the three job-control tables (see
-    // `job_control_fork`).
-    job_control_fork(parent_pid, child_tid.raw());
 
     // `copy_fs`: CLONE_FS shares the parent's root + cwd (a chdir or chroot
     // by either is seen by both); otherwise the child gets a copy. Without
@@ -17296,6 +17450,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         signal_fork(parent_pid, child_tid.raw());
     }
 
+    // A child (process or thread) inherits its parent's process group,
+    // session, and controlling terminal (POSIX). pgid inheritance is what
+    // keeps a forked foreground job in the terminal's foreground pgrp so
+    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
+    // first console read; a job-control shell moves it out via setpgid.
+    // One fused call: one pass over the three job-control tables (see
+    // `job_control_fork`). A signal to the group finds a new process from here
+    // on, so its handlers are in place.
+    match fork_signals.take() {
+        Some(fork) => fork_join_signals(fork, parent_pid, child_tid.raw()),
+        None => job_control_fork(parent_pid, child_tid.raw()),
+    }
+
     // CLONE_PARENT_SETTID: write child TID to *parent_tid in the
     // parent's AS (still active here — we haven't returned to the
     // user yet, so the parent's CR3 is in place from before the
@@ -17331,7 +17498,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Threads are not waitpid-reapable, but perf inheritance still observes
     // them as tasks in the parent's process.
     let parent_visible_pid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-    crate::perf_event::on_fork(
+    crate::perf_event::on_clone(
         parent_visible_pid,
         if share_thread {
             parent_visible_pid
@@ -17340,7 +17507,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         },
         parent_pid,
         child_tid.raw(),
+        flags,
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), flags);
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
     // == TaskId.raw() for THREAD where TID and PID diverge). For a new
@@ -17375,9 +17544,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             child_tid.raw(),
             allocated_linux_id,
             task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+            cgroup_fork.take(),
         );
     } else {
-        cgroup_post_fork(child_tid.raw(), child_visible_pid, child_visible_pid);
+        cgroup_post_fork(
+            child_tid.raw(),
+            child_visible_pid,
+            child_visible_pid,
+            cgroup_fork.take(),
+        );
     }
     #[cfg(feature = "container")]
     if pid_plan.is_closed() {
@@ -17386,6 +17561,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
     // can be found in all its groups.
     narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
+    end_fork_of_killed(parent_pid, child_tid.raw(), share_thread);
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
     const CLONE: u32 = Syscall::Clone.raw();
@@ -18426,7 +18602,7 @@ pub fn wait_init() {
     // Perf snapshots final user + kernel software-clock time before the master
     // table sweep and the task's release. Register it ahead of that sweep; the
     // retired total then remains readable after every inherited task exits.
-    crate::user_task::register_thread_exit_observer(crate::perf_event::on_thread_exit);
+    crate::user_task::register_thread_exit_observer(crate::perf_event::exit_task);
     crate::user_task::register_thread_exit_observer(task_tables_exit_observer);
     // Writeback throttle: release the exiting thread's per-task throttle
     // slot, so its dirty-page accounting does not linger for the next
@@ -18438,7 +18614,6 @@ pub fn wait_init() {
     // reaps the pid exactly once (was per-thread → double `release_pid`,
     // the OCI teardown #UD).
     crate::user_task::register_process_exit_observer(process_tables_exit_observer);
-    crate::user_task::register_process_exit_observer(crate::perf_event::on_process_exit);
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
@@ -18551,18 +18726,70 @@ fn cgroup_kill_hook(pid: u64) {
 fn cgroup_freeze_hook(tid: u64, freeze: bool) {
     // A thread not yet published (clone places it before its tid is mapped)
     // is caught by `cgroup_post_fork` before it first runs.
-    if let Some(task) = linux_tid_to_task_raw(tid).or_else(|| pid_to_task_raw(tid)) {
+    if let Some(task) = linux_id_to_task_raw(tid) {
         crate::jobctl::set_cgroup_freeze(task, freeze);
     }
 }
 
-/// `cgroup_post_fork`'s freezer part: a new thread or process whose cgroup
-/// is frozen starts frozen, before it runs a user instruction. Called after
-/// its ids are published and before it is spawned.
+/// `cgroup_post_fork`: a new thread or process has the CPUs and memory nodes
+/// of its cgroup, one whose cgroup is frozen starts frozen, and one whose cgroup
+/// was killed since its `fork` began dies with it, before it runs a user
+/// instruction. Called after its ids are published and before it is spawned.
 #[cfg(feature = "cgroup")]
-pub(crate) fn cgroup_post_fork(child_task: u64, child_tid: u64, child_tgid: u64) {
+pub(crate) fn cgroup_post_fork(
+    child_task: u64,
+    child_tid: u64,
+    child_tgid: u64,
+    fork: Option<narf_filesystem::cgroupfs::Fork>,
+) {
+    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
+    }
+    if fork.is_some_and(|fork| fork.is_killed()) {
+        raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
+    }
+}
+
+/// "Force any signals received before this point to be delivered before the fork
+/// happens" (`copy_process`): with one pending, the call does nothing and is made
+/// again after it. A task whose signals keep coming forks between two of them, or
+/// blocks them, as on Linux.
+pub(crate) fn signals_go_before_fork(ctx: &mut dyn TrapContext) -> bool {
+    let task = current_task_id();
+    let first = has_interrupting_signal(task) || task_fatal_signal_pending(task);
+    if first {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+    }
+    first
+}
+
+/// The new process `child` joins the process group, session and terminal of
+/// `parent`, and gets what was sent to several processes during the `fork`. Its
+/// signal handlers are in place by now. Linux has no siginfo for those signals:
+/// SI_USER from nobody.
+pub(crate) fn fork_join_signals(fork: ForkSignals, parent: u64, child: u64) {
+    fork.join(
+        || job_control_fork(parent, child),
+        |signum| {
+            let nobody = QueuedSiginfo::generic(SI_USER, 0, 0);
+            let _ = raise_group_signal(child, signum, GroupSigInfo::Queued(nobody));
+        },
+    );
+}
+
+/// "Let kill terminate clone/fork in the middle" (`copy_process`): what a killed
+/// task was about to make does not outlive it. Here the child has been made and
+/// goes before it runs a user instruction. A new thread goes alone, for its
+/// process may live on: an exec kills the other threads.
+pub(crate) fn end_fork_of_killed(parent_task: u64, child_task: u64, thread: bool) {
+    if !task_fatal_signal_pending(parent_task) {
+        return;
+    }
+    if thread {
+        zap_thread(child_task);
+    } else {
+        raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
     }
 }
 
@@ -20363,11 +20590,11 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
         .iter()
         .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())
     {
-        if let Some(allowed) = narf_scheduler::task_affinity(ids[0]) {
-            let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
-        }
+        // What the thread asked for itself: its cpuset is its cgroup's.
+        let allowed = narf_scheduler::inheritable_task_affinity(ids[0])
+            .unwrap_or(narf_scheduler::CpuSet::ALL);
+        let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
     }
-    narf_scheduler::set_task_mems_allowed(leader, narf_scheduler::task_mems_allowed(task));
     for (from, to) in [
         (&from.uctx.timer_slack_ns, &to.uctx.timer_slack_ns),
         (
@@ -20995,6 +21222,7 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         true
     });
     drop(mutation);
+    crate::task_events::note_ids(task_raw, pid_raw, pid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -21020,6 +21248,7 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
     drop(mutation);
+    crate::task_events::note_ids(task_raw, tid_raw, tgid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -21047,6 +21276,14 @@ pub(crate) fn linux_tid_to_task_raw(tid_raw: u64) -> Option<u64> {
         .as_ref()
         .and_then(|m| m.get(&tid_raw).copied())
 }
+
+/// The task that a cgroup knows by the Linux id `id`: a process's leader by its
+/// pid, another thread by its tid. Installed into the scheduler at boot, so
+/// that what a cgroup asks of its tasks reaches every one of them.
+pub fn linux_id_to_task_raw(id: u64) -> Option<u64> {
+    linux_tid_to_task_raw(id).or_else(|| pid_to_task_raw(id))
+}
+
 /// Exit status of traced non-leader threads that left through `exit(2)`,
 /// keyed by TaskId, for [`notify_tracer_of_thread_exit`]. A thread taken down
 /// by its group's exit reports the group's status instead.
@@ -21478,6 +21715,9 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (1) Reap entry — for wait4.
     let told = told_with(&entry);
     let autoreap = queue_zombie(parent, entry, Some(told));
+    if !autoreap && pid_to_task_raw(child_pid) == Some(child_tid) {
+        crate::task_events::became_zombie(child_tid);
+    }
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -21940,13 +22180,17 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
     if pgrp == 0 {
         return;
     }
-    for (process, member) in pgrp_processes(pgrp) {
-        if exiting == Some(process) {
-            continue;
-        }
-        let _ = raise_group_signal(member, SIGHUP, GroupSigInfo::Kernel);
-        if wake {
-            let _ = raise_group_signal(member, SIGCONT, GroupSigInfo::Kernel);
+    // One `kill_pgrp` for each signal.
+    for signum in [Some(SIGHUP), wake.then_some(SIGCONT)].into_iter().flatten() {
+        let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+        let mut next = 0;
+        while let Some(&(process, member)) = processes.get(next) {
+            next += 1;
+            if exiting == Some(process) {
+                continue;
+            }
+            let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
         }
     }
 }
@@ -23027,6 +23271,10 @@ impl narf_filesystem::cgroupfs::Credential for CgroupCred {
                 ..Default::default()
             },
         )
+    }
+
+    fn fsids(&self) -> (u32, u32) {
+        (self.0.ids.fsuid, self.0.ids.fsgid)
     }
 }
 

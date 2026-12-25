@@ -79,6 +79,8 @@ fn parse_overlay_lowerdirs(value: &str) -> Option<alloc::vec::Vec<alloc::string:
 struct OverlayLayer {
     path: alloc::string::String,
     dir: Arc<dyn narf_filesystem::DirOps>,
+    /// Keeps the mount's superblock active (`ofs->fs`, `ovl_upper_mnt`).
+    mount: Arc<narf_filesystem::SuperActive>,
     /// `__mnt_is_readonly` of the mount that `dir` was found on.
     read_only: bool,
 }
@@ -99,6 +101,7 @@ impl OverlayLayer {
         Ok(Self {
             path,
             dir,
+            mount: Arc::clone(&mount.active),
             read_only,
         })
     }
@@ -282,12 +285,14 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     let mut lowers: alloc::vec::Vec<alloc::sync::Arc<dyn narf_filesystem::DirOps>> =
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
+    let mut mounts = alloc::vec::Vec::new();
     let mounter = super::overlay_cred::current_mounter();
     let checked = mounter.is_some();
     for lp in &lowerdirs {
         let layer = overlay_layer(lp, checked)?;
         resolved_lower_paths.push(layer.path);
         lowers.push(layer.dir);
+        mounts.push(layer.mount);
     }
     let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
         (Some(upper_path), Some(work_path)) => {
@@ -317,16 +322,20 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
             if !work.dir.enumerate(0, 1).is_empty() {
                 return Err(FsError::InvalidData);
             }
+            mounts.push(upper.mount);
+            mounts.push(work.mount);
             alloc::sync::Arc::new(
                 narf_filesystem::OverlayFs::new("overlay", upper.dir, lowers)
                     .with_options(overlay_opts)
-                    .mounted_by(mounter),
+                    .mounted_by(mounter)
+                    .on_mounts(mounts),
             )
         }
         (None, None) => alloc::sync::Arc::new(
             narf_filesystem::OverlayFs::new_read_only("overlay", lowers)
                 .with_options(overlay_opts)
-                .mounted_by(mounter),
+                .mounted_by(mounter)
+                .on_mounts(mounts),
         ),
         _ => unreachable!(),
     };

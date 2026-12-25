@@ -1793,15 +1793,40 @@ fn smoke_abi_ioerrno_memfd_add_seal_future_write_and_exec() -> TestResult {
         {
             return Err("F_ADD_SEALS with FUTURE_WRITE|EXEC (members of F_ALL_SEALS) must succeed");
         }
+        // "SEAL_EXEC implies SEAL_WRITE, making W^X from the start.": the
+        // memfd was made with its execute bits.
         match call(Syscall::Fcntl.raw(), a2(fd as u64, F_GET_SEALS, 0)) {
-            Some(seals) if seals as u64 == firefox | F_SEAL_EXEC => Ok(()),
-            _ => Err("F_GET_SEALS did not report exactly the seals just added"),
+            Some(seals) if seals as u64 == firefox | F_SEAL_EXEC | F_SEAL_WRITE => Ok(()),
+            _ => Err("F_GET_SEALS did not report the seals just added and the implied one"),
         }
     })
 }
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_ioerrno_memfd_add_seal_future_write_and_exec
+);
+
+/// `memfd_alloc_file`: `MFD_NOEXEC_SEAL` sets `F_SEAL_EXEC` and allows further
+/// seals by itself.
+fn smoke_abi_ioerrno_memfd_noexec_seal_is_the_first_seal() -> TestResult {
+    const MFD_NOEXEC_SEAL: u64 = 0x0008;
+    with_setup(|| {
+        let fd = make_memfd(MFD_NOEXEC_SEAL)? as u64;
+        let seals = || call(Syscall::Fcntl.raw(), a2(fd, F_GET_SEALS, 0));
+        if seals() != Some(F_SEAL_EXEC as i64) {
+            return Err("MFD_NOEXEC_SEAL did not set F_SEAL_EXEC alone");
+        }
+        if call(Syscall::Fcntl.raw(), a2(fd, F_ADD_SEALS, F_SEAL_GROW)) != Some(0)
+            || seals() != Some((F_SEAL_EXEC | F_SEAL_GROW) as i64)
+        {
+            return Err("a memfd made with MFD_NOEXEC_SEAL took no further seal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_memfd_noexec_seal_is_the_first_seal
 );
 
 fn smoke_abi_ioerrno_memfd_future_write_seal_refuses_new_writes() -> TestResult {

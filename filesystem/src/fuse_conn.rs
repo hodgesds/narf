@@ -66,8 +66,8 @@ use crate::writeback::{BackingDevInfo, InodeWritebackOps, WbInode};
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
-    MessageFetch, MessageOps, Mode, ModeCheck, NsOwner, ServedCreate, Stat, PAGE_SIZE, POLL_ERR,
-    POLL_IN, POLL_OUT,
+    MessageFetch, MessageOps, Mode, ModeCheck, NsOwner, OpenedFile, ServedCreate, Stat, PAGE_SIZE,
+    POLL_ERR, POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -174,6 +174,9 @@ pub(crate) struct FuseBacking {
     pub(crate) file: Arc<dyn FileOps>,
     readable: bool,
     writable: bool,
+    /// The open file, which keeps the filesystem it is on mounted. After
+    /// `file`, to let go of it last.
+    _description: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 impl FuseBacking {
@@ -1552,18 +1555,18 @@ impl FuseConnection {
     }
 
     /// `fuse_backing_open` after its descriptor and capability checks: let
-    /// OPEN replies name `file`, for no more access than `readable` and
-    /// `writable`, the mode it was opened with, allow.
+    /// OPEN replies name `opened`, for no more access than `readable` and the
+    /// mode it was opened with allow.
     ///
     /// Only a regular file has reads and writes to pass through. A file on a
     /// filesystem stacked as deep as this one is refused
     /// ([`FsError::SymlinkLoop`], -ELOOP): its reads could lead back here.
-    pub fn register_backing(
-        &self,
-        file: Arc<dyn FileOps>,
-        readable: bool,
-        writable: bool,
-    ) -> Result<i32, FsError> {
+    pub fn register_backing(&self, opened: OpenedFile, readable: bool) -> Result<i32, FsError> {
+        let OpenedFile {
+            file,
+            writable,
+            description,
+        } = opened;
         if !self.passthrough() {
             return Err(FsError::Unsupported);
         }
@@ -1581,6 +1584,7 @@ impl FuseConnection {
             file,
             readable,
             writable,
+            _description: description,
         };
         let backing = Arc::new(backing);
         self.backing_files.lock().insert(id as i32, backing);
@@ -1666,7 +1670,9 @@ impl FuseConnection {
         // DESTROY is forced during teardown in Linux. There is no caller left to
         // await it here, so it has no reply slot.
         self.submit_noreply(FuseOpcode::Destroy, 0, &[]);
-        self.backing_files.lock().clear();
+        let files = core::mem::take(&mut *self.backing_files.lock());
+        // Outside the lock: one may be the last to keep its filesystem mounted.
+        drop(files);
     }
 
     /// Encode `fuse_in_header` + `body` for `opcode`/`nodeid`, enqueue it,
@@ -4675,7 +4681,9 @@ impl DirOps for FuseDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    /// `fuse_tmpfile`. As with a file that has a name, the server gives it its
+    /// owner.
+    fn tmpfile<'a>(&'a self, mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let made = self.create_open(None, O_RDWR | O_LARGEFILE, mode & 0o7777);
             made.await?.ok_or(FsError::Unsupported)

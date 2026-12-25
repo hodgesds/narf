@@ -321,6 +321,7 @@ pub(crate) struct NewLink<'a> {
     pub link: Option<u32>,
     /// `IFLA_ADDRESS`.
     pub address: Option<[u8; 6]>,
+    /// The sender's network namespace, where `link` is.
     pub net_ns_id: u64,
 }
 
@@ -429,19 +430,20 @@ pub(crate) fn macsec_validate_attr(data: Option<&LinkData>) -> Result<()> {
 /// `register_netdevice`). Returns the new device's name.
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn macsec_newlink(req: &NewLink<'_>, data: Option<&LinkData>) -> Result<String> {
-    macsec_newlink_at(req, data, 0)
+    macsec_newlink_at(req, data, 0, req.net_ns_id)
 }
 
 /// `macsec_newlink` for a device that must get ifindex `ifindex`
-/// (`rtnl_newlink_create`'s `dev->ifindex = ifm->ifi_index`; 0: any).
+/// (`rtnl_newlink_create`'s `dev->ifindex = ifm->ifi_index`; 0: any) in the
+/// network namespace `dev_net` (`dev_net(dev)`).
 pub(crate) fn macsec_newlink_at(
     req: &NewLink<'_>,
     data: Option<&LinkData>,
     ifindex: u32,
+    dev_net: u64,
 ) -> Result<String> {
     // `real_dev = __dev_get_by_index(link_net, ...)`: NARF requests carry
-    // no IFLA_LINK_NETNSID, so `link_net` is the sender's namespace, where
-    // the new device is created too.
+    // no IFLA_LINK_NETNSID, so `link_net` is the sender's namespace.
     let link = req.link.ok_or(EINVAL)?;
     let real = crate::iface::by_index_in(req.net_ns_id, link).ok_or(ENODEV)?;
     let offload = data
@@ -449,8 +451,17 @@ pub(crate) fn macsec_newlink_at(
         .and_then(OffloadKind::from_u8)
         .unwrap_or(OffloadKind::Off);
     let _rtnl = rtnl_lock();
-    newlink_locked(&real, req.name, req.address, data, None, offload, ifindex)
-        .map(|d| d.name.clone())
+    newlink_locked(
+        &real,
+        req.name,
+        req.address,
+        data,
+        None,
+        offload,
+        ifindex,
+        dev_net,
+    )
+    .map(|d| d.name.clone())
 }
 
 /// [`super::OffloadedSecY::create`]: `macsec_newlink` for an in-kernel
@@ -470,9 +481,20 @@ pub(crate) fn macsec_newlink_secy(
     let name = secy.netdev.clone();
     let mac = secy.mac;
     let _rtnl = rtnl_lock();
-    newlink_locked(&real, Some(&name), Some(mac), None, Some(secy), offload, 0).map(|d| d.handle())
+    newlink_locked(
+        &real,
+        Some(&name),
+        Some(mac),
+        None,
+        Some(secy),
+        offload,
+        0,
+        real.net_ns_id,
+    )
+    .map(|d| d.handle())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn newlink_locked(
     real: &crate::iface::NetIfaceSnapshot,
     name: Option<&str>,
@@ -481,6 +503,7 @@ fn newlink_locked(
     preset: Option<SecY>,
     offload: OffloadKind,
     ifindex: u32,
+    dev_net: u64,
 ) -> Result<Arc<MacsecDev>> {
     if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(EINVAL);
@@ -552,17 +575,15 @@ fn newlink_locked(
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     // register_netdevice.
-    let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
+    let name = crate::iface::try_register_with_context(
+        dev_net,
+        pattern,
+        mac,
+        token,
+        macsec_xmit,
+        ifindex,
+    )?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
-    // `dev_net_set(dev, net)` before `register_netdevice`: the real
-    // device's namespace. NARF registers in the initial one, so the device
-    // moves before anything else knows it.
-    if real.net_ns_id != 0 {
-        if let Err(e) = crate::iface::dev_change_net_namespace(&name, real.net_ns_id) {
-            crate::iface::unregister(&name);
-            return Err(e);
-        }
-    }
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     // `gro_cells_init`, and `register_netdevice`'s `NETIF_F_SOFT_FEATURES`
@@ -2923,6 +2944,7 @@ fn link_newlink(
         },
         data.as_ref(),
         req.ifindex,
+        req.dev_net(),
     )
 }
 fn link_changelink(name: &str, data: Option<&[u8]>) -> Result<()> {

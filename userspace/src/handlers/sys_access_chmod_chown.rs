@@ -145,10 +145,18 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     #[cfg(feature = "container")]
     if follow {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
-            let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
-            access_file(ctx, &file, mode, eaccess);
-            return;
+        let creds = access_creds(eaccess);
+        match proc_namespace_fd_from_path(task, &walked, &proc_prefix, creds) {
+            Ok(Some(nsfd)) => {
+                let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
+                access_file(ctx, &file, mode, eaccess);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
     }
     access_path(ctx, walked, mode, follow || dir_named, eaccess);

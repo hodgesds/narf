@@ -381,6 +381,10 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         self.mtime_ns
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (Arc::as_ptr(&self.volume) as *const () as usize, 0, self.ino)
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }

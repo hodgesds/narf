@@ -161,9 +161,8 @@ pub fn register_initcalls() {
 /// the device's MSI-X vector when available (zero-latency wake on
 /// keystroke / pointer motion), or falls back to a 16 ms polling
 /// cadence when MSI-X wasn't successfully bound. After every drain
-/// the task also calls `sync_leds()` so CapsLock / NumLock /
-/// ScrollLock toggles immediately push the matching LED indicator
-/// to the device's statusQ.
+/// the task also calls `sync_leds()`, which sends the LEDs of the evdev node
+/// that changed to the device's statusQ.
 ///
 /// One task per controller (instead of a single global pump) so a
 /// busy keyboard doesn't get throttled by a quiescent tablet's

@@ -151,7 +151,9 @@ static int launch(int how, const char *self) {
         snprintf(a[n++], 24, "keep:%d", wm[1]);
     } else {
         dupfd = dup(sv[1]);
-        dup2fd = dup2(sv[1], 40);
+        // Onto a descriptor that is this function's own: a fixed number may be
+        // sv[0], since socketpair() takes the lowest free ones.
+        dup2fd = dup2(sv[1], fcntl(sv[1], F_DUPFD_CLOEXEC, 40));
         fdupfd = fcntl(sv[1], F_DUPFD, 50);
         snprintf(a[n++], 24, "keep:%d", dupfd);
         snprintf(a[n++], 24, "keep:%d", dup2fd);
