@@ -53,6 +53,7 @@ use narf_lib::errno;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use crate::iface;
+use crate::ipv6::addrs::AddrScope;
 use crate::local_ports::{LocalPorts, PortSet};
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
@@ -231,6 +232,9 @@ pub struct Tcb {
     pub remote_addr: [u8; 4],
     pub local_addr6: [u8; 16],
     pub remote_addr6: [u8; 16],
+    /// `fl6->saddr` of the IPv6 route lookups, by which one of several equal
+    /// routes is taken: 0 for a connection whose source came from its route.
+    route_src6: [u8; 16],
     pub remote_port: u16,
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
@@ -239,17 +243,19 @@ pub struct Tcb {
     /// peer itself on-link — `rt_nexthop`).
     pub nexthop: [u8; 4],
     /// `sk_bound_dev_if`: only segments that arrive on this device match the
-    /// socket; 0 is any device. An IPv4 connection's segments also leave
-    /// through it, with that device's neighbour as next hop; 0, and IPv6,
-    /// route each segment by destination.
+    /// socket, and a connection's segments leave through it, to a next hop
+    /// among that device's neighbours; 0 is any device, and routes each
+    /// segment by destination. An IPv6 connection with a link-local peer is
+    /// made bound: the peer's address means something on one link only.
     pub oif: u32,
     /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` through
     /// `rt_tos2priority`): every segment's `skb->priority`
     /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
     /// passive child from its listener (`sk_clone_lock`).
     pub priority: u32,
-    /// `sk->sk_mark` (SO_MARK): fwmark policy routing for egress.
-    pub mark: u32,
+    /// `sk_mark`, `sk_uid` and `sk_tos`, by which the rules route the segments.
+    /// A passive child has those of its listener (`inet_csk_route_req`).
+    pub route_by: crate::route::RouteBy,
     /// Who may be bound to the local port beside this connection.
     pub port_sharing: PortSharing,
     /// The local port came from a bind(), this connection's or its
@@ -517,41 +523,69 @@ impl From<iface::NetIfaceSnapshot> for CachedEgress {
     }
 }
 
+/// How the segments of a connection, or an answer to one of no connection, are
+/// routed, besides their addresses and ports.
+#[derive(Copy, Clone, Debug, Default)]
+struct Way {
+    net_ns_id: u64,
+    /// `sk_bound_dev_if`.
+    oif: u32,
+    /// Of equal routes the one on this device is taken: that of the segment
+    /// which is answered, or of the route so far. 0 for none.
+    dif: u32,
+    by: crate::route::RouteBy,
+}
+
+impl Way {
+    /// The device that packets to `peer` are for (`fl6->flowi6_oif`): a
+    /// link-local address means something only where the segment that is
+    /// answered came in.
+    fn oif6(&self, peer: &[u8; 16]) -> u32 {
+        match crate::ipv6::addrs::scope_of(peer) {
+            AddrScope::LinkLocal if self.oif == 0 => self.dif,
+            _ => self.oif,
+        }
+    }
+}
+
+/// The segments from `local` to `peer`, each an address and a port.
+fn flow4(way: &Way, local: ([u8; 4], u16), peer: ([u8; 4], u16)) -> crate::route::Flow4<'static> {
+    let sent = crate::route::SocketFlow {
+        by: way.by,
+        src: local.0,
+        proto: crate::pkt::IP_PROTO_TCP,
+        sport: local.1,
+        dport: peer.1,
+    };
+    crate::route::Flow4::sent(way.net_ns_id, peer.0, &sent)
+}
+
 /// A route resolves to one device and one next hop on that device. Looking
 /// up the gateway as a second destination can select another Ethernet port.
 fn ipv4_tcp_route(
-    net_ns_id: u64,
-    peer: [u8; 4],
-    oif: u32,
-    dif: u32,
+    way: &Way,
+    local: ([u8; 4], u16),
+    peer: ([u8; 4], u16),
 ) -> Result<iface::Ipv4Egress, i32> {
-    ipv4_tcp_route_marked(net_ns_id, peer, oif, dif, 0)
-}
-
-fn ipv4_tcp_route_marked(
-    net_ns_id: u64,
-    peer: [u8; 4],
-    oif: u32,
-    dif: u32,
-    mark: u32,
-) -> Result<iface::Ipv4Egress, i32> {
-    let dst = crate::ipv4::Ipv4Addr(peer);
-    if oif != 0 {
-        let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
-        let route = crate::route::route_lookup_oif_in(net_ns_id, dst, &dev.name);
-        return Ok(iface::Ipv4Egress::from_route(dev, route));
+    let named = |ifindex: u32| {
+        let dev = (ifindex != 0).then(|| iface::by_index_in(way.net_ns_id, ifindex));
+        dev.flatten()
+    };
+    let bound = named(way.oif);
+    if way.oif != 0 && bound.is_none() {
+        return Err(errno::ENODEV as i32);
     }
-    let ingress = (dif != 0)
-        .then(|| iface::by_index_in(net_ns_id, dif))
-        .flatten();
-    let preferred = ingress.as_ref().map(|dev| dev.name.as_str());
-    let route = if mark != 0 {
-        crate::route::route_lookup_marked_in(net_ns_id, dst, mark)
-    } else {
-        crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
-    }
-    .ok_or(errno::ENETUNREACH as i32)?;
-    let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
+    let ingress = named(way.dif);
+    let route = crate::route::route_output(&crate::route::Flow4 {
+        oif: bound.as_ref().map(|dev| dev.name.as_str()),
+        preferred: ingress.as_ref().map(|dev| dev.name.as_str()),
+        ..flow4(way, local, peer)
+    })
+    .map_err(crate::route::no_route_errno)?;
+    let dev = match bound {
+        Some(dev) => dev,
+        None => iface::lookup_in(way.net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?,
+    };
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
@@ -735,10 +769,11 @@ fn emit_tcb_frame_on(
                 && crate::xfrm::output::local_out(net_ns_id, packet, dev.mtu)
                     == crate::xfrm::output::Out::Consumed)
     } else {
-        crate::tcp_stack::nf_tx_filter_in(
+        crate::tcp_stack::nf_tx_filter_csum_in(
             net_ns_id,
             iface_name,
             &mut frame.bytes_mut()[crate::pkt::ETH_HDR_LEN..],
+            meta.csum_l4.is_some(),
         ) == crate::netfilter::Verdict::Accept
     };
     if !accepted {
@@ -751,7 +786,8 @@ fn emit_tcb_frame_on(
         let tcb = arc.lock();
         (tcb.remote_mac == [0u8; 6]).then_some((
             tcb.nexthop,
-            tcb.is_ipv6.then_some((tcb.local_addr6, tcb.remote_addr6)),
+            tcb.is_ipv6
+                .then_some((tcb.local_addr6, tcb.remote_addr6, tcb.oif, flow6(&tcb))),
         ))
     };
     if let Some((nexthop, flow6)) = unresolved {
@@ -784,8 +820,8 @@ fn emit_tcb_frame_on(
         });
         match flow6 {
             None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
-            Some((local, remote)) => {
-                let nexthop = nexthop6(net_ns_id, &device, remote);
+            Some((local, remote, oif, flow)) => {
+                let nexthop = nexthop6(net_ns_id, &device, &remote, oif, &flow);
                 crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
             }
         }
@@ -910,11 +946,70 @@ fn emit_tcb_frame_on(
     result
 }
 
-/// The neighbour that packets for `remote` go to on `device`.
-fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
-    match crate::ipv6::route::lookup_in(net_ns_id, &remote, Some(device)) {
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == device => gateway,
-        _ => remote,
+/// The segments from port `sport` to port `dport`, of a connection bound to
+/// `src` (`tcp_v6_connect`, `inet6_csk_route_socket`). `by.tos` is IPV6_TCLASS as
+/// it was at connect(2).
+fn segments6(
+    by: crate::route::RouteBy,
+    src: [u8; 16],
+    sport: u16,
+    dport: u16,
+) -> crate::ipv6::route::Flow6<'static> {
+    crate::ipv6::route::Flow6 {
+        by,
+        src,
+        proto: crate::pkt::IP_PROTO_TCP,
+        sport,
+        dport,
+        ..Default::default()
+    }
+}
+
+fn flow6(t: &Tcb) -> crate::ipv6::route::Flow6<'static> {
+    segments6(t.route_by, t.route_src6, t.local_port, t.remote_port)
+}
+
+/// `inet6_csk_route_req`, `inet6_csk_route_socket`: the device and the next hop
+/// on it that `flow` takes to `remote`. Every lookup for one connection gives
+/// the same, so that both are of one route. With `oif` (`sk_bound_dev_if`) only
+/// the routes out of that device count, and unlike IPv4 a peer without one is
+/// not taken to be on its link.
+fn route6(
+    net_ns_id: u64,
+    remote: &[u8; 16],
+    oif: u32,
+    flow: &crate::ipv6::route::Flow6<'_>,
+) -> Result<(iface::NetIfaceSnapshot, [u8; 16]), i32> {
+    use crate::ipv6::route::{find_in, find_on_in, NextHop};
+    let unreachable = errno::ENETUNREACH as i32;
+    let found = match oif {
+        0 => find_in(net_ns_id, remote, None, flow),
+        oif => {
+            let bound = iface::by_index_in(net_ns_id, oif).ok_or(unreachable)?;
+            find_on_in(net_ns_id, remote, &bound.name, flow)
+        }
+    };
+    let (device, nexthop) = match found.map_err(crate::route::no_route_errno)? {
+        NextHop::Direct(device) => (device, *remote),
+        NextHop::Gateway { iface, gateway } => (iface, gateway),
+        NextHop::Unreachable => return Err(unreachable),
+    };
+    let device = iface::lookup_in(net_ns_id, &device).ok_or(unreachable)?;
+    Ok((device, nexthop))
+}
+
+/// The neighbour that packets for `remote` go to on `device`; the rest as in
+/// [`route6`].
+fn nexthop6(
+    net_ns_id: u64,
+    device: &str,
+    remote: &[u8; 16],
+    oif: u32,
+    flow: &crate::ipv6::route::Flow6<'_>,
+) -> [u8; 16] {
+    match route6(net_ns_id, remote, oif, flow) {
+        Ok((found, nexthop)) if found.name == device => nexthop,
+        _ => *remote,
     }
 }
 
@@ -924,36 +1019,11 @@ fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
 /// (`tcp_v4_err`, `tcp_v6_err`): fatal in SYN-SENT (connect fails with
 /// EHOSTUNREACH), a soft error once established.
 fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
-    const ICMP_DEST_UNREACH: u8 = 3;
-    const ICMP_HOST_UNREACH: u8 = 1;
     let v6 = arc.lock().is_ipv6;
     let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
-    if v6 {
-        apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
-        return;
-    }
-    let (ns, remote, rport, local, lport) = {
-        let t = arc.lock();
-        (
-            t.net_ns_id,
-            t.remote_addr,
-            t.remote_port,
-            t.local_addr,
-            t.local_port,
-        )
-    };
-    signal_icmp_error_in(
-        ns,
-        remote,
-        rport,
-        local,
-        lport,
-        ICMP_DEST_UNREACH,
-        ICMP_HOST_UNREACH,
-        seq,
-    );
+    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
 }
 
 // ── per-connection timer (timer_list) ─────────────────────────────
@@ -1198,12 +1268,13 @@ impl Tcb {
             remote_addr,
             local_addr6: [0; 16],
             remote_addr6: [0; 16],
+            route_src6: [0; 16],
             remote_port,
             remote_mac,
             nexthop: remote_addr,
             oif: 0,
             priority: 0,
-            mark: 0,
+            route_by: crate::route::RouteBy::default(),
             port_sharing: PortSharing::default(),
             port_bound: false,
             max_pacing_rate: u64::MAX,
@@ -1433,15 +1504,75 @@ static NEXT_TCB_ID: AtomicU32 = AtomicU32::new(1);
 //
 // Maintained centrally by `install_tcb`/`remove_tcb`, keyed off
 // immutable TCB fields (a TCB's 4-tuple and LISTEN role never change
-// after construction), so the indexes cannot drift from the by-id table.
+// after construction) and the device a connection is bound to, which only
+// `set_bound_device` changes, so the indexes cannot drift from the by-id
+// table.
 
 /// Number of connected-index shards (power of two).
 const CONN_SHARDS: usize = 32;
 
 /// Connected-TCB key: (remote_ip, remote_port, local_ip, local_port),
-/// IPs packed big-endian. Uniquely identifies a non-LISTEN TCB.
+/// IPs packed big-endian. Together with the device it is bound to it
+/// uniquely identifies a non-LISTEN TCB.
 type ConnKey = (u64, u32, u16, u32, u16);
 type ConnKey6 = (u64, [u8; 16], u16, [u8; 16], u16);
+
+/// Connected TCBs by 4-tuple and bound device (`Tcb::oif`, 0 for none). The
+/// same 4-tuple on two devices is two connections (`inet_match` compares the
+/// device).
+type ConnMap<K> = BTreeMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
+
+/// The connection that takes a segment for `key` that arrived on `dif`
+/// (`inet_sk_bound_dev_eq`): one bound to no device, or to that one. 0 is an
+/// arrival device the caller does not know, and matches any.
+fn conn_map_get<K: Ord + Copy>(
+    map: &ConnMap<K>,
+    key: K,
+    dif: u32,
+) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    map.get(&(key, 0))
+        .or_else(|| match dif {
+            0 => map
+                .range((key, 1)..=(key, u32::MAX))
+                .next()
+                .map(|(_, arc)| arc),
+            _ => map.get(&(key, dif)),
+        })
+        .cloned()
+}
+
+/// The device `arc` is filed under in `map`.
+fn conn_map_device<K: Ord + Copy>(
+    map: &ConnMap<K>,
+    key: K,
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+) -> Option<u32> {
+    map.range((key, 0)..=(key, u32::MAX))
+        .find(|(_, entry)| Arc::ptr_eq(entry, arc))
+        .map(|((_, oif), _)| *oif)
+}
+
+/// Take `arc` out of `map`, and no other connection.
+fn conn_map_remove<K: Ord + Copy>(map: &mut ConnMap<K>, key: K, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    if let Some(oif) = conn_map_device(map, key, arc) {
+        map.remove(&(key, oif));
+    }
+}
+
+/// File `arc` under the device `oif` instead. Where another connection has
+/// that place already, that one goes on taking the segments.
+fn conn_map_rebind<K: Ord + Copy>(
+    map: &mut ConnMap<K>,
+    key: K,
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    oif: u32,
+) {
+    if let Some(old) = conn_map_device(map, key, arc) {
+        if let Some(entry) = map.remove(&(key, old)) {
+            map.entry((key, oif)).or_insert(entry);
+        }
+    }
+}
 
 #[inline]
 fn conn_key(
@@ -1478,13 +1609,10 @@ fn conn_shard(k: &ConnKey) -> usize {
     (h as usize) & (CONN_SHARDS - 1)
 }
 
-#[allow(clippy::type_complexity)]
-static CONN_INDEX: [IrqSafeSpinLock<Option<BTreeMap<ConnKey, Arc<IrqSafeSpinLock<Tcb>>>>>;
-    CONN_SHARDS] = [const { IrqSafeSpinLock::new(None) }; CONN_SHARDS];
+static CONN_INDEX: [IrqSafeSpinLock<Option<ConnMap<ConnKey>>>; CONN_SHARDS] =
+    [const { IrqSafeSpinLock::new(None) }; CONN_SHARDS];
 
-#[allow(clippy::type_complexity)]
-static CONN_INDEX6: IrqSafeSpinLock<Option<BTreeMap<ConnKey6, Arc<IrqSafeSpinLock<Tcb>>>>> =
-    IrqSafeSpinLock::new(None);
+static CONN_INDEX6: IrqSafeSpinLock<Option<ConnMap<ConnKey6>>> = IrqSafeSpinLock::new(None);
 
 /// Listener index: (local_ip, local_port) → SO_REUSEPORT group. Far
 /// lower frequency than the connected path (per-SYN, not per-segment),
@@ -1499,24 +1627,30 @@ static LISTEN_INDEX6: IrqSafeSpinLock<
     Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
-fn conn_index6_insert(key: ConnKey6, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     CONN_INDEX6
         .lock()
         .get_or_insert_with(BTreeMap::new)
-        .insert(key, arc.clone());
+        .insert((key, oif), arc.clone());
 }
 
-fn conn_index6_remove(key: ConnKey6) {
+fn conn_index6_remove(key: ConnKey6, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if let Some(map) = CONN_INDEX6.lock().as_mut() {
-        map.remove(&key);
+        conn_map_remove(map, key, arc);
     }
 }
 
+/// [`conn_index6_on`] for an arrival device that is not known.
 fn conn_index6_lookup(key: ConnKey6) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    conn_index6_on(key, 0)
+}
+
+/// See [`conn_map_get`].
+fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     CONN_INDEX6
         .lock()
         .as_ref()
-        .and_then(|map| map.get(&key).cloned())
+        .and_then(|map| conn_map_get(map, key, dif))
 }
 
 fn listen_index6_insert(
@@ -1572,21 +1706,28 @@ fn listen_index6_group(
     out
 }
 
-fn conn_index_insert(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
-    g.get_or_insert_with(BTreeMap::new).insert(key, arc.clone());
+    g.get_or_insert_with(BTreeMap::new)
+        .insert((key, oif), arc.clone());
 }
 
-fn conn_index_remove(key: ConnKey) {
+fn conn_index_remove(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
     if let Some(m) = g.as_mut() {
-        m.remove(&key);
+        conn_map_remove(m, key, arc);
     }
 }
 
+/// [`conn_index_on`] for an arrival device that is not known.
 fn conn_index_lookup(key: ConnKey) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    conn_index_on(key, 0)
+}
+
+/// See [`conn_map_get`].
+fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let g = CONN_INDEX[conn_shard(&key)].lock();
-    g.as_ref().and_then(|m| m.get(&key).cloned())
+    g.as_ref().and_then(|m| conn_map_get(m, key, dif))
 }
 
 fn listen_index_insert(
@@ -1655,6 +1796,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     let id = tcb.id;
     // Compute the index key from immutable fields BEFORE moving `tcb`.
     let is_listen = tcb.state == TcpState::Listen;
+    let oif = tcb.oif;
     let conn_k = (!is_listen && !tcb.is_ipv6).then(|| {
         conn_key(
             tcb.net_ns_id,
@@ -1696,10 +1838,10 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     }
     // Maintain the fast lookup index (outside the TCB_TABLE lock).
     if let Some(k) = conn_k {
-        conn_index_insert(k, &arc);
+        conn_index_insert(k, oif, &arc);
     }
     if let Some(k) = conn_k6 {
-        conn_index6_insert(k, &arc);
+        conn_index6_insert(k, oif, &arc);
     }
     if let Some((ns, la, lp)) = listen_k {
         listen_index_insert(ns, la, lp, &arc);
@@ -2084,9 +2226,9 @@ pub fn remove_tcb(id: u32) {
         } else if is_listen {
             listen_index_remove(ns, la, lp, &arc);
         } else if ipv6 {
-            conn_index6_remove((ns, ra6, rp, la6, lp));
+            conn_index6_remove((ns, ra6, rp, la6, lp), &arc);
         } else {
-            conn_index_remove(conn_key(ns, ra, rp, la, lp));
+            conn_index_remove(conn_key(ns, ra, rp, la, lp), &arc);
         }
         if purge_children {
             purge_listener_children(id, &accept_queue);
@@ -2263,6 +2405,12 @@ pub fn __reset_for_test() {
         if let Some(m) = g.as_mut() {
             m.clear();
         }
+    }
+    if let Some(m) = CONN_INDEX6.lock().as_mut() {
+        m.clear();
+    }
+    if let Some(m) = LISTEN_INDEX6.lock().as_mut() {
+        m.clear();
     }
     NEXT_TCB_ID.store(1, Ordering::Relaxed);
 }
@@ -2726,7 +2874,7 @@ pub struct ConnectOptions {
     pub syn_retries: u8,
     /// `inet->inet_saddr` of a bound socket; `None` takes the route's.
     pub local_addr: Option<[u8; 4]>,
-    /// The same of an IPv6 socket (`sk->sk_v6_rcv_saddr`).
+    /// `sk->sk_v6_rcv_saddr` of a bound AF_INET6 socket, for an IPv6 peer.
     pub local_addr6: Option<[u8; 16]>,
     /// `inet->inet_num` of a bound socket, kept by `inet_hash_connect`; 0
     /// picks an ephemeral port.
@@ -2739,8 +2887,8 @@ pub struct ConnectOptions {
     /// `sk->sk_priority` of the connecting socket: the SYN's
     /// `skb->priority` already.
     pub priority: u32,
-    /// `sk->sk_mark` (SO_MARK) of the connecting socket.
-    pub mark: u32,
+    /// `sk_mark`, `sk_uid` and `sk_tos` of the connecting socket.
+    pub route_by: crate::route::RouteBy,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
 }
@@ -2808,14 +2956,25 @@ pub fn connect_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
+    let way = Way {
+        net_ns_id,
+        oif: options.oif,
+        dif: 0,
+        by: options.route_by,
+    };
+    let peer = (remote_addr, remote_port);
+    let bound_addr = options.local_addr.unwrap_or([0; 4]);
     let iface::Ipv4Egress {
-        dev: iface,
-        nexthop,
+        dev: mut iface,
+        mut nexthop,
         src,
-    } = ipv4_tcp_route_marked(net_ns_id, remote_addr, options.oif, 0, options.mark)?;
-    let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
+    } = ipv4_tcp_route(&way, (bound_addr, options.local_port), peer)?;
     // A bound source address is kept (`inet->inet_saddr`).
-    let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
+    let local_addr = if bound_addr == [0; 4] {
+        src
+    } else {
+        bound_addr
+    };
     let id = fresh_tcb_id();
     let (id, arc) = loop {
         let local_port = if options.local_port != 0 {
@@ -2824,13 +2983,19 @@ pub fn connect_start_in(
             pick_local_port4(net_ns_id, &options, local_addr, remote_addr, remote_port)
                 .ok_or(errno::EADDRNOTAVAIL as i32)?
         };
+        // `ip_route_newports`: another port than the route was looked up for.
+        if options.local_port == 0 && crate::route::ports_count_in(net_ns_id) {
+            let again = ipv4_tcp_route(&way, (local_addr, local_port), peer)?;
+            (iface, nexthop) = (again.dev, again.nexthop);
+        }
+        let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
         // The last look at the 4-tuple and its insertion are one step, so two
         // racing connects to the same destination cannot both take a port.
         // The walk that found the port, which can be long, is not under the
         // lock; whoever lost the race walks on.
         let _bind = CONNECT_BIND_LOCK.lock();
         let key = conn_key(net_ns_id, remote_addr, remote_port, local_addr, local_port);
-        if conn_index_lookup(key).is_some() {
+        if conn_index_on(key, options.oif).is_some() {
             // `inet_hash_connect`: a bound port is kept unless its 4-tuple is
             // taken (`__inet_check_established` → -EADDRNOTAVAIL).
             if options.local_port != 0 {
@@ -2852,6 +3017,7 @@ pub fn connect_start_in(
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
         tcb.priority = options.priority;
+        tcb.route_by = options.route_by;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
         tcb.egress = Some(iface.into());
@@ -3099,40 +3265,41 @@ pub fn connect6_errno_with_options_in(
     connect_wait(id, options)
 }
 
-/// [`connect_start_in`] for IPv6 (`tcp_v6_connect`).
+/// [`connect_start_in`] for IPv6 (`tcp_v6_connect`). A link-local peer needs
+/// `options.oif`.
 pub fn connect6_start_in(
     net_ns_id: u64,
     remote_addr: [u8; 16],
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
-    // The caller has looked for a listener on this host's own addresses: what
-    // it asks for here is a closed port. No neighbour answers for them.
-    if remote_addr == [0; 16]
-        || remote_addr == crate::ipv6::addrs::LOOPBACK
-        || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
-    {
+    // The caller has looked for a listener on this host's own addresses, or
+    // for a socket bound to a device on the addresses of that device: what it
+    // asks for here is a closed port. No neighbour answers for them.
+    let own = match options.oif {
+        0 => {
+            remote_addr == [0; 16]
+                || remote_addr == crate::ipv6::addrs::LOOPBACK
+                || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
+        }
+        oif => iface::by_index_in(net_ns_id, oif).is_some_and(|dev| {
+            crate::ipv6::addrs::is_local_on_in(net_ns_id, &dev.name, &remote_addr)
+        }),
+    };
+    if own {
         return Err(errno::ECONNREFUSED as i32);
     }
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &remote_addr, None);
-    let (iface_name, neighbor) = match next_hop {
-        crate::ipv6::route::NextHop::Direct(iface) => (iface, remote_addr),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return Err(errno::ENETUNREACH as i32),
-    };
-    if iface::lookup_in(net_ns_id, &iface_name).is_none() {
-        return Err(errno::ENETUNREACH as i32);
-    }
     // A bound source address is kept (`sk->sk_v6_rcv_saddr`).
-    let local_addr = options
-        .local_addr6
-        .filter(|a| *a != [0; 16])
-        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr))
+    let bound_addr = options.local_addr6.filter(|a| *a != [0; 16]);
+    let route_src = bound_addr.unwrap_or([0; 16]);
+    let route = |local_port: u16| {
+        let flow = segments6(options.route_by, route_src, local_port, remote_port);
+        route6(net_ns_id, &remote_addr, options.oif, &flow)
+    };
+    let (mut dev, mut neighbor) = route(options.local_port)?;
+    let local_addr = bound_addr
+        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
-    // An unknown neighbour is asked for when the SYN is sent, which waits for
-    // its answer; the connect fails when there is none.
-    let mac =
-        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
     let (id, arc) = loop {
         let local_port = if options.local_port != 0 {
@@ -3141,10 +3308,19 @@ pub fn connect6_start_in(
             pick_local_port6(net_ns_id, &options, local_addr, remote_addr, remote_port)
                 .ok_or(errno::EADDRNOTAVAIL as i32)?
         };
+        // The route that the segments are going to take, by this port too.
+        if options.local_port == 0 && crate::ipv6::route::ports_count_in(net_ns_id) {
+            (dev, neighbor) = route(local_port)?;
+        }
+        // An unknown neighbour is asked for when the SYN is sent, which waits
+        // for its answer; the connect fails when there is none.
+        let mac =
+            crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor).unwrap_or([0; 6]);
         // As in `connect_start_in`.
         let _bind = CONNECT_BIND_LOCK.lock();
+        // `inet6_hash_connect`, `__inet6_check_established`.
         let key = (net_ns_id, remote_addr, remote_port, local_addr, local_port);
-        if conn_index6_lookup(key).is_some() {
+        if conn_index6_on(key, options.oif).is_some() {
             if options.local_port != 0 {
                 return Err(errno::EADDRNOTAVAIL as i32);
             }
@@ -3161,6 +3337,9 @@ pub fn connect6_start_in(
             iss,
         )
         .with_net_ns(net_ns_id);
+        tcb.route_src6 = route_src;
+        tcb.oif = options.oif;
+        tcb.route_by = options.route_by;
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -4414,14 +4593,152 @@ pub fn set_port_sharing(id: u32, sharing: PortSharing) -> Result<(), ()> {
     Ok(())
 }
 
-/// `SO_MARK` on a connection: `sk->sk_mark`, consulted by the
-/// egress route lookup (fwmark policy routing, #4093).
-pub fn set_mark(id: u32, mark: u32) -> Result<(), ()> {
+/// `SO_MARK` and `IP_TOS` on a connection: the rules may route it another way
+/// from now on (`sk_dst_reset`, `inet_csk_rebuild_route`). An IPv6 one keeps the
+/// traffic class that it has.
+pub fn set_route_by(id: u32, mut by: crate::route::RouteBy) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
+    let (way, local, peer) = {
+        let mut t = arc.lock();
+        if t.is_ipv6 && t.remote_port != 0 {
+            by.tos = t.route_by.tos;
+        }
+        if t.route_by == by {
+            return Ok(());
+        }
+        t.route_by = by;
+        if t.remote_port == 0 || t.unheard {
+            return Ok(());
+        }
+        if t.is_ipv6 {
+            let (net_ns_id, remote, oif) = (t.net_ns_id, t.remote_addr6, t.oif);
+            let flow = flow6(&t);
+            drop(t);
+            let mac = route6(net_ns_id, &remote, oif, &flow)
+                .ok()
+                .map(|(dev, nexthop)| {
+                    crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &nexthop)
+                        .unwrap_or([0; 6])
+                });
+            let mut t = arc.lock();
+            // The device is looked up with the next segment.
+            t.egress = None;
+            t.tx_bind = None;
+            if let Some(mac) = mac {
+                t.remote_mac = mac;
+            }
+            return Ok(());
+        }
+        let ends = ((t.local_addr, t.local_port), (t.remote_addr, t.remote_port));
+        (way_of(&t), ends.0, ends.1)
+    };
+    let found = ipv4_tcp_route(&way, local, peer);
     let mut t = arc.lock();
-    t.mark = mark;
     t.egress = None;
+    // The queue belongs to the device (`sk_tx_queue_clear`).
+    t.tx_bind = None;
+    if let Ok(found) = found {
+        let mac = crate::arp_cache::lookup(&found.dev.name, found.nexthop);
+        t.remote_mac = mac.unwrap_or([0; 6]);
+        t.nexthop = found.nexthop;
+        t.egress = Some(found.dev.into());
+    }
     Ok(())
+}
+
+fn way_of(t: &Tcb) -> Way {
+    Way {
+        net_ns_id: t.net_ns_id,
+        oif: t.oif,
+        dif: 0,
+        by: t.route_by,
+    }
+}
+
+/// The device connection or listener `id` is bound to (`sk_bound_dev_if`), 0
+/// for none.
+pub fn bound_device(id: u32) -> u32 {
+    lookup_tcb(id).map_or(0, |arc| arc.lock().oif)
+}
+
+/// `SO_BINDTODEVICE` on a socket the stack holds (`sock_bindtoindex_locked`):
+/// from now on it takes only what arrives on the device `oif`, or on any for
+/// 0. A connection leaves by the route it has with that (`sk_dst_reset`), to
+/// the neighbour on it.
+pub fn set_bound_device(id: u32, oif: u32) {
+    let Some(arc) = lookup_tcb(id) else {
+        return;
+    };
+    let (way, is_ipv6, local, remote, local6, remote6, flow) = {
+        let mut t = arc.lock();
+        if t.oif == oif {
+            return;
+        }
+        if t.state == TcpState::Listen {
+            t.oif = oif;
+            return;
+        }
+        (
+            Way { oif, ..way_of(&t) },
+            t.is_ipv6,
+            (t.local_addr, t.local_port),
+            (t.remote_addr, t.remote_port),
+            t.local_addr6,
+            t.remote_addr6,
+            flow6(&t),
+        )
+    };
+    let net_ns_id = way.net_ns_id;
+    // An unresolved next hop is all zeroes; see `emit_tcb_frame_on`.
+    let mut egress = None;
+    let mut nexthop = remote.0;
+    let mut mac = None;
+    let mut max_mss = u16::MAX;
+    let mss_of = |mtu: u32, headers: u32| {
+        let mss = mtu.saturating_sub(headers).max(u32::from(MIN_MSS));
+        u16::try_from(mss).unwrap_or(u16::MAX)
+    };
+    if is_ipv6 {
+        if let Ok((dev, neighbor)) = route6(net_ns_id, &remote6, oif, &flow) {
+            max_mss = mss_of(dev.mtu, 60);
+            mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor);
+            if mac.is_none() {
+                crate::ipv6_stack::start_neighbor_resolution(
+                    net_ns_id, &dev.name, local6, neighbor,
+                );
+            }
+        }
+    } else if let Ok(route) = ipv4_tcp_route(&way, local, remote) {
+        max_mss = mss_of(route.dev.mtu, 40);
+        mac = crate::arp_cache::lookup(&route.dev.name, route.nexthop);
+        nexthop = route.nexthop;
+        egress = Some(route.dev.into());
+    }
+    {
+        let mut t = arc.lock();
+        t.oif = oif;
+        t.remote_mac = mac.unwrap_or([0; 6]);
+        t.nexthop = nexthop;
+        t.egress = egress;
+        // `sk_tx_queue_clear`.
+        t.tx_bind = None;
+        // `tcp_current_mss`: segments have to fit the new device.
+        if t.opts.peer_mss > max_mss {
+            t.opts.peer_mss = max_mss;
+            t.cong.set_mss(u32::from(max_mss));
+        }
+    }
+    if is_ipv6 {
+        let key = (net_ns_id, remote6, remote.1, local6, local.1);
+        if let Some(map) = CONN_INDEX6.lock().as_mut() {
+            conn_map_rebind(map, key, &arc, oif);
+        }
+    } else {
+        let key = conn_key(net_ns_id, remote.0, remote.1, local.0, local.1);
+        if let Some(map) = CONN_INDEX[conn_shard(&key)].lock().as_mut() {
+            conn_map_rebind(map, key, &arc, oif);
+        }
+    }
 }
 
 /// `SO_MAX_PACING_RATE` on a connection: `sk->sk_max_pacing_rate`,
@@ -4447,15 +4764,12 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
         if t.oif != 0 {
             return iface::by_index_in(t.net_ns_id, t.oif);
         }
-        return iface::for_dst_in(t.net_ns_id, t.remote_addr);
+        let (local, peer) = ((t.local_addr, t.local_port), (t.remote_addr, t.remote_port));
+        let route = iface::ethernet_route_for(flow4(&way_of(t), local, peer), 0);
+        return route.ok().map(|route| route.dev);
     }
-    let next_hop = crate::ipv6::route::lookup_in(t.net_ns_id, &t.remote_addr6, None);
-    let name = match next_hop {
-        crate::ipv6::route::NextHop::Direct(name)
-        | crate::ipv6::route::NextHop::Gateway { iface: name, .. } => name,
-        crate::ipv6::route::NextHop::Unreachable => return None,
-    };
-    iface::lookup_in(t.net_ns_id, &name)
+    let route = route6(t.net_ns_id, &t.remote_addr6, t.oif, &flow6(t));
+    route.ok().map(|(dev, _)| dev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5226,42 +5540,38 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// `__sk_dst_reset`: the route has not worked for a while, look it up again.
 /// Another path may have come up since the connection was made.
 fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (ns, is_ipv6, remote, remote6, oif, dif, mark) = {
+    let (way, local, peer) = {
         let mut t = arc.lock();
         t.loss.route_stale = false;
+        if t.unheard {
+            return;
+        }
+        if t.is_ipv6 {
+            let (ns, remote, oif, flow) = (t.net_ns_id, t.remote_addr6, t.oif, flow6(&t));
+            drop(t);
+            let Ok((dev, neighbor)) = route6(ns, &remote, oif, &flow) else {
+                return;
+            };
+            // The segment that is sent next asks for an unknown neighbour.
+            let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &dev.name, &neighbor).unwrap_or([0; 6]);
+            let mut t = arc.lock();
+            t.remote_mac = mac;
+            // The queue belongs to the device (`sk_tx_queue_clear`).
+            t.tx_bind = None;
+            // Its MTU bounds the segment that is resent next.
+            t.egress = Some(CachedEgress::from(dev));
+            return;
+        }
         // Of equal routes the one on the present device is kept: a passive
         // open answers on the device its SYN came in on.
-        let dif = t.egress.as_ref().map_or(0, |egress| egress.dev.ifindex);
-        (
-            t.net_ns_id,
-            t.is_ipv6,
-            t.remote_addr,
-            t.remote_addr6,
-            t.oif,
-            dif,
-            t.mark,
-        )
-    };
-    if is_ipv6 {
-        let (name, neighbor) = match crate::ipv6::route::lookup_in(ns, &remote6, None) {
-            crate::ipv6::route::NextHop::Direct(iface) => (iface, remote6),
-            crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-            crate::ipv6::route::NextHop::Unreachable => return,
+        let way = Way {
+            dif: t.egress.as_ref().map_or(0, |egress| egress.dev.ifindex),
+            ..way_of(&t)
         };
-        // The segment that is sent next asks for an unknown neighbour.
-        let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor).unwrap_or([0; 6]);
-        // Its MTU bounds the segment that is resent next.
-        let egress = iface::lookup_in(ns, &name).map(CachedEgress::from);
-        let mut t = arc.lock();
-        t.remote_mac = mac;
-        // The queue belongs to the device (`sk_tx_queue_clear`).
-        t.tx_bind = None;
-        t.egress = egress;
-        return;
-    }
-    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
-        ipv4_tcp_route_marked(ns, remote, oif, dif, mark)
-    else {
+        let ends = ((t.local_addr, t.local_port), (t.remote_addr, t.remote_port));
+        (way, ends.0, ends.1)
+    };
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(&way, local, peer) else {
         return;
     };
     let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
@@ -6256,15 +6566,31 @@ pub fn handle_segment_in(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     handle_segment_on(net_ns_id, src, dst, segment, 0);
 }
 
-/// `inet_sk_bound_dev_eq` without an L3 master: a socket bound to a device
-/// (`sk_bound_dev_if`) matches only segments that arrived on it. `dif` 0 is
-/// a caller that does not know the arrival device, and matches any socket.
-fn bound_dev_matches(tcb: &Arc<IrqSafeSpinLock<Tcb>>, dif: u32) -> bool {
-    if dif == 0 {
-        return true;
+/// The listener of a `listen_index*_group` that takes a SYN which arrived on
+/// `dif` (`inet_lhash2_lookup`, `compute_score`): one on the segment's own
+/// address before a wildcard, and of those one bound to `dif` before an
+/// unbound one. One bound to another device takes nothing. `dif` 0 is a
+/// caller that does not know the arrival device, and matches any listener.
+fn select_listener(
+    group: Vec<Arc<IrqSafeSpinLock<Tcb>>>,
+    dif: u32,
+) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    let mut best: Option<(u8, Arc<IrqSafeSpinLock<Tcb>>)> = None;
+    for listener in group {
+        let (bound, wildcard) = {
+            let l = listener.lock();
+            // The address of the other family is all zeroes.
+            (l.oif, l.local_addr == [0; 4] && l.local_addr6 == [0; 16])
+        };
+        if dif != 0 && bound != 0 && bound != dif {
+            continue;
+        }
+        let score = 2 * u8::from(!wildcard) + u8::from(bound != 0);
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, listener));
+        }
     }
-    let bound = tcb.lock().oif;
-    bound == 0 || bound == dif
+    best.map(|(_, listener)| listener)
 }
 
 /// [`handle_segment_in`] for a segment that arrived on device `dif`.
@@ -6275,14 +6601,9 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     };
     // Find a connected-TCB match first (O(1) sharded 4-tuple index, no
     // global lock); on miss, fall back to a matching LISTEN TCB.
-    let listener = || {
-        listen_index_group(net_ns_id, dst, hdr.dst_port)
-            .into_iter()
-            .find(|listen| bound_dev_matches(listen, dif))
-    };
-    if let Some(arc) = conn_index_lookup(conn_key(net_ns_id, src, hdr.src_port, dst, hdr.dst_port))
-        .filter(|arc| bound_dev_matches(arc, dif))
-    {
+    let listener = || select_listener(listen_index_group(net_ns_id, dst, hdr.dst_port), dif);
+    let key = conn_key(net_ns_id, src, hdr.src_port, dst, hdr.dst_port);
+    if let Some(arc) = conn_index_on(key, dif) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
@@ -6316,7 +6637,12 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     }
     // No connection and no listener: the port is CLOSED.
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-    send_stateless_rst(net_ns_id, 0, dif, src, dst, &hdr, payload_len);
+    let way = Way {
+        net_ns_id,
+        dif,
+        ..Way::default()
+    };
+    send_stateless_rst(&way, src, dst, &hdr, payload_len);
 }
 
 /// An IPv6 segment that arrived on device `dif`; 0 when that is not known.
@@ -6328,16 +6654,12 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         Err(_) => return,
     };
     let key = (net_ns_id, src, hdr.src_port, dst, hdr.dst_port);
-    let listener = || {
-        listen_index6_group(net_ns_id, dst, hdr.dst_port)
-            .into_iter()
-            .find(|listen| bound_dev_matches(listen, dif))
-    };
-    if let Some(arc) = conn_index6_lookup(key).filter(|arc| bound_dev_matches(arc, dif)) {
+    let listener = || select_listener(listen_index6_group(net_ns_id, dst, hdr.dst_port), dif);
+    if let Some(arc) = conn_index6_on(key, dif) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen6(&listen_arc, src, dst, &hdr, segment);
+                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, dif);
                 return;
             }
         }
@@ -6347,7 +6669,7 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
-            crate::xfrm::espintcp::after_segment(id, 0);
+            crate::xfrm::espintcp::after_segment(id, dif);
         }
         if crate::tcp_bpf::any() {
             let id = arc.lock().id;
@@ -6356,20 +6678,23 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         return;
     }
     if let Some(listener) = listener() {
-        accept_into_listen6(&listener, src, dst, &hdr, segment);
+        accept_into_listen6(&listener, src, dst, &hdr, segment, dif);
         return;
     }
-    send_stateless_rst6(
+    let way = Way {
         net_ns_id,
-        src,
-        dst,
-        &hdr,
-        segment.len().saturating_sub(hdr.header_len as usize),
-    );
+        dif,
+        ..Way::default()
+    };
+    let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
+    send_stateless_rst6(&way, src, dst, &hdr, payload_len);
 }
 
+/// `tcp_v6_send_reset`: answer a segment that belongs to no connection. `oif`
+/// is the device of the listener it reached, if any, and `dif` the one it
+/// arrived on, which is where a link-local peer is.
 fn send_stateless_rst6(
-    net_ns_id: u64,
+    way: &Way,
     src: [u8; 16],
     dst: [u8; 16],
     hdr: &TcpHeader,
@@ -6386,11 +6711,22 @@ fn send_stateless_rst6(
             + (hdr.flags & FLAG_FIN != 0) as u32;
         (0, hdr.sequence.wrapping_add(len), FLAG_RST | FLAG_ACK)
     };
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
+    let net_ns_id = way.net_ns_id;
+    // `tcp_v6_send_response`, `inet6_csk_route_req`: no traffic class.
+    let by = crate::route::RouteBy { tos: 0, ..way.by };
+    let oif = way.oif6(&src);
+    let preferred = (oif != 0)
+        .then(|| iface::by_index_in(net_ns_id, oif))
+        .flatten();
+    let flow = segments6(by, dst, hdr.dst_port, hdr.src_port);
+    let next_hop = match &preferred {
+        Some(dev) => crate::ipv6::route::find_preferring_in(net_ns_id, &src, &dev.name, &flow),
+        None => crate::ipv6::route::find_in(net_ns_id, &src, None, &flow),
+    };
     let (iface_name, neighbor) = match next_hop {
-        crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return,
+        Ok(crate::ipv6::route::NextHop::Direct(iface)) => (iface, src),
+        Ok(crate::ipv6::route::NextHop::Gateway { iface, gateway }) => (iface, gateway),
+        _ => return,
     };
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
@@ -6444,15 +6780,7 @@ fn send_stateless_rst6(
 /// the RX path must not block on ARP; an unresolved peer gets no reset.
 ///
 /// Linux ref: `net/ipv4/tcp_ipv4.c::tcp_v4_send_reset`.
-fn send_stateless_rst(
-    net_ns_id: u64,
-    oif: u32,
-    dif: u32,
-    src: [u8; 4],
-    dst: [u8; 4],
-    hdr: &TcpHeader,
-    payload_len: usize,
-) {
+fn send_stateless_rst(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader, payload_len: usize) {
     if hdr.flags & FLAG_RST != 0
         || crate::ip_local::is_limited_broadcast(dst)
         || crate::ip_local::is_multicast(dst)
@@ -6471,7 +6799,7 @@ fn send_stateless_rst(
         dev: iface,
         nexthop,
         ..
-    }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
+    }) = ipv4_tcp_route(way, (dst, hdr.dst_port), (src, hdr.src_port))
     else {
         return;
     };
@@ -6495,7 +6823,7 @@ fn send_stateless_rst(
         0,
     );
     if crate::tcp_stack::nf_tx_filter_in(
-        net_ns_id,
+        way.net_ns_id,
         &iface.name,
         &mut frame[crate::pkt::ETH_HDR_LEN..],
     ) == crate::netfilter::Verdict::Accept
@@ -6543,21 +6871,25 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id, priority, max_pacing_rate, port_sharing, timers) = {
+    let (way, priority, max_pacing_rate, port_sharing, timers) = {
         let listener = listen_arc.lock();
+        let way = Way {
+            dif,
+            ..way_of(&listener)
+        };
         (
-            listener.oif,
-            listener.net_ns_id,
+            way,
             listener.priority,
             listener.max_pacing_rate,
             listener.port_sharing,
             InheritedTimers::of(&listener),
         )
     };
+    let net_ns_id = way.net_ns_id;
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst(net_ns_id, oif, dif, src, dst, hdr, payload_len);
+            send_stateless_rst(&way, src, dst, hdr, payload_len);
         }
         return;
     }
@@ -6570,7 +6902,8 @@ fn accept_into_listen(
     };
     let parsed = ParsedOptions::parse(opts_raw);
 
-    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
+        ipv4_tcp_route(&way, (dst, hdr.dst_port), (src, hdr.src_port))
     else {
         return;
     };
@@ -6590,11 +6923,12 @@ fn accept_into_listen(
         Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.nexthop = nexthop;
     child.priority = priority;
+    child.route_by = way.by;
     child.max_pacing_rate = max_pacing_rate;
     // `__inet_inherit_port`.
     child.port_sharing = port_sharing;
     child.port_bound = true;
-    child.oif = oif;
+    child.oif = way.oif;
     timers.apply(&mut child);
     child.egress = Some(dev.into());
     child.parent_listener = Some(parent_listener);
@@ -6624,17 +6958,16 @@ fn accept_into_listen6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     segment: &[u8],
+    dif: u32,
 ) {
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
-            let net_ns_id = listen_arc.lock().net_ns_id;
-            send_stateless_rst6(
-                net_ns_id,
-                src,
-                dst,
-                hdr,
-                segment.len().saturating_sub(hdr.header_len as usize),
-            );
+            let way = Way {
+                dif,
+                ..way_of(&listen_arc.lock())
+            };
+            let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
+            send_stateless_rst6(&way, src, dst, hdr, payload_len);
         }
         return;
     }
@@ -6644,26 +6977,29 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (oif, net_ns_id, priority, max_pacing_rate, port_sharing, timers) = {
+    let (way, priority, max_pacing_rate, port_sharing, timers) = {
         let l = listen_arc.lock();
         (
-            l.oif,
-            l.net_ns_id,
+            Way { dif, ..way_of(&l) },
             l.priority,
             l.max_pacing_rate,
             l.port_sharing,
             InheritedTimers::of(&l),
         )
     };
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
-    let (iface_name, neighbor) = match next_hop {
-        crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return,
+    let net_ns_id = way.net_ns_id;
+    // `tcp_v6_init_req`: a link-local peer is one only on the device its SYN
+    // arrived on, so the connection is bound to that.
+    let oif = way.oif6(&src);
+    // `tcp_v6_send_response`, `inet6_csk_route_req`: no traffic class.
+    let by = crate::route::RouteBy { tos: 0, ..way.by };
+    let flow = segments6(by, dst, hdr.dst_port, hdr.src_port);
+    // Without a route out of the listener's device the SYN is dropped.
+    let Ok((dev, neighbor)) = route6(net_ns_id, &src, oif, &flow) else {
+        return;
     };
     // The SYN-ACK waits for an unknown neighbour (`emit_tcb_frame_on`).
-    let mac =
-        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
+    let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor).unwrap_or([0; 6]);
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
     let Some(parent_listener) = claim_syn_slot(listen_arc) else {
         return;
@@ -6672,7 +7008,9 @@ fn accept_into_listen6(
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
+    child.route_src6 = dst;
     child.oif = oif;
+    child.route_by = by;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
     // `__inet_inherit_port`.
@@ -7298,7 +7636,6 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         remote_addr,
         remote_addr6,
         remote_port,
-        oif,
         id,
         parent_listener,
     ) = {
@@ -7312,7 +7649,6 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             t.remote_addr,
             t.remote_addr6,
             t.remote_port,
-            t.oif,
             t.id,
             t.parent_listener,
         )
@@ -7320,7 +7656,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     // Only a passive-open child joins an accept queue. A simultaneous
     // open completing here is an active connect(2) owned by its
     // socket; queueing (or overflow-resetting) it would steal it.
-    parent_listener?;
+    let parent = lookup_tcb(parent_listener?);
     // EVERY LISTEN TCB on this (addr, port). Normally exactly one, but a
     // `SO_REUSEPORT`/`SO_REUSEADDR` server (e.g. a multithreaded daemon
     // with one listener per worker thread, each its own kernel TCB)
@@ -7331,7 +7667,16 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     } else {
         listen_index_group(net_ns_id, local_addr, local_port)
     };
-    group.retain(|listener| listener.lock().oif == oif);
+    // `reuseport_select_sock`: the group is the listeners like the one that
+    // took the SYN, on the same address and device.
+    let place = |listener: &Arc<IrqSafeSpinLock<Tcb>>| {
+        let l = listener.lock();
+        (l.oif, l.local_addr, l.local_addr6)
+    };
+    match parent.as_ref().map(place) {
+        Some(parent) => group.retain(|listener| place(listener) == parent),
+        None => group.clear(),
+    }
     let listen_arc = match group.len() {
         // The listener is gone (closed mid-handshake, purge already
         // claimed or about to claim this child): reset and reap it
@@ -8545,6 +8890,7 @@ pub fn signal_icmp_error(
 ) {
     signal_icmp_error_in(
         0,
+        0,
         remote_ip,
         remote_port,
         local_ip,
@@ -8555,9 +8901,12 @@ pub fn signal_icmp_error(
     );
 }
 
+/// [`signal_icmp_error`] in a namespace, for an error that arrived on the
+/// device `dif` (`inet_iif` in `tcp_v4_err`), 0 if that is not known.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
+    dif: u32,
     remote_ip: [u8; 4],
     remote_port: u16,
     local_ip: [u8; 4],
@@ -8566,13 +8915,8 @@ pub fn signal_icmp_error_in(
     icmp_code: u8,
     seq: u32,
 ) {
-    let Some(arc) = conn_index_lookup(conn_key(
-        net_ns_id,
-        remote_ip,
-        remote_port,
-        local_ip,
-        local_port,
-    )) else {
+    let key = conn_key(net_ns_id, remote_ip, remote_port, local_ip, local_port);
+    let Some(arc) = conn_index_on(key, dif) else {
         return;
     };
     let err = match icmp_type {
@@ -8591,10 +8935,12 @@ pub fn signal_icmp_error_in(
 }
 
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its
-/// connection (`tcp_v6_err`, `net/ipv6/tcp_ipv6.c`).
+/// connection (`tcp_v6_err`, `net/ipv6/tcp_ipv6.c`). `dif` is the device the
+/// error arrived on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn signal_icmp6_error_in(
     net_ns_id: u64,
+    dif: u32,
     remote_ip: [u8; 16],
     remote_port: u16,
     local_ip: [u8; 16],
@@ -8603,8 +8949,8 @@ pub(crate) fn signal_icmp6_error_in(
     icmp_code: u8,
     seq: u32,
 ) {
-    let Some(arc) = conn_index6_lookup((net_ns_id, remote_ip, remote_port, local_ip, local_port))
-    else {
+    let key = (net_ns_id, remote_ip, remote_port, local_ip, local_port);
+    let Some(arc) = conn_index6_on(key, dif) else {
         return;
     };
     // Linux `icmpv6_err_convert` (`net/ipv6/icmp.c:1305-1369`).
@@ -8638,15 +8984,21 @@ pub fn set_pmtudisc6(id: u32, pmtudisc: u32) {
 }
 
 /// A Packet Too Big quotes the segment `seq` of the connection `flow`:
-/// (namespace, remote address and port, local address and port). If that
-/// segment can be on its way (`between(seq, snd_una, snd_nxt)` in
-/// `tcp_v6_err`) and `mtu` makes the segments smaller, the connection takes it
-/// until `expires_ns` and resends what went out in larger ones
-/// (`tcp_v6_mtu_reduced`). Returns whether it did: only then does the path MTU
-/// change (`inet6_csk_update_pmtu`).
+/// (namespace, remote address and port, local address and port). It arrived on
+/// the device `dif`. If that segment can be on its way
+/// (`between(seq, snd_una, snd_nxt)` in `tcp_v6_err`) and `mtu` makes the
+/// segments smaller, the connection takes it until `expires_ns` and resends what
+/// went out in larger ones (`tcp_v6_mtu_reduced`). Returns whether it did: only
+/// then does the path MTU change (`inet6_csk_update_pmtu`).
 #[inline(never)]
-pub(crate) fn packet_too_big6(flow: ConnKey6, seq: u32, mtu: u32, expires_ns: u64) -> bool {
-    let Some(arc) = conn_index6_lookup(flow) else {
+pub(crate) fn packet_too_big6(
+    flow: ConnKey6,
+    dif: u32,
+    seq: u32,
+    mtu: u32,
+    expires_ns: u64,
+) -> bool {
+    let Some(arc) = conn_index6_on(flow, dif) else {
         return false;
     };
     let resend = {

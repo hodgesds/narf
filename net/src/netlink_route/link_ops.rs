@@ -58,6 +58,23 @@ pub trait LinkNets: core::fmt::Debug {
     /// `get_net_ns_by_pid` (`ESRCH`), `get_net_ns_by_fd` (`EBADF`, `EINVAL` for a
     /// file that is no network namespace) and `maybe_get_net` (`EINVAL`).
     fn link_net(&self, which: NetNsRef) -> Result<LinkNet, i32>;
+
+    /// `make_kuid(current_user_ns(), uid)` for a rule by user: `None` for one that
+    /// the sender's namespace has not, `EPERM` when the network namespace belongs
+    /// to another user namespace than the sender's.
+    fn uid_from_user(&self, uid: u32) -> Result<Option<u32>, i32> {
+        Ok((uid != u32::MAX).then_some(uid))
+    }
+
+    /// `current_uid()` of the sender, as the kernel numbers it.
+    fn sender_uid(&self) -> u32 {
+        0
+    }
+
+    /// `from_kuid_munged(current_user_ns(), uid)`.
+    fn uid_to_user(&self, uid: u32) -> u32 {
+        uid
+    }
 }
 
 /// The `rtnl_create_link` attributes a kind's `newlink` sees.

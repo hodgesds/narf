@@ -116,6 +116,10 @@ pub struct UdpOptions {
     pub edt_ns: u64,
     /// `sk_mark` (SO_MARK): fwmark policy routing + nft meta mark.
     pub mark: u32,
+    /// `sk_uid`: the user of the socket, by which the rules may route.
+    pub uid: u32,
+    /// SO_DONTROUTE (`SOCK_LOCALROUTE`): only a route without a gateway.
+    pub dontroute: bool,
 }
 
 impl Default for UdpOptions {
@@ -138,6 +142,8 @@ impl Default for UdpOptions {
             tstamp: None,
             edt_ns: 0,
             mark: 0,
+            dontroute: false,
+            uid: 0,
         }
     }
 }
@@ -525,7 +531,7 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
-    crate::icmp_sock::deliver_error_in(net_ns_id, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
+    crate::icmp_sock::deliver_error_in(net_ns_id, 0, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, a
@@ -705,8 +711,28 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_marked_in(net_ns_id, dst.ip, options.bind_to_device, options.mark)
-        .ok_or(UdpError::NoInterface)?;
+    } = iface::ethernet_route_for(
+        crate::route::Flow4 {
+            onlink: options.dontroute,
+            ..crate::route::Flow4::sent(
+                net_ns_id,
+                dst.ip,
+                &crate::route::SocketFlow {
+                    by: crate::route::RouteBy {
+                        mark: options.mark,
+                        uid: options.uid,
+                        tos: options.ip_tos,
+                    },
+                    src: options.ip_src_override.unwrap_or([0; 4]),
+                    proto: IP_PROTO_UDP,
+                    sport: src_port,
+                    dport: dst.port,
+                },
+            )
+        },
+        options.bind_to_device,
+    )
+    .map_err(|_| UdpError::NoInterface)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;

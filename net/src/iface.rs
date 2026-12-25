@@ -2122,6 +2122,15 @@ pub fn net_ns_of(name: &str) -> Option<u64> {
     Some(dev.net_ns_id)
 }
 
+/// `dev->group` of the device `name`. It is only read while the lock of the
+/// routes is held, so nothing here takes that one under the lock of the devices.
+pub(crate) fn group_of(name: &str) -> Option<u32> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    let dev = entries.iter().find(|entry| entry.name == name)?;
+    Some(dev.netdev_group)
+}
+
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
 pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
     let g = IFACES.lock();
@@ -2681,6 +2690,17 @@ pub(crate) fn dev_change_net_namespace_as(
     Ok(())
 }
 
+/// `fib_disable_ip`, `rt6_disable_ip`: the routes out of the device `name`, which
+/// leaves its namespace, are the namespace's and do not go with it, and neither do
+/// the IPv6 neighbours it knew there.
+#[inline(never)]
+fn forget_routes(name: &str) {
+    crate::route::remove_interface(name);
+    crate::ipv6::route::remove_interface(name);
+    crate::ipv6::ndp::remove_interface(name);
+    crate::ipv6_stack::remove_interface(name);
+}
+
 /// The initial namespace's devices before the others, as [`register_inner`]
 /// keeps them, after a device changed its namespace.
 fn initial_first(ifaces: &mut [NetIfaceEntry]) {
@@ -2718,10 +2738,10 @@ fn move_net_ns(name: &str, net_ns_id: u64, ifname: &str) -> bool {
         initial_first(ifaces);
     }
     drop(g);
-    crate::route::move_iface_routes(name, net_ns_id);
     // `dev_change_net_namespace` unregisters the device from its old
     // namespace (NETDEV_UNREGISTER there).
     if old_ns != net_ns_id {
+        forget_routes(name);
         // A frame built in the old namespace must never cross the ownership
         // boundary after ARP completes in the new one. It also cannot be
         // resolved there because pending entries include the old namespace,
@@ -2781,7 +2801,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(&entry.name);
         crate::tcp_stack::neigh_del_timers_on(&entry.name);
         crate::raw_sock::netdev_unregister_moved(net_ns_id, entry);
-        crate::route::move_iface_routes(&entry.name, 0);
+        forget_routes(&entry.name);
     }
     drop(_capture);
     for key in &retired {
@@ -3000,12 +3020,17 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
             }
         }
     };
-    if change == LoopbackChange::Link(false) {
-        // `addrconf_ifdown` without keep_addr_on_down drops every IPv6
-        // address of a device that goes down (IPv4 addresses stay).
-        for addr in crate::ipv6::addrs::list_iface_in(net_ns_id, "lo") {
-            crate::ipv6::addrs::remove_in(net_ns_id, "lo", &addr.addr);
+    match change {
+        LoopbackChange::Link(false) => {
+            crate::ipv6::addrs::device_down(net_ns_id, "lo");
+            if changed {
+                crate::route::device_down(net_ns_id, "lo");
+            }
         }
+        LoopbackChange::Link(true) if changed => {
+            crate::ipv6::addrs::device_up(net_ns_id, "lo");
+        }
+        _ => {}
     }
     Some(changed)
 }
@@ -3173,36 +3198,68 @@ impl Ipv4Egress {
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
-    ethernet_route_marked_in(net_ns_id, dst, oif, 0)
+    let flow = crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst));
+    ethernet_route_for(flow, oif).ok()
 }
 
-/// [`ethernet_route_in`] with `flowi4_mark` (SO_MARK fwmark policy
-/// routing, #4093).
-pub(crate) fn ethernet_route_marked_in(
-    net_ns_id: u64,
-    dst: [u8; 4],
+/// [`ethernet_route_in`] for the packets of `flow`, or the errno for their
+/// sender. A rule or a route that refuses them is no lack of a route.
+pub(crate) fn ethernet_route_for(
+    flow: crate::route::Flow4<'_>,
     oif: u32,
-    mark: u32,
-) -> Option<Ipv4Egress> {
+) -> Result<Ipv4Egress, i32> {
+    use crate::route::{no_route_errno, route_output, Flow4};
+    let (net_ns_id, dst) = (flow.net_ns_id, flow.dst.0);
     if oif != 0 {
-        let dev = by_index_in(net_ns_id, oif)?;
-        let route =
-            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
-        return Some(Ipv4Egress::from_route(dev, route));
+        let dev = by_index_in(net_ns_id, oif).ok_or(narf_lib::errno::ENODEV as i32)?;
+        let route = route_output(&Flow4 {
+            oif: Some(&dev.name),
+            ..flow
+        })
+        .map_err(no_route_errno)?;
+        return Ok(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) =
-        crate::route::route_lookup_marked_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), mark)
-    {
-        if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
-            if dev.link_layer == LinkLayer::Ethernet {
-                return Some(Ipv4Egress::from_route(dev, route));
+    match route_output(&flow) {
+        Ok(route) => {
+            if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
+                if dev.link_layer == LinkLayer::Ethernet {
+                    return Ok(Ipv4Egress::from_route(dev, route));
+                }
             }
         }
+        Err(Some(errno)) => return Err(errno),
+        Err(None) => {}
     }
-    primary_in(net_ns_id).map(|dev| Ipv4Egress {
+    let dev = primary_in(net_ns_id).ok_or(no_route_errno(None))?;
+    Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
         nexthop: dst,
+    })
+}
+
+/// Where a socket's datagrams go (`struct rtable`).
+#[derive(Copy, Clone, Debug)]
+pub struct OutputRoute {
+    /// The source that they take where the socket has none.
+    pub src: [u8; 4],
+    pub ifindex: u32,
+    pub mtu: u32,
+}
+
+/// `ip_route_output_flow` for the datagrams `sent` to `dst`, out of the device
+/// `oif` if that is not 0.
+pub fn output_route_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    oif: u32,
+    sent: &crate::route::SocketFlow,
+) -> Result<OutputRoute, i32> {
+    let flow = crate::route::Flow4::sent(net_ns_id, dst, sent);
+    ethernet_route_for(flow, oif).map(|egress| OutputRoute {
+        src: egress.src,
+        ifindex: egress.dev.ifindex,
+        mtu: egress.dev.mtu,
     })
 }
 
@@ -3313,6 +3370,11 @@ pub(crate) struct Ipv4Flow {
 }
 
 impl NetIfaceSnapshot {
+    /// `!netif_carrier_ok`: the driver has said that there is no carrier.
+    pub(crate) fn no_carrier(&self) -> bool {
+        self.carrier_known && !self.carrier
+    }
+
     /// The driver's transmit-queue contract, if it implements one.
     pub fn tx_backpressure(&self) -> Option<&Arc<dyn crate::txq::TxBackpressure>> {
         self.tx_backpressure.as_ref()
@@ -4936,6 +4998,7 @@ pub fn set_link_metadata(
     };
     let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -4966,6 +5029,7 @@ pub fn set_link_metadata_for(
     };
     let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -5013,6 +5077,7 @@ pub fn withdraw_link_metadata_for(expected: &NetIfaceSnapshot) -> bool {
     };
     let changed = update_link_metadata(entry, false, None, None);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -5123,15 +5188,23 @@ pub(crate) fn registration_owner_matches(
     }
 }
 
-/// Returns the device for a NETDEV_CHANGE when the carrier changed while
-/// the device is up (`linkwatch_do_dev` → `netif_state_change`).
+/// A device whose carrier is another one than before, or known only now.
+struct CarrierChange {
+    dev: NetIfaceSnapshot,
+    /// Whether it is one of an up device, which others hear of
+    /// (`linkwatch_do_dev` → `netif_state_change`).
+    notify: bool,
+}
+
+/// Store what a driver tells of the link of its device.
 fn update_link_metadata(
     entry: &mut NetIfaceEntry,
     carrier: bool,
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
-) -> Option<NetIfaceSnapshot> {
+) -> Option<CarrierChange> {
     let changed = entry.carrier != carrier;
+    let told = changed || !entry.carrier_known;
     entry.carrier_known = true;
     if entry.carrier != carrier {
         entry.carrier = carrier;
@@ -5144,15 +5217,27 @@ fn update_link_metadata(
     }
     entry.speed_mbps = carrier.then_some(speed_mbps).flatten();
     entry.duplex = carrier.then_some(duplex).flatten();
-    (changed && entry.link_up).then(|| snapshot(entry))
+    told.then(|| CarrierChange {
+        dev: snapshot(entry),
+        notify: changed && entry.link_up,
+    })
+}
+
+/// The routes out of a device follow its carrier. Under PUBLISH, as the change
+/// itself, so that they hear of changes in their order.
+fn tell_routes(change: Option<&CarrierChange>) {
+    if let Some(CarrierChange { dev, .. }) = change {
+        crate::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
+        crate::ipv6::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
+    }
 }
 
 /// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
 /// reported on an up device: `dev_activate` / `dev_deactivate`, then
 /// `netif_state_change`: NETDEV_CHANGE and the `RTM_NEWLINK` multicast
 /// (`rtmsg_ifinfo`) that tells netlink listeners the new carrier.
-fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
-    if let Some(dev) = dev {
+fn notify_state_change(change: Option<CarrierChange>) {
+    if let Some(CarrierChange { dev, notify: true }) = change {
         crate::txq::linkwatch_do_dev(&dev);
         crate::netdev_notifier::call_netdevice_notifiers(
             crate::netdev_notifier::NETDEV_CHANGE,
@@ -5435,9 +5520,22 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// [`add_addr`]; `prefix_route` false is an address added with
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
-    crate::ifaddr::iface_add_addr_with(
+    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route);
+}
+
+/// [`add_addr_with`] for an address whose link leads to `peer`
+/// (`ip addr add ADDR peer PEER`).
+pub(crate) fn add_peer_addr(
+    iface_name: &str,
+    addr: [u8; 4],
+    peer: [u8; 4],
+    prefix_len: u8,
+    prefix_route: bool,
+) {
+    crate::ifaddr::iface_add_peer(
         iface_name,
         crate::ipv4::Ipv4Addr(addr),
+        crate::ipv4::Ipv4Addr(peer),
         prefix_len,
         prefix_route,
     );

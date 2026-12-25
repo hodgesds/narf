@@ -6,20 +6,23 @@
 //!
 //! ## Design rationale
 //!
-//! The table is a `Vec<Route>` kept sorted by `prefix_len` descending.
-//! Lookup is O(n) linear scan — sufficient for a microkernel with at most a
-//! handful of routes (loopback, two or three NICs, a default gateway). A
-//! Patricia/CIDR trie (`fib_trie.c`) is the right data structure for a
-//! full OS with thousands of routes, but it requires significant allocation
-//! and complexity that has no payoff here. Document the choice so the
-//! next engineer knows where to look.
+//! Each namespace has its tables (`net->ipv4.fib_table_hash`), and each table
+//! is a trie over address prefixes ([`crate::prefix_trie`]). The routes of
+//! one prefix are together, by metric. A lookup goes from the longest prefix
+//! that has the address to shorter ones, so it takes at most 33 steps however
+//! many routes there are, and allocates nothing.
+//!
+//! Which tables a lookup reads, and in which order, the policy rules say
+//! ([`crate::fib_rules`]): by default local, main, default
+//! (`fib_default_rules_init`).
 //!
 //! ## Linux references
 //!
 //! - `net/ipv4/fib_trie.c` `fib_table_lookup()` — performs LPM over the
-//!   level-compressed trie. Our Vec scan replaces the trie.
-//! - `net/ipv4/fib_semantics.c` `fib_check_nh()` — validates nexthop
-//!   reachability; we do a lighter version (just prefix check).
+//!   level-compressed trie. Here each node has two children.
+//! - `net/core/fib_rules.c` `fib_rules_lookup()` — the order of the tables.
+//! - `net/ipv4/fib_semantics.c` `fib_check_nh()` — whether the next hop of a
+//!   route that a request adds can be reached (`netlink_route::next_hop`).
 //! - `net/ipv4/route.c` `ip_route_output_key_hash_rcu()` (around line 2780)
 //!   calls `inet_select_addr` for source selection — our `src_for` mirrors
 //!   that sequence.
@@ -46,10 +49,24 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::per_net::PerNet;
+use crate::prefix_trie::{At, PrefixTrie};
+
+mod hops;
+mod nexthop;
+
+pub use crate::fib_rules::FibRule;
+pub use hops::HopMatch;
+pub(crate) use hops::{device_up, Hop, Hops};
+pub(crate) use nexthop::{
+    address_added, carrier_changed, device_down, gateway_changed, gateway_route,
+    gateways_forgotten, recheck_device,
+};
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -69,6 +86,11 @@ impl Ipv4Net {
     }
 }
 
+/// `ip` as a [`PrefixTrie`] key.
+fn key(ip: Ipv4Addr) -> u128 {
+    u128::from(ip.to_u32()) << 96
+}
+
 /// Route scope — mirrors Linux `RT_SCOPE_*`.
 /// Ref: `include/uapi/linux/rtnetlink.h` enum rt_scope_t.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,9 +104,9 @@ pub enum Scope {
 }
 
 /// Route table IDs (subset of Linux RT_TABLE_*).
-pub const TABLE_MAIN: u8 = 254;
-pub const TABLE_LOCAL: u8 = 255;
-pub const TABLE_DEFAULT: u8 = 253;
+pub const TABLE_MAIN: u32 = 254;
+pub const TABLE_LOCAL: u32 = 255;
+pub const TABLE_DEFAULT: u32 = 253;
 
 /// A single routing table entry.
 #[derive(Clone, Debug)]
@@ -105,7 +127,7 @@ pub struct Route {
     /// routes have equal prefix length.
     pub metric: u32,
     pub scope: Scope,
-    pub table: u8,
+    pub table: u32,
     /// `rtm_protocol`: who installed the route (`RTPROT_KERNEL` for the
     /// kernel's own connected and local routes, `RTPROT_BOOT` for an
     /// administrator's, `RTPROT_DHCP`, `RTPROT_RA`, ...). Reported back in
@@ -117,9 +139,288 @@ pub struct Route {
 /// `RTPROT_KERNEL`: a route the kernel installed itself.
 pub const RTPROT_KERNEL: u8 = 2;
 
+/// A [`Route`] as its table holds it (`struct fib_alias`).
+#[derive(Clone, Debug)]
+pub struct FibAlias {
+    pub route: Route,
+    /// `rtm_tos`: a route with one is for packets with this type of service
+    /// only, and is looked at before those with none.
+    pub tos: u8,
+    /// `fa_type`, an `RTN_*`. A route that refuses its packets ([`refusal`]) has
+    /// no device: `route.iface` is empty.
+    pub(crate) kind: u8,
+    /// RTNH_F_LINKDOWN: the device has no carrier.
+    pub(crate) linkdown: bool,
+    /// The gateway does not answer (NUD_FAILED). Kept for a default route that
+    /// is not the only one.
+    pub(crate) silent: bool,
+    /// RTNH_F_ONLINK: the gateway was not looked for among the routes.
+    pub(crate) onlink: bool,
+    /// `fa_default`: which of the default routes was taken last.
+    pub(crate) default_at: i32,
+    /// The next hops where there are several; the device and the gateway of
+    /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
+    /// has the only one.
+    pub(crate) hops: Hops,
+}
+
+/// The type of a route of `table` for which none is named.
+pub(crate) fn default_kind(table: u32) -> u8 {
+    if table == TABLE_LOCAL {
+        crate::netlink_route::RTN_LOCAL
+    } else {
+        crate::netlink_route::RTN_UNICAST
+    }
+}
+
+/// `fib_props[].error`, `fib6_prop`: the errno for the packets of a route of
+/// type `kind`. `EAGAIN` leaves them to the next rule (`RTN_THROW`).
+pub(crate) fn refusal(kind: u8) -> Option<i32> {
+    use crate::netlink_route::{RTN_BLACKHOLE, RTN_PROHIBIT, RTN_THROW, RTN_UNREACHABLE};
+    use narf_lib::errno::{EACCES, EAGAIN, EHOSTUNREACH, EINVAL};
+    match kind {
+        RTN_BLACKHOLE => Some(EINVAL as i32),
+        RTN_UNREACHABLE => Some(EHOSTUNREACH as i32),
+        RTN_PROHIBIT => Some(EACCES as i32),
+        RTN_THROW => Some(EAGAIN as i32),
+        _ => None,
+    }
+}
+
+/// What a table answers for a route that refuses its packets with `errno`: that,
+/// or to go on with the next rule (`fib_rules_lookup`).
+pub(crate) fn refused<T>(errno: i32) -> Option<Result<T, i32>> {
+    (errno != narf_lib::errno::EAGAIN as i32).then_some(Err(errno))
+}
+
+impl From<Route> for FibAlias {
+    fn from(route: Route) -> Self {
+        Self {
+            kind: default_kind(route.table),
+            route,
+            tos: 0,
+            linkdown: false,
+            silent: false,
+            onlink: false,
+            default_at: -1,
+            hops: Hops::default(),
+        }
+    }
+}
+
+impl FibAlias {
+    /// `fib_find_alias`: the order of the routes of one prefix, the highest
+    /// type of service first, then the lowest metric.
+    fn rank(&self) -> (core::cmp::Reverse<u8>, u32) {
+        (core::cmp::Reverse(self.tos), self.route.metric)
+    }
+
+    /// `fib_find_info`: whether both lead to the same place in the same way.
+    fn same_info(&self, other: &Self) -> bool {
+        let (a, b) = (&self.route, &other.route);
+        self.onlink == other.onlink
+            && self.kind == other.kind
+            && self.same_hops(other)
+            && a.gateway == b.gateway
+            && a.iface == b.iface
+            && a.src_hint == b.src_hint
+            && a.metric == b.metric
+            && a.scope == b.scope
+            && a.protocol == b.protocol
+    }
+
+    /// `fib_dscp_masked_match`.
+    fn serves_tos(&self, tos: u8) -> bool {
+        /// `INET_DSCP_LEGACY_TOS_MASK`.
+        const TOS_MASK: u8 = 0x1c;
+        self.tos == 0 || self.tos == tos & TOS_MASK
+    }
+
+    /// Whether the route goes unused because its device has no carrier, where
+    /// such are ignored.
+    pub(crate) fn unusable(&self) -> bool {
+        self.linkdown && narf_lib::sysctl::ipv4::ignores_routes_with_linkdown(&self.route.iface)
+    }
+
+    /// What `fib_table_lookup` asks of a route of the longest prefix.
+    fn serves(&self, flow: &Flow4<'_>) -> bool {
+        self.serves_tos(flow.tos)
+            && (!flow.onlink || self.route.scope >= Scope::Link)
+            && (refusal(self.kind).is_some()
+                || self.a_hop_serves(flow)
+                || (self.hops.is_empty()
+                    && (flow.any_carrier || !self.unusable())
+                    && flow.oif.is_none_or(|name| self.route.iface == name)))
+    }
+}
+
+/// What a route is looked up for (`struct flowi4`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Flow4<'a> {
+    pub(crate) net_ns_id: u64,
+    pub(crate) dst: Ipv4Addr,
+    /// Only a route out of this device will do (`flowi4_oif`).
+    pub(crate) oif: Option<&'a str>,
+    /// Of equally good routes, one out of this device goes first.
+    pub(crate) preferred: Option<&'a str>,
+    /// The device the packets came in from, [`THIS_HOST`] for those of this
+    /// host (`flowi4_iif`).
+    pub(crate) iif: &'a str,
+    /// Unspecified while the sender has no source yet.
+    pub(crate) src: Ipv4Addr,
+    /// `flowi4_mark`.
+    pub(crate) mark: u32,
+    /// `flowi4_uid`: the user of the sending socket, 0 where there is none.
+    pub(crate) uid: u32,
+    /// The protocol, and the ports where it has some.
+    pub(crate) proto: u8,
+    pub(crate) sport: u16,
+    pub(crate) dport: u16,
+    /// The type of service of the packets (`flowi4_dscp`).
+    pub(crate) tos: u8,
+    /// `flowi4_scope` is RT_SCOPE_LINK (SO_DONTROUTE): only a route to a
+    /// destination on the link will do.
+    pub(crate) onlink: bool,
+    /// Whether carrier does not count (`FIB_LOOKUP_IGNORE_LINKSTATE`).
+    pub(crate) any_carrier: bool,
+    /// A packet that came in: `ip_mkroute_input` and `fib_validate_source` take
+    /// the first default route whatever its gateway does.
+    pub(crate) input: bool,
+    /// The packet itself if it came in, and for an ICMP error from here the one
+    /// that it is about: that goes the way of its flow (`fib_multipath_hash`).
+    pub(crate) packet: Option<&'a [u8]>,
+}
+
+/// What of a socket its packets are routed by (`sk_mark`, `sk_uid`, `sk_tos`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteBy {
+    pub mark: u32,
+    pub uid: u32,
+    pub tos: u8,
+}
+
+/// The packets of a socket, but for where they go (`flowi4_init_output`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocketFlow {
+    pub by: RouteBy,
+    /// 0.0.0.0 while the route is to choose it.
+    pub src: [u8; 4],
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+}
+
+impl<'a> Flow4<'a> {
+    /// The packets `sent` to `dst`.
+    pub(crate) fn sent(net_ns_id: u64, dst: [u8; 4], sent: &SocketFlow) -> Self {
+        Self {
+            src: Ipv4Addr(sent.src),
+            mark: sent.by.mark,
+            uid: sent.by.uid,
+            tos: sent.by.tos,
+            proto: sent.proto,
+            sport: sent.sport,
+            dport: sent.dport,
+            ..Self::to(net_ns_id, Ipv4Addr(dst))
+        }
+    }
+
+    /// `packet`, whose IPv4 header is whole, as it came in from `iface`
+    /// (`ip_route_input_slow`, `fib4_rules_early_flow_dissect`).
+    pub(crate) fn received(net_ns_id: u64, iface: &'a str, packet: &'a [u8], mark: u32) -> Self {
+        let address = |at: usize| {
+            let mut a = [0u8; 4];
+            a.copy_from_slice(&packet[at..at + 4]);
+            Ipv4Addr(a)
+        };
+        // The dissector looks for no ports in a fragment, not even the first.
+        let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
+        let segment = packet.get(usize::from(packet[0] & 0x0f) * 4..);
+        let segment = segment.filter(|_| !fragment).unwrap_or(&[]);
+        let (sport, dport) = ports_of(packet[9], segment);
+        Self {
+            iif: iface,
+            src: address(12),
+            mark,
+            proto: packet[9],
+            sport,
+            dport,
+            tos: packet[1],
+            input: true,
+            packet: Some(packet),
+            ..Self::to(net_ns_id, address(16))
+        }
+    }
+
+    /// The way back to where the packets of this flow come from
+    /// (`__fib_validate_source`), which are to leave by `out`, or stay here.
+    pub(crate) fn reversed(&self, out: Option<&'a str>) -> Self {
+        Self {
+            iif: out.unwrap_or(THIS_HOST),
+            dst: self.src,
+            src: self.dst,
+            sport: self.dport,
+            dport: self.sport,
+            packet: None,
+            ..*self
+        }
+    }
+
+    /// What the rules ask of the packets.
+    fn for_rules(&self) -> RuleFlow<'a> {
+        RuleFlow {
+            net_ns_id: self.net_ns_id,
+            iif: self.iif,
+            oif: self.oif.unwrap_or(""),
+            mark: self.mark,
+            uid: self.uid,
+            tos: self.tos,
+            label: 0,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            src: key(self.src),
+            dst: key(self.dst),
+            sourceless: false,
+        }
+    }
+
+    pub(crate) fn to(net_ns_id: u64, dst: Ipv4Addr) -> Self {
+        Self {
+            net_ns_id,
+            dst,
+            oif: None,
+            preferred: None,
+            iif: THIS_HOST,
+            src: Ipv4Addr::UNSPECIFIED,
+            mark: 0,
+            uid: 0,
+            proto: 0,
+            sport: 0,
+            dport: 0,
+            tos: 0,
+            onlink: false,
+            any_carrier: false,
+            input: false,
+            packet: None,
+        }
+    }
+}
+
+/// The ports at the start of `segment` of protocol `proto`, 0 where it has none
+/// (`proto_ports_offset`).
+pub(crate) fn ports_of(proto: u8, segment: &[u8]) -> (u16, u16) {
+    match segment {
+        [a, b, c, d, ..] if matches!(proto, 6 | 17 | 33 | 50 | 132 | 136) => {
+            (u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))
+        }
+        _ => (0, 0),
+    }
+}
+
 /// Which existing routes an `RTM_DELROUTE` names. `fib_table_delete`
 /// removes the first alias matching every attribute the request carried;
-/// an omitted attribute matches anything.
+/// an omitted attribute matches anything, but for the type of service.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RouteMatch<'a> {
     pub iface: Option<&'a str>,
@@ -127,16 +428,35 @@ pub struct RouteMatch<'a> {
     pub gateway: Option<Ipv4Addr>,
     /// 0 (`RTPROT_UNSPEC`) matches any protocol.
     pub protocol: u8,
+    /// 0 (`RTN_UNSPEC`) matches any type.
+    pub kind: u8,
+    pub tos: u8,
+    /// RT_SCOPE_NOWHERE (255) is `None`.
+    pub scope: Option<u8>,
+    pub preferred_src: Option<Ipv4Addr>,
+    /// The next hops of a route with several, in their order; empty is any.
+    pub hops: &'a [HopMatch],
+    /// Only a route with one next hop.
+    pub single: bool,
 }
 
 impl RouteMatch<'_> {
-    fn matches(&self, route: &Route) -> bool {
-        self.iface.is_none_or(|iface| route.iface == iface)
+    fn matches(&self, alias: &FibAlias) -> bool {
+        let route = &alias.route;
+        self.tos == alias.tos
+            && self.scope.is_none_or(|scope| route.scope as u8 == scope)
+            && self
+                .preferred_src
+                .is_none_or(|src| route.src_hint == Some(src))
+            && self.iface.is_none_or(|iface| route.iface == iface)
             && self.metric.is_none_or(|metric| route.metric == metric)
             && self
                 .gateway
                 .is_none_or(|gateway| route.gateway == Some(gateway))
             && (self.protocol == 0 || route.protocol == self.protocol)
+            && (self.kind == 0 || alias.kind == self.kind)
+            && (self.hops.is_empty() || alias.has_hops(self.hops))
+            && (!self.single || alias.hops.is_empty())
     }
 }
 
@@ -156,10 +476,98 @@ pub struct RouteResult {
 
 // ── Global table ───────────────────────────────────────────────────────
 
-/// The routing table of each network namespace. Maintained sorted by
-/// `prefix_len` descending so the first match in a linear scan is always the
-/// longest prefix.
-static ROUTE_TABLE: PerNet<Route> = PerNet::new();
+/// The tables by their ID.
+type Tables = Vec<(u32, PrefixTrie<FibAlias>)>;
+
+/// The routing tables of a network namespace (`net->ipv4.fib_table_hash`).
+/// One that had a route stays, as in Linux (`fib_new_table`), while there are few.
+#[derive(Debug)]
+struct Fib {
+    tables: Tables,
+    /// Which of them a packet is looked up in (`net->ipv4.rules_ops`).
+    rules: RuleSet,
+}
+
+impl Default for Fib {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `fib_default_rules_init`: the priority and the table of each rule.
+const DEFAULT_RULES: &[(u32, u32)] = &[
+    (0, TABLE_LOCAL),
+    (32_766, TABLE_MAIN),
+    (32_767, TABLE_DEFAULT),
+];
+
+fn table_in(tables: &mut Tables, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
+    let at = tables.binary_search_by_key(&id, |t| t.0).ok()?;
+    Some(&mut tables[at].1)
+}
+
+impl Fib {
+    const fn new() -> Self {
+        Self {
+            tables: Vec::new(),
+            rules: RuleSet::new(DEFAULT_RULES),
+        }
+    }
+
+    /// `fib_get_table`.
+    fn table(&self, id: u32) -> Option<&PrefixTrie<FibAlias>> {
+        let at = self.tables.binary_search_by_key(&id, |t| t.0).ok()?;
+        Some(&self.tables[at].1)
+    }
+
+    fn table_mut(&mut self, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
+        table_in(&mut self.tables, id)
+    }
+
+    /// `fib_new_table`.
+    fn new_table(&mut self, id: u32) -> &mut PrefixTrie<FibAlias> {
+        /// So many are kept although they may have no route any more, and those
+        /// that a rule names always. The others go each time that there are twice as
+        /// many, so that a request seldom looks at all of them.
+        const KEPT: usize = 256;
+        let count = self.tables.len();
+        if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
+            let named = self.rules.named_tables();
+            self.tables
+                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
+        }
+        let at = match self.tables.binary_search_by_key(&id, |t| t.0) {
+            Ok(at) => at,
+            Err(at) => {
+                self.tables.insert(at, (id, PrefixTrie::new()));
+                at
+            }
+        };
+        &mut self.tables[at].1
+    }
+
+    /// Every route in the order Linux lists them: the tables by their ID, and
+    /// each as [`PrefixTrie::by_address`] says (`fib_table_dump`).
+    fn aliases(&self) -> impl Iterator<Item = &FibAlias> {
+        self.tables.iter().flat_map(|(_, table)| table.by_address())
+    }
+
+    fn len(&self) -> usize {
+        self.tables.iter().map(|(_, table)| table.len()).sum()
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&mut FibAlias) -> bool) {
+        for (_, table) in &mut self.tables {
+            table.retain(&mut keep);
+        }
+    }
+}
+
+static ROUTE_TABLE: PerNet<Fib> = PerNet::new(Fib::new());
+
+/// Whether a namespace has, or had, other rules than the default ones. Until then
+/// no packet takes a lock to ask for them.
+static RULES_CHANGED: AtomicBool = AtomicBool::new(false);
 
 // ── Public API ─────────────────────────────────────────────────────────
 
@@ -169,34 +577,111 @@ static ROUTE_TABLE: PerNet<Route> = PerNet::new();
 /// It goes behind those with as long a prefix and as low a metric, so
 /// `route_lookup` always finds the longest match first.
 pub fn route_add(route: Route) {
-    insert_route(&mut ROUTE_TABLE.of_mut(route.net_ns_id).lock(), route);
+    let fib = ROUTE_TABLE.of_mut(route.net_ns_id);
+    insert_alias(&mut fib.lock(), route.into());
 }
 
-fn insert_route(g: &mut Vec<Route>, route: Route) {
+fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     // Replace only the same alias: Linux keys a FIB alias by (table, dst/len,
     // tos, priority), so a default route at another metric is a separate
     // route that must survive. NetworkManager installs a device's default at
     // a temporary metric and then the final one before deleting the
     // temporary: replacing across metrics made that delete remove the only
     // default route.
-    g.retain(|r| {
-        !(r.dst == route.dst
-            && r.iface == route.iface
-            && r.table == route.table
-            && r.metric == route.metric)
+    let table = fib.new_table(alias.route.table);
+    let (dst, rank) = (alias.route.dst, alias.rank());
+    let same =
+        |a: &FibAlias| a.rank() == rank && a.route.dst == dst && a.route.iface == alias.route.iface;
+    if let Some(node) = table.find(key(dst.addr), dst.prefix_len) {
+        if let Some(at) = table.items(node).iter().position(same) {
+            table.remove(node, at);
+        }
+    }
+    // Behind the older ones of its rank.
+    let mut place = 0;
+    table.insert(key(dst.addr), dst.prefix_len, alias, |held| {
+        place = held.partition_point(|a| a.rank() <= rank);
+        place
     });
-    // Longest prefix first; ties by metric ascending, then the older one.
-    let rank = |r: &Route| (core::cmp::Reverse(r.dst.prefix_len), r.metric);
-    let at = g.partition_point(|r| rank(r) <= rank(&route));
-    g.insert(at, route);
+    if dst.prefix_len == 0 {
+        nexthop::default_added(table, place);
+    }
+}
+
+/// `fib_table_insert`: add `alias` as an `RTM_NEWROUTE` with `nlflags` asks.
+///
+/// The routes of one table, prefix, type of service and metric are one entry
+/// to the flags, whatever device they go out of: NLM_F_EXCL refuses another
+/// (`EEXIST`), NLM_F_REPLACE puts the new one in the place of the first,
+/// NLM_F_APPEND puts it behind them, and none of these before them. The very
+/// same route twice is `EEXIST`. A route is made only with NLM_F_CREATE
+/// (`ENOENT`). A caller that may not change `any_iface` takes no route out of
+/// another device away (`EPERM`).
+pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
+    use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+    use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+    let has = |flag: u16| nlflags & flag != 0;
+    let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
+    let mut fib = fib.lock();
+    let table = fib.new_table(alias.route.table);
+    let (dst, rank) = (alias.route.dst, alias.rank());
+    let node = table.find(key(dst.addr), dst.prefix_len);
+    let held: &[FibAlias] = match node {
+        Some(node) => table.items(node),
+        None => &[],
+    };
+    let first = held.partition_point(|a| a.rank() < rank);
+    let equals = held[first..].partition_point(|a| a.rank() == rank);
+    let mut place = first;
+    if let (Some(node), 1..) = (node, equals) {
+        if has(NLM_F_EXCL) {
+            return Err(EEXIST as i32);
+        }
+        let twin = held[first..first + equals]
+            .iter()
+            .position(|a| a.same_info(&alias));
+        if has(NLM_F_REPLACE) {
+            return match twin {
+                Some(0) => Ok(()),
+                Some(_) => Err(EEXIST as i32),
+                None if !any_iface
+                    && (held[first].route.iface != alias.route.iface
+                        || !held[first].hops.is_empty()) =>
+                {
+                    Err(EPERM as i32)
+                }
+                None => {
+                    table.items_mut(node)[first] = alias;
+                    if dst.prefix_len == 0 {
+                        nexthop::default_added(table, first);
+                    }
+                    Ok(())
+                }
+            };
+        }
+        if twin.is_some() {
+            return Err(EEXIST as i32);
+        }
+        if has(NLM_F_APPEND) {
+            place += equals;
+        }
+    }
+    if !has(NLM_F_CREATE) {
+        return Err(ENOENT as i32);
+    }
+    table.insert(key(dst.addr), dst.prefix_len, alias, |_| place);
+    if dst.prefix_len == 0 {
+        nexthop::default_added(table, place);
+    }
+    Ok(())
 }
 
 /// Delete the first route whose (dst, iface, table) matches.
-pub fn route_delete(dst: Ipv4Net, iface_name: &str, table: u8) {
+pub fn route_delete(dst: Ipv4Net, iface_name: &str, table: u32) {
     route_delete_in(0, dst, iface_name, table);
 }
 
-pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u8) {
+pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u32) {
     let _ = route_delete_matching_in(
         net_ns_id,
         dst,
@@ -213,20 +698,42 @@ pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u8
 pub fn route_delete_matching_in(
     net_ns_id: u64,
     dst: Ipv4Net,
-    table: u8,
+    table: u32,
     m: RouteMatch<'_>,
 ) -> bool {
+    take_matching_in(net_ns_id, dst, table, m).is_some()
+}
+
+/// [`route_delete_matching_in`], and the route that was removed.
+pub(crate) fn take_matching_in(
+    net_ns_id: u64,
+    dst: Ipv4Net,
+    table: u32,
+    m: RouteMatch<'_>,
+) -> Option<FibAlias> {
     let table_of = ROUTE_TABLE.of(net_ns_id);
-    let mut g = table_of.lock();
-    if let Some(pos) = g
-        .iter()
-        .position(|r| r.dst == dst && r.table == table && m.matches(r))
-    {
-        g.remove(pos);
-        true
-    } else {
-        false
-    }
+    let mut fib = table_of.lock();
+    let table = fib.table_mut(table)?;
+    let node = table.find(key(dst.addr), dst.prefix_len)?;
+    let mut held = table.items(node).iter();
+    let at = held.position(|a| a.route.dst == dst && m.matches(a))?;
+    Some(table.remove(node, at))
+}
+
+/// The device of the route that [`route_delete_matching_in`] would remove.
+pub(crate) fn device_of_in(
+    net_ns_id: u64,
+    dst: Ipv4Net,
+    table: u32,
+    m: RouteMatch<'_>,
+) -> Option<String> {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let table = fib.table(table)?;
+    let node = table.find(key(dst.addr), dst.prefix_len)?;
+    let mut held = table.items(node).iter();
+    let found = held.find(|a| a.route.dst == dst && m.matches(a))?;
+    Some(found.route.iface.clone())
 }
 
 /// Snapshot of all routes (cheapest debug / test tool).
@@ -235,43 +742,90 @@ pub fn route_list() -> Vec<Route> {
 }
 
 pub fn route_list_in(net_ns_id: u64) -> Vec<Route> {
-    ROUTE_TABLE.of(net_ns_id).lock().to_vec()
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    fib.aliases().map(|a| a.route.clone()).collect()
+}
+
+/// [`route_list_in`] with what the tables know of the routes besides.
+pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
+    ROUTE_TABLE
+        .of(net_ns_id)
+        .lock()
+        .aliases()
+        .cloned()
+        .collect()
+}
+
+/// Whether there is a table `id` (`fib_get_table`). The local table and main
+/// are always there.
+pub(crate) fn table_exists_in(net_ns_id: u64, id: u32) -> bool {
+    matches!(id, TABLE_LOCAL | TABLE_MAIN) || ROUTE_TABLE.of(net_ns_id).lock().table(id).is_some()
 }
 
 /// How many routes and rules namespace `net_ns_id` has.
 pub(crate) fn held_in(net_ns_id: u64) -> usize {
-    ROUTE_TABLE.of(net_ns_id).lock().len() + FIB_RULES.of(net_ns_id).lock().len()
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    fib.len() + fib.rules.len()
+}
+
+/// How many next hops the routes of namespace `net_ns_id` with several have.
+pub(crate) fn hops_in(net_ns_id: u64) -> usize {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    fib.aliases().map(|a| a.hops.len()).sum()
 }
 
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTE_TABLE.remove(net_ns_id);
-    FIB_RULES.remove(net_ns_id);
 }
 
-/// Drop every route out of an interface that is unregistered (Linux
-/// `fib_flush` after `fib_sync_down_dev`).
-pub(crate) fn remove_interface(iface_name: &str) {
-    ROUTE_TABLE.for_each(|routes| routes.retain(|route| route.iface != iface_name));
-}
-
-/// Re-home every route whose egress device is being moved to another network
-/// namespace. Called in the same interface-admin transaction as ownership.
-pub(crate) fn move_iface_routes(iface_name: &str, net_ns_id: u64) {
-    let mut moved = Vec::new();
-    ROUTE_TABLE.for_each(|routes| {
-        moved.extend(
-            routes
-                .iter()
-                .filter(|route| route.iface == iface_name && route.net_ns_id != net_ns_id)
-                .cloned(),
-        );
-        routes.retain(|route| route.iface != iface_name || route.net_ns_id == net_ns_id);
-    });
-    for mut route in moved {
-        route.net_ns_id = net_ns_id;
-        route_add(route);
+/// Change the rules of namespace `net_ns_id`.
+pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -> T {
+    let fib = ROUTE_TABLE.of_mut(net_ns_id);
+    let mut fib = fib.lock();
+    let answer = f(&mut fib.rules);
+    if fib.rules.is_changed() {
+        RULES_CHANGED.store(true, Ordering::Relaxed);
     }
+    answer
+}
+
+/// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
+/// or where a route has several next hops.
+pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
+    crate::multipath::ports_count(false) || has_rules_in(net_ns_id)
+}
+
+/// Whether namespace `net_ns_id` has other rules than the default ones, so that
+/// more than the destination may count (`fib_has_custom_rules`).
+pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
+    RULES_CHANGED.load(Ordering::Relaxed) && ROUTE_TABLE.of(net_ns_id).lock().rules.is_changed()
+}
+
+/// The rules of namespace `net_ns_id` in their order, the default ones too.
+pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
+    ROUTE_TABLE.of(net_ns_id).lock().rules.list()
+}
+
+/// `fib_empty_table`: make the first table there is not, for a rule that names
+/// none.
+pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
+    let fib = ROUTE_TABLE.of_mut(net_ns_id);
+    let mut fib = fib.lock();
+    let known = |id: u32| matches!(id, TABLE_LOCAL | TABLE_MAIN) || fib.table(id).is_some();
+    let id = (1..=u32::MAX).find(|id| !known(*id))?;
+    fib.new_table(id);
+    Some(id)
+}
+
+/// Drop every route out of an interface that is unregistered or leaves its
+/// namespace (Linux `fib_flush` after `fib_sync_down_dev`), also one that has
+/// other next hops.
+pub(crate) fn remove_interface(iface_name: &str) {
+    ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
 }
 
 /// Snapshot of one route in the form `/proc/net/route` expects.
@@ -292,25 +846,44 @@ pub struct RouteSnapshot {
     pub irtt: u32,
 }
 
-/// Snapshot the routing table in `/proc/net/route` row shape.
+/// Snapshot the main table in `/proc/net/route` row shape: `fib_route_seq_ops`
+/// lists no other one, in the order of [`PrefixTrie::by_address`].
 pub fn snapshot() -> Vec<RouteSnapshot> {
     snapshot_in(0)
 }
 
 pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
-    let table = ROUTE_TABLE.of(net_ns_id);
-    let g = table.lock();
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
     let mut out = Vec::new();
-    for r in g.iter() {
-        // RTF_UP is always set; RTF_GATEWAY when a gateway exists.
+    for a in fib
+        .table(TABLE_MAIN)
+        .into_iter()
+        .flat_map(|t| t.by_address())
+    {
+        use crate::netlink_route::{RTN_PROHIBIT, RTN_UNREACHABLE};
+        let r = &a.route;
+        // `fib_flag_trans`: RTF_UP is always set; RTF_GATEWAY when a gateway
+        // exists; RTF_HOST for a full prefix; RTF_REJECT for two of the types
+        // that refuse their packets.
         let mut flags: u16 = 0x0001;
+        if matches!(a.kind, RTN_UNREACHABLE | RTN_PROHIBIT) {
+            flags |= 0x0200;
+        }
         if r.gateway.is_some() {
             flags |= 0x0002;
+        }
+        if r.dst.prefix_len >= 32 {
+            flags |= 0x0004;
         }
         let gateway = r.gateway.map(|g| g.0).unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
-            iface: r.iface.clone(),
+            iface: if r.iface.is_empty() {
+                String::from("*")
+            } else {
+                r.iface.clone()
+            },
             dst: r.dst.addr.0,
             gateway,
             flags,
@@ -328,12 +901,14 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
 
 /// Longest-prefix-match lookup for `dst`.
 ///
-/// Returns the first `Route` (highest prefix_len) whose `dst` network
-/// contains `ip`. Falls back to the default route (0.0.0.0/0) if
-/// present. Returns `None` only if no route matches at all.
+/// The local table is asked first, then main, then default, unless there are
+/// other rules, and the first one
+/// with a route to `ip` answers (`fib_default_rules_init`). Within a table it
+/// is the longest prefix, and of its routes one for the type of service of the
+/// packets, else the first of the lowest metric.
+/// Returns `None` only if no route matches at all.
 ///
-/// Ref: Linux `fib_table_lookup()` in `net/ipv4/fib_trie.c` — same
-/// semantics, much simpler implementation.
+/// Ref: Linux `fib_table_lookup()` in `net/ipv4/fib_trie.c`.
 pub fn route_lookup_raw(ip: Ipv4Addr) -> Option<Route> {
     route_lookup_raw_in(0, ip)
 }
@@ -347,32 +922,94 @@ pub(crate) fn route_lookup_raw_oif_in(
     ip: Ipv4Addr,
     oif: Option<&str>,
 ) -> Option<Route> {
-    lookup_raw(net_ns_id, ip, oif, None)
+    let flow = Flow4 {
+        oif,
+        ..Flow4::to(net_ns_id, ip)
+    };
+    lookup_raw(&flow).map(|a| a.route)
 }
 
-fn lookup_raw(
-    net_ns_id: u64,
-    ip: Ipv4Addr,
-    oif: Option<&str>,
-    preferred: Option<&str>,
-) -> Option<Route> {
-    let table = ROUTE_TABLE.of(net_ns_id);
-    let table = table.lock();
-    let mut matches = table
-        .iter()
-        .filter(|r| oif.is_none_or(|name| r.iface == name) && r.dst.contains(ip));
-    let best = matches.next()?;
-    if let Some(name) = preferred.filter(|name| *name != best.iface) {
-        // The FIB is sorted by longest prefix, then lowest metric. Only
-        // equally ranked routes can use the arrival device as a tiebreaker.
-        if let Some(route) = matches
-            .take_while(|r| r.dst.prefix_len == best.dst.prefix_len && r.metric == best.metric)
-            .find(|r| r.table == best.table && r.iface == name)
-        {
-            return Some(route.clone());
-        }
+/// Why there is no route: the errno of the rule that refuses the packets, or
+/// `None` when no table that they are looked up in has one.
+pub type NoRoute = Option<i32>;
+
+/// The errno for a sender (`fib_lookup`).
+pub(crate) fn no_route_errno(why: NoRoute) -> i32 {
+    why.unwrap_or(narf_lib::errno::ENETUNREACH as i32)
+}
+
+pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
+    fib_lookup(flow).ok()
+}
+
+/// `fib_lookup` and `fib_select_path`: the route of the first table, in the order
+/// of the rules, that has one, through the next hop that the flow takes.
+pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
+    find(flow).map(|alias| alias.for_flow(flow))
+}
+
+/// `fib_lookup`: the route with all its next hops.
+pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
+    let fib = ROUTE_TABLE.of(flow.net_ns_id);
+    let mut fib = fib.lock();
+    let Fib { tables, rules } = &mut *fib;
+    let found = rules.lookup(
+        || flow.for_rules(),
+        |id, rule| {
+            let table = table_in(tables, id)?;
+            let (node, mut at) = table_lookup(table, flow)?;
+            let held = table.items_mut(node);
+            if let Some(errno) = refusal(held[at].kind) {
+                return refused(errno);
+            }
+            let route = &held[at].route;
+            if rule.is_some_and(|rule| rule.suppresses(route.dst.prefix_len, &route.iface)) {
+                return None;
+            }
+            // `fib_select_default`.
+            if held.len() > 1
+                && held[at].hops.is_empty()
+                && held[at].route.dst.prefix_len == 0
+                && flow.oif.is_none()
+                && flow.preferred.is_none()
+                && !flow.input
+            {
+                at = nexthop::select_default(held, at, flow);
+            }
+            Some(Ok(held[at].clone()))
+        },
+    );
+    match found {
+        Some(Ok(alias)) => Ok(alias),
+        Some(Err(errno)) => Err(Some(errno)),
+        None => Err(None),
     }
-    Some(best.clone())
+}
+
+/// `fib_table_lookup`: the route of the longest prefix that has one for
+/// `flow`. Of those with its metric, one out of `flow.preferred` goes first.
+fn table_lookup(table: &PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<(At, usize)> {
+    let mut at = table.longest(key(flow.dst));
+    while let Some(node) = at {
+        let held = table.items(node);
+        let mut serving = (0..held.len()).filter(|at| held[*at].serves(flow));
+        if let Some(best) = serving.next() {
+            // Only equally ranked routes can use the arrival device as a
+            // tiebreaker.
+            let liked = flow
+                .preferred
+                .filter(|_| refusal(held[best].kind).is_none())
+                .filter(|name| !held[best].leaves_by(name))
+                .and_then(|name| {
+                    serving
+                        .take_while(|at| held[*at].rank() == held[best].rank())
+                        .find(|at| held[*at].leaves_by(name))
+                });
+            return Some((node, liked.unwrap_or(best)));
+        }
+        at = table.shorter(node);
+    }
+    None
 }
 
 /// Full lookup: returns a `RouteResult` with the egress iface, nexthop
@@ -390,76 +1027,15 @@ pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
     route_lookup_preferred_in(net_ns_id, dst, None)
 }
 
-/// One fwmark policy rule (`ip rule add fwmark M table T`,
-/// Linux `fib_rules`): packets whose mark matches select `table`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FibRule {
-    pub net_ns_id: u64,
-    pub priority: u32,
-    pub mark: u32,
-    pub mask: u32,
-    pub table: u8,
-}
-
-static FIB_RULES: PerNet<FibRule> = PerNet::new();
-
-pub fn fib_rule_add(rule: FibRule) {
-    let rules = FIB_RULES.of_mut(rule.net_ns_id);
-    let mut rules = rules.lock();
-    rules.retain(|r| r.priority != rule.priority);
-    rules.push(rule);
-    rules.sort_by_key(|r| r.priority);
-}
-
-pub fn fib_rule_delete(net_ns_id: u64, priority: u32) -> bool {
-    let rules = FIB_RULES.of(net_ns_id);
-    let mut rules = rules.lock();
-    let before = rules.len();
-    rules.retain(|r| r.priority != priority);
-    rules.len() != before
-}
-
-pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
-    FIB_RULES.of(net_ns_id).lock().to_vec()
-}
-
-/// Table a packet mark selects, if any rule matches.
-pub fn fib_rule_table(net_ns_id: u64, mark: u32) -> Option<u8> {
-    if mark == 0 {
-        return None;
-    }
-    FIB_RULES
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .find(|r| mark & r.mask == r.mark & r.mask)
-        .map(|r| r.table)
-}
-
-/// `ip_route_output` with `flowi4_mark` (SO_MARK, #4093): a
-/// matching fwmark rule restricts the lookup to its table; no
-/// match (or no route in that table) falls through to the main
-/// lookup, as Linux's rule walk does.
+/// `ip_route_output` with `flowi4_mark` (SO_MARK, #4093): the table of
+/// every matching fwmark rule is asked before main, in the order of the
+/// rules, and one without a route leaves it to the next.
 pub fn route_lookup_marked_in(net_ns_id: u64, dst: Ipv4Addr, mark: u32) -> Option<RouteResult> {
-    if let Some(table_id) = fib_rule_table(net_ns_id, mark) {
-        let route = ROUTE_TABLE
-            .of(net_ns_id)
-            .lock()
-            .iter()
-            .find(|r| r.table == table_id && r.dst.contains(dst))
-            .cloned();
-        if let Some(route) = route {
-            let nexthop = route.gateway.unwrap_or(dst);
-            let src = choose_src(&route, nexthop);
-            return Some(RouteResult {
-                iface: route.iface,
-                nexthop,
-                src,
-                gateway: route.gateway,
-            });
-        }
-    }
-    route_lookup_in(net_ns_id, dst)
+    let flow = Flow4 {
+        mark,
+        ..Flow4::to(net_ns_id, dst)
+    };
+    route_output(&flow).ok()
 }
 
 pub(crate) fn route_lookup_preferred_in(
@@ -467,47 +1043,69 @@ pub(crate) fn route_lookup_preferred_in(
     dst: Ipv4Addr,
     preferred: Option<&str>,
 ) -> Option<RouteResult> {
-    let route = lookup_raw(net_ns_id, dst, None, preferred)?;
-    let nexthop = route.gateway.unwrap_or(dst);
-    let src = choose_src(&route, nexthop);
-    Some(RouteResult {
-        iface: route.iface,
-        nexthop,
-        src,
-        gateway: route.gateway,
-    })
+    let flow = Flow4 {
+        preferred,
+        ..Flow4::to(net_ns_id, dst)
+    };
+    route_output(&flow).ok()
 }
 
-/// `ip_route_output_key_hash_rcu` with `flowi4_oif` set (SO_BINDTODEVICE,
-/// IP_UNICAST_IF, an IP_PKTINFO ifindex): `fib_lookup` takes only a route
-/// whose nexthop device is `oif` (`fib_lookup_good_nhc`: `flp->flowi4_oif !=
-/// nhc->nhc_oif` → skip). With no such route the destination is taken as
-/// on-link through `oif` ("Apparently, routing tables are wrong. Assume,
-/// that the destination is on link."), sourced from the device's first
-/// address (`inet_select_addr(dev_out, 0, RT_SCOPE_LINK)`).
-pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteResult {
-    let route = route_lookup_raw_oif_in(net_ns_id, dst, Some(oif));
-    match route {
-        Some(route) => {
-            let nexthop = route.gateway.unwrap_or(dst);
+/// Whether `dst` is only reached through a gateway: there is a route, and none
+/// for a sender with SO_DONTROUTE (`flowi4_scope` RT_SCOPE_LINK).
+pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow) -> bool {
+    let any = Flow4::sent(net_ns_id, dst.0, sent);
+    let onlink = Flow4 {
+        onlink: true,
+        ..any
+    };
+    lookup_raw(&onlink).is_none() && lookup_raw(&any).is_some()
+}
+
+/// `ip_route_output_key_hash_rcu`: the route for `flow`, and where it leads.
+///
+/// With `flow.oif` (SO_BINDTODEVICE, IP_UNICAST_IF, an IP_PKTINFO ifindex)
+/// `fib_lookup` takes only a route whose nexthop device is that one
+/// (`fib_lookup_good_nhc`: `flp->flowi4_oif != nhc->nhc_oif` → skip). With no
+/// such route the destination is taken as on-link through it ("Apparently,
+/// routing tables are wrong. Assume, that the destination is on link."),
+/// sourced from the device's first address (`inet_select_addr(dev_out, 0,
+/// RT_SCOPE_LINK)`).
+pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
+    match (fib_lookup(flow), flow.oif) {
+        (Ok(FibAlias { route, .. }), _) => {
+            let nexthop = route.gateway.unwrap_or(flow.dst);
             let src = choose_src(&route, nexthop);
-            RouteResult {
+            Ok(RouteResult {
                 iface: route.iface,
                 nexthop,
                 src,
                 gateway: route.gateway,
-            }
+            })
         }
-        None => RouteResult {
-            iface: String::from(oif),
-            nexthop: dst,
-            src: iface_addrs(oif)
-                .first()
-                .map(|ia| ia.addr)
-                .unwrap_or(Ipv4Addr::UNSPECIFIED),
-            gateway: None,
-        },
+        (Err(_), Some(oif)) => Ok(on_link(oif, flow.dst)),
+        (Err(why), None) => Err(why),
     }
+}
+
+fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
+    RouteResult {
+        iface: String::from(oif),
+        nexthop: dst,
+        src: iface_addrs(oif)
+            .first()
+            .map(|ia| ia.addr)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED),
+        gateway: None,
+    }
+}
+
+/// [`route_output`] out of `oif`.
+pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteResult {
+    let flow = Flow4 {
+        oif: Some(oif),
+        ..Flow4::to(net_ns_id, dst)
+    };
+    route_output(&flow).unwrap_or_else(|_| on_link(oif, dst))
 }
 
 /// Source-address selection function — exported so `tcp_stack` and
@@ -551,9 +1149,29 @@ pub(crate) fn update_connected_route(
         prefix_len: address.prefix_len,
     };
     let (table, scope) = connected_route_placement(iface_name);
-    let routes = ROUTE_TABLE.of_mut(ns);
-    let mut routes = routes.lock();
-    if old == new {
+    let fib = ROUTE_TABLE.of_mut(ns);
+    let mut fib = fib.lock();
+    let kernel_route = |src| Route {
+        net_ns_id: ns,
+        dst,
+        gateway: None,
+        iface: String::from(iface_name),
+        src_hint: Some(src),
+        metric: 0,
+        scope,
+        table,
+        protocol: RTPROT_KERNEL,
+    };
+    let trie = fib.new_table(table);
+    let found = trie.find(key(dst.addr), dst.prefix_len).and_then(|node| {
+        let at = trie
+            .items(node)
+            .iter()
+            .map(|a| &a.route)
+            .position(|r| r.dst == dst && r.iface == iface_name && r.metric == 0)?;
+        Some((node, at))
+    });
+    let Some((node, at)) = found else {
         // Re-adding an unchanged address normally finds its connected
         // route already installed — but a FIB flush (route::__reset_for_test,
         // or an RTM_DELROUTE of the prefix route) can remove the route
@@ -564,56 +1182,21 @@ pub(crate) fn update_connected_route(
         // when it is missing; an existing route — including one an
         // administrator installed with its own prefsrc — is left alone.
         if let Some(src) = new {
-            let missing = !routes.iter().any(|r| {
-                r.dst == dst && r.iface == iface_name && r.table == table && r.metric == 0
-            });
-            if missing {
-                insert_route(
-                    &mut routes,
-                    Route {
-                        net_ns_id: ns,
-                        dst,
-                        gateway: None,
-                        iface: String::from(iface_name),
-                        src_hint: Some(src),
-                        metric: 0,
-                        scope,
-                        table,
-                        protocol: RTPROT_KERNEL,
-                    },
-                );
-            }
+            insert_alias(&mut fib, kernel_route(src).into());
         }
         return;
+    };
+    if old == new {
+        return;
     }
-    if let Some(i) = routes
-        .iter()
-        .position(|r| r.dst == dst && r.iface == iface_name && r.table == table && r.metric == 0)
-    {
-        // Preserve a route installed independently, including an administrator's prefsrc.
-        let r = &mut routes[i];
-        if r.protocol == RTPROT_KERNEL && r.gateway.is_none() && r.src_hint == old {
-            if new.is_some() {
-                r.src_hint = new;
-            } else {
-                routes.remove(i);
-            }
+    // Preserve a route installed independently, including an administrator's prefsrc.
+    let r = &mut trie.items_mut(node)[at].route;
+    if r.protocol == RTPROT_KERNEL && r.gateway.is_none() && r.src_hint == old {
+        if new.is_some() {
+            r.src_hint = new;
+        } else {
+            trie.remove(node, at);
         }
-    } else if let Some(src) = new {
-        insert_route(
-            &mut routes,
-            Route {
-                net_ns_id: ns,
-                dst,
-                gateway: None,
-                iface: String::from(iface_name),
-                src_hint: Some(src),
-                metric: 0,
-                scope,
-                table,
-                protocol: RTPROT_KERNEL,
-            },
-        );
     }
 }
 
@@ -622,7 +1205,7 @@ pub(crate) fn update_connected_route(
 /// `fib_magic` files in the local table at host scope (`local 127.0.0.0/8
 /// dev lo table local scope host`, the same route `install_loopback_route`
 /// installs); every other device gets a link-scope main-table route.
-fn connected_route_placement(iface_name: &str) -> (u8, Scope) {
+fn connected_route_placement(iface_name: &str) -> (u32, Scope) {
     if iface_name == "lo" {
         (TABLE_LOCAL, Scope::Host)
     } else {
@@ -702,19 +1285,11 @@ pub(crate) fn iface_src_for(iface_name: &str, nexthop: Ipv4Addr) -> Ipv4Addr {
 /// Give namespace `net_ns_id` `n` rules.
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn fill_rules_for_test(net_ns_id: u64, n: usize) {
-    let rule = |priority| FibRule {
-        net_ns_id,
-        priority,
-        mark: 1,
-        mask: 0,
-        table: 0,
-    };
-    let rules = FIB_RULES.of_mut(net_ns_id);
-    rules.lock().extend((0..n as u32).map(rule));
+    with_rules(net_ns_id, |rules| rules.fill_for_test(n));
 }
 
 /// Flush the routing table. For unit tests only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    ROUTE_TABLE.for_each(Vec::clear);
+    ROUTE_TABLE.for_each(|fib| fib.tables.clear());
 }
