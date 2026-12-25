@@ -673,6 +673,48 @@ kernel_test_in!(
     smoke_sockets_are_charged_to_their_openers_cgroup
 );
 
+fn epoll_watches() -> Result<(), &'static str> {
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    let epoll = call(Syscall::EpollCreate1.raw(), a0(0)).ok_or("no epoll")?;
+    let args = a2(u64::from(AF_UNIX), u64::from(SOCK_DGRAM), 0);
+    let socket = call(Syscall::Socket.raw(), args).ok_or("no socket")?;
+    // `struct epoll_event` with EPOLLIN.
+    let mut event = [0u8; 16];
+    event[0] = 1;
+    let ctl = |op: u64| {
+        as_member(|| {
+            let event = event.as_ptr() as u64;
+            let args = a3(epoll as u64, op, socket as u64, event);
+            call(Syscall::EpollCtl.raw(), args)
+        })
+    };
+    let outcome = (|| {
+        let before = current()?;
+        check(ctl(EPOLL_CTL_ADD) == Some(0), "could not add a watch")?;
+        check(current()? > before, "a watch is not charged")?;
+        check(ctl(EPOLL_CTL_DEL) == Some(0), "could not delete a watch")?;
+        check(current()? == before, "a deleted watch stayed charged")?;
+        write_file(MAX, b"0")?;
+        let answer = ctl(EPOLL_CTL_ADD);
+        write_file(MAX, b"max")?;
+        check(answer == Some(-12), "a watch past memory.max was made")
+    })();
+    let _ = call(Syscall::Close.raw(), a0(socket as u64));
+    let _ = call(Syscall::Close.raw(), a0(epoll as u64));
+    outcome
+}
+
+/// `SLAB_ACCOUNT` of the watches of an epoll: each is charged to the cgroup of
+/// the task that adds it until it is deleted.
+fn smoke_epoll_watches_are_charged_to_their_makers_cgroup() -> TestResult {
+    in_test_group(epoll_watches)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_epoll_watches_are_charged_to_their_makers_cgroup
+);
+
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.
 fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {

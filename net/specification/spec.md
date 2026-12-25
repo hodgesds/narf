@@ -1584,8 +1584,8 @@ Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and
 they end with it. The registry has the initial namespace's devices first. A
 namespace other than the initial one has at most 65,536 addresses, routes and
-rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`): Linux charges these to
-the memory cgroup, and NARF charges user memory only. The settings of a device
+rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`), for the length of the
+lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace.
 
@@ -3049,6 +3049,23 @@ that of the socket which connected or listened, and for an accepted one that of
 the task that accepts it, with what it holds by then. A closed connection past
 `net.ipv4.tcp_max_orphans`, or with data past `tcp_mem[2]`, is reset. A loopback
 stream of `narf-userspace` holds its pages for the end that reads it.
+
+### 3.6e Memory of what a program has the network keep (`obj_memory`)
+
+What Linux allocates with `GFP_KERNEL_ACCOUNT` or from a `SLAB_ACCOUNT` cache is
+charged to the memory cgroup of the task that asks for it, with an `ObjMemory`
+in the object. It is taken before any lock of a packet path, given back when the
+object goes, whoever removes it, and a refusal is Linux's errno.
+
+| Object | Charged | Refusal |
+| --- | --- | --- |
+| IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
+| IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
+| device made by a program, with its counters | yes | `ENOMEM` |
+| network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
+| nftables table, chain, rule, set, element | yes | `ENOMEM` |
+| neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 

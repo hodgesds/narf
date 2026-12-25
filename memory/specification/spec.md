@@ -166,7 +166,10 @@ pub fn install_page_charge_hooks(
 /// cgroup by its owner; None = refused at memory.max. Drop uncharges that
 /// cgroup.
 pub struct KernelCharge { .. }
-impl KernelCharge { pub fn current(bytes: u64) -> Option<Self>; }
+impl KernelCharge {
+    pub fn current(bytes: u64) -> Option<Self>;
+    pub fn current_anyway(bytes: u64) -> Self;
+}
 /// The memory cgroup that the buffers of a socket are charged to, by whole
 /// pages and through a stock of each CPU: that of the task that called
 /// `current`, for as long as a clone exists, also after the cgroup is removed.
