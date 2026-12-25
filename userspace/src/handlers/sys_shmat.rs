@@ -40,14 +40,6 @@ use super::*;
 /// `ipc_lock_object()`, a window that does not exist here because the
 /// segment table lock covers lookup and reservation together.
 pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
-    attach_segment(ctx);
-    // What SHM_REMAP replaced. No lock is held any more.
-    if let Some(as_ref) = current_address_space() {
-        crate::mapped_file::close_unmapped(as_ref.identity());
-    }
-}
-
-fn attach_segment(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let signed_shmid = a.arg0 as u32 as i32;
     let shmid = signed_shmid as u32 as u64;
@@ -182,6 +174,7 @@ fn attach_segment(ctx: &mut dyn TrapContext) {
     // userspace equivalent of Linux's mmap write lock plus shm ids lock for
     // CLONE_VM siblings sharing this address space.
     shm_register_as_owner(as_key, lpid);
+    let _closing = crate::mapped_file::CloseRetired(as_ref.identity());
     let _quiesced = as_ref.quiesce_swap();
     let mapping_transaction = shm_mapping_transaction(as_key);
     let _mapping_guard = mapping_transaction.lock();

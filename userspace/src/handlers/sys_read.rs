@@ -712,5 +712,6 @@ fn vfs_read(ctx: &mut dyn TrapContext) {
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }
     note_read_for_readahead(&endpoint, read_start, total);
+    endpoint.description.accessed(&*endpoint.ops);
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

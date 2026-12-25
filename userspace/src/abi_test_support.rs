@@ -244,6 +244,10 @@ pub fn teardown() {
     // A case that made the task the init of a pid namespace protected it from
     // signals. The task itself stays for the next case.
     crate::handlers::set_signal_unkillable(FAKE_TASK, false);
+    // Nor did it exit for good in a case that ran its exit.
+    let _ = crate::task::with_task_ref(FAKE_TASK, |task| {
+        task.perf_exited.store(false, Ordering::SeqCst);
+    });
     // Neither traced nor stopped: the task is shared by every case.
     crate::ptrace::release_process(FAKE_TASK);
     crate::jobctl::__test_reset(FAKE_TASK);

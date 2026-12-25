@@ -74,11 +74,21 @@
 //! and checked on every use. The module closes them in its unmount
 //! callback; [`retire_owner`] is the backstop.
 //!
+//! Phase 2b (`narf_fs_register3`, issue #3978) adds the mutation
+//! table: `write`/`truncate`/`create`/`unlink`/`rename`/`symlink`
+//! plus `getattr` (stat refresh), `setattr` (perms/owners) and a
+//! per-file `fsync`, admitted as a coherent shape by
+//! `fs_cabi_file_ops::admit_file_ops` (write without truncate, or
+//! create without unlink, is refused at registration, not at first
+//! use). A read-only-flagged type may not register mutation ops.
+//! Types without the table keep the phase-2a refusals exactly.
+//!
 //! Root filesystems stay built-in: a module type has no root factory
-//! and is mountable only by explicit name after the `.ko` is loaded.
-//! There is no on-demand `fs-<name>` autoload yet (Linux
-//! `request_module` in `get_fs_type`, `fs/filesystems.c:400`):
-//! mounting an unregistered type fails `-ENODEV`.
+//! and is never a root candidate. Mount-time `fs-<name>` autoload
+//! (Linux `request_module` in `get_fs_type`, `fs/filesystems.c:400`)
+//! lives in `crate::request_fs_module`: an explicit-name mount or
+//! `fsopen` of an unregistered type loads the staged `.ko` first;
+//! the root mount path never calls it, so root never autoloads.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -258,6 +268,110 @@ pub struct NodeOps {
     pub release: Option<NodeReleaseFn>,
 }
 
+/// Phase-2b write callback (Linux `f_op->write_iter`): writes at
+/// most `len` bytes from kernel memory at `offset`, count to
+/// `*out_written`; more than `len` is refused `-EIO` kernel-side.
+pub type NodeWriteFn = extern "C" fn(
+    instance: u64,
+    node: u64,
+    offset: u64,
+    buf: *const u8,
+    len: usize,
+    out_written: *mut usize,
+) -> i32;
+/// Phase-2b truncate callback (Linux `i_op->setattr` size half):
+/// resize to exactly `len`, zero-filling growth.
+pub type NodeTruncateFn = extern "C" fn(instance: u64, node: u64, len: u64) -> i32;
+/// Phase-2b create callback (Linux `i_op->create`/`mkdir`): `kind`
+/// is [`NODE_REG`] or [`NODE_DIR`]; on success the name must be
+/// lookup-visible in `parent` (the adapter resolves the new node
+/// through `lookup`, so no second node-info shape crosses).
+pub type NodeCreateFn = extern "C" fn(
+    instance: u64,
+    parent: u64,
+    name: *const u8,
+    name_len: usize,
+    kind: u32,
+    perms: u32,
+) -> i32;
+/// Phase-2b unlink callback (Linux `i_op->unlink`/`rmdir`):
+/// `is_dir` distinguishes the two; removing a non-empty directory
+/// is the module's `-ENOTEMPTY` to report.
+pub type NodeUnlinkFn =
+    extern "C" fn(instance: u64, parent: u64, name: *const u8, name_len: usize, is_dir: u8) -> i32;
+/// Phase-2b rename callback (Linux `i_op->rename`, same-directory
+/// form the VFS adapter exposes).
+pub type NodeRenameFn = extern "C" fn(
+    instance: u64,
+    parent: u64,
+    old_name: *const u8,
+    old_len: usize,
+    new_name: *const u8,
+    new_len: usize,
+) -> i32;
+/// Phase-2b symlink callback (Linux `i_op->symlink`); the new name
+/// must be lookup-visible afterwards, as with create.
+pub type NodeSymlinkFn = extern "C" fn(
+    instance: u64,
+    parent: u64,
+    name: *const u8,
+    name_len: usize,
+    target: *const u8,
+    target_len: usize,
+) -> i32;
+/// Phase-2b getattr callback (Linux `i_op->getattr`): refresh the
+/// lookup-time cached size/perms/owners.
+pub type NodeGetattrFn = extern "C" fn(
+    instance: u64,
+    node: u64,
+    out_size: *mut u64,
+    out_perms: *mut u32,
+    out_uid: *mut u32,
+    out_gid: *mut u32,
+) -> i32;
+/// Phase-2b setattr callback: `what` bit 0 = perms (low 12 bits),
+/// bit 1 = uid/gid. Unset halves are ignored by the module.
+pub type NodeSetattrFn =
+    extern "C" fn(instance: u64, node: u64, what: u32, perms: u32, uid: u32, gid: u32) -> i32;
+/// Phase-2b per-file fsync callback (Linux `f_op->fsync`);
+/// `data_only` is fdatasync. Absent on a writable type, the
+/// adapter forwards to `syncfs` rather than faking durability.
+pub type NodeFsyncFn = extern "C" fn(instance: u64, node: u64, data_only: u8) -> i32;
+
+/// The phase-2b mutation callbacks. Every field is optional, but
+/// the set must be coherent (`fs_cabi_file_ops` admission): write
+/// requires truncate, create requires unlink, rename requires
+/// create+unlink. Registration refuses an incoherent set `-EINVAL`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MutOps {
+    pub write: Option<NodeWriteFn>,
+    pub truncate: Option<NodeTruncateFn>,
+    pub create: Option<NodeCreateFn>,
+    pub unlink: Option<NodeUnlinkFn>,
+    pub rename: Option<NodeRenameFn>,
+    pub symlink: Option<NodeSymlinkFn>,
+    pub getattr: Option<NodeGetattrFn>,
+    pub setattr: Option<NodeSetattrFn>,
+    pub fsync: Option<NodeFsyncFn>,
+}
+
+impl MutOps {
+    fn shape(&self) -> crate::fs_cabi_file_ops::FileOpsShape {
+        crate::fs_cabi_file_ops::FileOpsShape {
+            read: true,
+            write: self.write.is_some(),
+            truncate: self.truncate.is_some(),
+            fsync: self.fsync.is_some(),
+            mmap: false,
+            readdir: true,
+            create: self.create.is_some(),
+            unlink: self.unlink.is_some(),
+            rename: self.rename.is_some(),
+            mkdir: self.create.is_some(),
+        }
+    }
+}
+
 /// The callbacks a module registers a type with, copied at
 /// registration. `mount`/`unmount` are required; the rest are
 /// optional (`None` = not implemented). `nodes: None` is the
@@ -270,6 +384,9 @@ pub struct FsOps {
     pub syncfs: Option<SyncfsFn>,
     pub remount: Option<RemountFn>,
     pub nodes: Option<NodeOps>,
+    /// Phase-2b mutation table; `None` is the phase-2a read-only
+    /// serving shape.
+    pub mut_ops: Option<MutOps>,
 }
 
 /// One registered module filesystem type. The name and ops are
@@ -331,6 +448,17 @@ pub fn register(owner: u64, name: &[u8], flags: u32, ops: FsOps) -> i32 {
     };
     if flags & !KNOWN_FLAGS != 0 {
         return EINVAL;
+    }
+    if let Some(mut_ops) = ops.mut_ops {
+        // Mutation without node serving, on a read-only type, or
+        // as an incoherent set is a fake datapath: refuse it at
+        // registration (phase 2b admission, #3978).
+        if ops.nodes.is_none() || flags & FLAG_READ_ONLY != 0 {
+            return EINVAL;
+        }
+        if crate::fs_cabi_file_ops::admit_file_ops(mut_ops.shape(), false).is_err() {
+            return EINVAL;
+        }
     }
     let entry = {
         let mut types = TYPES.lock();
@@ -624,6 +752,11 @@ fn errno_to_fs(rc: i32) -> FsError {
         EBUSY => FsError::Busy,
         EROFS => FsError::ReadOnly,
         ENOSPC => FsError::NoSpace,
+        -17 => FsError::AlreadyExists,
+        -20 => FsError::InvalidData,
+        -21 => FsError::IsADirectory,
+        -36 => FsError::NameTooLong,
+        -39 => FsError::Busy,
         _ => FsError::Io(narf_block::BlockError::IOError),
     }
 }
@@ -769,6 +902,42 @@ impl ModuleFsNode {
         ))
     }
 
+    fn mut_refusal(&self) -> FsError {
+        if self.entry.flags & FLAG_READ_ONLY != 0 {
+            FsError::ReadOnly
+        } else {
+            FsError::Unsupported
+        }
+    }
+
+    /// Run a name-scoped mutation callback against this directory.
+    fn call_name_op(
+        &self,
+        name: &str,
+        call: impl FnOnce(u64, u64, *const u8, usize) -> i32,
+    ) -> Result<(), FsError> {
+        let Some(info) = self.info else {
+            return Err(self.mut_refusal());
+        };
+        if info.kind != FileType::Dir
+            || name.is_empty()
+            || name.len() > MAX_NODE_NAME
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+        {
+            return Err(FsError::InvalidData);
+        }
+        let rc = crate::call_in_module_context(self.entry.owner, || {
+            call(self.instance, info.node, name.as_ptr(), name.len())
+        });
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(errno_to_fs(rc))
+        }
+    }
+
     /// Walk the module readdir cursor from the start, skipping
     /// `cursor` entries and collecting at most `max`. Ordinal
     /// positions: exact for a listing that does not change between
@@ -890,17 +1059,175 @@ impl FileOps for ModuleFsNode {
         })
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // Phase 2a serves reads only. A read-only type says so; a
-        // writable type says the write table is not implemented —
-        // never a silent short write or a fake success.
-        let read_only = self.entry.flags & FLAG_READ_ONLY != 0;
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        // Phase 2b: forward through the mutation table. Without
+        // one, a read-only type says so and a writable type says
+        // the table is absent — never a silent short write.
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        let refusal = self.mut_refusal();
         Box::pin(async move {
-            if read_only {
-                Err(FsError::ReadOnly)
-            } else {
-                Err(FsError::Unsupported)
+            let (Some(info), Some(write)) = (info, entry.ops.mut_ops.and_then(|m| m.write)) else {
+                return Err(refusal);
+            };
+            if info.kind == FileType::Dir {
+                return Err(FsError::IsADirectory);
             }
+            let len = buf.len().min(MAX_TRANSFER_BYTES);
+            if len == 0 {
+                return Ok(0);
+            }
+            let mut done = 0usize;
+            let (buf_ptr, out) = (buf.as_ptr(), &mut done as *mut usize);
+            let rc = crate::call_in_module_context(entry.owner, || {
+                write(instance, info.node, offset, buf_ptr, len, out)
+            });
+            if rc != 0 {
+                return Err(errno_to_fs(rc));
+            }
+            if done > len {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+            Ok(done)
+        })
+    }
+
+    fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        let refusal = self.mut_refusal();
+        Box::pin(async move {
+            let (Some(info), Some(truncate)) = (info, entry.ops.mut_ops.and_then(|m| m.truncate))
+            else {
+                return Err(refusal);
+            };
+            if info.kind == FileType::Dir {
+                return Err(FsError::IsADirectory);
+            }
+            let rc =
+                crate::call_in_module_context(entry.owner, || truncate(instance, info.node, len));
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(errno_to_fs(rc))
+            }
+        })
+    }
+
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        // Per-file fsync when the table supplies it; on a writable
+        // type without it, syncfs is the honest durability point
+        // (never the trait-default fake success).
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        Box::pin(async move {
+            if entry.flags & FLAG_READ_ONLY != 0 {
+                return Ok(());
+            }
+            if let (Some(info), Some(fsync)) = (info, entry.ops.mut_ops.and_then(|m| m.fsync)) {
+                let rc = crate::call_in_module_context(entry.owner, || {
+                    fsync(instance, info.node, u8::from(data_only))
+                });
+                return if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(errno_to_fs(rc))
+                };
+            }
+            match entry.ops.syncfs {
+                Some(syncfs) => {
+                    let rc = crate::call_in_module_context(entry.owner, || syncfs(instance));
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(errno_to_fs(rc))
+                    }
+                }
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        let refusal = self.mut_refusal();
+        Box::pin(async move {
+            let (Some(info), Some(setattr)) = (info, entry.ops.mut_ops.and_then(|m| m.setattr))
+            else {
+                return Err(refusal);
+            };
+            let rc = crate::call_in_module_context(entry.owner, || {
+                setattr(instance, info.node, 1, u32::from(perms & 0o7777), 0, 0)
+            });
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(errno_to_fs(rc))
+            }
+        })
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        let refusal = self.mut_refusal();
+        Box::pin(async move {
+            let (Some(info), Some(setattr)) = (info, entry.ops.mut_ops.and_then(|m| m.setattr))
+            else {
+                return Err(refusal);
+            };
+            let rc = crate::call_in_module_context(entry.owner, || {
+                setattr(instance, info.node, 2, 0, uid, gid)
+            });
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(errno_to_fs(rc))
+            }
+        })
+    }
+
+    fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
+        // Phase-2b getattr refreshes the lookup-time cache; without
+        // it the cached stat is the answer, as phase 2a documented.
+        let entry = Arc::clone(&self.entry);
+        let instance = self.instance;
+        let info = self.info;
+        let cached = self.stat();
+        Box::pin(async move {
+            let (Some(info), Some(getattr)) = (info, entry.ops.mut_ops.and_then(|m| m.getattr))
+            else {
+                return Ok(cached);
+            };
+            let (mut size, mut perms, mut uid, mut gid) = (0u64, 0u32, 0u32, 0u32);
+            let (o_size, o_perms, o_uid, o_gid) = (
+                &mut size as *mut u64,
+                &mut perms as *mut u32,
+                &mut uid as *mut u32,
+                &mut gid as *mut u32,
+            );
+            let rc = crate::call_in_module_context(entry.owner, || {
+                getattr(instance, info.node, o_size, o_perms, o_uid, o_gid)
+            });
+            if rc != 0 {
+                return Err(errno_to_fs(rc));
+            }
+            let _ = (uid, gid);
+            Ok(Stat {
+                size,
+                blocks: cached.blocks,
+                mode: Mode {
+                    file_type: info.kind,
+                    perms: (perms & 0o7777) as u16,
+                },
+                mtime_cycles: cached.mtime_cycles,
+            })
         })
     }
 
@@ -1015,6 +1342,107 @@ impl DirOps for ModuleFsNode {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         let result = self.enumerate_inner(cursor, max);
+        Box::pin(async move { result })
+    }
+
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        let result = (|| {
+            let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
+                return Err(self.mut_refusal());
+            };
+            self.call_name_op(name, |instance, parent, ptr, len| {
+                create(instance, parent, ptr, len, NODE_REG, 0o644)
+            })?;
+            self.child(name).map(|node| node as Arc<dyn FileOps>)
+        })();
+        Box::pin(async move { result })
+    }
+
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let result = (|| {
+            let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
+                return Err(self.mut_refusal());
+            };
+            self.call_name_op(name, |instance, parent, ptr, len| {
+                create(instance, parent, ptr, len, NODE_DIR, 0o755)
+            })?;
+            let child = self.child(name)?;
+            if child.info.is_some_and(|i| i.kind == FileType::Dir) {
+                Ok(child as Arc<dyn DirOps>)
+            } else {
+                Err(FsError::Io(narf_block::BlockError::IOError))
+            }
+        })();
+        Box::pin(async move { result })
+    }
+
+    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let result = match self.entry.ops.mut_ops.and_then(|m| m.unlink) {
+            Some(unlink) => self.call_name_op(name, |instance, parent, ptr, len| {
+                unlink(instance, parent, ptr, len, 0)
+            }),
+            None => Err(self.mut_refusal()),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let result = match self.entry.ops.mut_ops.and_then(|m| m.unlink) {
+            Some(unlink) => self.call_name_op(name, |instance, parent, ptr, len| {
+                unlink(instance, parent, ptr, len, 1)
+            }),
+            None => Err(self.mut_refusal()),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
+        let result = (|| {
+            let Some(rename) = self.entry.ops.mut_ops.and_then(|m| m.rename) else {
+                return Err(self.mut_refusal());
+            };
+            let Some(info) = self.info else {
+                return Err(self.mut_refusal());
+            };
+            for name in [old_name, new_name] {
+                if name.is_empty()
+                    || name.len() > MAX_NODE_NAME
+                    || name.contains('/')
+                    || name == "."
+                    || name == ".."
+                {
+                    return Err(FsError::InvalidData);
+                }
+            }
+            let rc = crate::call_in_module_context(self.entry.owner, || {
+                rename(
+                    self.instance,
+                    info.node,
+                    old_name.as_ptr(),
+                    old_name.len(),
+                    new_name.as_ptr(),
+                    new_name.len(),
+                )
+            });
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(errno_to_fs(rc))
+            }
+        })();
+        Box::pin(async move { result })
+    }
+
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        let result = (|| {
+            let Some(symlink) = self.entry.ops.mut_ops.and_then(|m| m.symlink) else {
+                return Err(self.mut_refusal());
+            };
+            self.call_name_op(name, |instance, parent, ptr, len| {
+                symlink(instance, parent, ptr, len, target.as_ptr(), target.len())
+            })?;
+            self.child(name).map(|node| node as Arc<dyn FileOps>)
+        })();
         Box::pin(async move { result })
     }
 

@@ -40,8 +40,9 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, PrivatePfnMap,
-    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo, WallNs,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, OpenedFile,
+    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -730,6 +731,16 @@ impl DirOps for IdmappedDir {
         self.inner.dir_fileattr_set(attr)
     }
 
+    // "Atime updates will likely cause i_uid and i_gid to be written back
+    // improprely if their true value is unknown to the vfs."
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        !crate::has_unmapped_id(self.dir_owners()) && self.inner.dir_atime_needs_update(relatime)
+    }
+
+    fn update_dir_atime(&self) {
+        self.inner.update_dir_atime()
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.inner.inode_attrs()
     }
@@ -992,6 +1003,16 @@ impl FileOps for IdmappedFile {
 
     fn fileattr_set<'a>(&'a self, attr: crate::FileAttr) -> FsFuture<'a, ()> {
         self.inner.fileattr_set(attr)
+    }
+
+    // "Atime updates will likely cause i_uid and i_gid to be written back
+    // improprely if their true value is unknown to the vfs."
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        !crate::has_unmapped_id(self.owners()) && self.inner.atime_needs_update(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.inner.update_atime()
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -1495,6 +1516,10 @@ struct IdmappedContext<'a> {
 }
 
 impl IoctlContext for IdmappedContext<'_> {
+    fn want_write(&self) -> Result<(), FsError> {
+        self.inner.want_write()
+    }
+
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         let (uid, gid) = self.map.owners_in((uid, gid));
         self.inner.inode_owner_or_capable(uid, gid)
@@ -1534,6 +1559,10 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn euid(&self) -> Option<u32> {
         self.inner.euid()
+    }
+
+    fn uid(&self) -> Option<u32> {
+        self.inner.uid()
     }
 
     fn in_egroup(&self, gid: u32) -> bool {
@@ -1582,7 +1611,7 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.file(fd)
     }
 
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
         self.inner.file_opened(fd)
     }
 
@@ -1675,6 +1704,10 @@ impl FsInstance for IdmappedFs {
 
     fn kill_sb(&self) {
         self.inner.kill_sb()
+    }
+
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        self.inner.put_super()
     }
 
     fn show_devname(&self) -> Option<String> {

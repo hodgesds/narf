@@ -173,7 +173,7 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
             return None;
         }
         let description = table.description(fd)?;
-        let name = description.name().filter(|name| !name.deleted);
+        let name = description.name();
         Some((entry.ops.clone(), description, name))
     })
     .flatten();
@@ -181,6 +181,8 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         ctx.set_return(fail(EBADF));
         return;
     };
+    let removed = name.as_ref().is_some_and(|name| name.deleted);
+    let name = name.filter(|_| !removed);
     let Some(dir) = ops.as_dir() else {
         ctx.set_return(fail(ENOTDIR));
         return;
@@ -372,7 +374,12 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         cursor = next;
     }
 
-    crate::fsnotify::hooks::accessed(&description, &*ops);
+    // `iterate_dir`, but not for a directory that was removed.
+    if !removed {
+        crate::fsnotify::hooks::accessed(&description, &*ops);
+        description.dir_accessed(&*ops, &*dir);
+    }
+
     if written != 0 {
         description.set_offset(cursor);
         ctx.set_return(SyscallReturn::ok(written as u64));

@@ -1798,6 +1798,7 @@ pub unsafe fn load_user_process_from_path(
         ops: alloc::sync::Arc::clone(&file),
         size,
     };
+    crate::handlers::accessed_at(&*file, abs_path);
     // SAFETY: forwarding this function's own contract.
     unsafe {
         load_user_process_with_root_file(
@@ -1861,6 +1862,7 @@ fn read_path_and_file_from_vfs(
     }
     // As every other read of file data: see `mapped_file::overlay_dirty`.
     crate::mapped_file::overlay_dirty(&file, 0, &mut buf, epoch);
+    crate::handlers::accessed_at(&*file, abs_path);
     Some((buf, file))
 }
 

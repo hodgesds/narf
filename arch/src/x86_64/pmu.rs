@@ -1271,9 +1271,6 @@ pub unsafe fn alloc_counter_filtered(
     os: bool,
     usr: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     // Validate the vendor-specific mapping before looking for a free slot.
     // Otherwise an unsupported event can incorrectly report EBUSY merely
@@ -1384,9 +1381,6 @@ pub unsafe fn alloc_event(
     usr: bool,
     user_rdpmc: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     if backend.vendor == PmuVendor::Amd {
         // SAFETY: forwarded caller contract.

@@ -400,6 +400,13 @@ impl FileName {
         !self.deleted && !self.covered
     }
 
+    /// [`Self::mount_flags`] for every read of the file: without those of the
+    /// superblock, and with nothing looked up. `relatime` is the default of a
+    /// mount.
+    pub(super) fn own_mount_flags(&self) -> u64 {
+        (self.view.as_ref()).map_or(narf_filesystem::mnt_flags::RELATIME, MountView::own_flags)
+    }
+
     /// The `MNT_*` flags of the mount that the file was opened on, in whichever
     /// namespace that is, also once it is mounted nowhere. 0 for a file on none.
     pub(crate) fn mount_flags(&self) -> u64 {
@@ -848,8 +855,12 @@ pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
     })
 }
 
-/// Whether a live open file was opened through one of the mounts `ids`.
+/// Whether a live open file was opened through one of the mounts `ids`, or is
+/// the fd that one of them was made with.
 pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
+    if crate::mount_api::any_fd_of_mounts(ids) {
+        return true;
+    }
     INDEX.iter().any(|shard| {
         // A description may be closed by the time it is looked at, and this
         // reference its last; its drop takes the shard lock.

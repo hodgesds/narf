@@ -153,6 +153,7 @@ pub(super) fn read_at(
     // an unexpected offset resets the pattern exactly as a
     // non-sequential `read` does.
     handler_sys_read::note_read_for_readahead(endpoint, read_start, total);
+    endpoint.description.accessed(&*endpoint.ops);
     if total != 0 {
         endpoint.accessed();
     }

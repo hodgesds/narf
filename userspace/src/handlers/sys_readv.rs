@@ -373,6 +373,7 @@ fn vfs_readv(ctx: &mut dyn TrapContext) {
     if !endpoint.ops.is_stream() {
         endpoint.description.set_offset(offset);
     }
+    endpoint.description.accessed(&*endpoint.ops);
     if total != 0 {
         endpoint.transferred(crate::fsnotify::bits::ACCESS);
     }

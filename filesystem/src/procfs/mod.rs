@@ -1838,28 +1838,31 @@ pub fn register_proc(path: &str, file: Arc<dyn ProcFile>) {
     insert_into(root, &components, file);
 }
 
-fn insert_into(map: &mut BTreeMap<String, ProcNode>, components: &[&str], file: Arc<dyn ProcFile>) {
-    match components {
-        [] => {}
-        [name] => {
-            map.insert(String::from(*name), ProcNode::File(file));
+fn insert_into(
+    mut map: &mut BTreeMap<String, ProcNode>,
+    components: &[&str],
+    file: Arc<dyn ProcFile>,
+) {
+    let Some((name, dirs)) = components.split_last() else {
+        return;
+    };
+    for dir in dirs {
+        let entry = map
+            .entry(String::from(*dir))
+            .or_insert_with(|| ProcNode::Dir(BTreeMap::new()));
+        // Hard cutover: if the slot was a file, replace it with
+        // a directory holding the new path. Loses the old file,
+        // matches Linux behaviour where a registration would
+        // simply fail with -EEXIST today.
+        if let ProcNode::File(_) = entry {
+            *entry = ProcNode::Dir(BTreeMap::new());
         }
-        [head, tail @ ..] => {
-            let entry = map
-                .entry(String::from(*head))
-                .or_insert_with(|| ProcNode::Dir(BTreeMap::new()));
-            // Hard cutover: if the slot was a file, replace it with
-            // a directory holding the new path. Loses the old file,
-            // matches Linux behaviour where a registration would
-            // simply fail with -EEXIST today.
-            if let ProcNode::File(_) = entry {
-                *entry = ProcNode::Dir(BTreeMap::new());
-            }
-            if let ProcNode::Dir(child_map) = entry {
-                insert_into(child_map, tail, file);
-            }
-        }
+        let ProcNode::Dir(child_map) = entry else {
+            return;
+        };
+        map = child_map;
     }
+    map.insert(String::from(*name), ProcNode::File(file));
 }
 
 /// A `proc_symlink` entry (fs/proc/generic.c): a fixed link target, which
@@ -3556,6 +3559,9 @@ impl DirOps for ProcDynamicDir {
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         path.push(name);
+        if !sys_net::is_here(&path) {
+            return None;
+        }
         let ino = registry_ino(&path);
         match lookup_registry(&path) {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
@@ -3571,6 +3577,9 @@ impl DirOps for ProcDynamicDir {
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         let mut path: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         path.push(name);
+        if !sys_net::is_here(&path) {
+            return None;
+        }
         if matches!(lookup_registry(&path), Some(ProcNodeSnapshot::Dir(_))) {
             let mut child_components = self.path_components.clone();
             child_components.push(String::from(name));
@@ -3584,11 +3593,16 @@ impl DirOps for ProcDynamicDir {
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         let mut children = list_registry_dir(&comps);
-        if comps.len() > 1 && comps[0] == "net" {
-            // A directory of per-device files (`net/bonding`).
+        if comps.len() > 1 {
+            // A directory of per-device files (`net/bonding`) or directories
+            // (`sys/net/ipv4/conf`).
+            let files = comps[0] == "net";
             children.retain(|(name, _)| {
                 let mut path = comps.clone();
                 path.push(name);
+                if !files {
+                    return sys_net::is_here(&path);
+                }
                 match lookup_registry(&path) {
                     Some(ProcNodeSnapshot::File(file)) => in_callers_net(file.as_ref()),
                     _ => true,

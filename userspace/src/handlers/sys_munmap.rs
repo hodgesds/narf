@@ -54,8 +54,10 @@ fn validate_munmap_range(base: u64, requested_len: u64) -> Result<(VirtAddr, u64
 }
 
 /// Transaction-held teardown for the Linux syscall path. File mapping owners
-/// are prepared before the destructive address-space update and retired before
-/// the VMA transaction is released, matching Linux's VMA close ordering.
+/// are prepared before the destructive address-space update and taken off before
+/// the VMA transaction is released, matching Linux's VMA close ordering. What
+/// they hold is let go by the caller, after its locks
+/// ([`crate::mapped_file::release_retired`]).
 ///
 /// `vms_gather_munmap_vmas` splits the first and last VMA of the range before
 /// anything is unmapped, and a driver's `vm_ops->may_split` can refuse:
@@ -172,7 +174,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     });
     if let Some(result) = fast_result {
         drop(quiesced);
-        crate::mapped_file::close_unmapped(as_ref.identity());
+        crate::mapped_file::release_retired(as_ref.identity());
         if result.is_ok() {
             left_dirty_pages_behind();
         }
@@ -199,7 +201,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     // Throttling a writer sleeps.
     drop(shm_guard);
     drop(quiesced);
-    crate::mapped_file::close_unmapped(as_ref.identity());
+    crate::mapped_file::release_retired(as_ref.identity());
     match result {
         Ok(()) => {
             left_dirty_pages_behind();

@@ -26,9 +26,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN};
+use narf_filesystem::{FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat, POLL_IN};
 use narf_lib::mutex::Mutex;
 
 // ── signalfd4 ──────────────────────────────────────────────────────
@@ -268,7 +268,7 @@ pub const F_SEAL_ALL: u32 =
 /// Seals that forbid new write access: Linux `mm/memfd.c::is_write_sealed`.
 const F_SEAL_ANY_WRITE: u32 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 
-/// Why `MemFdFile::add_seals` refused. `fcntl(F_ADD_SEALS)` reports the two
+/// Why `MemFdFile::add_seals` refused. `fcntl(F_ADD_SEALS)` reports the
 /// cases with different errnos — an undefined seal bit is -EINVAL, while a
 /// file that may not be sealed any further is -EPERM — and a caller that
 /// retries with a corrected seal set depends on telling them apart.
@@ -278,6 +278,24 @@ pub enum SealError {
     Invalid,
     /// The file is already sealed against further sealing. Linux: -EPERM.
     Denied,
+    /// `F_SEAL_WRITE` while a shared mapping may write the file. Linux: -EBUSY.
+    Busy,
+}
+
+/// `i_mmap_writable`: how many shared mappings may write the file, or
+/// [`WRITES_DENIED`].
+type WritableMappings = Arc<AtomicI32>;
+
+/// `mapping_deny_writable`: no such mapping can be made any more.
+const WRITES_DENIED: i32 = -1;
+
+/// One mapping in [`WritableMappings`], with its parts and forked copies.
+struct WritableMapping(WritableMappings);
+
+impl Drop for WritableMapping {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Wave-70 memfd_create backing: a tmpfs file (`shmem_file_setup`), and in
@@ -293,7 +311,8 @@ pub struct MemFdFile {
     /// that it forbids is still under way.
     change: Mutex<()>,
     seals: AtomicU32,
-    /// Whether sealing is allowed (MFD_ALLOW_SEALING). When false,
+    writable_mappings: WritableMappings,
+    /// Whether sealing is allowed (MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL). When false,
     /// every F_ADD_SEALS returns -EPERM and F_GET_SEALS returns
     /// F_SEAL_SEAL — matching Linux's fixed default.
     allow_sealing: bool,
@@ -362,14 +381,24 @@ impl MemFdFile {
         name: alloc::string::String,
         xattrs: Option<MemFdXattrs>,
     ) -> Arc<Self> {
-        let allow = (flags & MFD_ALLOW_SEALING) != 0;
+        // `memfd_alloc_file`: MFD_NOEXEC_SEAL allows sealing too, and its first
+        // seal keeps the execute bits away.
+        let noexec = flags & MFD_NOEXEC_SEAL != 0;
+        let allow = noexec || flags & MFD_ALLOW_SEALING != 0;
         // When sealing is not allowed, the read-side F_GET_SEALS
         // must return F_SEAL_SEAL per Linux man-page semantics.
-        let initial_seals = if allow { 0 } else { F_SEAL_SEAL };
+        let initial_seals = if noexec {
+            F_SEAL_EXEC
+        } else if allow {
+            0
+        } else {
+            F_SEAL_SEAL
+        };
         Arc::new(Self {
             file: narf_filesystem::memfs::new_shmem_file(),
             change: Mutex::new(()),
             seals: AtomicU32::new(initial_seals),
+            writable_mappings: Arc::new(AtomicI32::new(0)),
             allow_sealing: allow,
             inode,
             name,
@@ -411,22 +440,33 @@ impl MemFdFile {
         if (new_seals & !F_SEAL_ALL) != 0 {
             return Err(SealError::Invalid);
         }
-        // LINUX-GAP: `F_SEAL_EXEC` on a file with exec bits also implies
-        // SHRINK|GROW|WRITE|FUTURE_WRITE; here it stands for itself alone.
-        // Linux's `F_SEAL_WRITE` additionally fails with EBUSY while writable
-        // shared mappings exist; NARF does not track them per memfd.
-        //
         // Wait out a write or resize that began before the seal. That fails only
         // where the caller cannot wait at all.
         let Some(_change) = crate::handlers::poll_blocking(self.change.lock()) else {
             return Err(SealError::Denied);
         };
-        self.seals
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                ((cur & F_SEAL_SEAL) == 0).then_some(cur | new_seals)
-            })
-            .map(|_| ())
-            .map_err(|_| SealError::Denied)
+        let seals = self.seals();
+        if seals & F_SEAL_SEAL != 0 {
+            return Err(SealError::Denied);
+        }
+        // An executable file sealed against `chmod` is sealed against changes.
+        let new_seals = if new_seals & F_SEAL_EXEC != 0 && self.perms & 0o111 != 0 {
+            new_seals | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE
+        } else {
+            new_seals
+        };
+        // LINUX-GAP: `memfd_wait_for_pins` also waits, and then fails with EBUSY,
+        // for pages that a transfer still under way has pinned.
+        if new_seals & !seals & F_SEAL_WRITE != 0
+            && self
+                .writable_mappings
+                .compare_exchange(0, WRITES_DENIED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err(SealError::Busy);
+        }
+        self.seals.fetch_or(new_seals, Ordering::AcqRel);
+        Ok(())
     }
 }
 
@@ -462,6 +502,15 @@ impl FileOps for MemFdFile {
 
     fn inode_flags(&self) -> u32 {
         self.file.inode_flags()
+    }
+
+    /// A file of `secretmem` is only mapped, and that keeps no access time.
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        !self.is_secret() && self.file.atime_needs_update(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.file.update_atime();
     }
 
     /// `shmem_fileattr_set`, which a file of `secretmem` does not have.
@@ -651,6 +700,17 @@ impl FileOps for MemFdFile {
             return Err(FsError::OperationNotPermitted);
         }
         Ok(prot)
+    }
+
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError> {
+        self.writable_mappings
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |mappings| {
+                (mappings >= 0).then_some(mappings + 1)
+            })
+            .map_err(|_| FsError::OperationNotPermitted)?;
+        Ok(Some(Arc::new(WritableMapping(Arc::clone(
+            &self.writable_mappings,
+        )))))
     }
 
     /// The read-only shared mapping that a write seal still allows loses

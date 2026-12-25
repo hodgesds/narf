@@ -47,9 +47,10 @@ impl ExecutableFile {
         }
     }
 
-    /// `fsnotify_access`: the kernel has read the file.
+    /// `file_accessed` and `fsnotify_access`: the kernel has read the file.
     pub(crate) fn accessed(&self) {
         if let Some(opened) = &self.opened {
+            opened.accessed(&*self.ops);
             crate::fsnotify::hooks::accessed(opened, &*self.ops);
         }
     }

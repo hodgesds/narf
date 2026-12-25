@@ -9,16 +9,17 @@
 //! (`f_path.mnt`), so an open file keeps a lazily detached mount — and
 //! through it the superblock — alive. When the last mount goes,
 //! `cleanup_mnt` → `deactivate_super` → `deactivate_locked_super` →
-//! `kill_sb` → `generic_shutdown_super`, whose first act is
-//! `sync_filesystem`: everything the filesystem had written only in memory
-//! or deferred to its `sync_fs` (FAT's FSInfo, a btrfs transaction) reaches
-//! the disk before the device can be detached.
+//! `kill_sb` → `generic_shutdown_super`, which drops the cached names and
+//! then calls `sync_filesystem`: everything the filesystem had written only in
+//! memory or deferred to its `sync_fs` (FAT's FSInfo, a btrfs transaction)
+//! reaches the disk before the device can be detached.
 //!
 //! NARF's equivalent is [`SuperActive`]: one per superblock
 //! (`FsInstance::backing_identity`), shared through an `Arc` by every
 //! [`crate::Mount`] of it — a bind, a namespace's copy and `pivot_root`'s
-//! reattachment hold the original's — and by every open file description
-//! opened through one. The last reference shuts the superblock down: a
+//! reattachment hold the original's —, by a mount that is not attached
+//! ([`crate::propagation::TreeMount`]), by an overlay with a layer on it, and
+//! by every open file description opened through one. The last reference shuts the superblock down: a
 //! `syncfs`, skipped for a read-only superblock as `sync_filesystem` skips
 //! one, then the release of the hold on the filesystem's module(s)
 //! (`put_filesystem`).
@@ -165,6 +166,19 @@ pub fn active_of(fs: &dyn FsInstance) -> Option<Arc<SuperActive>> {
     live.get(&fs.backing_identity()).and_then(Weak::upgrade)
 }
 
+/// Whether a live superblock has the cached names of `fs`, as a mount of the
+/// same nodes has ([`crate::DirOps::dcache_identity`]).
+fn shares_names(fs: &dyn FsInstance) -> bool {
+    let inodes = fs.inode_identity();
+    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let mut others = live.iter().filter(|active| active.inodes == inodes);
+    others.any(|active| {
+        active
+            .filesystem()
+            .is_some_and(|other| other.root().dcache_identity().0 == fs.root().dcache_identity().0)
+    })
+}
+
 /// Every superblock with an active reference: the mounted ones and those
 /// lazily detached with files still open on them. Linux's `iterate_supers`
 /// walks `super_blocks`, which a detached superblock stays on until its last
@@ -204,15 +218,14 @@ impl SuperActive {
         if nodev {
             return;
         }
-        let id = crate::fs_registry::block_source_name(source).and_then(|name| {
+        let Some(entry) = crate::fs_registry::block_source_name(source).and_then(|name| {
             narf_block::block_devices()
-                .iter()
+                .into_iter()
                 .find(|entry| entry.name == name)
-                .map(|entry| entry.dev_id)
-        });
-        if id.is_some() {
-            *self.device.lock() = id;
-        }
+        }) else {
+            return;
+        };
+        *self.device.lock() = Some(entry.dev_id);
     }
 
     /// What the [`InodeKey`](crate::InodeKey)s of its inodes are unique in
@@ -287,15 +300,26 @@ impl Drop for SuperActive {
     }
 }
 
+/// Release `active`: what to shut down, if it was the last reference.
+fn last_reference(active: Arc<SuperActive>) -> Option<Shutdown> {
+    let mut last = Arc::into_inner(active)?;
+    let shutdown = last.inner.take()?;
+    last.unregister();
+    Some(shutdown)
+}
+
 /// Release `active` and, when it was the superblock's last reference, shut
 /// the superblock down before returning (`cleanup_mnt` from task work).
 /// Errors are not returned: `generic_shutdown_super` ignores them too.
 pub(crate) fn deactivate(active: Arc<SuperActive>) {
-    let Some(mut last) = Arc::into_inner(active) else {
-        return;
-    };
-    if let Some(shutdown) = last.inner.take() {
-        last.unregister();
+    if let Some(shutdown) = last_reference(active) {
+        // The kernel tests run in no task and no executor polls beside them, but
+        // a shutdown that one left queued may be what this one waits for.
+        #[cfg(feature = "kernel-test")]
+        if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
+            let _ = crate::__test_drive(start(shutdown), "the shutdown of a superblock");
+            return;
+        }
         // A syscall parks its task; boot code and the kernel tests take the
         // idling wait a device interrupt ends (see `mount_wait`).
         crate::fs_registry::mount_wait(run(shutdown));
@@ -326,7 +350,7 @@ pub fn shutdowns() -> u64 {
     SHUTDOWNS.load(Ordering::Acquire)
 }
 
-/// `generic_shutdown_super`'s sync, the writeback context's teardown
+/// `generic_shutdown_super`: the dentries go, then its sync, the writeback context's teardown
 /// (`bdi_unregister`), then the module release.
 async fn run(shutdown: Shutdown) {
     // `fsnotify_sb_delete`, while the inodes that are watched are held.
@@ -341,6 +365,9 @@ async fn run(shutdown: Shutdown) {
     // `kill_sb`'s filesystem part comes first (`fuse_kill_sb_anon` aborts
     // the connection before `kill_anon_super` syncs).
     shutdown.fs.kill_sb();
+    if !shares_names(&*shutdown.fs) {
+        crate::pathwalk::shrink_dcache_for_umount(shutdown.fs.root()).await;
+    }
     let _ = sync_filesystem(&shutdown.fs).await;
     // Nothing writes back to a superblock that is gone: inodes a failed
     // sync left dirty are let go rather than kept for a flusher. Wait for
@@ -349,14 +376,25 @@ async fn run(shutdown: Shutdown) {
     if let Some(bdi) = shutdown.fs.bdi() {
         bdi.unregister_and_wait().await;
     }
+    let below = shutdown.fs.put_super();
     drop(shutdown);
     crate::super_owner::release_unused();
     SHUTDOWNS.fetch_add(1, Ordering::AcqRel);
+    // Their `mntput` is part of this unmount.
+    for active in below {
+        if let Some(shutdown) = last_reference(active) {
+            start(shutdown).await;
+        }
+    }
 }
 
 /// A shutdown taken off the queue and started, boxed so that a runner
 /// which goes away can hand it on unfinished.
 type Started = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn start(shutdown: Shutdown) -> Started {
+    Box::pin(run(shutdown))
+}
 
 /// Shutdowns queued by a destructor, and the ones being run.
 struct Deferred {
@@ -414,7 +452,7 @@ async fn run_next(worker: bool) -> bool {
             Some(started)
         } else if let Some(shutdown) = deferred.queue.pop() {
             deferred.running += 1;
-            Some(Box::pin(run(shutdown)) as Started)
+            Some(start(shutdown))
         } else {
             if worker {
                 deferred.worker = false;
@@ -657,7 +695,17 @@ mod tests {
                 held: IrqSafeSpinLock::new(BTreeMap::new()),
             }))));
             let mut cx = Context::from_waker(Waker::noop());
-            runner.poll(&mut cx).is_pending()
+            // The names go first, which takes a grace period.
+            let end = narf_time::monotonic_ns() + 30_000_000_000;
+            let mut pending = runner.poll(&mut cx).is_pending();
+            while pending
+                && root.started.load(Ordering::Acquire) == 0
+                && narf_time::monotonic_ns() < end
+            {
+                let _ = narf_scheduler::poll_one_round();
+                pending = runner.poll(&mut cx).is_pending();
+            }
+            pending
         };
         let started_once = root.started.load(Ordering::Acquire) == 1;
         // Open the gate whatever happened, so nothing is left stalled.
@@ -715,6 +763,38 @@ mod tests {
         "filesystem/umount",
         smoke_inode_hold_ends_with_the_superblock
     );
+
+    /// `shrink_dcache_for_umount`: the names that were looked up hold inodes,
+    /// and those the filesystem, which has to be gone when the unmount returns.
+    fn smoke_umount_drops_the_cached_names() -> TestResult {
+        const AT: &str = "/__narf_umount_names";
+        let auth = crate::bootstrap_mount_authority();
+        let fs: Arc<dyn FsInstance> = Arc::new(crate::MemFs::new("umount-names"));
+        let made = crate::wait_sync(async {
+            let dir = fs.root().mkdir("dir").await?;
+            dir.create("file").await?;
+            Ok::<_, crate::FsError>(Arc::downgrade(&dir))
+        });
+        let Ok(dir) = made else {
+            return TestResult::Fail("could not make a file");
+        };
+        let Ok(handle) = crate::registry().mount_arc(&auth, AT, fs) else {
+            return TestResult::Fail("mount failed");
+        };
+        let found = crate::registry().resolve_absolute_with_root(AT, |_fs, root, _| {
+            crate::resolve_dentry(root.clone(), "dir/file").is_ok()
+                && crate::resolve_dentry(root, "dir/none").is_err()
+        });
+        let unmounted = crate::registry().unmount(&handle, AT);
+        if found != Some(true) || unmounted.is_err() {
+            return TestResult::Fail("lookup or unmount failed");
+        }
+        if dir.upgrade().is_some() {
+            return TestResult::Fail("a cached name kept a filesystem that is unmounted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/umount", smoke_umount_drops_the_cached_names);
 
     /// `deactivate_super`: a superblock is synced when its LAST mount goes,
     /// once, wherever its mounts are — two mounts of it, a bind of one, and
@@ -797,6 +877,41 @@ mod tests {
     kernel_test_in!(
         "filesystem/umount",
         smoke_umount_of_read_only_superblock_does_not_sync
+    );
+
+    /// An overlay keeps its layers' superblocks (`clone_private_mount`), and
+    /// its own unmount shuts them down before it returns (`ovl_free_fs`).
+    fn smoke_umount_of_a_layer_waits_for_the_overlay() -> TestResult {
+        let auth = crate::bootstrap_mount_authority();
+        let layer = Arc::new(CountFs::default());
+        let layerfs: Arc<dyn FsInstance> = layer.clone();
+        let (low, top) = ("/__narf_umount_layer", "/__narf_umount_overlay");
+        let Ok(low_handle) = crate::registry().mount_arc(&auth, low, layerfs.clone()) else {
+            return TestResult::Fail("mount failed");
+        };
+        let Some(active) = super::active_of(&*layerfs) else {
+            return TestResult::Fail("a mounted superblock is not active");
+        };
+        let overlay = crate::OverlayFs::new_read_only("overlay", alloc::vec![layer.root()])
+            .on_mounts(alloc::vec![active]);
+        let Ok(top_handle) = crate::registry().mount_arc(&auth, top, Arc::new(overlay)) else {
+            return TestResult::Fail("overlay mount failed");
+        };
+        let _ = crate::registry().unmount(&low_handle, low);
+        let early = layer.root.syncs.load(Ordering::Acquire);
+        let _ = crate::registry().unmount(&top_handle, top);
+        if early != 0 {
+            return TestResult::Fail("a layer was shut down under its overlay");
+        }
+        // The overlay's sync reaches the layer as well, before the layer's own.
+        if layer.root.syncs.load(Ordering::Acquire) != 2 || super::active_of(&*layerfs).is_some() {
+            return TestResult::Fail("the overlay's unmount did not shut its layer down");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/umount",
+        smoke_umount_of_a_layer_waits_for_the_overlay
     );
 
     /// A reference that outlives the mount — an open file on a lazily

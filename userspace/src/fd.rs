@@ -487,6 +487,43 @@ impl OpenFileDescription {
         self.mount_reference().map_or(0, |active| active.sb_flags())
     }
 
+    /// `file_accessed`: the file `ops`, which this has open, was read.
+    pub(crate) fn accessed(&self, ops: &dyn FileOps) {
+        if self.status_flags() & O_NOATIME == 0 {
+            narf_filesystem::atime::touch_atime(ops, self.atime_policy(), || self.sb_is_writable());
+        }
+    }
+
+    /// [`Self::accessed`] for the directory `dir`, which is what `ops` is.
+    pub(crate) fn dir_accessed(&self, ops: &dyn FileOps, dir: &dyn narf_filesystem::DirOps) {
+        if self.status_flags() & O_NOATIME != 0 {
+            return;
+        }
+        if let Some(mount) = ops.mount_object_id() {
+            crate::mount_api::detached_root_accessed(mount, dir);
+        } else {
+            narf_filesystem::atime::touch_dir_atime(dir, self.atime_policy(), || {
+                self.sb_is_writable()
+            });
+        }
+    }
+
+    /// The flags of the mount that it was opened on. A file on the kernel's own
+    /// mount of a filesystem (`kern_mount`), as a memfd is, has none. Where it is not
+    /// known which mount it is, reads move no time.
+    fn atime_policy(&self) -> u64 {
+        let named = (self.name.lock().as_ref()).map(names::FileName::own_mount_flags);
+        named.unwrap_or_else(|| match self.mount_reference() {
+            Some(_) => narf_filesystem::mnt_flags::NOATIME,
+            None => 0,
+        })
+    }
+
+    fn sb_is_writable(&self) -> bool {
+        self.mount_reference()
+            .is_none_or(|active| active.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+    }
+
     /// Whether read/write/lseek serialize on this description's position —
     /// Linux `fdget_pos()`, which takes `f_pos_lock` only for files with
     /// `FMODE_ATOMIC_POS`. `do_dentry_open` sets that for regular files and
@@ -668,6 +705,8 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_ASYNC: u32 = 0o20000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_DIRECT: u32 = 0o40000;
+/// Reads through this file do not move its access time.
+pub const O_NOATIME: u32 = 0o1000000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 /// Path-only open description. Unlike the access-mode value 0 (`O_RDONLY`),
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
@@ -687,7 +726,7 @@ pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
 
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
-pub const O_SETFL_MASK: u32 = O_NONBLOCK | O_APPEND | O_DIRECT;
+pub const O_SETFL_MASK: u32 = O_NONBLOCK | O_APPEND | O_DIRECT | O_NOATIME;
 
 impl core::fmt::Debug for FdEntry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2170,6 +2209,18 @@ impl FileOps for ConsoleFile {
     fn tty_tostop(&self) -> bool {
         console_port().tostop()
     }
+    /// The waits of `/dev/console` sleep here too.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        _context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        match narf_filesystem::console_tty::wait_ioctl(console_port(), cmd, arg) {
+            Some(wait) => wait,
+            None => Box::pin(async move { self.ioctl(cmd, arg as usize) }),
+        }
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
         // user-pointer fault is FsError::BadAddress (EFAULT).
@@ -2476,8 +2527,7 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
-                // already active; the async wait lives in the devfs
-                // `ioctl_user` path.
+                // already active; the async wait lives in `ioctl_user`.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
                     Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
@@ -2861,8 +2911,10 @@ pub fn close_cloexec(task_id: u64) -> usize {
 
 /// `exit_files`: drop `task_id`'s use of its table, and with the last one close
 /// every file in it. This can block in a filesystem, so the exiting task calls
-/// it on its own stack, before its parent can see it as a zombie.
+/// it on its own stack, before its parent can see it as a zombie. A wait that
+/// the task's death cut short lets go of its files first.
 pub fn detach(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files);
     }
@@ -2871,6 +2923,7 @@ pub fn detach(task_id: u64) {
 /// [`detach`] for a task that has no stack of its own any more. Nothing is left
 /// to do for one that went through its own exit.
 pub(crate) fn detach_dropped(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files_deferred);
     }

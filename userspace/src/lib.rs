@@ -67,6 +67,7 @@ mod exec_lock;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;
+mod fork_signals;
 pub(crate) mod fsnotify;
 mod futex_pi;
 pub mod futex_policy;
@@ -181,6 +182,7 @@ mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_alt_proto_tests;
 mod abi_async_tests;
+mod abi_atime_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 #[cfg(feature = "cgroup")]
@@ -188,6 +190,8 @@ mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
 mod abi_btrfs_subvol_tests;
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+mod abi_cgroup_cpuset_tests;
 #[cfg(feature = "cgroup")]
 mod abi_cgroup_permission_tests;
 mod abi_close_tests;
@@ -249,6 +253,7 @@ mod abi_net_caps_tests;
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
+mod abi_nft_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
@@ -331,13 +336,16 @@ pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
 /// The last user of an address space is gone, or is about to be: its mappings keep
-/// no file open any more.
-pub fn release_mapped_file_writers(address_space_id: u64) {
+/// no file open any more. Whether that user must also unmap it before it goes on
+/// (`mapped_file::closes_promptly`).
+pub fn release_mapped_file_writers(address_space_id: u64) -> bool {
     mapped_file::release_files(address_space_id);
+    mapped_file::closes_promptly(address_space_id)
 }
 
 /// Retire file-backed VMA ownership after memory has invalidated the last
-/// translations belonging to an address space.
+/// translations belonging to an address space. May run twice for one: when its
+/// last user has gone, and with its last reference.
 pub fn drop_mapped_file_address_space(address_space_id: u64) {
     mapped_file::drop_address_space(address_space_id);
     // `mseal` seals are keyed by the same identity. An entry that outlived

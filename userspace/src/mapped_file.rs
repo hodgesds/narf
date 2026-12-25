@@ -528,7 +528,7 @@ pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
             });
         }
         // The zap may have had to unmap a range whole.
-        close_unmapped(id);
+        release_retired(id);
     }
 }
 
@@ -743,8 +743,9 @@ type MappingOwners = Arc<MappingOwnerTable>;
 /// The rows of one address space.
 struct MappingOwnerRows {
     mapped: Vec<MappingOwner>,
-    /// What an unmap took out of [`Self::mapped`], until [`close_unmapped`].
-    unmapped: Vec<MappingOwner>,
+    /// What an operation took out of [`Self::mapped`], with the task that runs it,
+    /// until it calls [`release_retired`].
+    retired: Vec<(u64, MappingOwner)>,
 }
 
 struct MappingOwnerTable {
@@ -755,6 +756,8 @@ struct MappingOwnerTable {
     /// Some row has, or had, a [`MappingOwner::file`]. Set under the lock of the
     /// rows.
     has_files: AtomicBool,
+    /// Some row has, or had, a [`MappingOwner::lifetime`]. Set as `has_files` is.
+    has_lifetimes: AtomicBool,
 }
 
 impl MappingOwnerTable {
@@ -762,11 +765,12 @@ impl MappingOwnerTable {
         Self {
             rows: IrqSafeSpinLock::new(MappingOwnerRows {
                 mapped: Vec::new(),
-                unmapped: Vec::new(),
+                retired: Vec::new(),
             }),
             futex_view: futex_index::View::new(),
             unsplittable: IrqSafeSpinLock::new(()),
             has_files: AtomicBool::new(false),
+            has_lifetimes: AtomicBool::new(false),
         }
     }
 
@@ -785,11 +789,12 @@ impl MappingOwnerTable {
         guard
     }
 
-    /// See [`close_unmapped`].
-    fn close_unmapped(&self) {
-        let unmapped = core::mem::take(&mut self.rows.lock().unmapped);
-        UNMAPPED_ROWS.fetch_sub(unmapped.len() as u64, Ordering::Release);
-        drop(unmapped);
+    /// Let go of every row that an operation took out, whoever runs it. For the end
+    /// of the address space.
+    fn close_retired(&self) {
+        let retired = core::mem::take(&mut self.rows.lock().retired);
+        RETIRED_ROWS.fetch_sub(retired.len() as u64, Ordering::Release);
+        drop(retired);
     }
 }
 
@@ -798,53 +803,95 @@ struct MappingOwnerGuard<'a> {
     view: &'a futex_index::View,
 }
 
-/// How many rows of the whole system wait for [`close_unmapped`].
-static UNMAPPED_ROWS: AtomicU64 = AtomicU64::new(0);
+/// How many rows of the whole system wait for [`release_retired`].
+static RETIRED_ROWS: AtomicU64 = AtomicU64::new(0);
 
-/// Let go of what was unmapped from this address space: `remove_vma`, and the `fput`
-/// that Linux leaves to the end of the system call.
+/// `remove_vma` for what the calling task's last operation on the address space
+/// took out: close the mappings and put their files. The operation calls this
+/// once it holds no lock any more, before it returns to its caller, who then
+/// finds a perf ring detached and its pages given back. Rows still there when
+/// the address space goes, go with it.
 ///
-/// The last use of an open file closes it and lets go of its object. That tells who
-/// watches it, gives back its locks, looks through all open files if the file was
-/// removed, and runs the `Drop` of a driver, a socket or a filesystem's inode, which
-/// take locks of their own. None of it may happen under the locks of an address space,
-/// which keep interrupts out. So an unmap sets the rows that it takes out aside, and
-/// who made it calls this before it returns, with no lock held.
-pub(crate) fn close_unmapped(address_space_id: u64) {
-    if UNMAPPED_ROWS.load(Ordering::Acquire) == 0 {
+/// What a row holds goes with it: a driver's buffer, a perf ring with all its
+/// pages, and the open file. The last use of an open file closes it and lets go of
+/// its object. That tells who watches it, gives back its locks, looks through all
+/// open files if the file was removed, and runs the `Drop` of a driver, a socket or a
+/// filesystem's inode, which take locks of their own. Linux does this under
+/// `mmap_lock`, which may sleep and leaves interrupts on, or at the end of the system
+/// call. The locks of an address space here do neither, so the rows are only set
+/// aside under them.
+pub(crate) fn release_retired(address_space_id: u64) {
+    if RETIRED_ROWS.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(bucket) = existing_mapping_owners(address_space_id) {
-        bucket.close_unmapped();
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    let task = crate::handlers::current_task_id();
+    let mine: Vec<(u64, MappingOwner)> = {
+        let mut rows = bucket.rows.lock();
+        if !rows.retired.iter().any(|(owner, _)| *owner == task) {
+            return;
+        }
+        let (mine, others) = core::mem::take(&mut rows.retired)
+            .into_iter()
+            .partition(|(owner, _)| *owner == task);
+        rows.retired = others;
+        mine
+    };
+    RETIRED_ROWS.fetch_sub(mine.len() as u64, Ordering::Release);
+    drop(mine);
+}
+
+/// [`release_retired`] for the address space it names when it goes. Declared
+/// ahead of an operation's guards, it goes after them.
+pub(crate) struct CloseRetired(pub(crate) u64);
+
+impl Drop for CloseRetired {
+    fn drop(&mut self) {
+        release_retired(self.0);
     }
 }
 
 impl MappingOwnerRows {
     /// The rows that are mapped, and where one that is taken out goes
-    /// ([`set_aside`]).
-    fn split(&mut self) -> (&mut Vec<MappingOwner>, &mut Vec<MappingOwner>) {
-        (&mut self.mapped, &mut self.unmapped)
+    /// ([`RetiredRows::push`]).
+    fn split(&mut self) -> (&mut Vec<MappingOwner>, RetiredRows<'_>) {
+        let retired = RetiredRows {
+            rows: &mut self.retired,
+            task: crate::handlers::current_task_id(),
+        };
+        (&mut self.mapped, retired)
     }
 }
 
-/// Keep `row`, which is mapped no more, for [`close_unmapped`].
-fn set_aside(unmapped: &mut Vec<MappingOwner>, row: MappingOwner) {
-    UNMAPPED_ROWS.fetch_add(1, Ordering::Release);
-    unmapped.push(row);
+/// Where an operation of `task` puts the rows that it takes out under the locks.
+struct RetiredRows<'a> {
+    rows: &'a mut Vec<(u64, MappingOwner)>,
+    task: u64,
+}
+
+impl RetiredRows<'_> {
+    /// Keep `row`, which is mapped no more, for [`release_retired`].
+    fn push(&mut self, row: MappingOwner) {
+        RETIRED_ROWS.fetch_add(1, Ordering::Release);
+        self.rows.push((self.task, row));
+    }
 }
 
 impl MappingOwnerGuard<'_> {
     /// Have room to set aside every row of `ranges`, a base and a length each, so that
     /// taking them out cannot fail once memory has changed.
-    fn reserve_unmapped(&mut self, ranges: &[(u64, u64)]) -> Result<(), AddressSpaceError> {
-        let (mapped, unmapped) = self.rows.split();
+    fn reserve_retired(&mut self, ranges: &[(u64, u64)]) -> Result<(), AddressSpaceError> {
+        let (mapped, retired) = self.rows.split();
         let rows = ranges.iter().fold(0, |rows, &(base, len)| {
             let end = base.saturating_add(len);
             let from = mapped.partition_point(|row| row.base.saturating_add(row.len) <= base);
             let to = mapped.partition_point(|row| row.base < end);
             rows + to.saturating_sub(from)
         });
-        unmapped
+        retired
+            .rows
             .try_reserve(rows)
             .map_err(|_| AddressSpaceError::AllocationFailed)
     }
@@ -1107,7 +1154,7 @@ pub(crate) fn release_files(address_space_id: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    bucket.close_unmapped();
+    bucket.close_retired();
     if !bucket.has_files.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -1132,6 +1179,19 @@ pub(crate) fn release_files(address_space_id: u64) {
     }
 }
 
+/// Whether the address space maps something a driver gives out and takes back
+/// (a perf ring, which stays charged to its user while it is mapped), or did.
+/// Its last user then tears it down itself, as Linux's `mmput` does, and does
+/// not leave that to a worker.
+pub(crate) fn closes_promptly(address_space_id: u64) -> bool {
+    existing_mapping_owners(address_space_id)
+        .is_some_and(|bucket| bucket.has_lifetimes.load(Ordering::Acquire))
+}
+
+/// `exit_mmap`'s `remove_vma` for every mapping left, and the end of what else is
+/// kept for the address space. Runs once nothing is mapped in it any more, and
+/// again with its last reference, which finds nothing unless the first could not
+/// run.
 pub(crate) fn drop_address_space(address_space_id: u64) {
     // Nothing is written here. This runs wherever the last reference to an
     // address space happens to drop — for `exit`, a SIGKILL and the old
@@ -1159,7 +1219,7 @@ pub(crate) fn drop_address_space(address_space_id: u64) {
         retired
     };
     if let Some(retired) = &retired {
-        retired.close_unmapped();
+        retired.close_retired();
     }
     drop(retired);
     // The space's recorded batches die with it (#737 step 2).
@@ -1272,6 +1332,9 @@ fn publish_mapping_owner(
     if file.is_some() {
         owner_bucket.has_files.store(true, Ordering::Release);
     }
+    if lifetime.is_some() {
+        owner_bucket.has_lifetimes.store(true, Ordering::Release);
+    }
     insert_owner_sorted(
         &mut owners,
         MappingOwner {
@@ -1300,8 +1363,7 @@ fn publish_mapping_owner(
     // which may walk many pages and must not serialize unrelated processes.
     drop(owners);
     if let Err(error) = finish(receipt) {
-        let mut owners = owner_bucket.lock_mut();
-        punch_locked(&mut owners, base, len);
+        punch_locked(&mut owner_bucket.lock_mut(), base, len);
         return Err(error);
     }
     if replace {
@@ -1551,7 +1613,7 @@ fn publish_owner_relocation<T>(
         .try_reserve_exact(core::cmp::max(success_growth, failed_growth))
         .map_err(|_| fail(AddressSpaceError::AllocationFailed))?;
     owners
-        .reserve_unmapped(&[(new_addr, new_len), (old_addr, old_len)])
+        .reserve_retired(&[(new_addr, new_len), (old_addr, old_len)])
         .map_err(fail)?;
 
     let result = publish();
@@ -1626,7 +1688,7 @@ pub(crate) fn publish_current_owner_resize<T>(
                 .ok_or(AddressSpaceError::AllocationFailed)?,
         )
         .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    owners.reserve_unmapped(&[(base, old_len)])?;
+    owners.reserve_retired(&[(base, old_len)])?;
     let result = publish();
     if result.is_ok() {
         commit_prepared_punch_locked(&mut owners, base, old_len, suffixes);
@@ -4455,17 +4517,13 @@ fn register(
 pub(crate) fn unmap_current(base: u64) {
     if let Some(address_space_id) = current_address_space_id() {
         if let Some(owners) = existing_mapping_owners(address_space_id) {
-            let retired: Vec<MappingOwner> = {
+            let retired = {
                 let mut owners = owners.lock_mut();
-                let is_there = |mapping: &MappingOwner| mapping.base == base;
-                let (retired, kept) = core::mem::take(&mut *owners)
-                    .into_iter()
-                    .partition(is_there);
-                *owners = kept;
-                retired
+                let index = owners.iter().position(|mapping| mapping.base == base);
+                index.map(|index| owners.remove(index))
             };
-            let retired_len = retired.first().map_or(0, |mapping| mapping.len);
-            // Without the lock: see `close_unmapped`.
+            let retired_len = retired.as_ref().map_or(0, |mapping| mapping.len);
+            // Without the lock: see `release_retired`.
             drop(retired);
             if retired_len != 0 {
                 scrub_advice_range(address_space_id, base, retired_len);
@@ -4482,7 +4540,7 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
         return;
     };
     punch_locked(&mut owner_bucket.lock_mut(), base, len);
-    owner_bucket.close_unmapped();
+    release_retired(address_space_id);
 }
 
 /// Fallibly clone every file-owner slice intersecting the remap source. The
@@ -4831,7 +4889,7 @@ fn prepare_punch_locked(
                 .ok_or(AddressSpaceError::AllocationFailed)?,
         )
         .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    owners.reserve_unmapped(&[(base, len)])?;
+    owners.reserve_retired(&[(base, len)])?;
     Ok(suffixes)
 }
 
@@ -4839,7 +4897,7 @@ fn prepare_punch_locked(
 /// allocation infallible. Rows stay sorted by `base` for [`find_owner`]:
 /// a surviving row keeps its place, a split row's suffix is inserted in
 /// order, and a fully covered row is removed in place (not swapped with
-/// the last row) and set aside for [`close_unmapped`].
+/// the last row) and set aside for [`release_retired`].
 fn commit_prepared_punch_locked(
     owners: &mut MappingOwnerGuard<'_>,
     base: u64,
@@ -4850,7 +4908,7 @@ fn commit_prepared_punch_locked(
         .checked_add(len)
         .expect("prepared owner punch range changed");
     owners.view.invalidate();
-    let (owners, unmapped) = owners.rows.split();
+    let (owners, mut retired) = owners.rows.split();
     let mut total = owners.len();
     let mut index = 0usize;
     let mut suffixes = suffixes.into_iter();
@@ -4893,7 +4951,7 @@ fn commit_prepared_punch_locked(
             }
             index += 1;
         } else {
-            set_aside(unmapped, owners.remove(index));
+            retired.push(owners.remove(index));
         }
     }
     assert!(suffixes.next().is_none(), "unused prepared owner suffix");
@@ -4903,17 +4961,17 @@ fn commit_prepared_punch_locked(
 /// row into a prefix and a suffix. Rebuilds in order — survivors keep
 /// their relative order and a split row's suffix follows its prefix —
 /// so the base-sorted order [`find_owner`] relies on is preserved. A row
-/// that is covered whole is set aside for [`close_unmapped`].
+/// that is covered whole is set aside for [`release_retired`].
 fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
     let Some(end) = base.checked_add(len) else {
         return;
     };
     owners.view.invalidate();
-    let (owners, unmapped) = owners.rows.split();
+    let (owners, mut retired) = owners.rows.split();
     let old = core::mem::take(owners);
     for mut mapping in old {
         let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
-            set_aside(unmapped, mapping);
+            retired.push(mapping);
             continue;
         };
         if mapping_end <= base || mapping.base >= end {
@@ -4973,7 +5031,7 @@ fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
             }
             owners.push(mapping);
         } else {
-            set_aside(unmapped, mapping);
+            retired.push(mapping);
         }
     }
 }
@@ -4989,7 +5047,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     let parent_bucket = existing_mapping_owners(parent_id);
     let has_files = (parent_bucket.as_ref())
         .is_some_and(|parent_bucket| parent_bucket.has_files.load(Ordering::Acquire));
-    let inherited: Vec<_> = match parent_bucket {
+    let inherited: Vec<MappingOwner> = match parent_bucket {
         None => Vec::new(),
         Some(parent_bucket) => parent_bucket
             .lock()
@@ -5023,10 +5081,15 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             })
             .collect(),
     };
+    // Most of what a driver takes back is VM_DONTCOPY and not here.
+    let has_lifetimes = inherited.iter().any(|mapping| mapping.lifetime.is_some());
     let child_bucket = mapping_owners(child_id);
     child_bucket.lock().extend(inherited);
     if has_files {
         child_bucket.has_files.store(true, Ordering::Release);
+    }
+    if has_lifetimes {
+        child_bucket.has_lifetimes.store(true, Ordering::Release);
     }
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
@@ -5315,7 +5378,7 @@ pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce
 /// unmap of a perf ring is `perf_mmap_close`). The caller holds
 /// [`with_unsplittable_lock`] from before that unmap, so every such row in
 /// the range is one the unmap removed: none can be published or moved there
-/// meanwhile. [`close_unmapped`] closes them, once that lock is let go.
+/// meanwhile. [`release_retired`] closes them, once that lock is let go.
 pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
@@ -5328,11 +5391,12 @@ pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end:
         if !owners.iter().any(inside) {
             return;
         }
-        let (owners, unmapped) = owners.rows.split();
-        let (retired, kept) = core::mem::take(owners).into_iter().partition(inside);
+        let (owners, mut retired) = owners.rows.split();
+        let (unmapped, kept): (Vec<_>, Vec<_>) =
+            core::mem::take(owners).into_iter().partition(inside);
         *owners = kept;
-        for row in retired {
-            set_aside(unmapped, row);
+        for row in unmapped {
+            retired.push(row);
         }
     }
     scrub_advice_range(address_space_id, start, end - start);
@@ -5421,7 +5485,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     let (ranges, files) = {
         let owners = owner_bucket.lock();
         let mut ranges: Vec<(Arc<dyn FileOps>, u64, u64)> = Vec::new();
-        let mut files: Vec<Arc<dyn FileOps>> = Vec::new();
+        let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
         for mapping in owners
             .iter()
             .filter(|mapping| mapping.base < end && base < mapping.base.saturating_add(mapping.len))
@@ -5435,8 +5499,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
             }
-            if !mapping.private_copy && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
-                files.push(Arc::clone(&mapping.ops));
+            if !mapping.private_copy
+                && !files
+                    .iter()
+                    .any(|(file, _)| Arc::ptr_eq(file, &mapping.ops))
+            {
+                files.push((Arc::clone(&mapping.ops), mapping.provenance.clone()));
             }
         }
         (ranges, files)
@@ -5447,12 +5515,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     // Direct page-cache mappings have no fallback frames to copy. Their
     // filesystem marks faulted folios dirty, so msync completes by driving
     // that inode's ordinary writeback path after all fallback copies.
-    for ops in files {
+    for (ops, provenance) in files {
         // A fatal signal ends the wait for the commit, which finishes
         // without the dying caller (`killable_wait::fsync`). `msync` reports
         // -EINTR for a flush a fatal signal cut short, here or between the
         // batches above.
-        match crate::killable_wait::fsync(&ops, false) {
+        match crate::killable_wait::fsync(&ops, provenance.map(|held| held as _), false) {
             Ok(Some(Ok(()))) => {}
             Ok(Some(Err(error))) => return Err(error),
             Ok(None) => return Err(FsError::Io(narf_block::BlockError::IOError)),
@@ -5549,7 +5617,7 @@ pub fn truncate_file_mappings(
             })
         });
         // The zap may have had to unmap a range whole.
-        close_unmapped(id);
+        release_retired(id);
         result.map_err(|_| narf_filesystem::FsError::OutOfMemory)?;
     }
     // The file shrank: recorded batches against it are stale in every
@@ -5904,6 +5972,46 @@ mod tests {
 
     kernel_test_in!("userspace/perf", smoke_mapped_file_owner_lifecycle);
 
+    /// What an unmap takes off is closed once the operation holds no lock any
+    /// more, and before it returns: `CloseRetired` is declared ahead of the
+    /// guards.
+    fn smoke_mapped_file_unmap_closes_after_its_locks() -> TestResult {
+        const SPACE: u64 = u64::MAX - 21;
+        drop_address_space(SPACE);
+        LIFETIME_DROPS.store(0, Ordering::Relaxed);
+        register(
+            SPACE,
+            0x1000,
+            0x3000,
+            0,
+            Arc::new(TestOwner),
+            Some(Arc::new(TestLifetime) as Arc<dyn MmapLifetime>),
+            None,
+        );
+        let under_locks = {
+            let _closing = CloseRetired(SPACE);
+            if publish_current_punch(SPACE, 0x1000, 0x3000, || Ok(())).is_err() {
+                return TestResult::Fail("the punch failed");
+            }
+            LIFETIME_DROPS.load(Ordering::Relaxed)
+        };
+        let after = LIFETIME_DROPS.load(Ordering::Relaxed);
+        let rows = owner_count(SPACE);
+        drop_address_space(SPACE);
+        if under_locks != 0 {
+            return TestResult::Fail("an unmap closed a mapping under its locks");
+        }
+        if after != 1 || rows != 0 {
+            return TestResult::Fail("an unmap returned before it closed the mapping");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!(
+        "userspace/perf",
+        smoke_mapped_file_unmap_closes_after_its_locks
+    );
+
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
     static CLOSED_UNDER_LOCK: AtomicUsize = AtomicUsize::new(0);
 
@@ -5942,7 +6050,7 @@ mod tests {
     }
 
     /// A mapping that is replaced or unmapped keeps its file until
-    /// [`close_unmapped`], which lets go of it with the rows unlocked.
+    /// [`release_retired`], which lets go of it with the rows unlocked.
     fn smoke_mapped_file_is_closed_without_the_locks() -> TestResult {
         const BASE: u64 = 0x1000;
         const LEN: u64 = 0x3000;
@@ -5971,7 +6079,7 @@ mod tests {
             if closed() != done {
                 return TestResult::Fail("the unmap closed the file under its locks");
             }
-            close_unmapped(WITNESSED);
+            release_retired(WITNESSED);
             if closed() != done + 1 {
                 return TestResult::Fail("the file of an unmapped mapping was not closed");
             }
@@ -5980,7 +6088,7 @@ mod tests {
         // A part that stays mapped keeps the file.
         map();
         let is_punched = publish_current_punch(WITNESSED, BASE, 0x1000, || Ok(())).is_ok();
-        close_unmapped(WITNESSED);
+        release_retired(WITNESSED);
         if !is_punched || owner_count(WITNESSED) != 1 || closed() != 3 {
             return TestResult::Fail("a partial unmap closed the file");
         }

@@ -50,6 +50,11 @@ other registered block device `narf.disks=` lets it use:
   devid with its device UUID. The named device's chunk tree is read first, then
   that of a member it lists at a newer generation (the named device missed a
   commit), and so on. Only members choose the superblock generation to mount.
+- When the named device is internal, an external one (`BlockTopology::external`
+  or `removable`: USB, an SD card) never brings a newer commit: listed, it is a
+  member at the commit of the member whose chunk tree was read last or behind
+  it, and otherwise left out. Linux takes the newest superblock from any disk.
+  To mount the commit that only an external disk has, name that disk.
 - A device that is not listed, that differs in sector size, node size or
   checksum type, or that duplicates a member is left out with a console line;
   it neither replaces a member nor fails the mount. Of two devices with one

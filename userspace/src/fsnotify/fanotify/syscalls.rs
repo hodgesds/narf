@@ -260,7 +260,7 @@ fn find(request: &Request) -> Result<Target, i64> {
         let follow = request.flags & DONT_FOLLOW == 0;
         #[cfg(feature = "container")]
         if follow && request.flags & TYPE_BITS == MNTNS {
-            let namespace = handlers::namespace_at(task, i64::from(request.dirfd), &path);
+            let namespace = handlers::namespace_at(task, i64::from(request.dirfd), &path)?;
             if let Some(file) = namespace {
                 if only_dir {
                     return Err(ENOTDIR);

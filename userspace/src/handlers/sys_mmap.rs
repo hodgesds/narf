@@ -288,7 +288,10 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
-    let quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
+    // What the mapping replaces, and itself if it fails at the end, is closed with
+    // none of these locks held.
+    let _closing = crate::mapped_file::CloseRetired(id);
+    let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {
         as_ref.with_vma_transaction(|| {
@@ -323,9 +326,6 @@ fn publish_in_transaction<T>(
         }
     }
     drop(held);
-    drop(quiesced);
-    // What it replaced, or itself if it failed at the end.
-    crate::mapped_file::close_unmapped(id);
     published
 }
 
@@ -810,10 +810,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // the shared-page cache and `truncate_file_mappings`' identity match
     // all name the one file this mapping will ever fault from. Files
     // that are not switchable wrappers return their own reference.
+    let opened_ops = file.as_ref().map(|(ops, _)| Arc::clone(ops));
     let file = file.map(|(ops, status_flags)| {
         let pinned = ops.mmap_pinned_file(Arc::clone(&ops));
         (pinned, status_flags)
     });
+    let opened = opened_ops.as_ref().zip(description.as_deref());
+    // Every `->mmap` of a file in the page cache ends in `file_accessed`.
+    let accessed = || {
+        if let Some((ops, description)) = opened {
+            description.accessed(&**ops);
+        }
+    };
 
     // `fs/proc/task_mmu.c::show_map_vma` prints, for every VMA with a
     // `vm_file`, the inode's `i_sb->s_dev` and `i_ino` and the file's path.
@@ -1201,7 +1209,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
+                crate::perf_event::on_mmap(
+                    current_task_id(),
+                    opened,
+                    base,
+                    len,
+                    offset,
+                    prot,
+                    flags,
+                );
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
             }
@@ -1380,7 +1396,16 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
+                accessed();
+                crate::perf_event::on_mmap(
+                    current_task_id(),
+                    opened,
+                    base,
+                    len,
+                    offset,
+                    prot,
+                    flags,
+                );
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
             }
@@ -1410,6 +1435,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // the mapping: a clean page is mapped read-only and its
                 // first store is reported.
                 crate::mapped_file::track_shared_writes();
+                let writable = if perms.may(RegionPerms::WRITE) {
+                    match ops.mmap_map_writable() {
+                        Ok(writable) => writable,
+                        Err(error) => {
+                            ctx.set_return(errno_ret(copy_fs_errno(error)));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
@@ -1441,7 +1477,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     len,
                                     file_offset: offset,
                                     ops: Arc::clone(ops),
-                                    lifetime: None,
+                                    lifetime: writable.clone(),
                                     writeback_phys: None,
                                     futex_identity,
                                     private_copy: false,
@@ -1491,7 +1527,16 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // still reach them.
                 // Registration was committed atomically with VMA publication
                 // by `publish_current_mapping` above.
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
+                accessed();
+                crate::perf_event::on_mmap(
+                    current_task_id(),
+                    opened,
+                    base,
+                    len,
+                    offset,
+                    prot,
+                    flags,
+                );
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
             }
@@ -2044,9 +2089,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // page-aligned range remains registered.
         let _ = unsafe { as_ref.materialize_range(VirtAddr::new(base), len) };
     }
+    accessed();
     crate::perf_event::on_mmap(
         current_task_id(),
-        if anonymous { -1 } else { fd },
+        opened,
         base,
         len,
         if anonymous { 0 } else { offset },

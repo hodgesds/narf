@@ -263,6 +263,14 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
         u64::from(self.inode.inode_number)
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.inode.inode_ref.encode(),
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }

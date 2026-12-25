@@ -311,8 +311,9 @@ fn try_remap_user_umem(
     let futex_identity = owner
         .as_ref()
         .map(|ops| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
-    let quiesced = as_ref.quiesce_swap();
-    let is_mapped = as_ref
+    let _closing = crate::mapped_file::CloseRetired(as_ref.identity());
+    let _quiesced = as_ref.quiesce_swap();
+    as_ref
         .with_vma_transaction(|| {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 if let Some(ops) = owner {
@@ -381,11 +382,7 @@ fn try_remap_user_umem(
                 }
             })
         })
-        .is_ok();
-    drop(quiesced);
-    // What it replaced, with no lock held.
-    crate::mapped_file::close_unmapped(as_ref.identity());
-    is_mapped
+        .is_ok()
 }
 
 /// Apply any of `XDP_RX_RING` / `XDP_TX_RING` / `XDP_UMEM_FILL_RING`
