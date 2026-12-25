@@ -176,6 +176,7 @@ impl AddressSpace {
             region.len = cut - base;
             let tail = HugeRegion {
                 base: VirtAddr::new(cut),
+                index: region.index.wrapping_add((cut - base) / region.size.bytes()),
                 len: end - cut,
                 perms: region.perms,
                 size: region.size,
