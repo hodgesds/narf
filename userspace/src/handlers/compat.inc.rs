@@ -14909,12 +14909,13 @@ pub(crate) struct FutexKey {
     /// on a private mapping), or one of the object kinds below.
     namespace: u64,
     /// Object identity for the object kinds (`[st_dev, st_ino]` for an
-    /// inode key, `[0, backing identity]` for an inode-less file object);
-    /// zero for the mm-scoped kinds.
+    /// inode key, `[0, backing identity]` for an inode-less file object or a
+    /// System V segment); zero for the mm-scoped kinds.
     object: [u64; 2],
     /// The address inside the object: the user virtual address for the
-    /// mm-scoped kinds, the absolute file offset for a file key, the
-    /// physical address of the word for an anonymous shared key.
+    /// mm-scoped kinds, the absolute file offset for a file key, the byte of
+    /// the segment for a System V one, the physical address of the word for a
+    /// shared mapping without an owner row.
     uaddr: u64,
     /// `key->both.node`. `FUTEX_NO_NODE` (-1) for every futex that did not
     /// ask for NUMA/MPOL hashing, which is all of the classic `futex(2)`
@@ -15106,16 +15107,21 @@ const FUTEX_NS_KIND_MASK: u64 = 7;
 /// private op and a shared op on the same word are DIFFERENT futexes
 /// (`futex_match` compares `offset` too).
 const FUTEX_NS_MMSHARED: u64 = 1;
-/// Anonymous shared memory (`MAP_SHARED|MAP_ANONYMOUS`, System V shm): the
-/// key is the physical address of the word. Linux keys these by their shmem
-/// inode + page index; NARF's anonymous shared backing has no inode, but its
-/// frames are pinned to the object for the object's life — SHARED frames are
-/// never migrated or swapped (`AddressSpace::page_backing`) — so the frame
-/// identifies the object page exactly, across fork and across processes.
+/// A shared mapping without an owner row (narf's own `shmem_map`, a device
+/// ring): the key is the physical address of the word. The frames of such a
+/// mapping are pinned to its object for the object's life — they are never
+/// migrated or swapped (`AddressSpace::page_backing`) — so the frame identifies
+/// the object page exactly, across fork and across processes. Linux has no such
+/// mapping. `MAP_SHARED | MAP_ANONYMOUS` memory has an owner row and is keyed
+/// like a file.
 const FUTEX_NS_SHARED_PHYS: u64 = 2;
 /// A file-backed `MAP_SHARED` mapping (memfd, tmpfs, device, page cache):
 /// `FUT_OFF_INODE`, keyed `[st_dev, st_ino]` + absolute file offset.
 const FUTEX_NS_SHARED_INODE: u64 = 3;
+/// System V shared memory: `FUT_OFF_INODE` of the segment's shmem inode, here
+/// the handle of its backing, + the offset in the segment. Its frames may move
+/// (`move_pages`), the segment stays the same object.
+const FUTEX_NS_SHARED_SYSV: u64 = 4;
 /// A file object that reports no inode number: keyed by its mmap backing
 /// identity + file offset instead.
 const FUTEX_NS_SHARED_FILEOBJ: u64 = 5;
@@ -15202,10 +15208,12 @@ fn futex_park_key_parts(uc: &crate::user_task::UserTaskCtx, uaddr: u64) -> (Fute
 ///   * PRIVATE mapping (anonymous, heap, stack, `MAP_PRIVATE` file):
 ///     `(mm, address)` + `FUT_OFF_MMSHARED` — per process, never shared
 ///     with another mm that happens to use the same address.
-///   * `MAP_SHARED` file (memfd, tmpfs, device): `(inode, file offset)`, so
+///   * `MAP_SHARED` file (memfd, tmpfs, device) or anonymous memory:
+///     `(inode, file offset)`, or the object where it has no inode, so
 ///     every mapping of the object, at any address, in any process, is one
 ///     futex.
-///   * anonymous `MAP_SHARED` / SysV shm: the physical word (see
+///   * System V shared memory: `(segment, offset)`, for every attachment of it.
+///   * a shared mapping without an owner row: the physical word (see
 ///     [`FUTEX_NS_SHARED_PHYS`]).
 ///
 /// Linux runs `get_user_pages_fast` here, which faults the page in and fails
@@ -15250,6 +15258,18 @@ pub(crate) fn futex_shared_key_in(
                 && crate::mapped_file::gup_refused_at(space.identity(), uaddr))
         {
             return Err(EFAULT);
+        }
+        let sysv = perms.contains(narf_memory::RegionPerms::SYSV_SHM);
+        if let Some((handle, offset)) = sysv
+            .then(|| shm_object_at(shm_as_key(space), uaddr))
+            .flatten()
+        {
+            return Ok(FutexKey {
+                namespace: FUTEX_NS_SHARED_SYSV,
+                object: [0, handle],
+                uaddr: offset,
+                node: handler_sys_futex_wait::FUTEX_NO_NODE,
+            });
         }
         if let Some(key) = crate::mapped_file::shared_futex_key_at(space.identity(), uaddr) {
             let (namespace, object) = match key.identity {
