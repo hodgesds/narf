@@ -2500,9 +2500,13 @@ it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
 clears setuid and setgid on non-directories; a setgid bit without group execute
 stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
 (`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
-whatever is there; a regular file that it makes is born with its owner and mode,
-as one of `open(2)` is, and what the filesystem refuses it with is its errno
-(`EDQUOT`, `ENOSPC`, `EROFS`). Successful disk-backed metadata calls return
+whatever is there; what it makes is born with its owner and mode, as a file of
+`open(2)` and a directory of `mkdir(2)` are, and what the filesystem refuses it
+with is its errno (`EDQUOT`, `ENOSPC`, `EROFS`; `EPERM` for a kind of node that
+it does not have). `S_IFSOCK` makes a socket inode. An access ACL that follows
+from the parent's default ACL is stored before the call returns, and until then
+the inode is its owner's alone; if it cannot be stored, the inode goes again and
+the call fails. Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the

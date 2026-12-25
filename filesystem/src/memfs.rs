@@ -40,8 +40,9 @@ use crate::posix_acl::{
 };
 use crate::{
     CacheStat, DirEntry, DirOps, FileAttr, FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture,
-    FsInstance, FsStat, InodeAttrs, Mode, QuotaKind, Stat, WallNs, IIF_BGRACE, IIF_FLAGS,
-    IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME, QIF_SPACE,
+    FsInstance, FsStat, InodeAttrs, Mode, NewDirAttrs, QuotaKind, Stat, WallNs, IIF_BGRACE,
+    IIF_FLAGS, IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME,
+    QIF_SPACE,
 };
 
 const PAGE_SIZE: u64 = 4096;
@@ -1644,6 +1645,21 @@ fn memfs_set_acl(
     Ok(())
 }
 
+/// `posix_acl_chmod` for an inode whose access ACL is in `xattrs`.
+fn memfs_acl_chmod(xattrs: &Xattrs, perms: u16) -> Result<(), FsError> {
+    if let Some(raw) = xattrs.raw_get(XATTR_NAME_POSIX_ACL_ACCESS) {
+        // The stored blob is always a canonical `to_xattr()` of an ACL that
+        // already passed `valid()` in `memfs_set_acl`, so the decode cannot
+        // fail; the non-matching arm is unreachable rather than a silent skip
+        // of a corrupt ACL.
+        if let Ok(Some(mut acl)) = PosixAcl::from_xattr(&raw) {
+            acl.chmod_masq(perms)?;
+            xattrs.raw_insert(XATTR_NAME_POSIX_ACL_ACCESS, acl.to_xattr());
+        }
+    }
+    Ok(())
+}
+
 /// Default permission bits for a freshly minted `MemFile`: 0o666
 /// (rw-rw-rw-), owned by root (0, 0). This preserves the historical
 /// "root-can-do-anything, everyone has rw" behaviour so DAC enforcement
@@ -2668,17 +2684,7 @@ impl FileOps for MemFile {
             // the old rights — and since the mode's group triplet IS the
             // ACL_MASK, dropping it makes `chmod g-w` a no-op for every
             // maskable entry.
-            if let Some(raw) = self.xattrs.raw_get(XATTR_NAME_POSIX_ACL_ACCESS) {
-                // The stored blob is always a canonical `to_xattr()` of an
-                // ACL that already passed `valid()` in `set_acl`, so the
-                // decode cannot fail; the non-matching arm is unreachable
-                // rather than a silent skip of a corrupt ACL.
-                if let Ok(Some(mut acl)) = PosixAcl::from_xattr(&raw) {
-                    acl.chmod_masq(perms)?;
-                    self.xattrs
-                        .raw_insert(XATTR_NAME_POSIX_ACL_ACCESS, acl.to_xattr());
-                }
-            }
+            memfs_acl_chmod(&self.xattrs, perms)?;
             self.perms.store(perms as u32, Ordering::Relaxed);
             // chmod is a ctime-only change: making a file executable must
             // not make `make` think it was rebuilt.
@@ -3204,7 +3210,9 @@ impl FileOps for MemSpecial {
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            memfs_acl_chmod(&self.xattrs, perms & 0o7777)?;
             self.perms.store((perms & 0o7777) as u32, Ordering::Relaxed);
+            self.times.touch_ctime();
             Ok(())
         })
     }
@@ -3237,6 +3245,12 @@ impl FileOps for MemSpecial {
     // labels device nodes this way) but not `user.*`.
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // `shmem_special_inode_operations` has `.set_acl = simple_set_acl`.
+            if let Some(ty) = AclType::from_xattr_name(name) {
+                memfs_set_acl(&self.xattrs, &self.perms, self.owners(), false, ty, value)?;
+                self.times.touch_ctime();
+                return Ok(());
+            }
             self.xattrs
                 .set(&self._inode_lease, name, value, flags, false)
         })
@@ -3251,7 +3265,15 @@ impl FileOps for MemSpecial {
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.xattrs.remove(&self._inode_lease, name, false) })
+        Box::pin(async move {
+            // `set_posix_acl` with no ACL: there need not have been one.
+            if AclType::from_xattr_name(name).is_some() {
+                self.xattrs.raw_remove(name);
+                self.times.touch_ctime();
+                return Ok(());
+            }
+            self.xattrs.remove(&self._inode_lease, name, false)
+        })
     }
 }
 
@@ -3292,11 +3314,19 @@ impl FileOps for MemFifo {
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        self.node.set_owners(uid, gid)
+        Box::pin(async move {
+            // As for a device node: only its inode counts for its owner.
+            self._inode_lease.rechown(uid, gid, 0)?;
+            self.node.set_owners(uid, gid).await
+        })
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.node.set_perms(perms)
+        Box::pin(async move {
+            memfs_acl_chmod(&self.xattrs, perms & 0o7777)?;
+            self.times.touch_ctime();
+            self.node.set_perms(perms).await
+        })
     }
 
     fn is_stream(&self) -> bool {
@@ -3327,10 +3357,23 @@ impl FileOps for MemFifo {
     }
 
     // A FIFO is one of `shmem_special_inode_operations`' inodes, so it holds
-    // extended attributes — `trusted.*`/`security.*` only, since
+    // extended attributes — ACLs, `trusted.*`/`security.*` only, since
     // `xattr_permission` confines `user.*` to regular files and directories.
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // `shmem_special_inode_operations` has `.set_acl = simple_set_acl`.
+            if let Some(ty) = AclType::from_xattr_name(name) {
+                memfs_set_acl(
+                    &self.xattrs,
+                    self.node.mode_bits(),
+                    self.owners(),
+                    false,
+                    ty,
+                    value,
+                )?;
+                self.times.touch_ctime();
+                return Ok(());
+            }
             self.xattrs
                 .set(&self._inode_lease, name, value, flags, false)
         })
@@ -3345,7 +3388,15 @@ impl FileOps for MemFifo {
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.xattrs.remove(&self._inode_lease, name, false) })
+        Box::pin(async move {
+            // `set_posix_acl` with no ACL: there need not have been one.
+            if AclType::from_xattr_name(name).is_some() {
+                self.xattrs.raw_remove(name);
+                self.times.touch_ctime();
+                return Ok(());
+            }
+            self.xattrs.remove(&self._inode_lease, name, false)
+        })
     }
 }
 
@@ -4059,6 +4110,8 @@ impl DirOps for MemDir {
             )?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            drop(g);
+            self.touch_dir_mtime();
             Ok(f as Arc<dyn FileOps>)
         })
     }
@@ -4089,23 +4142,33 @@ impl DirOps for MemDir {
             let f = Arc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
             g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            drop(g);
+            self.touch_dir_mtime();
             Ok(f as Arc<dyn FileOps>)
         })
     }
 
-    /// Materialise a special node. Only `FileType::Fifo` is honoured on
-    /// tmpfs — `mkfifo`/`mknod(S_IFIFO)` on `/run`, `/tmp`, `/etc`. The FIFO
-    /// node owns a fresh shared pipe buffer; every later `open()` of this
-    /// path resolves to the same node (`lookup` above), so all openers
-    /// rendezvous on that one buffer. Device / block nodes aren't backed by
-    /// tmpfs (return `Unsupported` so the syscall layer falls back to a
-    /// plain file, matching the pre-FIFO behaviour); the `rdev` argument is
-    /// unused for a FIFO.
+    /// `shmem_mknod`: a FIFO, or a device node that keeps `rdev`. A FIFO node
+    /// owns a fresh shared pipe buffer; every later `open()` of this path
+    /// resolves to the same node (`lookup` above), so all openers rendezvous
+    /// on that one buffer.
     fn mknod<'a>(
         &'a self,
         name: &'a str,
         file_type: FileType,
         rdev: u64,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             if !matches!(
@@ -4121,8 +4184,13 @@ impl DirOps for MemDir {
             }
             if file_type == FileType::Fifo {
                 let fifo = Arc::new(MemFifo {
-                    node: Arc::new(crate::fifo::FifoNode::new(alloc_ino(), DEFAULT_PERMS)),
-                    _inode_lease: self.superblock.reserve_inode(0, 0)?,
+                    node: Arc::new(crate::fifo::FifoNode::new_owned(
+                        alloc_ino(),
+                        perms,
+                        uid,
+                        gid,
+                    )),
+                    _inode_lease: self.superblock.reserve_inode(uid, gid)?,
                     times: Times::now(),
                     iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
@@ -4136,10 +4204,10 @@ impl DirOps for MemDir {
                     ino: alloc_ino(),
                     file_type,
                     rdev,
-                    _inode_lease: self.superblock.reserve_inode(0, 0)?,
-                    perms: AtomicU32::new(DEFAULT_PERMS as u32),
-                    uid: AtomicU32::new(0),
-                    gid: AtomicU32::new(0),
+                    _inode_lease: self.superblock.reserve_inode(uid, gid)?,
+                    perms: AtomicU32::new(u32::from(perms & 0o7777)),
+                    uid: AtomicU32::new(uid),
+                    gid: AtomicU32::new(gid),
                     times: Times::now(),
                     iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
@@ -4153,6 +4221,19 @@ impl DirOps for MemDir {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let attrs = NewDirAttrs {
+            perms: 0o755,
+            uid: self.uid.load(Ordering::Relaxed),
+            gid: self.gid.load(Ordering::Relaxed),
+        };
+        self.mkdir_with_attrs(name, attrs)
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        NewDirAttrs { perms, uid, gid }: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
@@ -4162,11 +4243,11 @@ impl DirOps for MemDir {
             let d = Arc::new(MemDir {
                 ino: alloc_ino(),
                 superblock: Arc::clone(&self.superblock),
-                _inode_lease: self.superblock.reserve_inode(0, 0)?,
+                _inode_lease: self.superblock.reserve_inode(uid, gid)?,
                 entries: IrqSafeSpinLock::new(DirMap::new()),
-                perms: AtomicU32::new(0o755),
-                uid: AtomicU32::new(self.uid.load(Ordering::Relaxed)),
-                gid: AtomicU32::new(self.gid.load(Ordering::Relaxed)),
+                perms: AtomicU32::new(u32::from(perms & 0o7777)),
+                uid: AtomicU32::new(uid),
+                gid: AtomicU32::new(gid),
                 times: Times::now(),
                 iflags: AtomicU32::new(self.inherited_flags()),
                 has_access_acl: core::sync::atomic::AtomicBool::new(false),
@@ -4252,6 +4333,16 @@ impl DirOps for MemDir {
     fn set_dir_owners(&self, uid: u32, gid: u32) {
         self.uid.store(uid, Ordering::Relaxed);
         self.gid.store(gid, Ordering::Relaxed);
+    }
+
+    /// `shmem_setattr` -> `dquot_transfer`: a directory counts against the
+    /// quota of its owner, as any inode does.
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self._inode_lease.rechown(uid, gid, 0)?;
+            self.set_dir_owners(uid, gid);
+            Ok(())
+        })
     }
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {

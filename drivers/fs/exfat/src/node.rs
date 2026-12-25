@@ -2047,6 +2047,15 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         self.create(name)
     }
 
+    /// `exfat_mkdir`: as a file, with the owner and mode of the mount.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        _attrs: narf_filesystem::NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.mkdir(name)
+    }
+
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;

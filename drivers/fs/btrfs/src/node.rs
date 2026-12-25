@@ -60,7 +60,7 @@ pub(crate) const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
 /// Attach the new subvolume's level-0 qgroup to inherited parent qgroups.
 pub(crate) const BTRFS_SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
 
-/// The root directory of a new subvolume where no caller is known.
+/// A new directory, the root of a subvolume too, where no caller is known.
 pub(crate) const SUBVOL_ROOT_ATTRS: NewDirAttrs = NewDirAttrs {
     perms: 0o755,
     uid: 0,
@@ -2045,6 +2045,14 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.mkdir_with_attrs(name, SUBVOL_ROOT_ATTRS)
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.write_volume()?;
@@ -2053,7 +2061,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 async {
-                    let (ino, inode) = crate::write::mkdir_dir(&vol, self.ino, name).await?;
+                    let (ino, inode) = crate::write::mkdir_dir(&vol, self.ino, name, attrs).await?;
                     Ok(self.child_node(ino, inode) as Arc<dyn DirOps>)
                 }
                 .await
@@ -2284,16 +2292,30 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         file_type: FileType,
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    /// `btrfs_mknod`.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             // Map the VFS file type to the mode's `S_IF*` bits and the on-disk
-            // `BTRFS_FT_*` directory-entry type. Default permission bits are 0644
-            // (udev sets the final mode afterwards).
-            let (mode, ft) = match file_type {
-                FileType::Special => (0o020644, format::FT_CHRDEV), // S_IFCHR
-                FileType::Block => (0o060644, format::FT_BLKDEV),   // S_IFBLK
-                FileType::Fifo => (0o010644, format::FT_FIFO),      // S_IFIFO
+            // `BTRFS_FT_*` directory-entry type.
+            let (ifmt, ft) = match file_type {
+                FileType::Special => (0o020000, format::FT_CHRDEV), // S_IFCHR
+                FileType::Block => (0o060000, format::FT_BLKDEV),   // S_IFBLK
+                FileType::Fifo => (0o010000, format::FT_FIFO),      // S_IFIFO
+                FileType::Socket => (0o140000, format::FT_SOCK),    // S_IFSOCK
                 _ => return Err(FsError::Unsupported),
             };
+            let mode = ifmt | u32::from(perms & 0o7777);
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             // `rdev` arrives as the packed userspace `dev_t`; btrfs stores the raw
             // kernel `dev_t`. FIFOs carry no device number.
@@ -2308,8 +2330,10 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 async {
+                    let owner = (uid, gid);
                     let (ino, inode) =
-                        crate::write::mknod_node(&vol, self.ino, name, mode, ft, kdev).await?;
+                        crate::write::mknod_node(&vol, self.ino, name, mode, ft, kdev, owner)
+                            .await?;
                     Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await
@@ -2318,24 +2342,17 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let vol = self.write_volume()?;
-            // S_IFSOCK | perms; no device number.
-            let mode = 0o140000 | u32::from(perms & 0o7777);
-            namespace_locks!(vol, dir: self, children: []);
-            autogrow!(
-                namespace,
-                vol,
-                async {
-                    let (ino, inode) =
-                        crate::write::mknod_node(&vol, self.ino, name, mode, format::FT_SOCK, 0)
-                            .await?;
-                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
-                }
-                .await
-            )
-        })
+        self.create_socket_with_attrs(name, perms, 0, 0)
+    }
+
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, FileType::Socket, 0, perms, uid, gid)
     }
 
     fn dir_mode(&self) -> u16 {

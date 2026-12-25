@@ -27,7 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, NewDirAttrs};
 
 use super::dir::{check_dir_entry, ftype, splice};
 use super::htree::{self, DxRoot};
@@ -1286,23 +1286,28 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         mode: u16,
     ) -> Result<u32, FsError> {
-        self.dir_create_directory_crypt(parent_inode_no, name, mode, None)
+        let attrs = NewDirAttrs {
+            perms: mode,
+            uid: 0,
+            gid: 0,
+        };
+        self.dir_create_directory_crypt(parent_inode_no, name, attrs, None)
             .await
             .map(|node| node.inode_no)
     }
 
     /// [`Self::dir_create_directory`] for an encrypted directory: `name`
     /// is the on-disk (encrypted) name and `crypt_ctx` the new
-    /// directory's fscrypt context.
+    /// directory's fscrypt context. It is born with `attrs`.
     pub(crate) async fn dir_create_directory_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
-            self.try_dir_create_directory_crypt(parent_inode_no, name, mode, crypt_ctx)
+            self.try_dir_create_directory_crypt(parent_inode_no, name, attrs, crypt_ctx)
         })
         .await
     }
@@ -1311,7 +1316,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &self,
         parent_inode_no: u32,
         name: &[u8],
-        mode: u16,
+        attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
@@ -1330,7 +1335,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         // Allocate the inode + a data block.
         let new_ino = self.alloc_inode().await?;
-        let mut new_inode = Inode::new_directory(mode);
+        let mut new_inode = Inode::new_directory(attrs.perms);
+        new_inode.uid = attrs.uid;
+        new_inode.gid = attrs.gid;
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, &parent, now);
