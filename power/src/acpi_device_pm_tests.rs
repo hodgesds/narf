@@ -763,7 +763,9 @@ impl AcpiFirmware for SlowOff {
     }
     fn execute(&self, path: &str, args: &[Value]) -> Result<bool, ()> {
         if path.ends_with("._OFF") {
-            while self.hold.load(Ordering::Acquire) && narf_scheduler::cooperative_yield() {}
+            while self.hold.load(Ordering::Acquire) && narf_scheduler::cooperative_yield() {
+                core::hint::spin_loop();
+            }
         }
         self.model.execute(path, args)
     }
