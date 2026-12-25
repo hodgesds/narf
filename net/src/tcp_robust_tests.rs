@@ -3634,7 +3634,7 @@ fn txpool_neigh_send(frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()
 /// buffer must go back to its pool. It was dropped, freeing the buffer and
 /// shrinking the queue's pool by one per queued segment for good.
 fn smoke_txpool_unresolved_neighbour_returns_pool_buffer() -> TestResult {
-    let local = [10, 77, 0, 1];
+    let local = [10, 0, 127, 1];
     let peer = reset("txpool-neigh", local);
     let pool = Arc::new(narf_io::pool::DmaPool::new(
         2048,
@@ -3680,7 +3680,7 @@ kernel_test_in!(
 /// recovery. Deadlines are forced due; the state is the state
 /// `handle_ack`'s RACK advance produces.
 fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
-    let local = [10, 79, 0, 1];
+    let local = [10, 0, 129, 1];
     let peer = reset("racktlp", local);
     let id = established(local, 40_200, peer, 80);
     let Some(arc) = lookup_tcb(id) else {
@@ -3730,7 +3730,7 @@ kernel_test_in!("net/tcp/robust", smoke_rack_timer_and_tlp_probe_retransmit);
 /// A tick that finds the loss probe and the RTO due runs the earlier one
 /// only: a probe leaves the RTO for later, and an RTO sends no probe.
 fn smoke_late_tick_runs_probe_or_rto() -> TestResult {
-    let local = [10, 79, 0, 1];
+    let local = [10, 0, 129, 1];
     let peer = reset("tlprto", local);
     let id = established(local, 40_201, peer, 80);
     let Some(arc) = lookup_tcb(id) else {

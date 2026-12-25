@@ -40,6 +40,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
@@ -462,6 +463,8 @@ pub fn register_initcalls() {
     // s2idle resume. Registration only — no AML is evaluated here.
     narf_init::register(Stage::Late, "power-battery-ac-resume", || {
         resume::install_resume_hook();
+        // The random pool's, on the same occasion.
+        resume::install_random_hook();
         InitResult::Ok
     });
     // ACPI battery / thermal-zone / AC adapter discovery. These walk

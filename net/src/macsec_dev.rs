@@ -52,6 +52,7 @@
 //!   initial one and moved (NETDEV_UNREGISTER / NETDEV_REGISTER there).
 use super::*;
 use crate::rx_mode::{note_result, retry_busy};
+use alloc::boxed::Box;
 use core::sync::atomic::AtomicU8;
 
 /// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
@@ -311,17 +312,6 @@ fn view(dev: &MacsecDev) -> SecY {
 
 // ── device creation ─────────────────────────────────────────────────
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// What `macsec_newlink` needs from the rtnl request besides the
 /// `IFLA_MACSEC_*` data.
 pub(crate) struct NewLink<'a> {
@@ -559,17 +549,9 @@ fn newlink_locked(
         macsec_changelink_common(&mut secy, d)?;
     }
 
-    // register_netdevice.
-    if !pattern.contains("%d") {
-        if !dev_valid_name(pattern) {
-            return Err(EINVAL);
-        }
-        if crate::iface::lookup(pattern).is_some() {
-            return Err(EEXIST);
-        }
-    }
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    // register_netdevice.
     let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
     // `dev_net_set(dev, net)` before `register_netdevice`: the real
@@ -663,13 +645,24 @@ fn unregister_locked(dev: &Arc<MacsecDev>) {
 /// a device `iface::unregister` already took out of the registry: the
 /// lower device or this one.
 fn macsec_unlink(dev: &MacsecDev, gone: Option<&crate::iface::NetIfaceSnapshot>) {
-    let find = |ifindex: u32| {
-        gone.filter(|g| g.ifindex == ifindex)
-            .cloned()
-            .or_else(|| crate::iface::lookup_ifindex(ifindex))
-    };
-    if let (Some(real), Some(me)) = (find(dev.real_ifindex), find(dev.ifindex)) {
+    let real = snapshot_of(dev.real_ifindex, gone);
+    let me = snapshot_of(dev.ifindex, gone);
+    if let (Some(real), Some(me)) = (real, me) {
         crate::netdev_adj::netdev_upper_dev_unlink(&real, &me);
+    }
+}
+
+/// Device `ifindex` as it is, or as it was when it is `gone`. On the heap and
+/// out of line: a snapshot is large, and [`macsec_unlink`] is on the kernel's
+/// deepest call path.
+#[inline(never)]
+fn snapshot_of(
+    ifindex: u32,
+    gone: Option<&crate::iface::NetIfaceSnapshot>,
+) -> Option<Box<crate::iface::NetIfaceSnapshot>> {
+    match gone {
+        Some(gone) if gone.ifindex == ifindex => Some(Box::new(gone.clone())),
+        _ => crate::iface::lookup_ifindex(ifindex).map(Box::new),
     }
 }
 
@@ -864,7 +857,10 @@ pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
     common_dellink_locked(dev, None);
 }
 
-/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`].
+/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`]. It and
+/// [`crate::iface::unregister`] lead to each other for a device on top of this
+/// one, so both are out of line and neither calls itself.
+#[inline(never)]
 fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     if dev.dead.swap(true, Ordering::AcqRel) {
         return;

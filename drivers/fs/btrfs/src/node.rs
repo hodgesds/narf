@@ -730,6 +730,13 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             mtime_ns: self.inode().mtime_ns(),
             has_times: true,
             nlink: self.inode().nlink,
+            // LINUX-GAP: they cannot be changed (`btrfs_fileattr_set`).
+            flags: Some(self.inode().fs_flags()),
+            // `btrfs_getattr`.
+            statx_flags: narf_filesystem::FS_APPEND_FL
+                | narf_filesystem::FS_COMPR_FL
+                | narf_filesystem::FS_IMMUTABLE_FL
+                | narf_filesystem::FS_NODUMP_FL,
             ..Default::default()
         }
     }
@@ -1316,6 +1323,10 @@ fn parse_subvol_name(raw: &[u8]) -> Result<String, FsError> {
 }
 
 impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
+    fn inode_flags(&self) -> u32 {
+        self.inode().fs_flags()
+    }
+
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
     /// inode — a FIFO or device node living in this filesystem dispatches
     /// elsewhere on open and stays pollable. See `fs_inode_can_poll`.
@@ -1563,11 +1574,9 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// node of this volume's trees — each bumps before it mutates —
     /// through the write engine when an inode is destroyed (a final
     /// `unlink`, a rename whose destination is destroyed, both bump
-    /// there), or at `create`, which bumps the new inode's key
-    /// because inode numbers are issued max+1 and a freed number is
-    /// reissued. Snapshots and subvolume creation mint a new tree
-    /// (no entries under it: a tree id is given once), and COW
-    /// guarantees a write never
+    /// there), or at `create`, which bumps the new inode's key.
+    /// Inode numbers and tree ids are given once while the
+    /// filesystem is mounted, and COW guarantees a write never
     /// mutates a shared extent in place, so no path changes one
     /// file's bytes under another file's key. Every node of one
     /// inode reports the same value, so a mutation through any one
@@ -1749,6 +1758,10 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
 }
 
 impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
+    fn dir_inode_flags(&self) -> u32 {
+        self.inode().fs_flags()
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1972,6 +1985,18 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `btrfs_create`: the inode item has its owner and mode before a
+    /// directory entry names it.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             // Nested-subvolume directories write through a view of
             // their tree (#3275, `write_volume`).
@@ -1982,7 +2007,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 async {
-                    let (ino, inode) = crate::write::create_file(&vol, self.ino, name).await?;
+                    let (ino, inode) =
+                        crate::write::create_file(&vol, self.ino, name, perms, (uid, gid)).await?;
                     vol.bump_cache_generation(vol.fs_tree_id(), ino);
                     // Pin before releasing the locks: another task may immediately
                     // unlink the new name, but this returned handle must survive.

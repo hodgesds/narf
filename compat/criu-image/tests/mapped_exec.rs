@@ -1,8 +1,9 @@
 //! Host-executed mapped-file execution tests (#4261): the
 //! Linux-ABI backend really opens, identity-verifies, maps,
 //! populates and unwinds in this process. Synthetic plans to
-//! the pinned CRIU subset; a real `criu dump` fixture resume
-//! remains #4157's acceptance, not claimed here.
+//! the pinned CRIU subset; synthetic-fixture resume acceptance
+//! is covered by the production-backend tests, a real
+//! `criu dump` fixture set is a follow-on validation.
 //!
 //! Tests serialise on a mutex: they place temp fds at fixed
 //! planner numbers and map at fixed high addresses, which

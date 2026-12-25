@@ -2030,6 +2030,18 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         })
     }
 
+    /// `exfat_create`: a new file has the owner and mode that the mount gives
+    /// every file.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        _perms: u16,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create(name)
+    }
+
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;

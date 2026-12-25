@@ -299,3 +299,58 @@ kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_thermal_be_tick_disabled_sends_nothing
 );
+
+fn smoke_thermal_be_track_work_queues_scans_and_stops() -> TestResult {
+    // Linux `rtw89_track_work`: queued at core start, skipped
+    // while scanning without consuming the period, cancelled at
+    // stop. Threshold 0xad (110 C); samples above it step the
+    // protect level once per 2 s period.
+    let mut work = TrackWork::new(THERMAL_TH_110C);
+    let mut io = Fake::new([Thermal::Measured(181), Thermal::Measured(170)]);
+    // Not queued yet: no tick, no send, however late the poll.
+    match ready(work.run(&mut io, 60_000, false)) {
+        Ok(None) if io.sent.is_empty() && !work.due(60_000, false) => {}
+        _ => return TestResult::Fail("unqueued track work ticked"),
+    }
+    work.start();
+    work.start();
+    if !work.queued() || !work.due(0, false) || work.due(0, true) {
+        return TestResult::Fail("queued track work due state differs");
+    }
+    // Scanning skips without consuming the cadence: the first
+    // non-scanning poll still ticks immediately.
+    match ready(work.run(&mut io, 0, true)) {
+        Ok(None) if io.sent.is_empty() => {}
+        _ => return TestResult::Fail("scanning track work ticked"),
+    }
+    match ready(work.run(&mut io, 0, false)) {
+        Ok(Some(1)) if io.sent.len() == 1 => {}
+        _ => return TestResult::Fail("first queued track-work tick differs"),
+    }
+    // Inside the 2 s period: no second tick.
+    match ready(work.run(&mut io, 1999, false)) {
+        Ok(None) if io.sent.len() == 1 => {}
+        _ => return TestResult::Fail("track work ticked inside its period"),
+    }
+    match ready(work.run(&mut io, 2000, false)) {
+        Ok(Some(2)) if io.sent.len() == 2 => {}
+        _ => return TestResult::Fail("second track-work period differs"),
+    }
+    // Stop cancels: later polls never tick; state persists.
+    work.stop();
+    match ready(work.run(&mut io, 600_000, false)) {
+        Ok(None) if io.sent.len() == 2 && work.stat().level() == 2 => {}
+        _ => return TestResult::Fail("stopped track work ticked or lost state"),
+    }
+    // Restart queues again and the retained level steps on.
+    work.start();
+    match ready(work.run(&mut io, 600_000, false)) {
+        Ok(Some(3)) if io.sent.len() == 3 => {}
+        _ => return TestResult::Fail("restarted track work did not resume"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89",
+    smoke_thermal_be_track_work_queues_scans_and_stops
+);
