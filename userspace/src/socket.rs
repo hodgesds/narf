@@ -12898,7 +12898,7 @@ impl SocketFile {
                                     }
                                 });
                             if claimed {
-                                self.inet_tcp_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -12939,7 +12939,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet_tcp_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
@@ -14433,7 +14433,7 @@ impl SocketFile {
                                 || narf_net::ipv6::addrs::is_local_in(ns, &dst_ip))
                         {
                             let (src_ip, src_port, claimed) =
-                                match self.inet6_loopback_source(dst_ip) {
+                                match self.inet6_loopback_source(dst_ip, port) {
                                     Ok(source) => source,
                                     Err(e) => return SocketOpResult::Err(e),
                                 };
@@ -14449,7 +14449,7 @@ impl SocketFile {
                                 },
                             );
                             if claimed {
-                                self.inet6_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -14535,7 +14535,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet6_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
