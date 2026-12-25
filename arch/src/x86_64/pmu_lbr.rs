@@ -381,7 +381,8 @@ fn filter(
         let wanted = kind != BR_NONE
             && kinds & kind == kind
             && (kinds & BR_KERNEL != 0 || !is_kernel(entry.from));
-        if !wanted && !(fused_only && offset != 0) {
+        let fused = fused_only && offset != 0;
+        if !wanted && !fused {
             continue;
         }
         if save_type {
