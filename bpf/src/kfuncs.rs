@@ -243,6 +243,18 @@ pub fn is_xdp_intrinsic(id: i32) -> bool {
         || is_xdp_metadata(id)
 }
 
+/// The kfunc id of `bpf_redirect`.
+const REDIRECT_ID: i32 = fnv1a32_nonzero("bpf_redirect") as i32;
+/// The kfunc id of `bpf_redirect_map`.
+const REDIRECT_MAP_ID: i32 = fnv1a32_nonzero("bpf_redirect_map") as i32;
+
+/// Whether `id` acts on the frame of the XDP program that calls it, so that it
+/// means nothing in a program without one.
+#[must_use]
+pub fn is_xdp_only(id: i32) -> bool {
+    is_xdp_intrinsic(id) || id == REDIRECT_ID || id == REDIRECT_MAP_ID
+}
+
 /// The `call` immediate for [`narf_yield`].
 ///
 /// The interpreter intercepts this id rather than calling the shim, because
