@@ -603,6 +603,27 @@ impl TtyPort {
         narf_input::wake_console_hangup(crate::devfs_pty::HUNG_UP_MASK);
     }
 
+    /// `release_tty`: the last file on the tty was closed. What was typed and not
+    /// read goes, and a VT has its termios from boot again for the next open
+    /// (`TTY_DRIVER_RESET_TERMIOS`). Init's descriptors are not counted: the tty
+    /// that they are on is never closed.
+    fn last_close(&self) {
+        if core::ptr::eq(self, boot_console()) {
+            return;
+        }
+        self.refill();
+        let mut state = self.discipline.lock();
+        if self.opens.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        self.drop_queued_input();
+        *state = LineState::new();
+        *self.output.lock() = OutputState::new();
+        if self.vt().is_some() {
+            *self.termios.lock() = Some(Termios::default());
+        }
+    }
+
     /// How often the tty was hung up, for a reader to tell that it happened
     /// while it slept.
     pub fn hangups(&self) -> u32 {
@@ -807,7 +828,9 @@ impl OpenTty {
 
 impl Drop for OpenTty {
     fn drop(&mut self) {
-        self.port.opens.fetch_sub(1, Ordering::AcqRel);
+        if self.port.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.port.last_close();
+        }
     }
 }
 

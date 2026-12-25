@@ -2375,6 +2375,9 @@ impl FileOps for ConsoleFile {
                     Err(FsError::WouldBlock)
                 }
             }
+            narf_filesystem::devfs_pty::VT_DISALLOCATE => {
+                narf_filesystem::vt::disallocate(arg).map(|()| 0)
+            }
             VT_GETMODE => {
                 let m = narf_filesystem::vt::get_mode(console_port().ioctl_vt());
                 let mut bytes = [0u8; 8];

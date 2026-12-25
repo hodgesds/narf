@@ -1842,12 +1842,19 @@ Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
 its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
-that nobody has open and `VT_GETSTATE` the VTs in use.
+that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
+(`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
+the first two can be written. `poll` reports `POLLPRI` when that text changed since
+the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
+write and lseek are `ENXIO`.
 `TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
 leader) hangs up every file open on a console tty but those of `/dev/console`:
 they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
 which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
-default termios, and the tty can be opened again. Ending the session is the
+default termios, and the tty can be opened again. The close of the last file does
+the same to the input and a VT's termios. Ending the session is the
 syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
@@ -1870,7 +1877,7 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
-(`VT_ACTIVATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
+(`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
 `VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
 `VT_SETMODE`, `VT_WAITACTIVE`) to the VT layer whichever port backs the
 console: the switch is a logical VT-layer operation, so a serial-backed
