@@ -4880,8 +4880,8 @@ fn smoke_poll_death_releases_the_polled_files() -> TestResult {
         events: narf_filesystem::POLL_IN as u16,
         revents: 0,
     }];
-    crate::poll::install_poll_files(TID, &fds);
-    let held = !task.poll_files.lock().is_empty();
+    let held =
+        crate::poll::install_poll_files(TID, &fds).is_ok() && !task.poll_files.lock().is_empty();
     let early = CLOSED.load(Ordering::Acquire);
 
     // What `finish_exit` does before the task becomes a zombie. The `Task`
