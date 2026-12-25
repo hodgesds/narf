@@ -69,6 +69,10 @@ impl Site for CallSite<'_> {
         }
     }
 
+    fn knows_user(&self) -> bool {
+        self.place.knows_user()
+    }
+
     fn samples_chain(&self) -> bool {
         self.event
             .is_some_and(|event| event.attr.sample_type & PERF_SAMPLE_CALLCHAIN != 0)
@@ -140,6 +144,10 @@ fn output_to(
     } else {
         0
     };
+    // More than the 16-bit size of a record says, whatever else is in it.
+    if 8 + raw_bytes > usize::from(u16::MAX) {
+        return Err(E2BIG);
+    }
     event.output_room(8 + raw_bytes)?;
     trace::output::stage(event, place, &who, raw)
 }
@@ -438,11 +446,18 @@ fn run_program(id: u64, period: u64, ip: Option<u64>, addr: u64) -> bool {
     let Some(_active) = narf_bpf::perf::activate() else {
         return false;
     };
+    // SAFETY: as above.
+    let event = unsafe { attached.event.get() };
+    let switches =
+        event.attr.type_ == PERF_TYPE_SOFTWARE && swevent::in_scheduler(event.attr.config);
     let site = CallSite {
-        place: Place::Interrupted,
+        place: if switches {
+            Place::Switch
+        } else {
+            Place::Interrupted
+        },
         who: None,
-        // SAFETY: as above.
-        event: Some(unsafe { attached.event.get() }),
+        event: Some(event),
         cookie: attached.cookie,
     };
     let context = program_context(ip, period, addr);

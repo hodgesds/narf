@@ -3889,6 +3889,16 @@ impl PerfEventFile {
         (self.ns.number(pid), self.ns.number(tid))
     }
 
+    /// The marks that a call chain in a sample of this event may have
+    /// (`perf_callchain_entry_ctx::max_contexts`).
+    fn max_chain_contexts(&self) -> usize {
+        let max_contexts = (self.callchain_user.as_ref()).map_or(
+            PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+            PerfCallchainUser::max_contexts,
+        );
+        usize::try_from(max_contexts).unwrap_or(0)
+    }
+
     /// `perf_prepare_sample` and `perf_output_sample` for a sample of `task`
     /// taken in `context` on `source_cpu`, whose numbers and time are given.
     /// `raw` is the record of a tracepoint.
@@ -3907,11 +3917,7 @@ impl PerfEventFile {
         let pmu = context.pmu();
         let raw = if pmu.raw().is_empty() { raw } else { pmu.raw() };
         let callchain = if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
-            let max_contexts = (self.callchain_user.as_ref()).map_or(
-                PERF_EVENT_MAX_CONTEXTS_DEFAULT,
-                PerfCallchainUser::max_contexts,
-            );
-            context.callchain(&self.attr, usize::try_from(max_contexts).unwrap_or(0))
+            context.callchain(&self.attr, self.max_chain_contexts())
         } else {
             [None, None]
         };

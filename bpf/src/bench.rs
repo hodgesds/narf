@@ -399,6 +399,7 @@ fn verifier_program<'a>(
         kfuncs: descs,
         maps: &[],
         objects: &[],
+        allow_ptr_leaks: true,
     }
 }
 

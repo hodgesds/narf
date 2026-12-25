@@ -24,6 +24,10 @@ use narf_bpf::prog::{PERF_EVENT_CTX_WORDS, PERF_REGS_WORDS};
 pub(in crate::perf_event) enum Place<'a> {
     /// What the interrupt or trap being handled interrupted.
     Interrupted,
+    /// The scheduler, with the registers that [`Self::Interrupted`] is about, while
+    /// it changes tasks. Whose user mode is in place depends on how far it is, so
+    /// that is not looked at.
+    Switch,
     /// The code that runs, from a frame on.
     Running(Site),
     /// The task that has just left this CPU, from this address, and what was
@@ -79,7 +83,7 @@ impl Place<'_> {
     /// `perf_instruction_pointer`.
     pub(in crate::perf_event) fn ip(self) -> u64 {
         match self {
-            Self::Interrupted => narf_interrupts::interrupted_ip(),
+            Self::Interrupted | Self::Switch => narf_interrupts::interrupted_ip(),
             Self::Running(site) => site.ip(),
             Self::Left(ip, _) => ip,
         }
@@ -89,6 +93,15 @@ impl Place<'_> {
     pub(in crate::perf_event) fn user_mode(self) -> bool {
         matches!(self, Self::Interrupted)
             && narf_interrupts::interrupted_state().is_some_and(|state| state.user)
+    }
+
+    /// Whether the registers of the task's user mode are known, if it has one.
+    pub(in crate::perf_event) fn knows_user(self) -> bool {
+        match self {
+            Self::Interrupted | Self::Running(_) => true,
+            Self::Switch => false,
+            Self::Left(_, context) => context.is_some_and(|context| context.has_user),
+        }
     }
 
     /// The kernel's part of `get_perf_callchain`, without a mark: `each` gets the
@@ -108,7 +121,7 @@ impl Place<'_> {
             count < max
         };
         match self {
-            Self::Interrupted => {
+            Self::Interrupted | Self::Switch => {
                 let state = narf_interrupts::interrupted_state();
                 if state.is_some_and(|state| state.user) {
                     return 0;
@@ -139,7 +152,7 @@ impl Place<'_> {
                 let addresses = &context.frames[context.kernel_frames..][..context.user_frames];
                 return kept_chain(addresses, max, each);
             }
-            Self::Left(_, None) => None,
+            Self::Left(_, None) | Self::Switch => None,
         };
         user.map_or(0, |user| user_chain(&user, max, each))
     }
@@ -227,8 +240,8 @@ impl Place<'_> {
                 here.capture(needs, *site, site.ip(), false);
                 here.share(needs)
             }
-            (Self::Interrupted, Some(here)) => {
-                if here.capture_interrupted(needs) {
+            (Self::Interrupted | Self::Switch, Some(here)) => {
+                if here.capture_interrupted(needs, self.knows_user()) {
                     here.share(needs)
                 } else {
                     Share::EMPTY
@@ -241,8 +254,9 @@ impl Place<'_> {
 
 impl TraceContext {
     /// [`TraceContext::capture`] of what the interrupt or trap being handled
-    /// interrupted. `false` if that is not known.
-    fn capture_interrupted(&mut self, needs: Needs) -> bool {
+    /// interrupted, of the task's user mode only if `with_user`. `false` if that is
+    /// not known.
+    fn capture_interrupted(&mut self, needs: Needs, with_user: bool) -> bool {
         self.kernel_frames = 0;
         self.user_frames = 0;
         self.dump_bytes = 0;
@@ -252,7 +266,7 @@ impl TraceContext {
             return false;
         };
         self.interrupted = state;
-        if let Some(user) = user_regs(&state) {
+        if let Some(user) = with_user.then(|| user_regs(&state)).flatten() {
             self.user = user;
             self.has_user = true;
         }

@@ -817,12 +817,14 @@ aarch64), then `sample_period` and `addr`. All of it is read-only. A register is
 read whole; the other two are read whole or in part (`pe_prog_is_valid_access`).
 
 What such a program does with perf goes through two traits of `perf`, which
-`narf-userspace` implements. `Site` is the place that a program was called about:
-its call stacks, the event that overflowed, the cookie. `PerfOps` admits a file
-to an array and reads an event. The place belongs to one run on one CPU
-(`perf::at`), so a program that interrupts another sees its own. The kfuncs
-(`perf.rs`) have Linux's names, arguments in Linux's order, flags and errors; they
-are called like all others, by `BPF_PSEUDO_KFUNC_CALL`, not by a helper's number:
+`narf-userspace` implements. `Site` is the place that a program was called
+about: its call stacks, the event that overflowed, the cookie. Where it does not
+know the task's user mode (`knows_user`), both stack kfuncs return `-EFAULT` for
+that. `PerfOps` admits a file to an array and reads an event. The place belongs
+to one run on one CPU (`perf::at`), so a program that interrupts another sees
+its own. The kfuncs (`perf.rs`) have Linux's names, arguments in Linux's order,
+flags and errors; they are called like all others, by `BPF_PSEUDO_KFUNC_CALL`,
+not by a helper's number:
 
 | Kfunc | Program types |
 |---|---|
@@ -860,12 +862,15 @@ looked at.
 A program may run in an NMI, or in a breakpoint's trap with any lock held
 (`nmi::without_waiting`). There a map's lock is only tried, a bounded number of
 times for all of a run together, and the operation returns `-EDEADLK`; nothing
-allocates or frees; the kfunc registry is a plain pointer; and a wakeup is left to
-`narf_lib::deferred_wake`. Hash maps are always preallocated, which Linux demands
-of the maps of these programs. `perf::activate` is Linux's `bpf_prog_active`: one
-program of a tracepoint or an overflow at a time on a CPU. LINUX-GAP: an array's
-elements have a lock here, so an array too can answer `-EDEADLK`, and the map
-syscalls do not raise `bpf_prog_active`.
+allocates or frees; the kfunc registry is a plain pointer; and a wakeup is left
+to `narf_lib::deferred_wake`. Hash maps are always preallocated, which Linux
+demands of the maps of these programs. `perf::activate` is Linux's
+`bpf_prog_active`: one program of a tracepoint or an overflow at a time on a
+CPU. An event's program without native code has the interpreter's state in a
+slot of its CPU (`vmslot`), not on the stack of the NMI; the slots are made at
+the first load of such a program, which is `ENOMEM` without memory for them.
+LINUX-GAP: an array's elements have a lock here, so an array too can answer
+`-EDEADLK`, and the map syscalls do not raise `bpf_prog_active`.
 
 ## 4. Invariants
 
@@ -969,17 +974,25 @@ the objects a task holds descriptors of needs more, as in Linux
 | load XDP, `CGROUP_DEVICE`, `SK_SKB`, `SK_MSG` (`is_net_admin_prog_type`) | `CAP_NET_ADMIN` |
 | load `TRACEPOINT`, `PERF_EVENT`, `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
 | load another program that reads perf events (`EINVAL` without) | `CAP_PERFMON` |
+| load a program that hands on the address in a pointer (`allow_ptr_leaks`, `EINVAL` without) | `CAP_PERFMON` |
 | create a sockmap, sockhash, devmap or xskmap | `CAP_NET_ADMIN` |
 | `BPF_PROG_QUERY`; `BPF_PROG_DETACH` from an interface, or of a cgroup's program without its descriptor | `CAP_NET_ADMIN` |
 | `BPF_PROG_DETACH` from a probe | `CAP_PERFMON` |
 | `*_GET_NEXT_ID`, `*_GET_FD_BY_ID`, `BPF_TASK_FD_QUERY`, `BPF_ENABLE_STATS` | `CAP_SYS_ADMIN` |
 
-Each refusal is `EPERM` unless the table says otherwise. The commands about ids check their attributes first: a
-`start_id` of `INT_MAX` or more is `EINVAL` for every caller. A program's
-capability is asked at load and not at attach: attaching takes the program's
-descriptor. `PERF_EVENT_IOC_SET_BPF` takes `TRACEPOINT` for the tracepoints that
-tracefs lists, `RAW_TRACEPOINT` and `TRACING` for those of `narf-tracing`, and
-`PERF_EVENT` for every other event; another is `EINVAL`.
+Without `Program::allow_ptr_leaks` (`LoadMetadata::hides_pointers`) the verifier
+refuses a spilled pointer among the data of a kfunc (`bpf_perf_event_output`,
+`narf_map_update` and all others), a load or store of a part of one, and a store of a
+pointer anywhere but on the stack. LINUX-GAP: that goes for the values that the
+analysis has as pointers; Linux refuses more of the arithmetic.
+
+Each refusal is `EPERM` unless the table says otherwise. The commands about ids
+check their attributes first: a `start_id` of `INT_MAX` or more is `EINVAL` for
+every caller. A program's capability is asked at load and not at attach:
+attaching takes the program's descriptor. `PERF_EVENT_IOC_SET_BPF` takes
+`TRACEPOINT` for the tracepoints that tracefs lists, `RAW_TRACEPOINT` and
+`TRACING` for those of `narf-tracing`, and `PERF_EVENT` for every other event;
+another is `EINVAL`.
 
 `prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when
 its last reference goes, wherever that is; perf events hear of an unloaded program

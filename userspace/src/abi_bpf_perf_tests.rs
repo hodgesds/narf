@@ -14,7 +14,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use narf_bpf::prog::{BPF_PROG_TYPE_PERF_EVENT, BPF_PROG_TYPE_TRACEPOINT, PERF_REGS_WORDS};
 use narf_lib::tracepoint::Tp;
-use narf_linux_perf_uapi::{PERF_COUNT_SW_BPF_OUTPUT, PERF_COUNT_SW_DUMMY};
+use narf_linux_perf_uapi::{
+    PERF_COUNT_SW_BPF_OUTPUT, PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_DUMMY,
+};
 
 const BPF_MAP_TYPE_PERF_EVENT_ARRAY: u32 = 4;
 const BPF_MAP_TYPE_STACK_TRACE: u32 = 7;
@@ -112,6 +114,23 @@ fn addr_is(addr: i32) -> Vec<u8> {
     let mut code = [
         insn(0x79, 0, 1, (8 * (PERF_REGS_WORDS + 1)) as i16, 0),
         insn(0x17, 0, 0, 0, addr),
+    ]
+    .concat();
+    code.extend_from_slice(&succeeded().concat());
+    code
+}
+
+/// `u64 entry = 0; return bpf_get_stack(ctx, &entry, 8, BPF_F_USER_STACK) ==
+/// -EFAULT;`
+fn lacks_user_stack() -> Vec<u8> {
+    let mut code = [
+        insn(0x7a, 10, 0, -8, 0),
+        insn(0xbf, 2, 10, 0, 0),
+        insn(0x07, 2, 0, 0, -8),
+        insn(0xb7, 3, 0, 0, 8),
+        insn(0xb7, 4, 0, 0, 1 << 8),
+        kfunc("bpf_get_stack"),
+        insn(0x07, 0, 0, 0, 14),
     ]
     .concat();
     code.extend_from_slice(&succeeded().concat());
@@ -244,6 +263,19 @@ fn smoke_abi_bpf_perf_event_program_load() -> TestResult {
         if refused != Some(EINVAL) {
             return Err("reading events did not take CAP_PERFMON");
         }
+        // And to output the address in a pointer: here r10 is at r10 - 8.
+        let number = output_to(map, 0);
+        let mut pointer = number.clone();
+        pointer[..8].copy_from_slice(&insn(0x7b, 10, 10, -8, 0));
+        with_caps_only(1000, &[CAP_BPF]);
+        let refused = load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &pointer);
+        let taken = load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &number);
+        restore_bpf_privilege();
+        if refused != Some(EINVAL) {
+            return Err("a pointer's output did not take CAP_PERFMON");
+        }
+        close(made(taken)?);
+        close(loaded(BPF_PROG_TYPE_SOCKET_FILTER, &pointer)?);
         close(map);
         close(prog);
         Ok(())
@@ -252,6 +284,34 @@ fn smoke_abi_bpf_perf_event_program_load() -> TestResult {
 kernel_test_in!(
     "syscall_abi/bpf_perf",
     smoke_abi_bpf_perf_event_program_load
+);
+
+/// At a context switch there is no telling whose user mode is in place, so a
+/// program is refused the stack of it. Another event's program of a task without a
+/// user mode gets an empty one.
+fn smoke_abi_bpf_perf_switch_program_stack() -> TestResult {
+    with_setup(|| {
+        for (config, lacks) in [
+            (PERF_COUNT_SW_CONTEXT_SWITCHES, true),
+            (PERF_COUNT_SW_DUMMY, false),
+        ] {
+            let ev = event(PERF_TYPE_SOFTWARE_, config)?;
+            let prog = loaded(BPF_PROG_TYPE_PERF_EVENT, &lacks_user_stack())?;
+            if ioctl(ev, PERF_EVENT_IOC_SET_BPF, prog as u64) != Some(0) {
+                return Err("a software event refused a program");
+            }
+            if allows(ev as u32, 1, 0) != Some(lacks) {
+                return Err("the user stack at a switch is not an error, or another is");
+            }
+            close(prog);
+            close(ev);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/bpf_perf",
+    smoke_abi_bpf_perf_switch_program_stack
 );
 
 /// What `emit` leaves in a new ring of the event `fd`.

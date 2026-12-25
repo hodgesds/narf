@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use narf_bpf_isa::{AluOp, Insn, Size};
 use narf_bpf_verifier::kfunc::Context;
+use narf_bpf_verifier::VerifyError;
 use narf_filesystem::FileOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -44,6 +45,7 @@ struct Place {
     kernel: Vec<u64>,
     user: Vec<u64>,
     sampled: Option<Vec<u64>>,
+    knows_user: bool,
 }
 
 impl Place {
@@ -52,6 +54,7 @@ impl Place {
             kernel: kernel.to_vec(),
             user: user.to_vec(),
             sampled: None,
+            knows_user: true,
         }
     }
 }
@@ -72,6 +75,10 @@ impl Site for Place {
             count += 1;
         }
         count
+    }
+
+    fn knows_user(&self) -> bool {
+        self.knows_user
     }
 
     fn samples_chain(&self) -> bool {
@@ -97,6 +104,19 @@ fn load_as(
     insns: Vec<Insn>,
     map: Option<&Arc<BpfMap>>,
 ) -> Result<Arc<BpfProg>, LoadError> {
+    let metadata = LoadMetadata {
+        gpl_compatible,
+        linux_prog_type: Some(prog_type),
+        ..LoadMetadata::default()
+    };
+    load_with(metadata, insns, map)
+}
+
+fn load_with(
+    metadata: LoadMetadata,
+    insns: Vec<Insn>,
+    map: Option<&Arc<BpfMap>>,
+) -> Result<Arc<BpfProg>, LoadError> {
     BpfProg::load_with_metadata(
         load_cap(),
         LoadRequest {
@@ -107,11 +127,7 @@ fn load_as(
             map_indices: Vec::new(),
             load_references: Vec::new(),
         },
-        LoadMetadata {
-            gpl_compatible,
-            linux_prog_type: Some(prog_type),
-            ..LoadMetadata::default()
-        },
+        metadata,
     )
 }
 
@@ -310,6 +326,111 @@ fn smoke_perf_helpers_by_type() -> TestResult {
     })
 }
 kernel_test_in!("bpf/perf", smoke_perf_helpers_by_type);
+
+/// `allow_ptr_leaks`: a pointer that a program keeps on its stack goes neither to an
+/// event nor to a map, unless the loader may see pointers.
+fn smoke_perf_output_leaks_no_pointer() -> TestResult {
+    checked(|| {
+        let events = mk(MapKind::PerfEventArray, 4, 4, 2).map_err(|_| "no perf event array")?;
+        let array = mk(MapKind::Array, 4, 8, 2).map_err(|_| "no array")?;
+        // What is at r10 - 8: the frame pointer, or a number.
+        let output = |slot| {
+            asm(&[
+                slot,
+                ld_map_fd(2, SMOKE_MAP_FD),
+                mov_imm(3, 0),
+                mov_reg(4, 10),
+                alu_imm(AluOp::Add, 4, -8),
+                mov_imm(5, 8),
+                call("bpf_perf_event_output"),
+                mov_imm(0, 0),
+                EXIT,
+            ])
+        };
+        let update = |slot| {
+            asm(&[
+                slot,
+                ld_map_fd(1, SMOKE_MAP_FD),
+                mov_imm(2, 0),
+                mov_reg(3, 10),
+                alu_imm(AluOp::Add, 3, -8),
+                mov_imm(4, 8),
+                mov_imm(5, 0),
+                call("narf_map_update"),
+                mov_imm(0, 0),
+                EXIT,
+            ])
+        };
+        let load = |insns, map, hides_pointers| {
+            let metadata = LoadMetadata {
+                gpl_compatible: true,
+                linux_prog_type: Some(BPF_PROG_TYPE_SOCKET_FILTER),
+                hides_pointers,
+                ..LoadMetadata::default()
+            };
+            load_with(metadata, insns, Some(map)).map(|_| ())
+        };
+        for (pointer, number, map) in [
+            (
+                output(stx_size(Size::Dw, 10, -8, 10)),
+                output(st_imm(10, -8, 1)),
+                &events,
+            ),
+            (
+                update(stx_size(Size::Dw, 10, -8, 10)),
+                update(st_imm(10, -8, 1)),
+                &array,
+            ),
+        ] {
+            if load(number.clone(), map, true).is_err() || load(number, map, false).is_err() {
+                return Err("a number on the stack is no data");
+            }
+            if load(pointer.clone(), map, false).is_err() {
+                return Err("a loader that may see pointers was refused");
+            }
+            if !matches!(
+                load(pointer, map, true),
+                Err(LoadError::Rejected(VerifyError::PointerLeak { .. }))
+            ) {
+                return Err("a pointer on the stack is data");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bpf/perf", smoke_perf_output_leaks_no_pointer);
+
+/// A CPU's room for the interpreter's state is for one program at a time.
+fn smoke_perf_interpreter_slot() -> TestResult {
+    if !crate::vmslot::ensure() {
+        return TestResult::Fail("no memory for the interpreter's state");
+    }
+    let asked = core::cell::Cell::new(0);
+    let nested = narf_lib::sync::without_interrupts(|| {
+        crate::vmslot::run(|| {
+            asked.set(asked.get() + 1);
+            crate::vmslot::run(|| {
+                asked.set(asked.get() + 10);
+                None
+            });
+            None
+        });
+        let nested = asked.get();
+        crate::vmslot::run(|| {
+            asked.set(asked.get() + 100);
+            None
+        });
+        nested
+    });
+    if nested != 1 {
+        return TestResult::Fail("two programs had one state");
+    }
+    if asked.get() != 101 {
+        return TestResult::Fail("the state was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf/perf", smoke_perf_interpreter_slot);
 
 /// `check_map_func_compatibility` for a program that names maps of several kinds:
 /// it deletes from the hash, but no event, stack or socket.
@@ -541,6 +662,15 @@ fn smoke_get_stack() -> TestResult {
             sampled: Some(alloc::vec![CONTEXT_KERNEL, 1, 2, CONTEXT_USER, 4, 5]),
             ..Place::new(&[], &[])
         };
+        let kernel_only = Place {
+            knows_user: false,
+            ..Place::new(&[1, 2, 3], &[])
+        };
+        let sampled_kernel = Place {
+            sampled: Some(alloc::vec![CONTEXT_KERNEL, 1, 2]),
+            knows_user: false,
+            ..Place::new(&[], &[])
+        };
         for (what, place, size, flags, want) in [
             ("kernel stack", &plain, 32, 0, 24 + 1000),
             ("its first part", &plain, 16, 0, 16 + 1000 + 2_000_000),
@@ -561,6 +691,10 @@ fn smoke_get_stack() -> TestResult {
             ),
             ("sampled kernel", &sampled, 24, 1, 16 + 1000),
             ("sampled user", &sampled, 24, USER_STACK | 1, 16 + 4000),
+            ("kernel stack alone", &kernel_only, 32, 0, 24 + 1000),
+            ("unknown user stack", &kernel_only, 16, USER_STACK, -14),
+            ("sampled kernel alone", &sampled_kernel, 24, 1, 16 + 1000),
+            ("no sampled user", &sampled_kernel, 24, USER_STACK, -14),
         ] {
             let prog = load_as(BPF_PROG_TYPE_PERF_EVENT, true, stack(size, flags), None)
                 .map_err(|_| "a program was refused")?;

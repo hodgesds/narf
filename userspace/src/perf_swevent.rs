@@ -26,7 +26,7 @@ use narf_linux_perf_uapi::{
 
 /// Whether the event `config` happens in the scheduler, which hands
 /// `perf_swevent_event` its own registers (`perf_fetch_caller_regs`).
-const fn in_scheduler(config: u64) -> bool {
+pub(super) const fn in_scheduler(config: u64) -> bool {
     matches!(
         config,
         PERF_COUNT_SW_CONTEXT_SWITCHES

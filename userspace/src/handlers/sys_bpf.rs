@@ -729,6 +729,8 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
             xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
             xdp_dev_bound_ifindex,
+            // bpf_allow_ptr_leaks: "bpf_token_capable(token, CAP_PERFMON)".
+            hides_pointers: !bpf_token_capable(CAP_PERFMON),
         },
     );
     let prog = match load_result {
@@ -753,6 +755,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
                 .err()
                 .unwrap_or(-EPERM);
         }
+        Err(narf_bpf::LoadError::NoMemory) => return -ENOMEM,
         Err(e) => {
             let message = alloc::format!("verification rejected: {e:?}\n");
             return match log.emit(&message) {

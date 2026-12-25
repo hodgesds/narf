@@ -5738,9 +5738,14 @@ the CPU (`bpf_overflow_handler`). Its context has the interrupted registers, wit
 the address of the instruction from the PMU where that is exact, the period that
 ended and the event's address. A program that walks the stack of an event which
 samples its call chain gets that of the sample; with `defer_callchain` this ends
-with the cookie of the record that will have the user's part. The handler finds the
-program by the event's id in a table that it reads without a lock; an event that
-goes away takes its program out and waits for the last look.
+with the cookie of the record that will have the user's part. LINUX-GAP: the user's
+part is `EFAULT` where nobody knows the registers of the task's user mode: for a
+program of a software event that happens in the scheduler (context switches,
+migrations, cgroup switches), where the address space may be the next task's
+already, and at `sched_switch` for a task that has none or left without them. Linux
+walks the stack of the task that leaves. The handler finds the program by the
+event's id in a table that it reads without a lock; an event that goes away takes
+its program out and waits for the last look.
 
 `bpf_perf_event_output` takes an enabled `PERF_COUNT_SW_BPF_OUTPUT` event of the
 array that is on this CPU (`EOPNOTSUPP`), for the running task or for any
@@ -5751,8 +5756,9 @@ NMI, and written by the drain that writes the tracepoints' samples, which also
 wakes the readers. The samples of one CPU keep their order, except between those
 of an NMI and others. `ENOSPC` is for a ring that has no room at the time of the
 call, or for a CPU whose staged samples leave none; both count as lost. LINUX-GAP:
-an event whose records go to another event's ring always takes the sample, and a
-loss is told in that ring alone (`PERF_RECORD_LOST`).
+`E2BIG` is for a sample that no record can hold, 64 KiB or more with all that
+`sample_type` asks for; an event whose records go to another event's ring always
+takes the sample, and a loss is told in that ring alone (`PERF_RECORD_LOST`).
 
 `bpf_perf_event_read` and `bpf_perf_event_read_value` read an event of this CPU or
 of the running task (`perf_event_read_local`): `EINVAL` for another one,

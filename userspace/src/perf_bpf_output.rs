@@ -18,6 +18,7 @@
 
 use super::*;
 use narf_bpf::perf::Raw;
+use narf_linux_perf_uapi::perf_sample_record_bytes;
 
 /// Words of a ring, 256 KiB. A power of two.
 const WORDS: usize = 1 << 15;
@@ -72,8 +73,8 @@ pub(in crate::perf_event) fn ensure_outputs(needs: Needs) -> bool {
 /// and the task `who`.
 ///
 /// # Errors
-/// `EBUSY` for a program that interrupted another one here, `ENOSPC` without
-/// room.
+/// `EBUSY` for a program that interrupted another one here, `E2BIG` for a sample
+/// that no record can hold, `ENOSPC` without room.
 pub(in crate::perf_event) fn stage(
     event: &PerfEventFile,
     place: Place<'_>,
@@ -118,16 +119,92 @@ pub(in crate::perf_event) fn stage(
             reads: reads::read_now(event, who.task, &mut words),
             raw: &[],
         };
-        let written = outputs.write(&staged, raw);
+        // LINUX-GAP: a program of Linux gets no error for a sample that is longer
+        // than the size in the record's header can say.
+        let result = if staged.record_bytes(event, raw.size()).is_none() {
+            Err(E2BIG)
+        } else if outputs.write(&staged, raw) {
+            Ok(())
+        } else {
+            Err(ENOSPC)
+        };
         outputs.writing.store(false, Ordering::Release);
-        if !written {
-            event.count_lost_output();
-            return Err(ENOSPC);
+        match result {
+            // irq_work_queue(&handle->event->pending_irq), if it comes to that.
+            Ok(()) => announce(cpu, EMPTY_RING),
+            Err(ENOSPC) => event.count_lost_output(),
+            Err(_) => {}
         }
-        // irq_work_queue(&handle->event->pending_irq), if it comes to that.
-        announce(cpu, EMPTY_RING);
-        Ok(())
+        result
     })
+}
+
+/// The bytes of the record of a sample in `context` with `raw` bytes from a
+/// program, for an event with `attr`, `max_contexts` and `reads` bytes of counts
+/// (`perf_prepare_sample`). `None` for more than a record can have. The dump of the
+/// user's stack does not count, since it is cut to what is left.
+pub(in crate::perf_event) fn record_bytes(
+    attr: &PerfEventAttr,
+    context: &SampledContext<'_>,
+    max_contexts: usize,
+    reads: usize,
+    raw: usize,
+) -> Option<usize> {
+    let asked = |what: u64| attr.sample_type & what != 0;
+    // How many entries or bytes follow, or the ABI of the registers.
+    let heads = PERF_SAMPLE_CALLCHAIN
+        | PERF_SAMPLE_BRANCH_STACK
+        | PERF_SAMPLE_REGS_USER
+        | PERF_SAMPLE_STACK_USER
+        | PERF_SAMPLE_REGS_INTR
+        | PERF_SAMPLE_AUX;
+    let mut words = (attr.sample_type & heads).count_ones() as usize;
+    if asked(PERF_SAMPLE_CALLCHAIN) {
+        let parts = context.callchain(attr, max_contexts);
+        for (_, addresses) in parts.into_iter().flatten() {
+            words += 1 + addresses.len();
+        }
+    }
+    if asked(PERF_SAMPLE_REGS_USER) && context.regs_user().is_some() {
+        words += attr.sample_regs_user.count_ones() as usize;
+    }
+    if asked(PERF_SAMPLE_REGS_INTR) && context.regs_intr(attr).is_some() {
+        words += attr.sample_regs_intr.count_ones() as usize;
+    }
+    let mut bytes = 8 * words + reads;
+    if asked(PERF_SAMPLE_RAW) {
+        bytes += perf_raw_bytes(raw.max(1));
+    }
+    perf_sample_record_bytes(attr.sample_type, bytes)
+}
+
+impl Staged<'_> {
+    /// [`record_bytes`] of the record that `event` gets of this, with `raw` bytes in
+    /// place of its own.
+    fn record_bytes(&self, event: &PerfEventFile, raw: usize) -> Option<usize> {
+        let context = SampledContext::of_share(self.ip, self.share);
+        let reads = if event.attr.sample_type & PERF_SAMPLE_READ == 0 {
+            0
+        } else if self.reads.is_empty() {
+            // The reader reads them. How many events it finds is a guess when
+            // the group changes just now.
+            let leader = event.leader_event().unwrap_or(event);
+            let siblings = leader
+                .group_members
+                .try_lock()
+                .map_or(0, |members| members.len());
+            perf_event_read_size(event.attr.read_format, siblings)
+        } else {
+            8 * self.reads.len()
+        };
+        record_bytes(
+            &event.attr,
+            &context,
+            event.max_chain_contexts(),
+            reads,
+            raw,
+        )
+    }
 }
 
 impl Outputs {

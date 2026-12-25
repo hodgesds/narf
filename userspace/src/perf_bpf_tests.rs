@@ -55,3 +55,59 @@ fn smoke_perf_bpf_context() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/bpf_perf", smoke_perf_bpf_context);
+
+/// `perf_prepare_sample`: what the record of an output takes, for which there is
+/// none longer than its header can say.
+fn smoke_perf_bpf_output_record_size() -> TestResult {
+    use callchain::Share;
+    let user = narf_interrupts::InterruptedUserState {
+        user: true,
+        abi: PERF_SAMPLE_REGS_ABI_64,
+        ip: 0,
+        sp: 0,
+        regs: [0; 34],
+    };
+    let share = Share {
+        kernel_frames: &[1, 2, 3],
+        user_frames: &[4],
+        ..Share::EMPTY
+    };
+    let with_regs = Share {
+        user: Some(&user),
+        ..share
+    };
+    for (sample_type, share, reads, raw, wanted) in [
+        (PERF_SAMPLE_IP | PERF_SAMPLE_RAW, share, 0, 4, Some(24)),
+        (PERF_SAMPLE_RAW, share, 0, 0, Some(16)),
+        (PERF_SAMPLE_RAW, share, 0, 65_516, Some(65_528)),
+        (PERF_SAMPLE_RAW, share, 0, 65_517, None),
+        (PERF_SAMPLE_IP | PERF_SAMPLE_RAW, share, 0, 65_516, None),
+        // Without the sample bit the data is not in the record.
+        (PERF_SAMPLE_IP, share, 0, 70_000, Some(16)),
+        // The length, a mark and three addresses, and the same for the user's one.
+        (PERF_SAMPLE_CALLCHAIN, share, 0, 0, Some(48)),
+        (PERF_SAMPLE_CALLCHAIN, with_regs, 0, 0, Some(64)),
+        (PERF_SAMPLE_REGS_USER, share, 0, 0, Some(16)),
+        (PERF_SAMPLE_REGS_USER, with_regs, 0, 0, Some(40)),
+        (
+            PERF_SAMPLE_READ | PERF_SAMPLE_STACK_USER,
+            with_regs,
+            24,
+            0,
+            Some(40),
+        ),
+    ] {
+        let attr = PerfEventAttr {
+            sample_type,
+            sample_max_stack: 127,
+            sample_regs_user: 0b1011,
+            ..PerfEventAttr::default()
+        };
+        let context = SampledContext::of_share(0, share);
+        if trace::output::record_bytes(&attr, &context, 8, reads, raw) != wanted {
+            return TestResult::Fail("the record of an output has another size");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/bpf_perf", smoke_perf_bpf_output_record_size);

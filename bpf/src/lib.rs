@@ -60,6 +60,7 @@ pub mod sockmap;
 pub mod stackmap;
 pub mod stats;
 pub mod types;
+mod vmslot;
 pub mod xdp_stage;
 
 #[cfg(feature = "kernel-test")]

@@ -66,6 +66,12 @@ pub trait Site {
     /// address of no more than `max` of them. Returns how many.
     fn stack(&self, chain: Chain, max: u32, each: &mut dyn FnMut(u32, u64)) -> u32;
 
+    /// Whether [`Chain::User`] can be told here: with `false`, nobody knows the
+    /// registers of the task's user mode.
+    fn knows_user(&self) -> bool {
+        true
+    }
+
     /// Whether the event at hand samples its call chain, which then is
     /// [`Chain::Sample`].
     fn samples_chain(&self) -> bool {
@@ -401,8 +407,12 @@ pub(crate) struct Stack<'a> {
 impl<'a> Stack<'a> {
     /// The one that `flags` ask for: `bpf_get_stackid_pe` and
     /// `bpf_get_stack_pe`, which use the sample's own chain if it has one.
+    /// `EFAULT` for the user's part of a place that does not know it.
     pub(crate) fn of(site: &'a dyn Site, max_stack: u32, flags: u64) -> Result<Self, i64> {
         let user = flags & USER_STACK != 0;
+        if user && !site.knows_user() {
+            return Err(EFAULT);
+        }
         let skip = (flags & SKIP_FIELD_MASK) as u32;
         if !site.samples_chain() {
             return Ok(Self {
@@ -564,7 +574,8 @@ crate::kfunc! {
     /// Returns 0, `-EINVAL` for other flags and for a map or an event of another
     /// kind, `-E2BIG` for an index past the end, `-ENOENT` for an empty one,
     /// `-EOPNOTSUPP` for an event that is not of this CPU, `-EFAULT` for more
-    /// than the packet has, `-EBUSY` when it interrupted another one, and
+    /// than the packet has, `-EBUSY` when it interrupted another one, `-E2BIG`
+    /// also for a sample of 64 KiB or more, which no record can hold, and
     /// `-ENOSPC` when the ring has no room, is paused or is not there.
     #[context(Atomic)]
     pub fn bpf_perf_event_output(

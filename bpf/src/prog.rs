@@ -250,6 +250,8 @@ pub enum LoadError {
     /// A perf event program runs atomically, and where a counter overflows: it
     /// cannot sleep.
     PerfEventContext,
+    /// There is no memory for what a perf event program needs to run. `ENOMEM`.
+    NoMemory,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
@@ -448,6 +450,9 @@ pub struct LoadMetadata {
     /// (`prog_ifindex`, `bpf_prog_dev_bound_init`); 0 for none. Only a
     /// device-bound program may call the `bpf_xdp_metadata_rx_*` kfuncs.
     pub xdp_dev_bound_ifindex: u32,
+    /// The loader has no `CAP_PERFMON`, so the program may not hand on the
+    /// address in a pointer (`!bpf_allow_ptr_leaks`).
+    pub hides_pointers: bool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -577,6 +582,7 @@ impl BpfProg {
                 linux_prog_type: None,
                 xdp_has_frags: false,
                 xdp_dev_bound_ifindex: 0,
+                hides_pointers: false,
             },
         )
     }
@@ -771,6 +777,9 @@ impl BpfProg {
         if perf_event && req.context != Context::Atomic {
             return Err(LoadError::PerfEventContext);
         }
+        if perf_event && !crate::vmslot::ensure() {
+            return Err(LoadError::NoMemory);
+        }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
@@ -874,6 +883,7 @@ impl BpfProg {
             kfuncs: &descs,
             maps: &map_descs,
             objects: &typed_object_storage,
+            allow_ptr_leaks: !metadata.hides_pointers,
         };
 
         let mut subprogs: Vec<SubprogInfo> = Vec::new();
@@ -1529,33 +1539,36 @@ impl BpfProg {
         })
     }
 
-    /// Not a part of [`Self::run_perf_event`], for the sake of the NMI's stack:
-    /// native code does without the interpreter's state.
+    /// [`Self::run_perf_event`] of a program that has no native code. The state of
+    /// the interpreter is not on the stack, which may be that of an NMI
+    /// ([`crate::vmslot`]).
     #[inline(never)]
     pub(crate) fn run_perf_event_interpreted(
         &self,
         ctx: &[u64; PERF_EVENT_CTX_WORDS],
     ) -> Option<Outcome> {
-        let frame = self.acquire_atomic_frame()?;
-        let registry = crate::kfunc::registry()?;
-        let mut vm = Vm::new(
-            crate::interp::VmProgram {
-                insns: &self.insns,
-                subprogs: &self.subprogs,
-                context: self.context,
-                fuel: self.initial_fuel,
-                maps: &self.maps,
-            },
-            [0; MAX_CTX_WORDS],
-            0,
-            frame,
-            registry,
-        )
-        .with_wide_ctx(ctx)
-        .with_arenas(self.arenas())
-        .with_map_indices(&self.map_indices);
         let stats_start = crate::stats::run_start();
-        let outcome = crate::interp::drive(vm.run());
+        let outcome = crate::vmslot::run(|| {
+            let frame = self.acquire_atomic_frame()?;
+            let vm = Vm::new(
+                crate::interp::VmProgram {
+                    insns: &self.insns,
+                    subprogs: &self.subprogs,
+                    context: self.context,
+                    fuel: self.initial_fuel,
+                    maps: &self.maps,
+                },
+                [0; MAX_CTX_WORDS],
+                0,
+                frame,
+                crate::kfunc::registry()?,
+            );
+            Some(
+                vm.with_wide_ctx(ctx)
+                    .with_arenas(self.arenas())
+                    .with_map_indices(&self.map_indices),
+            )
+        })?;
         self.record(outcome, stats_start);
         Some(outcome)
     }
