@@ -59,6 +59,7 @@ use crate::amdgpu_gc11_gating as gc11;
 use crate::amdgpu_gfx::{
     self as gfx, ComputeContext, Gfx11Sequence, GfxContext, GfxStep, SubmitError,
 };
+use crate::amdgpu_gfx11_submit::Ring;
 use crate::amdgpu_gfx11_topology::{self as topo11, Topology};
 use crate::amdgpu_gmc_navi31::{self as gmc31, Gmc};
 use crate::amdgpu_ih_phoenix::{self as ih, Rings};
@@ -79,6 +80,85 @@ use narf_capabilities::{Cap, CapError, CapOp, Write};
 /// faults (irqsrcs_gfx_11_0_0.h). EOP 181 is only a wake hint, never a fault.
 fn cp_fault(v: &ih::Vector) -> bool {
     v.client == 0x0a && matches!(v.source, 183..=185)
+}
+/// `gfx_v11_0_handle_priv_fault` / `amdgpu_gfx_handle_priv_fault`: the client
+/// ring whose ME, pipe and queue the vector names. Another queue runs no
+/// client job.
+fn cp_fault_ring(v: &ih::Vector) -> Option<usize> {
+    match (v.ring >> 2 & 3, v.ring & 3, v.ring >> 4 & 7) {
+        (0, 0, 0) => Some(0),
+        (1, 0, 0) => Some(1),
+        _ => None,
+    }
+}
+/// What one interrupt pass found for the client rings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pumped {
+    /// More vectors wait in the ring.
+    pub(crate) pending: bool,
+    /// Rings whose command processor refused a job: each one's oldest job
+    /// goes to the hang watcher at once (`drm_sched_fault`).
+    pub(crate) hung: [bool; crate::amdgpu_gfx11_submit::RING_IDS],
+    /// A job may have finished.
+    signaled: bool,
+    /// A fault was reported, whose waiters look again.
+    faulted: bool,
+}
+/// `amdgpu_irq_dispatch` for the client sources. `vm_fault` reads and
+/// acknowledges a VM fault. The job that faulted keeps running on the default
+/// page, so the fault is recorded for its process and printed, no more
+/// (`gmc_v11_0_process_interrupt`).
+pub(crate) fn route_events<'a>(
+    events: impl Iterator<Item = &'a ih::Event>,
+    mut vm_fault: impl FnMut(&ih::Vector) -> Result<Option<crate::amdgpu_vmid::FaultInfo>, gmc31::Error>,
+) -> Result<Pumped, Error> {
+    use core::fmt::Write as _;
+    static LIMIT: crate::ratelimit::RateLimit = crate::ratelimit::RateLimit::new();
+    let mut pumped = Pumped::default();
+    for event in events {
+        let v = &event.vector;
+        pumped.signaled |= cp_eop(v);
+        if cp_fault(v) {
+            pumped.faulted = true;
+            let ring = cp_fault_ring(v);
+            if let Some(ring) = ring {
+                pumped.hung[ring] = true;
+            }
+            if LIMIT.allow() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix illegal {} in command stream (ring_id:{:#x} vmid:{} pasid:{} client ring:{ring:?})",
+                    match v.source {
+                        183 => "opcode",
+                        184 => "register access",
+                        _ => "instruction",
+                    },
+                    v.ring,
+                    v.vmid,
+                    v.pasid
+                );
+            }
+        }
+        if let Some(info) = vm_fault(v).map_err(Error::MemoryHubs)? {
+            pumped.faulted = true;
+            crate::amdgpu_vmid::record_fault(v.pasid, info);
+            if LIMIT.allow() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix [{}] page fault (src_id:{} ring:{} vmid:{} pasid:{}) at {:#018x} from client {}, status {:#010x}",
+                    if v.vmid_source { "mmhub" } else { "gfxhub" },
+                    v.source,
+                    v.ring,
+                    v.vmid,
+                    v.pasid,
+                    info.addr,
+                    v.client,
+                    info.status
+                );
+            }
+        }
+    }
+    Ok(pumped)
 }
 /// CP end-of-pipe completion (`GFX_11_0__SRCID__CP_EOP_INTERRUPT`, 181,
 /// irqsrcs_gfx_11_0_0.h): the job fence's RELEASE_MEM requested it
@@ -466,6 +546,16 @@ fn post_write(io: &mut impl RegisterIo, at: u64, value: u32) -> Result<(), Error
     Ok(())
 }
 
+/// `AMDGPU_RESET_MAGIC_NUM` bytes of VRAM contents.
+type ResetMagic = [u32; 16];
+/// `amdgpu_device_fill_reset_magic`: the first bytes of `memory`.
+fn reset_magic(memory: &Memory) -> ResetMagic {
+    core::array::from_fn(|i| {
+        // SAFETY: bounded read of the coordinator's own mapped memory.
+        unsafe { core::ptr::read_volatile(memory.cpu_ptr_at::<u32>(i as u64 * 4)) }
+    })
+}
+
 /// Non-awaiting selection scope under the caller's live capability.
 /// Restore neutral selection even after failed selection/operand reads.
 fn with_grbm_selection<I: RegisterIo, T>(
@@ -537,14 +627,22 @@ pub enum Error {
     Mqd(gfx::MqdError),
     Doorbells(cp22::Error),
     Mes(mes::MesError),
-    ClientFault {
-        source: u8,
-        vmid: u8,
-        pasid: u16,
-    },
     Topology(topo11::Error),
     GfxOff(gfxoff::Error),
     ClockGating(gc11::Error),
+}
+impl Error {
+    /// The device stopped answering or its authority was withdrawn: no reset
+    /// brings it back.
+    pub(crate) fn device_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::DeviceGone
+                | Self::Revoked
+                | Self::Interrupts(ih::Error::DeviceGone | ih::Error::Revoked)
+                | Self::MemoryHubs(gmc31::Error::DeviceGone | gmc31::Error::Revoked)
+        )
+    }
 }
 
 /// The sixteen stages in prerequisite order; NBIO routing precedes IH/SDMA.
@@ -662,12 +760,15 @@ pub struct PhoenixColdBoot {
     gfx: Option<GfxContext>,
     compute: Option<ComputeContext>,
     client: Option<alloc::sync::Arc<crate::amdgpu_phoenix_client::Backend>>,
-    client_heap: Option<(Reservation, crate::amdgpu_gem::VramHeap)>,
+    client_heap: Option<ClientHeap>,
     mes_sched: MesQueue,
     mes_kiq: MesQueue,
     /// MES11's secondary-resource cleaner-shader fence. Allocated before
     /// startup and quarantined before its address is handed to firmware.
     mes_resource1: Reservation,
+    /// Where MES writes the doorbells of hung queues
+    /// (`hung_queue_db_array_gpu_addr`): two dwords for each of its queues.
+    mes_hung: Memory,
     /// Per-pipe MES program-counter entry points (`uc_start_addr`), from the
     /// firmware-load lane; see [`parse_mes_start_addrs`].
     mes_start: [u64; 2],
@@ -677,6 +778,10 @@ pub struct PhoenixColdBoot {
     /// (sequential use).
     ib_buf: Memory,
     csib: Memory,
+    /// What `csib` began with when the GPU was last reset. Nothing writes that
+    /// buffer after its construction, as nothing changes the start of the GART
+    /// table where Linux keeps `reset_magic`.
+    reset_magic: Option<ResetMagic>,
     csib_dwords: u32,
     versions: Option<smu::Versions>,
     aperture: Option<gmc31::Aperture>,
@@ -954,6 +1059,8 @@ impl EarlyBoot {
         Ok(())
     }
 }
+/// The carve-out range lent to clients, and the heap placed in it.
+pub(crate) type ClientHeap = (Reservation, crate::amdgpu_gem::VramHeap);
 pub(crate) fn boot_phase(phase: &str, result: Result<(), Error>) {
     use core::fmt::Write as _;
     let _ = writeln!(
@@ -1026,6 +1133,7 @@ impl PhoenixColdBoot {
             let mes_kiq = MesQueue::new_with_allocator(MES_FRAMES, MES_KIQ_DOORBELL_DW, &allocator)
                 .map_err(Error::Mes)?;
             let mes_resource1 = pool.reserve(4096).map_err(|_| Error::Allocation)?;
+            let mes_hung = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
             let ib_buf = allocator.allocate(4096).map_err(|_| Error::Allocation)?;
             // The four byte bases this coordinator writes through directly.
             // GC idx 0 reaches user GDS/OA state at0x20df; GC idx1 reaches
@@ -1113,10 +1221,12 @@ impl PhoenixColdBoot {
                 mes_sched,
                 mes_kiq,
                 mes_resource1,
+                mes_hung,
                 mes_start,
                 banks,
                 ib_buf,
                 csib,
+                reset_magic: None,
                 csib_dwords,
                 versions,
                 aperture: None,
@@ -1220,42 +1330,17 @@ impl PhoenixColdBoot {
     }
     /// Consume a bounded IH batch. Fences still require their own writeback
     /// proof. PASIDs are reusable only after two subsequent empty-ring passes.
-    pub(crate) fn pump_clients(&mut self) -> Result<bool, Error> {
+    pub(crate) fn pump_clients(&mut self) -> Result<Pumped, Error> {
         let batch = self.ih.drain().map_err(Error::Interrupts)?;
-        let mut fault = None;
+        let mut pumped = route_events(batch.events(), |v| self.gmc.phoenix_fault(v))?;
+        pumped.pending = batch.pending;
         // A completion (or a fault, or lost vectors that may have held
         // one) moved a ring fence: wake fence waiters to re-sample now
         // instead of at their poll cap. Notify after the drain so a
         // woken waiter never races the ring state it samples.
-        let mut signaled = false;
-        for event in batch.events() {
-            signaled |= cp_eop(&event.vector);
-            let v = event.vector;
-            if cp_fault(&v) {
-                fault = Some(Error::ClientFault {
-                    source: v.source,
-                    vmid: v.vmid,
-                    pasid: v.pasid,
-                });
-            }
-            if let Some(info) = self
-                .gmc
-                .phoenix_fault(&event.vector)
-                .map_err(Error::MemoryHubs)?
-            {
-                crate::amdgpu_vmid::record_fault(event.vector.pasid, info);
-                if info.status != 0 {
-                    fault = Some(Error::ClientFault {
-                        source: v.source,
-                        vmid: v.vmid,
-                        pasid: v.pasid,
-                    });
-                }
-            }
-        }
-        if batch.lost || fault.is_some() {
+        if batch.lost || pumped.faulted {
             crate::amdgpu_fence_navi22::notify_all();
-        } else if signaled {
+        } else if pumped.signaled {
             // Phoenix clients wait on the shared change sequence. The
             // per-engine low-level IRQ slots belong to the RDNA2 queues.
             crate::amdgpu_fence_navi22::notify_change();
@@ -1265,10 +1350,16 @@ impl PhoenixColdBoot {
         }
         // Lost IVs do not fabricate job completion; the submitter resamples
         // all real fence slots on every service pass, including overflow.
-        match fault {
-            Some(error) => Err(error),
-            None => Ok(batch.pending),
-        }
+        Ok(pumped)
+    }
+    /// The client heap of an owner a reset retired. The carve-out survives a
+    /// mode 2 reset, and the clients' buffers and page tables stay in it.
+    pub(crate) fn take_client_heap(&mut self) -> Option<ClientHeap> {
+        self.client_heap.take()
+    }
+    /// Serve clients from the heap of the owner this one replaces.
+    pub(crate) fn adopt_client_heap(&mut self, heap: ClientHeap) {
+        self.client_heap = Some(heap);
     }
     pub(crate) async fn prepare_display(
         &mut self,
@@ -2409,6 +2500,43 @@ impl PhoenixColdBoot {
         );
         self.gfxoff.flush(&mut hw).await.map_err(Error::GfxOff)
     }
+    /// `amdgpu_ring_reset` for client ring `ring`, whose oldest job hung on
+    /// `vmid`: reset its queue alone and prove it with a ring test. GFX stays
+    /// out of GFXOFF meanwhile. The other rings go on.
+    ///
+    /// No job may be written to the ring until this returns. After an error the
+    /// GPU needs a reset.
+    pub(crate) async fn reset_client_ring(&mut self, ring: Ring, vmid: u8) -> Result<(), Error> {
+        let client = self.client.clone().ok_or(Error::Busy)?;
+        let queue = client.legacy_queue(ring).ok_or(Error::Invalid)?;
+        let sched_version = self.mes_proof.ok_or(Error::Busy)?.sched_version;
+        let mut power = Self::gc_power(
+            &mut self.smu,
+            self.banks,
+            self.authority,
+            self.gpu.regs,
+            self.cg_flags,
+        );
+        self.gfxoff.hold(&mut power).await.map_err(Error::GfxOff)?;
+        let mut hw = ring_reset::Hardware {
+            ring,
+            queue,
+            client: &client,
+            scheduler: &mut self.mes_sched,
+            hung: &self.mes_hung,
+            gating: self.gating.as_mut(),
+            bar2: self.doorbells.region(),
+            authority: self.authority,
+            regs: self.gpu.regs,
+            banks: self.banks,
+        };
+        let result = match ring {
+            Ring::Compute => ring_reset::reset_compute(&mut hw, &queue, sched_version).await,
+            _ => ring_reset::reset_graphics(&mut hw, &queue, vmid).await,
+        };
+        schedule(self.gfxoff.release().map_err(Error::GfxOff)?);
+        result
+    }
     /// Quiesce for a mode 2 reset: disable the IH rings. No client queues
     /// exist yet (no submitter), so there is nothing else to park. The
     /// coordinator is spent after [`Self::mode2_reset`]; the platform must
@@ -2422,8 +2550,17 @@ impl PhoenixColdBoot {
     /// GfxDeviceDriverReset(MODE2) exchange. Linux's Phoenix path does not
     /// use the Navi/Raphael PCI-config/scratch3 reset wrapper.
     pub(crate) async fn mode2_reset(&mut self) -> Result<(), Error> {
+        self.reset_magic = Some(reset_magic(&self.csib));
         // SAFETY: exclusive ownership; the GPU is quiesced.
         unsafe { self.smu.mode2_reset().await }.map_err(Error::Smu)
+    }
+}
+
+impl PhoenixColdBoot {
+    /// `amdgpu_device_check_vram_lost` after [`Self::mode2_reset`]: whether
+    /// VRAM has other contents than before. Mode 2 itself keeps them.
+    pub(crate) fn vram_lost(&self) -> bool {
+        self.reset_magic != Some(reset_magic(&self.csib))
     }
 }
 
@@ -2433,6 +2570,9 @@ fn schedule(allow: Option<gfxoff::Allow>) {
         crate::amdgpu_platform::schedule_gfx_off_phoenix(allow);
     }
 }
+
+#[path = "amdgpu_phoenix_ring_reset.rs"]
+mod ring_reset;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_phoenix_boot_tests.rs"]
