@@ -40,8 +40,9 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, PrivatePfnMap,
-    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo, WallNs,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, OpenedFile,
+    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1525,7 +1526,7 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.file(fd)
     }
 
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
         self.inner.file_opened(fd)
     }
 
@@ -1618,6 +1619,10 @@ impl FsInstance for IdmappedFs {
 
     fn kill_sb(&self) {
         self.inner.kill_sb()
+    }
+
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        self.inner.put_super()
     }
 
     fn show_devname(&self) -> Option<String> {

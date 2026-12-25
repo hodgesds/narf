@@ -99,6 +99,13 @@ pub trait BlockDeviceSync: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Have the device open until what this returns is dropped
+    /// (`bdev_open_by_dev`, `bdev_release`). `None` for one that does not count
+    /// who has it open. Whoever uses the device for longer than a call holds
+    /// this, as [`SyncBlock`] does for a filesystem. Wrappers must forward it.
+    fn open(&self) -> Option<Opener> {
+        None
+    }
     /// Make every write that has completed so far durable: drain the
     /// device's volatile write cache (Linux `REQ_PREFLUSH` /
     /// `blkdev_issue_flush`; NVMe Flush, ATA FLUSH CACHE). Returns only once
@@ -1164,17 +1171,24 @@ use crate::{
     LbaRange,
 };
 
+/// Keeps a device open ([`BlockDeviceSync::open`]).
+pub type Opener = Arc<dyn core::any::Any + Send + Sync>;
+
 /// Adapter: wrap any `Arc<dyn BlockDeviceSync>` and present the
 /// async `BlockDevice` trait. Use this to feed registry-resident
 /// devices (`block_devices()` results) to filesystem-mount helpers
 /// that demand a `BlockDevice`.
 ///
 /// The device's [`BlockQueue`](crate::BlockQueue), when it has one, is
-/// resolved once here and used by every `submit` / `flush` / `cancel`.
+/// resolved once here and used by every `submit` / `flush` / `cancel`. The
+/// device stays open for as long as this exists.
 #[derive(Clone)]
 pub struct SyncBlock(
     pub Arc<dyn BlockDeviceSync>,
     Option<Arc<dyn crate::BlockQueue>>,
+    /// Closes the device last.
+    #[allow(dead_code)]
+    Option<Opener>,
 );
 
 impl core::fmt::Debug for SyncBlock {
@@ -1189,8 +1203,9 @@ impl core::fmt::Debug for SyncBlock {
 
 impl SyncBlock {
     pub fn new(dev: Arc<dyn BlockDeviceSync>) -> Arc<Self> {
+        let opener = dev.open();
         let queue = dev.queue();
-        Arc::new(Self(dev, queue))
+        Arc::new(Self(dev, queue, opener))
     }
 
     /// The asynchronous queue requests go through, if the device has one.

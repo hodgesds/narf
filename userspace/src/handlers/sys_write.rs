@@ -397,7 +397,13 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             )
             .with_sb_flags(endpoint.description.sb_flags())
             .with_inode_flags(endpoint.ops.inode_flags());
-            match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
+            match crate::killable_wait::write(
+                &endpoint.ops,
+                Some(endpoint.description.clone()),
+                offset,
+                &mut payload,
+                sync,
+            ) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));

@@ -336,18 +336,21 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-        self.file_opened(number).map(|(file, _)| file)
+        self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
         &self,
         number: i32,
-    ) -> Result<(Arc<dyn narf_filesystem::FileOps>, bool), narf_filesystem::FsError> {
+    ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
         // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
             let flags = t.status_flags(number as u32)?;
             let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0)
-                .then(|| (entry.ops.clone(), crate::fd::opened_for_writing(flags)))
+            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+                file: entry.ops.clone(),
+                writable: crate::fd::opened_for_writing(flags),
+                description: t.description(number as u32).map(|file| file as _),
+            })
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1335,8 +1338,13 @@ fn fuse_backing_open(
     if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
         return Err(EISDIR);
     }
-    let (readable, writable) = (backing.readable(), backing.writable());
-    conn.register_backing(backing.ops, readable, writable)
+    let readable = backing.readable();
+    let opened = narf_filesystem::OpenedFile {
+        writable: backing.writable(),
+        file: backing.ops,
+        description: Some(backing.description),
+    };
+    conn.register_backing(opened, readable)
         .map_err(|error| match error {
             FsError::Unsupported => EPERM,
             FsError::SymlinkLoop => ELOOP,
