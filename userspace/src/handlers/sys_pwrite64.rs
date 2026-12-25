@@ -60,6 +60,12 @@ pub(super) fn write_at(
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
+    if let Some(device) = endpoint.ops.message_ops() {
+        return handler_sys_write::write_message(endpoint, device, count, |at, part| {
+            // SAFETY: the complete source range was validated above.
+            unsafe { copy_from_user(part, ptr + at as u64) }
+        });
+    }
     if count == 0 {
         return Ok(0);
     }
