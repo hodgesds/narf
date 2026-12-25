@@ -108,6 +108,7 @@ pub mod dynamic_debug;
 pub mod dynamic_events;
 pub mod efivarfs;
 pub mod fifo;
+pub mod fileattr;
 pub mod fs_registry;
 pub mod fscrypt;
 pub mod fsopts;
@@ -149,6 +150,7 @@ pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
+mod tmpfs_mpol;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
@@ -194,6 +196,7 @@ pub use devfs::{
 };
 pub use devfs_input::{DevInputDir, DeviceKind, InputEventFile, UinputControlFile};
 pub use efivarfs::EfivarFs;
+pub use fileattr::{FileAttr, FS_COMMON_FL};
 pub use fs_registry::{
     lookup_fstype, register_block_fstype, register_block_fstype_alias_ctx,
     register_block_fstype_ctx, register_fs_type, register_fstype, registered_fstypes,
@@ -351,6 +354,24 @@ pub const FS_APPEND_FL: u32 = 0x0000_0020;
 /// (`fs/file_attr.c::fileattr_set_prepare`).
 pub const FS_PRIVILEGED_FL: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL;
 
+/// `FS_COMPR_FL`: compress the file.
+pub const FS_COMPR_FL: u32 = 0x0000_0004;
+/// `FS_SYNC_FL`: every write to the inode is synchronous (`S_SYNC`).
+pub const FS_SYNC_FL: u32 = 0x0000_0008;
+/// `FS_NODUMP_FL`: `dump(8)` leaves the file out.
+pub const FS_NODUMP_FL: u32 = 0x0000_0040;
+/// `FS_NOATIME_FL`: a read leaves the atime alone.
+pub const FS_NOATIME_FL: u32 = 0x0000_0080;
+/// `FS_ENCRYPT_FL`: the inode is encrypted.
+pub const FS_ENCRYPT_FL: u32 = fscrypt::FS_ENCRYPT_FL;
+/// `FS_DIRSYNC_FL`: a change of the directory's names is synchronous
+/// (`S_DIRSYNC`).
+pub const FS_DIRSYNC_FL: u32 = 0x0001_0000;
+/// `FS_DAX_FL`: access the file's storage directly.
+pub const FS_DAX_FL: u32 = 0x0200_0000;
+/// `FS_PROJINHERIT_FL`: what is made in the directory gets its project.
+pub const FS_PROJINHERIT_FL: u32 = 0x2000_0000;
+
 /// A wall-clock time in nanoseconds since the epoch, negative before it.
 /// Linux keeps an inode's times in a `timespec64`: ext4 reaches 1901 to 2446
 /// and btrfs takes any 64-bit second, which 64 bits of nanoseconds cannot
@@ -428,6 +449,20 @@ pub struct InodeAttrs {
     /// `nlink` of 0 (an unlinked `O_TMPFILE` inode) is indistinguishable
     /// from "not tracked".
     pub tracked: bool,
+    /// The inode's `FS_*_FL` flags as `FS_IOC_GETFLAGS` shows them. `None`
+    /// where the filesystem has no such flags (no `->fileattr_get`).
+    pub flags: Option<u32>,
+    /// Which of [`Self::flags`] the filesystem's `->getattr` tells `statx`.
+    pub statx_flags: u32,
+}
+
+impl InodeAttrs {
+    /// What [`FileOps::fileattr_get`] says of an inode with these attributes.
+    pub fn fileattr(&self) -> Result<FileAttr, FsError> {
+        self.flags
+            .map(FileAttr::from_flags)
+            .ok_or(FsError::Unsupported)
+    }
 }
 
 /// Filesystem-wide capacity information returned by `statfs(2)`.
@@ -2309,9 +2344,6 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
-    /// The inode's `FS_*_FL` flag word — `chattr`'s bits, read by
-    /// `FS_IOC_GETFLAGS`.
-    ///
     /// `cachestat(2)` — page-cache residency for pages `first..=last`
     /// (indices, not bytes) of this file.
     ///
@@ -2327,10 +2359,10 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Only [`FS_IMMUTABLE_FL`] and [`FS_APPEND_FL`] carry meaning here;
-    /// both are enforced by the VFS rather than by the filesystem, which
-    /// is why they live on the inode and are read from the syscall layer.
-    /// Default 0 — a filesystem that does not model them has none set.
+    /// The inode's `FS_*_FL` flags, for the VFS to enforce
+    /// [`FS_IMMUTABLE_FL`], [`FS_APPEND_FL`] and [`FS_SYNC_FL`] (Linux's
+    /// `inode->i_flags`). Default 0: a filesystem that does not model them
+    /// has none set. [`InodeAttrs::flags`] is what userspace is shown.
     fn inode_flags(&self) -> u32 {
         0
     }
@@ -2342,7 +2374,21 @@ pub trait FileOps: Send + Sync {
     /// clear. The default does nothing.
     fn forbid_first_link(&self) {}
 
-    /// Replace the inode's `FS_*_FL` flag word (`FS_IOC_SETFLAGS`).
+    /// `->fileattr_get`, by default [`InodeAttrs::flags`]. With `fsx` the
+    /// caller wants a `struct fsxattr`, for a filesystem that asks somebody
+    /// else. `Unsupported` where the inode has no such attributes.
+    fn fileattr_get<'a>(&'a self, _fsx: bool) -> FsFuture<'a, FileAttr> {
+        Box::pin(async move { self.inode_attrs().fileattr() })
+    }
+
+    /// `->fileattr_set`, on disk where the filesystem has one. By default
+    /// [`Self::set_inode_flags`].
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.set_inode_flags(attr.flags) })
+    }
+
+    /// Replace the inode's `FS_*_FL` flag word, for a filesystem that keeps
+    /// it in memory.
     ///
     /// `Unsupported` by default, which the ioctl reports as ENOTTY: a
     /// filesystem that cannot store the flags must not pretend the call
@@ -2831,6 +2877,16 @@ pub trait FileOps: Send + Sync {
     /// `shmem_mapping`: the file lives in memory only (tmpfs, a memfd, shared
     /// anonymous memory), and its mapped pages are counted as shmem.
     fn is_shmem(&self) -> bool {
+        false
+    }
+
+    /// Hand `f` the memory policies of a shared-memory file, which `mbind` of
+    /// any mapping of it sets (`shmem_vm_ops.set_policy`). `false`, without a
+    /// call, when a policy belongs to the mapping alone. A file that shows
+    /// another one's pages hands out that one's. `f` may run under a lock and
+    /// must not sleep.
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        let _ = f;
         false
     }
 
@@ -3857,6 +3913,22 @@ pub trait DirOps: Send + Sync {
         _atime_ns: Option<WallNs>,
         _mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or
+    /// renamed in an immutable one, and only made in an append-only one.
+    fn dir_inode_flags(&self) -> u32 {
+        0
+    }
+
+    /// [`FileOps::fileattr_get`] of the directory.
+    fn dir_fileattr_get<'a>(&'a self, _fsx: bool) -> FsFuture<'a, FileAttr> {
+        Box::pin(async move { self.inode_attrs().fileattr() })
+    }
+
+    /// [`FileOps::fileattr_set`] of the directory.
+    fn dir_fileattr_set<'a>(&'a self, _attr: FileAttr) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
