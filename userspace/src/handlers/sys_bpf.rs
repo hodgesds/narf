@@ -703,6 +703,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             }
             p
         }
+        Err(narf_bpf::LoadError::NoMemory) => return -ENOMEM,
         Err(narf_bpf::LoadError::AuthorityRevoked) => {
             return log
                 .emit("program load authority was revoked\n")
