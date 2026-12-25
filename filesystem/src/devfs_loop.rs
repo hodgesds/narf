@@ -400,9 +400,8 @@ impl Default for LoopInfo {
 }
 
 fn validate_block_size(block_size: u32) -> Result<(), FsError> {
-    // Linux `loop_set_block_size`: a power of two between 512 and
-    // the page size.
-    if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+    // `blk_validate_block_size`.
+    if !narf_block::is_valid_block_size(block_size) {
         return Err(FsError::InvalidData);
     }
     Ok(())
@@ -539,12 +538,41 @@ fn bind(
         if !writable {
             state.flags |= LO_FLAGS_READ_ONLY;
         }
-        if let Some(block_size) = block_size {
-            state.block_size = block_size;
-        }
+        // Not that of an earlier binding (`loop_default_blocksize`).
+        state.block_size = block_size.unwrap_or(DEFAULT_BLOCK_SIZE);
         state.refresh_capacity();
     }
     publish(device);
+    Ok(())
+}
+
+/// `loop_set_block_size`: other logical blocks for a bound device that
+/// nothing has claimed; 0 stands for the default. Partitions count in the
+/// disk's blocks, so they are read again.
+fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsError> {
+    if narf_block::is_disk_claimed(device.name) {
+        return Err(FsError::Busy);
+    }
+    {
+        let mut state = device.state.lock();
+        if state.backing.is_none() {
+            return Err(FsError::NoDeviceAddress);
+        }
+        let block_size = match block_size {
+            0 => DEFAULT_BLOCK_SIZE,
+            size => u32::try_from(size).map_err(|_| FsError::InvalidData)?,
+        };
+        if state.block_size == block_size {
+            return Ok(());
+        }
+        validate_block_size(block_size)?;
+        state.block_size = block_size;
+        state.refresh_capacity();
+    }
+    if !crate::sysfs::partition_nodes(device.name).is_empty() {
+        scan_partitions(device);
+    }
+    crate::sysfs::refresh_block_devices();
     Ok(())
 }
 
@@ -1159,14 +1187,7 @@ fn loop_ioctl(
             Ok(0)
         }
         LOOP_SET_BLOCK_SIZE => {
-            let block_size = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
-            validate_block_size(block_size)?;
-            let mut state = device.state.lock();
-            if state.backing.is_none() {
-                return Err(FsError::NoDeviceAddress);
-            }
-            state.block_size = block_size;
-            state.refresh_capacity();
+            set_block_size(device, arg)?;
             Ok(0)
         }
         _ => Err(FsError::Unsupported),

@@ -840,6 +840,20 @@ pub(crate) fn check_unheld(disk: &str) -> Result<(), PartitionError> {
     })
 }
 
+/// Whether a filesystem, a stacked device or an open file has `disk` or one
+/// of its partitions for itself (`bd_prepare_to_claim`), so that its block
+/// size must stay.
+pub fn is_disk_claimed(disk: &str) -> bool {
+    let claimed = unless_held(|g| {
+        if any_held(g, disk) || g.iter().any(|e| e.name == disk && e.is_held()) {
+            Err(PartitionError::Busy)
+        } else {
+            Ok(())
+        }
+    });
+    claimed.is_err()
+}
+
 /// Whether `len` blocks at `start` meet a partition of `disk`.
 pub(crate) fn partitions_overlap(disk: &str, start: u64, len: u64) -> bool {
     overlaps(&REGISTRY.lock(), disk, None, start, len)

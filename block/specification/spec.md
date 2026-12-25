@@ -282,7 +282,12 @@ pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>>;
 pub fn find_block_device_indexed(
     name: &str,
 ) -> Option<(u32, Arc<dyn BlockDeviceSync>)>;
+pub fn is_disk_claimed(disk: &str) -> bool;
 ```
+
+`is_disk_claimed` tells whether someone holds the disk or one of its
+partitions: a filesystem, a stacked device, an open node of a partition. The
+logical block size of such a disk must stay (`LOOP_SET_BLOCK_SIZE`).
 
 Each registered device exposes a fresh `stats` handle. Its `linux_fields()`
 snapshot reports completed requests, transferred 512-byte sectors, requests

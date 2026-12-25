@@ -508,7 +508,12 @@ impl ScsiDisk {
                 let (blocks, lba_size, ext) = p
                     .capacity(inq.spc_version >= 5)
                     .map_err(|_| AttachError::Unusable)?;
-                if !matches!(lba_size, 512 | 1024 | 2048 | 4096) || blocks == 0 {
+                // The sizes `sd_read_capacity` takes; a command carries at
+                // least one block.
+                if !narf_block::is_valid_block_size(lba_size)
+                    || lba_size > host.limits().max_transfer_bytes
+                    || blocks == 0
+                {
                     return Err(AttachError::Unusable);
                 }
                 (

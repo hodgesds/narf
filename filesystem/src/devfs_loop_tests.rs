@@ -632,6 +632,78 @@ fn smoke_loop_control_and_refusals() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_loop", smoke_loop_control_and_refusals);
 
+fn large_blocks() -> Result<(), &'static str> {
+    cleanup(216);
+    control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop216").ok_or("node missing")?;
+    let backing = RamFile::new(256 * 1024 + 4096, 0x11);
+    let mut files = BTreeMap::new();
+    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    let ctx = TestContext::new(files);
+    let set = |size: u64| crate::wait_sync(node.ioctl_user(LOOP_SET_BLOCK_SIZE, size, &ctx));
+
+    if !matches!(set(65536), Err(FsError::NoDeviceAddress)) {
+        return Err("block size of an unbound device not ENXIO");
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "set-fd")?;
+    let view = narf_block::find_block_device("loop216").ok_or("registry entry missing")?;
+    if !matches!(set(65536), Err(FsError::Busy)) || view.lba_size() != 512 {
+        return Err("block size of a claimed disk changed");
+    }
+    drop(view);
+    for bad in [3, 1000, 1 << 17, 1 << 20, u64::MAX] {
+        if !matches!(set(bad), Err(FsError::InvalidData)) {
+            return Err("bad block size not refused");
+        }
+    }
+    set(65536).map_err(|_| "64 KiB blocks refused")?;
+    let view = narf_block::find_block_device("loop216").ok_or("registry entry missing")?;
+    if (view.lba_size(), view.capacity()) != (65536, 4) {
+        return Err("geometry with 64 KiB blocks");
+    }
+    view.write(1, 1, &alloc::vec![0x22; 65536])
+        .map_err(|_| "block write")?;
+    drop(view);
+    // Parts of two blocks through the node leave the rest of both alone.
+    let part = [0x33u8; 200];
+    if crate::wait_sync(node.write(131072 - 100, &part)) != Ok(200) {
+        return Err("write across a block boundary");
+    }
+    {
+        let data = backing.0.lock();
+        if data[65535] != 0x11
+            || data[65536..131072 - 100].iter().any(|&b| b != 0x22)
+            || data[131072 - 100..131072 + 100] != part
+            || data[131072 + 100..].iter().any(|&b| b != 0x11)
+        {
+            return Err("large blocks were stored wrong");
+        }
+    }
+    // 0 asks for the default, as does the next binding.
+    set(0).map_err(|_| "default block size")?;
+    if node.stat().size != 260 * 1024 {
+        return Err("capacity after the change back");
+    }
+    set(8192).map_err(|_| "8 KiB blocks refused")?;
+    crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd")?;
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "second set-fd")?;
+    let size = narf_block::find_block_device("loop216").map(|d| d.lba_size());
+    if size != Some(512) {
+        return Err("block size of an earlier binding kept");
+    }
+    Ok(())
+}
+
+fn smoke_loop_large_blocks() -> TestResult {
+    let result = large_blocks();
+    cleanup(216);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_large_blocks);
+
 /// Flags of a bound device, as `LOOP_GET_STATUS64` reports them.
 fn flags_of(node: &dyn FileOps, ctx: &TestContext) -> Result<u32, &'static str> {
     crate::wait_sync(node.ioctl_user(LOOP_GET_STATUS64, 0, ctx)).map_err(|_| "get-status")?;

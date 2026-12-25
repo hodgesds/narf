@@ -69,10 +69,10 @@ pub use topology::{is_valid_block_size, BlockTopology, MAX_BLOCK_SIZE};
 pub use cgroup::{install_cgroup_io_hook, IoCgroupHook, IoDir};
 pub use registry::{
     block_device_count, block_devices, disk_of, find_block_device, find_block_device_indexed,
-    find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path, identity_of, read_bytes,
-    register_block_device, register_block_device_with_identity, register_partition_device,
-    unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError, DiskIdentity,
-    RegisteredBlockDevice, SyncBlock,
+    find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path, identity_of, is_disk_claimed,
+    read_bytes, register_block_device, register_block_device_with_identity,
+    register_partition_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
+    DiskIdentity, RegisteredBlockDevice, SyncBlock,
 };
 
 use core::future::Future;
