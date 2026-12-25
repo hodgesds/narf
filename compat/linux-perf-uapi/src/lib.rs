@@ -191,6 +191,7 @@ pub const PERF_ATTR_FLAG_WRITE_BACKWARD: u64 = 1 << 27;
 pub const PERF_ATTR_FLAG_KSYMBOL: u64 = 1 << 29;
 pub const PERF_ATTR_FLAG_BPF_EVENT: u64 = 1 << 30;
 pub const PERF_ATTR_FLAG_AUX_OUTPUT: u64 = 1 << 31;
+pub const PERF_ATTR_FLAG_CGROUP: u64 = 1 << 32;
 pub const PERF_ATTR_FLAG_BUILD_ID: u64 = 1 << 34;
 pub const PERF_ATTR_FLAG_INHERIT_THREAD: u64 = 1 << 35;
 pub const PERF_ATTR_FLAG_REMOVE_ON_EXEC: u64 = 1 << 36;
@@ -232,6 +233,7 @@ pub const PERF_RECORD_READ: u32 = 8;
 pub const PERF_RECORD_SAMPLE: u32 = 9;
 pub const PERF_RECORD_MMAP2: u32 = 10;
 pub const PERF_RECORD_LOST_SAMPLES: u32 = 13;
+pub const PERF_RECORD_CGROUP: u32 = 19;
 
 pub const PERF_RECORD_MISC_CPUMODE_MASK: u16 = 7;
 pub const PERF_RECORD_MISC_KERNEL: u16 = 1;

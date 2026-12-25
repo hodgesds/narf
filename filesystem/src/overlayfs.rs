@@ -25,8 +25,8 @@ use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
-    AclType, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
+    AclType, DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -910,9 +910,12 @@ async fn set_dir_times(dir: &dyn DirOps, times: Option<LayerTimes>) -> Result<()
     }
 }
 
-/// What an overlay shows of the times of an inode that `attrs` describes.
+/// What an overlay shows of the times and flags of an inode that `attrs`
+/// describes. LINUX-GAP: only the flags of a file that is in the upper layer
+/// can be changed (`ovl_fileattr_set`), and a copy there starts without them
+/// (`ovl_copy_fileattr`).
 /// LINUX-GAP: `st_dev` and `st_nlink` are not the overlay's own yet.
-fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
+fn shown_attrs(attrs: InodeAttrs) -> InodeAttrs {
     InodeAttrs {
         atime_ns: attrs.atime_ns,
         ctime_ns: attrs.ctime_ns,
@@ -920,6 +923,8 @@ fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
         has_times: attrs.has_times,
         // Not shown while it is not `tracked`, but an overlay on this one asks.
         nlink: attrs.nlink,
+        flags: attrs.flags,
+        statx_flags: attrs.statx_flags,
         ..InodeAttrs::default()
     }
 }
@@ -2352,11 +2357,16 @@ impl DirOps for OverlayDir {
 
     fn inode_attrs(&self) -> InodeAttrs {
         self.top_dir()
-            .map_or_else(InodeAttrs::default, |dir| shown_times(dir.inode_attrs()))
+            .map_or_else(InodeAttrs::default, |dir| shown_attrs(dir.inode_attrs()))
     }
 
     fn dir_mtime_ns(&self) -> WallNs {
         self.top_dir().map_or(0, |dir| dir.dir_mtime_ns())
+    }
+
+    /// `ovl_copyflags` from the real inode.
+    fn dir_inode_flags(&self) -> u32 {
+        self.top_dir().map_or(0, |dir| dir.dir_inode_flags())
     }
 
     fn set_dir_times_async<'a>(
@@ -3143,10 +3153,11 @@ impl FileOps for OverlayFile {
 
     /// `ovl_fileattr_set`. LINUX-GAP: for a file that is not copied up yet
     /// there is no copy-up here, as it can wait.
-    fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
-        self.copied_up()
-            .ok_or(FsError::Unsupported)?
-            .set_inode_flags(flags)
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.copied_up().ok_or(FsError::Unsupported)?;
+            upper.fileattr_set(attr).await
+        })
     }
 
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
@@ -3192,7 +3203,7 @@ impl FileOps for OverlayFile {
             Some(upper) => upper.inode_attrs(),
             None => match self.copied_up() {
                 Some(upper) => upper.inode_attrs(),
-                None => shown_times(self.lower.inode_attrs()),
+                None => shown_attrs(self.lower.inode_attrs()),
             },
         }
     }
@@ -3441,6 +3452,10 @@ impl FileOps for OverlayFile {
 
     fn is_shmem(&self) -> bool {
         self.active().is_shmem()
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.active().with_shared_policy(f)
     }
 
     fn supports_mmap_fault(&self) -> bool {

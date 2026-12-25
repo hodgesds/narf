@@ -2780,8 +2780,10 @@ work (refcount-style) until they too are released.
 `TmpFs` is a distinct Linux-compatible in-memory filesystem instance, rather
 than an alias for unlimited `MemFs`. `TmpFsOptions` parses `size=`,
 `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`, `noswap`, `inode32`,
-`inode64`, `huge=never`, and the allocation policies NARF can truthfully
-honour (`mpol=default|local`). Default block and inode limits are half of
+`inode64`, `huge=never`, and `mpol=`: every policy that Linux `mpol_parse_str`
+takes, over nodes with memory. A new file starts with the mount's policy for all
+its pages, as if `mbind` had set it; a remount changes it for later files, and
+`mpol=default` there changes nothing (`shmem_reconfigure`). Default block and inode limits are half of
 managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
@@ -4988,6 +4990,13 @@ it to an unsigned long, an effectively unlimited allowance); text that is not
 an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
 per online CPU before charging the mapping address space (`userspace/` §3.1).
 
+`kernel.perf_event_max_sample_rate` and `kernel.perf_cpu_time_max_percent` are
+0644 `proc_dointvec_minmax` ints over `narf_lib::perf_limits::LIMITS`, which boot
+at 100000 and 25. The rate is at least 1 and refuses a write (`EINVAL`) while the
+percentage is 0 or 100, which switch the time throttle off with Linux's warning;
+the percentage is 0 to 100, and a write of either recomputes the allowed length
+of a sample. Both can be given on the command line as `sysctl.kernel.*`.
+
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them
 to an opener holding `CAP_SYSLOG` in the initial user namespace
@@ -5006,7 +5015,7 @@ file mode allowed) and anything else is `EINVAL`. It boots at **0** and
 user profiles its own tasks in user mode and reads zeros from
 `/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
 `sysctl.kernel.perf_event_paranoid=1` on the kernel command line
-(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+(`do_sysctl_args`; `apply_boot_args` reads this name and the two above) or a write of 1
 lets every user profile the kernel for its own tasks and, at
 `kptr_restrict` 0, read the addresses that takes.
 `kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with

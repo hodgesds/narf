@@ -36,6 +36,14 @@ pub fn irqs_enabled() -> bool {
     }
 }
 
+/// Whether somebody up the call chain may hold a spinlock, so that the caller
+/// must not sleep. The locks disable IRQs, so with IRQs on nobody holds one. An
+/// aarch64 system call has them off all along; there the locks are counted.
+#[inline]
+pub fn may_hold_spinlock() -> bool {
+    !irqs_enabled() && narf_lib::sync::irq_safe_locks_held() != Some(0)
+}
+
 /// True iff the calling context can sleep — i.e. is not
 /// currently servicing an IRQ.
 ///
