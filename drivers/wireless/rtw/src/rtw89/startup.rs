@@ -61,18 +61,20 @@ pub struct Startup {
     // combined state through the startup control future's polling frame.
     firmware: Option<alloc::boxed::Box<Firmware<Native>>>,
     identity: Option<Identity>,
-    mac: super::mac_runtime::Mac,
-    radio: super::radio_init::Init,
+    // Boxed like `radio_a` (#4035): these owners made `Startup` ~12 KiB
+    // by value in claim/attach frames.
+    mac: alloc::boxed::Box<super::mac_runtime::Mac>,
+    radio: alloc::boxed::Box<super::radio_init::Init>,
     assets: Option<super::radio_assets::Assets>,
     a_secure_policy: Option<alloc::boxed::Box<super::mac_a_policy::SecurePolicy>>,
-    coex: super::coex_native::Coex,
-    rfk: super::rfk::Rfk,
-    full_radio: super::radio_full::Radio,
+    coex: alloc::boxed::Box<super::coex_native::Coex>,
+    rfk: alloc::boxed::Box<super::rfk::Rfk>,
+    full_radio: alloc::boxed::Box<super::radio_full::Radio>,
     /// RTL8852C radio owner (`radio_c`), the C counterpart of `rfk` +
     /// `full_radio`; unused on B.
-    radio_c: super::radio_c::Radio,
+    radio_c: alloc::boxed::Box<super::radio_c::Radio>,
     /// RTL8851B radio owner (`radio_51`); unused on B and C.
-    radio_51: super::radio_51::Radio,
+    radio_51: alloc::boxed::Box<super::radio_51::Radio>,
     /// RTL8852A radio owner (`radio_a`); unused on B, C and RTL8851B.
     /// Boxed: the owner is 104 bytes and `Startup` is built and moved by
     /// value in `claim`/`claim_reset`/`attach_cold`, whose frames grew
@@ -140,6 +142,7 @@ impl Startup {
     /// This performs actual PCI parking, BAR mapping and physical cut access;
     /// BME-off/MAC-OFF never become reclamation evidence. No constructor is
     /// called by the diagnostic probe while packet/RF startup remains absent.
+    #[inline(never)]
     pub unsafe fn claim(
         device: BusDevice,
         authority: Cap<BusDeviceCap, Write>,
@@ -152,15 +155,15 @@ impl Startup {
             native: None,
             firmware: None,
             identity: None,
-            mac: super::mac_runtime::Mac::default(),
-            radio: super::radio_init::Init::default(),
+            mac: alloc::boxed::Box::default(),
+            radio: alloc::boxed::Box::default(),
             assets: None,
             a_secure_policy: None,
-            coex: super::coex_native::Coex::default(),
-            rfk: super::rfk::Rfk::default(),
-            full_radio: super::radio_full::Radio::default(),
-            radio_c: super::radio_c::Radio::default(),
-            radio_51: super::radio_51::Radio::default(),
+            coex: alloc::boxed::Box::default(),
+            rfk: alloc::boxed::Box::default(),
+            full_radio: alloc::boxed::Box::default(),
+            radio_c: alloc::boxed::Box::default(),
+            radio_51: alloc::boxed::Box::default(),
             radio_a: alloc::boxed::Box::default(),
             station_controller: None,
             station_binding: None,

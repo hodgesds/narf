@@ -976,7 +976,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
         0,
         mhi_host::errno::EINVAL,
     ))?;
-    let (fw, api) = load_firmware(s.fw_dir).await?;
+    let (fw, api) = super::future_heap::build(|| load_firmware(s.fw_dir)).await?;
     let params = ControllerParams::ath11k(s.io.mmio.len.min(u32::MAX as u64) as u32, s.nr_irqs);
     let mut ctrl = MhiController::new(Bar0Mhi { io: s.io }, cfg, params)?;
     if pci_ops_have_wakeup(s.device) {
@@ -993,7 +993,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
             params.timeout_ms
         );
         ctrl.set_firmware(fw);
-        ctrl.sync_power_up().await?;
+        super::future_heap::build(|| ctrl.sync_power_up()).await?;
         // ath11k_pci_start → ath11k_pci_select_static_window.
         if s.io.static_window.is_some() {
             s.io.write(
@@ -1002,13 +1002,13 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
                 true,
             );
         }
-        ctrl.prepare_for_transfer("IPCR").await
+        super::future_heap::build(|| ctrl.prepare_for_transfer("IPCR")).await
     }
     .await;
     if let Err(e) = result {
         // A failed MHI start can still have live BHIe/context DMA.  Reset the
         // function before this owner drops those allocations.
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return Err(e);
     }
     let st = ctrl.stats;
@@ -1037,7 +1037,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
 /// never meaningful after that task gives up.  Clear both along with the
 /// public readiness state after the controller has reset the device.
 async fn abort_mhi_bring_up(ctrl: &mut MhiController<Bar0Mhi>) {
-    ctrl.abort_bring_up().await;
+    super::future_heap::build(|| ctrl.abort_bring_up()).await;
     reset_mhi_task_state();
 }
 
@@ -1062,10 +1062,12 @@ fn reset_mhi_task_state() {
 pub async fn mhi_task(s: MhiStart) {
     use core::fmt::Write as _;
     MHI_UP.store(false, Ordering::Release);
-    match mhi_bring_up(s).await {
+    // Dyn heap futures (#4035): awaiting the stages directly inlines
+    // their polls into this frame (24 KiB, head of the worst path).
+    match super::future_heap::build(|| mhi_bring_up(s)).await {
         Ok((ctrl, api)) => {
             MHI_UP.store(true, Ordering::Release);
-            wlfw_bring_up(ctrl, s, api).await;
+            super::future_heap::build(|| wlfw_bring_up(ctrl, s, api)).await;
         }
         Err(e) => {
             // `load_firmware` and `MhiController::new` can fail before an
@@ -1109,7 +1111,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
     diag::set_wifi_stage(WifiStage::Control);
     let Some(fw) = wlfw::NarfFirmware::new() else {
         let mut ctrl = ctrl;
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return wlfw_fail(wlfw::WlfwError::new(
             wlfw::step::NO_FW_AUTHORITY,
             0,
@@ -1152,7 +1154,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
         None => cfg,
     }) else {
         let mut ctrl = ctrl;
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return wlfw_fail(wlfw::WlfwError::new(
             wlfw::step::UNSUPPORTED,
             0,
@@ -1165,7 +1167,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
     };
     // ab->fw (ath11k_qmi_m3_load takes the M3 IE from it).
     w.fw_api = api;
-    match w.run_to_fw_ready().await {
+    match super::future_heap::build(|| w.run_to_fw_ready()).await {
         Ok(info) => {
             let st = w.client.stats;
             let _ = writeln!(
@@ -1189,12 +1191,12 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
                 st.bad_frames
             );
             // Linux: ath11k_core_qmi_firmware_ready.
-            super::core::pci_start(w, smbios.alpha2).await;
+            super::future_heap::build(|| super::core::pci_start(w, smbios.alpha2)).await;
         }
         Err(e) => {
             // The QMI owner has handed target-memory DMA to firmware by this
             // point on several failure paths.  Stop MHI before `w` drops it.
-            abort_mhi_bring_up(&mut w.client.pipe).await;
+            super::future_heap::build(|| abort_mhi_bring_up(&mut w.client.pipe)).await;
             wlfw_fail(e);
         }
     }

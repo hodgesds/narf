@@ -3438,7 +3438,7 @@ impl ColdBoot {
     pub async unsafe fn modeset_display(
         &mut self,
         crtc: u8,
-        fill: impl FnMut(u32, &mut [u32]),
+        fill: impl FnMut(u32, &mut [u32]) + Send,
     ) -> Result<Modeset, ModesetError> {
         // SAFETY: the caller's obligations.
         unsafe { self.modeset_display_mode(crtc, fill, None) }.await
@@ -3451,7 +3451,7 @@ impl ColdBoot {
     pub async unsafe fn modeset_display_mode(
         &mut self,
         crtc: u8,
-        mut fill: impl FnMut(u32, &mut [u32]),
+        mut fill: impl FnMut(u32, &mut [u32]) + Send,
         want: Option<Timing>,
     ) -> Result<Modeset, ModesetError> {
         // dcn401_prepare_bandwidth: pinned before any configuration change.
@@ -3473,7 +3473,7 @@ impl ColdBoot {
     async unsafe fn modeset_display_once(
         &mut self,
         crtc: u8,
-        mut fill: impl FnMut(u32, &mut [u32]),
+        mut fill: impl FnMut(u32, &mut [u32]) + Send,
         want: Option<Timing>,
     ) -> Result<Modeset, ModesetError> {
         self.teardowns.check_idle()?;
@@ -3546,7 +3546,7 @@ impl ColdBoot {
     /// As for `modeset_display`: every display of this owner stopped.
     pub async unsafe fn modeset_displays(
         &mut self,
-        fill: impl FnMut(u8, u32, &mut [u32]),
+        fill: impl FnMut(u8, u32, &mut [u32]) + Send,
         want: impl Fn(usize) -> Option<Timing>,
         crtc_of: impl Fn(usize) -> Option<u8>,
     ) -> Result<Configuration, ModesetError> {
@@ -3575,7 +3575,7 @@ impl ColdBoot {
     /// As for `modeset_displays`.
     pub async unsafe fn modeset_routed(
         &mut self,
-        mut fill: impl FnMut(u8, u32, &mut [u32]),
+        mut fill: impl FnMut(u8, u32, &mut [u32]) + Send,
         want: impl Fn(usize) -> Option<Timing>,
         crtc_of: impl Fn(usize) -> Option<u8>,
         mst: &[MstRoute<'_>],
@@ -3602,7 +3602,7 @@ impl ColdBoot {
     /// As for `modeset_displays`.
     async unsafe fn modeset_displays_once(
         &mut self,
-        mut fill: impl FnMut(u8, u32, &mut [u32]),
+        mut fill: impl FnMut(u8, u32, &mut [u32]) + Send,
         want: impl Fn(usize) -> Option<Timing>,
         crtc_of: impl Fn(usize) -> Option<u8>,
         mst: &[MstRoute<'_>],
@@ -3864,7 +3864,7 @@ impl ColdBoot {
         pipes: DisplayPipes,
         selection: &Selection,
         plan: &dml::Plan,
-        fill: &mut impl FnMut(u8, u32, &mut [u32]),
+        fill: &mut (impl FnMut(u8, u32, &mut [u32]) + Send),
     ) -> Result<Modeset, ModesetError> {
         self.select_display(pipe)?;
         self.teardowns
@@ -3905,7 +3905,7 @@ impl ColdBoot {
         pipes: DisplayPipes,
         selection: &Selection,
         plan: &dml::Plan,
-        fill: &mut impl FnMut(u8, u32, &mut [u32]),
+        fill: &mut (impl FnMut(u8, u32, &mut [u32]) + Send),
     ) -> Result<Modeset, ModesetError> {
         let odm = pipes.odm;
         let (primary, overlays) = plane_requests(selection, pipe, &pipes);
@@ -5245,7 +5245,7 @@ impl ColdBoot {
     /// lit and must stay published as they are.
     pub async unsafe fn modeset_beside(
         &mut self,
-        mut fill: impl FnMut(u8, u32, &mut [u32]),
+        mut fill: impl FnMut(u8, u32, &mut [u32]) + Send,
         want: impl Fn(usize) -> Option<Timing>,
         crtc_of: impl Fn(usize) -> Option<u8>,
         mst: &[MstRoute<'_>],

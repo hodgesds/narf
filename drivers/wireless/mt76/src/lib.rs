@@ -52,6 +52,74 @@ mod creator;
 #[path = "module_tests.rs"]
 mod tests;
 
+/// Heap-retain infrequent control futures outside their callers,
+/// type-erased so polling cannot inline the child's state machine
+/// into the parent frame (#4035). Pure alloc/core: both builds.
+pub mod future_heap {
+    use alloc::boxed::Box;
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[inline(never)]
+    pub fn build<'a, F: Future + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output, F> {
+        HeapFuture {
+            inner: Erased(Box::pin(make())),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Type-erased heap future. `F` is retained only as a phantom marker so
+    /// this type is `Send`/`Sync` exactly when the erased future is — the
+    /// same auto traits `Pin<Box<F>>` had before type erasure (#4035) — while
+    /// the future itself lives behind a `dyn` pointer and polls indirectly.
+    pub struct HeapFuture<'a, T, F = ()> {
+        inner: Erased<'a, T>,
+        _marker: core::marker::PhantomData<F>,
+    }
+
+    struct Erased<'a, T>(Pin<Box<dyn Future<Output = T> + 'a>>);
+
+    // SAFETY: `Erased` is private and reachable only through `HeapFuture`,
+    // whose `PhantomData<F>` gates `Send`/`Sync` on the erased future `F`
+    // itself, so moving/sharing a `HeapFuture` moves/shares `F` only when
+    // `F: Send`/`F: Sync` allows it. Polling needs `&mut HeapFuture` and
+    // dropping needs ownership, so `&HeapFuture` cannot touch the future.
+    unsafe impl<T> Send for Erased<'_, T> {}
+    // SAFETY: as for `Send`.
+    unsafe impl<T> Sync for Erased<'_, T> {}
+    // The erased future is heap-pinned behind the box, so moving a
+    // `HeapFuture` never moves it, whatever `F`'s own `Unpin` is.
+    impl<T, F> Unpin for HeapFuture<'_, T, F> {}
+
+    impl<T, F> HeapFuture<'_, T, F> {
+        /// Pin-projection for manual polling, as `Pin::as_mut` was used on
+        /// the `pin!`ed futures this type replaces.
+        pub fn as_mut(&mut self) -> Pin<&mut Self> {
+            Pin::new(self)
+        }
+    }
+
+    impl<T, F> core::fmt::Debug for HeapFuture<'_, T, F> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("HeapFuture").finish_non_exhaustive()
+        }
+    }
+
+    impl<T, F> Future for HeapFuture<'_, T, F> {
+        type Output = T;
+
+        // Keep reconstruction/control polling separate under fat LTO too.
+        // This indirection is used only outside packet/IRQ fast paths.
+        #[inline(never)]
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.get_mut().inner.0.as_mut().poll(cx)
+        }
+    }
+}
+
 /// Kernel services under one name in both builds.
 pub mod mt76_gro_eligibility;
 pub mod mt76_rx_reassembly;

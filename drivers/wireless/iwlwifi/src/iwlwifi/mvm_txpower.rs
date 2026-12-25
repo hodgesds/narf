@@ -44,7 +44,7 @@ impl Owner {
     /// from the acknowledged one.
     pub(in crate::iwlwifi) async fn service_user_tx_power(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if !self.user_tx_power_pending() || !self.hardware.take_user_tx_power_pending() {
             return Ok(());
