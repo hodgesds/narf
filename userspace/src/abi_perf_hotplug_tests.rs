@@ -133,6 +133,52 @@ kernel_test_in!(
     smoke_abi_perf_sleeping_cpu_keeps_its_events
 );
 
+/// An event that goes on at another CPU keeps what it counted and counts there,
+/// and is that CPU's from then on.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_event_moves_to_another_cpu() -> TestResult {
+    use crate::perf_event::events_walked_for_test;
+    use crate::perf_event::hotplug::move_event_for_test;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let online = narf_lib::smp::online_bitmap();
+        let Some(other) = online.iter().find(|&other| other != cpu) else {
+            // Nowhere to go.
+            return Ok(());
+        };
+        let clock = match open_on(PERF_COUNT_SW_CPU_CLOCK, cpu) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open an event of a CPU"),
+        };
+        pass_time();
+        let events_of = |cpu: usize| events_walked_for_test(0, cpu).1;
+        let before = (events_of(cpu), events_of(other));
+        let counted = read_times(clock)?;
+        if !move_event_for_test(clock as u32, other) {
+            return Err("the event to move is not there");
+        }
+        let after = (events_of(cpu), events_of(other));
+        pass_time();
+        let moved = read_times(clock)?;
+        let _ = call(Syscall::Close.raw(), a0(clock));
+        if after.0 + 1 != before.0 || after.1 != before.1 + 1 {
+            return Err("an event that moved is not in the context of its new CPU alone");
+        }
+        if counted.iter().zip(&moved).any(|(old, new)| new <= old) {
+            return Err("an event that moved does not go on from its count and times");
+        }
+        if events_of(other) != before.1 {
+            return Err("an event that moved is still there after its close");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_event_moves_to_another_cpu
+);
+
 /// A CPU that is down has no breakpoint armed. Those of its events are armed again
 /// when it is back, unless it was unplugged.
 #[cfg(target_arch = "x86_64")]
