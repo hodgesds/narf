@@ -408,6 +408,10 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Cleared by a remount read-write, or when a remount read-only
     /// fails and the mount thaws back to read-write.
     frozen: core::sync::atomic::AtomicBool,
+    /// Held while a read dirties an inode with its access time, which takes no
+    /// other lock of the volume, so that a freeze can wait for it
+    /// (`sb_start_write_trylock`). Before the state of the node.
+    access_times: IrqSafeSpinLock<()>,
     /// `errors=` in force (`mount_opts::ErrorsPolicy::code`): seeded from
     /// `s_errors` at mount, overridden by a mount/remount option, and
     /// consulted by `fs_error`. Stored like `read_only` so a remount can
@@ -1099,6 +1103,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             read_only: core::sync::atomic::AtomicBool::new(read_only),
             shut_down: core::sync::atomic::AtomicBool::new(false),
             frozen: core::sync::atomic::AtomicBool::new(false),
+            access_times: IrqSafeSpinLock::new(()),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
@@ -3632,7 +3637,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 };
                 let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
                 // Until the inode is written and the blocks are free.
-                let change = self.map_move(inode_no);
+                let change = self.map_move(inode_no).await;
                 let mut deferred = free_list::FreeList::default();
                 let freed = self
                     .extent_free_range(inode_no, inode, start32, until, &mut deferred)
@@ -3652,7 +3657,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
-            let change = self.map_move(inode_no);
+            let change = self.map_move(inode_no).await;
             let mut deferred = free_list::FreeList::default();
             let freed = self
                 .blockmap_free_range(inode, at, chunk_end, &mut deferred)

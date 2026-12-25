@@ -340,9 +340,11 @@ pub(crate) fn bpf_obj_get_info_by_fd(attr_uptr: u64, size: usize) -> i64 {
     // Linux's order (`fdget` in `bpf_obj_get_info_by_fd`, then the per-object
     // handler's `copy_from_user`). A caller probing with a bad fd and a NULL
     // buffer must hear about the fd.
-    let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
-        Some(Some(o)) => o,
-        _ => return -EBADF,
+    let found = fd::with_table(current_task_id(), |t| {
+        t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))
+    });
+    let Some((ops, file)) = found.flatten() else {
+        return -EBADF;
     };
     if uinfo == 0 && user_len != 0 {
         return -EFAULT;
@@ -354,7 +356,7 @@ pub(crate) fn bpf_obj_get_info_by_fd(attr_uptr: u64, size: usize) -> i64 {
         None => return -EINVAL,
     };
     if let Some(f) = any.downcast_ref::<ProgFile>() {
-        return prog_info(attr_uptr, uinfo, user_len, &f.prog());
+        return prog_info(attr_uptr, uinfo, user_len, &f.prog(), &file);
     }
     if let Some(f) = any.downcast_ref::<MapFile>() {
         return map_info(attr_uptr, uinfo, user_len, &f.map());
@@ -375,11 +377,31 @@ pub(crate) fn bpf_obj_get_info_by_fd(attr_uptr: u64, size: usize) -> i64 {
     -EINVAL
 }
 
+/// `anon_inode_getfd`: the file behind the new descriptor `number` keeps the
+/// credential of `task`, which opened it.
+pub(crate) fn note_bpf_opener(task: u64, number: u32) {
+    if let Some(file) = fd::with_table(task, |t| t.description(number)).flatten() {
+        file.opened_by(task);
+    }
+}
+
+/// `bpf_dump_raw_ok`: the native image names kernel addresses, so the rule of
+/// `/proc/kallsyms` decides who reads it. The credential that opened `file`
+/// counts, not the caller's.
+fn bpf_dump_raw_ok(file: &crate::fd::OpenFileDescription) -> bool {
+    use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
+    kallsyms_show_value(|| match file.opener() {
+        Some(opener) => opener.capable(CAP_SYSLOG),
+        None => capable(CAP_SYSLOG),
+    })
+}
+
 fn prog_info(
     attr_uptr: u64,
     uinfo: u64,
     user_len: usize,
     prog: &alloc::sync::Arc<narf_bpf::prog::BpfProg>,
+    file: &crate::fd::OpenFileDescription,
 ) -> i64 {
     let mut uin = [0u8; PROG_INFO_LEN];
     if let Err(e) = read_user_info(uinfo, user_len, &mut uin) {
@@ -393,7 +415,7 @@ fn prog_info(
     let xlated_cap = u32_at(&uin, PI_XLATED_PROG_LEN) as usize;
     let jited_cap = u32_at(&uin, PI_JITED_PROG_LEN) as usize;
     let xlated_uptr = u64_at(&uin, PI_XLATED_PROG_INSNS);
-    let jited_uptr = u64_at(&uin, PI_JITED_PROG_INSNS);
+    let mut jited_uptr = u64_at(&uin, PI_JITED_PROG_INSNS);
 
     // The in-value of `nr_map_ids` is the caller's array capacity; the
     // out-value is the true count. Both halves matter: a caller sizing its
@@ -449,7 +471,9 @@ fn prog_info(
 
     let jited = prog.jited_bytes();
     let want_jited = jited_cap.min(jited.len());
-    if want_jited > 0 {
+    if want_jited > 0 && !bpf_dump_raw_ok(file) {
+        jited_uptr = 0;
+    } else if want_jited > 0 {
         // SAFETY: `copy_to_user` validates the caller-provided buffer. The
         // source is the sealed text mapping held live by `prog`'s `Arc`.
         if let Err(e) = unsafe { copy_to_user(jited_uptr, &jited[..want_jited]) } {
@@ -766,7 +790,8 @@ pub(crate) fn bpf_btf_get_next_id(attr_uptr: u64, size: usize) -> i64 {
 /// that created the object. Closing the original leaves this one working, which
 /// is the entire reason `GET_FD_BY_ID` exists.
 fn install_fd(ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> i64 {
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    let task = current_task_id();
+    match fd::install(task, crate::fd::FdEntry {
             ops,
             offset: 0,
             // As `bpf_prog_new_fd` / `bpf_map_new_fd`: `O_CLOEXEC`, because a
@@ -774,7 +799,10 @@ fn install_fd(ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> i64 {
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
         }) {
-        Some(n) => n as i64,
+        Some(n) => {
+            note_bpf_opener(task, n);
+            n as i64
+        }
         None => -EMFILE,
     }
 }
