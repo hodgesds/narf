@@ -26,7 +26,7 @@ pub use narf_drivers_net_core::*;
 #[cfg(all(feature = "module", not(feature = "builtin")))]
 pub(crate) use os::narf_drivers_net_core::*;
 
-#[cfg(feature = "builtin")]
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
 mod creator;
 mod regio;
 

@@ -28,6 +28,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
 
+#[cfg(feature = "kernel-test")]
 mod creator;
 pub mod structops;
 

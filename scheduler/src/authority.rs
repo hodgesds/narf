@@ -13,7 +13,7 @@ use alloc::{
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Waker};
 use narf_capabilities::{
-    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Create, Grant, Read, Rights, Write,
+    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Grant, Read, Rights, Write,
 };
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 

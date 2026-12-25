@@ -44,9 +44,23 @@ pub use narf_drivers_storage_mtd as mtd;
 // Shared SD/MMC/UFS helpers (emmc, sd_proto, ufs, req_gate) live in core.
 pub use narf_drivers_storage_core::*;
 
+// For the smokes, which are its only use.
+#[cfg(all(
+    feature = "ahci",
+    feature = "ata_piix",
+    feature = "megaraid",
+    feature = "mpt3sas",
+    feature = "pvscsi",
+    feature = "rtsx",
+    feature = "sdhci",
+    feature = "smartpqi",
+    feature = "vmd",
+    target_arch = "x86_64"
+))]
+mod creator;
+
 // Smokes reach into driver + helper internals via the re-exports above, so
 // gate on all driver features. `default` enables them all.
-mod creator;
 #[cfg(all(
     feature = "ahci",
     feature = "ata_piix",

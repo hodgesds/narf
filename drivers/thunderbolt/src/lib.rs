@@ -39,7 +39,10 @@ pub mod adapter;
 pub mod cm;
 #[cfg(feature = "builtin")]
 pub mod control;
-#[cfg(feature = "builtin")]
+#[cfg(all(
+    feature = "builtin",
+    any(feature = "kernel-test", target_arch = "x86_64")
+))]
 mod creator;
 #[cfg(feature = "builtin")]
 mod dataring;
