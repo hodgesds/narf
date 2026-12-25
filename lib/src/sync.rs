@@ -21,6 +21,8 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+use crate::tracepoint;
+
 // ──────────────────────────────────────────────────────────────────
 // Spin-wait hook — drain work that a masked spinner would otherwise
 // stall (TLB shootdowns).
@@ -178,21 +180,60 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// The wait for a taken spinlock as `lock:contention_begin` and
+/// `lock:contention_end` report it (Linux `queued_spin_lock_slowpath`). An
+/// acquire that does not wait has no part in it but for one test of a local.
+struct Contention {
+    /// The lock waited for, once its wait was reported.
+    lock: usize,
+    waited: bool,
+}
+
+impl Contention {
+    const NONE: Self = Self {
+        lock: 0,
+        waited: false,
+    };
+
+    /// `lock` is taken: this CPU waits. Only the first call does anything.
+    #[inline(always)]
+    fn begin(&mut self, lock: *const ()) {
+        if !self.waited {
+            self.waited = true;
+            if tracepoint::contention_enabled() {
+                self.lock = lock as usize;
+                tracepoint::contention_begin(self.lock, tracepoint::LCB_F_SPIN);
+            }
+        }
+    }
+
+    /// The lock is this CPU's.
+    #[inline(always)]
+    fn end(self) {
+        if self.lock != 0 {
+            tracepoint::contention_end(self.lock, 0);
+        }
+    }
+}
+
 impl<T: ?Sized> SpinLock<T> {
     /// Acquire the lock. Caller asserts IRQs are enabled via the zero-sized
     /// witness `IrqsEnabled` — a future `frame/` will mint this from the
     /// per-CPU IRQ-state register as proof.
     #[inline]
     pub fn lock(&self, _: IrqsEnabled) -> SpinLockGuard<'_, T, IrqsEnabled> {
+        let mut wait = Contention::NONE;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while self.locked.load(Ordering::Relaxed) {
+                wait.begin(self as *const Self as *const ());
                 spin_loop();
             }
         }
+        wait.end();
         SpinLockGuard {
             lock: self,
             _irq: IrqsEnabled,
@@ -344,6 +385,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         // (see below). Uncontended acquires never do, so they can skip the
         // marker clear — and, crucially, the `current_cpu()` read it needs.
         let mut marked = false;
+        let mut wait = Contention::NONE;
         while self
             .inner
             .locked
@@ -351,6 +393,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             .is_err()
         {
             while self.inner.locked.load(Ordering::Relaxed) {
+                wait.begin(self as *const Self as *const ());
                 spin_loop();
                 spins = spins.wrapping_add(1);
                 if spins & 0xFF == 0 {
@@ -377,6 +420,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
                 slot.store(0, Ordering::Release);
             }
         }
+        wait.end();
         IrqSafeSpinLockGuard {
             lock: &self.inner,
             saved,
@@ -737,9 +781,12 @@ impl<T: ?Sized> TicketSpinLock<T> {
     /// needed — an IPI can be taken while spinning.
     #[inline]
     fn wait_for_ticket(&self, ticket: usize) {
+        let mut wait = Contention::NONE;
         while self.now_serving.load(Ordering::Acquire) != ticket {
+            wait.begin(self as *const Self as *const ());
             spin_loop();
         }
+        wait.end();
     }
 
     /// Hand the lock to the next ticket holder.
@@ -907,7 +954,9 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
         // (see below). Uncontended acquires never do, so they can skip the
         // marker clear — and, crucially, the `current_cpu()` read it needs.
         let mut marked = false;
+        let mut wait = Contention::NONE;
         while self.inner.now_serving.load(Ordering::Acquire) != ticket {
+            wait.begin(self as *const Self as *const ());
             spin_loop();
             spins = spins.wrapping_add(1);
             if spins & 0xFF == 0 {
@@ -932,6 +981,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
                 slot.store(0, Ordering::Release);
             }
         }
+        wait.end();
         IrqSafeTicketSpinLockGuard {
             lock: &self.inner,
             saved,

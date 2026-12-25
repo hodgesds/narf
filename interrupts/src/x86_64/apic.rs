@@ -1472,6 +1472,58 @@ pub unsafe fn program_current_lvt_pc_nmi(masked: bool) -> bool {
     }
 }
 
+/// The number of extended LVT entries (`APIC_EILVT_NR_MAX`), and the register of
+/// the first (`APIC_EILVTn(0)`).
+const EILVT_COUNT: u8 = 4;
+const EILVT_BASE: usize = 0x500;
+
+/// Whether an extended LVT entry that reads `old` may become `new`
+/// (`eilvt_entry_is_changeable`): not one that interrupts for something else.
+/// The delivery status is no part of what it is set to: it says that an
+/// interrupt is on its way, and NARF sets an entry again while it is in use.
+const fn eilvt_is_changeable(old: u32, new: u32) -> bool {
+    const DELIVERY_STATUS: u32 = 1 << 12;
+    old & LVT_MASKED as u32 != 0 || new & !(LVT_MASKED as u32) == old & !DELIVERY_STATUS
+}
+
+/// `setup_APIC_eilvt(offset, 0, APIC_DELIVERY_MODE_NMI, 0)`: have what this CPU
+/// interrupts for through the AMD extended LVT entry `offset` come as an NMI.
+/// Returns false if there is no such entry, or it is in use.
+///
+/// # Safety
+/// CPL=0 on an AMD CPU whose firmware gave the caller's device this entry, with
+/// APIC bring-up complete and interrupts masked.
+pub unsafe fn program_current_eilvt_nmi(offset: u8) -> bool {
+    const APIC_DM_NMI: u32 = 0x400;
+    if offset >= EILVT_COUNT {
+        return false;
+    }
+    if x2apic_active() {
+        const APIC_EILVT0_MSR: u32 = 0x850;
+        let msr = APIC_EILVT0_MSR + u32::from(offset);
+        let Ok(old) = narf_arch::x86_64::msr::rdmsr_or_gp_nested(msr) else {
+            return false;
+        };
+        return eilvt_is_changeable(old as u32, APIC_DM_NMI)
+            && narf_arch::x86_64::msr::wrmsr_or_gp_nested(msr, u64::from(APIC_DM_NMI)).is_ok();
+    }
+    let mapped_base = LAPIC_VA.load(Ordering::Acquire);
+    if mapped_base == 0 {
+        return false;
+    }
+    let register = (mapped_base + EILVT_BASE + 0x10 * usize::from(offset)) as *mut u32;
+    // SAFETY: remap_mmio published a permanent, device-typed mapping of the
+    // register page, which this aligned register is in; the caller vouches for
+    // the entry.
+    unsafe {
+        if !eilvt_is_changeable(core::ptr::read_volatile(register), APIC_DM_NMI) {
+            return false;
+        }
+        core::ptr::write_volatile(register, APIC_DM_NMI);
+    }
+    true
+}
+
 unsafe fn program_xapic_lvt_pc(mapped_base: usize, vector: u8, masked: bool) -> bool {
     if mapped_base == 0 {
         return false;
@@ -1481,6 +1533,23 @@ unsafe fn program_xapic_lvt_pc(mapped_base: usize, vector: u8, masked: bool) -> 
     unsafe { narf_arch::x86_64::pmi::program_lvt_pc(mapped_base, vector, false, masked) };
     true
 }
+
+/// eilvt_entry_is_changeable: a masked entry, and one that has the value
+/// already, on its way or not.
+fn smoke_eilvt_entry_changes() -> narf_kernel_test::TestResult {
+    const NMI: u32 = 0x400;
+    let ok = eilvt_is_changeable(0x1_0000, NMI)
+        && eilvt_is_changeable(0x1_00f9, NMI)
+        && eilvt_is_changeable(NMI, NMI)
+        && eilvt_is_changeable(0x1400, NMI)
+        && !eilvt_is_changeable(0xf9, NMI)
+        && !eilvt_is_changeable(0x10f9, NMI);
+    if !ok {
+        return narf_kernel_test::TestResult::Fail("an extended LVT entry in use was taken");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("interrupts/pmi", smoke_eilvt_entry_changes);
 
 fn smoke_pmi_mapped_register_access() -> narf_kernel_test::TestResult {
     let mut registers = [0xa5a5_a5a5u32; 256];
