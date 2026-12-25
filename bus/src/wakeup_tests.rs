@@ -428,9 +428,9 @@ kernel_test_in!("bus/wakeup", smoke_bus_wakeup_platform_device);
 /// its driver or its file enables it. The next device at its place starts
 /// anew.
 fn smoke_bus_wakeup_usb_device() -> TestResult {
-    let name = wakeup::UsbName::new(250, 12, 0x31);
-    if alloc::format!("{name}") != "250-12.1.3"
-        || alloc::format!("{}", wakeup::UsbName::new(250, 12, 0)) != "250-12"
+    let name = wakeup::UsbName::new(250, [12, 1, 23]);
+    if alloc::format!("{name}") != "250-12.1.23"
+        || alloc::format!("{}", wakeup::UsbName::new(250, [12])) != "250-12"
     {
         return TestResult::Fail("the name is not the device's dev_name");
     }

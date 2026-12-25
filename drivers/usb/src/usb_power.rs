@@ -135,8 +135,8 @@ fn key_of(dev: &UsbDev) -> (u8, u8, u64) {
 }
 
 fn name_of(dev: &UsbDev) -> UsbName {
-    let root_port = dev.devpath.split('.').next().and_then(|p| p.parse().ok());
-    UsbName::new(dev.busnum, root_port.unwrap_or(0), dev.route)
+    let ports = dev.devpath.split('.').map(|port| port.parse().unwrap_or(0));
+    UsbName::new(dev.busnum, ports)
 }
 
 /// `usbhid_start`: a boot keyboard may wake the system unless its

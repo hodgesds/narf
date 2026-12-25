@@ -78,14 +78,14 @@ pub struct UsbName {
 }
 
 impl UsbName {
-    /// The device on `root_port` of bus `bus`, or below it: `route` is its
-    /// route string, one hub port per 4 bits with the topmost hub's first.
-    pub fn new(bus: u8, root_port: u8, route: u32) -> Self {
-        let mut ports = [root_port, 0, 0, 0, 0, 0];
-        for (tier, port) in ports.iter_mut().skip(1).enumerate() {
-            *port = (route >> (4 * tier) & 15) as u8;
+    /// The device of bus `bus` behind `ports`: the root hub's, then one of each
+    /// hub below it.
+    pub fn new(bus: u8, ports: impl IntoIterator<Item = u8>) -> Self {
+        let mut name = Self { bus, ports: [0; 6] };
+        for (at, port) in name.ports.iter_mut().zip(ports) {
+            *at = port;
         }
-        Self { bus, ports }
+        name
     }
 }
 
