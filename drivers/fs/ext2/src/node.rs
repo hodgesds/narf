@@ -1711,7 +1711,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let mut done = 0usize;
-            let mut waits = 0;
+            let mut waits = narf_memory::reclaim::PageWaits::default();
             loop {
                 let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
                 let written = self
@@ -1722,7 +1722,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     Ok(n) => {
                         done += n;
                         if n != 0 {
-                            waits = 0;
+                            waits = narf_memory::reclaim::PageWaits::default();
                             balance_dirty_pages_ratelimited(&self.wb).await;
                         }
                         // After a short run the next one finds out why: for
