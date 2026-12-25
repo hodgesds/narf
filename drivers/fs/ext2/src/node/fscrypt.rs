@@ -337,6 +337,13 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
     }
 
+    /// The fscrypt context of a new regular file of this directory that has
+    /// no name (`fscrypt_prepare_new_inode`), as [`Self::new_entry`] makes one
+    /// for a file with a name.
+    pub(crate) async fn unnamed_context(&self) -> Result<Option<Vec<u8>>, FsError> {
+        self.new_entry("t", true).await.map(|(_, ctx)| ctx)
+    }
+
     /// [`Self::has_permitted_context`] for inode `child_ino` as it is on
     /// disk (link and rename targets).
     async fn permits_child(&self, child_ino: u32) -> Result<bool, FsError> {

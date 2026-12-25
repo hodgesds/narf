@@ -616,6 +616,17 @@ impl WbInode {
         drop(pin);
     }
 
+    /// An inode without links got one (`inc_nlink`, `linkat` of an
+    /// `O_TMPFILE` file): writeback keeps it again while it is dirty.
+    pub fn restore_nlink(&self) {
+        let _lists = self.bdi.list_lock.lock();
+        let mut st = self.i_lock.lock();
+        st.unlinked = false;
+        if st.pin.is_none() && self.io_list.load(Ordering::Relaxed) != IoList::None as u8 {
+            st.pin = self.ops.upgrade();
+        }
+    }
+
     /// The writeback half of Linux `evict()`: `inode_io_list_del` and
     /// `truncate_inode_pages_final`. Called from the node's drop, when
     /// nothing can be writing it any more.
