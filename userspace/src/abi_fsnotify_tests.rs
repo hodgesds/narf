@@ -400,6 +400,51 @@ kernel_test_in!(
     smoke_abi_inotify_unmount_ends_the_watches
 );
 
+/// A file is gone with its last name, also where `stat` does not go by the number of
+/// names that the filesystem says: an overlay's file of a lower layer.
+fn smoke_abi_inotify_another_name_on_an_overlay() -> TestResult {
+    const LOWER_FILE: &CStr = c"/abi-inotify/lower/f";
+    const MERGED: &CStr = c"/abi-inotify/m";
+    const TWO_NAMES: &CStr = c"/abi-inotify/m/f";
+    const ONE_NAME: &CStr = c"/abi-inotify/m/g";
+    let layers =
+        c"lowerdir=/abi-inotify/lower,upperdir=/abi-inotify/upper,workdir=/abi-inotify/work";
+    with_file(|| {
+        for dir in [
+            c"/abi-inotify/lower",
+            c"/abi-inotify/upper",
+            c"/abi-inotify/work",
+            MERGED,
+        ] {
+            done(call_mkdir(at(dir), 0o755), "mkdir failed")?;
+        }
+        create(LOWER_FILE)?;
+        let linked = call_link(at(LOWER_FILE), at(c"/abi-inotify/lower/l"));
+        done(linked, "link failed")?;
+        create(c"/abi-inotify/lower/g")?;
+        let overlay = a4(at(c"overlay"), at(MERGED), at(c"overlay"), 0, at(layers));
+        done(call(Syscall::Mount.raw(), overlay), "mount failed")?;
+        let of_two = watch_for(TWO_NAMES, IN_DELETE_SELF)?;
+        let of_one = watch_for(ONE_NAME, IN_DELETE_SELF)?;
+        done(call_unlink(at(TWO_NAMES)), "unlink failed")?;
+        done(call_unlink(at(ONE_NAME)), "unlink failed")?;
+        if !told(of_two).is_empty() {
+            return Err("a watch ended while its file had another name");
+        }
+        if !are(&told(of_one), &[(IN_DELETE_SELF, ""), (IN_IGNORED, "")]) {
+            return Err("a watch did not end with the last name of its file");
+        }
+        done(
+            call(Syscall::Umount2.raw(), a1(at(MERGED), 0)),
+            "umount failed",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/inotify",
+    smoke_abi_inotify_another_name_on_an_overlay
+);
+
 /// `IN_EXCL_UNLINK`: nothing about a file that has lost its name.
 fn smoke_abi_inotify_excl_unlink() -> TestResult {
     with_file(|| {

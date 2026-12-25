@@ -288,7 +288,7 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
-    let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
+    let quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {
         as_ref.with_vma_transaction(|| {
@@ -323,18 +323,10 @@ fn publish_in_transaction<T>(
         }
     }
     drop(held);
+    drop(quiesced);
+    // What it replaced, or itself if it failed at the end.
+    crate::mapped_file::close_unmapped(id);
     published
-}
-
-/// `fsnotify_mmap_perm` for a mapping of the calling task's descriptor `fd`.
-#[inline(never)]
-fn ask_mapping(fd: u32, offset: u64, len: u64) -> Result<(), i64> {
-    use crate::fsnotify::{bits, hooks, mark};
-    if !mark::interested(bits::PRE_ACCESS) {
-        return Ok(());
-    }
-    let file = fd::lookup(current_task_id(), fd);
-    file.map_or(Ok(()), |file| hooks::may_map(&file.description, offset, len))
 }
 
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
@@ -423,25 +415,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // mmap and reports EBADF — not EACCES/EINVAL. A caller that opened O_PATH
     // to inspect a path and then tried to map it must be told the descriptor
     // is unusable, which is what sends it back through a real open(2).
-    let file = if !anonymous {
+    let (file, description) = if !anonymous {
         // This is NARF's `fget`: retain the open-file description once and
         // carry that exact object through validation and VMA publication. A
-        // later close or fd-number reuse must not change either the access
-        // mode just authorized or the FileOps object ultimately mapped.
-        let Some((ops, status_flags)) = (if fd >= 0 {
-            fd::with_table(current_task_id(), |table| {
-                table
-                    .get(fd as u32)
-                    .map(|entry| (Arc::clone(&entry.ops), entry.status_flags))
-            })
-            .flatten()
-        } else {
-            None
-        })
-        else {
+        // later close or fd-number reuse must not change the access mode just
+        // authorized, the FileOps object ultimately mapped, or the open file
+        // that the mapping holds.
+        let found = u32::try_from(fd).ok();
+        let Some(found) = found.and_then(|fd| fd::lookup(current_task_id(), fd)) else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
+        let status_flags = found.description.status_flags();
         // `fget` masks out FMODE_PATH. An O_PATH description has neither
         // read nor write mapping authority, so it remains EBADF rather than
         // being misreported as an ordinary EACCES denial.
@@ -463,9 +448,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
-        Some((ops, status_flags))
+        (Some((found.ops, status_flags)), Some(found.description))
     } else {
-        None
+        (None, None)
     };
 
     let huge_size = if flags & MAP_HUGETLB != 0 {
@@ -485,8 +470,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         narf_memory::hugepage::HugeSize::G1 => narf_memory::hugepage::HUGEPAGE_1G_BYTES,
     });
     // `vm_mmap_pgoff` -> `fsnotify_mmap_perm`, ahead of `do_mmap`.
-    if file.is_some() {
-        if let Err(errno) = ask_mapping(fd as u32, offset, args.arg1) {
+    if let Some(description) = &description {
+        if let Err(errno) = crate::fsnotify::hooks::may_map(description, offset, args.arg1) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -499,11 +484,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     // `path_noexec(&file->f_path)`, decided once for the mapping: it refuses
     // `PROT_EXEC` below and clears the mapping's `VM_MAYEXEC`.
-    let noexec = file.as_ref().is_some_and(|(ops, _)| {
-        let description =
-            fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten();
-        path_noexec(&**ops, description.as_deref())
-    });
+    let noexec =
+        (file.as_ref()).is_some_and(|(ops, _)| path_noexec(&**ops, description.as_deref()));
     // `mm/mmap.c::do_mmap`:
     //
     // ```text
@@ -842,16 +824,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     //
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
-    // Held until the mapping has it.
-    let description = file.as_ref().and_then(|_| {
-        fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten()
-    });
     let provenance = file.as_ref().map(|(ops, _)| {
         Arc::new(crate::mapped_file::MappingProvenance {
             device: ops.inode_attrs().dev,
             inode: ops.ino(),
             // `d_path`, as it reads when the mapping is made.
-            pathname: crate::mqueue::fd_name(current_task_id(), fd as u32)
+            pathname: (description.as_ref())
+                .and_then(|description| description.name())
                 .map(|name| {
                     if name.deleted {
                         alloc::format!("{} (deleted)", name.path)
@@ -862,6 +841,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
             _mount: (description.as_ref()).and_then(|description| description.mount_reference()),
+            // This call holds it until the mapping does.
             file: description.as_ref().map(Arc::downgrade),
         })
     });

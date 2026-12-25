@@ -967,9 +967,11 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
         return;
     }
     let limits = mapping_limits(current_task_id(), current_mlock_authority());
-    match mremap_core_limited(
+    let moved = mremap_core_limited(
         &as_ref, args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, limits,
-    ) {
+    );
+    crate::mapped_file::close_unmapped(as_ref.identity());
+    match moved {
         Ok(address) => ctx.set_return(SyscallReturn::ok(address)),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }

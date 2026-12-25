@@ -747,8 +747,8 @@ fn find_victim(superblock: usize, parent: &dyn DirOps, leaf: &str) -> Victim {
     let kind = file.as_ref().map(|file| file.stat().mode.file_type);
     let (key, is_dir, is_last) = match file.filter(|_| kind != Some(FileType::Dir)) {
         Some(file) => {
-            let attrs = file.inode_attrs();
-            let is_last = !attrs.tracked || attrs.nlink <= 1;
+            // Also where `stat` does not go by it; 0 if the filesystem does not say.
+            let is_last = file.inode_attrs().nlink <= 1;
             (Some(object::file_key(&*file)), false, is_last)
         }
         None => {

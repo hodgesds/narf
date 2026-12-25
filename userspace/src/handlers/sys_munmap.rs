@@ -172,6 +172,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     });
     if let Some(result) = fast_result {
         drop(quiesced);
+        crate::mapped_file::close_unmapped(as_ref.identity());
         if result.is_ok() {
             left_dirty_pages_behind();
         }
@@ -198,6 +199,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     // Throttling a writer sleeps.
     drop(shm_guard);
     drop(quiesced);
+    crate::mapped_file::close_unmapped(as_ref.identity());
     match result {
         Ok(()) => {
             left_dirty_pages_behind();

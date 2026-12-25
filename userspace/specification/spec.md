@@ -345,6 +345,9 @@ What the kernel changes in `cgroup.events` is told by superblock and inode.
 A mapping holds the open file (`MappingOwner::file`, `vma->vm_file`), so `CLOSE_*`, and
 `DELETE_SELF` for a file that is removed, come with the last descriptor or mapping,
 whichever goes last; the segments of the ELF interpreter hold its open file as well.
+An unmap sets the rows that it takes out aside under the locks of the address space, and
+the call that made it closes them before it returns, with no lock held
+(`mapped_file::close_unmapped`).
 LINUX-GAP: a node that the kernel itself makes or removes in devtmpfs is told to nobody
 (`CREATE`, `DELETE`). The root of a bind mount goes by the name that it had when it was
 bound, also after a rename by another path.

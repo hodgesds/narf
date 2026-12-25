@@ -120,8 +120,8 @@ fn brk_shrink(
     update: impl FnOnce() -> narf_memory::BrkUpdateResult,
 ) -> narf_memory::BrkUpdateResult {
     let id = as_ref.identity();
-    let _quiesced = as_ref.quiesce_swap();
-    crate::mapped_file::with_unsplittable_lock(id, || {
+    let quiesced = as_ref.quiesce_swap();
+    let result = crate::mapped_file::with_unsplittable_lock(id, || {
         let current = as_ref.brk_top();
         let new_end = new_break.saturating_add(0xFFF) & !0xFFF;
         let old_end = current.saturating_add(0xFFF) & !0xFFF;
@@ -135,7 +135,10 @@ fn brk_shrink(
             crate::mapped_file::retire_unsplittable_within(id, new_end, old_end);
         }
         result
-    })
+    });
+    drop(quiesced);
+    crate::mapped_file::close_unmapped(id);
+    result
 }
 
 pub(crate) fn sys_brk(ctx: &mut dyn TrapContext) {
