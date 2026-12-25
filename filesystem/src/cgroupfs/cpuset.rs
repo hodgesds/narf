@@ -929,9 +929,15 @@ impl ControllerState for CpuSetState {
         push_mems(pid, self.binding_mems());
     }
 
+    fn has(&self, id: u64) -> Option<bool> {
+        Some(self.members.lock().contains(&id))
+    }
+
     /// `cpuset_fork`. The masks are pushed until they are the ones of the
-    /// moment, since a write to this level or one above may come in between.
+    /// moment, since a write to this level or one above may come in between. This
+    /// level may be a new one, which has not heard of the task yet.
     fn post_fork(&self, tid: u64) {
+        self.members.lock().insert(tid);
         let now = || (self.binding_mask(), self.binding_mems());
         let mut masks = now();
         loop {
