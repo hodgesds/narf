@@ -576,11 +576,11 @@ mod tests {
                 return Err("a peer of the same namespace has an id");
             }
 
-            // The peer moves: both ends tell where the other one is. Its number is
-            // its own, and that of another device is taken.
+            // The peer moves: both ends tell where the other one is. It gets the
+            // number of the request, but not that of a device there.
             let by_fd = [(link_ops::IFLA_NET_NS_FD as usize, 1)];
             let new_ifindex = super::super::IFLA_NEW_IFINDEX as usize;
-            for (index, want) in [(0, -34), (1, -16), (near, -95)] {
+            for (index, want) in [(0, -34), (1, -16)] {
                 let attrs = [by_fd[0], (new_ifindex, index)];
                 let (replies, _) = ask(RTM_SETLINK, 0, &head(far), &attrs, false);
                 let errno = replies.first().and_then(|reply| reply.get(16..20));
@@ -588,7 +588,9 @@ mod tests {
                     return Err("IFLA_NEW_IFINDEX was not refused");
                 }
             }
-            let (_, told) = ask(RTM_SETLINK, 0, &head(far), &by_fd, false);
+            let move_as = [by_fd[0], (new_ifindex, 4040)];
+            let (_, told) = ask(RTM_SETLINK, 0, &head(far), &move_as, false);
+            let far = index(FIRST, "veth0");
             let gone = told
                 .iter()
                 .find(|(_, message)| kind_of(message) == RTM_DELLINK);
@@ -597,6 +599,7 @@ mod tests {
             if id != Some(peernet2id(NET, FIRST))
                 || id == Some(NOT_ASSIGNED)
                 || attr(gone, 16, new_ifindex) != Some(far)
+                || far != 4040
             {
                 return Err("RTM_DELLINK does not tell where the device went");
             }

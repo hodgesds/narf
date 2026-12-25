@@ -1248,6 +1248,10 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
         if nic.is_loopback || links.iter().any(|link| link.name == nic.name) {
             continue;
         }
+        // One that moved to another namespace is not here.
+        if crate::iface::lookup(&nic.name).is_some_and(|dev| dev.net_ns_id != net_ns_id) {
+            continue;
+        }
         let ifindex = crate::iface::stable_ifindex(&nic.name);
         links.push(LinkInfo {
             ifindex,
@@ -2688,7 +2692,8 @@ fn requested_new_ifindex(request: &[u8]) -> Result<Option<u32>, i32> {
 /// `__dev_change_net_namespace`: it leaves its master, loses its addresses,
 /// routes and neighbours, and is a removed device to the namespace it was in
 /// and a new one to `net_ns_id`. If a device there has its name, it takes `pat`
-/// (`IFLA_IFNAME`).
+/// (`IFLA_IFNAME`). Its number there is `new_ifindex` (`IFLA_NEW_IFINDEX`), else
+/// its own if that is free, else a new one.
 #[inline(never)]
 fn setlink_net(
     name: &str,
@@ -2703,7 +2708,7 @@ fn setlink_net(
         return Err(EPERM);
     }
     let _rtnl = crate::rtnl::rtnl_lock();
-    let dev = crate::iface::lookup_in(authority.net_ns_id, name).ok_or(ENODEV)?;
+    crate::iface::lookup_in(authority.net_ns_id, name).ok_or(ENODEV)?;
     // `dev->netns_immutable` (`br_dev_setup`, `bond_setup`, and cfg80211,
     // whose devices move with their wiphy only).
     if crate::bonding::is_bond_master(name)
@@ -2713,28 +2718,22 @@ fn setlink_net(
         link_ops::set_extack("The interface netns is immutable");
         return Err(EINVAL);
     }
-    // LINUX-GAP: an ifindex is the kernel's number for a device, unique in the
-    // machine, so a device keeps its own (`dev_index_reserve` finds it free in
-    // every namespace) and cannot be given another one.
-    if let Some(new) = new_ifindex.filter(|new| *new != dev.ifindex) {
-        if crate::iface::by_index_in(net_ns_id, new).is_some() {
-            return Err(EBUSY);
-        }
-        link_ops::set_extack("The ifindex of a device cannot change");
-        return Err(EOPNOTSUPP);
-    }
     crate::iface::check_room(net_ns_id)?;
     let gone = link_message(authority.net_ns_id, name, RTM_DELLINK);
-    change_net_namespace(name, net_ns_id, pat).inspect_err(|errno| {
+    change_net_namespace(name, net_ns_id, pat, new_ifindex).inspect_err(|errno| {
         if *errno == EEXIST && pat.is_none() {
             link_ops::set_extack("An interface with the same name exists in the target netns");
+        } else if *errno == EBUSY && new_ifindex.is_some() {
+            link_ops::set_extack("The ifindex is not available in the target netns");
         }
     })?;
-    // `rtmsg_ifinfo_newnet`: the old namespace learns where the device went.
+    // `rtmsg_ifinfo_newnet`: the old namespace learns where the device went and
+    // what its number is there.
+    let there = crate::iface::ifindex_of(name).ok_or(ENODEV)?;
     if let Some((group, mut message)) = gone {
         let id = nsid::peernet2id_alloc(authority.net_ns_id, net_ns_id);
         append_attr(&mut message, IFLA_NEW_NETNSID, &id.to_ne_bytes());
-        append_attr(&mut message, IFLA_NEW_IFINDEX, &dev.ifindex.to_ne_bytes());
+        append_attr(&mut message, IFLA_NEW_IFINDEX, &there.to_ne_bytes());
         events.push((group, message));
     }
     rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
@@ -2761,9 +2760,14 @@ fn setlink_name(
 
 /// Device `name`, closed and without its master, addresses, routes and
 /// neighbours, in namespace `net_ns_id` (`__dev_change_net_namespace`). Nothing
-/// happens to one that finds no name there.
-fn change_net_namespace(name: &str, net_ns_id: u64, pat: Option<&str>) -> Result<(), i32> {
-    crate::iface::check_ifname_in(net_ns_id, name, pat)?;
+/// happens to one that finds no name or number there.
+fn change_net_namespace(
+    name: &str,
+    net_ns_id: u64,
+    pat: Option<&str>,
+    new_ifindex: Option<u32>,
+) -> Result<(), i32> {
+    crate::iface::check_move(net_ns_id, name, pat, new_ifindex)?;
     if let Some(bond) = crate::bonding::bond_of_slave(name) {
         crate::bonding::release_slave(&bond, name)?;
     }
@@ -2771,7 +2775,7 @@ fn change_net_namespace(name: &str, net_ns_id: u64, pat: Option<&str>) -> Result
     // `inetdev_init` in the new namespace.
     narf_lib::sysctl::ipv4::init_device_conf(name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
-    crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat)
+    crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat, new_ifindex)
 }
 
 /// Run `f`, whose failure may have an extended-ACK text for `msg`.

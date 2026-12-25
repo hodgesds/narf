@@ -154,6 +154,8 @@ pub const POLL_ERR: u32 = 0x0008;
 #[derive(Clone, Debug)]
 pub struct NetDev {
     pub ifindex: u32,
+    /// The kernel's own number of the device.
+    pub uid: crate::iface::DevUid,
     /// The kernel's own name of the device.
     pub name: String,
     /// `dev->name`: the one that programs see.
@@ -173,6 +175,7 @@ impl NetDev {
     pub fn from_snapshot(snap: &NetIfaceSnapshot) -> Self {
         Self {
             ifindex: snap.ifindex,
+            uid: snap.uid,
             name: snap.name.clone(),
             ifname: snap.ifname.clone(),
             dev_addr: snap.mac,
@@ -693,7 +696,8 @@ impl PacketSock {
     ///
     /// `iface::unregister` does not take rtnl. A device that leaves the
     /// registry before the membership is on the list finds none to flush
-    /// ([`netdev_event`]), so it is looked up again after that.
+    /// ([`netdev_event`]), so it is looked up again after that. By then another
+    /// one may have its number.
     pub(crate) fn mc_add_on(&self, dev: &NetDev, mreq: &PacketMreq) -> Result<(), i32> {
         if usize::from(mreq.alen) > dev.addr_len() {
             return Err(errno::EINVAL);
@@ -716,7 +720,8 @@ impl PacketSock {
         };
         packet_dev_mc(dev, &entry, true)?;
         self.inner.lock().mclist.push(entry);
-        if dev_by_index(self.net_ns_id, dev.ifindex).is_some() {
+        let there = dev_by_index(self.net_ns_id, dev.ifindex);
+        if there.is_some_and(|now| now.uid == dev.uid) {
             return Ok(());
         }
         let left = {
@@ -725,7 +730,7 @@ impl PacketSock {
             at.map(|at| g.mclist.remove(at))
         };
         // One that only went to another namespace gives the reference back.
-        if let (Some(ml), Some(moved)) = (left, crate::iface::lookup_ifindex(dev.ifindex)) {
+        if let (Some(ml), Some(moved)) = (left, crate::iface::lookup_uid(dev.uid)) {
             let _ = packet_dev_mc(&NetDev::from_snapshot(&moved), &ml, false);
         }
         Err(errno::ENODEV)
@@ -1687,14 +1692,19 @@ pub fn netdev_event(net_ns_id: u64, ifindex: u32, event: NetdevEvent) {
 }
 
 /// `dev_change_net_namespace` has already published the device in its new
-/// namespace when it reports NETDEV_UNREGISTER to the old namespace.  Keep a
-/// snapshot of that same device so packet_flush_mclist can undo its hardware
-/// address/promiscuity references after removing old-namespace memberships.
-pub(crate) fn netdev_unregister_moved(old_net_ns_id: u64, moved: &NetIfaceSnapshot) {
+/// namespace when it reports NETDEV_UNREGISTER to the old namespace, which knew it
+/// as `old_ifindex`.  Keep a snapshot of that same device so packet_flush_mclist
+/// can undo its hardware address/promiscuity references after removing
+/// old-namespace memberships.
+pub(crate) fn netdev_unregister_moved(
+    old_net_ns_id: u64,
+    old_ifindex: u32,
+    moved: &NetIfaceSnapshot,
+) {
     let dev = NetDev::from_snapshot(moved);
     netdev_event_inner(
         old_net_ns_id,
-        moved.ifindex,
+        old_ifindex,
         NetdevEvent::Unregister,
         Some(&dev),
     );

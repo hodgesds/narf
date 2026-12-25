@@ -318,7 +318,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     // The namespace's own `lo` is not among these.
     for dev in crate::iface::snapshot_all_in(net_ns_id) {
         let pat = crate::iface::exit_pattern(dev.ifindex);
-        if super::change_net_namespace(&dev.name, 0, Some(&pat)).is_ok() {
+        if super::change_net_namespace(&dev.name, 0, Some(&pat), None).is_ok() {
             super::rtmsg_ifinfo(0, &dev.name, super::RTM_NEWLINK);
         }
     }

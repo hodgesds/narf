@@ -727,9 +727,9 @@ falls back to an available unpinned name if the mapped name is occupied.
 Explicit driver names and rebind reservations keep their existing semantics.
 
 The `try_` forms are `register_netdevice` with its result: a non-zero
-`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when
-any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
-ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
+`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when a
+device of its namespace holds it, -EINVAL above `INT_MAX`), and a
+NETDEV_REGISTER notifier's errno
 unregisters the new device again (`unregister_netdevice_queue`, so listeners
 see NETDEV_UNREGISTER) and is returned. The name must be one that a device may
 have (`dev_valid_name`: 1 to 15 bytes, not `.` or `..`, no `/`, `:` or white
@@ -739,7 +739,7 @@ next name has more than 15 bytes is -ENFILE. User space makes devices through
 these forms only. The infallible forms are for drivers: they return the name
 either way, and one that registers a name again takes over its earlier entry;
 where user space has a device of that name it gets another name (`eth%d`), which
-it is told. Allocated ifindexes skip indexes in use.
+it is told. Allocated ifindexes skip those in use in the namespace.
 
 `register_requested` is for a driver that makes a device for user space
 (`NL80211_CMD_NEW_INTERFACE`), with the rules of the `try_` forms. The caller
@@ -772,7 +772,9 @@ pub fn port_of(key: &str) -> Option<u32>;
 pub fn redirect_port(key: &str, ifindex: u32) -> u32;
 ```
 
-What the kernel keeps for a device, or about one, has the device's `DevUid` (`NetIfaceSnapshot::uid`), which is its
+An ifindex is a number that programs see and give. It means nothing without its
+network namespace, and a move may change it. What the kernel keeps for a device, or
+about one, has the device's `DevUid` (`NetIfaceSnapshot::uid`), which is its
 `struct net_device *`: it stays the same for as long as the device exists, and no
 program sees it.
 
@@ -1501,9 +1503,11 @@ own namespace (`link_ops::dev_get_iflink`, also sysfs `iflink`). `RTNLGRP_NSID` 
 of each new id and of the end of one with its namespace, which is the first that the
 others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
 `IFLA_TARGET_NETNSID` (`IFA_TARGET_NETNSID`) for the namespace to look in, which the
-sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` names the ifindex that the
-device has: one that a device there has is `EBUSY`, any other is `EOPNOTSUPP`, for
-an ifindex never changes.
+sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` is the ifindex that a device
+that moves gets there (`ERANGE` below 1, `EBUSY` for one that a device there has).
+Without it the device keeps its number if that is free there, and gets the next free
+one if it is not. The `RTM_DELLINK` in the old namespace has the new number in
+`IFLA_NEW_IFINDEX`.
 
 The peer of a `veth` device takes its name, address, MTU, namespace, index and
 `IFF_UP` from `VETH_INFO_PEER`; one that names no namespace is in that of the link
@@ -1561,14 +1565,15 @@ it is the primary no longer, and one that gets it is. A link request that asks f
 several changes makes them in the order of `do_setlink`: namespace, address, MTU,
 name, flags, master, queue length. One that fails leaves those before it.
 
-Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
-every other device takes the next unused ifindex when it registers
-(`dev_new_index`) and keeps it for its lifetime, including across a
-re-registration under the same name; a device known only to the frame-ring
-registry gets one from the same counter on first sight. The link dump,
-`SIOCGIFINDEX`, its inverse `SIOCGIFNAME`, `/sys/class/net/<dev>/ifindex`, the
-BPF XDP attach path and
-`iface::send_on_ifindex` all use that one number. A name containing `%d` takes
+Interface identity follows Linux `register_netdevice`. An ifindex belongs to the
+network namespace (`net->ifindex`, `net->dev_by_index`): `lo` is number 1 in each,
+and every other device takes the next unused one of its namespace, from 2 on, when it
+registers (`dev_index_reserve`). It keeps the number while it is there, including
+across a re-registration under the same name; a device known only to the frame-ring
+registry gets one of the initial namespace on first sight. The link dump,
+`SIOCGIFINDEX`, its inverse `SIOCGIFNAME`, `/sys/class/net/<dev>/ifindex`, socket
+options, `sin6_scope_id`, `sockaddr_ll`, `sockaddr_xdp` and the BPF XDP attach path
+all use that one number, each in the namespace of its socket or task. A name containing `%d` takes
 the lowest unused number (`dev_alloc_name`): e1000 and virtio-net register as
 `eth%d` and wireless drivers as `wlan%d`, each device under one name in both
 registries (a driver needing its name before registering reserves it). The link dump lists
@@ -2502,7 +2507,7 @@ packet socket itself (`xmit_from(frame, protocol, origin)`). `xmit_direct`
 is `dev_direct_xmit` (`PACKET_QDISC_BYPASS`, no taps); modern `packet_snd`
 maps a driver/qdisc drop to packet-socket `ENOBUFS`, while legacy
 `packet_sendmsg_spkt` ignores it as Linux does. XDP `XDP_TX`/redirect
-(`send_on`, `send_on_ifindex`) bypass the taps as in Linux. `set_link_state`
+(`send_on`, `send_on_in`) bypass the taps as in Linux. `set_link_state`
 and `set_net_ns` raise `netdev_event` (`NETDEV_UP`/`DOWN`/`UNREGISTER`).
 Hook order is Linux's: a hook registered (`dev_add_pack`: socket creation,
 bind, `NETDEV_UP`, a fanout group's first member) goes to the head of its

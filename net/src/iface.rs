@@ -34,12 +34,12 @@ mod names;
 #[path = "iface_rename.rs"]
 mod rename;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
-pub use index::{lookup_port, lookup_uid, port_of, redirect_port, uid_of, DevUid};
+pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
-pub(crate) use names::{check_ifname_in, check_room, exit_pattern, meta_of};
+pub(crate) use names::{check_move, check_room, exit_pattern, meta_of};
 pub use names::{
     dev_get_by_name, dev_valid_name, ifname_attr, ifname_in, ifname_of, keep_name, key_by_name,
     KeptName, IFNAMSIZ,
@@ -277,9 +277,11 @@ pub struct NetIfaceEntry {
     open_stop_target: Option<Arc<dyn OpenStopTarget>>,
     /// Owning network namespace. Zero is the initial namespace.
     pub net_ns_id: u64,
-    /// Linux ifindex, fixed at registration (`dev_new_index`): `lo` is 1, the
-    /// rest take the next unused number and keep it for their lifetime, so
-    /// unregistering one device never renumbers another.
+    /// `dev->ifindex`: the number of the device in its network namespace
+    /// (`dev_index_reserve`), where `lo` is 1 and the rest take the next unused
+    /// one. Another namespace has another device of the same number, so the kernel
+    /// keeps [`Self::uid`] of a device, not this. It changes only when the device
+    /// moves to a namespace that has a device of its number.
     pub ifindex: u32,
     /// The kernel's own number of the device: unique in the machine and the same
     /// for as long as the device is registered.
@@ -968,41 +970,8 @@ pub fn driver_info(name: &str) -> Option<(&'static str, Option<&'static str>, St
     (!entry.driver.is_empty()).then(|| (entry.driver, entry.driver_version, entry.bus_info.clone()))
 }
 
-/// Next ifindex to hand out (`dev_new_index`). 1 is reserved for `lo`.
-static NEXT_IFINDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
-
-/// Ifindexes of devices that exist only in the frame-ring registry (they
-/// never call [`register`]), allocated from the same counter on first sight.
-static REGISTRY_IFINDEX: IrqSafeSpinLock<alloc::collections::BTreeMap<String, u32>> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
-
-/// The ifindex of a device known only by name to the frame-ring registry:
-/// its registered ifindex if it has one, else one allocated once and kept.
-pub fn stable_ifindex(name: &str) -> u32 {
-    if let Some(ifindex) = ifindex_of(name) {
-        return ifindex;
-    }
-    if let Some(ifindex) = REGISTRY_IFINDEX.lock().get(name) {
-        return *ifindex;
-    }
-    // An index a registration requested is skipped (`dev_index_reserve`).
-    let candidate = loop {
-        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
-        let used = IFACES
-            .lock()
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|e| e.ifindex == ifindex));
-        if !used {
-            break ifindex;
-        }
-    };
-    *REGISTRY_IFINDEX
-        .lock()
-        .entry(String::from(name))
-        .or_insert(candidate)
-}
-
-/// A name that is kept for the registration of a driver.
+/// A name that is kept for the registration of a driver, or a name and a number for
+/// a device that is about to move there.
 #[derive(Debug)]
 struct Reserved {
     /// [`NetIfaceEntry::name`] of the device.
@@ -1014,6 +983,8 @@ struct Reserved {
     /// User space gave the name to a device it asked the driver for
     /// ([`keep_name`]).
     requested: bool,
+    /// [`NetIfaceEntry::ifindex`] of a device that is about to move there.
+    ifindex: Option<u32>,
 }
 
 /// Names handed out by [`reserve_name`] and [`keep_name`] that are not
@@ -1040,6 +1011,7 @@ fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
         net_ns_id: 0,
         name,
         requested: false,
+        ifindex: None,
     });
     alloc::boxed::Box::leak(key.into_boxed_str())
 }
@@ -1083,6 +1055,7 @@ pub fn retire_for_rebind(name: &str) -> bool {
                 net_ns_id: entry.net_ns_id,
                 name: String::from(&*entry.ifname),
                 requested: false,
+                ifindex: None,
             });
         }
     }
@@ -1552,34 +1525,6 @@ pub fn try_register_with_context(
     .map_err(|(_, e)| e)
 }
 
-/// Whether `ifindex` belongs to a device: registered, retired for a rebind,
-/// or known to the frame-ring registry (`dev_index_reserve`'s xarray).
-/// NARF keeps ifindexes unique across namespaces.
-fn ifindex_in_use(entries: &[NetIfaceEntry], ifindex: u32, except: &str) -> bool {
-    ifindex == LOOPBACK_IFINDEX
-        || entries
-            .iter()
-            .any(|e| e.ifindex == ifindex && e.name != except)
-        || RETIRED
-            .lock()
-            .iter()
-            .any(|e| e.ifindex == ifindex && e.name != except)
-        || REGISTRY_IFINDEX
-            .lock()
-            .iter()
-            .any(|(name, i)| *i == ifindex && name != except)
-}
-
-/// `dev_index_reserve(net, 0)`: the next index no device holds.
-fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
-    loop {
-        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
-        if !ifindex_in_use(entries, ifindex, "") {
-            return ifindex;
-        }
-    }
-}
-
 /// Who registers a device, which decides about its name and its network
 /// namespace.
 #[derive(Clone, Copy, Debug)]
@@ -1606,8 +1551,6 @@ fn register_inner(
     requested_ifindex: u32,
     claim: Claim,
 ) -> Result<String, (String, i32)> {
-    const EBUSY: i32 = 16;
-    const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
@@ -1620,16 +1563,22 @@ fn register_inner(
         ifname,
         enumerated,
     } = names::settle(v, &typed, name, mac, claim)?;
-    // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
-    // anything is allocated. A re-registration of a name keeps its own.
-    if requested_ifindex != 0 {
-        if requested_ifindex > i32::MAX as u32 {
-            return Err((name, EINVAL));
+    // `dev_index_reserve(net, dev->ifindex)`, before anything is changed. A
+    // re-registration of a name keeps its number, and `lo` has its own.
+    let known = |entry: &NetIfaceEntry| entry.name == name;
+    let new_ifindex = if name == "lo" || v.iter().any(known) || RETIRED.lock().iter().any(known) {
+        LOOPBACK_IFINDEX
+    } else {
+        let net_ns_id = match claim {
+            Claim::User { net_ns_id, .. } => net_ns_id,
+            Claim::Driver => 0,
+        };
+        let number = index::dev_index_reserve(v, &RESERVED.lock(), net_ns_id, requested_ifindex);
+        match number {
+            Ok(number) => number,
+            Err(errno) => return Err((name, errno)),
         }
-        if ifindex_in_use(v, requested_ifindex, &name) {
-            return Err((name, EBUSY));
-        }
-    }
+    };
     // Registering a reserved name consumes the reservation.
     RESERVED.lock().retain(|held| held.key != name);
     let retired_control = typed
@@ -1646,18 +1595,9 @@ fn register_inner(
         Some(retired.remove(at))
     });
     let retired_native = old.as_ref().map(|entry| entry.native_lifetime.retire());
-    let ifindex = if name == "lo" {
-        1
-    } else if let Some(old) = old.as_ref() {
-        old.ifindex
-    } else if requested_ifindex != 0 {
-        requested_ifindex
-    } else {
-        alloc_ifindex(v)
-    };
-    let uid = match old.as_ref() {
-        Some(old) => old.uid,
-        None => DevUid::new(v),
+    let (ifindex, uid) = match old.as_ref() {
+        Some(old) => (old.ifindex, old.uid),
+        None => (new_ifindex, DevUid::new(v)),
     };
     // `register_netdevice`: a new device is down (no IFF_UP) and has no
     // address; userspace (NetworkManager, `ip`) or the boot-time IP
@@ -2091,11 +2031,8 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
     counters
 }
 
-/// Snapshot EVERY registered interface, by value. Used by the rtnetlink
-/// dump responder (RTM_GETLINK / RTM_GETADDR) to enumerate the NICs it
-/// describes to systemd-udevd / `ip link`. Order matches registration
-/// order, which the dump maps to synthetic ifindex 2, 3, … (ifindex 1 is
-/// the synthetic loopback the responder always prepends).
+/// Snapshot every registered interface of the initial network namespace, by
+/// value, in registration order.
 pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
     snapshot_all_in(0)
 }
@@ -2504,45 +2441,9 @@ pub fn send_on_in(net_ns_id: u64, iface_name: &str, frame: &[u8]) -> Result<(), 
     result
 }
 
-/// Send a frame out the interface at synthetic `ifindex`.
-///
-/// The ifindex space matches the rtnetlink dump responder's: index 1 is the
-/// synthetic loopback (nothing to transmit onto — treated as `Err`), and
-/// 2, 3, … map to registered interfaces in registration order (the same order
-/// [`snapshot_all`] returns). This is the resolution XDP `XDP_REDIRECT` uses to
-/// turn a program's `bpf_redirect(ifindex)` into an egress NIC. Returns `Err`
-/// if the ifindex names no registered iface or the driver failed.
-pub fn send_on_ifindex(ifindex: u32, frame: &[u8]) -> Result<(), ()> {
-    let (send, name) = {
-        let g = IFACES.lock();
-        let v = g.as_ref().ok_or(())?;
-        let entry = v.iter().find(|e| e.ifindex == ifindex).ok_or(())?;
-        if entry.link_layer != LinkLayer::Ethernet {
-            return Err(());
-        }
-        (send_dispatch(entry), entry.name.clone())
-    };
-    let result = send.call(frame, crate::TxMeta::plain());
-    record_tx_result(&name, frame.len(), result.is_ok());
-    result
-}
-
-/// The synthetic ifindex of `iface_name`, in the same space
-/// [`send_on_ifindex`] resolves: index 1 is loopback and 2, 3, … are the
-/// registered interfaces in registration order. `None` if no interface has that
-/// name. Used by XDP `BPF_F_EXCLUDE_INGRESS` to skip the ingress iface in a
-/// broadcast fan-out.
+/// The ifindex, in its own namespace, of the device that the kernel calls
+/// `iface_name`. `None` if no device has that key.
 #[must_use]
-/// The interface whose ifindex is `ifindex`, in any namespace (as
-/// [`send_on_ifindex`] resolves a redirect target).
-pub fn lookup_ifindex(ifindex: u32) -> Option<NetIfaceSnapshot> {
-    let g = IFACES.lock();
-    g.as_ref()?
-        .iter()
-        .find(|e| e.ifindex == ifindex)
-        .map(snapshot)
-}
-
 pub fn ifindex_of(iface_name: &str) -> Option<u32> {
     if iface_name == "lo" {
         return Some(1);
@@ -2589,14 +2490,16 @@ pub(crate) fn set_net_ns(name: &str, net_ns_id: u64) -> bool {
 
 /// [`dev_change_net_namespace_as`] for a device that keeps its name.
 pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
-    dev_change_net_namespace_as(name, net_ns_id, None)
+    dev_change_net_namespace_as(name, net_ns_id, None, None)
 }
 
-/// Linux `__dev_change_net_namespace(dev, net, pat, 0)`: -EINVAL for a
+/// Linux `__dev_change_net_namespace(dev, net, pat, new_ifindex)`: -EINVAL for a
 /// namespace-local device (`netns_immutable`: `lo`), nothing for the same
 /// namespace. The device keeps its name (`dev->name`) unless one of `net_ns_id`
 /// has it; then it takes `pat`, a name or a `%d` template that is free there, and
-/// without one the move is -EEXIST. The rest is the "mini version of
+/// without one the move is -EEXIST. It gets the number `new_ifindex` (-EBUSY if a
+/// device of `net_ns_id` has it); without one it keeps its own if that is free
+/// there, and takes a new one if it is not. The rest is the "mini version of
 /// register_netdevice / unregister_netdevice": a running device is closed
 /// (`netif_close`: NETDEV_GOING_DOWN, `ndo_stop`, NETDEV_DOWN),
 /// NETDEV_UNREGISTER is raised in the old namespace, the unicast and multicast
@@ -2607,6 +2510,7 @@ pub(crate) fn dev_change_net_namespace_as(
     name: &str,
     net_ns_id: u64,
     pat: Option<&str>,
+    new_ifindex: Option<u32>,
 ) -> Result<(), i32> {
     use crate::netdev_notifier as nn;
     const EINVAL: i32 = 22;
@@ -2622,8 +2526,8 @@ pub(crate) fn dev_change_net_namespace_as(
         return Err(EINVAL);
     }
     check_room(net_ns_id)?;
-    // Nobody else there gets the name while the device is on its way.
-    let (_kept, ifname) = names::keep_in(net_ns_id, name, &dev.ifname, pat)?;
+    // Nobody else there gets the name or the number while the device is on its way.
+    let there = names::keep_in(net_ns_id, &dev, pat, new_ifindex)?;
     // "If device is running close it first."
     if dev.link_up {
         let _ = admin::apply_name(name, admin::Change::Link(false));
@@ -2639,7 +2543,7 @@ pub(crate) fn dev_change_net_namespace_as(
             Ok(())
         },
     );
-    if !move_net_ns(name, net_ns_id, &ifname) {
+    if !move_net_ns(name, net_ns_id, &there) {
         return Err(19);
     }
     // KOBJ_REMOVE in the old namespace and KOBJ_ADD in the new one.
@@ -2659,10 +2563,10 @@ fn initial_first(ifaces: &mut [NetIfaceEntry]) {
     ifaces.sort_by_key(|entry| entry.net_ns_id != 0);
 }
 
-/// The namespace switch of [`dev_change_net_namespace`]: ownership, the name that
-/// programs there see, identities, routes and the per-device state the old
-/// namespace held.
-fn move_net_ns(name: &str, net_ns_id: u64, ifname: &str) -> bool {
+/// The namespace switch of [`dev_change_net_namespace`]: ownership, the name and the
+/// number that programs there see, identities, routes and the per-device state the
+/// old namespace held.
+fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let Some(entry) = g
@@ -2672,9 +2576,11 @@ fn move_net_ns(name: &str, net_ns_id: u64, ifname: &str) -> bool {
         return false;
     };
     let old_ns = entry.net_ns_id;
+    let old_ifindex = entry.ifindex;
     let native = (old_ns != net_ns_id).then(|| entry.retire_native());
     entry.net_ns_id = net_ns_id;
-    entry.set_ifname(ifname);
+    entry.set_ifname(&there.ifname);
+    entry.ifindex = there.ifindex;
     if old_ns != net_ns_id {
         entry.ownership_epoch = next_ownership_epoch();
         entry.monitor_epoch = 0;
@@ -2700,7 +2606,7 @@ fn move_net_ns(name: &str, net_ns_id: u64, ifname: &str) -> bool {
         // so retaining it would leak queue capacity until teardown.
         crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
-        crate::raw_sock::netdev_unregister_moved(old_ns, &moved);
+        crate::raw_sock::netdev_unregister_moved(old_ns, old_ifindex, &moved);
     }
     drop(_capture);
     if let Some(retirement) = native {
@@ -2720,8 +2626,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
     }
     let _capture = monitor::PUBLISH.lock();
     let mut retired = Vec::new();
-    let moved: Vec<(NetIfaceSnapshot, crate::native_emission::Retirement)> = {
+    let moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = {
         let mut interfaces = IFACES.lock();
+        index::forget_namespace(net_ns_id);
         let Some(entries) = interfaces.as_mut() else {
             return;
         };
@@ -2731,10 +2638,13 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
                 continue;
             }
             let ifname = names::on_exit(entries, &entries[at]);
+            let old_ifindex = entries[at].ifindex;
+            let ifindex = index::reserve_for_move(entries, &RESERVED.lock(), 0, old_ifindex, None);
             let entry = &mut entries[at];
             let native = entry.retire_native();
             entry.net_ns_id = 0;
             entry.set_ifname(&ifname);
+            entry.ifindex = ifindex.unwrap_or(old_ifindex);
             entry.ownership_epoch = next_ownership_epoch();
             entry.monitor_epoch = 0;
             if entry.link_layer == LinkLayer::Ieee80211Radiotap {
@@ -2743,16 +2653,16 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
             if entry.packet_generation != 0 {
                 entry.packet_generation = monitor::next_epoch().unwrap_or(u64::MAX);
             }
-            moved.push((snapshot(entry), native));
+            moved.push((snapshot(entry), old_ifindex, native));
         }
         initial_first(entries);
         retired.extend(retired_go_home(entries, net_ns_id));
         moved
     };
-    for (entry, _) in &moved {
+    for (entry, old_ifindex, _) in &moved {
         crate::arp_cache::remove_interface(&entry.name);
         crate::tcp_stack::neigh_del_timers_on(&entry.name);
-        crate::raw_sock::netdev_unregister_moved(net_ns_id, entry);
+        crate::raw_sock::netdev_unregister_moved(net_ns_id, *old_ifindex, entry);
         crate::route::move_iface_routes(&entry.name, 0);
     }
     drop(_capture);
@@ -2762,7 +2672,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(key);
         crate::tcp_stack::neigh_del_timers_on(key);
     }
-    for (entry, retirement) in moved {
+    for (entry, _, retirement) in moved {
         retirement.notify();
         net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
     }
@@ -2787,8 +2697,10 @@ fn retired_go_home(entries: &[NetIfaceEntry], net_ns_id: u64) -> Vec<String> {
             return keys;
         };
         let ifname = names::on_exit(entries, &entry);
+        let ifindex = index::reserve_for_move(entries, &RESERVED.lock(), 0, entry.ifindex, None);
         entry.net_ns_id = 0;
         entry.set_ifname(&ifname);
+        entry.ifindex = ifindex.unwrap_or(entry.ifindex);
         entry.link_up = false;
         entry.ipv4 = [0; 4];
         entry.gateway = [0; 4];
@@ -2815,10 +2727,9 @@ fn retired_go_home(entries: &[NetIfaceEntry], net_ns_id: u64) -> Vec<String> {
 // 64 KiB MTU; `register_netdevice` leaves it down and without an address.
 //
 // The initial namespace's `lo` is the IFACES entry `register_loopback_iface`
-// installs. Every `lo` has the same key and the same ifindex, which IFACES has
-// once only, so each other namespace's `lo` lives here, keyed by its namespace,
-// and the namespace-scoped lookups ([`lookup_in`], [`by_index_in`],
-// [`dev_get_by_name`]) answer from it.
+// installs. Every `lo` has the same key, which IFACES has once only, so each other
+// namespace's `lo` lives here, keyed by its namespace, and the namespace-scoped
+// lookups ([`lookup_in`], [`by_index_in`], [`dev_get_by_name`]) answer from it.
 
 /// `LOOPBACK_IFINDEX`: every namespace's `lo` is ifindex 1.
 pub const LOOPBACK_IFINDEX: u32 = 1;
@@ -3210,6 +3121,8 @@ pub struct NetIfaceSnapshot {
     pub mtu: u32,
     pub link_up: bool,
     pub net_ns_id: u64,
+    /// The number that programs of the device's namespace see and give
+    /// ([`NetIfaceEntry::ifindex`]).
     pub ifindex: u32,
     /// The kernel's own number of the device ([`NetIfaceEntry::uid`]), for
     /// [`lookup_uid`] and everything else that is kept for a device.

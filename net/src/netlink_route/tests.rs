@@ -2718,7 +2718,6 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
         let theirs = index_in(NET_BY_FD, "nlrename1");
         let plain = ifinfo_with(index, 0, &[(link_ops::IFLA_NET_NS_FD, &fd)]);
         if theirs == 0
-            || theirs == index
             || link_request(RTM_SETLINK, 0, &plain) != -EEXIST
             || index_in(0, "nlrename1") != index
         {
@@ -2728,8 +2727,13 @@ fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
             (link_ops::IFLA_NET_NS_FD, &fd[..]),
             (IFLA_IFNAME, &b"nlrename2\0"[..]),
         ];
-        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named)) != 0
-            || index_in(NET_BY_FD, "nlrename2") != index
+        let moved = link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named));
+        let number = index_in(NET_BY_FD, "nlrename2");
+        // It keeps its number unless the other device has that one.
+        if moved != 0
+            || number == 0
+            || number == theirs
+            || (number != index && theirs != index)
             || index_in(NET_BY_FD, "nlrename1") != theirs
         {
             return Err("a move with a new name failed");

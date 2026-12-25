@@ -50,7 +50,9 @@ immediately. A hint alone never causes a fully formed packet to be dropped.
 Checksum, TSO and VLAN insertion requests still require a metadata-aware
 callback; their admission and frame-length limits remain unchanged.
 `module_netif_has_metadata` validates eligibility before NIC controls attach.
-All callbacks remain bound to the owning module, device token and ifindex.
+All callbacks remain bound to the owning module, device token and ifindex. That is
+the number that the interface was registered with, and a cookie from then on: it does
+not change when the interface moves to another network namespace.
 
 `pci::device_power::DevicePower` owns endpoint D3hot state. `park()` snapshots
 header, PCIe controls, LTR and L1SS controls and clears BME; `suspend(wake)`
