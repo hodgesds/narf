@@ -263,6 +263,14 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
         u64::from(self.inode.inode_number)
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.inode.inode_ref.encode(),
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }
@@ -419,7 +427,7 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
     fn link_node<'a>(&'a self, _name: &'a str, _node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         readonly()
     }
-    fn tmpfile<'a>(&'a self, _mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         readonly()
     }
 

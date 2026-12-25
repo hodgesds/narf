@@ -180,7 +180,7 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
             }
         }
         Entry::Ipv6 => {
-            let _ = crate::ipv6_stack::rx_frame_csum(&dev.name, frame, false);
+            let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }
         Entry::Decapsulated { csum_unnecessary } => {
             crate::xfrm::input::rcv_decapsulated(dev, frame, csum_unnecessary);

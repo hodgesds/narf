@@ -33,8 +33,19 @@ const MAC0: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x01];
 const MAC1: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x02];
 const PEER: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x09];
 
-static TX0: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-static TX1: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+/// The other end of an 802.3ad bond: a second one, cabled S0 to P0 and S1 to
+/// P1 by [`lacp_ticks`].
+const PEER_BOND: &str = "bondt1";
+const P0: &str = "bondtp0";
+const P1: &str = "bondtp1";
+const PMAC0: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x11];
+const PMAC1: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x12];
+
+type Tx = IrqSafeSpinLock<Vec<Vec<u8>>>;
+static TX0: Tx = IrqSafeSpinLock::new(Vec::new());
+static TX1: Tx = IrqSafeSpinLock::new(Vec::new());
+static PTX0: Tx = IrqSafeSpinLock::new(Vec::new());
+static PTX1: Tx = IrqSafeSpinLock::new(Vec::new());
 
 fn capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX0.lock().push(frame.to_vec());
@@ -42,6 +53,14 @@ fn capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
 }
 fn capture1(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX1.lock().push(frame.to_vec());
+    Ok(())
+}
+fn peer_capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    PTX0.lock().push(frame.to_vec());
+    Ok(())
+}
+fn peer_capture1(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    PTX1.lock().push(frame.to_vec());
     Ok(())
 }
 
@@ -95,9 +114,13 @@ fn setup_with(mode: u8, more: &[(u16, &[u8])]) -> Result<(), &'static str> {
 
 /// `ip link add bondt0 type bond ...`.
 fn newlink(data: &[u8]) -> Result<(), i32> {
+    newlink_as(BOND, data)
+}
+
+fn newlink_as(name: &str, data: &[u8]) -> Result<(), i32> {
     let ops = rtnl_link_ops_get("bond").ok_or(-1)?;
-    (ops.validate)(&req(BOND), Some(data))?;
-    (ops.newlink)(&req(BOND), Some(data)).map(|_| ())
+    (ops.validate)(&req(name), Some(data))?;
+    (ops.newlink)(&req(name), Some(data)).map(|_| ())
 }
 
 /// `ip link add link bondt0 name <name> type vlan id <vid>`.
@@ -118,6 +141,8 @@ fn teardown() {
     bonding::__set_manual_works_for_test(false);
     iface::unregister(S0);
     iface::unregister(S1);
+    iface::unregister(P0);
+    iface::unregister(P1);
 }
 
 /// Report carrier, at 1000 Mbit/s full duplex, or its loss.
@@ -287,9 +312,11 @@ fn smoke_bond_proc_dev_show() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
         enslave_and_up()?;
-        let text = bonding::proc_dev_show(BOND);
+        let text = bonding::proc_dev_show(BOND, true);
         for want in [
-            "Ethernet Channel Bonding Driver: v5.4.0",
+            // `bond_info_show_header` prints UTS_RELEASE, not a version of
+            // the driver's own, which this test used to expect.
+            "Ethernet Channel Bonding Driver: v7.0.0-narf\n",
             "Bonding Mode: fault-tolerance (active-backup)",
             "MII Status: up",
             "MII Polling Interval (ms): 100",
@@ -301,7 +328,7 @@ fn smoke_bond_proc_dev_show() -> TestResult {
                 return Err("proc bonding show missing a line");
             }
         }
-        if !bonding::proc_dev_show("no-such-bond").is_empty() {
+        if !bonding::proc_dev_show("no-such-bond", true).is_empty() {
             return Err("proc bonding show for missing bond not empty");
         }
         Ok(())
@@ -417,9 +444,9 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
         bonding::__set_manual_works_for_test(true);
         bonding::__reset_for_test();
         iface::unregister(BOND);
-        // Every mode has a transmit path (802.3ad sends no LACPDU yet). The
-        // next number is no mode; the option table says so when the bond is
-        // made, and the bond goes again.
+        // Every mode has a transmit path. The next number is no mode; the
+        // option table says so when the bond is made, and the bond goes
+        // again.
         for mode in bonding::BOND_MODE_ROUNDROBIN..=bonding::BOND_MODE_ALB {
             newlink(&bond_data(mode)).map_err(|_| "a bonding mode was refused")?;
             bonding::__reset_for_test();
@@ -429,8 +456,8 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
                 return Err("out-of-range mode not -EINVAL, or it left a device");
             }
         }
-        // ARP monitoring is refused, not stored and ignored; with miimon it
-        // is -EINVAL as on Linux.
+        // ARP monitoring excludes `miimon` in one request (this test used to
+        // expect -EOPNOTSUPP for ARP monitoring alone).
         let arp = |ms: u32| {
             let mut data = Vec::new();
             attr(
@@ -440,9 +467,8 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
             );
             data
         };
-        if newlink(&arp(1000)) != Err(95) {
-            return Err("arp_interval not -EOPNOTSUPP");
-        }
+        newlink(&arp(1000)).map_err(|_| "arp_interval was refused")?;
+        bonding::__reset_for_test();
         let mut both = bond_data(bonding::BOND_MODE_ACTIVEBACKUP);
         both.extend_from_slice(&arp(1000));
         if newlink(&both) != Err(22) {
@@ -950,7 +976,6 @@ kernel_test_in!("net/bonding", smoke_bond_rx_mode_follows_active_slave);
 fn smoke_bond_option_errnos() -> TestResult {
     const EINVAL: Result<(), i32> = Err(22);
     const EACCES: Result<(), i32> = Err(13);
-    const ENOTSUP: Result<(), i32> = Err(95);
     fn check(cases: &[(&'static str, &str, Result<(), i32>)]) -> Result<(), &'static str> {
         for &(attr, value, want) in cases {
             if store(attr, value) != want {
@@ -985,10 +1010,7 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("resend_igmp", "0", Ok(())),
             ("lp_interval", "0", EINVAL),
             ("lp_interval", "2147483648", EINVAL),
-            // No learning packets, no LACP and no ARP monitor yet: these were
-            // stored without effect.
-            ("lp_interval", "2147483647", ENOTSUP),
-            ("lp_interval", "1", Ok(())),
+            ("lp_interval", "2147483647", Ok(())),
             ("all_slaves_active", "2", EINVAL),
             ("all_slaves_active", "0", Ok(())),
             ("min_links", "2147483648", EINVAL),
@@ -1000,8 +1022,7 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("xmit_hash_policy", "6", EINVAL),
             ("primary_reselect", "3", EINVAL),
             ("fail_over_mac", "3", EINVAL),
-            ("ad_select", "bandwidth", ENOTSUP),
-            ("ad_select", "stable", Ok(())),
+            ("ad_select", "bandwidth", Ok(())),
             ("ad_select", "none", EINVAL),
             // Options of other modes.
             ("lacp_rate", "fast", EACCES),
@@ -1011,20 +1032,23 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("ad_user_port_key", "0", EACCES),
             ("primary", "x", EACCES),
             ("active_slave", "x", EACCES),
-            // ARP monitoring: checked, then refused.
+            // ARP monitoring; the values Linux takes were -EOPNOTSUPP while
+            // there was no monitor.
             ("arp_interval", "2147483648", EINVAL),
-            ("arp_interval", "100", ENOTSUP),
             ("arp_interval", "0", Ok(())),
             ("arp_validate", "7", EINVAL),
-            ("arp_validate", "active", ENOTSUP),
-            ("arp_all_targets", "all", ENOTSUP),
+            ("arp_validate", "filter_backup", Ok(())),
+            ("arp_all_targets", "all", Ok(())),
             ("arp_ip_target", "+0.0.0.0", EINVAL),
+            ("arp_ip_target", "+0.1.2.3", EINVAL),
             ("arp_ip_target", "192.0.2.1", Err(1)),
-            ("arp_ip_target", "+192.0.2.1", ENOTSUP),
             ("arp_ip_target", "-192.0.2.1", EINVAL),
+            ("arp_ip_target", "+192.0.2.1", Ok(())),
+            ("arp_ip_target", "+192.0.2.1", EINVAL),
+            ("arp_ip_target", "+192.0.2.2", Ok(())),
+            ("arp_ip_target", "-192.0.2.1", Ok(())),
             ("arp_missed_max", "0", EINVAL),
-            ("arp_missed_max", "3", ENOTSUP),
-            ("arp_missed_max", "2", Ok(())),
+            ("arp_missed_max", "3", Ok(())),
             // Slaves.
             ("slaves", "bondts0", Err(1)),
             ("slaves", "+no-such-dev", Err(19)),
@@ -1033,26 +1057,39 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("mode", "7", EINVAL),
             ("mode", "802.3ad", Ok(())),
         ])?;
-        if show("xmit_hash_policy") != "vlan+srcmac 5\n" || show("updelay") != "300\n" {
+        if show("xmit_hash_policy") != "vlan+srcmac 5\n"
+            || show("updelay") != "300\n"
+            || show("arp_ip_target") != "192.0.2.2\n"
+            || show("arp_all_targets") != "all 1\n"
+        {
             return Err("a stored option does not read back");
         }
         // 802.3ad, down.
         check(&[
             ("packets_per_slave", "1", EACCES),
             ("arp_interval", "0", EACCES),
-            ("lacp_rate", "fast", ENOTSUP),
-            ("lacp_rate", "slow", Ok(())),
+            ("lacp_rate", "fast", Ok(())),
             ("lacp_rate", "2", EINVAL),
             ("ad_actor_sys_prio", "0", EINVAL),
             ("ad_actor_sys_prio", "65535", Ok(())),
-            ("ad_actor_sys_prio", "1", ENOTSUP),
+            // These were -EOPNOTSUPP while the bond did not negotiate.
+            ("ad_actor_sys_prio", "1", Ok(())),
             ("ad_user_port_key", "1024", EINVAL),
-            ("ad_user_port_key", "0", Ok(())),
+            ("ad_user_port_key", "1023", Ok(())),
             ("ad_actor_system", "01:00:00:00:00:01", EINVAL),
-            ("ad_actor_system", "02:00:00:00:00:01", ENOTSUP),
-            ("lacp_active", "off", ENOTSUP),
+            ("ad_actor_system", "02:00:00:00:00:01", Ok(())),
+            ("lacp_active", "off", Ok(())),
             ("lacp_active", "on", Ok(())),
+            ("coupled_control", "off", Ok(())),
+            ("lacp_strict", "on", Ok(())),
+            ("broadcast_neighbor", "on", Ok(())),
         ])?;
+        if show("ad_actor_system") != "02:00:00:00:00:01\n"
+            || show("ad_actor_sys_prio") != "1\n"
+            || show("ad_user_port_key") != "1023\n"
+        {
+            return Err("a stored 802.3ad option does not read back");
+        }
         // Up, and then with a slave.
         if !iface::set_link_state(BOND, true) {
             return Err("bond up");
@@ -1093,9 +1130,8 @@ fn smoke_bond_option_errnos() -> TestResult {
                 bonding::IFLA_BOND_PEER_NOTIF_DELAY,
                 &300_001u32.to_ne_bytes(),
             ) != Err(34)
-            || set(bonding::IFLA_BOND_LP_INTERVAL, &5u32.to_ne_bytes()) != ENOTSUP
-            || set(bonding::IFLA_BOND_MIN_LINKS, &5u32.to_ne_bytes()) != Ok(())
-            || show("min_links") != "5\n"
+            || set(bonding::IFLA_BOND_LP_INTERVAL, &5u32.to_ne_bytes()) != Ok(())
+            || show("lp_interval") != "5\n"
         {
             return Err("netlink options do not follow the table");
         }
@@ -1110,6 +1146,14 @@ fn smoke_bond_sysfs_files() -> TestResult {
         for mode in bonding::BOND_MODE_ROUNDROBIN..=bonding::BOND_MODE_ALB {
             setup(mode)?;
             enslave_and_up()?;
+            if mode == bonding::BOND_MODE_8023AD {
+                // Without a partner one port is used alone, from the first
+                // tick of the state machines on.
+                if show("mii_status") != "down\n" || show("ad_num_ports") != "0\n" {
+                    return Err("an 802.3ad bond has carrier without an aggregator");
+                }
+                bonding::__ad_work_for_test(BOND).ok_or("the state machines stopped")?;
+            }
             for &(attr, _) in bonding::BOND_SYSFS_ATTRS {
                 if bonding::bonding_sysfs_show(BOND, attr, true).is_none() {
                     return Err(attr);
@@ -1118,6 +1162,32 @@ fn smoke_bond_sysfs_files() -> TestResult {
             if show("slaves") != "bondts0 bondts1\n" || show("mii_status") != "up\n" {
                 return Err("slaves or mii_status is wrong");
             }
+            // `bonding_slave/` of the second slave.
+            let slave = |attr: &str| bonding::bonding_slave_sysfs_show(S1, attr);
+            for &attr in bonding::BOND_SLAVE_SYSFS_ATTRS {
+                if slave(attr).is_none() {
+                    return Err(attr);
+                }
+            }
+            let role = if mode == bonding::BOND_MODE_ACTIVEBACKUP {
+                "backup\n"
+            } else {
+                "active\n"
+            };
+            if (mode != bonding::BOND_MODE_8023AD && slave("state").as_deref() != Some(role))
+                || slave("mii_status").as_deref() != Some("up\n")
+                || slave("perm_hwaddr").as_deref() != Some("02:00:00:00:b0:02\n")
+            {
+                return Err("bonding_slave has a wrong value");
+            }
+            let no_aggregator = slave("ad_aggregator_id").as_deref() == Some("N/A\n");
+            if no_aggregator == (mode == bonding::BOND_MODE_8023AD) {
+                return Err("ad_aggregator_id does not follow the mode");
+            }
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release")?;
+        if bonding::bonding_slave_sysfs_show(S1, "state").is_some() {
+            return Err("a released device still has slave files");
         }
         Ok(())
     })())
@@ -1284,6 +1354,1486 @@ fn smoke_bond_namespace() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_namespace);
+
+/// Take the LACPDUs, or other slow frames, off a capture queue.
+fn slow_frames(tx: &Tx) -> Vec<Vec<u8>> {
+    let mut frames = core::mem::take(&mut *tx.lock());
+    frames.retain(|f| f.get(12..14) == Some(&[0x88, 0x09][..]));
+    frames
+}
+
+/// A frame comes in on device `name`.
+fn receive(name: &str, mut frame: Vec<u8>) -> Result<iface::RxHandlerResult, &'static str> {
+    let dev = iface::lookup(name).ok_or("the receiving device is gone")?;
+    Ok(iface::run_rx_handler(
+        &dev,
+        &mut frame,
+        &crate::RxMeta::default(),
+        None,
+    ))
+}
+
+/// `n` ticks (100 ms) of the state machines of both ends, what they send
+/// going to the other end.
+fn lacp_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        for bond in [BOND, PEER_BOND] {
+            bonding::__ad_work_for_test(bond).ok_or("the state machines stopped")?;
+        }
+        for (tx, to) in [(&TX0, P0), (&TX1, P1), (&PTX0, S0), (&PTX1, S1)] {
+            for frame in slow_frames(tx) {
+                if receive(to, frame)? != iface::RxHandlerResult::Consumed {
+                    return Err("a LACPDU was not consumed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `n` ticks of [`BOND`] alone: its partner is silent.
+fn lonely_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        bonding::__ad_work_for_test(BOND).ok_or("the state machines stopped")?;
+    }
+    Ok(())
+}
+
+/// Two 802.3ad bonds with the same options, cabled to each other and up.
+fn setup_lacp(more: &[(u16, &[u8])]) -> Result<(), &'static str> {
+    setup_with(bonding::BOND_MODE_8023AD, more)?;
+    iface::unregister(P0);
+    iface::unregister(P1);
+    PTX0.lock().clear();
+    PTX1.lock().clear();
+    iface::register(P0, PMAC0, peer_capture0);
+    iface::register(P1, PMAC1, peer_capture1);
+    let data = bond_data_with(bonding::BOND_MODE_8023AD, more);
+    newlink_as(PEER_BOND, &data).map_err(|_| "the peer's bond")?;
+    enslave_and_up()?;
+    for name in [P0, P1] {
+        carrier(name, true);
+        bonding::enslave(PEER_BOND, name).map_err(|_| "enslave to the peer")?;
+    }
+    if !iface::set_link_state(PEER_BOND, true) {
+        return Err("the peer up");
+    }
+    Ok(())
+}
+
+/// How often `line` stands in `/proc/net/bonding/bondt0`.
+fn proc_lines(line: &str) -> usize {
+    let text = bonding::proc_dev_show(BOND, true);
+    text.lines().filter(|l| l.trim_start() == line).count()
+}
+
+/// Two bonds negotiate one aggregator of two ports; each port ends at 0x3d:
+/// active, aggregatable, in sync, collecting, distributing.
+fn smoke_bond_8023ad_negotiates() -> TestResult {
+    result((|| {
+        setup_lacp(&[])?;
+        lacp_ticks(1)?;
+        // No partner yet: one port carries the bond alone.
+        if show("ad_num_ports") != "1\n" || show("mii_status") != "up\n" {
+            return Err("no port in use before a partner answers");
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        let mut first = Vec::new();
+        for _ in 0..10 {
+            lonely_ticks(1)?;
+            first = slow_frames(&TX1);
+            if !first.is_empty() {
+                break;
+            }
+        }
+        // 14 + 110 bytes to the group, from the slave's own address though
+        // it carries the bond's.
+        let Some(pdu) = first.first() else {
+            return Err("no LACPDU in the first second");
+        };
+        if pdu.len() != 124
+            || pdu[..6] != [0x01, 0x80, 0xc2, 0, 0, 0x02]
+            || pdu[6..12] != MAC1
+            || pdu[14..18] != [1, 1, 1, 20]
+            || pdu[36..38] != [2, 20]
+            || pdu[56..58] != [3, 16]
+        {
+            return Err("the LACPDU does not look like Linux's");
+        }
+        if mac_of(S1) != MAC0 {
+            return Err("the slave does not carry the bond's address");
+        }
+        let (actor, _) = bonding::lacp_pdu_decode(&pdu[14..]).ok_or("LACPDU decode")?;
+        // 1000 Mbit/s full duplex.
+        if actor.system != MAC0 || actor.key != 9 || actor.port != 2 || actor.port_priority != 255 {
+            return Err("the LACPDU names another port");
+        }
+        lacp_ticks(80)?;
+        if proc_lines("port state: 61") != 4 {
+            return Err("the ports and their partners are not all at 0x3d");
+        }
+        if show("ad_num_ports") != "2\n"
+            || show("ad_partner_mac") != "02:00:00:00:b0:11\n"
+            || show("ad_actor_key") != "9\n"
+            || show("ad_partner_key") != "9\n"
+        {
+            return Err("the active aggregator is not the one of both ports");
+        }
+        let used = |name: &str| {
+            bonding::slave_info(name).map(|(_, backup, inactive, _)| !backup && !inactive)
+        };
+        if used(S0) != Some(true) || used(S1) != Some(true) {
+            return Err("a distributing port is not in use");
+        }
+        // The identities are for administrators.
+        let text = bonding::proc_dev_show(BOND, false);
+        if !text.contains("802.3ad info") || text.contains("details actor lacp pdu") {
+            return Err("procfs shows an unprivileged reader too much or too little");
+        }
+        // ARP goes out on one port, with broadcast_neighbor on both.
+        let arps = || {
+            let mut f = frame([0xff; 6]);
+            f[12..14].copy_from_slice(&[0x08, 0x06]);
+            TX0.lock().clear();
+            TX1.lock().clear();
+            let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&f).is_ok());
+            (sent, TX0.lock().len() + TX1.lock().len())
+        };
+        if arps() != (true, 1) {
+            return Err("ARP was not sent on one port");
+        }
+        store("broadcast_neighbor", "on").map_err(|_| "broadcast_neighbor")?;
+        if arps() != (true, 2) {
+            return Err("broadcast_neighbor did not send ARP on both ports");
+        }
+        // `min_links`, and the port that lost its link.
+        store("min_links", "2").map_err(|_| "min_links")?;
+        if show("mii_status") != "up\n" {
+            return Err("no carrier with min_links ports");
+        }
+        carrier(S1, false);
+        poll(1)?;
+        if show("mii_status") != "down\n" || show("ad_num_ports") != "1\n" {
+            return Err("carrier with fewer ports than min_links");
+        }
+        store("min_links", "1").map_err(|_| "min_links")?;
+        if show("mii_status") != "up\n" {
+            return Err("no carrier with enough ports again");
+        }
+        // Back, it joins the aggregator again.
+        carrier(S1, true);
+        poll(1)?;
+        lacp_ticks(80)?;
+        if show("ad_num_ports") != "2\n" || used(S1) != Some(true) {
+            return Err("the port did not come back");
+        }
+        // A released slave says goodbye: out of sync, not aggregatable.
+        TX1.lock().clear();
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        let last = slow_frames(&TX1).pop().ok_or("no LACPDU on release")?;
+        let (actor, _) = bonding::lacp_pdu_decode(&last[14..]).ok_or("LACPDU decode")?;
+        if actor.state & 0x3c != 0 {
+            return Err("the last LACPDU still aggregates");
+        }
+        lonely_ticks(1)?;
+        if show("ad_num_ports") != "1\n" || show("mii_status") != "up\n" {
+            return Err("the port that stays was lost with the released one");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_negotiates);
+
+/// A silent partner times out after 90 s, or 3 s with `lacp_rate` fast; the
+/// port then expires, and 3 s later goes back to its defaults.
+fn smoke_bond_8023ad_partner_timeout() -> TestResult {
+    result((|| {
+        // (lacp_rate, port state, ticks within the timeout)
+        for (rate, state, within) in [(0u8, "port state: 61", 800), (1, "port state: 63", 10)] {
+            let rate = [rate];
+            let more: [(u16, &[u8]); 1] = [(bonding::IFLA_BOND_AD_LACP_RATE, &rate)];
+            setup_lacp(&more)?;
+            lacp_ticks(80)?;
+            if proc_lines(state) != 4 {
+                return Err("the bonds did not negotiate");
+            }
+            lonely_ticks(within)?;
+            if show("ad_num_ports") != "2\n" || proc_lines(state) != 4 {
+                return Err("the partner timed out early");
+            }
+            // At most 90 s (3 s), then 3 s, since the last LACPDU.
+            lonely_ticks(150)?;
+            if proc_lines(state) != 0
+                || show("ad_num_ports") != "1\n"
+                || show("ad_partner_mac") != "00:00:00:00:00:00\n"
+            {
+                return Err("a silent partner did not time out");
+            }
+            // The two in contact again.
+            lacp_ticks(80)?;
+            if proc_lines(state) != 4 {
+                return Err("the bonds did not find each other again");
+            }
+            teardown();
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_partner_timeout);
+
+/// `n` ticks of [`BOND`], each slave with a partner of its own that agrees
+/// with whatever the port says.
+fn ticks_with_partners(n: usize, partners: [[u8; 6]; 2]) -> Result<(), &'static str> {
+    for _ in 0..n {
+        lonely_ticks(1)?;
+        for (tx, name, system) in [(&TX0, S0, partners[0]), (&TX1, S1, partners[1])] {
+            for frame in slow_frames(tx) {
+                let Some((port, _)) = bonding::lacp_pdu_decode(&frame[14..]) else {
+                    return Err("not a LACPDU");
+                };
+                let partner = bonding::LacpInfo {
+                    system_priority: 1,
+                    system,
+                    key: 5,
+                    port_priority: 1,
+                    port: port.port,
+                    state: 0x3d,
+                };
+                let mut answer = Vec::from(&[0x01, 0x80, 0xc2, 0, 0, 0x02][..]);
+                answer.extend_from_slice(&system);
+                answer.extend_from_slice(&[0x88, 0x09]);
+                answer.extend_from_slice(&bonding::lacp_pdu_encode(&partner, &port));
+                receive(name, answer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ports of different partners make two aggregators, of which one is used;
+/// `ad_select` says which.
+fn smoke_bond_8023ad_two_aggregators() -> TestResult {
+    const A: [u8; 6] = [0x02, 0, 0, 0, 0xb1, 1];
+    const B: [u8; 6] = [0x02, 0, 0, 0, 0xb1, 2];
+    result((|| {
+        let backup = |name: &str| bonding::slave_info(name).map(|(_, backup, ..)| backup);
+        setup(bonding::BOND_MODE_8023AD)?;
+        enslave_and_up()?;
+        ticks_with_partners(60, [A, B])?;
+        if show("ad_num_ports") != "1\n" || proc_lines("Aggregator ID: 1") != 2 {
+            // One in the master's part, one in the first slave's.
+            return Err("not one port in the first aggregator");
+        }
+        if show("ad_partner_mac") != "02:00:00:00:b1:01\n"
+            || (backup(S0), backup(S1)) != (Some(false), Some(true))
+        {
+            return Err("the first aggregator is not the one in use");
+        }
+        // On the port that is not in use only link-local frames go on.
+        if receive(S1, frame(MAC0))? != iface::RxHandlerResult::Exact {
+            return Err("a frame on an inactive port was taken");
+        }
+        // "stable" changes only when the aggregator loses its last port.
+        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(false) {
+            return Err("stable left a good aggregator");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        ticks_with_partners(60, [A, B])?;
+        if show("ad_partner_mac") != "02:00:00:00:b1:02\n" || backup(S1) != Some(false) {
+            return Err("no other aggregator after the first lost its port");
+        }
+        if show("mii_status") != "up\n" {
+            return Err("no carrier on the second aggregator");
+        }
+        carrier(S0, true);
+        poll(1)?;
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(true) || backup(S1) != Some(false) {
+            return Err("stable went back to the first aggregator");
+        }
+        teardown();
+        // "bandwidth" goes to the faster one as soon as it is there.
+        setup_with(
+            bonding::BOND_MODE_8023AD,
+            &[(bonding::IFLA_BOND_AD_SELECT, &[1])],
+        )?;
+        enslave_and_up()?;
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(false) {
+            return Err("bandwidth: equal aggregators are not left as they are");
+        }
+        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        ticks_with_partners(60, [A, B])?;
+        if (backup(S0), backup(S1)) != (Some(true), Some(false)) {
+            return Err("bandwidth did not choose the faster aggregator");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_two_aggregators);
+
+/// The actor's identity by option, `lacp_active` off, and the answer to a
+/// marker PDU.
+fn smoke_bond_8023ad_actor_and_marker() -> TestResult {
+    result((|| {
+        let system = [0x02, 0, 0, 0, 0xb2, 7];
+        let key = 3u16.to_ne_bytes();
+        setup_with(
+            bonding::BOND_MODE_8023AD,
+            &[
+                (bonding::IFLA_BOND_AD_USER_PORT_KEY, &key),
+                (bonding::IFLA_BOND_AD_ACTOR_SYSTEM, &system),
+                (bonding::IFLA_BOND_AD_LACP_ACTIVE, &[0]),
+            ],
+        )?;
+        enslave_and_up()?;
+        let sent = || {
+            slow_frames(&TX0)
+                .pop()
+                .and_then(|f| bonding::lacp_pdu_decode(&f[14..]))
+                .map(|(actor, _)| actor)
+        };
+        lonely_ticks(10)?;
+        let actor = sent().ok_or("no LACPDU")?;
+        // The user's key above that of 1000 Mbit/s full duplex (3 * 64 + 9);
+        // not LACP_Activity.
+        if actor.system != system || actor.key != 201 || actor.state & 1 != 0 {
+            return Err("the LACPDU does not carry the options");
+        }
+        // Passive, it speaks only when spoken to.
+        lonely_ticks(40)?;
+        let _ = sent();
+        lonely_ticks(400)?;
+        if sent().is_some() {
+            return Err("a passive port with no partner keeps talking");
+        }
+        // A changed identity is told at once.
+        store("ad_actor_sys_prio", "100").map_err(|_| "ad_actor_sys_prio")?;
+        store("ad_actor_system", "00:00:00:00:00:00").map_err(|_| "ad_actor_system")?;
+        lonely_ticks(4)?;
+        let actor = sent().ok_or("no LACPDU for the new identity")?;
+        if actor.system != MAC0 || actor.system_priority != 100 {
+            return Err("the LACPDU has the old identity");
+        }
+        // `ad_marker_info_received`: the same PDU back as a response.
+        let mut marker = Vec::from(&[0x01, 0x80, 0xc2, 0, 0, 0x02][..]);
+        marker.extend_from_slice(&PEER);
+        marker.extend_from_slice(&[0x88, 0x09, 2, 1, 1, 16]);
+        marker.resize(124, 0x5a);
+        if receive(S1, marker.clone())? != iface::RxHandlerResult::Consumed {
+            return Err("a marker PDU was not consumed");
+        }
+        let mut want = marker.clone();
+        want[6..12].copy_from_slice(&MAC1);
+        want[16] = 2;
+        if slow_frames(&TX1).pop() != Some(want) {
+            return Err("the marker was not answered");
+        }
+        // Another slow protocol, or a short PDU, is not the bond's.
+        marker[14] = 3;
+        if receive(S1, marker.clone())? == iface::RxHandlerResult::Consumed {
+            return Err("an OAM PDU was consumed");
+        }
+        marker[14] = 1;
+        marker.truncate(100);
+        if receive(S1, marker)? == iface::RxHandlerResult::Consumed {
+            return Err("a short LACPDU was consumed");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_actor_and_marker);
+
+/// The ARP monitor's interval in these tests: far above what a round takes.
+const ARP_MS: u64 = 10_000;
+const ARP_ADDR: [u8; 4] = [192, 0, 2, 1];
+const TARGET: [u8; 4] = [192, 0, 2, 9];
+const OTHER_TARGET: [u8; 4] = [192, 0, 2, 10];
+
+/// A bond of `mode` with the address [`ARP_ADDR`] and the ARP monitor, which
+/// probes [`TARGET`], both slaves enslaved and up.
+fn setup_arp(mode: u8) -> Result<(), &'static str> {
+    setup(mode)?;
+    crate::tcp_stack::init();
+    iface::del_addr(BOND, ARP_ADDR, 24);
+    store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+    if show("miimon") != "0\n" {
+        return Err("arp_interval did not disable miimon");
+    }
+    store("arp_ip_target", "+192.0.2.9").map_err(|_| "arp_ip_target")?;
+    enslave_and_up()?;
+    iface::add_addr(BOND, ARP_ADDR, 24);
+    TX0.lock().clear();
+    TX1.lock().clear();
+    Ok(())
+}
+
+fn arp_result(r: Result<(), &'static str>) -> TestResult {
+    iface::del_addr(BOND, ARP_ADDR, 24);
+    result(r)
+}
+
+/// One round of the ARP monitor after `ARP_MS`, in which each `(slave,
+/// frame)` came in.
+fn arp_round(received: &[(&str, &[u8])]) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    bonding::__advance_arp_clock_for_test(ARP_MS);
+    for &(slave, frame) in received {
+        receive(slave, frame.to_vec())?;
+    }
+    bonding::__arp_monitor_for_test(BOND).ok_or("the ARP monitor stopped")?;
+    Ok(())
+}
+
+fn arp_rounds(n: usize, received: &[(&str, &[u8])]) -> Result<(), &'static str> {
+    for _ in 0..n {
+        arp_round(received)?;
+    }
+    Ok(())
+}
+
+/// `sender` answers the bond's request.
+fn arp_reply(sender: [u8; 4]) -> Vec<u8> {
+    let mut f = alloc::vec![0u8; 60];
+    let request = crate::pkt::ArpPacket {
+        op: crate::pkt::ARP_OP_REQUEST,
+        sha: MAC0,
+        spa: ARP_ADDR,
+        tha: [0; 6],
+        tpa: sender,
+    };
+    let _ = crate::pkt::build_arp_reply(&mut f, PEER, sender, &request);
+    f
+}
+
+/// The bond's own request for `target`, as the switch floods it.
+fn arp_probe(target: [u8; 4]) -> Vec<u8> {
+    let mut f = alloc::vec![0u8; 60];
+    let _ = crate::pkt::build_arp_request(&mut f, MAC0, ARP_ADDR, target);
+    f
+}
+
+/// How many of the captured frames are the bond's request for [`TARGET`].
+fn probes(tx: &Tx) -> usize {
+    let probe = arp_probe(TARGET);
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| f.get(..42) == Some(&probe[..42]))
+        .count()
+}
+
+fn link_of(name: &str) -> Option<u8> {
+    bonding::slave_info(name).map(|(link, ..)| link)
+}
+
+/// active-backup with the ARP monitor: probes from the active slave, a
+/// failover when it hears nothing for `arp_missed_max` intervals, a search
+/// for a slave that works when none does.
+fn smoke_bond_arp_monitor_active_backup() -> TestResult {
+    arp_result((|| {
+        setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let reply = arp_reply(TARGET);
+        let probe = arp_probe(TARGET);
+        let (r, p) = (reply.as_slice(), probe.as_slice());
+        arp_rounds(6, &[(S0, r), (S1, p)])?;
+        expect_active(S0, "failover while the target answers")?;
+        // Requests with the bond's address, from the active slave only.
+        if probes(&TX0) != 6 || probes(&TX1) != 0 {
+            return Err("not one request per round on the active slave");
+        }
+        // Two and a half intervals (`arp_missed_max` 2) without a frame.
+        arp_rounds(2, &[(S1, p)])?;
+        expect_active(S0, "failover before arp_missed_max")?;
+        arp_round(&[(S1, p)])?;
+        expect_active(S1, "no failover after arp_missed_max")?;
+        if bonding::slave_info(S0) != Some((bonding::BOND_LINK_DOWN, true, true, 1)) {
+            return Err("the silent slave is not a down backup with one failure");
+        }
+        if !iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("no carrier with a slave that works");
+        }
+        // The first one hears something again: up, but not active.
+        arp_round(&[(S0, p), (S1, r)])?;
+        if link_of(S0) != Some(bonding::BOND_LINK_UP) {
+            return Err("a slave that receives did not come up");
+        }
+        expect_active(S1, "a slave without preference took over")?;
+        // Silence on both: they take turns probing.
+        arp_rounds(12, &[])?;
+        expect_active("", "an active slave that hears nothing")?;
+        if iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("carrier without a slave that works");
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        arp_rounds(4, &[])?;
+        if probes(&TX0) != 2 || probes(&TX1) != 2 {
+            return Err("the slaves did not take turns probing");
+        }
+        // Whichever gets an answer becomes active.
+        let prober = if link_of(S0) == Some(bonding::BOND_LINK_BACK) {
+            S0
+        } else {
+            S1
+        };
+        arp_round(&[(prober, r)])?;
+        expect_active(prober, "the slave that got an answer is not active")?;
+        if !iface::lookup(BOND).is_some_and(|d| d.carrier) {
+            return Err("no carrier after the answer");
+        }
+        // miimon ends it.
+        store("miimon", "100").map_err(|_| "miimon")?;
+        if show("arp_interval") != "0\n" || bonding::__arp_monitor_for_test(BOND).is_some() {
+            return Err("miimon did not end the ARP monitor");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_monitor_active_backup);
+
+/// `arp_validate`: only answers of a target count on the active slave, and
+/// on a backup the active slave's requests; `arp_all_targets` wants them all.
+fn smoke_bond_arp_validate() -> TestResult {
+    arp_result((|| {
+        let reply = arp_reply(TARGET);
+        let other = arp_reply(OTHER_TARGET);
+        let probe = arp_probe(TARGET);
+        let ip = frame(MAC0);
+        let (r, o, p) = (reply.as_slice(), other.as_slice(), probe.as_slice());
+        setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        store("arp_validate", "all").map_err(|_| "arp_validate")?;
+        arp_rounds(6, &[(S0, r), (S1, p)])?;
+        expect_active(S0, "failover with valid answers")?;
+        if link_of(S1) != Some(bonding::BOND_LINK_UP) {
+            return Err("the backup did not take the requests it heard");
+        }
+        // Other traffic, and an answer of no target, count for nothing.
+        arp_rounds(3, &[(S0, &ip), (S0, o), (S1, p)])?;
+        expect_active(S1, "frames that are not valid kept the slave up")?;
+
+        // The same traffic is enough without validation, and with "filter"
+        // the ARP frame in it is.
+        for (policy, frames, stays) in [
+            ("none", [(S0, ip.as_slice()), (S1, p)], true),
+            ("filter", [(S0, o), (S1, p)], true),
+            ("filter", [(S0, ip.as_slice()), (S1, p)], false),
+        ] {
+            setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+            store("arp_validate", policy).map_err(|_| "arp_validate")?;
+            arp_rounds(5, &frames)?;
+            if (active() == S0) != stays {
+                return Err("arp_validate counts the wrong frames");
+            }
+        }
+
+        // With two targets one is enough, unless all are asked for.
+        for (all, stays) in [("any", true), ("all", false)] {
+            setup_arp(bonding::BOND_MODE_ACTIVEBACKUP)?;
+            store("arp_ip_target", "+192.0.2.10").map_err(|_| "second target")?;
+            store("arp_validate", "active").map_err(|_| "arp_validate")?;
+            store("arp_all_targets", all).map_err(|_| "arp_all_targets")?;
+            arp_rounds(3, &[(S0, r), (S0, o), (S1, p)])?;
+            expect_active(S0, "failover while both targets answer")?;
+            arp_rounds(4, &[(S0, r), (S1, p)])?;
+            if (active() == S0) != stays {
+                return Err("arp_all_targets counts the wrong targets");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_validate);
+
+/// The other modes: every slave probes, and one that hears nothing is left
+/// out until it does.
+fn smoke_bond_arp_monitor_load_balance() -> TestResult {
+    arp_result((|| {
+        for mode in [bonding::BOND_MODE_ROUNDROBIN, bonding::BOND_MODE_XOR] {
+            setup_arp(mode)?;
+            let reply = arp_reply(TARGET);
+            let r = reply.as_slice();
+            arp_rounds(4, &[(S0, r), (S1, r)])?;
+            if probes(&TX0) != 4 || probes(&TX1) != 4 {
+                return Err("not one request per round and slave");
+            }
+            arp_rounds(3, &[(S1, r)])?;
+            if bonding::slave_info(S0) != Some((bonding::BOND_LINK_DOWN, true, false, 1))
+                || link_of(S1) != Some(bonding::BOND_LINK_UP)
+            {
+                return Err("the silent slave, and only it, is not down");
+            }
+            TX0.lock().clear();
+            TX1.lock().clear();
+            for last in 0..8 {
+                let mut dst = PEER;
+                dst[5] = last;
+                xmit_bond(dst)?;
+            }
+            let data = |tx: &Tx| {
+                let tx = tx.lock();
+                tx.iter().filter(|f| f[..5] == PEER[..5]).count()
+            };
+            if data(&TX0) != 0 || data(&TX1) != 8 {
+                return Err("frames went out on the silent slave");
+            }
+            arp_round(&[(S0, r), (S1, r)])?;
+            if link_of(S0) != Some(bonding::BOND_LINK_UP) {
+                return Err("the slave did not come back");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_monitor_load_balance);
+
+/// IPv6 targets: neighbour solicitations to the solicited-node group, which
+/// the backup listens to with `arp_validate`, and advertisements in answer.
+fn smoke_bond_ns_monitor() -> TestResult {
+    const TARGET6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3];
+    const GROUP_MAC: [u8; 6] = [0x33, 0x33, 0xff, 1, 2, 3];
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let ops = rtnl_link_ops_get("bond").ok_or("ops")?;
+        let change = ops.changelink.ok_or("changelink")?;
+        let set_targets = |targets: &[[u8; 16]]| {
+            let mut nest = Vec::new();
+            for (i, target) in targets.iter().enumerate() {
+                attr(&mut nest, i as u16, target);
+            }
+            let mut data = Vec::new();
+            attr(&mut data, bonding::IFLA_BOND_NS_IP6_TARGET, &nest);
+            change(BOND, Some(&data))
+        };
+        let mut loopback = [0u8; 16];
+        loopback[15] = 1;
+        if set_targets(&[loopback]) != Err(22) || set_targets(&[TARGET6, TARGET6]) != Err(22) {
+            return Err("a target that cannot be, or is there, not -EINVAL");
+        }
+        store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+        store("arp_validate", "active").map_err(|_| "arp_validate")?;
+        set_targets(&[TARGET6]).map_err(|_| "ns_ip6_target")?;
+        enslave_and_up()?;
+        let info = (ops.fill_info)(BOND).ok_or("fill_info")?;
+        if !info.windows(16).any(|w| w == TARGET6)
+            || proc_lines("NS IPv6 target/s (xx::xx form): 2001:db8::1:203") != 1
+        {
+            return Err("the target is not reported");
+        }
+        let listens = |name: &str| {
+            iface::ifindex_of(name).is_some_and(|index| {
+                let addrs = iface::dev_hw_addrs(0, index);
+                addrs.iter().any(|a| a.addr == GROUP_MAC)
+            })
+        };
+        if listens(S0) || !listens(S1) {
+            return Err("not the backup alone listens for the solicitations");
+        }
+        // An advertisement of the target to all nodes.
+        let mut all_nodes = [0u8; 16];
+        (all_nodes[0], all_nodes[1], all_nodes[15]) = (0xff, 2, 1);
+        let mut advert = Vec::new();
+        crate::ipv6_stack::build_frame(
+            &mut advert,
+            crate::ipv6_stack::Ipv6FrameSpec {
+                src_mac: PEER,
+                dst_mac: [0x33, 0x33, 0, 0, 0, 1],
+                src_ip: TARGET6,
+                dst_ip: all_nodes,
+                next_header: 58,
+                hop_limit: 255,
+                body: &crate::ipv6::ndp::build_unsolicited_na(TARGET6, PEER),
+            },
+        );
+        // The route goes with the bond.
+        use crate::ipv6::route;
+        route::add(route::Route {
+            prefix: TARGET6,
+            prefix_len: 64,
+            gateway: None,
+            iface: String::from(BOND),
+            metric: 0,
+            valid_deadline_ns: 0,
+            protocol: route::RTPROT_KERNEL,
+            pref: route::PREF_MEDIUM,
+        });
+        let ip = frame(MAC0);
+        TX0.lock().clear();
+        arp_rounds(5, &[(S0, advert.as_slice()), (S1, &ip)])?;
+        expect_active(S0, "failover while the target advertises itself")?;
+        let sent = core::mem::take(&mut *TX0.lock());
+        let is_solicitation = |f: &Vec<u8>| {
+            f[..6] == GROUP_MAC
+                && f.get(12..14) == Some(&[0x86, 0xdd][..])
+                && f.get(54) == Some(&135)
+                && f.get(62..78) == Some(&TARGET6[..])
+        };
+        if sent.iter().filter(|f| is_solicitation(f)).count() != 5 {
+            return Err("not one solicitation per round");
+        }
+        arp_rounds(3, &[(S0, &ip), (S1, &ip)])?;
+        expect_active(S1, "no failover without advertisements")?;
+        if !listens(S0) || listens(S1) {
+            return Err("the solicited-node group did not change slaves");
+        }
+        store("arp_validate", "none").map_err(|_| "arp_validate off")?;
+        if listens(S0) || listens(S1) {
+            return Err("a slave listens without arp_validate");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_ns_monitor);
+
+/// A target behind a VLAN device on the bond is probed with its tag; one
+/// behind another device is not probed.
+fn smoke_bond_arp_probe_tagged() -> TestResult {
+    const VLAN: &str = "bondt0.7";
+    const OTHER: &str = "bondto0";
+    let r = (|| {
+        iface::unregister(VLAN);
+        iface::unregister(OTHER);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        store("arp_interval", "10000").map_err(|_| "arp_interval")?;
+        store("arp_ip_target", "+192.0.2.9").map_err(|_| "arp_ip_target")?;
+        store("arp_ip_target", "+198.51.100.9").map_err(|_| "arp_ip_target")?;
+        enslave_and_up()?;
+        let mut data = Vec::new();
+        attr(&mut data, 1, &7u16.to_ne_bytes());
+        let ops = rtnl_link_ops_get("vlan").ok_or("vlan kind not registered")?;
+        let vreq = LinkReq {
+            ifname: Some(VLAN),
+            link: iface::ifindex_of(BOND),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&vreq, Some(&data)).map_err(|_| "vlan newlink")?;
+        iface::set_link_state(VLAN, true);
+        iface::add_addr(VLAN, ARP_ADDR, 24);
+        iface::register(OTHER, PMAC0, peer_capture0);
+        iface::set_link_state(OTHER, true);
+        iface::add_addr(OTHER, [198, 51, 100, 1], 24);
+        TX0.lock().clear();
+        PTX0.lock().clear();
+        arp_round(&[])?;
+        let mut sent = core::mem::take(&mut *TX0.lock());
+        sent.retain(|f| f.windows(2).skip(12).take(5).any(|ty| ty == [0x08, 0x06]));
+        let [probe] = sent.as_slice() else {
+            return Err("not one probe");
+        };
+        if *probe != crate::vlan_reinsert(&arp_probe(TARGET)[..42], 7) {
+            return Err("the probe does not have the VLAN's tag and address");
+        }
+        Ok(())
+    })();
+    iface::del_addr(VLAN, ARP_ADDR, 24);
+    iface::unregister(VLAN);
+    iface::del_addr(OTHER, [198, 51, 100, 1], 24);
+    iface::unregister(OTHER);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_arp_probe_tagged);
+
+/// `n` ticks (100 ms) of the load balancing.
+fn alb_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        bonding::__alb_monitor_for_test(BOND).ok_or("the load balancing stopped")?;
+    }
+    Ok(())
+}
+
+/// Learning packets for `mac` (ETH_P_LOOPBACK) among the captured frames.
+fn learning(tx: &Tx, mac: [u8; 6]) -> usize {
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| f.len() == 60 && f[12..14] == [0x90, 0] && f[..6] == mac && f[6..12] == mac)
+        .count()
+}
+
+/// Send `frames` IPv4 frames of 1000 bytes to each of 16 stations. Returns
+/// how many stations each slave served; an error when one was served by both
+/// or a frame has another source than its slave's address.
+fn send_flows(frames: usize) -> Result<(usize, usize), &'static str> {
+    let mut served = (0, 0);
+    for station in 0..16u8 {
+        TX0.lock().clear();
+        TX1.lock().clear();
+        let mut f = frame([0x02, 0, 0, 0, 0xb3, station]);
+        f[14] = 0x45;
+        f[23] = 17;
+        f[30..34].copy_from_slice(&[198, 51, 100, station]);
+        f.resize(1000, 0);
+        for _ in 0..frames {
+            let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&f).is_ok());
+            if !sent {
+                return Err("a frame was not sent");
+            }
+        }
+        for (tx, name) in [(&TX0, S0), (&TX1, S1)] {
+            let source = mac_of(name);
+            if tx.lock().iter().any(|f| f[6..12] != source) {
+                return Err("a frame does not come from its slave's address");
+            }
+        }
+        let count = (TX0.lock().len(), TX1.lock().len());
+        match count {
+            (n, 0) if n == frames => served.0 += 1,
+            (0, n) if n == frames => served.1 += 1,
+            _ => return Err("one station was served by two slaves"),
+        }
+    }
+    Ok(served)
+}
+
+/// balance-tlb: a station stays on its slave, the load is spread anew every
+/// 10 s, and a failover moves the bond's address.
+fn smoke_bond_balance_tlb() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        enslave_and_up()?;
+        // `dev->dev_addr`: the active slave has the bond's address, the other
+        // one its own.
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC0, MAC1] {
+            return Err("wrong addresses after enslaving");
+        }
+        // Without a history nothing speaks against the first slave.
+        if send_flows(3)? != (16, 0) {
+            return Err("new stations did not go to the slave with most room");
+        }
+        alb_ticks(101)?;
+        if send_flows(3)? != (8, 8) {
+            return Err("16 equal stations were not spread evenly");
+        }
+        // Learning packets every second (`lp_interval`).
+        TX0.lock().clear();
+        TX1.lock().clear();
+        alb_ticks(20)?;
+        if learning(&TX0, MAC0) != 2 || learning(&TX1, MAC1) != 2 {
+            return Err("not one learning packet per second and slave");
+        }
+        // Broadcasts go through the active slave.
+        TX0.lock().clear();
+        TX1.lock().clear();
+        xmit_bond([0xff; 6])?;
+        if TX0.lock().len() != 1 || !TX1.lock().is_empty() {
+            return Err("a broadcast did not go through the active slave");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        expect_active(S1, "no failover")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC1, MAC0] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        if learning(&TX1, MAC0) == 0 {
+            return Err("the switch was not told where the bond's address is");
+        }
+        if send_flows(2)? != (0, 16) {
+            return Err("stations stayed on the failed slave");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if [mac_of(S0), mac_of(S1)] != [MAC0, MAC1] {
+            return Err("released slaves did not get their addresses back");
+        }
+        teardown();
+
+        // Without dynamic balancing the transmit hash chooses, at once.
+        setup_with(
+            bonding::BOND_MODE_TLB,
+            &[(bonding::IFLA_BOND_TLB_DYNAMIC_LB, &[0])],
+        )?;
+        enslave_and_up()?;
+        let (a, b) = send_flows(3)?;
+        if a == 0 || b == 0 {
+            return Err("the transmit hash used one slave only");
+        }
+        if bonding::__works_pending_for_test(BOND) {
+            return Err("a work is pending though the test runs them");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_balance_tlb);
+
+/// The address the hardware of [`NotesMac`] was given last.
+static HW_MAC: IrqSafeSpinLock<[u8; 6]> = IrqSafeSpinLock::new([0; 6]);
+
+#[derive(Debug)]
+struct NotesMac;
+impl iface::DeviceControl for NotesMac {
+    fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
+        *HW_MAC.lock() = config.mac;
+        Ok(())
+    }
+}
+
+/// balance-tlb gives the hardware of every slave the bond's address, while
+/// the device shows its own. A backup slave that is released gives it back.
+fn smoke_bond_tlb_release_restores_hardware_address() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        enslave_and_up()?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC0 {
+            return Err("the backup's hardware does not have the bond's address");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC1 {
+            return Err("the hardware of a released slave kept the bond's address");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/bonding",
+    smoke_bond_tlb_release_restores_hardware_address
+);
+
+/// The bond takes the backup's own address: the slaves exchange what they
+/// show, and the backup keeps the first slave's address in hardware. Released,
+/// it has its own again there too.
+fn smoke_bond_tlb_release_of_the_bonds_address() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        enslave_and_up()?;
+        iface::try_set_mac(BOND, MAC1).map_err(|_| "set the bond's address")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC1, MAC1, MAC0] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC1 {
+            return Err("the hardware of the released slave kept another address");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_tlb_release_of_the_bonds_address);
+
+const CLIENT1: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 1], [192, 0, 2, 11]);
+const CLIENT2: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 2], [192, 0, 2, 12]);
+const CLIENT3: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 3], [192, 0, 2, 13]);
+
+/// The ARP replies for [`ARP_ADDR`] to `client` among the captured frames
+/// that name `mac` and come from it.
+fn replies(tx: &Tx, client: ([u8; 6], [u8; 4]), mac: [u8; 6]) -> usize {
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| {
+            let arp = f.get(14..).and_then(crate::pkt::parse_arp);
+            f[..6] == client.0
+                && f[6..12] == mac
+                && f[12..14] == [0x08, 0x06]
+                && arp.is_some_and(|a| a.sha == mac && a.spa == ARP_ADDR && a.tpa == client.1)
+        })
+        .count()
+}
+
+/// balance-alb: the bond's ARP replies hand each client the address of a
+/// slave, and clients of a slave that fails are told another one.
+fn smoke_bond_balance_alb() -> TestResult {
+    fn clear() {
+        TX0.lock().clear();
+        TX1.lock().clear();
+    }
+    /// The stack of the bond answers `client`.
+    fn answer(client: ([u8; 6], [u8; 4])) -> Result<(), &'static str> {
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: client.0,
+            spa: client.1,
+            tha: [0; 6],
+            tpa: ARP_ADDR,
+        };
+        let mut f = [0u8; 42];
+        let _ = crate::pkt::build_arp_reply(&mut f, MAC0, ARP_ADDR, &request);
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        dev.xmit(&f).map_err(|_| "ARP reply")
+    }
+    result((|| {
+        setup(bonding::BOND_MODE_ALB)?;
+        crate::tcp_stack::init();
+        enslave_and_up()?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC0, MAC1] {
+            return Err("the slaves do not have addresses of their own");
+        }
+        clear();
+        answer(CLIENT1)?;
+        answer(CLIENT2)?;
+        if replies(&TX0, CLIENT1, MAC0) != 1 || replies(&TX1, CLIENT2, MAC1) != 1 {
+            return Err("two clients were not given two slaves");
+        }
+        // Told again, twice, at the next tick, and not after that.
+        clear();
+        alb_ticks(50)?;
+        if replies(&TX0, CLIENT1, MAC0) != 2 || replies(&TX1, CLIENT2, MAC1) != 2 {
+            return Err("the clients were not updated once");
+        }
+
+        // What a client sends to its slave's address is the bond's.
+        let slave = iface::lookup(S1).ok_or("s1 gone")?;
+        let mut f = frame(MAC1);
+        let r = iface::run_rx_handler(&slave, &mut f, &crate::RxMeta::default(), None);
+        if r != iface::RxHandlerResult::Consumed || f[..6] != MAC0 {
+            return Err("a frame for a slave's address was not taken as the bond's");
+        }
+        // Nor does the bond touch an ARP message it receives.
+        let mut f = alloc::vec![0u8; 60];
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: MAC0,
+            spa: ARP_ADDR,
+            tha: [0; 6],
+            tpa: CLIENT3.1,
+        };
+        let _ = crate::pkt::build_arp_reply(&mut f, CLIENT3.0, CLIENT3.1, &request);
+        let before = f.clone();
+        // The bond asks for a third client: the request names the bond's
+        // address, and the answer makes it one to be told another.
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        let _ = crate::pkt::build_arp_request(&mut f, MAC0, ARP_ADDR, CLIENT3.1);
+        clear();
+        dev.xmit(&f).map_err(|_| "ARP request")?;
+        let asked = |tx: &Tx| {
+            let tx = tx.lock();
+            tx.iter().filter(|sent| sent[14..42] == f[14..42]).count()
+        };
+        if asked(&TX0) + asked(&TX1) != 1 {
+            return Err("the request does not name the bond's address");
+        }
+        let slave = iface::lookup(S0).ok_or("s0 gone")?;
+        let mut f = before.clone();
+        iface::run_rx_handler(&slave, &mut f, &crate::RxMeta::default(), None);
+        if f != before {
+            return Err("a received ARP message was changed");
+        }
+        clear();
+        alb_ticks(50)?;
+        if replies(&TX0, CLIENT3, MAC0) + replies(&TX1, CLIENT3, MAC1) != 2 {
+            return Err("the client that answered was not told its slave");
+        }
+
+        // A slave that fails: its clients are told the other's address, which
+        // also takes the frames that still come for the old one.
+        clear();
+        carrier(S1, false);
+        poll(1)?;
+        let promisc = || iface::lookup(S0).is_some_and(|d| d.promisc);
+        if !promisc() || learning(&TX0, MAC1) == 0 {
+            return Err("the active slave does not stand in for the failed one");
+        }
+        alb_ticks(30)?;
+        if replies(&TX0, CLIENT2, MAC0) == 0 {
+            return Err("the client of the failed slave was not told");
+        }
+        alb_ticks(80)?;
+        if promisc() {
+            return Err("the active slave stays promiscuous");
+        }
+        // It is back: the clients are spread again.
+        carrier(S1, true);
+        poll(1)?;
+        clear();
+        alb_ticks(30)?;
+        let on_s1 = [CLIENT1, CLIENT2, CLIENT3].map(|client| replies(&TX1, client, MAC1));
+        if on_s1.iter().all(|n| *n == 0) {
+            return Err("no client was given the slave that came back");
+        }
+
+        // A new address goes to the active slave alone.
+        iface::try_set_mac(BOND, PEER).map_err(|_| "set the bond's address")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [PEER, PEER, MAC1] {
+            return Err("the bond's address did not go to the active slave alone");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        if [mac_of(S0), mac_of(S1)] != [MAC1, PEER] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        // The other slave gives the permanent address back.
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 {
+            return Err("a released slave did not get its address back");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_balance_alb);
+
+/// `bond_alb_clear_vlan`: the clients of a VLAN that is deleted are not told
+/// of another slave when theirs fails; those of one that stays are.
+fn smoke_bond_alb_forgets_a_vlan() -> TestResult {
+    const VLAN: &str = "bondt0.105";
+    /// How many tagged updates the client got after its slave failed.
+    fn told(delete: bool) -> Result<usize, &'static str> {
+        setup(bonding::BOND_MODE_ALB)?;
+        crate::tcp_stack::init();
+        // The tag stays beside the frame, as with slaves that insert it.
+        for name in [S0, S1] {
+            let offloads = crate::OffloadCapabilities {
+                vlan_insert: true,
+                ..crate::OffloadCapabilities::default()
+            };
+            iface::set_offloads(name, offloads);
+        }
+        enslave_and_up()?;
+        add_vlan(VLAN, 105).map_err(|_| "vlan newlink")?;
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: CLIENT1.0,
+            spa: CLIENT1.1,
+            tha: [0; 6],
+            tpa: ARP_ADDR,
+        };
+        let mut f = [0u8; 42];
+        let _ = crate::pkt::build_arp_reply(&mut f, MAC0, ARP_ADDR, &request);
+        let meta = crate::TxMeta {
+            vlan_tag: Some(105),
+            ..crate::TxMeta::default()
+        };
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        dev.xmit_meta(&f, meta).map_err(|_| "ARP reply")?;
+        alb_ticks(50)?;
+        if delete {
+            let ops = rtnl_link_ops_get("vlan").ok_or("vlan ops")?;
+            (ops.dellink.ok_or("vlan dellink")?)(VLAN).map_err(|_| "vlan dellink")?;
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        carrier(S0, false);
+        poll(1)?;
+        alb_ticks(30)?;
+        let tx = TX1.lock();
+        let tagged = |f: &&Vec<u8>| f[..6] == CLIENT1.0 && f[12..16] == [0x81, 0, 0, 105];
+        Ok(tx.iter().filter(tagged).count())
+    }
+    let r = (|| {
+        iface::unregister(VLAN);
+        if told(false)? == 0 {
+            return Err("the client in a VLAN was not told its new slave");
+        }
+        iface::unregister(VLAN);
+        if told(true)? != 0 {
+            return Err("a client in a deleted VLAN is still told");
+        }
+        Ok(())
+    })();
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_alb_forgets_a_vlan);
+
+/// The payload of the first attribute `kind` in `raw`.
+fn find_attr(raw: &[u8], kind: u16) -> Option<Vec<u8>> {
+    let mut off = 0;
+    while off + 4 <= raw.len() {
+        let len = usize::from(u16::from_ne_bytes([raw[off], raw[off + 1]]));
+        if len < 4 || off + len > raw.len() {
+            return None;
+        }
+        if u16::from_ne_bytes([raw[off + 2], raw[off + 3]]) & 0x3fff == kind {
+            return Some(raw[off + 4..off + len].to_vec());
+        }
+        off += (len + 3) & !3;
+    }
+    None
+}
+
+/// `IFLA_INFO_SLAVE_DATA` of a slave's link message.
+fn slave_data(name: &str) -> Result<Vec<u8>, &'static str> {
+    use crate::netlink_route::link_ops as ops;
+    let ifindex = iface::ifindex_of(name).ok_or("slave index")?;
+    let link = ops::fill_link(name, ifindex, (0, 0), true);
+    let info = find_attr(&link, ops::IFLA_LINKINFO).ok_or("linkinfo")?;
+    if find_attr(&info, ops::IFLA_INFO_SLAVE_KIND).as_deref() != Some(&b"bond\0"[..]) {
+        return Err("a slave's link message without IFLA_INFO_SLAVE_KIND");
+    }
+    find_attr(&info, ops::IFLA_INFO_SLAVE_DATA).ok_or("no IFLA_INFO_SLAVE_DATA")
+}
+
+/// `ip link set <name> type bond_slave ...`.
+fn set_slave(name: &str, kind: u16, value: &[u8]) -> i32 {
+    use crate::netlink_route as rt;
+    let mut data = Vec::new();
+    attr(&mut data, kind, value);
+    let mut info = Vec::new();
+    attr(&mut info, rt::link_ops::IFLA_INFO_SLAVE_KIND, b"bond\0");
+    attr(&mut info, rt::link_ops::IFLA_INFO_SLAVE_DATA, &data);
+    let ifindex = iface::ifindex_of(name).unwrap_or(0);
+    rtnl(
+        rt::RTM_NEWLINK,
+        1 | 4,
+        ifindex,
+        &[(rt::link_ops::IFLA_LINKINFO, info)],
+    )
+}
+
+/// A slave's own options and state in its link message, and the flags of a
+/// bond and a slave.
+fn smoke_bond_slave_netlink() -> TestResult {
+    result((|| {
+        const PRIO: u16 = bonding::IFLA_BOND_SLAVE_PRIO;
+        const QUEUE: u16 = bonding::IFLA_BOND_SLAVE_QUEUE_ID;
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        if set_slave(S1, PRIO, &5i32.to_ne_bytes()) != -95 {
+            return Err("slave data for a device without a master not -EOPNOTSUPP");
+        }
+        enslave_and_up()?;
+        expect_active(S0, "the first slave is not active")?;
+        // `bond_option_prio_set`: the higher priority takes over at once.
+        if set_slave(S1, PRIO, &5i32.to_ne_bytes()) != 0 {
+            return Err("prio refused");
+        }
+        expect_active(S1, "the slave of the higher priority did not take over")?;
+        if set_slave(S1, PRIO, &(-1i32).to_ne_bytes()) != 0 {
+            return Err("a negative prio refused");
+        }
+        expect_active(S0, "the slave of the lower priority stayed active")?;
+        // With a primary it is only kept.
+        store("primary", S0).map_err(|_| "store primary")?;
+        if set_slave(S1, PRIO, &9i32.to_ne_bytes()) != 0 {
+            return Err("prio refused with a primary");
+        }
+        expect_active(S0, "a priority overruled the primary")?;
+        if set_slave(S1, QUEUE, &3u16.to_ne_bytes()) != 0 {
+            return Err("queue_id refused");
+        }
+        if set_slave(S0, QUEUE, &3u16.to_ne_bytes()) != -1 {
+            return Err("a queue_id twice not -EPERM");
+        }
+        let port_prio = bonding::IFLA_BOND_SLAVE_ACTOR_PORT_PRIO;
+        if set_slave(S1, port_prio, &7u16.to_ne_bytes()) != -13 {
+            return Err("actor_port_prio in active-backup not -EACCES");
+        }
+        if set_slave(S1, PRIO, &[9, 0]) != -34 {
+            return Err("a short prio not -ERANGE");
+        }
+        let data = slave_data(S1)?;
+        let wanted: [(u16, &[u8]); 6] = [
+            (bonding::IFLA_BOND_SLAVE_STATE, &[1]),
+            (bonding::IFLA_BOND_SLAVE_MII_STATUS, &[0]),
+            (
+                bonding::IFLA_BOND_SLAVE_LINK_FAILURE_COUNT,
+                &0u32.to_ne_bytes(),
+            ),
+            (bonding::IFLA_BOND_SLAVE_PERM_HWADDR, &MAC1),
+            (QUEUE, &3u16.to_ne_bytes()),
+            (PRIO, &9i32.to_ne_bytes()),
+        ];
+        for (kind, want) in wanted {
+            if find_attr(&data, kind).as_deref() != Some(want) {
+                return Err("IFLA_INFO_SLAVE_DATA has a wrong value");
+            }
+        }
+        if find_attr(&data, port_prio).is_some() {
+            return Err("802.3ad data in active-backup");
+        }
+        let flags =
+            |name: &str| iface::ifindex_of(name).map(|ifindex| bonding::dev_flags(name, ifindex));
+        if flags(BOND) != Some(0x400) || flags(S0) != Some(0x800) {
+            return Err("IFF_MASTER or IFF_SLAVE missing");
+        }
+        teardown();
+        setup(bonding::BOND_MODE_8023AD)?;
+        enslave_and_up()?;
+        lonely_ticks(10)?;
+        if set_slave(S0, PRIO, &5i32.to_ne_bytes()) != -13 {
+            return Err("prio in 802.3ad not -EACCES");
+        }
+        if set_slave(S0, port_prio, &7u16.to_ne_bytes()) != 0 {
+            return Err("actor_port_prio refused");
+        }
+        let data = slave_data(S0)?;
+        let actor = find_attr(&data, bonding::IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE);
+        if find_attr(&data, port_prio).as_deref() != Some(&7u16.to_ne_bytes()[..])
+            || find_attr(&data, bonding::IFLA_BOND_SLAVE_AD_AGGREGATOR_ID).is_none()
+            || actor.is_none_or(|state| state[0] & bonding::LACP_STATE_AGGREGATION == 0)
+        {
+            return Err("the port's state is not in the slave data");
+        }
+        // `bond_fill_info`: the actor's settings only for CAP_NET_ADMIN, the
+        // aggregator for everyone. Through a dump, as a reader gets it.
+        let bond_data = |net_admin: bool| {
+            use crate::netlink_route as rt;
+            let ifindex = iface::ifindex_of(BOND)?;
+            let mut msg = alloc::vec![0u8; 32];
+            msg[0] = 32;
+            msg[4..6].copy_from_slice(&rt::RTM_GETLINK.to_ne_bytes());
+            msg[6] = 1; // NLM_F_REQUEST
+            msg[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+            let options = rt::ReplyOptions {
+                net_admin,
+                ..Default::default()
+            };
+            let link = rt::build_replies_with_options(&msg, None, options).ok()?;
+            let info = find_attr(link.first()?.get(32..)?, rt::link_ops::IFLA_LINKINFO)?;
+            find_attr(&info, rt::link_ops::IFLA_INFO_DATA)
+        };
+        for net_admin in [true, false] {
+            let data = bond_data(net_admin).ok_or("RTM_GETLINK of the bond")?;
+            for (kind, shown) in [
+                (bonding::IFLA_BOND_AD_ACTOR_SYS_PRIO, net_admin),
+                (bonding::IFLA_BOND_AD_USER_PORT_KEY, net_admin),
+                (bonding::IFLA_BOND_AD_ACTOR_SYSTEM, net_admin),
+                (bonding::IFLA_BOND_AD_INFO, true),
+                (bonding::IFLA_BOND_LACP_STRICT, true),
+            ] {
+                if find_attr(&data, kind).is_some() != shown {
+                    return Err("the actor's settings do not follow CAP_NET_ADMIN");
+                }
+            }
+        }
+        // The new priority is told to the partner.
+        let _ = slow_frames(&TX0);
+        lonely_ticks(4)?;
+        let sent = slow_frames(&TX0)
+            .pop()
+            .and_then(|f| bonding::lacp_pdu_decode(&f[14..]))
+            .map(|(actor, _)| actor.port_priority);
+        if sent != Some(7) {
+            return Err("the LACPDU does not carry actor_port_prio");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_slave_netlink);
+
+/// `bond_do_ioctl` and `bond_eth_ioctl` below the socket layer.
+fn smoke_bond_ioctls() -> TestResult {
+    result((|| {
+        let change = |cmd: u32, slave: &str| bonding::bond_change_ioctl(BOND, cmd, slave);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        carrier(S0, true);
+        carrier(S1, true);
+        for name in [S0, S1] {
+            change(bonding::SIOCBONDENSLAVE, name).map_err(|_| "SIOCBONDENSLAVE")?;
+        }
+        if !iface::set_link_state(BOND, true) {
+            return Err("bond up");
+        }
+        change(bonding::SIOCBONDCHANGEACTIVE, S1).map_err(|_| "SIOCBONDCHANGEACTIVE")?;
+        expect_active(S1, "SIOCBONDCHANGEACTIVE had no effect")?;
+        if change(bonding::SIOCBONDENSLAVE, S1) != Err(16) {
+            return Err("a slave enslaved again not -EBUSY");
+        }
+        let mut info = [0u8; bonding::IFSLAVE_LEN];
+        bonding::bond_slave_info_query(BOND, &mut info).map_err(|_| "slave 0")?;
+        // Up, and the backup.
+        if &info[4..12] != b"bondts0\0" || info[20] != 0 || info[21] != 1 {
+            return Err("struct ifslave of the first slave is wrong");
+        }
+        info[..4].copy_from_slice(&(-1i32).to_ne_bytes());
+        if bonding::bond_slave_info_query(BOND, &mut info) != Err(19) {
+            return Err("a negative slave_id not -ENODEV");
+        }
+        // `struct ifbond`: active-backup, two slaves, miimon 100.
+        if bonding::bond_info_query(BOND) != Some([1, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0]) {
+            return Err("struct ifbond is wrong");
+        }
+        // The status register of the bond's PHY follows its carrier.
+        let mut mii = [9u8, 0, 1, 0, 0, 0, 0, 0];
+        bonding::bond_mii_ioctl(BOND, true, &mut mii);
+        if mii != [0, 0, 1, 0, 0, 0, 4, 0] {
+            return Err("SIOCGMIIPHY of a bond with carrier");
+        }
+        carrier(S0, false);
+        carrier(S1, false);
+        poll(1)?;
+        bonding::bond_mii_ioctl(BOND, false, &mut mii);
+        if mii[6] != 0 {
+            return Err("the link bit without carrier");
+        }
+        change(bonding::SIOCBONDRELEASE, S1).map_err(|_| "SIOCBONDRELEASE")?;
+        if change(bonding::SIOCBONDRELEASE, S1) != Err(22) {
+            return Err("a device released twice not -EINVAL");
+        }
+        // The bond takes the address of any device named.
+        change(bonding::SIOCBONDSETHWADDR, S1).map_err(|_| "SIOCBONDSETHWADDR")?;
+        if mac_of(BOND) != MAC1 {
+            return Err("SIOCBONDSETHWADDR had no effect");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_ioctls);
+
+/// `RTM_GETSTATS`: the LACP counters of an 802.3ad bond and of its slaves
+/// (`ip link xstats type bond`), and the errors of a bad request.
+fn smoke_bond_xstats() -> TestResult {
+    use crate::netlink_route::{self as rt, stats as st};
+
+    const XSTATS: u32 = 1 << (st::IFLA_STATS_LINK_XSTATS - 1);
+    const XSTATS_SLAVE: u32 = 1 << (st::IFLA_STATS_LINK_XSTATS_SLAVE - 1);
+    const LINK_64: u32 = 1 << (st::IFLA_STATS_LINK_64 - 1);
+
+    // One request with these flags; its replies.
+    fn ask(flags: u16, ifindex: u32, filter: u32) -> Vec<Vec<u8>> {
+        let mut msg = alloc::vec![0u8; 28];
+        msg[0] = 28;
+        msg[4..6].copy_from_slice(&st::RTM_GETSTATS.to_ne_bytes());
+        msg[6..8].copy_from_slice(&flags.to_ne_bytes());
+        msg[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+        msg[24..28].copy_from_slice(&filter.to_ne_bytes());
+        rt::build_replies(&msg).unwrap_or_default()
+    }
+
+    // `(lacpdu_rx, lacpdu_tx)` in the message of the device `ifindex`.
+    fn counters(replies: &[Vec<u8>], ifindex: u32, attr: u16) -> Option<(u64, u64)> {
+        let ifindex = ifindex.to_ne_bytes();
+        let message = replies
+            .iter()
+            .find(|m| m.get(20..24) == Some(&ifindex[..]))?;
+        let bond = find_attr(&find_attr(message.get(28..)?, attr)?, 2)?;
+        let ad = find_attr(&bond, 1)?;
+        let counter = |kind: u16| -> Option<u64> {
+            Some(u64::from_ne_bytes(find_attr(&ad, kind)?.try_into().ok()?))
+        };
+        Some((counter(0)?, counter(1)?))
+    }
+
+    result((|| {
+        setup_lacp(&[])?;
+        lacp_ticks(30)?;
+        let index = |name: &str| iface::ifindex_of(name).ok_or("a device is gone");
+        let (bond, s0, s1) = (index(BOND)?, index(S0)?, index(S1)?);
+        let one = ask(1, bond, XSTATS);
+        let total = counters(&one, bond, st::IFLA_STATS_LINK_XSTATS).ok_or("no bond xstats")?;
+        // A dump has the slaves' too.
+        let all = ask(1 | 0x300, 0, XSTATS | XSTATS_SLAVE | LINK_64);
+        let slave = |ifindex: u32| counters(&all, ifindex, st::IFLA_STATS_LINK_XSTATS_SLAVE);
+        let (a, b) = (slave(s0).ok_or("no s0")?, slave(s1).ok_or("no s1")?);
+        if a.0 == 0 || a.1 == 0 || total != (a.0 + b.0, a.1 + b.1) {
+            return Err("the bond's LACPDU counters are not the sum of its slaves'");
+        }
+        if counters(&all, bond, st::IFLA_STATS_LINK_XSTATS_SLAVE).is_some() {
+            return Err("a bond without a master has slave statistics");
+        }
+        // `struct rtnl_link_stats64`.
+        let link = ask(1, s0, LINK_64);
+        let stats = link.first().and_then(|m| find_attr(m.get(28..)?, 1));
+        if stats.map(|s| s.len()) != Some(200) {
+            return Err("IFLA_STATS_LINK_64 is not struct rtnl_link_stats64");
+        }
+        let errno = |replies: Vec<Vec<u8>>| {
+            let raw = replies.first()?.get(16..20)?.try_into().ok()?;
+            Some(i32::from_ne_bytes(raw))
+        };
+        if errno(ask(1, 0, XSTATS)) != Some(-22)
+            || errno(ask(1, 0x7fff_fff0, XSTATS)) != Some(-19)
+            || errno(ask(1, bond, 0)) != Some(-22)
+            || errno(ask(1 | 0x300, 0, 0)) != Some(-22)
+        {
+            return Err("a bad request was not refused");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_xstats);
 
 /// `rtnetlink_event`: a failover is an `RTM_NEWLINK` with its `IFLA_EVENT` for
 /// the bond and for the VLAN device on it; enslaving and releasing

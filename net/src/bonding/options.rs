@@ -5,22 +5,18 @@
 //! The bonding options (`drivers/net/bonding/bond_options.c`): one table for
 //! netlink and sysfs with each option's values, range and the modes and
 //! states it may be set in, and what setting it does.
-//!
-//! An option whose machinery is not here is checked like the others, so that
-//! a wrong value gets Linux's errno, and then refused with -EOPNOTSUPP
-//! unless it asks for what the bond does anyway.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 
 use super::main::{
     bond_change_active_slave, bond_enslave, bond_release_one, bond_select_active_slave,
-    bond_set_carrier, slave_dev_is_up,
+    bond_set_carrier, bond_sync_rx_mode, slave_dev_is_up, slaves_up,
 };
 use super::{
-    monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS, BOND_MODE_8023AD,
-    BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_TX_QUEUES,
-    EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EOPNOTSUPP, EPERM,
+    ad, arp, monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS,
+    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB,
+    BOND_TX_QUEUES, EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EPERM,
 };
 use crate::iface::{self, dev_valid_name};
 use crate::netlink_route::link_ops;
@@ -63,6 +59,8 @@ pub(super) enum Opt {
     PeerNotifDelay,
     CoupledControl,
     BroadcastNeigh,
+    Prio,
+    ActorPortPrio,
 }
 
 /// A value as the caller gives it (`struct bond_opt_value`).
@@ -74,6 +72,8 @@ pub(super) enum Input<'a> {
     Str(&'a str),
     /// `bond_opt_initextra` with an IPv6 address.
     Addr6([u8; 16]),
+    /// `bond_opt_slave_initval`: a slave's ifindex and its value.
+    Slave(u32, u32),
 }
 
 const DEFAULT: u8 = 1 << 0;
@@ -183,8 +183,8 @@ const fn opt(
     }
 }
 
-/// `bond_opts[]`. `prio` and `actor_port_prio` are options of a slave and
-/// come with its netlink attributes.
+/// `bond_opts[]`. `prio` and `actor_port_prio` are options of a slave, set
+/// with its netlink attributes.
 static BOND_OPTS: &[BondOption] = &[
     opt(Opt::Mode, "mode", NOSLAVES | IFDOWN, ALL_MODES, MODE_TBL),
     opt(
@@ -324,6 +324,8 @@ static BOND_OPTS: &[BondOption] = &[
         ON_OFF_TBL,
     ),
     opt(Opt::BroadcastNeigh, "broadcast_neighbor", 0, AD, OFF_ON_TBL),
+    opt(Opt::Prio, "prio", RAWVAL, PRIMARY_MODES, &[]),
+    opt(Opt::ActorPortPrio, "actor_port_prio", RAWVAL, AD, &[]),
 ];
 
 /// `bond_opt_get_by_name`.
@@ -366,7 +368,7 @@ fn opt_parse(o: &BondOption, input: Input<'_>) -> Option<u64> {
             }
             word.parse().ok()?
         }
-        Input::Addr6(_) => return None,
+        Input::Addr6(_) | Input::Slave(..) => return None,
     };
     if o.values.iter().any(|(_, v, _)| *v == number) {
         return Some(number);
@@ -420,12 +422,6 @@ fn check_deps(bond: &BondDev, o: &BondOption) -> Result<(), i32> {
     Ok(())
 }
 
-/// A valid setting whose machinery is missing.
-fn unsupported() -> Result<(), i32> {
-    link_ops::set_extack("bonding: option not supported yet");
-    Err(EOPNOTSUPP)
-}
-
 /// The `set` operations of the options with a value table.
 fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
     // Every table's values fit: the largest maximum is INT_MAX.
@@ -445,25 +441,29 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
         Opt::AllSlavesActive => all_slaves_active_set(bond, val != 0),
         // `use_carrier` can only be on.
         Opt::UseCarrier => {}
-        // No ARP monitor: only its off values and its default.
-        Opt::ArpInterval | Opt::ArpValidate | Opt::ArpAllTargets if val != 0 => {
-            return unsupported();
+        Opt::ArpInterval => arp_interval_set(bond, word),
+        Opt::ArpValidate => {
+            bond.state.lock().params.arp_validate = word;
+            // The backup slaves' solicited-node groups.
+            bond_sync_rx_mode(bond);
         }
-        Opt::MissedMax if val != 2 => return unsupported(),
-        // No learning packets, which are what `lp_interval` spaces.
-        Opt::LpInterval if val != 1 => return unsupported(),
-        // No LACP state machine: only what the bond does without one.
-        Opt::LacpActive | Opt::CoupledControl if val != 1 => return unsupported(),
-        Opt::LacpRate
-        | Opt::AdSelect
-        | Opt::LacpStrict
-        | Opt::BroadcastNeigh
-        | Opt::AdUserPortKey
-            if val != 0 =>
-        {
-            return unsupported();
+        Opt::LacpActive | Opt::LacpRate => {
+            let mut s = bond.state.lock();
+            if id == Opt::LacpActive {
+                s.params.lacp_active = byte;
+            } else {
+                s.params.lacp_fast = byte;
+            }
+            ad::update_lacp_state(&mut s);
         }
-        Opt::AdActorSysPrio if val != 65535 => return unsupported(),
+        Opt::LacpStrict => {
+            bond.state.lock().params.lacp_strict = byte;
+            bond_set_carrier(bond);
+        }
+        Opt::AdActorSysPrio => {
+            bond.state.lock().params.ad_actor_sys_prio = val as u16;
+            ad::update_ad_actor_settings(bond);
+        }
         _ => {
             let mut s = bond.state.lock();
             let p = &mut s.params;
@@ -472,21 +472,16 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
                 Opt::XmitHash => p.xmit_policy = byte,
                 Opt::FailOverMac => p.fail_over_mac = byte,
                 Opt::MissedMax => p.missed_max = byte,
-                Opt::LacpRate => p.lacp_fast = byte,
                 Opt::AdSelect => p.ad_select = byte,
                 Opt::NumPeerNotif => p.num_peer_notif = byte,
                 Opt::ResendIgmp => p.resend_igmp = word,
                 Opt::LpInterval => p.lp_interval = word,
                 Opt::TlbDynamicLb => p.tlb_dynamic_lb = byte,
-                Opt::ArpInterval => p.arp_interval = word,
-                Opt::ArpValidate => p.arp_validate = word,
                 Opt::ArpAllTargets => p.arp_all_targets = word,
-                Opt::LacpActive => p.lacp_active = byte,
-                Opt::LacpStrict => p.lacp_strict = byte,
                 Opt::CoupledControl => p.coupled_control = byte,
                 Opt::BroadcastNeigh => p.broadcast_neighbor = byte,
+                // Goes into the ports as slaves join (`bond_3ad_bind_slave`).
                 Opt::AdUserPortKey => p.ad_user_port_key = val as u16,
-                Opt::AdActorSysPrio => p.ad_actor_sys_prio = val as u16,
                 // Handled above or by `set_raw`.
                 _ => return Err(EINVAL),
             }
@@ -516,20 +511,53 @@ fn mode_set(bond: &BondDev, mode: u8) {
 }
 
 /// `bond_option_miimon_set`: the delays stay the same number of intervals.
+/// "MII monitoring cannot be used with ARP monitoring - disabling ARP
+/// monitoring".
 fn miimon_set(bond: &Arc<BondDev>, miimon: u32) {
-    let open = {
+    let (open, arp_off) = {
         let mut s = bond.state.lock();
         s.params.miimon = miimon;
-        if miimon != 0 {
+        let arp_off = miimon != 0 && s.params.arp_interval != 0;
+        if arp_off {
             s.params.arp_interval = 0;
             s.params.arp_validate = 0;
+        }
+        (s.open, arp_off)
+    };
+    if arp_off {
+        bond_sync_rx_mode(bond);
+    }
+    if open {
+        monitor::cancel_mii_work(bond);
+        if miimon != 0 {
+            monitor::cancel_arp_work(bond);
+            monitor::queue_mii_work(bond, 0);
+        }
+    }
+}
+
+/// `bond_option_arp_interval_set`: "ARP monitoring cannot be used with MII
+/// monitoring. Disabling MII monitoring".
+fn arp_interval_set(bond: &Arc<BondDev>, interval: u32) {
+    let up = slaves_up(bond);
+    let open = {
+        let mut guard = bond.state.lock();
+        let s = &mut *guard;
+        let start = s.params.arp_interval == 0 && interval != 0;
+        s.params.arp_interval = interval;
+        if interval != 0 {
+            s.params.miimon = 0;
+        }
+        if s.open && start {
+            arp::reseed_slaves(s, &up);
         }
         s.open
     };
     if open {
-        monitor::cancel_mii_work(bond);
-        if miimon != 0 {
-            monitor::queue_mii_work(bond, 0);
+        monitor::cancel_arp_work(bond);
+        if interval != 0 {
+            monitor::cancel_mii_work(bond);
+            monitor::queue_arp_work(bond, 0);
         }
     }
 }
@@ -572,16 +600,8 @@ fn first_word(text: &str, max: usize) -> &str {
 fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
     match (id, input) {
         (Opt::ArpTargets, input) => arp_ip_target_set(bond, input),
-        (Opt::NsTargets, Input::Addr6(addr)) => {
-            // `bond_is_ip6_target_ok`: not unspecified, loopback or multicast.
-            let mut loopback = [0u8; 16];
-            loopback[15] = 1;
-            if addr == [0; 16] || addr == loopback || addr[0] == 0xff {
-                return Err(EINVAL);
-            }
-            unsupported()
-        }
-        (Opt::AdActorSystem, input) => ad_actor_system_set(input),
+        (Opt::NsTargets, Input::Addr6(addr)) => ns_ip6_target_set(bond, addr),
+        (Opt::AdActorSystem, input) => ad_actor_system_set(bond, input),
         (Opt::Primary, Input::Str(text)) => {
             primary_set(bond, text.split('\n').next().unwrap_or(""));
             Ok(())
@@ -589,8 +609,31 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
         (Opt::ActiveSlave, Input::Str(text)) => active_slave_set(bond, text),
         (Opt::QueueId, Input::Str(text)) => queue_id_set(bond, text).ok_or(EPERM),
         (Opt::Slaves, Input::Str(text)) => slaves_set(bond, text),
+        (Opt::Prio, Input::Slave(ifindex, prio)) => prio_set(bond, ifindex, prio as i32),
+        (Opt::ActorPortPrio, Input::Slave(ifindex, prio)) => {
+            // `bond_option_actor_port_prio_set`.
+            let mut s = bond.state.lock();
+            s.slave_mut(ifindex).ok_or(ENODEV)?.ad.port_priority = prio as u16;
+            drop(s);
+            ad::update_ad_actor_settings(bond);
+            Ok(())
+        }
         _ => Err(EINVAL),
     }
+}
+
+/// `bond_option_prio_set`: with a primary slave a priority "will not affect
+/// failover re-selection".
+fn prio_set(bond: &Arc<BondDev>, ifindex: u32, prio: i32) -> Result<(), i32> {
+    let select = {
+        let mut s = bond.state.lock();
+        s.slave_mut(ifindex).ok_or(ENODEV)?.prio = prio;
+        s.primary == 0
+    };
+    if select {
+        bond_select_active_slave(bond);
+    }
+    Ok(())
 }
 
 fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
@@ -602,8 +645,31 @@ fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(addr)
 }
 
+/// `bond_option_ns_ip6_targets_set`: one more target. Not an unspecified, a
+/// loopback or a multicast address, not one that is there, not one too many.
+fn ns_ip6_target_set(bond: &BondDev, target: [u8; 16]) -> Result<(), i32> {
+    let mut loopback = [0u8; 16];
+    loopback[15] = 1;
+    // `bond_is_ip6_target_ok`.
+    if target == [0; 16] || target == loopback || target[0] == 0xff {
+        return Err(EINVAL);
+    }
+    {
+        let mut guard = bond.state.lock();
+        let s = &mut *guard;
+        let slot = s.params.ns_targets.len();
+        if s.params.ns_targets.contains(&target) || slot >= BOND_MAX_ARP_TARGETS {
+            return Err(EINVAL);
+        }
+        s.params.ns_targets.push(target);
+        arp::target_set(s, slot);
+    }
+    bond_sync_rx_mode(bond);
+    Ok(())
+}
+
 /// `bond_option_arp_ip_targets_set`: `+a.b.c.d` / `-a.b.c.d`, -EPERM for
-/// anything else; adding one needs the ARP monitor.
+/// anything else.
 fn arp_ip_target_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
     let (add, target) = match input {
         Input::Val(raw) => (true, (raw as u32).to_ne_bytes()),
@@ -615,34 +681,31 @@ fn arp_ip_target_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
                 _ => return Err(EPERM),
             }
         }
-        Input::Addr6(_) => return Err(EPERM),
+        Input::Addr6(_) | Input::Slave(..) => return Err(EPERM),
     };
-    // `bond_is_ip_target_ok`.
-    if target == [0; 4] || target == [255; 4] {
+    // `bond_is_ip_target_ok`: not in 0.0.0.0/8, not the broadcast address.
+    if target[0] == 0 || target == [255; 4] {
         return Err(EINVAL);
     }
-    let known = {
-        let s = bond.state.lock();
-        // A duplicate and a full table are both -EINVAL.
-        s.params.arp_targets.contains(&target)
-            || (add && s.params.arp_targets.len() >= BOND_MAX_ARP_TARGETS)
-    };
-    if known == add {
-        return Err(EINVAL);
+    let mut guard = bond.state.lock();
+    let s = &mut *guard;
+    let slot = s.params.arp_targets.iter().position(|t| *t == target);
+    match slot {
+        None if add && s.params.arp_targets.len() < BOND_MAX_ARP_TARGETS => {
+            s.params.arp_targets.push(target);
+            let slot = s.params.arp_targets.len() - 1;
+            arp::target_set(s, slot);
+        }
+        Some(slot) if !add => arp::arp_target_remove(s, slot),
+        // A duplicate, a full table, or a target that is not there.
+        _ => return Err(EINVAL),
     }
-    if add {
-        return unsupported();
-    }
-    bond.state
-        .lock()
-        .params
-        .arp_targets
-        .retain(|t| *t != target);
     Ok(())
 }
 
-/// `bond_option_ad_actor_system_set`: not a multicast address.
-fn ad_actor_system_set(input: Input<'_>) -> Result<(), i32> {
+/// `bond_option_ad_actor_system_set`: not a multicast address; all zeroes is
+/// the bond's own.
+fn ad_actor_system_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
     let mut mac = [0u8; 6];
     match input {
         Input::Val(raw) => mac.copy_from_slice(&raw.to_ne_bytes()[..6]),
@@ -654,15 +717,13 @@ fn ad_actor_system_set(input: Input<'_>) -> Result<(), i32> {
                 *byte = u8::from_str_radix(part, 16).map_err(|_| EINVAL)?;
             }
         }
-        Input::Addr6(_) => return Err(EINVAL),
+        Input::Addr6(_) | Input::Slave(..) => return Err(EINVAL),
     }
     if mac[0] & 1 != 0 {
         return Err(EINVAL);
     }
-    // All zeroes is the default: the bond's own address.
-    if mac != [0; 6] {
-        return unsupported();
-    }
+    bond.state.lock().params.ad_actor_system = mac;
+    ad::update_ad_actor_settings(bond);
     Ok(())
 }
 

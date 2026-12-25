@@ -362,7 +362,7 @@ pub fn ifname_in(net_ns_id: u64, key: &str) -> Arc<str> {
 /// The index of a device and its name as a firewall rule compares it
 /// (`nft_meta_store_ifindex`, `nft_meta_store_ifname`), under one lock and
 /// without an allocation: a packet asks for them. No device is 0 and "".
-pub(crate) fn meta_of(net_ns_id: u64, key: &str) -> (u32, u128) {
+pub(crate) fn meta_of(net_ns_id: u64, key: &str) -> (u32, [u8; IFNAMSIZ]) {
     use crate::nft_expr::ifname;
     if key.is_empty() {
         return (0, ifname(""));

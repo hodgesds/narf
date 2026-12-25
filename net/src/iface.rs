@@ -126,6 +126,15 @@ pub struct DeviceConfig {
     pub addresses: Vec<HwAddr>,
 }
 
+/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
+/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
+/// solicited node), but not 224.0.0.1 nor the groups sockets join
+/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). r8169, rtl8126, rtl8127, e1000 and
+/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
+/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
+/// hear the groups that are missing from it.
+pub const STACK_REGISTERS_MC_GROUPS: bool = false;
+
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
     /// Whether [`Self::configure`] changes other devices, which needs
@@ -1346,7 +1355,10 @@ pub(crate) fn registry_locks() -> u64 {
 /// queueing to a softirq; NARF delivers inline, so without a guard a
 /// request/reply exchange recurses until the kernel stack is gone. One level
 /// in flight is enough for the deliver-and-reply pattern; anything deeper is
-/// a loop, and dropping is what Linux's backlog overflow does too.
+/// a loop, and dropping is what Linux's backlog overflow does too. As there,
+/// the sender is not told (`loopback_xmit` returns `NETDEV_TX_OK` whatever
+/// `netif_rx` said): an error is a drop by the local queue to TCP, which
+/// answers it with a smaller window.
 ///
 /// The guard is PER-CPU. Recursion is a property of one call stack, so a
 /// single global flag would make two CPUs transmitting on lo at the same
@@ -1363,23 +1375,23 @@ fn lo_send_fn(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         let mut buf = frame.to_vec();
         record_rx_frame("lo", &buf);
         crate::tcp_stack::rx_handler("lo", &mut buf);
-    })
+    });
+    Ok(())
 }
 
 /// Run one loopback delivery under the per-CPU reentrancy guard described on
-/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped (`Err`).
-fn loopback_guarded(deliver: impl FnOnce()) -> Result<(), ()> {
+/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped.
+pub(crate) fn loopback_guarded(deliver: impl FnOnce()) {
     use core::sync::atomic::AtomicBool;
     const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
     static IN_LOOPBACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
     let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
     if IN_LOOPBACK[cpu].swap(true, Ordering::AcqRel) {
-        return Err(());
+        return;
     }
     deliver();
     IN_LOOPBACK[cpu].store(false, Ordering::Release);
-    Ok(())
 }
 
 /// Register the loopback interface in the routing/dispatch registry.
@@ -1854,10 +1866,11 @@ fn register_inner(
     Ok(name)
 }
 
-/// What was configured on the device `name`, which is gone: its place in a
-/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
-/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
-/// [`unregister`], which is on the kernel's deepest call path.
+/// What was configured on the device `name`, which is gone or leaves its
+/// namespace: its place in a bridge (`br_device_event` NETDEV_UNREGISTER), and
+/// its addresses, routes and neighbours (`inetdev_destroy`,
+/// `addrconf_ifdown`). Not part of [`unregister`], which is on the kernel's
+/// deepest call path.
 #[inline(never)]
 pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
@@ -1944,6 +1957,8 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 /// whose stack is given back before the next one runs.
 #[inline(never)]
 pub fn unregister(name: &str) -> bool {
+    // While the device is still there: `del_nbp` tells about the port.
+    crate::bridge::port_unregister(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2543,6 +2558,29 @@ pub fn ifindex_of(iface_name: &str) -> Option<u32> {
         .map(|e| e.ifindex)
 }
 
+/// [`ifindex_of`] the device of this name in namespace `net_ns_id`.
+pub fn ifindex_of_in(net_ns_id: u64, iface_name: &str) -> Option<u32> {
+    if iface_name == "lo" {
+        return Some(1);
+    }
+    let g = IFACES.lock();
+    g.as_ref()?
+        .iter()
+        .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+        .map(|e| e.ifindex)
+}
+
+/// The name of device `ifindex` of namespace `net_ns_id`, empty when there is
+/// none.
+pub(crate) fn name_of_in(net_ns_id: u64, ifindex: u32) -> alloc::string::String {
+    if ifindex == LOOPBACK_IFINDEX {
+        return "lo".into();
+    }
+    by_index_in(net_ns_id, ifindex)
+        .map(|entry| entry.name)
+        .unwrap_or_default()
+}
+
 /// First interface visible in `net_ns_id`.
 pub fn primary_in(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     let g = IFACES.lock();
@@ -2638,6 +2676,7 @@ pub(crate) fn dev_change_net_namespace_as(
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+        crate::netdev_adj::sysfs_resync(&moved);
     }
     Ok(())
 }
@@ -3092,7 +3131,8 @@ fn namespace_loopback_send(net_ns_id: u64, frame: &[u8], _meta: crate::TxMeta) -
             lo.entry.stats.rx_bytes = lo.entry.stats.rx_bytes.saturating_add(buf.len() as u64);
         }
         crate::tcp_stack::rx_handler_native_resolved(&dev, &mut buf, None);
-    })
+    });
+    Ok(())
 }
 
 /// Pick the egress iface for a destination IPv4 address by consulting
@@ -4779,6 +4819,71 @@ pub fn dev_hw_addr_del(
             Ok(())
         },
     )
+}
+
+/// A reference on the promiscuity of a device, or with `allmulti` on that, for
+/// a caller that cannot fail: `ndo_set_rx_mode` returns nothing, so in Linux
+/// only a count at its limit refuses `dev_set_promiscuity`. What the driver
+/// refuses, or is too busy for, is counted all the same, and the driver is
+/// asked once more later ([`crate::rx_mode`]).
+pub(crate) fn dev_rx_mode_ref(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    let step = || dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc);
+    if crate::rx_mode::retry_busy(step).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+/// [`dev_rx_mode_ref`] that does not wait for a busy driver: it is told later.
+pub(crate) fn dev_rx_mode_ref_now(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    if dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+fn dev_rx_mode_step(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    if allmulti {
+        dev_set_allmulti(net_ns_id, ifindex, inc)
+    } else {
+        dev_set_promiscuity(net_ns_id, ifindex, inc)
+    }
+}
+
+/// Count a reference that the driver did not take, and ask it later.
+fn dev_rx_mode_count(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    {
+        let mut g = IFACES.lock();
+        let e = g
+            .as_mut()
+            .and_then(|v| {
+                v.iter_mut()
+                    .find(|e| e.net_ns_id == net_ns_id && e.ifindex == ifindex)
+            })
+            .ok_or(19)?;
+        let count = if allmulti {
+            &mut e.allmulti
+        } else {
+            &mut e.promiscuity
+        };
+        let next = count.wrapping_add_signed(inc);
+        if next == 0 && inc > 0 {
+            return Err(crate::raw_sock::errno::EOVERFLOW);
+        }
+        *count = next;
+    }
+    crate::rx_mode::defer_busy(ifindex);
+    Ok(())
 }
 
 /// The hardware addresses on a device's lists (tests and diagnostics).

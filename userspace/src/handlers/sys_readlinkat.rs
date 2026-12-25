@@ -51,14 +51,17 @@ pub(crate) fn sys_readlinkat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOENT));
             return;
         }
-        let ops = if dirfd < 0 {
+        let opened = if dirfd < 0 {
             None
         } else {
-            fd::with_table(task, |t| t.get(dirfd as u32).map(|e| e.ops.clone())).flatten()
+            let fd = dirfd as u32;
+            fd::with_table(task, |t| Some((t.get(fd)?.ops.clone(), t.description(fd)?))).flatten()
         };
-        match ops {
+        match opened {
             None => ctx.set_return(errno_ret(EBADF)),
-            Some(file) if file.stat().mode.file_type == narf_filesystem::FileType::Symlink => {
+            Some((file, description))
+                if file.stat().mode.file_type == narf_filesystem::FileType::Symlink => {
+                description.accessed(&*file);
                 readlink_node(ctx, &file, buf_ptr, buf_len as usize);
             }
             Some(_) => ctx.set_return(errno_ret(ENOENT)),

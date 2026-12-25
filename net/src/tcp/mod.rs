@@ -12,6 +12,8 @@
 //! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
+//! - [`recovery`] — the transmit timer, giving up, loss probes, undo.
+//! - [`mib`] — the loss-recovery counters of `/proc/net/netstat`.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
@@ -24,9 +26,11 @@
 pub mod autotune;
 pub mod congestion;
 pub mod core;
+pub mod mib;
 pub mod options;
 pub mod port_users;
 pub mod rack;
+pub mod recovery;
 pub mod retransmit;
 pub mod sack;
 pub mod socket_buf;

@@ -578,7 +578,8 @@ pub fn sanitize_report_len(data: &[u8]) -> usize {
 
 /// Outcome of feeding one polled input report to an in-flight
 /// RMI register read.
-enum ReadChunk {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReadChunk {
     /// Sentinel-filled or too short to carry a header: dropped
     /// (`rmi_raw_event`, `hid-rmi.c:379`) — keep waiting within this
     /// attempt.
@@ -594,7 +595,7 @@ enum ReadChunk {
 }
 
 /// Feed one polled input report to an in-flight read — the
-/// single read step both transports share.
+/// single read step the transports share.
 ///
 /// `report` is the raw polled bytes. Returns `Advanced(total)`
 /// with the new fill level, `Ignored` for reports that are not
@@ -602,7 +603,7 @@ enum ReadChunk {
 /// zero-length read-data reply — Linux `-EIO` (`hid-rmi.c:188`:
 /// "A zero length reply advances neither bytes_read nor
 /// bytes_needed ... would spin here indefinitely").
-fn consume_read_chunk(
+pub fn consume_read_chunk(
     report: &[u8],
     dst: &mut [u8],
     written: usize,

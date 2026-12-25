@@ -23,6 +23,7 @@
 //! group validation rules are testable without a PMU (QEMU TCG has none).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use narf_lib::cpumask::CpuMask;
 
@@ -169,11 +170,30 @@ impl TimeLedger {
         }
     }
 
-    /// `perf_event_disable`: OFF everywhere.
+    /// [`SchedState::stop_all`] without tasks.
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn stop_all(&mut self, now: u64) {
         for cpu in 0..self.enabled_since.vals.len() {
             self.stop_enabled(cpu, now);
         }
+    }
+
+    /// The intervals closed so far.
+    fn closed(&self) -> (u64, u64) {
+        (self.enabled_total, self.running_total)
+    }
+
+    /// How long the intervals open on `cpu` have run at `now`, 0 for a closed
+    /// one.
+    fn open(&self, cpu: usize, now: u64) -> (u64, u64) {
+        let since = |start: u64| match start {
+            0 => 0,
+            start => now.saturating_sub(start),
+        };
+        (
+            since(self.enabled_since[cpu]),
+            since(self.running_since[cpu]),
+        )
     }
 
     /// `__perf_update_times` at `now`: (time_enabled, time_running).
@@ -190,6 +210,93 @@ impl TimeLedger {
         let enabled = self.enabled_total.saturating_add(open(&self.enabled_since));
         let running = self.running_total.saturating_add(open(&self.running_since));
         (enabled, running.min(enabled))
+    }
+}
+
+/// `event->count`, `total_time_enabled` and `total_time_running` of one task's
+/// event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaskCount {
+    pub(crate) count: u64,
+    pub(crate) enabled: u64,
+    pub(crate) running: u64,
+}
+
+impl TaskCount {
+    fn add(&mut self, other: Self) {
+        self.count = self.count.wrapping_add(other.count);
+        self.enabled = self.enabled.saturating_add(other.enabled);
+        self.running = self.running.saturating_add(other.running);
+    }
+}
+
+/// What each task counted of an event that children inherit. Linux gives every
+/// child an event of its own and adds them up on a read; here they share one
+/// event, whose total is kept as such, and this is what a record about one of
+/// them needs. Empty for an event without `attr.inherit`.
+#[derive(Default)]
+pub(crate) struct TaskCounts {
+    /// The task the event was opened for and its live children.
+    tasks: BTreeMap<u64, TaskCount>,
+    /// `child_count`, `child_total_time_enabled` and `child_total_time_running`:
+    /// what children that have exited left behind.
+    exited: TaskCount,
+    /// The event is cpu-clock or task-clock: it counts its running time.
+    clock: bool,
+}
+
+impl TaskCounts {
+    /// An event of `task` that children inherit; `clock` if it counts its
+    /// running time.
+    pub(crate) fn of(task: u64, clock: bool) -> Self {
+        let mut counts = Self {
+            clock,
+            ..Self::default()
+        };
+        counts.follow(task);
+        counts
+    }
+
+    /// `inherit_event`: `task` counts from 0.
+    pub(crate) fn follow(&mut self, task: u64) {
+        self.tasks.entry(task).or_default();
+    }
+
+    /// `task`'s own event counted `count` more. Allocates nothing.
+    pub(crate) fn credit(&mut self, task: u64, count: u64) {
+        if let Some(entry) = self.tasks.get_mut(&task) {
+            entry.count = entry.count.wrapping_add(count);
+        }
+    }
+
+    fn credit_times(&mut self, task: u64, enabled: u64, running: u64) {
+        let count = if self.clock { running } else { 0 };
+        if let Some(entry) = self.tasks.get_mut(&task) {
+            entry.add(TaskCount {
+                count,
+                enabled,
+                running,
+            });
+        }
+    }
+
+    pub(crate) fn exited(&self) -> TaskCount {
+        self.exited
+    }
+
+    /// `sync_child_event`: the child `task` is gone and its count is its
+    /// parent's. Returns that count.
+    pub(crate) fn sync_child(&mut self, task: u64) -> Option<TaskCount> {
+        let count = self.tasks.remove(&task)?;
+        self.exited.add(count);
+        Some(count)
+    }
+
+    /// The task `from` has the id `to` from now on.
+    pub(crate) fn rename(&mut self, from: u64, to: u64) {
+        if let Some(count) = self.tasks.remove(&from) {
+            self.tasks.insert(to, count);
+        }
     }
 }
 
@@ -215,6 +322,7 @@ pub(crate) struct SchedState<C: Copy> {
     /// (`cpuctx->task_ctx`), or [`NO_TASK`]. Task events only.
     pub(crate) ctx_task: CpuVec<u64>,
     pub(crate) times: TimeLedger,
+    pub(crate) tasks: TaskCounts,
 }
 
 impl<C: Copy> SchedState<C> {
@@ -225,6 +333,7 @@ impl<C: Copy> SchedState<C> {
             slots: CpuVec::try_new(None, cpus)?,
             ctx_task: CpuVec::try_new(NO_TASK, cpus)?,
             times: TimeLedger::try_new(cpus)?,
+            tasks: TaskCounts::default(),
         })
     }
 
@@ -257,6 +366,66 @@ impl<C: Copy> SchedState<C> {
         self.slots.get_mut(cpu)?.as_mut()
     }
 
+    /// Run `close` on the times of `cpu`. What it closes is also the time of
+    /// the task whose context is switched in there.
+    fn close_times(&mut self, cpu: usize, close: impl FnOnce(&mut TimeLedger)) {
+        let (enabled, running) = self.times.closed();
+        close(&mut self.times);
+        let (all_enabled, all_running) = self.times.closed();
+        self.tasks.credit_times(
+            self.ctx_task[cpu],
+            all_enabled.saturating_sub(enabled),
+            all_running.saturating_sub(running),
+        );
+    }
+
+    /// `perf_event_disable`: OFF everywhere.
+    pub(crate) fn stop_all(&mut self, now: u64) {
+        for cpu in 0..self.ctx_task.vals.len() {
+            self.close_times(cpu, |times| times.stop_enabled(cpu, now));
+        }
+    }
+
+    /// What `task` counted by `now`, but for what its counter holds and has not
+    /// been folded yet. `None` if the event is not in its context.
+    pub(crate) fn task_count(&self, task: u64, now: u64) -> Option<TaskCount> {
+        let mut count = *self.tasks.tasks.get(&task)?;
+        for (cpu, _) in (self.ctx_task.iter().enumerate()).filter(|&(_, &held)| held == task) {
+            let (enabled, running) = self.times.open(cpu, now);
+            count.add(TaskCount {
+                count: if self.tasks.clock { running } else { 0 },
+                enabled,
+                running,
+            });
+        }
+        Some(count)
+    }
+
+    /// `_perf_event_reset` of the event and, through
+    /// `perf_event_for_each_child`, of every live child: their counts restart
+    /// from 0 and their times go on. Returns what is left of the total, the
+    /// count of the children that have exited.
+    pub(crate) fn reset_tasks(&mut self, now: u64) -> u64 {
+        if self.tasks.clock {
+            // The count of a clock is its running time: what has run is
+            // counted, and the rest starts anew.
+            for cpu in 0..self.ctx_task.vals.len() {
+                let enabled = self.times.enabled_since[cpu] != 0;
+                let running = self.times.running_since[cpu] != 0;
+                self.close_times(cpu, |times| times.stop_enabled(cpu, now));
+                if running {
+                    self.times.start_running(cpu, now);
+                } else if enabled {
+                    self.times.start_enabled(cpu, now);
+                }
+            }
+        }
+        for entry in self.tasks.tasks.values_mut() {
+            entry.count = 0;
+        }
+        self.tasks.exited.count
+    }
+
     /// `perf_event_context_sched_in` for a task event: `task`'s context is
     /// switched in on `cpu`. An enabled event becomes INACTIVE there; the
     /// caller then tries to make it ACTIVE (`ctx_sched_in`).
@@ -271,10 +440,10 @@ impl<C: Copy> SchedState<C> {
     /// intervals close; the counter (if any) is returned for the caller to
     /// fold and release (`event_sched_out`).
     pub(crate) fn task_ctx_out(&mut self, cpu: usize, task: u64, now: u64) -> Option<Slot<C>> {
+        self.close_times(cpu, |times| times.stop_enabled(cpu, now));
         if self.ctx_task[cpu] == task {
             self.set_ctx_task(cpu, NO_TASK);
         }
-        self.times.stop_enabled(cpu, now);
         self.slots.get_mut(cpu).and_then(Option::take)
     }
 
@@ -300,7 +469,7 @@ impl<C: Copy> SchedState<C> {
     /// `event_sched_out` on `cpu` without leaving the context (rotation):
     /// back to INACTIVE, the counter returned for folding and release.
     pub(crate) fn uninstall(&mut self, cpu: usize, now: u64) -> Option<Slot<C>> {
-        self.times.stop_running(cpu, now);
+        self.close_times(cpu, |times| times.stop_running(cpu, now));
         self.slots.get_mut(cpu).and_then(Option::take)
     }
 
@@ -415,23 +584,6 @@ pub(crate) fn group_needs_sched_in(
         || members
             .into_iter()
             .any(|(enabled, active)| enabled && !active)
-}
-
-/// Whether an event starts enabled at `perf_event_open`: the `disabled`
-/// bit alone decides, leader or sibling. The perf CLI opens a metric
-/// group with the leader `disabled=1` and every sibling `disabled=0`,
-/// then enables only the leader; a sibling is INACTIVE from open and
-/// goes on the PMU with its group (`group_sched_in`), it does not wait
-/// for an enable of its own. Treating a sibling as disabled until a
-/// group-flag enable left it never scheduled in system-wide runs —
-/// leaders rotated alone through the counters (~6 of 10 groups on a
-/// 6-counter PMU) while members such as instructions counted exactly
-/// zero. A non-slot sibling (software, tracepoint, or a sampling CPU
-/// event owning its counter from open) keeps the old leader-only rule:
-/// it has no group scheduling to wait behind, so enabling it at open
-/// would count before its leader is enabled.
-pub(crate) fn initially_enabled(disabled: bool, is_leader: bool, is_slot_event: bool) -> bool {
-    !disabled && (is_leader || is_slot_event)
 }
 
 /// Whether the mux hrtimer handler re-arms for another interval: the
@@ -636,26 +788,6 @@ pub const fn perf_namespaces_record_bytes(nr: usize) -> usize {
     8 + 8 + nr * 16
 }
 
-/// inherit_stat decision: with inherit, child counts fold into the
-/// parent at exit only if inherit_stat is set; otherwise children
-/// are counted separately and the parent total excludes them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
-pub enum PerfInheritStatVerdict {
-    FoldChildIntoParent,
-    CountSeparately,
-    RefuseInheritStatWithoutInherit,
-}
-
-#[cfg(test)]
-pub fn perf_inherit_stat_verdict(inherit: bool, inherit_stat: bool) -> PerfInheritStatVerdict {
-    match (inherit, inherit_stat) {
-        (true, true) => PerfInheritStatVerdict::FoldChildIntoParent,
-        (true, false) | (false, false) => PerfInheritStatVerdict::CountSeparately,
-        (false, true) => PerfInheritStatVerdict::RefuseInheritStatWithoutInherit,
-    }
-}
-
 /// exclude_idle decision: idle-task samples are dropped only for
 /// CPU-wide events (per-task events never sample the idle task);
 /// asking exclude_idle on a per-task event is a no-op Linux accepts,
@@ -728,15 +860,7 @@ mod wave3_perf_switch_record_tests {
     }
 
     #[test]
-    fn inherit_stat_and_exclude_idle() {
-        assert_eq!(
-            perf_inherit_stat_verdict(true, true),
-            PerfInheritStatVerdict::FoldChildIntoParent
-        );
-        assert_eq!(
-            perf_inherit_stat_verdict(false, true),
-            PerfInheritStatVerdict::RefuseInheritStatWithoutInherit
-        );
+    fn exclude_idle_and_namespaces() {
         assert_eq!(
             perf_exclude_idle_verdict(true, true),
             PerfExcludeIdleVerdict::DropIdleSamples

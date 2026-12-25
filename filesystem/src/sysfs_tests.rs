@@ -3871,3 +3871,302 @@ fn smoke_sysfs_rtc_device() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
+
+/// `bonding_slave/` comes when a device becomes a bond's slave and goes when
+/// it leaves, and `flags` has IFF_SLAVE meanwhile.
+fn smoke_sysfs_bonding_slave_dir() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::sysfs::{BondingAttrHooks, NetIfaceInfo};
+
+    static FLAGS: AtomicU32 = AtomicU32::new(0);
+
+    fn device() -> Vec<NetIfaceInfo> {
+        alloc::vec![NetIfaceInfo {
+            key: "slave0".to_string(),
+            name: "slave0".to_string(),
+            mtu: 1500,
+            ifindex: 5,
+            ..NetIfaceInfo::default()
+        }]
+    }
+
+    let installed = crate::sysfs::bonding_attr_hooks();
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(device);
+    crate::sysfs::install_bonding_attrs(BondingAttrHooks {
+        is_bond: |_| false,
+        attrs: &[],
+        show: |_, _| None,
+        store: |_, _, _| Ok(()),
+        flags: |_| FLAGS.load(Ordering::Relaxed),
+        slave_attrs: &["state"],
+        slave_show: |slave, attr| Some(alloc::format!("{slave} {attr}\n")),
+    });
+    FLAGS.store(0, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("slave0", false);
+
+    let result = (|| {
+        let dev = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .and_then(|n| n.get_child("slave0"))
+            .ok_or("the device has no directory")?;
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave under a device that is no slave");
+        }
+        FLAGS.store(0x800, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        let dir = dev.get_child("bonding_slave").ok_or("no bonding_slave")?;
+        if dir.attr_show("state").as_deref() != Some("slave0 state\n") {
+            return Err("bonding_slave/state does not read");
+        }
+        if dev.attr_show("flags").as_deref() != Some("0x1802\n") {
+            return Err("flags without IFF_SLAVE");
+        }
+        // Published again, it is still there.
+        crate::sysfs::sync_net_iface("slave0", false);
+        if dev.get_child("bonding_slave").is_none() {
+            return Err("bonding_slave lost when the device was published again");
+        }
+        FLAGS.store(0, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave stays after the release");
+        }
+        Ok(())
+    })();
+    if let Some(hooks) = installed {
+        crate::sysfs::install_bonding_attrs(hooks);
+    }
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bonding_slave_dir);
+
+/// `netdev_adjacent_sysfs_add`: the links between a device under a PCI
+/// function and its master, relative as Linux has them, and gone with it.
+fn smoke_sysfs_net_adjacency_links() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{NetIfaceInfo, NetPciParent};
+
+    static LINKED: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        alloc::vec![
+            NetIfaceInfo {
+                key: "adj0".to_string(),
+                name: "adj0".to_string(),
+                ifindex: 6,
+                pci_parent: Some(NetPciParent {
+                    segment: 0,
+                    bus: 0x02,
+                    device: 0,
+                    function: 0,
+                    vendor_id: 0x8086,
+                    device_id: 0x100e,
+                    subsystem_vendor_id: 0,
+                    subsystem_device_id: 0,
+                    class: 0x020000,
+                    driver: "e1000".to_string(),
+                }),
+                ..NetIfaceInfo::default()
+            },
+            NetIfaceInfo {
+                key: "adjbond".to_string(),
+                name: "adjbond".to_string(),
+                ifindex: 7,
+                ..NetIfaceInfo::default()
+            },
+        ]
+    }
+
+    fn links(name: &str) -> Vec<(String, String)> {
+        let link = |link: &str, to: &str| (link.to_string(), to.to_string());
+        match name {
+            _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
+            "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
+            _ => alloc::vec![link("lower_adj0", "adj0")],
+        }
+    }
+
+    LINKED.store(false, Ordering::Relaxed);
+    let installed = crate::sysfs::install_net_links_hook(Some(links));
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    crate::sysfs::populate_net_class();
+
+    let result = (|| {
+        let devices = crate::sysfs::get_root()
+            .get_child("devices")
+            .ok_or("no /sys/devices")?;
+        let find = |path: &[&str]| {
+            path.iter()
+                .try_fold(devices.clone(), |dir, name| dir.get_child(name))
+        };
+        let slave = find(&["pci0000:02", "0000:02:00.0", "net", "adj0"]).ok_or("no adj0")?;
+        let bond = find(&["virtual", "net", "adjbond"]).ok_or("no adjbond")?;
+        LINKED.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        let to_bond = Some("../../../../virtual/net/adjbond");
+        if slave.get_symlink("master").as_deref() != to_bond
+            || slave.get_symlink("upper_adjbond").as_deref() != to_bond
+        {
+            return Err("the slave's master or upper_ link is wrong");
+        }
+        if bond.get_symlink("lower_adj0").as_deref()
+            != Some("../../../pci0000:02/0000:02:00.0/net/adj0")
+        {
+            return Err("the bond's lower_ link is wrong");
+        }
+        LINKED.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        if slave.get_symlink("master").is_some()
+            || slave.get_symlink("upper_adjbond").is_some()
+            || bond.get_symlink("lower_adj0").is_some()
+        {
+            return Err("a link stays after the devices were unlinked");
+        }
+        if slave.get_symlink("subsystem").is_none() {
+            return Err("another symlink of the device was removed");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_net_links_hook(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_net_adjacency_links);
+
+/// `brport/` comes when a device becomes a bridge's port, with links to and
+/// from the bridge, and goes when it leaves.
+fn smoke_sysfs_bridge_port_dir() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{BridgePortHooks, NetIfaceInfo};
+
+    static PORT: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        named("br0", "port0")
+    }
+    fn renamed() -> Vec<NetIfaceInfo> {
+        named("lan", "wan")
+    }
+    fn named(bridge: &str, port: &str) -> Vec<NetIfaceInfo> {
+        [("br0", bridge), ("port0", port)]
+            .into_iter()
+            .map(|(key, name)| NetIfaceInfo {
+                key: key.to_string(),
+                name: name.to_string(),
+                mtu: 1500,
+                ..NetIfaceInfo::default()
+            })
+            .collect()
+    }
+
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    let installed = crate::sysfs::install_bridge_port_attrs(Some(BridgePortHooks {
+        is_bridge: |name| name == "br0",
+        bridge_of: |name| {
+            (name == "port0" && PORT.load(Ordering::Relaxed)).then(|| "br0".to_string())
+        },
+        attrs: &[("state", 0o444), ("flush", 0o200), ("priority", 0o644)],
+        show: |port, attr| (attr != "flush").then(|| alloc::format!("{port} {attr}\n")),
+        store: |_, attr, _| match attr {
+            "flush" => Ok(()),
+            _ => Err(crate::FsError::OutOfRange),
+        },
+    }));
+    PORT.store(false, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("br0", false);
+    crate::sysfs::sync_net_iface("port0", false);
+
+    let result = (|| {
+        let net = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .ok_or("no net devices")?;
+        let port = net.get_child("port0").ok_or("the port has no directory")?;
+        let bridge = net.get_child("br0").ok_or("the bridge has no directory")?;
+        let brif = bridge.get_child("brif").ok_or("a bridge without brif")?;
+        if port.get_child("brport").is_some() {
+            return Err("brport under a device that is no port");
+        }
+        PORT.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        let dir = port.get_child("brport").ok_or("no brport")?;
+        if dir.attr_show("state").as_deref() != Some("port0 state\n")
+            || dir.attr_show("flush").is_some()
+        {
+            return Err("the files of brport do not read as they should");
+        }
+        if !matches!(dir.attr_store("flush", b"1"), Some(Ok(())))
+            || !matches!(
+                dir.attr_store("priority", b"64"),
+                Some(Err(crate::FsError::OutOfRange))
+            )
+            || dir.attr_store("state", b"1").is_some()
+        {
+            return Err("the files of brport do not store as they should");
+        }
+        if dir.get_symlink("bridge").as_deref() != Some("../../br0")
+            || brif.get_symlink("port0").as_deref() != Some("../../port0/brport")
+        {
+            return Err("the port and the bridge do not lead to each other");
+        }
+        // `br_sysfs_renameif`: the links follow the names.
+        crate::sysfs::install_net_snapshot_hook(renamed);
+        crate::sysfs::sync_net_iface("port0", false);
+        crate::sysfs::sync_net_iface("br0", false);
+        crate::sysfs::sync_bridge_port("port0");
+        let port = net.get_child("wan").ok_or("the port is not renamed")?;
+        let bridge = net.get_child("lan").ok_or("the bridge is not renamed")?;
+        let brif = bridge
+            .get_child("brif")
+            .ok_or("a renamed bridge without brif")?;
+        let dir = port
+            .get_child("brport")
+            .ok_or("a renamed port without brport")?;
+        if dir.get_symlink("bridge").as_deref() != Some("../../lan")
+            || brif.symlink_names() != ["wan"]
+            || brif.get_symlink("wan").as_deref() != Some("../../wan/brport")
+        {
+            return Err("the links do not follow the names");
+        }
+        PORT.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        if port.get_child("brport").is_some() || brif.get_symlink("wan").is_some() {
+            return Err("brport stays when the port leaves");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_bridge_port_attrs(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bridge_port_dir);

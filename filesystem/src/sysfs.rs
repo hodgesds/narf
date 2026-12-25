@@ -2857,41 +2857,34 @@ fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobj
         .and_then(|device| device.get_child("net"))
 }
 
+/// The directories that hold the net devices: `virtual/net`, and `net` of
+/// each PCI function that has one.
+fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
+    let virtual_net = devices
+        .get_child("virtual")
+        .and_then(|virtual_devices| virtual_devices.get_child("net"));
+    let mut dirs: Vec<Arc<Kobject>> = virtual_net.into_iter().collect();
+    let hosts = devices.children.lock().clone();
+    for host in hosts.iter().filter(|host| host.name.starts_with("pci")) {
+        let functions = host.children.lock().clone();
+        dirs.extend(functions.iter().filter_map(|dev| dev.get_child("net")));
+    }
+    dirs
+}
+
 /// The directories of the device `name` of namespace `net_ns`, each with its parent.
 fn find_net_kobjects(
     devices: &Arc<Kobject>,
     net_ns: u64,
     name: &str,
 ) -> Vec<(Arc<Kobject>, Arc<Kobject>)> {
-    let mut found = Vec::new();
-    if let Some(vnet) = devices
-        .get_child("virtual")
-        .and_then(|virtual_devices| virtual_devices.get_child("net"))
-    {
-        if let Some(kobj) = vnet.get_child_in(name, net_ns) {
-            found.push((vnet, kobj));
-        }
-    }
-    for host_name in devices.child_names() {
-        if !host_name.starts_with("pci") {
-            continue;
-        }
-        let Some(host) = devices.get_child(&host_name) else {
-            continue;
-        };
-        for slot_name in host.child_names() {
-            let Some(net_dir) = host
-                .get_child(&slot_name)
-                .and_then(|device| device.get_child("net"))
-            else {
-                continue;
-            };
-            if let Some(kobj) = net_dir.get_child_in(name, net_ns) {
-                found.push((net_dir, kobj));
-            }
-        }
-    }
-    found
+    net_dirs(devices)
+        .into_iter()
+        .filter_map(|dir| {
+            let kobj = dir.get_child_in(name, net_ns)?;
+            Some((dir, kobj))
+        })
+        .collect()
 }
 
 fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
@@ -2989,6 +2982,12 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
+    pub flags: fn(&str) -> u32,
+    /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
+    /// and file.
+    pub slave_attrs: &'static [&'static str],
+    pub slave_show: fn(&str, &str) -> Option<String>,
 }
 
 static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
@@ -3001,7 +3000,7 @@ pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
 
 /// The hooks, copied out: a store may create and delete interfaces, and that
 /// comes back here to publish them.
-fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
+pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
     *BONDING_ATTR_HOOKS.lock()
 }
 
@@ -3028,6 +3027,207 @@ fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
             (hooks.store)(&bond_name, attr, buf)
         });
     }
+}
+
+/// `bond_kobj_init`, `bond_sysfs_slave_add` and their undoing: the
+/// `bonding_slave` directory of a device that is a bond's slave.
+fn publish_bonding_slave(kobj: &Arc<Kobject>, key: &str) {
+    const IFF_SLAVE: u32 = 0x800;
+    let Some(hooks) = bonding_attr_hooks() else {
+        return;
+    };
+    if (hooks.flags)(key) & IFF_SLAVE == 0 {
+        kobj.remove_child("bonding_slave");
+        return;
+    }
+    let dir = get_or_create_child(kobj, "bonding_slave");
+    for &attr in hooks.slave_attrs {
+        let slave = String::from(key);
+        kobject_add_attr(&dir, attr, move || {
+            bonding_attr_hooks()
+                .and_then(|hooks| (hooks.slave_show)(&slave, attr))
+                .unwrap_or_default()
+        });
+    }
+}
+
+/// The device of this [`NetIfaceInfo::key`] became a bond's slave or stopped
+/// being one.
+pub fn sync_bonding_slave(key: &str) {
+    sync_net_kobjects(key, |_, kobj| publish_bonding_slave(kobj, key));
+}
+
+/// Call `publish` with `/sys/devices` and each directory that device `key` is
+/// published in.
+fn sync_net_kobjects(key: &str, publish: impl Fn(&Arc<Kobject>, &Arc<Kobject>)) {
+    let published = NET_PUBLICATION.lock();
+    let Some((net_ns, name)) = published.get(key) else {
+        return;
+    };
+    let Some(devices) = get_root().get_child("devices") else {
+        return;
+    };
+    for (_, kobj) in find_net_kobjects(&devices, *net_ns, name) {
+        publish(&devices, &kobj);
+    }
+}
+
+/// `/sys/class/net/<port>/brport/*` hooks (frame wires these to `narf-net`'s
+/// bridge). They call devices by their [`NetIfaceInfo::key`].
+#[derive(Clone, Copy, Debug)]
+pub struct BridgePortHooks {
+    pub is_bridge: fn(&str) -> bool,
+    /// The bridge that a device is a port of.
+    pub bridge_of: fn(&str) -> Option<String>,
+    /// The files (`brport_attrs`), each with its mode.
+    pub attrs: &'static [(&'static str, u16)],
+    /// `None` for a file that cannot be read.
+    pub show: fn(&str, &str) -> Option<String>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+}
+
+static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the bridge port sysfs hooks, returning the ones before them.
+pub fn install_bridge_port_attrs(hooks: Option<BridgePortHooks>) -> Option<BridgePortHooks> {
+    core::mem::replace(&mut *BRIDGE_PORT_HOOKS.lock(), hooks)
+}
+
+fn bridge_port_hooks() -> Option<BridgePortHooks> {
+    *BRIDGE_PORT_HOOKS.lock()
+}
+
+/// `br_sysfs_addbr` (its `brif`), `br_sysfs_addif` and the end of a port: the
+/// directory `brport` of a port with a link to its bridge, and a link to it in
+/// the bridge's `brif`.
+fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
+    let Some(hooks) = bridge_port_hooks() else {
+        return;
+    };
+    if (hooks.is_bridge)(key) {
+        let _ = get_or_create_child(kobj, "brif");
+    }
+    let Some(bridge) = (hooks.bridge_of)(key) else {
+        kobj.remove_child("brport");
+        return;
+    };
+    let dir = get_or_create_child(kobj, "brport");
+    for &(attr, mode) in hooks.attrs {
+        dir.modes.lock().insert(attr, mode);
+        let port = String::from(key);
+        let show = move || {
+            bridge_port_hooks()
+                .and_then(|hooks| (hooks.show)(&port, attr))
+                .ok_or(FsError::InvalidData)
+        };
+        if mode & 0o200 == 0 {
+            kobject_add_fallible_attr(&dir, attr, show);
+            continue;
+        }
+        let port = String::from(key);
+        kobject_add_fallible_writable_attr(&dir, attr, show, move |buf: &[u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            (hooks.store)(&port, attr, buf)
+        });
+    }
+    let Some(bridge) = net_snapshot(&bridge) else {
+        return;
+    };
+    for (_, bridge) in find_net_kobjects(devices, bridge.net_ns, &bridge.name) {
+        dir.add_symlink("bridge", relative_path(&dir.path(), &bridge.path()));
+        let brif = get_or_create_child(&bridge, "brif");
+        brif.add_symlink(kobj.name.as_str(), relative_path(&brif.path(), &dir.path()));
+    }
+}
+
+/// Take the port `name` of namespace `net_ns` out of the `brif` that has it:
+/// its former bridge is not known.
+fn unlink_bridge_port(devices: &Arc<Kobject>, net_ns: u64, name: &str) {
+    for dir in net_dirs(devices) {
+        let devices = dir.children.lock().clone();
+        let there = devices.iter().filter(|dev| dev.is_in(net_ns));
+        for brif in there.filter_map(|dev| dev.get_child("brif")) {
+            brif.remove_symlink(name);
+        }
+    }
+}
+
+/// The device of this [`NetIfaceInfo::key`] became a bridge or a bridge port,
+/// or stopped being one, or its bridge has another name.
+pub fn sync_bridge_port(key: &str) {
+    sync_net_kobjects(key, |devices, kobj| {
+        unlink_bridge_port(devices, kobj.net_ns.unwrap_or(0), &kobj.name);
+        publish_bridge_port(devices, kobj, key);
+    });
+}
+
+/// Hook type: the adjacency links (`upper_<name>`, `lower_<name>`, `master`) of
+/// the device of a [`NetIfaceInfo::key`], each with the [`NetIfaceInfo::name`] of
+/// the device of the same network namespace that it leads to.
+type NetLinksFn = fn(&str) -> Vec<(String, String)>;
+
+static NET_LINKS_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<NetLinksFn>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install what tells the adjacency links of a device, returning the one
+/// before it.
+pub fn install_net_links_hook(links: Option<NetLinksFn>) -> Option<NetLinksFn> {
+    core::mem::replace(&mut *NET_LINKS_HOOK.lock(), links)
+}
+
+/// The target `sysfs_create_link` gives a link in directory `from` to `to`.
+fn relative_path(from: &str, to: &str) -> String {
+    let from: Vec<&str> = from.split('/').collect();
+    let to: Vec<&str> = to.split('/').collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path = "../".repeat(from.len() - common);
+    path.push_str(&to[common..].join("/"));
+    path
+}
+
+/// `netdev_adjacent_sysfs_add` / `netdev_adjacent_sysfs_del`: the links in
+/// the directory of device `key` as its neighbours are now.
+fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
+    let hook = *NET_LINKS_HOOK.lock();
+    let Some(links_of) = hook else {
+        return;
+    };
+    let links: BTreeMap<String, String> = links_of(key).into_iter().collect();
+    for old in kobj.symlink_names() {
+        let adjacent = old == "master" || old.starts_with("upper_") || old.starts_with("lower_");
+        if adjacent && !links.contains_key(&old) {
+            kobj.remove_symlink(&old);
+        }
+    }
+    if links.is_empty() {
+        return;
+    }
+    // A bond has one link per slave, and interrupts are off here: one pass
+    // over the net devices finds all targets.
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (link, device) in links {
+        wanted.entry(device).or_default().push(link);
+    }
+    let from = kobj.path();
+    for dir in net_dirs(devices) {
+        let targets = dir.children.lock().clone();
+        for target in targets.iter().filter(|dev| dev.net_ns == kobj.net_ns) {
+            let Some(links) = wanted.get(&target.name) else {
+                continue;
+            };
+            let path = relative_path(&from, &target.path());
+            for link in links {
+                kobj.add_symlink(link.as_str(), path.as_str());
+            }
+        }
+    }
+}
+
+/// The neighbours of the device of this [`NetIfaceInfo::key`], or their names,
+/// changed.
+pub fn sync_net_links(key: &str) {
+    sync_net_kobjects(key, |devices, kobj| publish_net_links(devices, kobj, key));
 }
 
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
@@ -3078,6 +3278,7 @@ pub fn sync_net_iface(key: &str, emit: bool) {
     let (net_ns, old) = before;
     published.insert(info.key.clone(), now);
     class_net.remove_net_symlink(&old, net_ns);
+    unlink_bridge_port(&devices, net_ns, &old);
     let from = find_net_kobjects(&devices, net_ns, &old)
         .into_iter()
         .next()
@@ -3117,6 +3318,7 @@ fn unpublish_net_iface_locked(
     let Some(devices) = root.get_child("devices") else {
         return;
     };
+    unlink_bridge_port(&devices, net_ns, name);
     let mut removed_wireless = false;
     for (net_dir, kobj) in find_net_kobjects(&devices, net_ns, name) {
         if kobj.get_symlink("phy80211").is_some() {
@@ -3258,6 +3460,9 @@ fn publish_net_iface_entry(
     };
     class_net.add_net_symlink(&name_owned, net_ns, class_target);
     publish_bonding_attrs(&kobj, &info.key);
+    publish_bonding_slave(&kobj, &info.key);
+    publish_bridge_port(devices, &kobj, &info.key);
+    publish_net_links(devices, &kobj, &info.key);
 
     if info.is_wireless {
         let class_ieee80211 = {
@@ -3494,6 +3699,7 @@ fn publish_net_iface_entry(
         if snap.as_ref().is_some_and(|i| i.allmulti) {
             flags |= 0x200;
         }
+        flags |= bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
         format!("{:#x}\n", flags)
     });
     // A net interface is not a char/block device (no MAJOR/MINOR), but

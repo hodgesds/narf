@@ -154,6 +154,9 @@ pub mod netlink_crypto;
 pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
+pub mod netlink_nft;
+#[cfg(any(test, feature = "kernel-test"))]
+mod netlink_nft_tests;
 pub mod netlink_route;
 pub mod nft_expr;
 pub mod nic;

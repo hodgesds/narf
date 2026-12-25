@@ -42,7 +42,7 @@ use narf_filesystem::uevent::UeventAction;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usbdev::{RootHub, UsbDev};
-use crate::xhci::{PortSpeed, Xhci};
+use crate::xhci::PortSpeed;
 
 /// `USB_DEVICE_MAJOR`: usbfs's character major.
 pub const USB_DEVICE_MAJOR: u32 = 189;
@@ -121,10 +121,79 @@ pub fn interface_modalias(dev: &UsbDev, iface: &crate::usbdev::Interface) -> Str
     )
 }
 
-/// The xHCI's PCI kobject path below `/sys`, as `filesystem::sysfs`
-/// names PCI functions.
-pub fn controller_path(xhci: &Xhci) -> String {
-    match xhci.bus_addr() {
+/// How a host controller's driver describes it and its USB 2 or USB 1.1
+/// root hub.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Hcd {
+    /// `hcd->driver->description`.
+    pub name: &'static str,
+    /// `hcd->product_desc`.
+    pub product: &'static str,
+    /// The root hub is a USB 1.1 one (`usb11_rh_dev_descriptor`).
+    pub usb11: bool,
+    /// The root hub has a transaction translator (`hcd->has_tt`).
+    pub has_tt: bool,
+}
+
+impl Hcd {
+    pub const XHCI: Self = Self {
+        name: "xhci-hcd",
+        product: "xHCI Host Controller",
+        usb11: false,
+        has_tt: true,
+    };
+    pub const EHCI: Self = Self {
+        name: "ehci_hcd",
+        product: "EHCI Host Controller",
+        usb11: false,
+        has_tt: false,
+    };
+    pub const OHCI: Self = Self {
+        name: "ohci_hcd",
+        product: "OHCI PCI host controller",
+        usb11: true,
+        has_tt: false,
+    };
+    pub const UHCI: Self = Self {
+        name: "uhci_hcd",
+        product: "UHCI Host Controller",
+        usb11: true,
+        has_tt: false,
+    };
+
+    /// The speed of the root hub (`rhdev->speed`), `usb3` naming the USB 3
+    /// one.
+    pub fn root_hub_speed(self, usb3: bool) -> PortSpeed {
+        match (usb3, self.usb11) {
+            (true, _) => PortSpeed::Super,
+            (false, true) => PortSpeed::Full,
+            (false, false) => PortSpeed::High,
+        }
+    }
+}
+
+/// The description of controller `controller` (unified id space).
+pub fn hcd_of(controller: u8) -> Hcd {
+    use crate::legacy::Kind;
+    match crate::legacy::controller_by_id(controller).map(|c| c.kind()) {
+        None => Hcd::XHCI,
+        Some(Kind::Ehci) => Hcd::EHCI,
+        Some(Kind::Ohci) => Hcd::OHCI,
+        Some(Kind::Uhci) => Hcd::UHCI,
+    }
+}
+
+/// Where controller `controller` (unified id space) sits.
+pub(crate) fn bus_addr_of(controller: u8) -> Option<narf_bus::BusAddr> {
+    crate::xhci::controller_by_id(controller)
+        .map(|c| c.bus_addr())
+        .or_else(|| crate::legacy::controller_by_id(controller).map(|c| c.bus_addr()))
+}
+
+/// The PCI kobject path below `/sys` of the host controller at `addr`, as
+/// `filesystem::sysfs` names PCI functions.
+fn controller_path(addr: narf_bus::BusAddr) -> String {
+    match addr {
         narf_bus::BusAddr::Pcie(a) => format!(
             "devices/pci{:04x}:{:02x}/{:04x}:{:02x}:{:02x}.{}",
             a.segment, a.bus, a.segment, a.bus, a.device, a.function
@@ -193,11 +262,12 @@ pub fn published_path(controller: u8, slot: u8) -> Option<String> {
         .map(|(_, _, p)| p.clone())
 }
 
-/// Publish root hub `hub` of `xhci` as `usbN` (idempotent).
-pub fn publish_root_hub(xhci: &Xhci, hub: &RootHub) {
+/// Publish root hub `hub` of the controller at `addr` as `usbN`
+/// (idempotent).
+pub(crate) fn publish_root_hub(addr: narf_bus::BusAddr, hub: &RootHub) {
     publish_root_hub_at(
-        &controller_path(xhci),
-        &crate::hid::raw::pci_slot_name(xhci),
+        &controller_path(addr),
+        &crate::hid::raw::slot_name(addr),
         hub,
     );
 }
@@ -210,12 +280,11 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
     if k.attr_show("busnum").is_some() {
         return;
     }
-    let product = if hub.usb3 { 0x0003 } else { 0x0002 };
-    let (speed, bcd_usb) = if hub.usb3 {
-        ("5000", 0x0300)
-    } else {
-        ("480", 0x0200)
-    };
+    let hcd = hcd_of(hub.controller);
+    let descriptors = crate::usbdev::root_hub_descriptors(hub);
+    let word = |at: usize| u16::from_le_bytes([descriptors[at], descriptors[at + 1]]);
+    let (bcd_usb, product, protocol) = (word(2), word(10), descriptors[6]);
+    let speed = speed_text(hcd.root_hub_speed(hub.usb3));
     static_attr(&k, "busnum", format!("{}\n", hub.busnum));
     crate::usb_sysfs_ext::publish_root_hub(&k, hub);
     static_attr(&k, "devnum", String::from("1\n"));
@@ -225,11 +294,7 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
     static_attr(&k, "bcdDevice", format!("{ROOT_HUB_BCD_DEVICE:04x}\n"));
     static_attr(&k, "bDeviceClass", String::from("09\n"));
     static_attr(&k, "bDeviceSubClass", String::from("00\n"));
-    static_attr(
-        &k,
-        "bDeviceProtocol",
-        String::from(if hub.usb3 { "03\n" } else { "01\n" }),
-    );
+    static_attr(&k, "bDeviceProtocol", format!("{protocol:02x}\n"));
     static_attr(&k, "bNumConfigurations", String::from("1\n"));
     // The active configuration's fields read nothing while the root hub
     // is unconfigured (its `authorized` written 0).
@@ -262,11 +327,10 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
     static_attr(
         &k,
         "manufacturer",
-        format!("Linux {KERNEL_RELEASE} xhci-hcd\n"),
+        format!("Linux {KERNEL_RELEASE} {}\n", hcd.name),
     );
-    static_attr(&k, "product", String::from("xHCI Host Controller\n"));
+    static_attr(&k, "product", format!("{}\n", hcd.product));
     static_attr(&k, "serial", format!("{slot}\n"));
-    let descriptors = crate::usbdev::root_hub_descriptors(hub);
     kobject_add_bin_attr(
         &k,
         "descriptors",
@@ -284,7 +348,7 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
             0x1d6b,
             product,
             ROOT_HUB_BCD_DEVICE,
-            (9, 0, if hub.usb3 { 3 } else { 1 }),
+            (9, 0, protocol),
         ),
     );
     link_into("bus/usb/devices", &format!("usb{}", hub.busnum), &path);
@@ -307,14 +371,14 @@ fn copy_from(src: &[u8], off: usize, buf: &mut [u8]) -> usize {
 }
 
 /// Publish a registered device (`usb_new_device` → `device_add`).
-pub fn publish_device(xhci: &Xhci, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(addr: narf_bus::BusAddr, dev: &Arc<UsbDev>) {
     for hub in crate::usbdev::root_hubs()
         .iter()
-        .filter(|h| h.controller == xhci.id())
+        .filter(|h| h.controller == dev.controller)
     {
-        publish_root_hub(xhci, hub);
+        publish_root_hub(addr, hub);
     }
-    publish_device_at(&controller_path(xhci), dev);
+    publish_device_at(&controller_path(addr), dev);
 }
 
 /// [`publish_device`] under an explicit controller path.
@@ -562,8 +626,8 @@ pub fn unpublish_device(dev: &UsbDev) {
 pub fn publish_all_root_hubs() -> usize {
     let hubs = crate::usbdev::root_hubs();
     for hub in &hubs {
-        if let Some(xhci) = crate::xhci::controller_by_id(hub.controller) {
-            publish_root_hub(&xhci, hub);
+        if let Some(addr) = bus_addr_of(hub.controller) {
+            publish_root_hub(addr, hub);
         }
     }
     hubs.len()
