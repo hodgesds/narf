@@ -1162,6 +1162,17 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
 - `write_count::WriteCount` is one open for writing or one run of a regular file
   (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
+  `WriteCount::is_written` says whether an inode is open for writing.
+- `watch` tells the one `Watcher` that `watch::watch` installs of what happens to mounts
+  and filesystems as a whole: `mounts` of every mount that came to a mount namespace,
+  left it or was moved in it (`MountChange`, collected under the mount table's lock if
+  `wants_changes` says that somebody has a use for them, and told without it), `gone` of
+  an `inode_identity` that no active superblock shows any more, while the inodes that
+  are held are there still, and `error` of what a filesystem reports by
+  `watch::tell_error` (`FilesystemError`). Until somebody watches nothing is collected.
+- `MountView::superblock` and `MountView::filesystem` are the superblock and the
+  filesystem object of the mount; `WeakMountView::is_gone` says that it is mounted nowhere
+  and no open file is on it.
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -2550,6 +2561,7 @@ pub trait FsInstance {
     fn magic(&self) -> u64; // default: super_magic::for_fs_type(self.fs_type())
     fn statfs_fsid(&self) -> Option<u64>; // default None: the encoded st_dev
     fn root_parent_ino(&self) -> FsFuture<'_, u64>; // default NotFound: own parent
+    fn root_parent(&self) -> FsFuture<'_, Arc<dyn DirOps>>; // the directory above it
     fn statfs(&self) -> impl Future<Output = Result<FsStat, FsError>>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
 }
@@ -2724,7 +2736,8 @@ ext2, UDF and 9p still answer with the trait default.
 labelled MemFs `tmpfs`). `FileSystemType::listed` is false for the aliases
 mount(2) accepts beside a Linux type; `/proc/filesystems` leaves them out.
 `root_parent_ino` is `parent_ino(mnt_root)`: a bind of a subdirectory
-reports the directory above it in the source filesystem.
+reports the directory above it in the source filesystem. `root_parent` is that
+directory, also for a mount of a single file.
 FUSE offers FUSE_ATOMIC_O_TRUNC (NARF still truncates an `O_TRUNC` open with
 SETATTR); a request on a disconnected connection is `NotConnected`
 (ENOTCONN), and a daemon's error reply maps to the FsError of that errno.

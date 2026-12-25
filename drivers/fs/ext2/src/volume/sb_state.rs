@@ -589,6 +589,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         } else {
             site.errno
         };
+        // `fsnotify_sb_error`, ahead of `ext4_handle_error`.
+        narf_filesystem::watch::tell_error(&narf_filesystem::watch::FilesystemError {
+            inodes: narf_filesystem::FsInstance::inode_identity(self),
+            inode: (site.ino != 0).then_some(narf_filesystem::InodeKey {
+                dev: 0,
+                space: 0,
+                ino: u64::from(site.ino),
+            }),
+            errno: errno as i32,
+        });
         let code = errno_to_code(errno);
         // `ext4_handle_error`: an error that does not let the filesystem
         // continue aborts the journal before the error is recorded, so the

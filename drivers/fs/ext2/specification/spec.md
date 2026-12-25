@@ -68,7 +68,8 @@ The constructor takes the whole `MountRequest`:
   error, `errors=panic` panics, `errors=continue` keeps going (the
   `narf.disks=root-rw` profile still stops writes); `data_err=abort`
   aborts the journal rather than committing a transaction whose ordered
-  data failed to write.
+  data failed to write. Every such error is told by `narf_filesystem::watch::tell_error`
+  first, with the inode it is in (fanotify's `FAN_FS_ERROR`).
 
 The driver implements `narf_filesystem::FsInstance` for `Ext2Volume`.
 Per-node ops live on `Ext2Node`, which implements both `FileOps` and
