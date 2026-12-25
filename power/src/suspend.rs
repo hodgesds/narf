@@ -39,7 +39,9 @@
 //! the actual sleep transition unless `__test_arm_real_sleep()` has
 //! been called (kernel-test harness only).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, CapError, NoopOp};
 
@@ -464,6 +466,9 @@ fn suspend_devices_and_enter(
             }
         }
     }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cap;
 
     // The entries refuse an unavailable state, so this is a `pm_test` level
     // that has no test point on this path, or a gate that closed meanwhile.
