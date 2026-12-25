@@ -156,6 +156,7 @@ jobs:
       run_boot_smoke: ${{ steps.affected.outputs.run_boot_smoke }}
       run_firmware_boot: ${{ steps.affected.outputs.run_firmware_boot }}
       run_raspi4b: ${{ steps.affected.outputs.run_raspi4b }}
+      run_dt_boot_smoke: ${{ steps.affected.outputs.run_dt_boot_smoke }}
       run_encrypted_root: ${{ steps.affected.outputs.run_encrypted_root }}
       run_absent_nvme: ${{ steps.affected.outputs.run_absent_nvme }}
       run_release_smoke: ${{ steps.affected.outputs.run_release_smoke }}
@@ -243,6 +244,7 @@ jobs:
           RUN_NET: ${{ steps.affected.outputs.run_net_smoke }}
           RUN_FIRMWARE_BOOT: ${{ steps.affected.outputs.run_firmware_boot }}
           RUN_RASPI4B: ${{ steps.affected.outputs.run_raspi4b }}
+          RUN_DT_BOOT_SMOKE: ${{ steps.affected.outputs.run_dt_boot_smoke }}
           RUN_ENCRYPTED_ROOT: ${{ steps.affected.outputs.run_encrypted_root }}
           RUN_ABSENT_NVME: ${{ steps.affected.outputs.run_absent_nvme }}
           RUN_BTRFS_HOST: ${{ steps.affected.outputs.run_btrfs_host }}
@@ -286,6 +288,7 @@ jobs:
             gate "boot-smoke" "$RUN_BOOT_SMOKE"
             gate "boot-smoke firmware/packaging legs" "$RUN_FIRMWARE_BOOT"
             gate "boot-smoke Raspberry Pi 4 (aarch64)" "$RUN_RASPI4B"
+            gate "boot-smoke Devicetree ACPI-absent + embedded census (#1048)" "$RUN_DT_BOOT_SMOKE"
             gate "boot-smoke encrypted root" "$RUN_ENCRYPTED_ROOT"
             gate "boot-smoke without an NVMe controller" "$RUN_ABSENT_NVME"
             gate "release-config boot-smoke" "$RUN_RELEASE_SMOKE"
@@ -865,6 +868,21 @@ jobs:
       - name: cargo narf test boot-smoke (raspi4b)
         if: matrix.arch == 'aarch64' && needs.changes.outputs.run_raspi4b == 'true'
         run: cargo narf test boot-smoke --arch=aarch64 --board=raspi4b
+
+      # Devicetree programme endpoint (#1048): QEMU virt with
+      # acpi=off, so enumeration is DT-only (no ACPI tables to fall
+      # back on), reaching the same boot-smoke userspace marker.
+      # The embedded census half pins configs/embedded.toml's exact
+      # composition (desktop `all` census is the host-tests fixture).
+      - name: Embedded config census (#1048)
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_dt_boot_smoke == 'true'
+        run: cargo test -p cargo-narf embedded_preset_is_dt_board_only -- --nocapture
+
+      - name: cargo narf test boot-smoke (Devicetree, ACPI absent)
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_dt_boot_smoke == 'true'
+        env:
+          NARF_QEMU_ACPI_OFF: "1"
+        run: cargo narf test boot-smoke --arch=aarch64
 
       - name: cargo narf build iso-boot (firmware UEFI)
         if: needs.changes.outputs.run_firmware_boot == 'true'
