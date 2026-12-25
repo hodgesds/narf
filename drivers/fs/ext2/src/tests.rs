@@ -9171,6 +9171,128 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_set_times_reaches_the_disk);
 
+/// A read moves the access time of a file, a directory and a symlink, and
+/// nothing else. It is in the inode at once and on the disk after a sync,
+/// and stays as it is with `chattr +A` and on a read-only volume.
+fn smoke_ext4_access_time_reaches_the_disk() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{atime, mnt_flags, wall_ns, FileAttr, FsInstance, WallNs, FS_NOATIME_FL};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const NAMES: [&str; 3] = ["data", "dir", "link"];
+    let old = wall_ns(1_600_000_000, 5);
+    for inode_size in [128, 256] {
+        let device =
+            RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"data", inode_size));
+        let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0))
+        else {
+            return TestResult::Fail("ext4 fixture did not mount");
+        };
+        let root = volume.root();
+        if !matches!(poll_once(root.mkdir("dir")), Some(Ok(_)))
+            || !matches!(poll_once(root.symlink("link", "data")), Some(Ok(_)))
+        {
+            return TestResult::Fail("could not make a directory and a symlink");
+        }
+        let mut stored: [WallNs; 3] = [0; 3];
+        for (name, stored) in NAMES.into_iter().zip(&mut stored) {
+            let Some(Ok(node)) = poll_once(root.lookup_async(name)) else {
+                return TestResult::Fail("lookup failed");
+            };
+            if !matches!(
+                poll_once(node.set_times_async(Some(old), Some(old))),
+                Some(Ok(()))
+            ) {
+                return TestResult::Fail("could not set the times");
+            }
+            let before = node.inode_attrs();
+            atime::touch_atime(&*node, mnt_flags::NOATIME, || true);
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || false);
+            volume.__test_set_frozen(true);
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || true);
+            node.update_atime();
+            volume.__test_set_frozen(false);
+            if node.inode_attrs().atime_ns != before.atime_ns {
+                return TestResult::Fail("the access time moved where the mount keeps it");
+            }
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || true);
+            let after = node.inode_attrs();
+            // `ctime` is from just before, and in whole seconds at 128 bytes.
+            if after.atime_ns < before.ctime_ns || after.atime_ns == before.atime_ns {
+                return TestResult::Fail("a read did not move the access time");
+            }
+            if (after.mtime_ns, after.ctime_ns) != (before.mtime_ns, before.ctime_ns) {
+                return TestResult::Fail("a read moved mtime or ctime");
+            }
+            *stored = after.atime_ns;
+        }
+        // By its `DirOps`, as getdents does.
+        let Some(Ok(dir)) = poll_once(root.lookup_dir_async("dir")) else {
+            return TestResult::Fail("lookup_dir failed");
+        };
+        if !matches!(
+            poll_once(dir.set_dir_times_async(Some(old), Some(old))),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("could not set the times of a directory");
+        }
+        atime::touch_dir_atime(&*dir, mnt_flags::NODIRATIME, || true);
+        let kept = dir.inode_attrs().atime_ns;
+        atime::touch_dir_atime(&*dir, mnt_flags::RELATIME, || true);
+        stored[1] = dir.inode_attrs().atime_ns;
+        if stored[1] == kept {
+            return TestResult::Fail("a listing did not move the access time");
+        }
+        if !matches!(poll_once(volume.sync_filesystem()), Some(Ok(()))) {
+            return TestResult::Fail("sync failed");
+        }
+        drop((dir, root, volume));
+        let Some(Ok(again)) = poll_once(Ext2Volume::mount_read_only(
+            device.clone(),
+            DomainId::DRIVER_0,
+        )) else {
+            return TestResult::Fail("remount failed");
+        };
+        for (name, stored) in NAMES.into_iter().zip(stored) {
+            let Some(Ok(node)) = poll_once(again.root().lookup_async(name)) else {
+                return TestResult::Fail("lookup after the remount failed");
+            };
+            atime::touch_atime(&*node, 0, || true);
+            if node.inode_attrs().atime_ns != stored {
+                return TestResult::Fail("the access time did not survive a remount");
+            }
+        }
+        drop(again);
+        let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+            return TestResult::Fail("mounting for chattr failed");
+        };
+        for name in ["data", "dir"] {
+            let Some(Ok(node)) = poll_once(volume.root().lookup_async(name)) else {
+                return TestResult::Fail("lookup for chattr failed");
+            };
+            let attr = FileAttr {
+                old_flags: node.inode_flags(),
+                ..FileAttr::from_flags(node.inode_flags() | FS_NOATIME_FL)
+            };
+            if !matches!(poll_once(node.fileattr_set(attr)), Some(Ok(()))) {
+                return TestResult::Fail("chattr +A failed");
+            }
+            let kept = node.inode_attrs().atime_ns;
+            if node.atime_needs_update(true) || node.atime_needs_update(false) {
+                return TestResult::Fail("chattr +A does not keep the access time");
+            }
+            atime::touch_atime(&*node, 0, || true);
+            if node.inode_attrs().atime_ns != kept {
+                return TestResult::Fail("a read moved the access time with chattr +A");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_access_time_reaches_the_disk);
+
 /// `chattr`: the flags of files and directories are on disk, with Linux's
 /// answers for those that an inode cannot have (`ext4_fileattr_set`), and what
 /// is made in a directory gets the ones it hands down (`EXT4_FL_INHERITED`).

@@ -814,8 +814,8 @@ impl UsbfsFile {
         let pipe: Option<Arc<dyn Pipe>> = match &target {
             Target::RootHub(_) => None,
             Target::Device(d) => {
-                let c = crate::xhci::controller_by_id(d.controller).ok_or(FsError::NoDevice)?;
-                let dev = crate::device::USBDevice::new(c, d.slot, d.root_port, d.speed);
+                let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed)
+                    .ok_or(FsError::NoDevice)?;
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
@@ -1289,11 +1289,15 @@ fn root_hub_control(hub: &RootHub, setup: [u8; 8], data: &mut [u8]) -> Result<us
                 (3, index @ 1..=3) => {
                     let text = match index {
                         // The controller's PCI name, as the sysfs `serial`.
-                        1 => crate::xhci::controller_by_id(hub.controller)
-                            .map(|c| crate::hid::raw::pci_slot_name(&c))
+                        1 => crate::usb_sysfs::bus_addr_of(hub.controller)
+                            .map(crate::hid::raw::slot_name)
                             .unwrap_or_default(),
-                        2 => String::from("xHCI Host Controller"),
-                        _ => alloc::format!("Linux {} xhci-hcd", crate::usb_sysfs::KERNEL_RELEASE),
+                        2 => String::from(crate::usb_sysfs::hcd_of(hub.controller).product),
+                        _ => alloc::format!(
+                            "Linux {} {}",
+                            crate::usb_sysfs::KERNEL_RELEASE,
+                            crate::usb_sysfs::hcd_of(hub.controller).name
+                        ),
                     };
                     let mut out = alloc::vec![0u8, 3];
                     for unit in text.encode_utf16() {

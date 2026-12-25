@@ -9,17 +9,19 @@
 //! descriptors, via [`PageTableFormat::ArmS2`]), and the DT bindings
 //! `arm,smmu-v3` + PCI `iommu-map` (RID → StreamID).
 //!
-//! Scope of this slice, stated plainly:
-//!   * One unit, discovered from Devicetree by `narf_bus` and registered
-//!     here ([`register_dt_unit`]); ACPI IORT discovery is not wired.
-//!   * Linear stream table, SID width ≤ 16 (a 2-level table is the
-//!     remainder for wider SID spaces). Every STE starts as
-//!     valid+abort, so an unattached stream faults instead of
-//!     bypassing — aarch64 DMA is no longer identity-by-default once
-//!     per-domain mode is requested and this backend is up.
-//!   * Stage-2 only (no stage-1 CDs, no PRI/ATS, event queue not
-//!     drained: faults abort the transaction and are counted by
-//!     hardware, not yet reported).
+//! Scope, stated plainly (#4016):
+//!   * One unit, discovered from Devicetree by `narf_bus`
+//!     ([`register_dt_unit`]) or ACPI IORT ([`register_iort_unit`],
+//!     ID mappings become the RID -> StreamID ranges).
+//!   * Linear stream table for SID width ≤ 16; wider SID spaces get
+//!     a 2-level table (SPLIT=10, L2 tables allocated on first attach
+//!     in their range, covered width capped at 27 bits — streams
+//!     past the cap abort via GBPA). Every STE starts valid+abort,
+//!     so an unattached stream faults instead of bypassing.
+//!   * Stage-2 attach path; stage-1 STE/CD encodings are implemented
+//!     as fixture-verified pure functions ([`ste_words_s1`],
+//!     [`cd_words`]) for the nested/SVA consumer, not yet an attach
+//!     path. No PRI/ATS; event queue drained by `smmuv3_event`.
 //!   * CMDQ invalidation with `CMD_SYNC` completion polling, the
 //!     [`IommuHw::flush_iotlb`] contract.
 
@@ -81,6 +83,27 @@ const CMDQ_OP_TLBI_S2_IPA: u64 = 0x2A;
 const CMDQ_OP_TLBI_NSNH_ALL: u64 = 0x30;
 const CMDQ_OP_CMD_SYNC: u64 = 0x46;
 const CMDQ_SYNC_CS_SEV: u64 = 2 << 12;
+
+// 2-level stream table (Linux STRTAB_BASE_CFG_* / STRTAB_L1_DESC_*):
+// LOG2SIZE bits 5:0, SPLIT bits 10:6, FMT bits 17:16 (1 = 2-level).
+// L1 descriptor: V bit 0, SPAN bits 5:1 (= SPLIT+1, so the L2 table
+// holds 2^(SPAN-1) STEs), L2Ptr bits 51:6.
+const STRTAB_SPLIT: u32 = 10;
+const STRTAB_MAX_LOG2: u32 = 27;
+const L1_DESC_V: u64 = 1 << 0;
+const L1_DESC_SPAN_SHIFT: u64 = 1;
+const L1_DESC_L2PTR_MASK: u64 = 0x000F_FFFF_FFFF_FFC0;
+
+// Stage-1 STE fields (Linux STRTAB_STE_0/1_*): CFG S1_TRANS = 5,
+// S1ContextPtr bits 51:6, S1CDMax bits 63:59; S1DSS bits 1:0
+// (2 = no-SSID transactions use CD 0), S1CIR/COR bits 3:2/5:4
+// (1 = WB RA/WA), S1CSH bits 7:6 (3 = inner-shareable),
+// S1STALLD bit 27.
+const STE_0_CFG_S1_TRANS: u64 = 5 << 1;
+const STE_0_S1CTXPTR_MASK: u64 = 0x000F_FFFF_FFFF_FFC0;
+const STE_1_S1DSS_CD0: u64 = 2;
+const STE_1_S1C_WBRA_ISH: u64 = 1 | (1 << 2) | (1 << 4) | (3 << 6);
+const STE_1_S1STALLD: u64 = 1 << 27;
 
 /// One unit's register block. [`MmioRegs`] on hardware; tests supply a
 /// register model.
@@ -168,6 +191,21 @@ pub fn register_iommu_map(rid_base: u32, sid_base: u32, length: u32, rid_mask: u
     }
 }
 
+/// Register an ACPI IORT-discovered unit plus its ID mappings
+/// (`(input_base, id_count, output_base)` triples already filtered
+/// to this SMMU's node identifier by the caller). First unit wins,
+/// as with DT; mappings join the same SID ranges DT `iommu-map`
+/// feeds, so `sid_for` is discovery-source agnostic.
+pub fn register_iort_unit(base: u64, mappings: &[(u32, u32, u32)]) {
+    register_dt_unit(DtUnit {
+        reg_base: base,
+        reg_size: 0x1_0000,
+    });
+    for &(input_base, id_count, output_base) in mappings {
+        register_iommu_map(input_base, output_base, id_count, 0xFFFF);
+    }
+}
+
 /// StreamID for a PCI requester: the `iommu-map` translation when one
 /// covers the RID, else the RID itself (the common QEMU-virt wiring).
 pub fn sid_for(bdf: Bdf) -> u32 {
@@ -189,7 +227,7 @@ pub enum EnableError {
     /// IDR0.S2P clear, no 4 KiB granule, or no AArch64 translation
     /// table format: stage-2 translation is unavailable.
     NoStage2,
-    /// SID width > 16 needs a 2-level stream table (remainder).
+    /// SID width beyond the 2-level table's covered cap.
     SidTooWide(u8),
     NoMemory,
     /// CR0ACK never reflected the enable, or the CMDQ errored.
@@ -235,19 +273,27 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
         return Err(EnableError::NoStage2);
     }
     let sid_width = (idr1 & 0x3F) as u8;
-    if sid_width > 16 {
-        return Err(EnableError::SidTooWide(sid_width));
-    }
-    // Linear stream table: 2^sid_width STEs of 64 bytes. At the
-    // 16-bit cap that is 4 MiB (order 10); smaller SID spaces shrink.
-    let strtab_log2 = u32::from(sid_width.max(1));
-    let strtab_bytes = 64u64 << strtab_log2;
-    let strtab_order = (strtab_bytes.div_ceil(4096)).trailing_zeros() as u8;
-    let strtab_phys = alloc_zeroed(strtab_order)?;
-    // Every STE valid+abort until attached: no bypass window.
-    for i in 0..(1u64 << strtab_log2) {
-        write_ste_word(strtab_phys, i as u32, 0, STE_0_V | STE_0_CFG_ABORT);
-    }
+    // Linear up to 16 SID bits (4 MiB table); wider spaces use a
+    // 2-level table capped at STRTAB_MAX_LOG2 covered bits (streams
+    // past the cap abort via GBPA, attach refuses them).
+    let two_level = sid_width > 16;
+    let strtab_log2 = u32::from(sid_width.max(1)).min(STRTAB_MAX_LOG2);
+    let (strtab_phys, l2_tables) = if two_level {
+        let l1_entries = 1u64 << (strtab_log2 - STRTAB_SPLIT);
+        let order = ((l1_entries * 8).div_ceil(4096)).trailing_zeros() as u8;
+        // L1 descriptors start invalid: an unallocated L2 range
+        // aborts, exactly like an abort STE.
+        (alloc_zeroed(order)?, alloc::vec![0u64; l1_entries as usize])
+    } else {
+        let strtab_bytes = 64u64 << strtab_log2;
+        let order = (strtab_bytes.div_ceil(4096)).trailing_zeros() as u8;
+        let phys = alloc_zeroed(order)?;
+        // Every STE valid+abort until attached: no bypass window.
+        for i in 0..(1u64 << strtab_log2) {
+            write_ste_word(phys, i as u32, 0, STE_0_V | STE_0_CFG_ABORT);
+        }
+        (phys, Vec::new())
+    };
     // CMDQ: 2^min(IDR1.CMDQS, 10) entries of 16 bytes.
     let cmdqs = ((idr1 >> 21) & 0x1F).min(10);
     let cmdq_log2 = cmdqs.max(4);
@@ -257,6 +303,8 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
         regs,
         strtab_phys,
         strtab_log2,
+        two_level,
+        l2_tables: IrqSafeSpinLock::new(l2_tables),
         cmdq_phys,
         cmdq_log2,
         prod: IrqSafeSpinLock::new(0),
@@ -289,8 +337,15 @@ fn bring_up(regs: Box<dyn SmmuRegs>) -> Result<Smmuv3, EnableError> {
     hw.regs.write32(GBPA, GBPA_UPDATE | GBPA_ABORT);
     hw.regs
         .write64(STRTAB_BASE, strtab_phys & 0x000F_FFFF_FFFF_FFC0);
-    // Linear format (FMT=0), LOG2SIZE = SID width.
-    hw.regs.write64(STRTAB_BASE_CFG, u64::from(strtab_log2));
+    // FMT=0 linear / FMT=1 2-level, LOG2SIZE = covered SID width,
+    // SPLIT = L2 index width in 2-level mode.
+    let cfg = u64::from(strtab_log2)
+        | if two_level {
+            (u64::from(STRTAB_SPLIT) << 6) | (1 << 16)
+        } else {
+            0
+        };
+    hw.regs.write64(STRTAB_BASE_CFG, cfg);
     hw.regs.write64(
         CMDQ_BASE,
         (cmdq_phys & 0x000F_FFFF_FFFF_FFE0) | u64::from(cmdq_log2),
@@ -324,6 +379,9 @@ pub struct Smmuv3 {
     regs: Box<dyn SmmuRegs>,
     strtab_phys: u64,
     strtab_log2: u32,
+    two_level: bool,
+    /// L2 table phys per L1 index (2-level only; 0 = unallocated).
+    l2_tables: IrqSafeSpinLock<Vec<u64>>,
     cmdq_phys: u64,
     cmdq_log2: u32,
     prod: IrqSafeSpinLock<u32>,
@@ -424,18 +482,48 @@ impl Smmuv3 {
             .map_err(|_| IoError::Timeout)
     }
 
-    fn write_ste(&self, sid: u32, words: [u64; 8]) {
+    /// Physical address of `sid`'s STE, allocating its L2 table on
+    /// first use in 2-level mode (abort-filled, then published via
+    /// the L1 descriptor). `None` on allocation failure.
+    fn ste_phys(&self, sid: u32) -> Option<u64> {
+        if !self.two_level {
+            return Some(self.strtab_phys + u64::from(sid) * 64);
+        }
+        let l1 = (sid >> STRTAB_SPLIT) as usize;
+        let mut tables = self.l2_tables.lock();
+        if tables[l1] == 0 {
+            // 2^SPLIT STEs of 64 bytes, abort-filled before publish.
+            let order = ((64u64 << STRTAB_SPLIT).div_ceil(4096)).trailing_zeros() as u8;
+            let phys = alloc_zeroed(order).ok()?;
+            for i in 0..(1u32 << STRTAB_SPLIT) {
+                write_ste_word(phys, i, 0, STE_0_V | STE_0_CFG_ABORT);
+            }
+            compiler_fence(Ordering::SeqCst);
+            let desc = L1_DESC_V
+                | (u64::from(STRTAB_SPLIT + 1) << L1_DESC_SPAN_SHIFT)
+                | (phys & L1_DESC_L2PTR_MASK);
+            let ptr = narf_memory::PhysAddr::new(self.strtab_phys + l1 as u64 * 8)
+                .kernel_mut_ptr::<u64>();
+            // SAFETY: L1 slot inside the allocated stream table.
+            unsafe { core::ptr::write_volatile(ptr, desc) };
+            tables[l1] = phys;
+        }
+        Some(tables[l1] + u64::from(sid & ((1 << STRTAB_SPLIT) - 1)) * 64)
+    }
+
+    fn write_ste(&self, sid: u32, words: [u64; 8]) -> Result<(), IoError> {
+        let base_phys = self.ste_phys(sid).ok_or(IoError::NoMemory)?;
         // Dword 0 (valid/config) last, as Linux `arm_smmu_write_strtab_ent`.
         for (i, w) in words.iter().enumerate().skip(1) {
-            write_ste_word(self.strtab_phys, sid, i, *w);
+            write_ste_word(base_phys, 0, i, *w);
         }
         compiler_fence(Ordering::SeqCst);
-        write_ste_word(self.strtab_phys, sid, 0, words[0]);
+        write_ste_word(base_phys, 0, 0, words[0]);
         if !self.coherent {
-            let base = narf_memory::PhysAddr::new(self.strtab_phys + u64::from(sid) * 64)
-                .kernel_ptr::<u8>() as usize;
+            let base = narf_memory::PhysAddr::new(base_phys).kernel_ptr::<u8>() as usize;
             crate::cache_clean(base, base + 64);
         }
+        Ok(())
     }
 }
 
@@ -466,7 +554,7 @@ impl IommuHw for Smmuv3 {
         words[1] = STE_1_SHCFG_INCOMING;
         words[2] = u64::from(domain_id) | STE_2_VTCR | STE_2_S2AA64 | STE_2_S2PTW | STE_2_S2R;
         words[3] = root & STE_3_S2TTB_MASK;
-        self.write_ste(sid, words);
+        self.write_ste(sid, words)?;
         self.cfgi_ste(sid)
     }
 
@@ -485,7 +573,7 @@ impl IommuHw for Smmuv3 {
         }
         let mut words = [0u64; 8];
         words[0] = STE_0_V | STE_0_CFG_ABORT;
-        self.write_ste(sid, words);
+        self.write_ste(sid, words)?;
         self.cfgi_ste(sid)?;
         // Drop the domain's cached stage-2 translations.
         self.cmdq_submit(&[(CMDQ_OP_TLBI_S12_VMALL | (u64::from(domain_id) << 32), 0)])
@@ -523,4 +611,67 @@ pub fn ste_words(domain_id: u16, root: u64) -> [u64; 8] {
     words[2] = u64::from(domain_id) | STE_2_VTCR | STE_2_S2AA64 | STE_2_S2PTW | STE_2_S2R;
     words[3] = root & STE_3_S2TTB_MASK;
     words
+}
+
+/// Pure stage-1 STE encoding (fixture-verified, #4016): S1_TRANS
+/// pointing at a linear CD table of `2^cdmax` context descriptors,
+/// no-SSID transactions use CD 0, stalls disabled. The nested/SVA
+/// attach path consumes this; stage-2 `attach` is unchanged.
+pub fn ste_words_s1(cd_table_phys: u64, cdmax: u8) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    words[0] = STE_0_V
+        | STE_0_CFG_S1_TRANS
+        | (cd_table_phys & STE_0_S1CTXPTR_MASK)
+        | (u64::from(cdmax.min(31)) << 59);
+    words[1] = STE_1_S1DSS_CD0 | STE_1_S1C_WBRA_ISH | STE_1_S1STALLD | STE_1_SHCFG_INCOMING;
+    words
+}
+
+/// Pure context-descriptor encoding (fixture-verified, #4016):
+/// valid, AArch64 stage-1, T0SZ=16 (48-bit VA), 4 KiB granule,
+/// WB RA/WA inner-shareable walks, ASID in dword 1 bits 63:48,
+/// TTB0 in dword 2. Fields follow Linux `CTXDESC_CD_*`; MAIR is
+/// the caller's (dword 4) because AttrIndx policy is the domain's.
+pub fn cd_words(asid: u16, ttb0: u64, mair: u64) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    // CD dword 0: V | T0SZ(16) | TG0 4K | IRGN/ORGN WB | SH inner.
+    words[0] = 1 | (16 << 2) | (1 << 8) | (1 << 10) | (3 << 12);
+    words[1] = u64::from(asid) << 48;
+    words[2] = ttb0 & STE_3_S2TTB_MASK;
+    words[4] = mair;
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s1_ste_fixture() {
+        let w = ste_words_s1(0x40_0000, 4);
+        assert_eq!(w[0] & 0b1110, STE_0_CFG_S1_TRANS);
+        assert_eq!(w[0] & STE_0_S1CTXPTR_MASK, 0x40_0000);
+        assert_eq!(w[0] >> 59, 4);
+        assert_eq!(w[1] & 0b11, STE_1_S1DSS_CD0);
+        assert_ne!(w[1] & STE_1_S1STALLD, 0);
+    }
+
+    #[test]
+    fn cd_fixture() {
+        let w = cd_words(0x1234, 0x80_0000, 0xFF);
+        assert_eq!(w[0] & 1, 1);
+        assert_eq!(w[1] >> 48, 0x1234);
+        assert_eq!(w[2], 0x80_0000);
+        assert_eq!(w[4], 0xFF);
+    }
+
+    #[test]
+    fn l1_desc_fixture() {
+        let desc = L1_DESC_V
+            | (u64::from(STRTAB_SPLIT + 1) << L1_DESC_SPAN_SHIFT)
+            | (0x20_0000 & L1_DESC_L2PTR_MASK);
+        assert_eq!(desc & 1, 1);
+        assert_eq!((desc >> 1) & 0x1F, 11);
+        assert_eq!(desc & L1_DESC_L2PTR_MASK, 0x20_0000);
+    }
 }

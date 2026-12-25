@@ -359,7 +359,7 @@ static LED_PUMP_WAKES: IrqSafeSpinLock<Vec<&'static GpioWake>> = IrqSafeSpinLock
 
 /// `DeviceNode::set_led_sink` hook for I2C-HID nodes (issue
 /// #2824, G42): an LED-state change — userspace `EV_LED` write,
-/// lock-key press, or the `elan:red:mute` LED-class brightness
+/// the console's lock flags, or the `elan:red:mute` LED-class brightness
 /// write — wakes the pumps so the new state is driven to the
 /// device at once, instead of waiting for the next input report
 /// of the matching class. The hook itself does no bus I/O: it
@@ -892,15 +892,17 @@ pub(crate) fn route_sensor_report(
 /// until libinput opens it — exactly Linux's split between the
 /// always-bound input handlers and the per-client evdev queue.
 ///
+/// A keyboard and its consumer row are not gated: Linux's `kbd`
+/// handler opens every keyboard it connects to (`kbd_connect`), so
+/// they type on the VT whether or not a client is there.
+///
 /// Callers use the `Option` form where the pump fn already takes
 /// one (`pump_contacts`, the touchscreen/pen pumps): `None`
 /// keeps the shared slot bookkeeping + global-ring stream
 /// advancing and skips only the node dispatch, so the next frame
 /// after open re-reports every live contact in full. Callers
-/// whose pump fn is evdev-only (keyboard, consumer, PTP) skip
-/// the call outright on `None`, freezing the diff baseline —
-/// a key held across the closed→open boundary then reports its
-/// press on open, as Linux's never-having-seen-it driver does.
+/// whose pump fn is evdev-only (PTP) skip the call outright on
+/// `None`, freezing the diff baseline.
 fn evdev_open(node: &narf_input::evdev::DeviceNode) -> bool {
     node.is_open()
 }
@@ -909,7 +911,7 @@ fn evdev_open(node: &narf_input::evdev::DeviceNode) -> bool {
 /// since the last successful send. Runs in pump (task) context —
 /// the pump owns the driver, so unlike the i8042 path no sink hook
 /// is registered on the node; the input core still owns the state
-/// (lock-key presses toggle it in `DeviceNode::dispatch`, evdev
+/// (`Router::set_leds` for the console's lock keys and evdev
 /// `write()`s of `EV_LED` records set it). A userspace-driven change
 /// is picked up at the next keyboard/consumer report. A failed send
 /// leaves `sent` stale so the next report retries.
@@ -1446,7 +1448,7 @@ async fn pump_task_inner(
         caps.set_identity(&template.name, &template.phys, &template.uniq, template.id);
         let node = bound.register(caps);
         // LED-change wake (issue #2824, G42): a userspace EV_LED
-        // write or a lock-key press must reach the device even
+        // write or the console's lock flags must reach the device even
         // when no keyboard report follows it.
         node.set_led_sink(led_sink_wake_pumps);
         if let Some(kp) = &keyboard {
@@ -1705,6 +1707,16 @@ async fn pump_task_inner(
     // device never raises INT.
     let mut recovery_pending = false;
 
+    // What was lit when the node was registered.
+    sync_leds_on_wake(
+        &driver,
+        &kbd_node,
+        &led_profile,
+        &mut kbd_led_sent,
+        &elan_node,
+        &mut elan_mute_led,
+    )
+    .await;
     loop {
         // A report that came in while a register was read goes first; its
         // interrupt has been served already.
@@ -2024,13 +2036,8 @@ async fn pump_task_inner(
         if let (Some(profile), Some(node)) = (&keyboard, &kbd_node) {
             if profile.input_report_id == 0 || payload.first() == Some(&profile.input_report_id) {
                 if let Ok(decoded) = narf_hid::keyboard::decode_input(profile, payload) {
-                    // Delivery gate (issue #2824, G39): the
-                    // diff baseline freezes while the node is
-                    // closed, so a key held across open reports
-                    // its press then, as Linux's driver does.
-                    if evdev_open(node) {
-                        crate::i2c_hid_keyboard::pump_report(node, &mut kbd_state, &decoded);
-                    }
+                    // Not gated: the console has it open.
+                    crate::i2c_hid_keyboard::pump_report(node, &mut kbd_state, &decoded);
                     sync_kbd_leds(&driver, node, &led_profile, &mut kbd_led_sent).await;
                     continue;
                 }
@@ -2039,16 +2046,12 @@ async fn pump_task_inner(
         if let (Some(profile), Some(node)) = (&consumer, &kbd_node) {
             if payload.first() == Some(&profile.input_report_id) {
                 if let Ok(active) = narf_hid::keyboard::decode_consumer(profile, payload) {
-                    // Delivery gate (issue #2824, G39): same
-                    // freeze-the-baseline rule as the keyboard
-                    // row above.
-                    if evdev_open(node) {
-                        crate::i2c_hid_keyboard::pump_consumer_report(
-                            node,
-                            &mut consumer_state,
-                            &active,
-                        );
-                    }
+                    // Not gated, as the keyboard row above.
+                    crate::i2c_hid_keyboard::pump_consumer_report(
+                        node,
+                        &mut consumer_state,
+                        &active,
+                    );
                     sync_kbd_leds(&driver, node, &led_profile, &mut kbd_led_sent).await;
                     continue;
                 }

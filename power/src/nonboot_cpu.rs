@@ -177,6 +177,13 @@ fn default_enable(cpu: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// `perf_event_init_cpu`, also for a CPU that was only parked.
+fn perf_cpu_up(cpu: u32) {
+    if narf_lib::smp::is_online(cpu) {
+        narf_lib::perf::cpu_up(cpu as usize);
+    }
+}
+
 fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
     let v = slot.load(Ordering::Acquire);
     // SAFETY: slot only holds a CpuHotplugHook from set_hotplug_hooks.
@@ -197,12 +204,16 @@ pub(crate) fn stop_firmware_methods() -> Result<(), i32> {
 /// With no hooks installed the default scheduler-lifecycle
 /// executor above runs the phase.
 ///
+/// `unplug` tells whether Linux takes the CPUs offline here, which ends the perf
+/// events of each. It does for a suspend to RAM. In s2idle they stay online
+/// there and only idle, so their events go on afterwards.
+///
 /// No CPU is disabled under a task that sleeps in a firmware method, for which
 /// the platform's sleep methods would wait. Tasks of the CPUs that are down get
 /// to run one again after [`enable_nonboot_cpus`].
-pub fn disable_nonboot_cpus() -> Result<(), i32> {
+pub fn disable_nonboot_cpus(unplug: bool) -> Result<(), i32> {
     stop_firmware_methods()?;
-    let result = disable_cpus();
+    let result = disable_cpus(unplug);
     match result {
         Ok(()) => narf_aml::sync::cpus_are_parked(),
         Err(_) => narf_aml::sync::allow_evaluations(),
@@ -210,17 +221,23 @@ pub fn disable_nonboot_cpus() -> Result<(), i32> {
     result
 }
 
-fn disable_cpus() -> Result<(), i32> {
+fn disable_cpus(unplug: bool) -> Result<(), i32> {
     let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
     let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
     let boot = narf_arch::current_cpu_id().raw() as u32;
     let plan = plan(&online, boot);
     let mut done = Vec::new();
     for cpu in &plan.disable_order {
+        if unplug {
+            // `perf_event_exit_cpu`.
+            narf_lib::perf::cpu_down(*cpu as usize, true);
+        }
         if let Err(e) = disable(*cpu) {
+            narf_lib::perf::cpu_up(*cpu as usize);
             let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
             for cpu in plan.rollback(*cpu) {
                 let _ = enable(cpu);
+                perf_cpu_up(cpu);
             }
             return Err(e);
         }
@@ -241,6 +258,7 @@ pub fn enable_nonboot_cpus() {
     let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
     for cpu in disabled.iter().rev() {
         let _ = enable(*cpu);
+        perf_cpu_up(*cpu);
     }
     narf_aml::sync::allow_evaluations();
 }
@@ -324,10 +342,10 @@ mod kernel_smoke {
         }
         let hooks = [&DISABLE_HOOK, &ENABLE_HOOK].map(|slot| slot.load(Ordering::Acquire));
         set_hotplug_hooks(refuse, accept);
-        let refused = disable_nonboot_cpus();
+        let refused = disable_nonboot_cpus(false);
         let after_refusal = allowed();
         set_hotplug_hooks(accept, accept);
-        let disabled = disable_nonboot_cpus();
+        let disabled = disable_nonboot_cpus(false);
         let while_down = allowed();
         enable_nonboot_cpus();
         let after = allowed();

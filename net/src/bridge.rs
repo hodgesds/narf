@@ -18,12 +18,8 @@
 //! `IFLA_BR_*` parameters stored/reported: forward delay, hello
 //! time, max age, ageing time, STP state, priority, group forward
 //! mask, multicast querier/snooping, VLAN filtering + default
-//! PVID. With `stp_state=1`, BPDUs (01:80:c2:00:00:00) drive root
-//! election: a port receiving a superior root ID becomes the root
-//! port, other ports block when a superior BPDU is seen on a
-//! non-root port (loop prevention); `br_stp_tick` ages the root
-//! info and emits hello BPDUs. VLAN filtering drops tagged frames
-//! whose VID is not the ingress port PVID / bridge default PVID
+//! PVID. The spanning tree protocol and the states of the ports are in
+//! [`stp`]. VLAN filtering drops tagged frames whose VID is not the ingress port PVID / bridge default PVID
 //! set. Multicast snooping learns IGMP memberships and forwards
 //! group traffic only to member ports (plus local); a membership
 //! leaves when no report renewed it for the membership interval, and
@@ -31,7 +27,7 @@
 //! FDB entries age out after `ageing_time` (300 s by default) and are
 //! limited by `fdb_max_learned` ([`crate::l2_fdb`]);
 //! `fdb_add`/`fdb_dump` back the bridge-family neighbour operations.
-//! Port hairpin/isolated flags are honoured in flooding.
+//! The options of a port are in [`port`].
 
 extern crate alloc;
 
@@ -45,13 +41,28 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
-use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::netdev_notifier as nn;
+use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
+use crate::rtnl::{rtnl_lock, rtnl_trylock, wait_for};
+
+mod port;
+mod stp;
+mod sysfs;
+pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
+pub use sysfs::{
+    brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
+};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const EBUSY: i32 = 16;
+const ELOOP: i32 = 40;
 const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
+
+/// `NET_ADDR_*`.
+const NET_ADDR_RANDOM: u8 = 1;
+const NET_ADDR_SET: u8 = 3;
 
 /// `IFLA_BR_*` (include/uapi/linux/if_link.h, `enum`).
 pub const IFLA_BR_FORWARD_DELAY: u16 = 1;
@@ -104,12 +115,13 @@ pub const IFLA_BR_MCAST_QUERIER_STATE: u16 = 47;
 pub const IFLA_BR_FDB_N_LEARNED: u16 = 48;
 pub const IFLA_BR_FDB_MAX_LEARNED: u16 = 49;
 
-/// Linux defaults (USER_HZ=100 ticks in the uapi: `br->forward_delay`
-/// is reported in centiseconds through rtnetlink).
-const DEFAULT_FORWARD_DELAY: u32 = 1500;
-const DEFAULT_HELLO_TIME: u32 = 200;
-const DEFAULT_MAX_AGE: u32 = 2000;
-const DEFAULT_AGEING_TIME: u32 = 30000;
+/// The defaults of `br_dev_setup`, in milliseconds.
+const DEFAULT_TIMES: stp::Times = stp::Times {
+    max_age: 20_000,
+    hello_time: 2_000,
+    forward_delay: 15_000,
+};
+const DEFAULT_AGEING_TIME: u64 = 300_000;
 const DEFAULT_PRIORITY: u16 = 0x8000;
 /// `BR_MULTICAST_DEFAULT_HASH_MAX`: the groups a bridge keeps.
 const MCAST_HASH_MAX: usize = 4096;
@@ -127,34 +139,67 @@ pub const BR_STATE_BLOCKING: u8 = 4;
 struct Port {
     ifindex: u32,
     name: String,
+    /// `p->port_no`.
+    port_no: u16,
     state: u8,
-    hairpin: bool,
-    isolated: bool,
+    /// `p->flags`: `BR_*` of [`port`].
+    flags: u32,
     pvid: u16,
+    /// It follows the link's speed until it is set (`BR_ADMIN_COST`).
     path_cost: u32,
-    priority: u8,
+    admin_cost: bool,
+    priority: u16,
+    /// What the best BPDU on this link says, which may be the port's own.
+    designated_root: stp::BridgeId,
+    designated_cost: u32,
+    designated_bridge: stp::BridgeId,
+    designated_port: u16,
+    /// When the root bridge sent that, in milliseconds.
+    designated_age: u64,
+    topology_change_ack: bool,
+    config_pending: bool,
+    /// The timers of [`stp`]: when they expire.
+    message_age_timer: Option<u64>,
+    forward_delay_timer: Option<u64>,
+    hold_timer: Option<u64>,
+    rx: RxRefs,
 }
 
 #[derive(Clone, Debug)]
 struct Bridge {
     id: u64,
     name: String,
-    forward_delay: u32,
-    hello_time: u32,
-    max_age: u32,
-    ageing_time: u32,
-    stp_state: u32,
-    priority: u16,
+    /// `br->dev->flags & IFF_UP`.
+    up: bool,
+    /// `BR_KERNEL_STP`, else `BR_NO_STP`.
+    stp: bool,
+    /// The priority and the address of the bridge.
+    bridge_id: stp::BridgeId,
+    /// The root bridge, what the way there costs, and the number of the port
+    /// that leads there: 0 on the root bridge.
+    designated_root: stp::BridgeId,
+    root_path_cost: u32,
+    root_port: u16,
+    /// The times the root bridge gave, and the ones set here
+    /// (`br->bridge_max_age` and so on), which count when it is the root.
+    times: stp::Times,
+    own_times: stp::Times,
+    /// Likewise; the first is shorter while the topology changes.
+    ageing_time: u64,
+    own_ageing_time: u64,
+    topology_change: bool,
+    topology_change_detected: bool,
+    /// The timers of [`stp`]: when they expire.
+    hello_timer: Option<u64>,
+    tcn_timer: Option<u64>,
+    topology_change_timer: Option<u64>,
+    /// Whether a port forwards, which is the carrier the device is to have.
+    carrier: bool,
     group_fwd_mask: u16,
     mcast_snooping: u8,
     mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    /// STP root bridge ID (priority||MAC) and root port ifindex.
-    root_id: [u8; 8],
-    root_port: u32,
-    root_path_cost: u32,
-    topology_change: bool,
     ports: Vec<Port>,
     /// `br->fdb_hash_tbl`: MAC to port ifindex. Shared with the per-frame
     /// copies of this structure.
@@ -163,6 +208,54 @@ struct Bridge {
     fdb_max_learned: u32,
     /// `br->mdb_hash_tbl`, shared likewise.
     mdb: Arc<Mdb>,
+}
+
+impl Bridge {
+    /// `br_dev_setup`. The identifier has the address `mac`: zero until the
+    /// first port joins, whatever the device has, unless one was given.
+    fn new(id: u64, name: &str, mac: [u8; 6]) -> Self {
+        let mut bridge_id = [0u8; 8];
+        bridge_id[..2].copy_from_slice(&DEFAULT_PRIORITY.to_be_bytes());
+        bridge_id[2..].copy_from_slice(&mac);
+        Self {
+            id,
+            name: String::from(name),
+            up: false,
+            stp: false,
+            bridge_id,
+            designated_root: bridge_id,
+            root_path_cost: 0,
+            root_port: 0,
+            times: DEFAULT_TIMES,
+            own_times: DEFAULT_TIMES,
+            ageing_time: DEFAULT_AGEING_TIME,
+            own_ageing_time: DEFAULT_AGEING_TIME,
+            topology_change: false,
+            topology_change_detected: false,
+            hello_timer: None,
+            tcn_timer: None,
+            topology_change_timer: None,
+            carrier: false,
+            group_fwd_mask: 0,
+            mcast_snooping: 1,
+            mcast_querier: 0,
+            vlan_filtering: 0,
+            vlan_default_pvid: 1,
+            ports: Vec::new(),
+            fdb: Arc::new(Fdb::new()),
+            fdb_max_learned: 0,
+            mdb: Arc::new(Mdb::new()),
+        }
+    }
+
+    /// `hold_time`: how long a learned address stays.
+    fn hold_time(&self) -> u64 {
+        if self.topology_change {
+            self.times.forward_delay
+        } else {
+            self.ageing_time
+        }
+    }
 }
 
 /// The ports a report for a group came from, with the time of the last one
@@ -190,6 +283,15 @@ impl Mdb {
             .map(|ports| ports.iter().map(|(port, _)| *port).collect())
     }
 
+    /// `br_multicast_ngroups_get`: how many groups a port is a member of.
+    fn joined(&self, port: u32) -> usize {
+        let groups = self.groups.lock();
+        groups
+            .values()
+            .filter(|ports| ports.iter().any(|(p, _)| *p == port))
+            .count()
+    }
+
     /// `br_multicast_add_group`: `false` when the group is new and the table
     /// is full.
     fn join(&self, group: [u8; 6], port: u32, now_ms: u64) -> bool {
@@ -214,6 +316,14 @@ impl Mdb {
         }
     }
 
+    /// `br_multicast_disable_port`: the port is a member of no group any more.
+    fn leave_all(&self, port: u32) {
+        self.groups.lock().retain(|_, ports| {
+            ports.retain(|(p, _)| *p != port);
+            !ports.is_empty()
+        });
+    }
+
     /// `br_multicast_port_group_expired`: memberships that no report renewed
     /// leave, and so does a group without members.
     fn age(&self, now_ms: u64) {
@@ -235,6 +345,19 @@ fn active() -> bool {
 /// `netif_is_bridge_master`.
 pub fn is_bridge_master(name: &str) -> bool {
     active() && BRIDGES.lock().iter().any(|b| b.name == name)
+}
+
+/// Whether IPv4 address `ip` of namespace `net_ns_id` belongs to a bridge
+/// (`ip_dev_find` and `netif_is_any_bridge_master`).
+pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
+    if !active() {
+        return false;
+    }
+    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    names.iter().any(|name| {
+        let mut addrs = iface::get_addrs(name).into_iter();
+        addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
+    })
 }
 
 /// The bridge a port belongs to, if any.
@@ -311,14 +434,7 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
             IFLA_BR_HELLO_TIME => data.hello_time = Some(u32v(value)?),
             IFLA_BR_MAX_AGE => data.max_age = Some(u32v(value)?),
             IFLA_BR_AGEING_TIME => data.ageing_time = Some(u32v(value)?),
-            IFLA_BR_STP_STATE => {
-                let v = u32v(value)?;
-                if v > 1 {
-                    link_ops::set_extack("bridge: invalid stp_state");
-                    return Err(EINVAL);
-                }
-                data.stp_state = Some(v);
-            }
+            IFLA_BR_STP_STATE => data.stp_state = Some(u32v(value)?),
             IFLA_BR_PRIORITY => data.priority = Some(u16v(value)?),
             IFLA_BR_GROUP_FWD_MASK => data.group_fwd_mask = Some(u16v(value)?),
             IFLA_BR_MCAST_SNOOPING => data.mcast_snooping = Some(u8v(value)?),
@@ -341,26 +457,38 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
     Ok(data)
 }
 
-fn apply_data(bridge: &mut Bridge, data: &BridgeData) {
+/// `br_changelink`, in its order: what stands before a refused value is set.
+fn change(stp: &mut stp::Stp<'_>, data: &BridgeData) -> Result<(), i32> {
     if let Some(v) = data.forward_delay {
-        bridge.forward_delay = v;
+        stp.set_forward_delay(v)?;
     }
     if let Some(v) = data.hello_time {
-        bridge.hello_time = v;
+        stp.set_hello_time(v)?;
     }
     if let Some(v) = data.max_age {
-        bridge.max_age = v;
+        stp.set_max_age(v)?;
     }
     if let Some(v) = data.ageing_time {
-        bridge.ageing_time = v;
+        stp.set_ageing_time(v);
     }
     if let Some(v) = data.stp_state {
-        bridge.stp_state = v;
+        stp.set_enabled(v != 0);
     }
     if let Some(v) = data.priority {
-        bridge.priority = v;
+        stp.set_bridge_priority(v);
+    }
+    let bridge = &mut *stp.br;
+    if let Some(v) = data.vlan_filtering {
+        bridge.vlan_filtering = v;
+    }
+    if let Some(v) = data.vlan_default_pvid {
+        bridge.vlan_default_pvid = v;
     }
     if let Some(v) = data.group_fwd_mask {
+        // `BR_GROUPFWD_RESTRICTED`: BPDUs, pause frames and LACPDUs.
+        if v & 0x7 != 0 {
+            return Err(EINVAL);
+        }
         bridge.group_fwd_mask = v;
     }
     if let Some(v) = data.mcast_snooping {
@@ -369,15 +497,10 @@ fn apply_data(bridge: &mut Bridge, data: &BridgeData) {
     if let Some(v) = data.mcast_querier {
         bridge.mcast_querier = v;
     }
-    if let Some(v) = data.vlan_filtering {
-        bridge.vlan_filtering = v;
-    }
-    if let Some(v) = data.vlan_default_pvid {
-        bridge.vlan_default_pvid = v;
-    }
     if let Some(v) = data.fdb_max_learned {
         bridge.fdb_max_learned = v;
     }
+    Ok(())
 }
 
 fn bridge_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
@@ -398,7 +521,8 @@ fn bridge_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
 }
 
 fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
-    let data = data.map(parse_data).transpose()?.unwrap_or_default();
+    port::ensure_notifier();
+    let parsed = data.map(parse_data).transpose()?.is_some();
     let pattern = req.ifname.unwrap_or("bridge%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
@@ -422,56 +546,45 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
     // Carrier off until a port is usable (`br_dev_open` +
     // `br_port_carrier_check` in spirit).
     iface::set_link_metadata(&name, false, None, None);
-    let mut bridge = Bridge {
-        id,
-        name: name.clone(),
-        forward_delay: DEFAULT_FORWARD_DELAY,
-        hello_time: DEFAULT_HELLO_TIME,
-        max_age: DEFAULT_MAX_AGE,
-        ageing_time: DEFAULT_AGEING_TIME,
-        stp_state: 0,
-        priority: DEFAULT_PRIORITY,
-        group_fwd_mask: 0,
-        mcast_snooping: 1,
-        mcast_querier: 0,
-        vlan_filtering: 0,
-        vlan_default_pvid: 1,
-        root_id: [0; 8],
-        root_port: 0,
-        root_path_cost: 0,
-        topology_change: false,
-        ports: Vec::new(),
-        fdb: Arc::new(Fdb::new()),
-        fdb_max_learned: 0,
-        mdb: Arc::new(Mdb::new()),
-    };
-    apply_data(&mut bridge, &data);
+    // `eth_hw_addr_random`, or `rtnl_create_link` with an IFLA_ADDRESS.
+    let _ = iface::with_features(&name, |e| {
+        e.addr_assign_type = if req.address.is_some() {
+            NET_ADDR_SET
+        } else {
+            NET_ADDR_RANDOM
+        };
+    });
     {
         let mut g = BRIDGES.lock();
-        g.push(bridge);
+        // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
+        g.push(Bridge::new(id, &name, req.address.unwrap_or_default()));
         NR_BRIDGES.store(g.len(), Ordering::Release);
+    }
+    sysfs::sync(&name);
+    if parsed {
+        if let Err(e) = bridge_changelink(&name, data) {
+            let _ = bridge_dellink(&name);
+            return Err(e);
+        }
     }
     Ok(name)
 }
 
 fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let fdb = {
-        let mut g = BRIDGES.lock();
-        let bridge = g.iter_mut().find(|b| b.name == name).ok_or(ENODEV)?;
-        apply_data(bridge, &data);
-        bridge.fdb.clone()
-    };
+    let _rtnl = rtnl_lock();
+    stp::with(|b| b.name == name, |stp| change(stp, &data)).ok_or(ENODEV)??;
     if data.fdb_flush {
-        fdb.retain(|e| e.is_static);
+        fdb_of(name).ok_or(ENODEV)?.retain(|e| e.is_static);
     }
     Ok(())
 }
 
+/// `br_dev_delete`: the ports leave, and the bridge keeps its address.
 fn bridge_dellink(name: &str) -> Result<(), i32> {
     let bridge = bridge_by_name(name).ok_or(ENODEV)?;
     for port in &bridge.ports {
-        let _ = remove_port(name, &port.name);
+        let _ = del_nbp(name, &port.name, true);
     }
     {
         let mut g = BRIDGES.lock();
@@ -497,26 +610,31 @@ fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 /// `br_fill_info`.
 fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
     let bridge = bridge_by_name(name)?;
-    let dev = iface::lookup(name)?;
+    let now = stp::now_ms();
     let mut out = Vec::new();
+    for (kind, timer) in [
+        (IFLA_BR_HELLO_TIMER, bridge.hello_timer),
+        (IFLA_BR_TCN_TIMER, bridge.tcn_timer),
+        (IFLA_BR_TOPOLOGY_CHANGE_TIMER, bridge.topology_change_timer),
+    ] {
+        put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
+    }
+    // `jiffies_to_clock_t`: USER_HZ is 100.
+    for (kind, ms) in [
+        (IFLA_BR_FORWARD_DELAY, bridge.times.forward_delay),
+        (IFLA_BR_HELLO_TIME, bridge.times.hello_time),
+        (IFLA_BR_MAX_AGE, bridge.times.max_age),
+        (IFLA_BR_AGEING_TIME, bridge.ageing_time),
+    ] {
+        put_attr(&mut out, kind, &((ms / 10) as u32).to_ne_bytes());
+    }
     put_attr(
         &mut out,
-        IFLA_BR_FORWARD_DELAY,
-        &bridge.forward_delay.to_ne_bytes(),
+        IFLA_BR_STP_STATE,
+        &u32::from(bridge.stp).to_ne_bytes(),
     );
-    put_attr(
-        &mut out,
-        IFLA_BR_HELLO_TIME,
-        &bridge.hello_time.to_ne_bytes(),
-    );
-    put_attr(&mut out, IFLA_BR_MAX_AGE, &bridge.max_age.to_ne_bytes());
-    put_attr(
-        &mut out,
-        IFLA_BR_AGEING_TIME,
-        &bridge.ageing_time.to_ne_bytes(),
-    );
-    put_attr(&mut out, IFLA_BR_STP_STATE, &bridge.stp_state.to_ne_bytes());
-    put_attr(&mut out, IFLA_BR_PRIORITY, &bridge.priority.to_ne_bytes());
+    let priority = u16::from_be_bytes([bridge.bridge_id[0], bridge.bridge_id[1]]);
+    put_attr(&mut out, IFLA_BR_PRIORITY, &priority.to_ne_bytes());
     put_attr(&mut out, IFLA_BR_VLAN_FILTERING, &[bridge.vlan_filtering]);
     put_attr(
         &mut out,
@@ -529,29 +647,24 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         IFLA_BR_GROUP_FWD_MASK,
         &bridge.group_fwd_mask.to_ne_bytes(),
     );
-    // Bridge ID: priority || MAC (`br->bridge_id`).
-    let mut bridge_id = [0u8; 8];
-    bridge_id[..2].copy_from_slice(&bridge.priority.to_be_bytes());
-    bridge_id[2..].copy_from_slice(&dev.mac);
-    let root_id = if bridge.root_id == [0; 8] {
-        bridge_id
-    } else {
-        bridge.root_id
-    };
-    put_attr(&mut out, IFLA_BR_ROOT_ID, &root_id);
-    put_attr(&mut out, IFLA_BR_BRIDGE_ID, &bridge_id);
-    put_attr(
-        &mut out,
-        IFLA_BR_ROOT_PORT,
-        &(bridge.root_port as u16).to_ne_bytes(),
-    );
+    put_attr(&mut out, IFLA_BR_ROOT_ID, &bridge.designated_root);
+    put_attr(&mut out, IFLA_BR_BRIDGE_ID, &bridge.bridge_id);
+    put_attr(&mut out, IFLA_BR_ROOT_PORT, &bridge.root_port.to_ne_bytes());
     put_attr(
         &mut out,
         IFLA_BR_ROOT_PATH_COST,
         &bridge.root_path_cost.to_ne_bytes(),
     );
-    put_attr(&mut out, IFLA_BR_TOPOLOGY_CHANGE, &[0]);
-    put_attr(&mut out, IFLA_BR_TOPOLOGY_CHANGE_DETECTED, &[0]);
+    put_attr(
+        &mut out,
+        IFLA_BR_TOPOLOGY_CHANGE,
+        &[u8::from(bridge.topology_change)],
+    );
+    put_attr(
+        &mut out,
+        IFLA_BR_TOPOLOGY_CHANGE_DETECTED,
+        &[u8::from(bridge.topology_change_detected)],
+    );
     put_attr(&mut out, IFLA_BR_GROUP_ADDR, &[0x01, 0x80, 0xc2, 0, 0, 0]);
     put_attr(&mut out, IFLA_BR_MCAST_ROUTER, &[1]);
     put_attr(&mut out, IFLA_BR_MCAST_SNOOPING, &[bridge.mcast_snooping]);
@@ -584,21 +697,94 @@ pub static BRIDGE_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     get_iflink: |_| None,
 };
 
+/// The ports' side of `br_link_ops`.
+pub static BRIDGE_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
+    kind: "bridge",
+    slave_changelink: port::slave_changelink,
+    fill_slave_info: port::fill_slave_info,
+    admin_info: &[],
+    fill_linkxstats: |_, _| None,
+};
+
 fn port_usable(dev: &NetIfaceSnapshot) -> bool {
     dev.link_up && (!dev.carrier_known || dev.carrier)
 }
 
-fn refresh_carrier(bridge_name: &str) {
-    let Some(bridge) = bridge_by_name(bridge_name) else {
+/// `br_stp_recalculate_bridge_id` and the NETDEV_CHANGEADDR its callers send:
+/// a bridge that was given no address has the lowest one of its ports.
+fn recalculate_address(name: &str) {
+    if iface::lookup(name).is_none_or(|dev| dev.addr_assign_type == NET_ADDR_SET) {
+        return;
+    }
+    let address = |ifindex| iface::lookup_ifindex(ifindex).map(|port| port.mac);
+    let changed = stp::with(|b| b.name == name, |stp| stp.recalculate_bridge_id(address));
+    let Some(mac) = changed.flatten() else {
         return;
     };
-    let carrier = bridge
-        .ports
-        .iter()
-        .filter_map(|p| iface::lookup_ifindex(p.ifindex))
-        .any(|d| port_usable(&d));
-    if iface::lookup(bridge_name).is_some_and(|d| d.carrier != carrier) {
-        iface::set_link_metadata(bridge_name, carrier, None, None);
+    adopt_address(name, mac);
+}
+
+/// Give bridge `name` the address `mac` its identifier has by now. An address
+/// that was set meanwhile stays, and goes back into the identifier: `ip link
+/// set <bridge> address` does not hold rtnl.
+fn adopt_address(name: &str, mac: [u8; 6]) {
+    let set = iface::with_features(name, |e| {
+        if e.addr_assign_type == NET_ADDR_SET {
+            return Some(e.mac);
+        }
+        e.mac = mac;
+        None
+    });
+    match set {
+        Ok(None) => {}
+        Ok(Some(own)) => {
+            stp::with(
+                |b| b.name == name,
+                |stp| {
+                    if stp.br.bridge_id[2..] != own {
+                        stp.change_bridge_id(own);
+                    }
+                },
+            );
+            return;
+        }
+        Err(_) => return,
+    }
+    let Some(dev) = iface::lookup(name) else {
+        return;
+    };
+    nn::call_netdevice_notifiers(nn::NETDEV_CHANGEADDR, &dev);
+    crate::netlink_route::rtnetlink_event(nn::NETDEV_CHANGEADDR, &dev);
+}
+
+/// The references on a device's receive mode that a bridge port holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct RxRefs {
+    allmulti: bool,
+    promisc: bool,
+}
+
+impl RxRefs {
+    /// `dev_set_allmulti` and `br_port_set_promisc`: the bridge needs the
+    /// frames for all stations behind its other ports. A driver that cannot do
+    /// it does not stop Linux, so it does not stop the port here either.
+    fn take(port: &NetIfaceSnapshot) -> Self {
+        let (ns, ifindex) = (port.net_ns_id, port.ifindex);
+        Self {
+            allmulti: iface::dev_rx_mode_ref(ns, ifindex, true, 1).is_ok(),
+            promisc: iface::dev_rx_mode_ref(ns, ifindex, false, 1).is_ok(),
+        }
+    }
+
+    /// `nbp_delete_promisc`.
+    fn give_back(self, port: &NetIfaceSnapshot) {
+        let (ns, ifindex) = (port.net_ns_id, port.ifindex);
+        if self.allmulti {
+            let _ = iface::dev_rx_mode_ref(ns, ifindex, true, -1);
+        }
+        if self.promisc {
+            let _ = iface::dev_rx_mode_ref(ns, ifindex, false, -1);
+        }
     }
 }
 
@@ -610,13 +796,13 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         return Err(EOPNOTSUPP);
     }
     let port = iface::lookup(port_name).ok_or(ENODEV)?;
-    if port.ifindex == bridge_dev.ifindex || is_bridge_master(port_name) {
-        link_ops::set_extack("bridge: cannot enslave a bridge to a bridge");
+    // "Don't allow bridging non-ethernet like devices."
+    if port.hatype() != crate::raw_sock::ARPHRD_ETHER || !valid_ether_addr(&port.mac) {
         return Err(EINVAL);
     }
-    if port.hatype() != crate::raw_sock::ARPHRD_ETHER {
-        link_ops::set_extack("bridge: port is not an Ethernet device");
-        return Err(EOPNOTSUPP);
+    if is_bridge_master(port_name) {
+        link_ops::set_extack("Can not enslave a bridge to a bridge");
+        return Err(ELOOP);
     }
     if port.net_ns_id != bridge_dev.net_ns_id {
         return Err(EINVAL);
@@ -632,54 +818,112 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         iface::netdev_rx_handler_unregister(port_name);
         return Err(e);
     }
-    {
-        let mut g = BRIDGES.lock();
-        let Some(bridge) = g.iter_mut().find(|b| b.name == bridge_name) else {
-            iface::netdev_rx_handler_unregister(port_name);
-            return Err(ENODEV);
-        };
-        bridge.ports.push(Port {
-            ifindex: port.ifindex,
-            name: String::from(port_name),
-            state: BR_STATE_FORWARDING,
-            hairpin: false,
-            isolated: false,
-            pvid: bridge.vlan_default_pvid,
-            path_cost: 100,
-            priority: 0x80,
-        });
+    let rx = RxRefs::take(&port);
+    let leave = || {
+        iface::netdev_rx_handler_unregister(port_name);
+        crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+        rx.give_back(&port);
+    };
+    // "Ask for permission to use this MAC address now, even if we don't end up
+    // choosing it below."
+    if bridge_dev.addr_assign_type != NET_ADDR_SET {
+        if let Err(e) = iface::netif_pre_changeaddr(&bridge_dev, port.mac) {
+            leave();
+            return Err(e);
+        }
     }
-    refresh_carrier(bridge_name);
+    let joined = stp::with(
+        |b| b.name == bridge_name,
+        |stp| {
+            Port::new(stp.br, &port).map(|mut new| {
+                new.rx = rx;
+                stp.add_port(new);
+            })
+        },
+    )
+    .unwrap_or(Err(ENODEV));
+    if let Err(e) = joined {
+        leave();
+        return Err(e);
+    }
+    sysfs::sync(port_name);
+    recalculate_address(bridge_name);
+    port::carrier_check(port.ifindex);
+    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port.ifindex);
     Ok(())
 }
 
 /// `br_del_if`: release `port_name` from bridge `bridge_name`.
 pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
-    let (fdb, gone) = {
-        let mut g = BRIDGES.lock();
-        let bridge = g.iter_mut().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
-        let at = bridge
-            .ports
-            .iter()
-            .position(|p| p.name == port_name)
-            .ok_or(EINVAL)?;
-        let port = bridge.ports.remove(at);
-        (bridge.fdb.clone(), port.ifindex)
-    };
-    // `br_fdb_delete_by_port`.
-    fdb.retain(|e| e.dst != gone);
-    iface::netdev_rx_handler_unregister(port_name);
-    if let (Some(port), Some(bridge_dev)) = (iface::lookup(port_name), iface::lookup(bridge_name)) {
-        crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+    del_nbp(bridge_name, port_name, true)?;
+    recalculate_address(bridge_name);
+    Ok(())
+}
+
+/// `br_device_event` NETDEV_UNREGISTER for device `name`, which goes away but
+/// is still registered. Not part of [`iface::unregister`], which is on the
+/// kernel's deepest call path.
+#[inline(never)]
+pub(crate) fn port_unregister(name: &str) {
+    if let Some(bridge) = bridge_of_port(name) {
+        if del_nbp(&bridge, name, false).is_ok() {
+            recalculate_address(&bridge);
+        }
     }
-    refresh_carrier(bridge_name);
+}
+
+/// `del_nbp`. A device that does not `stay` keeps its receive mode, which goes
+/// with it: its driver may have let go of the hardware already.
+fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
+    let ifindex = {
+        let g = BRIDGES.lock();
+        let bridge = g.iter().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
+        let port = bridge.ports.iter().find(|p| p.name == port_name);
+        port.ok_or(EINVAL)?.ifindex
+    };
+    let disable = |stp: &mut stp::Stp<'_>| {
+        if let Some(at) = stp.port_of(ifindex) {
+            stp.disable_port(at);
+        }
+    };
+    stp::with(|b| b.name == bridge_name, disable);
+    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_DELLINK, ifindex);
+    let gone = stp::with(
+        |b| b.name == bridge_name,
+        |stp| {
+            disable(stp);
+            let rx = stp.port_of(ifindex).map(|at| stp.br.ports.remove(at).rx);
+            (stp.br.fdb.clone(), rx.unwrap_or_default())
+        },
+    );
+    let (fdb, rx) = gone.ok_or(ENODEV)?;
+    fdb.retain(|e| e.dst != ifindex);
+    sysfs::sync(port_name);
+    iface::netdev_rx_handler_unregister(port_name);
+    if let Some(port) = iface::lookup_ifindex(ifindex) {
+        // Files closed for a task that is no more take a tap device away where
+        // nothing can yield to the holder of rtnl. Without the lock the link
+        // is left to `netdev_unregistered`.
+        let rtnl = if stay {
+            Some(rtnl_lock())
+        } else {
+            wait_for(100, rtnl_trylock)
+        };
+        if let Some(bridge_dev) = iface::lookup(bridge_name).filter(|_| rtnl.is_some()) {
+            crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
+        }
+        drop(rtnl);
+        if stay {
+            rx.give_back(&port);
+        }
+    }
     Ok(())
 }
 
 /// `br_fdb_update`: `mac` was seen on `port_ifindex`. A bridge with an
 /// ageing time of 0 learns nothing and floods.
 fn learn(bridge: &Bridge, mac: [u8; 6], port_ifindex: u32) {
-    if mac[0] & 1 != 0 || bridge.ageing_time == 0 {
+    if mac[0] & 1 != 0 || bridge.hold_time() == 0 {
         return;
     }
     let limits = FdbLimits {
@@ -689,6 +933,14 @@ fn learn(bridge: &Bridge, mac: [u8; 6], port_ifindex: u32) {
     bridge
         .fdb
         .learn(mac, port_ifindex, l2_fdb::now_ms(), limits);
+}
+
+/// `should_deliver`: whether a frame from port `ingress` (0 for the bridge
+/// device), an isolated one with `isolated`, may leave through `port`.
+fn should_deliver(port: &Port, ingress: u32, isolated: bool) -> bool {
+    (port.ifindex != ingress || port.has(port::BR_HAIRPIN_MODE))
+        && port.state == BR_STATE_FORWARDING
+        && !(isolated && port.has(port::BR_ISOLATED))
 }
 
 /// Forward `frame` within `bridge`: to the FDB port for the
@@ -709,18 +961,20 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
     } else {
         None
     };
-    let ingress_port = bridge.ports.iter().find(|p| p.ifindex == ingress);
-    let ingress_isolated = ingress_port.is_some_and(|p| p.isolated);
+    let isolated = bridge
+        .ports
+        .iter()
+        .any(|p| p.ifindex == ingress && p.has(port::BR_ISOLATED));
     match known {
-        Some(ifindex) if ifindex != ingress || ingress_port.is_some_and(|p| p.hairpin) => {
-            if let Some(dev) = iface::lookup_ifindex(ifindex) {
-                if port_usable(&dev) {
+        Some(ifindex) => {
+            let to = bridge.ports.iter().find(|p| p.ifindex == ifindex);
+            if to.is_some_and(|p| should_deliver(p, ingress, isolated)) {
+                if let Some(dev) = iface::lookup_ifindex(ifindex).filter(port_usable) {
                     let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
                 }
             }
             false
         }
-        Some(_) => false, // destination is on the ingress port
         None => {
             // Multicast snooping: known group -> members only.
             let members: Option<Vec<u32>> = if bridge.mcast_snooping != 0 && dst[0] & 1 != 0 {
@@ -728,14 +982,17 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
             } else {
                 None
             };
+            // `br_flood_port`: "Do not flood unicast traffic to ports that
+            // turn it off, nor other traffic if flood off, except for
+            // traffic we originate".
+            let flag = match dst {
+                [0xff, 0xff, 0xff, 0xff, 0xff, 0xff] => port::BR_BCAST_FLOOD,
+                _ if dst[0] & 1 != 0 => port::BR_MCAST_FLOOD,
+                _ => port::BR_FLOOD,
+            };
+            let always = members.is_some() || (ingress == 0 && flag != port::BR_FLOOD);
             for port in &bridge.ports {
-                if port.ifindex == ingress && !port.hairpin {
-                    continue;
-                }
-                if port.state == BR_STATE_BLOCKING || port.state == BR_STATE_DISABLED {
-                    continue;
-                }
-                if ingress_isolated && port.isolated {
+                if !(always || port.has(flag)) || !should_deliver(port, ingress, isolated) {
                     continue;
                 }
                 if let Some(members) = &members {
@@ -755,6 +1012,14 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
             true
         }
     }
+}
+
+/// `is_link_local_ether_addr`: the last byte of a destination among the
+/// reserved addresses of IEEE 802.1D (table 7-10), 01-80-C2-00-00-0X.
+fn link_local(frame: &[u8]) -> Option<u8> {
+    const PREFIX: [u8; 5] = [0x01, 0x80, 0xc2, 0, 0];
+    let last = frame.strip_prefix(&PREFIX)?.first()?;
+    (last & 0xf0 == 0).then_some(*last)
 }
 
 /// `br_handle_frame`: a frame a port received.
@@ -789,13 +1054,33 @@ fn br_handle_frame(
         None => frame,
     };
     if frame.len() >= crate::pkt::ETH_HDR_LEN {
-        let dst: [u8; 6] = frame[..6].try_into().unwrap();
-        // STP BPDU to the bridge group address.
-        if dst == [0x01, 0x80, 0xc2, 0x00, 0x00, 0x00] {
-            if bridge.stp_state != 0 {
-                handle_bpdu(&bridge_name, port.ifindex, frame);
-            }
+        if !valid_ether_addr(&frame[6..12]) {
             return Consumed;
+        }
+        if let Some(address) = link_local(frame) {
+            let forwards = match address {
+                // "If STP is turned off, then must forward to keep loop
+                // detection."
+                0x00 => !bridge.stp,
+                // IEEE MAC (Pause).
+                0x01 => return Consumed,
+                _ => bridge.group_fwd_mask & (1 << address) != 0,
+            };
+            if !forwards {
+                // `br_handle_local_finish`: the port's own stack gets it.
+                let own = bridge.ports.iter().find(|p| p.ifindex == port.ifindex);
+                if own.is_some_and(|p| {
+                    p.has(port::BR_LEARNING)
+                        && matches!(p.state, BR_STATE_LEARNING | BR_STATE_FORWARDING)
+                }) {
+                    let src: [u8; 6] = frame[6..12].try_into().unwrap();
+                    learn(&bridge, src, port.ifindex);
+                }
+                if address == 0x00 {
+                    port::receive_bpdu(&bridge_name, port.ifindex, frame);
+                }
+                return Pass(None);
+            }
         }
         // VLAN filtering: tagged frame VID must match the port
         // PVID or the bridge default PVID.
@@ -810,24 +1095,29 @@ fn br_handle_frame(
                 return Consumed;
             }
         }
-        // STP blocking ports do not learn or forward data.
-        if bridge.stp_state != 0
-            && bridge
-                .ports
-                .iter()
-                .any(|p| p.ifindex == port.ifindex && p.state == BR_STATE_BLOCKING)
-        {
+        // A port learns in the learning state and forwards in the
+        // forwarding one; others take no data.
+        let own = bridge.ports.iter().find(|p| p.ifindex == port.ifindex);
+        let (state, learning) = own.map_or((BR_STATE_DISABLED, false), |p| {
+            (p.state, p.has(port::BR_LEARNING))
+        });
+        if !matches!(state, BR_STATE_LEARNING | BR_STATE_FORWARDING) {
             return Consumed;
         }
         let src: [u8; 6] = frame[6..12].try_into().unwrap();
         // The tables are shared with `bridge`: a just-learned destination
         // forwards.
-        learn(&bridge, src, port.ifindex);
+        if learning {
+            learn(&bridge, src, port.ifindex);
+        }
         snoop_igmp(
             &bridge,
             port.ifindex,
             untagged.as_deref().unwrap_or(&frame[..]),
         );
+        if state == BR_STATE_LEARNING {
+            return Consumed;
+        }
     }
     let local = forward(&bridge, frame, port.ifindex, crate::TxMeta::plain());
     if local && dev.link_up {
@@ -871,11 +1161,18 @@ fn bridge_open_stop(name: &str, up: bool) -> Result<(), i32> {
     if !is_bridge_master(name) {
         return Ok(());
     }
-    if up {
-        refresh_carrier(name);
-    } else {
-        iface::set_link_metadata(name, false, None, None);
-    }
+    stp::with(
+        |b| b.name == name,
+        |stp| {
+            if up {
+                stp.enable_bridge(|port| {
+                    iface::lookup_ifindex(port).is_some_and(|dev| port_usable(&dev))
+                });
+            } else {
+                stp.disable_bridge();
+            }
+        },
+    );
     Ok(())
 }
 
@@ -885,87 +1182,6 @@ pub fn __reset_for_test() {
     let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
     for name in names {
         let _ = bridge_dellink(&name);
-    }
-}
-
-/// BPDU handling (`br_stp_rcv`): parse root ID / path cost from a
-/// configuration BPDU; a superior root elects this port as root
-/// port and blocks other ports that hear a superior BPDU.
-fn handle_bpdu(bridge_name: &str, port_ifindex: u32, frame: &[u8]) {
-    // LLC header (3) + STP: protocol 2, version 1, type 1, flags 1,
-    // root id 8, root path cost 4, bridge id 8, port id 2, ...
-    if frame.len() < 14 + 3 + 35 {
-        return;
-    }
-    let bpdu = &frame[14 + 3..];
-    if bpdu[0..2] != [0, 0] {
-        return;
-    }
-    let mut root_id = [0u8; 8];
-    root_id.copy_from_slice(&bpdu[5..13]);
-    let root_cost = u32::from_be_bytes(bpdu[13..17].try_into().unwrap());
-    let mut g = BRIDGES.lock();
-    let Some(bridge) = g.iter_mut().find(|b| b.name == bridge_name) else {
-        return;
-    };
-    let own_id = {
-        let dev_mac = iface::lookup(bridge_name).map_or([0; 6], |d| d.mac);
-        let mut id = [0u8; 8];
-        id[..2].copy_from_slice(&bridge.priority.to_be_bytes());
-        id[2..].copy_from_slice(&dev_mac);
-        id
-    };
-    // Root-port election (`br_stp_become_root_bridge` /
-    // designated-port comparison): the candidate cost is the
-    // advertised root path cost plus this port's own path cost;
-    // ties on root ID and cost break on the lower port priority,
-    // then the lower ifindex.
-    let (port_cost, port_priority) = bridge
-        .ports
-        .iter()
-        .find(|p| p.ifindex == port_ifindex)
-        .map_or((100, 0x80), |p| (p.path_cost, p.priority));
-    let candidate_cost = root_cost.saturating_add(port_cost);
-    let current_root_priority = bridge
-        .ports
-        .iter()
-        .find(|p| p.ifindex == bridge.root_port)
-        .map_or(0xff, |p| p.priority);
-    let better_path = bridge.root_id == [0; 8]
-        || root_id < bridge.root_id
-        || (root_id == bridge.root_id
-            && (candidate_cost < bridge.root_path_cost
-                || (candidate_cost == bridge.root_path_cost
-                    && (port_priority < current_root_priority
-                        || (port_priority == current_root_priority
-                            && port_ifindex < bridge.root_port)))));
-    if root_id < own_id && better_path {
-        bridge.root_id = root_id;
-        bridge.root_port = port_ifindex;
-        bridge.root_path_cost = candidate_cost;
-        bridge.topology_change = true;
-        for port in bridge.ports.iter_mut() {
-            port.state = if port.ifindex == port_ifindex {
-                BR_STATE_FORWARDING
-            } else if port.state == BR_STATE_FORWARDING {
-                // Non-root ports that also hear the superior root
-                // block in handle_bpdu via the branch below; keep
-                // forwarding until then (designated-port election
-                // simplified to first-heard).
-                BR_STATE_FORWARDING
-            } else {
-                port.state
-            };
-        }
-    } else if bridge.root_id != [0; 8]
-        && root_id == bridge.root_id
-        && port_ifindex != bridge.root_port
-    {
-        // Superior/equal root heard on a non-root port: block it
-        // to break the loop.
-        if let Some(port) = bridge.ports.iter_mut().find(|p| p.ifindex == port_ifindex) {
-            port.state = BR_STATE_BLOCKING;
-        }
     }
 }
 
@@ -1046,37 +1262,6 @@ pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], u32, bool)> {
         .collect()
 }
 
-/// Port attributes (`IFLA_BRPORT_*`): state/hairpin/isolated/pvid.
-pub fn set_port_attrs(
-    bridge_name: &str,
-    port_name: &str,
-    state: Option<u8>,
-    hairpin: Option<bool>,
-    isolated: Option<bool>,
-    pvid: Option<u16>,
-) -> Result<(), i32> {
-    let mut g = BRIDGES.lock();
-    let bridge = g.iter_mut().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
-    let port = bridge
-        .ports
-        .iter_mut()
-        .find(|p| p.name == port_name)
-        .ok_or(ENODEV)?;
-    if let Some(v) = state {
-        port.state = v;
-    }
-    if let Some(v) = hairpin {
-        port.hairpin = v;
-    }
-    if let Some(v) = isolated {
-        port.isolated = v;
-    }
-    if let Some(v) = pvid {
-        port.pvid = v;
-    }
-    Ok(())
-}
-
 /// `br_fdb_cleanup` and the group timers of every bridge
 /// ([`crate::l2_fdb`]'s periodic work).
 pub(crate) fn age_tables(now_ms: u64) {
@@ -1086,62 +1271,12 @@ pub(crate) fn age_tables(now_ms: u64) {
     let tables: Vec<_> = BRIDGES
         .lock()
         .iter()
-        .map(|b| (b.fdb.clone(), b.mdb.clone(), u64::from(b.ageing_time) * 10))
+        .map(|b| (b.fdb.clone(), b.mdb.clone(), b.hold_time()))
         .collect();
     for (fdb, mdb, ageing_ms) in tables {
         // `has_expired` with an ageing time of 0 is always true.
         fdb.age(now_ms, ageing_ms.max(1));
         mdb.age(now_ms);
-    }
-}
-
-/// Periodic bridge work: table ageing + STP hello BPDU emission.
-pub fn bridge_tick(now_ms: u64) {
-    age_tables(now_ms);
-    let mut hellos: Vec<(String, Vec<u8>)> = Vec::new();
-    {
-        let g = BRIDGES.lock();
-        for bridge in g.iter() {
-            if bridge.stp_state != 0 {
-                // Hello BPDU out every forwarding port.
-                let dev_mac = iface::lookup(&bridge.name).map_or([0; 6], |d| d.mac);
-                for port in &bridge.ports {
-                    if port.state != BR_STATE_FORWARDING {
-                        continue;
-                    }
-                    let mut frame = alloc::vec![0u8; 14 + 3 + 35];
-                    frame[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 0]);
-                    frame[6..12].copy_from_slice(&dev_mac);
-                    frame[12..14].copy_from_slice(&38u16.to_be_bytes());
-                    frame[14..17].copy_from_slice(&[0x42, 0x42, 0x03]);
-                    let bpdu = &mut frame[17..];
-                    bpdu[2] = 0; // version
-                    bpdu[3] = 0; // config BPDU
-                    let root = if bridge.root_id == [0; 8] {
-                        let mut id = [0u8; 8];
-                        id[..2].copy_from_slice(&bridge.priority.to_be_bytes());
-                        id[2..].copy_from_slice(&dev_mac);
-                        id
-                    } else {
-                        bridge.root_id
-                    };
-                    bpdu[5..13].copy_from_slice(&root);
-                    bpdu[13..17].copy_from_slice(&bridge.root_path_cost.to_be_bytes());
-                    bpdu[17..19].copy_from_slice(&bridge.priority.to_be_bytes());
-                    bpdu[19..25].copy_from_slice(&dev_mac);
-                    // Port ID: priority in the high byte, port
-                    // number in the low byte (`br_port_id`).
-                    let port_id = (u16::from(port.priority) << 8) | (port.ifindex as u16 & 0xff);
-                    bpdu[25..27].copy_from_slice(&port_id.to_be_bytes());
-                    hellos.push((port.name.clone(), frame));
-                }
-            }
-        }
-    }
-    for (port_name, frame) in hellos {
-        if let Some(dev) = iface::lookup(&port_name) {
-            let _ = dev.xmit_meta_info(&frame, crate::TxMeta::plain(), iface::TxSkbInfo::default());
-        }
     }
 }
 
@@ -1153,29 +1288,7 @@ mod kernel_smoke {
     fn smoke_bridge() -> TestResult {
         // FDB learn/forward decision without devices: unknown floods
         // (local=true), known forwards (local=false).
-        let bridge = Bridge {
-            id: 0,
-            name: String::from("br-smoke-nonexistent"),
-            forward_delay: DEFAULT_FORWARD_DELAY,
-            hello_time: DEFAULT_HELLO_TIME,
-            max_age: DEFAULT_MAX_AGE,
-            ageing_time: DEFAULT_AGEING_TIME,
-            stp_state: 0,
-            priority: DEFAULT_PRIORITY,
-            group_fwd_mask: 0,
-            mcast_snooping: 1,
-            mcast_querier: 0,
-            vlan_filtering: 0,
-            vlan_default_pvid: 1,
-            root_id: [0; 8],
-            root_port: 0,
-            root_path_cost: 0,
-            topology_change: false,
-            ports: Vec::new(),
-            fdb: Arc::new(Fdb::new()),
-            fdb_max_learned: 0,
-            mdb: Arc::new(Mdb::new()),
-        };
+        let bridge = Bridge::new(0, "br-smoke-nonexistent", [0x02, 0, 0, 0, 0, 1]);
         learn(&bridge, [0x02, 0, 0, 0, 0, 9], 77);
         let mut frame = [0u8; 14];
         frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 9]);

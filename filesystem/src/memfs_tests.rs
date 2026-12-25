@@ -1824,7 +1824,7 @@ fn smoke_tmpfs_link_counts_follow_the_namespace() -> TestResult {
         return TestResult::Fail("a replaced inode kept its link count");
     }
     // O_TMPFILE: nameless until linkat gives it one.
-    let tmp = match poll_once(root.tmpfile(0o600)) {
+    let tmp = match poll_once(root.tmpfile(0o600, 0, 0)) {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("tmpfs tmpfile failed"),
     };
@@ -1908,10 +1908,8 @@ fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
     }
     // relatime: atime is refreshed only when it is no newer than the last
     // change. atime(1s) <= mtime(2s), so this read must move it.
-    let mut buf = [0u8; 1];
-    if poll_once(file.read(0, &mut buf)).is_none() {
-        return TestResult::Fail("read failed");
-    }
+    let read = || crate::atime::touch_atime(&*file, crate::mnt_flags::RELATIME, || true);
+    read();
     let after_read = file.inode_attrs().atime_ns;
     if after_read == SECOND {
         return TestResult::Fail("relatime did not refresh a stale atime");
@@ -1923,9 +1921,7 @@ fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
     if file.set_times(Some(far), Some(2 * SECOND)).is_err() {
         return TestResult::Fail("set_times failed");
     }
-    if poll_once(file.read(0, &mut buf)).is_none() {
-        return TestResult::Fail("read failed");
-    }
+    read();
     if file.inode_attrs().atime_ns != far {
         return TestResult::Fail("relatime refreshed an atime that was already current");
     }

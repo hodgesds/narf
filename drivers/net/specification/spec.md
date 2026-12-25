@@ -958,6 +958,28 @@ Remainders: rtl8125/8126/8127 are still unwired (§3.2), and
 path — uncited in-tree, so it stays capped at the 9000 family
 envelope.
 
+### 3.4 Receive mode (`ndo_set_rx_mode`)
+
+`DeviceControl::configure` passes promiscuity, all-multicast and the address
+lists on to the filters, and a reset (watchdog recovery, i40e rebuild) programs
+them again. LINUX-GAP: not every group the stack listens to is on a device's
+list (`iface::STACK_REGISTERS_MC_GROUPS`), so all multicast is received as long
+as that is so. A new MAC address does not reach the hardware of these drivers,
+except r8169.
+
+- **r8169, rtl8126, rtl8127** (`rtl_set_rx_mode`): the accept bits of RxConfig
+  and the 64-bit hash in MAR0.
+- **e1000, e1000e** (`e1000_set_rx_mode`, `e1000e_set_rx_mode`): RCTL.UPE and
+  MPE, further unicast addresses in the exact-match slots (14, or 11 on a PCH
+  part, less what its management engine locks), groups in the hash table (4096
+  bits, 1024 on a PCH part). More addresses than slots set UPE. A promiscuous
+  device filters no VLANs.
+- **i40e** (`i40e_sync_vsi_filters`): `add_macvlan` and `remove_macvlan` for what
+  changed, and `set_vsi_promiscuous_modes`. An address the firmware has no filter
+  for makes the VSI promiscuous until fewer than three quarters of the filters are
+  left. A mode set while the Admin Queue is in use or the PF is rebuilt is not
+  refused; the admin pump passes it on within 100 ms.
+
 ### Wired module bring-up (RTL8125 / RTL8127 / ConnectX-3 / vmxnet3)
 
 `narf-drivers-net-realtek` and `narf-drivers-net-mlx4` expose
