@@ -449,7 +449,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
   (`ext4_find_dest_de`). `RENAME_NOREPLACE` is decided the same way, by
   `dir_rename` under the lock: an existing new name is `AlreadyExists`
   (EEXIST), even one naming the source's inode, as `do_renameat2` refuses
-  before `vfs_rename`'s same-inode no-op.
+  before `vfs_rename`'s same-inode no-op. So are a move of a directory below
+  itself (`InvalidPath`, by the chain of ".." from the new parent), which the
+  VFS can compare as paths only, and a new parent that has been removed
+  (`NotFound`).
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.

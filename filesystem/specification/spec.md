@@ -1111,6 +1111,14 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   implementation) use the in-place move for plain same-directory renames;
   the disk-backed filesystems still unhash + republish and can adopt the
   same two calls when their rename paths are next touched.
+- A backend's `rename_to` between two directories decides under a lock of its
+  own that neither name is a directory that holds the other one's (Linux
+  `lock_rename` under `s_vfs_rename_mutex`): the VFS compares the two paths
+  with nothing held. `MemDir` keeps its parent for this, changed only under
+  the superblock's `rename_lock`. Moving a directory below itself is
+  `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
+  (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
+  (`NotFound`, Linux `S_DEAD`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
