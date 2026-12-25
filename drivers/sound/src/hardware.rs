@@ -18,6 +18,8 @@ pub struct ControlWire {
     pub index: u32,
     /// A name other than the kind's own ("HDMI/DP,pcm=7 Jack").
     pub name: Option<alloc::string::String>,
+    /// An interface other than the kind's own (`snd_ctl_elem_iface_t`).
+    pub iface: Option<u32>,
 }
 
 /// One independently claimable PCM endpoint on a physical card.
@@ -71,6 +73,15 @@ pub trait PcmDevice: Send + Sync + core::fmt::Debug {
     fn control_tlv(&self, _: crate::mixer::ControlId) -> Result<alloc::vec::Vec<u32>, SoundError> {
         Err(SoundError::NoSuchControl)
     }
+    /// Whether a control has TLV words although its kind does not always:
+    /// a fixed dB scale (`SNDRV_CTL_ELEM_ACCESS_TLV_READ` alone).
+    fn has_fixed_tlv(&self, _: crate::mixer::ControlId) -> bool {
+        false
+    }
+    /// The items of an enumerated control, in value order.
+    fn control_items(&self, _: crate::mixer::ControlId) -> alloc::vec::Vec<&'static str> {
+        alloc::vec::Vec::new()
+    }
     /// Side-effect-free constraints for ALSA parameter negotiation. Backends
     /// override this to describe every supported hardware configuration.
     fn capabilities(&self, capture: bool) -> PcmCapabilities {
@@ -80,6 +91,17 @@ pub trait PcmDevice: Send + Sync + core::fmt::Debug {
     /// differ (Linux HDA: each HDMI PCM follows its own pin's ELD).
     fn device_capabilities(&self, capture: bool, _device: u32) -> PcmCapabilities {
         self.capabilities(capture)
+    }
+    /// Whether the hardware takes this combination, when its rates, formats
+    /// and channel counts do not all go together (AC'97 has its double
+    /// rates in stereo only). The period sizes in `params` mean nothing.
+    fn supports(&self, _capture: bool, _device: u32, _params: &HwParams) -> bool {
+        true
+    }
+    /// How many bits of a sample the hardware uses, when fewer than its
+    /// format has.
+    fn sample_bits(&self, _capture: bool, _device: u32, _params: &HwParams) -> Option<u32> {
+        None
     }
     fn controls(&self) -> alloc::vec::Vec<crate::mixer::ControlId> {
         alloc::vec::Vec::new()
@@ -134,6 +156,16 @@ pub trait PcmDevice: Send + Sync + core::fmt::Debug {
     fn codec_proc(&self) -> alloc::vec::Vec<(u8, alloc::string::String)> {
         alloc::vec::Vec::new()
     }
+    /// Files under `/proc/asound/cardN/` that this driver writes itself
+    /// ("intel8x0", "codec97#0/ac97#0-0"). A card with any of them has no
+    /// `codec#A` files, which are HDA's.
+    fn proc_files(&self) -> alloc::vec::Vec<alloc::string::String> {
+        alloc::vec::Vec::new()
+    }
+    /// The present text of one of [`Self::proc_files`].
+    fn proc_text(&self, _name: &str) -> Option<alloc::string::String> {
+        None
+    }
     fn get_control(
         &self,
         _: crate::mixer::ControlId,
@@ -167,6 +199,9 @@ pub struct PcmCapabilities {
     pub rates: alloc::vec::Vec<crate::format::SampleRate>,
     pub channels: alloc::vec::Vec<crate::format::ChannelCount>,
     pub period_frames: (u32, u32),
+    /// The same in bytes, for hardware that counts those: what it allows in
+    /// frames depends on the format and the channels.
+    pub period_bytes: (u32, u32),
     pub periods: (u32, u32),
     pub buffer_bytes: (u32, u32),
     pub period_byte_alignment: u32,
@@ -178,12 +213,16 @@ pub struct PcmCapabilities {
 }
 
 impl PcmCapabilities {
+    /// [`Self::period_bytes`] of hardware that has no such limit.
+    pub const ANY_BYTES: (u32, u32) = (1, u32::MAX);
+
     pub fn fixed(params: HwParams) -> Self {
         Self {
             formats: alloc::vec![params.format],
             rates: alloc::vec![params.rate],
             channels: alloc::vec![params.channels],
             period_frames: (params.period_size, params.period_size),
+            period_bytes: Self::ANY_BYTES,
             periods: (params.periods, params.periods),
             buffer_bytes: (params.buffer_bytes() as u32, params.buffer_bytes() as u32),
             period_byte_alignment: 1,

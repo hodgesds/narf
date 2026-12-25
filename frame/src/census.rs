@@ -570,6 +570,8 @@ pub fn capture() {
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
+// DELTA (2026-12-24, AC'97 and AudioPCI): Subsys gains `snd-intel8x0` and
+// `snd-ens137x` (after `hda-pci`, their order in `audio/src/lib.rs`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -800,6 +802,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "fb-syscall-vtable",
         "fb-exit-observer",
         "hda-pci",
+        "snd-intel8x0",
+        "snd-ens137x",
         "acp6-pci",
         "acp63-sdw-pci",
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]

@@ -78,6 +78,8 @@ device to the highest-specificity matching probe.
 | `narf-drivers-usb` (HID kbd)     | xHCI hot-plug | Set Protocol(Boot) → interrupt-IN polling → Usage 0x07 → KeyCode press/release diff → `narf_input` |
 | `narf-drivers-usb` (Mass Storage)| xHCI hot-plug, USB class 08:06:50 | enumerate-and-attach → GET MAX LUN multi-LUN bind → CBW/CSW Bulk-Only Transport → INQUIRY / READ CAPACITY(10)/(16) / READ(10)/(16) / WRITE(10)/(16) with driver-internal chunking (≤4 KiB and ≤8 LBAs per command) + BOT error recovery (halt clear, REQUEST SENSE drain/retry, Reset Recovery) |
 | `narf-audio` (Intel HDA)         | 0x1022:0x15E3 (AMD Phoenix), 0x1002:0x1640 (Radeon) | BAR0 + GCTL.CRST + CORB/RIRB rings + STATESTS codec walk + Get Parameter verbs + output stream descriptor + BDL + cyclic period buffer + 48 kHz S16LE stereo + `start_output` / `load_period` / `load_sine_test_tone` for audible playback |
+| `narf-drivers-audio-intel8x0`    | 0x8086 ICH to ICH7 and 440MX, and AC'97 functions of AMD, SiS, nVidia and ALi | PCI sound with AC'97 codecs: up to eight channels, 20-bit samples, double rates, second inputs, S/PDIF, clock measurement; mixer with the chip-specific controls; Linux `snd-intel8x0` port |
+| `narf-drivers-audio-ens137x`     | 0x1274 : 0x5000, 0x1371, 0x5880; 0x1102 : 0x8938 | Ensoniq AudioPCI (Sound Blaster PCI 64/128, VMware): two DACs and an ADC, hardware rate conversion, S/PDIF, AK4531 or AC'97 mixer; Linux `snd-ens1370`/`snd-ens1371` port |
 | `narf-firmware-fw-cfg`           | x86_64 PIO 0x510/0x511 | QEMU `fw_cfg` directory parse + `find` / `read` / `read_string` |
 
 ## Bus-level helpers each driver builds on

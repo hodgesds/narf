@@ -51,6 +51,7 @@ license terms of upstream material used in NARF.
 
 - [Linux kernel source tree at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5)
 - [Intel iwlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/intel/iwlwifi)
+- [AC'97 codecs](https://github.com/torvalds/linux/tree/v6.8/sound/pci/ac97) (`ac97_codec.c`, `ac97_patch.c`, `ac97_pcm.c`, `ac97_proc.c`), [intel8x0](https://github.com/torvalds/linux/blob/v6.8/sound/pci/intel8x0.c), [ens1370/ens1371](https://github.com/torvalds/linux/blob/v6.8/sound/pci/ens1370.c) and [AK4531](https://github.com/torvalds/linux/blob/v6.8/sound/pci/ak4531_codec.c), in `drivers/audio/{ac97,intel8x0,ens137x}/`
 - [libata and ata_piix](https://github.com/torvalds/linux/tree/v6.8/drivers/ata) ([`ata_piix.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/ata/ata_piix.c), `libata-core.c`, `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`), in `drivers/storage/ata_piix/`
 - [Intel e100](https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/e100.c), in `drivers/net/e100/`
 - [Watchdog core](https://github.com/torvalds/linux/blob/v6.8/drivers/watchdog/watchdog_dev.c) and [i6300esb](https://github.com/torvalds/linux/blob/v6.8/drivers/watchdog/i6300esb.c), in `drivers/watchdog/src/{dev,i6300esb}.rs`

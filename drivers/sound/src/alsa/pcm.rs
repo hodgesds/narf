@@ -12,8 +12,15 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_filesystem::{FsFuture, MmapLifetime, POLL_ERR, POLL_IN, POLL_OUT};
-use narf_lib::{mutex::Mutex, readiness::Readiness, sync::IrqSafeSpinLock};
+use narf_filesystem::{FsFuture, MmapLifetime, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
+use narf_lib::{
+    mutex::{Mutex, MutexGuard},
+    readiness::Readiness,
+    sync::IrqSafeSpinLock,
+};
+
+/// How long a call that cannot sleep waits for whoever has the stream.
+const LOCK_PATIENCE_MS: u64 = 100;
 
 const OPEN: u32 = 0;
 const SETUP: u32 = 1;
@@ -282,6 +289,8 @@ pub(crate) struct Pcm {
     closed: AtomicBool,
     peer_closed: AtomicBool,
     peer_xrun: AtomicBool,
+    /// The card was removed.
+    gone: AtomicBool,
 }
 impl core::fmt::Debug for Pcm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -305,7 +314,7 @@ pub(crate) enum SubstreamFile {
 /// `snd_pcm_substream_proc_{hw_params,sw_params,status}_read`
 /// (sound/core/pcm.c) for the open runtime of one substream: `closed`
 /// without one, `no setup` before HW_PARAMS. A runtime in the middle of an
-/// ioctl reads `busy` rather than blocking the proc reader on it.
+/// long ioctl reads `busy` rather than blocking the proc reader on it.
 pub(crate) fn proc_substream(
     card: u32,
     device: u32,
@@ -321,9 +330,9 @@ pub(crate) fn proc_substream(
         {
             continue;
         }
-        return match pcm.runtime.try_lock() {
-            Some(r) => r.proc_text(capture, file),
-            None => "busy\n".into(),
+        return match pcm.runtime_now() {
+            Ok(r) => r.proc_text(capture, file),
+            Err(_) => "busy\n".into(),
         };
     }
     "closed\n".into()
@@ -359,6 +368,7 @@ fn access_name(access: u32) -> &'static str {
 fn format_name(format: crate::format::SampleFormat) -> &'static str {
     use crate::format::SampleFormat;
     match format {
+        SampleFormat::U8 => "U8",
         SampleFormat::S16LE => "S16_LE",
         SampleFormat::S20LE => "S20_LE",
         SampleFormat::S24LE => "S24_LE",
@@ -367,6 +377,10 @@ fn format_name(format: crate::format::SampleFormat) -> &'static str {
 }
 
 impl Runtime {
+    /// What silence is made of in the configured format.
+    fn silence_byte(&self) -> u8 {
+        self.params.map_or(0, |params| params.format.silence())
+    }
     /// The body of one `sub0` runtime file, in Linux's layout. Lines Linux
     /// prints from state this runtime does not keep (`owner_pid`,
     /// `avail_max`, `tstamp_mode`, `period_step`) are left out rather than
@@ -422,6 +436,28 @@ impl Runtime {
         }
     }
 }
+/// The card's open files find it gone from now on. [`disconnect`] tells those
+/// that wait, once no lock is held: whoever is told may stop the hardware.
+pub(crate) fn remove_card(card: u32) -> Vec<Arc<Pcm>> {
+    let streams: Vec<_> = STREAMS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|pcm| pcm.card == card)
+        .collect();
+    for pcm in &streams {
+        pcm.gone.store(true, Ordering::Release);
+        // It leaves the files it was linked to.
+        pcm.closed.store(true, Ordering::Release);
+    }
+    streams
+}
+/// If a file is in use at this moment, its user or the next pump finds out.
+pub(crate) fn disconnect(streams: Vec<Arc<Pcm>>) {
+    for pcm in streams {
+        pcm.refresh();
+    }
+}
 static PUMP_INSTALLED: AtomicBool = AtomicBool::new(false);
 fn pump() {
     let streams = {
@@ -437,7 +473,12 @@ fn pump() {
 }
 impl Pcm {
     pub(crate) fn new(card: u32, device: u32, capture: bool) -> Arc<Self> {
-        let pcm = Arc::new(Self {
+        let pcm = Self::unlisted(card, device, capture);
+        STREAMS.lock().push(Arc::downgrade(&pcm));
+        pcm
+    }
+    fn unlisted(card: u32, device: u32, capture: bool) -> Arc<Self> {
+        Arc::new(Self {
             card,
             device,
             capture,
@@ -447,14 +488,15 @@ impl Pcm {
             closed: AtomicBool::new(false),
             peer_closed: AtomicBool::new(false),
             peer_xrun: AtomicBool::new(false),
-        });
-        STREAMS.lock().push(Arc::downgrade(&pcm));
-        pcm
+            gone: AtomicBool::new(false),
+        })
     }
     pub(crate) fn opened(card: u32, device: u32, capture: bool) -> Result<Arc<Self>, FsError> {
-        let pcm = Self::new(card, device, capture);
+        let pcm = Self::unlisted(card, device, capture);
         {
-            let mut r = pcm.runtime.try_lock().unwrap();
+            // Before the pump knows the stream, which would take the lock.
+            let mut r = pcm.runtime_now()?;
+            STREAMS.lock().push(Arc::downgrade(&pcm));
             pcm.ensure_open(&mut r)?;
         }
         if !PUMP_INSTALLED.swap(true, Ordering::AcqRel) {
@@ -462,11 +504,20 @@ impl Pcm {
         }
         Ok(pcm)
     }
+    /// Linux gives the files of a removed card operations that fail
+    /// (`snd_shutdown_f_ops`).
+    fn present(&self) -> Result<(), FsError> {
+        if self.gone.load(Ordering::Acquire) {
+            return Err(FsError::NoDevice);
+        }
+        Ok(())
+    }
     fn ensure_open(&self, r: &mut Runtime) -> Result<(), FsError> {
+        self.present()?;
         if r.stream.is_some() {
             return Ok(());
         }
-        let mut s = if self.capture {
+        r.stream = Some(if self.capture {
             crate::open_capture(self.card, self.device)
                 .map_err(sound_error)?
                 .substream
@@ -474,11 +525,22 @@ impl Pcm {
             crate::open_playback(self.card, self.device)
                 .map_err(sound_error)?
                 .substream
-        };
+        });
+        Ok(())
+    }
+    /// A file that is read or written without any setup gets the card's
+    /// default parameters. Not before, and not from an ALSA program: the
+    /// parameters may take something away from the card's other streams, such
+    /// as the clock that they share.
+    fn default_setup(&self, r: &mut Runtime) -> Result<(), FsError> {
+        if r.params.is_some() {
+            return Ok(());
+        }
         let p = crate::default_hw_params(self.card, self.capture).map_err(sound_error)?;
+        let s = r.stream.as_mut().ok_or(FsError::BadFd)?;
+        s.state = SubstreamState::Open;
         s.hw_params(p).map_err(sound_error)?;
         s.prepare().map_err(sound_error)?;
-        r.stream = Some(s);
         r.params = Some(p);
         r.state = PREPARED;
         Ok(())
@@ -497,6 +559,12 @@ impl Pcm {
         Ok(())
     }
     fn update_ready(&self, r: &Runtime) {
+        if self.gone.load(Ordering::Acquire) {
+            // `snd_disconnect_poll`.
+            self.ready
+                .set(POLL_ERR | POLL_NVAL, POLL_IN | POLL_OUT | 0x40 | 0x100);
+            return;
+        }
         let ok = if self.capture {
             POLL_IN | 0x40
         } else {
@@ -519,17 +587,33 @@ impl Pcm {
         // Notify peers now, rather than waiting for the runtime's final Arc.
         self.closed.store(true, Ordering::Release);
         self.peer_closed.store(true, Ordering::Release);
-        self.refresh();
+        if self.linked.load(Ordering::Acquire) {
+            groups::refresh(self);
+        }
+        // The program may open the device again at once, so the hardware goes
+        // now, also if the pump keeps the stream for a moment longer.
+        let hardware = self.runtime_now().ok().and_then(|mut r| {
+            self.look(&mut r);
+            if r.state != DISCONNECTED {
+                r.state = OPEN;
+            }
+            r.stream.take()
+        });
+        drop(hardware);
     }
     pub(crate) fn refresh(&self) {
         if self.linked.load(Ordering::Acquire) {
             groups::refresh(self);
         }
         if let Some(mut r) = self.runtime.try_lock() {
-            if !r.legacy {
-                self.service(&mut r);
-                self.update_ready(&r);
-            }
+            self.look(&mut r);
+        }
+    }
+    /// See what the hardware has done, and tell those that wait.
+    fn look(&self, r: &mut Runtime) {
+        if !r.legacy || self.gone.load(Ordering::Acquire) {
+            self.service(r);
+            self.update_ready(r);
         }
     }
     pub(crate) fn readiness(&self) -> &Readiness {
@@ -537,13 +621,27 @@ impl Pcm {
         &self.ready
     }
     pub(crate) fn poll(&self) -> u32 {
-        self.refresh();
-        if self.runtime.try_lock().is_some_and(|r| r.legacy) {
-            return if self.capture { POLL_IN } else { POLL_OUT };
+        if self.linked.load(Ordering::Acquire) {
+            groups::refresh(self);
+        }
+        if let Ok(mut r) = self.runtime_now() {
+            self.look(&mut r);
+            if r.legacy && self.present().is_ok() {
+                return if self.capture { POLL_IN } else { POLL_OUT };
+            }
         }
         self.ready.mask()
     }
     fn service(&self, r: &mut Runtime) {
+        if self.gone.load(Ordering::Acquire) {
+            // `snd_pcm_dev_disconnect`. Whoever waits finds the state.
+            if r.state != DISCONNECTED {
+                let _ = r.stop();
+                r.state = DISCONNECTED;
+                r.publish();
+            }
+            return;
+        }
         if self.peer_xrun.swap(false, Ordering::AcqRel) && !matches!(r.state, OPEN | SETUP | XRUN) {
             r.xrun();
         }
@@ -722,7 +820,7 @@ impl Pcm {
         let mut at = start + r.silence_filled;
         let mut left = count.min(r.frames());
         let width = r.frame_bytes();
-        let zero = [0u8; 4096]; // Supported formats are signed little-endian PCM.
+        let zero = [r.silence_byte(); 4096];
         while left != 0 {
             let n = left
                 .min(r.frames() - at % r.frames())
@@ -736,13 +834,37 @@ impl Pcm {
         }
         r.silence_filled += count;
     }
+    /// The runtime, for a call that cannot sleep. The pump takes the lock of
+    /// every open stream for a moment, on whatever CPU, and that must not make
+    /// the call fail.
+    fn runtime_now(&self) -> Result<MutexGuard<'_, Runtime>, FsError> {
+        let patience = narf_time::Deadline::after_ms(LOCK_PATIENCE_MS);
+        loop {
+            if let Some(r) = self.runtime.try_lock() {
+                return Ok(r);
+            }
+            if patience.expired() {
+                return Err(FsError::Busy);
+            }
+            // Whoever has it may be a task that this one keeps from its CPU.
+            let yielded = narf_arch::interrupts_enabled()
+                && !narf_lib::context::in_irq()
+                && narf_scheduler::preempt_count() == 0
+                && narf_scheduler::cooperative_yield();
+            if !yielded {
+                core::hint::spin_loop();
+            }
+        }
+    }
     pub(crate) fn mmap(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        let r = self.runtime.try_lock().ok_or(FsError::Busy)?;
+        self.present()?;
+        let r = self.runtime_now()?;
         let (p, offset) = r.mapping(offset, len)?;
         p.frames(offset, len)
     }
     pub(crate) fn mmap_owner(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
-        let r = self.runtime.try_lock()?;
+        self.present().ok()?;
+        let r = self.runtime_now().ok()?;
         let (p, _) = r.mapping(offset, len).ok()?;
         Some(p)
     }
@@ -751,7 +873,8 @@ impl Pcm {
         offset: u64,
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
-        let r = self.runtime.try_lock().ok_or(FsError::Busy)?;
+        self.present()?;
+        let r = self.runtime_now()?;
         let (owner, at) = r.mapping(offset, len)?;
         Ok(narf_filesystem::MmapBacking {
             frames: owner.frames(at, len)?,
@@ -766,6 +889,7 @@ impl Pcm {
         prot: u32,
         flags: u32,
     ) -> Result<u32, FsError> {
+        self.present()?;
         if flags & 1 == 0
             || prot & 4 != 0
             || (matches!(offset, STATUS | STATUS64 | CONTROL | CONTROL64) && prot & 1 == 0)
@@ -774,17 +898,13 @@ impl Pcm {
         {
             return Err(FsError::InvalidData);
         }
-        self.runtime
-            .try_lock()
-            .ok_or(FsError::Busy)?
-            .mapping(offset, len)
-            .map(|_| {
-                if matches!(offset, STATUS | STATUS64) {
-                    prot & !2
-                } else {
-                    prot
-                }
-            })
+        self.runtime_now()?.mapping(offset, len).map(|_| {
+            if matches!(offset, STATUS | STATUS64) {
+                prot & !2
+            } else {
+                prot
+            }
+        })
     }
     pub(crate) fn read<'a>(&'a self, out: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
@@ -793,6 +913,7 @@ impl Pcm {
                 // descriptor access mode; Linux then returns EINVAL here.
                 return Err(FsError::InvalidData);
             }
+            self.present()?;
             self.maybe_start_group(out.len() as u64).await?;
             let mut r = self.runtime.lock().await;
             self.ensure_open(&mut r)?;
@@ -800,6 +921,7 @@ impl Pcm {
                 return Ok(0);
             }
             if r.legacy {
+                self.default_setup(&mut r)?;
                 let deadline = narf_time::Deadline::after_ms(500);
                 loop {
                     let s = r.stream.as_mut().unwrap();
@@ -816,6 +938,7 @@ impl Pcm {
                     drop(r);
                     narf_time::SleepUntil::new(narf_time::Deadline::after_ms(2).as_instant()).await;
                     r = self.runtime.lock().await;
+                    self.present()?;
                     if !r.legacy {
                         return Err(FsError::BadFileState);
                     }
@@ -850,6 +973,7 @@ impl Pcm {
                 return Ok(0);
             }
             if r.legacy {
+                self.default_setup(&mut r)?;
                 let s = r.stream.as_mut().unwrap();
                 let n = match s.write(data) {
                     Err(crate::SoundError::BadState) if s.state == SubstreamState::Running => {
@@ -982,6 +1106,7 @@ impl Pcm {
         ctx: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
+            self.present()?;
             if (cmd >> 8) & 255 != u32::from(b'A') {
                 return Ok((-25i64) as u64);
             }
@@ -1049,7 +1174,25 @@ impl Pcm {
                     let caps = crate::pcm_device_capabilities(self.card, self.device, self.capture)
                         .map_err(sound_error)?;
                     let noninterleaved = crate::pcm_noninterleaved(self.card);
-                    let refined = params::refine(&mut b, &caps, nr == 0x11, noninterleaved);
+                    let hardware = crate::card_hardware(self.card);
+                    let supports = |params: &crate::format::HwParams| {
+                        hardware
+                            .as_ref()
+                            .is_none_or(|h| h.supports(self.capture, self.device, params))
+                    };
+                    let sample_bits = |params: &crate::format::HwParams| {
+                        hardware
+                            .as_ref()?
+                            .sample_bits(self.capture, self.device, params)
+                    };
+                    let refined = params::refine(
+                        &mut b,
+                        &caps,
+                        nr == 0x11,
+                        noninterleaved,
+                        &supports,
+                        &sample_bits,
+                    );
                     if nr == 0x11 {
                         r.stop()?;
                         r.state = OPEN;
@@ -1334,6 +1477,7 @@ impl Pcm {
                 if r.state == XRUN {
                     return Err(FsError::StreamXrun);
                 }
+                self.present()?;
                 if r.state != DRAINING {
                     return Ok(0);
                 }
@@ -1439,7 +1583,7 @@ impl Pcm {
                     } else {
                         let copy_result = (|| {
                             if !capture {
-                                data[..n].fill(0);
+                                data[..n].fill(r.silence_byte());
                                 if let Some(pointers) = &pointers {
                                     for ch in 0..channels {
                                         let ptr = get64(pointers, ch * 8);
@@ -1534,3 +1678,26 @@ impl Pcm {
         Ok(0)
     }
 }
+
+/// A call that cannot sleep waits for the pump's turn with the stream, and
+/// gives up on whoever keeps it.
+#[cfg(feature = "kernel-test")]
+fn alsa_pcm_calls_wait_for_the_pump() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::{kt_assert, kt_assert_eq, TestResult};
+    let pcm = Pcm::new(u32::MAX, 0, false);
+    let Ok(held) = pcm.runtime_now() else {
+        return TestResult::Fail("nobody but the pump has the stream");
+    };
+    let start = narf_time::monotonic_ns();
+    kt_assert_eq!(pcm.mmap_backing(0, PAGE).err(), Some(FsError::Busy));
+    let waited = narf_time::monotonic_ns() - start;
+    kt_assert!(waited >= LOCK_PATIENCE_MS * 1_000_000);
+    kt_assert!(proc_substream(u32::MAX, 0, false, SubstreamFile::Status) == "busy\n");
+    drop(held);
+    // There are no parameters yet, so there is no buffer.
+    kt_assert!(pcm.mmap_backing(0, PAGE).err() != Some(FsError::Busy));
+    kt_assert!(pcm.mmap_backing(0, PAGE).is_err());
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("drivers/sound/alsa", alsa_pcm_calls_wait_for_the_pump);
