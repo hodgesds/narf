@@ -107,6 +107,12 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+        let changes = requested_uid != u32::MAX || requested_gid != u32::MAX;
+        let old = (old_uid, old_gid);
+        if let Err(errno) = chown_kill_privs(task, &*file, Some(&path), old, changes) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         let uid = if requested_uid == u32::MAX {
             old_uid
         } else {

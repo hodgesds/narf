@@ -27,6 +27,7 @@
 //! receive a `Cap<BusDeviceCap, Write>` minted on their behalf.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[path = "module_tx.rs"]
 mod module_tx;
@@ -52,6 +53,7 @@ pub use module_poll::{
 };
 
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Write};
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -2673,8 +2675,36 @@ fn module_irq_wait_if_unchanged(
     (narf_interrupts::fire_count(vector) == observed).then_some(wait)
 }
 
+/// One lock per module that has tasks which call into it.
+type UpcallTurn = Arc<Mutex<()>>;
+static UPCALL_TURNS: IrqSafeSpinLock<Vec<(u64, UpcallTurn)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The lock that the pollers, the interrupt tasks and the USB completion tasks
+/// of module `owner` hold for one upcall. These tasks run on any CPUs, but a
+/// module sees them one at a time: its executor turns a second caller away,
+/// and its callbacks share state without a lock of their own. Not held across
+/// a wait between upcalls.
+/// The callbacks inside a call of the module or a system call do not take it,
+/// since their caller may hold it: probe, transmit and control upcalls, the
+/// completion of a request that the module cancels, a serial or video node's
+/// kick, and the receive drain of a network wait
+/// ([`module_netif_set_rx_drain`]).
+/// They come from any CPU at any time.
+pub fn module_upcall_turn(owner: u64) -> Arc<Mutex<()>> {
+    let mut turns = UPCALL_TURNS.lock();
+    if let Some((_, turn)) = turns.iter().find(|(o, _)| *o == owner) {
+        return turn.clone();
+    }
+    // Forget the modules that have no such task any more.
+    turns.retain(|(_, turn)| Arc::strong_count(turn) > 1);
+    let turn = Arc::new(Mutex::new(()));
+    turns.push((owner, turn.clone()));
+    turn
+}
+
 /// Attach a task-context callback to a vector claimed from this device's
-/// MSI-X table. The hard handler only accounts/wakes; module code runs here.
+/// MSI-X table. The hard handler only accounts/wakes; module code runs here,
+/// on the CPU that the vector is delivered to.
 pub fn module_irq_set_handler(
     owner: u64,
     token: u64,
@@ -2707,16 +2737,23 @@ pub fn module_irq_set_handler(
         callback_id
     };
 
-    narf_scheduler::spawn(async move {
-        let mut observed = narf_interrupts::fire_count(vector);
+    let turn = module_upcall_turn(owner);
+    // Sampled here, so that an interrupt before the task's first poll counts.
+    let mut observed = narf_interrupts::fire_count(vector);
+    let task = async move {
         loop {
             if !irq_callback_is_live(owner, token, vector, callback, cookie, callback_id) {
                 return;
             }
-            let current = narf_interrupts::fire_count(vector);
-            if current != observed {
-                observed = current;
+            if narf_interrupts::fire_count(vector) != observed {
+                let upcall = turn.lock().await;
+                // The device may have gone while this waited for its turn.
+                if !irq_callback_is_live(owner, token, vector, callback, cookie, callback_id) {
+                    return;
+                }
+                observed = narf_interrupts::fire_count(vector);
                 let result = call_module_callback(owner, callback, cookie);
+                drop(upcall);
                 record_callback_result(owner, token, result);
                 if result != 0 {
                     clear_irq_callback(owner, token, vector, callback_id);
@@ -2735,9 +2772,50 @@ pub fn module_irq_set_handler(
                 let _ = wait.await;
             }
         }
+    };
+    // As the poller of a module, not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || {
+        narf_interrupts::irq_thread::spawn_irq_thread(vector, task);
     });
     0
 }
+
+/// The tasks of one module share one lock, those of two modules do not, and a
+/// module without tasks leaves nothing behind.
+fn smoke_module_upcalls_take_turns_per_module() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const ONE: u64 = 0xffff_ffc0;
+    const OTHER: u64 = 0xffff_ffc1;
+    let poller = module_upcall_turn(ONE);
+    let irq = module_upcall_turn(ONE);
+    let other = module_upcall_turn(OTHER);
+    let Some(upcall) = poller.try_lock() else {
+        return TestResult::Fail("a free module refused an upcall");
+    };
+    if irq.try_lock().is_some() {
+        return TestResult::Fail("two upcalls entered one module at once");
+    }
+    if other.try_lock().is_none() {
+        return TestResult::Fail("one module's upcall kept another module waiting");
+    }
+    drop(upcall);
+    if irq.try_lock().is_none() {
+        return TestResult::Fail("the next upcall of the module did not get its turn");
+    }
+    drop((poller, irq));
+    // A new module's first task forgets the ones that are gone.
+    drop(other);
+    let _new = module_upcall_turn(OTHER + 1);
+    if UPCALL_TURNS
+        .lock()
+        .iter()
+        .any(|(owner, _)| *owner == ONE || *owner == OTHER)
+    {
+        return TestResult::Fail("the turn of a module without tasks was kept");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("bus/module-irq", smoke_module_upcalls_take_turns_per_module);
 
 /// Drive both IRQ arm races through the production worker's wait helper:
 /// an earlier edge bypasses parking; a later edge completes the armed future.
@@ -3246,8 +3324,10 @@ fn spawn_poller(
         callback_id
     };
 
-    narf_scheduler::spawn(async move {
+    let turn = module_upcall_turn(owner);
+    let task = async move {
         loop {
+            let upcall = turn.lock().await;
             if !poller_is_live(owner, token, callback, cookie, callback_id) {
                 return;
             }
@@ -3256,10 +3336,12 @@ fn spawn_poller(
             // Yield until a previously observed dispatch finishes; otherwise
             // it could mask the NIC after this callback has rearmed it.
             if irq.is_some_and(|v| narf_interrupts::dispatch::in_flight(v) != 0) {
+                drop(upcall);
                 narf_scheduler::yield_now().await;
                 continue;
             }
             let result = call_module_callback(owner, callback, cookie);
+            drop(upcall);
             record_callback_result(
                 owner,
                 token,
@@ -3284,6 +3366,18 @@ fn spawn_poller(
             } else {
                 narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
             }
+        }
+    };
+    // This is the NAPI of a module's NIC: on the CPU of its vector, and
+    // without one on a CPU that it keeps, or flows would be reordered. It may
+    // drive a driver's start, which looks for firmware that the root filesystem
+    // brings: not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || match irq {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, task);
+        }
+        None => {
+            narf_scheduler::spawn_with_spec(task, narf_net::napi::polled_pump_spec());
         }
     });
     0
