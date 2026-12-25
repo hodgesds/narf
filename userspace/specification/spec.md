@@ -2323,7 +2323,7 @@ arm64 `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH` are `user_hwdebug_state`
 address and control as the hardware takes them. A set gives each slot its
 address and then its control, as `ptrace_hbp_set_addr` and
 `ptrace_hbp_set_ctrl` do: a slot the thread has not becomes a disabled 4-byte
-one, `ENOSPC` past the CPU's slots; a control of the other regset's type or of
+one, `ENOSPC` past the slots that perf events leave it; a control of the other regset's type or of
 no length, a kernel address, or a slot cut in its address is `EINVAL`, and the
 slots before keep what they were given. An A64 breakpoint is 4 bytes whatever
 its length; a watchpoint's address is aligned to 8 with its byte select moved
@@ -2334,7 +2334,7 @@ for a thread PTRACE_SINGLESTEP resumed. A breakpoint or watchpoint exception
 from EL0 raises SIGTRAP `TRAP_HWBKPT` at the PC or the address the access was
 to, a software step SIGTRAP `TRAP_TRACE` at the PC. The kernel does not step
 over a ptrace breakpoint or watchpoint (Linux does not either): the debugger
-disables it to step past.
+disables it to step past. It does step over those of perf events (§3.1).
 
 Registers that a tracer writes in a trap (`PTRACE_SETREGS`, `PTRACE_POKEUSER`,
 `PTRACE_SETREGSET`) are the ones the thread goes on with: it loads them into
@@ -3452,8 +3452,8 @@ sample with the registers and the address of the fault, and a frequency adjusts
 the period as `perf_adjust_period` does. `EMULATION_FAULTS` and `BPF_OUTPUT` open
 and stay 0: NARF emulates no instruction and has no program that writes them.
 
-`PERF_TYPE_BREAKPOINT` events use the debug registers on x86_64
-(`perf_breakpoint.rs`), shared with ptrace. A breakpoint is checked as
+`PERF_TYPE_BREAKPOINT` events use the debug registers (`perf_breakpoint.rs`),
+shared with ptrace. A breakpoint is checked as
 `hw_breakpoint_parse` does; a kernel address is always `EINVAL`, as for one on
 Linux's lists of addresses that must not trap. The register is reserved at open
 and given back at close: `ENOSPC` when a CPU's own breakpoints and those of the
@@ -3471,7 +3471,18 @@ The registers of a CPU change only while none of its breakpoints is armed and it
 events and of those of the task that runs there, are empty while the CPU is down,
 and are loaded again when it is back (`debugreg::restore`, Linux
 `hw_breakpoint_restore`). With `inherit`, each task's hits count for it when it
-leaves the CPU. On aarch64 the type is `ENOENT`.
+leaves the CPU.
+On aarch64 (`perf_breakpoint_arm64.rs`, `narf_arch::aarch64::debug`) breakpoints
+and watchpoints have registers of their own, as many as `ID_AA64DFR0_EL1` says,
+and are counted apart; `PERF_EVENT_IOC_MODIFY_ATTRIBUTES` that makes one the other
+needs a free register of that kind (`modify_bp_slot`). An instruction breakpoint
+is four bytes, and a watchpoint one to eight within an aligned eight
+(`hw_breakpoint_arch_parse`). Both stop the instruction before it is done: after
+the hit is counted the task makes a single step with all of that kind off, those
+of its tracer too, and they are on again after it (`do_breakpoint`,
+`do_watchpoint`, `try_step_suspended_breakpoints`), wherever the task runs then. A
+hit of its tracer's own is left to the tracer. What the kernel accesses for the
+task is not counted, as Linux steps over it without an event.
 
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's

@@ -11,13 +11,20 @@
 //! on the way back to EL0 for a stepping task (`enable_step_tsk`).
 //! [`TaskDebug::switch_in`] and [`switch_out`] are that for the scheduler:
 //! a CPU has them only while it runs the task, so no other task steps or
-//! hits them. Every slot is EL0-only (`PMC`/`PAC` 0b10) and `MDSCR_EL1.KDE`
-//! stays clear, so no debug exception is taken at EL1. The OS Lock, set by a
-//! cold reset, is cleared before arming (`clear_os_lock`). Every system
-//! register access is bracketed by `compiler_fence(SeqCst)`.
+//! hits them. The perf core's breakpoints have the slots that the task leaves
+//! free ([`set_perf_breakpoints`]). Every slot is EL0-only (`PMC`/`PAC` 0b10)
+//! and `MDSCR_EL1.KDE` stays clear, so no debug exception is taken at EL1. The
+//! OS Lock, set by a cold reset, is cleared before arming (`clear_os_lock`).
+//! Every system register access is bracketed by `compiler_fence(SeqCst)`.
+//!
+//! A breakpoint and a watchpoint stop an instruction before it is done. The
+//! kernel gets a task past one of the perf core's ([`TaskDebug::step_over`]) by
+//! taking off all of that kind while the task makes a single step
+//! (`do_breakpoint`, `do_watchpoint`, `try_step_suspended_breakpoints` in Linux
+//! `arch/arm64/kernel/hw_breakpoint.c`).
 
 use core::arch::asm;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 
@@ -30,11 +37,109 @@ const BCR_MASK: u32 = 0x1e7;
 /// `DBGWCR<n>_EL1` bits a watchpoint uses: E, PAC, LSC, BAS.
 const WCR_MASK: u32 = 0x1fff;
 
-/// The breakpoint (low half) and watchpoint (high half) slots each CPU has
-/// armed for the user task it runs.
-static ARMED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
-/// Whether each CPU has `MDSCR_EL1.SS` or `MDE` set for its user task.
-static MDSCR_ON: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// The slots of both kinds. In what follows a CPU's breakpoint slots are the
+/// first [`MAX_SLOTS`] of them and its watchpoint slots the others.
+const ALL_SLOTS: usize = 2 * MAX_SLOTS;
+
+/// The slots each CPU has armed, for the user task that it runs or for perf. A
+/// CPU that has not loaded its slots yet may have any on (`hw_breakpoint_reset`).
+static ARMED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
+
+/// A breakpoint or watchpoint of the perf core (`arch_hw_breakpoint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfBreakpoint {
+    /// `DBGBVR<n>_EL1` or `DBGWVR<n>_EL1`.
+    pub addr: u64,
+    /// `ctrl.type`: 0 for a breakpoint, else the accesses that a watchpoint is
+    /// for, 1 for loads and 2 for stores.
+    pub control: u8,
+    /// `ctrl.len`, moved to the first byte: the byte address select.
+    pub mask: u64,
+}
+
+impl PerfBreakpoint {
+    fn is_watchpoint(self) -> bool {
+        self.control & 3 != 0
+    }
+
+    /// `encode_ctrl_reg`, enabled and for EL0.
+    fn encode(self) -> u32 {
+        ((self.mask as u32 & 0xff) << 5) | (u32::from(self.control & 3) << 3) | (2 << 1) | 1
+    }
+
+    /// The first byte that is watched: `attr.bp_addr`.
+    pub fn first_byte(self) -> u64 {
+        if self.mask == 0 {
+            return self.addr;
+        }
+        self.addr + u64::from(self.mask.trailing_zeros())
+    }
+}
+
+/// What the slots of a CPU are to have, and which of them have what.
+#[derive(Debug)]
+struct Wanted {
+    /// The registers of the user task that the CPU runs, by slot, and which of
+    /// them are enabled.
+    task_value: [AtomicU64; ALL_SLOTS],
+    task_ctrl: [AtomicU32; ALL_SLOTS],
+    task_armed: AtomicU32,
+    /// `MDSCR_EL1.SS` for the task.
+    step: AtomicBool,
+    /// [`TaskDebug::over`] of the task.
+    over: AtomicU8,
+    /// The perf core's: its breakpoints from the first on, its watchpoints from
+    /// [`MAX_SLOTS`] on, and `perf_len` of each. `perf_number` is the place of
+    /// each in the list that perf gave, and 1 more.
+    perf_value: [AtomicU64; ALL_SLOTS],
+    perf_ctrl: [AtomicU32; ALL_SLOTS],
+    perf_number: [AtomicU8; ALL_SLOTS],
+    perf_len: [AtomicU8; 2],
+    /// Which of perf's each slot has: its place in the three above, and 1 more.
+    /// 0 is for one of the task's.
+    held: [AtomicU8; ALL_SLOTS],
+}
+
+impl Wanted {
+    const fn new() -> Self {
+        Self {
+            task_value: [const { AtomicU64::new(0) }; ALL_SLOTS],
+            task_ctrl: [const { AtomicU32::new(0) }; ALL_SLOTS],
+            task_armed: AtomicU32::new(0),
+            step: AtomicBool::new(false),
+            over: AtomicU8::new(0),
+            perf_value: [const { AtomicU64::new(0) }; ALL_SLOTS],
+            perf_ctrl: [const { AtomicU32::new(0) }; ALL_SLOTS],
+            perf_number: [const { AtomicU8::new(0) }; ALL_SLOTS],
+            perf_len: [const { AtomicU8::new(0) }; 2],
+            held: [const { AtomicU8::new(0) }; ALL_SLOTS],
+        }
+    }
+
+    /// Whether perf has nothing for the slots.
+    fn no_perf(&self) -> bool {
+        (self.perf_len.iter()).all(|len| len.load(Ordering::Relaxed) == 0)
+    }
+
+    /// The value and the control of the breakpoint that slot `n` has, and its
+    /// number in the perf core's list and 1 more, or 0 for one of the task's.
+    fn in_slot(&self, n: usize) -> (u64, u32, u8) {
+        let held = usize::from(self.held[n].load(Ordering::Relaxed));
+        let (value, ctrl, number) = match held.checked_sub(1) {
+            Some(at) => (
+                &self.perf_value[at],
+                &self.perf_ctrl[at],
+                self.perf_number[at].load(Ordering::Relaxed),
+            ),
+            None => (&self.task_value[n], &self.task_ctrl[n], 0),
+        };
+        let (value, ctrl) = (value.load(Ordering::Relaxed), ctrl.load(Ordering::Relaxed));
+        (value, ctrl, number)
+    }
+}
+
+/// Only the CPU itself changes its entry, with interrupts masked.
+static WANTED: [Wanted; MAX_CPUS] = [const { Wanted::new() }; MAX_CPUS];
 
 /// `ID_AA64DFR0_EL1`: the breakpoint and watchpoint slots of this CPU, at
 /// most [`MAX_SLOTS`] each, and its debug architecture (`DebugVer`), as
@@ -67,7 +172,14 @@ pub struct TaskDebug {
     wcr: [AtomicU32; MAX_SLOTS],
     /// Which of them are enabled: breakpoints low, watchpoints high.
     armed: AtomicU32,
+    /// `bps_disabled` ([`OVER_BREAKPOINT`]) and `wps_disabled`
+    /// ([`OVER_WATCHPOINT`]): the kinds that are off, also those of perf, until
+    /// the task has made one step.
+    over: AtomicU8,
 }
+
+const OVER_BREAKPOINT: u8 = 1;
+const OVER_WATCHPOINT: u8 = 2;
 
 impl TaskDebug {
     pub const fn new() -> Self {
@@ -78,6 +190,7 @@ impl TaskDebug {
             wvr: [const { AtomicU64::new(0) }; MAX_SLOTS],
             wcr: [const { AtomicU32::new(0) }; MAX_SLOTS],
             armed: AtomicU32::new(0),
+            over: AtomicU8::new(0),
         }
     }
 
@@ -88,6 +201,24 @@ impl TaskDebug {
 
     pub fn step(&self) -> bool {
         self.step.load(Ordering::Relaxed)
+    }
+
+    /// The task is to get past a breakpoint, or with `watch` a watchpoint, that
+    /// it hit: it makes a step with none of that kind. The caller sets
+    /// `SPSR_EL1.SS` in the frame that the task returns through.
+    pub fn step_over(&self, watch: bool) {
+        let kind = if watch {
+            OVER_WATCHPOINT
+        } else {
+            OVER_BREAKPOINT
+        };
+        self.over.fetch_or(kind, Ordering::Relaxed);
+    }
+
+    /// `try_step_suspended_breakpoints`: the task made a step. Whether that was
+    /// for [`Self::step_over`] alone, and not one that its tracer asked for.
+    pub fn stepped_over(&self) -> bool {
+        self.over.swap(0, Ordering::Relaxed) != 0 && !self.step()
     }
 
     /// Make `bps` and `wps` (value, control) the task's breakpoint and
@@ -107,7 +238,7 @@ impl TaskDebug {
             v.store(value, Ordering::Relaxed);
             c.store(ctrl & WCR_MASK, Ordering::Relaxed);
             if ctrl & 1 != 0 {
-                armed |= 1 << (16 + n);
+                armed |= 1 << (MAX_SLOTS + n);
             }
         }
         self.armed.store(armed, Ordering::Relaxed);
@@ -120,60 +251,33 @@ impl TaskDebug {
     /// EL1, on CPU `cpu`, which the caller does not leave meanwhile.
     pub unsafe fn switch_in(&self, cpu: usize) {
         let armed = self.armed.load(Ordering::Relaxed);
-        let step = self.step();
+        let over = self.over.load(Ordering::Relaxed);
+        let step = self.step() || over != 0;
+        let wanted = &WANTED[cpu];
         if armed == 0
             && !step
-            && ARMED[cpu].load(Ordering::Relaxed) == 0
-            && !MDSCR_ON[cpu].load(Ordering::Relaxed)
+            && wanted.task_armed.load(Ordering::Relaxed) == 0
+            && !wanted.step.load(Ordering::Relaxed)
         {
             return;
         }
-        // SAFETY: the caller's contract; masked, so no interrupt handler
-        // sees the per-CPU words and the registers apart.
-        narf_lib::sync::without_interrupts(|| unsafe { self.load(cpu, armed, step) });
-    }
-
-    /// # Safety
-    /// As [`TaskDebug::switch_in`], with interrupts masked.
-    unsafe fn load(&self, cpu: usize, armed: u32, step: bool) {
-        // Only the slots this CPU has: one a smaller CPU lacks is UNDEFINED
-        // to write, and the task's breakpoint there does not fire on it.
-        let (brps, wrps, _) = slots();
-        let stale = ARMED[cpu].load(Ordering::Relaxed);
-        let mut live = 0u32;
-        // SAFETY: EL1 (the caller's contract); every slot written is below
-        // this CPU's count.
-        unsafe {
-            if armed != 0 || step {
-                clear_os_lock();
+        // Masked, so no interrupt handler sees the per-CPU words and the
+        // registers apart.
+        narf_lib::sync::without_interrupts(|| {
+            let own = self.bvr.iter().chain(&self.wvr);
+            for (to, from) in wanted.task_value.iter().zip(own) {
+                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            for n in 0..MAX_SLOTS {
-                let (b, w) = (1u32 << n, 1u32 << (16 + n));
-                if n < brps && (armed | stale) & b != 0 {
-                    let on = armed & b != 0;
-                    let ctrl = if on {
-                        self.bcr[n].load(Ordering::Relaxed)
-                    } else {
-                        0
-                    };
-                    write_slot(false, n, self.bvr[n].load(Ordering::Relaxed), ctrl);
-                    live |= if on { b } else { 0 };
-                }
-                if n < wrps && (armed | stale) & w != 0 {
-                    let on = armed & w != 0;
-                    let ctrl = if on {
-                        self.wcr[n].load(Ordering::Relaxed)
-                    } else {
-                        0
-                    };
-                    write_slot(true, n, self.wvr[n].load(Ordering::Relaxed), ctrl);
-                    live |= if on { w } else { 0 };
-                }
+            let own = self.bcr.iter().chain(&self.wcr);
+            for (to, from) in wanted.task_ctrl.iter().zip(own) {
+                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            ARMED[cpu].store(live, Ordering::Relaxed);
-            set_mdscr(live != 0, step);
-        }
-        MDSCR_ON[cpu].store(live != 0 || step, Ordering::Relaxed);
+            wanted.task_armed.store(armed, Ordering::Relaxed);
+            wanted.step.store(step, Ordering::Relaxed);
+            wanted.over.store(over, Ordering::Relaxed);
+            // SAFETY: the caller's contract, with interrupts masked.
+            unsafe { reload(cpu) };
+        });
     }
 }
 
@@ -183,24 +287,205 @@ impl TaskDebug {
 /// # Safety
 /// EL1, on CPU `cpu`, which the caller does not leave meanwhile.
 pub unsafe fn switch_out(cpu: usize) {
-    let armed = ARMED[cpu].load(Ordering::Relaxed);
-    if armed == 0 && !MDSCR_ON[cpu].load(Ordering::Relaxed) {
+    let wanted = &WANTED[cpu];
+    if wanted.task_armed.load(Ordering::Relaxed) == 0 && !wanted.step.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: the caller's contract, with interrupts masked.
-    narf_lib::sync::without_interrupts(|| unsafe {
-        set_mdscr(false, false);
-        for n in 0..MAX_SLOTS {
-            if armed & (1 << n) != 0 {
-                write_slot(false, n, 0, 0);
-            }
-            if armed & (1 << (16 + n)) != 0 {
-                write_slot(true, n, 0, 0);
-            }
-        }
-        ARMED[cpu].store(0, Ordering::Relaxed);
-        MDSCR_ON[cpu].store(false, Ordering::Relaxed);
+    narf_lib::sync::without_interrupts(|| {
+        wanted.task_armed.store(0, Ordering::Relaxed);
+        wanted.step.store(false, Ordering::Relaxed);
+        wanted.over.store(0, Ordering::Relaxed);
+        // SAFETY: the caller's contract, with interrupts masked.
+        unsafe { reload(cpu) };
     });
+}
+
+/// Make `perf` the perf core's breakpoints and watchpoints on CPU `cpu`, all on
+/// user addresses. One that finds no slot is left out.
+///
+/// # Safety
+/// EL1, on CPU `cpu`, with interrupts masked.
+pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]) {
+    let wanted = &WANTED[cpu];
+    if perf.is_empty() && wanted.no_perf() {
+        return;
+    }
+    let mut len = [0usize; 2];
+    for (number, bp) in (1u8..).zip(perf) {
+        let kind = usize::from(bp.is_watchpoint());
+        if len[kind] == MAX_SLOTS {
+            continue;
+        }
+        let at = kind * MAX_SLOTS + len[kind];
+        wanted.perf_value[at].store(bp.addr, Ordering::Relaxed);
+        wanted.perf_ctrl[at].store(bp.encode(), Ordering::Relaxed);
+        wanted.perf_number[at].store(number, Ordering::Relaxed);
+        len[kind] += 1;
+    }
+    for (to, len) in wanted.perf_len.iter().zip(len) {
+        to.store(len as u8, Ordering::Relaxed);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { reload(cpu) };
+}
+
+/// Load the slots of CPU `cpu` again (`hw_breakpoint_reset`), which a reset may
+/// have left with anything.
+///
+/// # Safety
+/// EL1, on CPU `cpu`, with interrupts masked.
+pub unsafe fn restore(cpu: usize) {
+    // Each slot may be on.
+    ARMED[cpu].store(u32::MAX, Ordering::Relaxed);
+    // SAFETY: the caller's contract.
+    unsafe { reload(cpu) };
+}
+
+/// Where the `perf` breakpoints of one kind go, by slot, on a CPU with `count`
+/// slots of it, of which the task has `task`: each slot's place among them.
+fn place(task: u32, perf: usize, count: usize) -> [Option<usize>; MAX_SLOTS] {
+    let mut placed = [None; MAX_SLOTS];
+    let mut rest = 0..perf;
+    for (n, slot) in placed.iter_mut().enumerate().take(count) {
+        if task & (1 << n) == 0 {
+            *slot = rest.next();
+        }
+    }
+    placed
+}
+
+/// Load the slots of CPU `cpu` with what [`WANTED`] has for it
+/// (`arch_install_hw_breakpoint`): the task's where it has them, and perf's in
+/// those that are left.
+///
+/// # Safety
+/// EL1, on CPU `cpu`, with interrupts masked.
+unsafe fn reload(cpu: usize) {
+    let wanted = &WANTED[cpu];
+    // Only the slots this CPU has: one a smaller CPU lacks is UNDEFINED
+    // to write, and the task's breakpoint there does not fire on it.
+    let (brps, wrps, _) = slots();
+    let task_armed = wanted.task_armed.load(Ordering::Relaxed);
+    let over = wanted.over.load(Ordering::Relaxed);
+    let step = wanted.step.load(Ordering::Relaxed);
+    if step || task_armed != 0 || !wanted.no_perf() {
+        // SAFETY: EL1 (the caller's contract).
+        unsafe { clear_os_lock() };
+    }
+    let stale = ARMED[cpu].load(Ordering::Relaxed);
+    let mut live = 0u32;
+    for (kind, (count, off)) in [(brps, OVER_BREAKPOINT), (wrps, OVER_WATCHPOINT)]
+        .into_iter()
+        .enumerate()
+    {
+        let base = kind * MAX_SLOTS;
+        let task = task_armed >> base;
+        let perf = usize::from(wanted.perf_len[kind].load(Ordering::Relaxed));
+        let placed = place(task, perf, count);
+        for (slot, place) in placed.into_iter().enumerate().take(count) {
+            let n = base + slot;
+            let held = place.map_or(0, |place| base + place + 1);
+            wanted.held[n].store(held as u8, Ordering::Relaxed);
+            // toggle_bp_registers
+            let on = (held != 0 || task & (1 << slot) != 0) && over & off == 0;
+            let (value, ctrl) = if on {
+                live |= 1 << n;
+                let (value, ctrl, _) = wanted.in_slot(n);
+                (value, ctrl)
+            } else if stale & (1 << n) != 0 {
+                (0, 0)
+            } else {
+                continue;
+            };
+            // SAFETY: EL1 (the caller's contract), and the CPU has the slot.
+            unsafe { write_slot(kind == 1, slot, value, ctrl) };
+        }
+    }
+    ARMED[cpu].store(live, Ordering::Relaxed);
+    // SAFETY: EL1 (the caller's contract).
+    unsafe { set_mdscr(live != 0, step) };
+}
+
+/// Whose breakpoints or watchpoints a debug exception is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hits {
+    /// The numbers of the perf core's, as [`set_perf_breakpoints`] had them.
+    pub perf: u32,
+    /// The task has one of its own there.
+    pub task: bool,
+}
+
+impl Hits {
+    /// The breakpoint with this number ([`Wanted::in_slot`]).
+    fn add(&mut self, number: u8) {
+        match number {
+            0 => self.task = true,
+            number => self.perf |= 1u32.checked_shl(u32::from(number) - 1).unwrap_or(0),
+        }
+    }
+}
+
+/// `do_breakpoint`: which of this CPU's breakpoints are for the instruction at
+/// `pc`, in the exception that one raised.
+pub fn breakpoints_at(pc: u64) -> Hits {
+    let cpu = narf_lib::percpu::current_cpu();
+    let wanted = &WANTED[cpu];
+    let armed = ARMED[cpu].load(Ordering::Relaxed);
+    let mut hits = Hits::default();
+    for n in (0..MAX_SLOTS).filter(|n| armed & (1 << n) != 0) {
+        let (value, ctrl, number) = wanted.in_slot(n);
+        if value == pc & !3 && (ctrl >> 5) & (1 << (pc & 3)) != 0 {
+            hits.add(number);
+        }
+    }
+    hits
+}
+
+/// `get_distance_from_watchpoint`: how far the user address `addr` is from the
+/// bytes that the watchpoint `value`, `ctrl` watches.
+fn distance(addr: u64, value: u64, ctrl: u32) -> u64 {
+    // untagged_addr
+    let addr = addr & 0x00ff_ffff_ffff_ffff;
+    let bytes = (ctrl >> 5) as u8;
+    if bytes == 0 {
+        return u64::MAX;
+    }
+    let first = value + u64::from(bytes.trailing_zeros());
+    let last = value + u64::from(7 - bytes.leading_zeros());
+    if addr < first {
+        first - addr
+    } else {
+        addr.saturating_sub(last)
+    }
+}
+
+/// `do_watchpoint`: which of this CPU's watchpoints are for a load, or with
+/// `store` a store, at `addr`, in the exception that one raised. The address can
+/// be only near what is watched: with none that fits, the closest one is it.
+pub fn watchpoints_at(addr: u64, store: bool) -> Hits {
+    let cpu = narf_lib::percpu::current_cpu();
+    let wanted = &WANTED[cpu];
+    let armed = ARMED[cpu].load(Ordering::Relaxed);
+    let access = if store { 2 } else { 1 };
+    let mut hits = Hits::default();
+    let mut closest: Option<(u64, u8)> = None;
+    for n in (MAX_SLOTS..ALL_SLOTS).filter(|n| armed & (1 << n) != 0) {
+        let (value, ctrl, number) = wanted.in_slot(n);
+        if (ctrl >> 3) & access == 0 {
+            continue;
+        }
+        let away = distance(addr, value, ctrl);
+        if away == 0 {
+            hits.add(number);
+        }
+        if closest.is_none_or(|(least, _)| away < least) {
+            closest = Some((away, number));
+        }
+    }
+    if let Some((1.., number)) = closest {
+        hits.add(number);
+    }
+    hits
 }
 
 /// `MDSCR_EL1.MDE` (breakpoints and watchpoints) and `SS` (software step),
@@ -293,4 +578,53 @@ pub fn __test_read() -> (u64, u64, u64) {
     }
     compiler_fence(Ordering::SeqCst);
     (mdscr, bvr, bcr)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+pub mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// Where perf's breakpoints go beside a task's, how they are encoded, and which
+    /// watchpoint an access is near.
+    fn smoke_debug_slots_shared_with_perf() -> TestResult {
+        // The task has slots 0 and 2 of four.
+        let placed = place(0b101, 3, 4);
+        if placed[..5] != [None, Some(0), None, Some(1), None] {
+            return TestResult::Fail("perf's breakpoints are not in the slots that are left");
+        }
+        // Stores to the two bytes from 0x1002 on.
+        let watch = PerfBreakpoint {
+            addr: 0x1000,
+            control: 2,
+            mask: 0b1100,
+        };
+        let ctrl = watch.encode();
+        if ctrl != (0b1100 << 5) | (0b10 << 3) | (0b10 << 1) | 1 || watch.first_byte() != 0x1002 {
+            return TestResult::Fail("a watchpoint is not encoded as the CPU takes it");
+        }
+        for (addr, away) in [
+            (0x1002, 0),
+            (0x1003, 0),
+            (0x1000, 2),
+            (0x1010, 0xd),
+            (0x7f00_0000_0000_1003, 0),
+        ] {
+            if distance(addr, watch.addr, ctrl) != away {
+                return TestResult::Fail("an access has the wrong distance from a watchpoint");
+            }
+        }
+        let task = TaskDebug::new();
+        task.step_over(false);
+        task.step_over(true);
+        let first = task.stepped_over();
+        let second = task.stepped_over();
+        task.set_step(true);
+        task.step_over(false);
+        if (first, second, task.stepped_over()) != (true, false, false) {
+            return TestResult::Fail("a step of the kernel's own is not told from a tracer's");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/debug", smoke_debug_slots_shared_with_perf);
 }

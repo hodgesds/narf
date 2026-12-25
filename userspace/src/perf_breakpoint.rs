@@ -2,16 +2,17 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `PERF_TYPE_BREAKPOINT` on x86_64: events that count, and sample, what a
-//! debug register reports.
+//! `PERF_TYPE_BREAKPOINT`: events that count, and sample, what a debug register
+//! reports. `perf_breakpoint_arm64.rs` has what is different on arm64, where the
+//! handler of a breakpoint takes the place of that of the #DB.
 //!
 //! An event reserves a register when it is opened ([`Slots`]) and gives it back
 //! when it is closed. It has one for each child that inherited it, until the
-//! child exits ([`Breakpoint::inherit`]). On each CPU, the breakpoints of the CPU's own events and
-//! of the task that runs there are in the CPU's registers ([`INSTALLED`]):
-//! [`on_switch`] puts them there with the task, and [`settle`] wherever an event
-//! was enabled, disabled or changed. The #DB handler counts a hit
-//! ([`on_user_hits`], [`on_kernel_hits`]) and stages its sample as a counter's
+//! child exits ([`Breakpoint::inherit`]). On each CPU, the breakpoints of the
+//! CPU's own events and of the task that runs there are in the CPU's registers
+//! ([`INSTALLED`]): [`on_switch`] puts them there with the task, and [`settle`]
+//! wherever an event was enabled, disabled or changed. The #DB handler counts a
+//! hit ([`on_user_hits`], `on_kernel_hits`) and stages its sample as a counter's
 //! overflow does.
 //!
 //! What the handler needs of an event is in a [`Core`] of its own, since it can
@@ -37,16 +38,34 @@
 use super::*;
 use core::cell::UnsafeCell;
 use core::sync::atomic::fence;
+#[cfg(target_arch = "aarch64")]
+use narf_arch::aarch64::debug::{self as debugreg, PerfBreakpoint};
+#[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::debugreg::{self, PerfBreakpoint};
+#[cfg(target_arch = "x86_64")]
 use narf_linux_perf_uapi::{
     validate_breakpoint, BreakpointRefusal, HW_BREAKPOINT_LEN_4, HW_BREAKPOINT_LEN_8,
     HW_BREAKPOINT_X,
 };
 
+#[cfg(target_arch = "aarch64")]
+#[path = "perf_breakpoint_arm64.rs"]
+mod arm64;
+#[cfg(target_arch = "aarch64")]
+pub(super) use arm64::on_user_hits;
+#[cfg(target_arch = "aarch64")]
+use arm64::{kind_of, parse, ptrace_breakpoints, slots_of, KINDS, REGISTERS};
+
+/// `TYPE_MAX`: the kinds of breakpoints that have registers of their own.
+#[cfg(target_arch = "x86_64")]
+const KINDS: usize = 1;
 /// `HBP_NUM`.
+#[cfg(target_arch = "x86_64")]
 const REGISTERS: usize = 4;
 /// `TASK_SIZE_MAX`.
+#[cfg(target_arch = "x86_64")]
 const TASK_SIZE_MAX: u64 = 0x7fff_ffff_f000;
+#[cfg(target_arch = "x86_64")]
 const CAP_SYS_ADMIN: u32 = 21;
 /// `HW_BREAKPOINT_EMPTY` and `HW_BREAKPOINT_INVALID`.
 const TYPE_EMPTY: u32 = 0;
@@ -55,8 +74,27 @@ const TYPE_INVALID: u32 = 7;
 /// The breakpoint events that are open.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
+/// `find_slot_idx`.
+#[cfg(target_arch = "x86_64")]
+fn kind_of(_: u32) -> usize {
+    0
+}
+
+/// `hw_breakpoint_slots`.
+#[cfg(target_arch = "x86_64")]
+fn slots_of(_: usize) -> usize {
+    REGISTERS
+}
+
+/// How many breakpoints each thread that is or was traced has.
+#[cfg(target_arch = "x86_64")]
+fn ptrace_breakpoints(_: usize) -> BTreeMap<u64, usize> {
+    crate::ptrace::debugreg::breakpoints()
+}
+
 /// `arch_build_bp_info`: the debug register's settings for a breakpoint that
 /// [`validate_breakpoint`] accepts.
+#[cfg(target_arch = "x86_64")]
 fn registers_of(bp_type: u32, bp_addr: u64, bp_len: u64) -> PerfBreakpoint {
     // X86_BREAKPOINT_EXECUTE, X86_BREAKPOINT_WRITE and X86_BREAKPOINT_RW.
     let access = match bp_type {
@@ -86,6 +124,7 @@ fn registers_of(bp_type: u32, bp_addr: u64, bp_len: u64) -> PerfBreakpoint {
 }
 
 /// `hw_breakpoint_parse` for `attr`.
+#[cfg(target_arch = "x86_64")]
 fn parse(attr: &PerfEventAttr) -> Result<PerfBreakpoint, i64> {
     let (bp_type, addr, len) = (
         attr.bp_type,
@@ -113,9 +152,9 @@ fn parse(attr: &PerfEventAttr) -> Result<PerfBreakpoint, i64> {
     Ok(registers)
 }
 
-/// How many registers are spoken for (`struct bp_slots_histogram`,
+/// How many registers of one kind are spoken for (`struct bp_slots_histogram`,
 /// `task_bps_ht`). A thread's ptrace breakpoints are counted apart
-/// ([`crate::ptrace::debugreg::breakpoints`]).
+/// ([`ptrace_breakpoints`]).
 struct Slots {
     /// By CPU, those of events of the CPU (`cpu_pinned`).
     cpu: BTreeMap<usize, usize>,
@@ -123,15 +162,20 @@ struct Slots {
     task: BTreeMap<(u64, i32), usize>,
 }
 
-/// Lock order: before the table of the ptrace breakpoints, and nothing else.
-/// Both kinds are counted and made with it held, so that no two of them take the
-/// same register.
-static SLOTS: IrqSafeSpinLock<Slots> = IrqSafeSpinLock::new(Slots {
-    cpu: BTreeMap::new(),
-    task: BTreeMap::new(),
-});
+/// By kind. Lock order: before the table of the ptrace breakpoints, and nothing
+/// else. Those and the ones of events are counted and made with it held, so that
+/// no two of them take the same register.
+static SLOTS: IrqSafeSpinLock<[Slots; KINDS]> =
+    IrqSafeSpinLock::new([const { Slots::new() }; KINDS]);
 
 impl Slots {
+    const fn new() -> Self {
+        Self {
+            cpu: BTreeMap::new(),
+            task: BTreeMap::new(),
+        }
+    }
+
     fn of_cpu(&self, cpu: usize) -> usize {
         self.cpu.get(&cpu).copied().unwrap_or(0)
     }
@@ -184,15 +228,15 @@ impl Slots {
             .unwrap_or(0)
     }
 
-    /// `__reserve_bp_slot`.
+    /// `__reserve_bp_slot`, on `cpus` CPUs with `registers` of the kind each.
     fn reserve(
         &mut self,
         task: Option<u64>,
         cpu: i32,
-        cpus: usize,
+        (cpus, registers): (usize, usize),
         ptrace: &BTreeMap<u64, usize>,
     ) -> Result<(), i64> {
-        if self.taken(task, cpu, cpus, ptrace) >= REGISTERS {
+        if self.taken(task, cpu, cpus, ptrace) >= registers {
             return Err(ENOSPC);
         }
         match task {
@@ -225,14 +269,18 @@ fn release_in<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
     }
 }
 
-/// Run `change`, which makes ptrace breakpoints of the thread `task`, with how
-/// many it may have beside the perf events that there are. No perf breakpoint is
-/// reserved meanwhile.
-pub(super) fn with_room_for_ptrace<R>(task: u64, change: impl FnOnce(usize) -> R) -> R {
+/// Run `change`, which makes ptrace breakpoints of `kind` for the thread `task`,
+/// with how many it may have beside the perf events that there are. No perf
+/// breakpoint is reserved meanwhile.
+pub(super) fn with_room_for_ptrace<R>(
+    task: u64,
+    kind: usize,
+    change: impl FnOnce(usize) -> R,
+) -> R {
     let cpus = narf_lib::smp::cpu_id_bound();
     let slots = SLOTS.lock();
-    let taken = slots.taken(Some(task), -1, cpus, &BTreeMap::new());
-    change(REGISTERS.saturating_sub(taken))
+    let taken = slots[kind].taken(Some(task), -1, cpus, &BTreeMap::new());
+    change(slots_of(kind).saturating_sub(taken))
 }
 
 /// What the #DB handler knows of an event.
@@ -316,7 +364,7 @@ impl Core {
             overflow.counters = 1;
             overflow.spent = u32::from(spent);
             overflow.periods[0] = period;
-            overflow.addr = self.addr.load(Ordering::Acquire);
+            overflow.addr = self.registers().first_byte();
             // A signal for what the kernel did for the task is left to the
             // drain.
             let direct = user && self.attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0;
@@ -365,6 +413,8 @@ pub(super) struct Breakpoint {
     /// `None` for an event of the CPU `cpu`. Lock order: after [`SLOTS`].
     tasks: Option<IrqSafeSpinLock<Vec<u64>>>,
     cpu: i32,
+    /// The kind of the registers ([`kind_of`]). Changes with [`SLOTS`] locked.
+    kind: AtomicUsize,
     /// `attr.disabled`, which [`Self::modify`] can change.
     disabled: AtomicBool,
 }
@@ -414,10 +464,11 @@ impl Breakpoint {
         let mut tasks = Vec::new();
         tasks.try_reserve_exact(1).map_err(|_| ENOMEM)?;
         tasks.extend(task);
+        let kind = kind_of(attr.bp_type);
         {
             let mut slots = SLOTS.lock();
-            let ptrace = crate::ptrace::debugreg::breakpoints();
-            slots.reserve(task, cpu, cpus, &ptrace)?;
+            let ptrace = ptrace_breakpoints(kind);
+            slots[kind].reserve(task, cpu, (cpus, slots_of(kind)), &ptrace)?;
         }
         OPEN.fetch_add(1, Ordering::AcqRel);
         // Gives the register back if the rest fails.
@@ -425,6 +476,7 @@ impl Breakpoint {
             core,
             tasks: task.map(|_| IrqSafeSpinLock::new(tasks)),
             cpu,
+            kind: AtomicUsize::new(kind),
             disabled: AtomicBool::new(attr.flags & PERF_ATTR_FLAG_DISABLED != 0),
         };
         breakpoint.core.set_registers(parse(attr)?);
@@ -450,7 +502,7 @@ impl Breakpoint {
             return;
         };
         let mut slots = SLOTS.lock();
-        slots.add(child, self.cpu);
+        slots[self.kind.load(Ordering::Relaxed)].add(child, self.cpu);
         tasks.lock().push(child);
     }
 
@@ -463,7 +515,7 @@ impl Breakpoint {
         let mut tasks = tasks.lock();
         if let Some(index) = tasks.iter().position(|&task| task == child) {
             tasks.swap_remove(index);
-            slots.release(Some(child), self.cpu);
+            slots[self.kind.load(Ordering::Relaxed)].release(Some(child), self.cpu);
         }
     }
 
@@ -475,6 +527,7 @@ impl Breakpoint {
             return;
         };
         let mut slots = SLOTS.lock();
+        let slots = &mut slots[self.kind.load(Ordering::Relaxed)];
         let mut tasks = tasks.lock();
         for held in tasks.iter_mut() {
             let to = if *held == task {
@@ -488,6 +541,38 @@ impl Breakpoint {
             slots.add(to, self.cpu);
             *held = to;
         }
+    }
+
+    /// `modify_bp_slot`: registers of `kind` for those that it has, or none of
+    /// them.
+    fn change_kind(&self, kind: usize) -> Result<(), i64> {
+        let mut slots = SLOTS.lock();
+        let old = self.kind.load(Ordering::Relaxed);
+        if old == kind {
+            return Ok(());
+        }
+        let room = (narf_lib::smp::cpu_id_bound(), slots_of(kind));
+        let ptrace = ptrace_breakpoints(kind);
+        let Some(tasks) = &self.tasks else {
+            slots[kind].reserve(None, self.cpu, room, &ptrace)?;
+            slots[old].release(None, self.cpu);
+            self.kind.store(kind, Ordering::Relaxed);
+            return Ok(());
+        };
+        let tasks = tasks.lock();
+        for (done, &task) in tasks.iter().enumerate() {
+            if let Err(errno) = slots[kind].reserve(Some(task), self.cpu, room, &ptrace) {
+                for &task in &tasks[..done] {
+                    slots[kind].release(Some(task), self.cpu);
+                }
+                return Err(errno);
+            }
+        }
+        for &task in tasks.iter() {
+            slots[old].release(Some(task), self.cpu);
+        }
+        self.kind.store(kind, Ordering::Relaxed);
+        Ok(())
     }
 
     /// `modify_user_hw_breakpoint_check` of the event opened with `old`, which
@@ -508,6 +593,7 @@ impl Breakpoint {
         if same != *new {
             return Err(EINVAL);
         }
+        self.change_kind(kind_of(new.bp_type))?;
         self.core.set_registers(registers);
         let disabled = new.flags & PERF_ATTR_FLAG_DISABLED != 0;
         self.disabled.store(disabled, Ordering::Release);
@@ -588,6 +674,7 @@ impl Drop for Breakpoint {
         }
         {
             let mut slots = SLOTS.lock();
+            let slots = &mut slots[self.kind.load(Ordering::Relaxed)];
             match &self.tasks {
                 Some(tasks) => {
                     for &task in tasks.lock().iter() {
@@ -603,8 +690,8 @@ impl Drop for Breakpoint {
 
 type List = [Option<Arc<Core>>; REGISTERS];
 
-/// The perf breakpoints in the registers of a CPU, by the numbers that
-/// [`debugreg::perf_hits`] gives.
+/// The perf breakpoints in the registers of a CPU, in the order that
+/// [`debugreg::set_perf_breakpoints`] had them, which numbers them.
 struct Installed(UnsafeCell<List>);
 
 // SAFETY: only its CPU uses an entry, with interrupts masked, and changes it
@@ -832,7 +919,7 @@ pub(super) fn on_cgroup_switch(task: u64, cpu: usize) {
 /// in the mode `user` hit. `step`: a single step came with it, after which an
 /// instruction breakpoint fires again. Calls `signal` for each that the task is
 /// owed a SIGTRAP for. Returns whether an instruction breakpoint was among them.
-fn hits(numbers: u8, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> bool {
+fn hits(numbers: u32, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> bool {
     let cpu = narf_lib::percpu::current_cpu();
     IN_HITS[cpu].store(true, Ordering::Release);
     // SAFETY: this CPU's entry, in its #DB handler: it does not change while
@@ -840,7 +927,7 @@ fn hits(numbers: u8, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> b
     let list = unsafe { &*INSTALLED[cpu].0.get() };
     let mut resume = false;
     for (n, core) in list.iter().enumerate() {
-        let Some(core) = core.as_ref().filter(|_| numbers & (1u8 << n) != 0) else {
+        let Some(core) = core.as_ref().filter(|_| numbers & (1 << n) != 0) else {
             continue;
         };
         let execute = core.control.load(Ordering::Acquire) & 3 == 0;
@@ -859,6 +946,7 @@ fn hits(numbers: u8, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> b
 /// The running task hit the breakpoints `numbers` ([`debugreg::perf_hits`]) of
 /// this CPU in user mode, with the registers `state`. In the #DB handler with
 /// interrupts masked. Returns whether it has to resume with RF set.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn on_user_hits(numbers: u8, step: bool, state: &narf_scheduler::UserState) -> bool {
     use narf_arch::x86_64::segments::{USER_CS, USER_DS};
     let mut regs = [0; 34];
@@ -891,16 +979,27 @@ pub(super) fn on_user_hits(numbers: u8, step: bool, state: &narf_scheduler::User
         sp: state.rsp,
         regs,
     };
+    report_user_hits(u32::from(numbers), step, &interrupted)
+}
+
+/// [`hits`] in user mode with the registers `interrupted`, and the signals that
+/// the running task is owed for them.
+fn report_user_hits(
+    numbers: u32,
+    step: bool,
+    interrupted: &narf_interrupts::InterruptedUserState,
+) -> bool {
     let mut signals = [None; REGISTERS];
     let resume = {
-        // A sample may read what is watched.
+        // A sample may read what is watched. An arm64 kernel hits nothing.
+        #[cfg(target_arch = "x86_64")]
         let _disarmed = debugreg::NmiGuard::enter();
-        narf_interrupts::with_interrupted_state(state.rip, Some(&interrupted), || {
+        narf_interrupts::with_interrupted_state(interrupted.ip, Some(interrupted), || {
             let mut free = signals.iter_mut();
             hits(numbers, step, true, |core| {
                 if let Some(slot) = free.next() {
                     *slot = Some((
-                        core.addr.load(Ordering::Acquire),
+                        core.registers().first_byte(),
                         core.sig_data.load(Ordering::Acquire),
                     ));
                 }
@@ -915,8 +1014,9 @@ pub(super) fn on_user_hits(numbers: u8, step: bool, state: &narf_scheduler::User
 
 /// The kernel hit the breakpoints `numbers` of this CPU for the running task.
 /// In the #DB handler, within `with_interrupted_state` of what it interrupted.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn on_kernel_hits(numbers: u8) {
-    let _ = hits(numbers, false, false, |_| ());
+    let _ = hits(u32::from(numbers), false, false, |_| ());
 }
 
 /// `bp_slots` as `max_bp_pinned_slots` counts them: a task's own and those of
@@ -924,13 +1024,12 @@ pub(super) fn on_kernel_hits(numbers: u8) {
 /// the task that has the most.
 fn smoke_perf_breakpoint_slots() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let mut slots = Slots {
-        cpu: BTreeMap::new(),
-        task: BTreeMap::new(),
-    };
+    // Four CPUs with four registers.
+    const ROOM: (usize, usize) = (4, 4);
+    let mut slots = Slots::new();
     let none = BTreeMap::new();
     let mut reserve =
-        |task, cpu, ptrace: &BTreeMap<u64, usize>| slots.reserve(task, cpu, 4, ptrace);
+        |task, cpu, ptrace: &BTreeMap<u64, usize>| slots.reserve(task, cpu, ROOM, ptrace);
     // Two for the task anywhere, one on CPU 1 alone and one of CPU 1.
     let first = [(Some(7), -1), (Some(7), -1), (Some(7), 1), (None, 1)];
     if first
@@ -955,7 +1054,7 @@ fn smoke_perf_breakpoint_slots() -> narf_kernel_test::TestResult {
         return TestResult::Fail("ptrace breakpoints are not counted");
     }
     slots.release(Some(7), 1);
-    if slots.reserve(Some(7), 1, 4, &none).is_err() {
+    if slots.reserve(Some(7), 1, ROOM, &none).is_err() {
         return TestResult::Fail("a register was not given back");
     }
     for (task, cpu) in first {
@@ -986,10 +1085,8 @@ fn smoke_perf_breakpoint_children() -> narf_kernel_test::TestResult {
         bp_len_or_config2: 1,
         ..PerfEventAttr::default()
     };
-    let room = |task: u64| {
-        let slots = SLOTS.lock();
-        REGISTERS - slots.of_task(task, 0)
-    };
+    let kind = kind_of(attr.bp_type);
+    let has = |task: u64| SLOTS.lock()[kind].of_task(task, 0);
     let (Ok(first), Ok(second)) = (
         Breakpoint::open(&attr, Some(PARENT), -1),
         Breakpoint::open(&attr, Some(PARENT), -1),
@@ -998,21 +1095,21 @@ fn smoke_perf_breakpoint_children() -> narf_kernel_test::TestResult {
     };
     first.inherit(CHILD);
     second.inherit(CHILD);
-    if [PARENT, CHILD].map(room) != [2, 2] {
+    if [PARENT, CHILD].map(has) != [2, 2] {
         return TestResult::Fail("a child's breakpoints have no registers");
     }
     second.exec_transfer(CHILD, LEADER);
-    if [PARENT, CHILD, LEADER].map(room) != [2, 3, 3] {
+    if [PARENT, CHILD, LEADER].map(has) != [2, 1, 1] {
         return TestResult::Fail("an exec left a register with the old id");
     }
     second.disinherit(LEADER);
     second.disinherit(PARENT + 0x10);
-    if [PARENT, CHILD, LEADER].map(room) != [2, 3, 4] {
+    if [PARENT, CHILD, LEADER].map(has) != [2, 1, 0] {
         return TestResult::Fail("a child that exits does not give up its register alone");
     }
     drop(first);
     drop(second);
-    if [PARENT, CHILD, LEADER].map(room) != [4, 4, 4] {
+    if [PARENT, CHILD, LEADER].map(has) != [0, 0, 0] {
         return TestResult::Fail("a closed event left a register reserved");
     }
     TestResult::Pass
@@ -1023,6 +1120,7 @@ narf_kernel_test::kernel_test_in!(
 );
 
 /// The register settings of `arch_build_bp_info`.
+#[cfg(target_arch = "x86_64")]
 fn smoke_perf_breakpoint_registers() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     use narf_linux_perf_uapi::{HW_BREAKPOINT_RW, HW_BREAKPOINT_W};
@@ -1045,6 +1143,7 @@ fn smoke_perf_breakpoint_registers() -> narf_kernel_test::TestResult {
     }
     TestResult::Pass
 }
+#[cfg(target_arch = "x86_64")]
 narf_kernel_test::kernel_test_in!(
     "syscall_abi/perf_breakpoint",
     smoke_perf_breakpoint_registers

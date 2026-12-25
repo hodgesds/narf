@@ -619,9 +619,103 @@ fn smoke_abi_perf_breakpoints() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_breakpoints);
 
+/// Breakpoints of an arm64 CPU: which exception is for which event, that
+/// breakpoints and watchpoints are counted apart, and that one which becomes the
+/// other needs a register of that kind (`modify_bp_slot`).
+#[cfg(target_arch = "aarch64")]
+fn smoke_abi_perf_arm64_breakpoints() -> TestResult {
+    use narf_arch::aarch64::debug;
+    use narf_linux_perf_uapi::{HW_BREAKPOINT_W, HW_BREAKPOINT_X, PERF_TYPE_BREAKPOINT};
+    const ENOSPC: i64 = -crate::errno::ENOSPC;
+    with_setup(|| {
+        let watch = |bp_type: u32, addr: u64| PerfEventAttr {
+            bp_type,
+            bp_addr_or_config1: addr,
+            bp_len_or_config2: 8,
+            ..attr_of(PERF_TYPE_BREAKPOINT, 0, 0)
+        };
+        if open(&watch(HW_BREAKPOINT_W, 0x1_0001), 0, -1, -1) != Some(EINVAL) {
+            return Err("a watchpoint of more than eight aligned bytes was accepted");
+        }
+        let (breakpoints, _, _) = debug::slots();
+        let write = open_fd(&watch(HW_BREAKPOINT_W, 0x1_0000), 0, -1, -1)?;
+        let mut execute = alloc::vec![open_fd(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1)?];
+        let hits = narf_lib::sync::without_interrupts(|| {
+            let hits = [
+                debug::breakpoints_at(0x2_0000),
+                debug::watchpoints_at(0x1_0004, true),
+                debug::watchpoints_at(0x1_0004, false),
+                debug::breakpoints_at(0x2_0004),
+            ];
+            hit_breakpoints(hits[0].perf);
+            hits.map(|hits| (hits.perf.count_ones(), hits.task))
+        });
+        if hits != [(1, false), (1, false), (0, false), (0, false)] {
+            return Err("an exception is not for the breakpoint that is there");
+        }
+        let counts = (read_words::<1>(write), read_words::<1>(execute[0]));
+        if counts != (Some([0]), Some([1])) {
+            return Err("a hit was not counted by its event alone");
+        }
+        while let Some(fd @ 0..) = open(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1) {
+            execute.push(fd as u64);
+        }
+        if execute.len() != breakpoints {
+            return Err("a task has not as many breakpoints as the CPU, beside its watchpoint");
+        }
+        let becomes = watch(HW_BREAKPOINT_X, 0x3_0000);
+        let change = || {
+            ioctl(
+                write,
+                PERF_EVENT_IOC_MODIFY_ATTRIBUTES,
+                &becomes as *const _ as u64,
+            )
+        };
+        let full = change();
+        if let Some(fd) = execute.pop() {
+            close(fd);
+        }
+        let free = change();
+        execute.push(write);
+        let more = open(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1);
+        for fd in execute {
+            close(fd);
+        }
+        if (full, free, more) != (Some(ENOSPC), Some(0), Some(ENOSPC)) {
+            return Err("a watchpoint became a breakpoint without a register for it");
+        }
+        if debug::breakpoints_at(0x3_0000) != debug::Hits::default() {
+            return Err("a closed breakpoint is still installed");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_arm64_breakpoints);
+
+/// The running task hits the perf breakpoints `numbers` of this CPU.
+fn hit_breakpoints(numbers: u32) {
+    #[cfg(target_arch = "x86_64")]
+    let hit = || {
+        let state = narf_scheduler::UserState::default();
+        let _ = crate::perf_event::on_user_breakpoints(numbers as u8, false, &state);
+    };
+    #[cfg(target_arch = "aarch64")]
+    let hit = || {
+        let state = narf_interrupts::InterruptedUserState {
+            user: true,
+            abi: 1,
+            ip: 0,
+            sp: 0,
+            regs: [0; 34],
+        };
+        crate::perf_event::on_user_breakpoints(numbers, &state);
+    };
+    narf_lib::sync::without_interrupts(hit);
+}
+
 /// Each task that inherited a breakpoint has its own count of the hits, for the
 /// `PERF_RECORD_READ` at its end.
-#[cfg(target_arch = "x86_64")]
 fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
     use narf_linux_perf_uapi::{HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
     with_setup(|| {
@@ -640,11 +734,8 @@ fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
         let fd = open_fd(&attr, 0, cpu, -1)?;
         let ring = map(fd)?;
         crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
-        let state = narf_scheduler::UserState::default();
         narf_lib::sync::without_interrupts(|| {
-            let hit = || {
-                let _ = crate::perf_event::on_user_breakpoints(1, false, &state);
-            };
+            let hit = || hit_breakpoints(1);
             hit();
             crate::perf_event::on_task_switch(FAKE_TASK, false);
             crate::perf_event::on_task_switch(child, true);
@@ -667,7 +758,6 @@ fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_breakpoint_hits_of_a_thread

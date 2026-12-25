@@ -87,6 +87,38 @@ fn serve_fault<R>(frame: &TrapFrame, addr: u64, serve: impl FnOnce() -> R) -> R 
     narf_userspace::perf_event::with_fault(&state, addr, serve)
 }
 
+/// `do_breakpoint`, `do_watchpoint` and `try_step_suspended_breakpoints` for the
+/// exception `ec` that the running task took in user mode: perf events count
+/// their breakpoints, and the task goes on past them by a step without any. A
+/// breakpoint of its tracer's is for the tracer to get past. Returns whether that
+/// was all, with no signal for the exception itself.
+fn serve_debug_exception(frame: &mut TrapFrame, ec: u64, esr: u64, far: u64) -> bool {
+    use narf_arch::aarch64::debug;
+    use narf_scheduler::stackful::with_current_user_debug;
+    /// `DBG_SPSR_SS`.
+    const SPSR_SS: u64 = 1 << 21;
+    /// `ESR_ELx_WNR`.
+    const WNR: u64 = 1 << 6;
+    let watch = ec == EC_WATCHPT_LOW;
+    let hits = match ec {
+        EC_SOFTSTP_LOW => {
+            return with_current_user_debug(debug::TaskDebug::stepped_over).unwrap_or(false);
+        }
+        EC_BREAKPT_LOW => debug::breakpoints_at(frame.elr),
+        EC_WATCHPT_LOW => debug::watchpoints_at(far, esr & WNR != 0),
+        _ => return false,
+    };
+    if hits.perf != 0 {
+        narf_userspace::perf_event::on_user_breakpoints(hits.perf, &interrupted_state(frame));
+    }
+    // Also past one that is nobody's.
+    if hits.perf != 0 || !hits.task {
+        let _ = with_current_user_debug(|task| task.step_over(watch));
+        frame.spsr |= SPSR_SS;
+    }
+    !hits.task
+}
+
 /// Count a page fault of the running task that was healed without I/O.
 fn account_minor_fault() {
     narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -404,8 +436,9 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 ///   vector 1.
 /// - BREAKPT_LOW / WATCHPT_LOW → `breakpoint_handler` / `do_watchpoint` and
 ///   ptrace's `ptrace_hbptriggered`: SIGTRAP/TRAP_HWBKPT at the PC / FAR →
-///   `narf_userspace::SYNC_HW_BREAKPOINT`. Only a task's ptrace
-///   breakpoints, watchpoints and stepping arm these, all EL0-only.
+///   `narf_userspace::SYNC_HW_BREAKPOINT`. These are for a task's own
+///   breakpoints, watchpoints and stepping, all EL0-only;
+///   [`serve_debug_exception`] has taken what is perf's.
 const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Option<(u64, u64)> {
     match ec {
         EC_DATA_ABORT_LOWER_EL | EC_INSTRUCTION_ABORT_LOWER_EL => {
@@ -605,6 +638,15 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // fault it holds the misaligned PC (`el0_pc`), for a watchpoint the
         // address the access was to.
         el0_far = unsafe { sysreg::read_far_el1() };
+    }
+
+    if from_el0 && serve_debug_exception(frame, ec, esr, el0_far) {
+        // perf_sigtrap
+        let mut ctx = Aarch64TrapContext::from_svc(frame);
+        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+        }
+        return;
     }
 
     // A user exception nothing healed raises the user's signal through the

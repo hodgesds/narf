@@ -25,11 +25,7 @@ use narf_memory::KernelCharge;
 mod attr_rules;
 #[path = "perf_branches.rs"]
 mod branches;
-#[cfg(target_arch = "x86_64")]
 #[path = "perf_breakpoint.rs"]
-mod breakpoint;
-#[cfg(not(target_arch = "x86_64"))]
-#[path = "perf_breakpoint_none.rs"]
 mod breakpoint;
 #[path = "perf_callchain.rs"]
 mod callchain;
@@ -5334,10 +5330,22 @@ fn record_event_loss(cpu: usize, event_id: u64) {
 
 /// Run `change`, which makes ptrace breakpoints of the thread `task`, with how
 /// many it can have beside the perf events that there are (`reserve_bp_slot`).
+/// On arm64 breakpoints are the `kind` 0 and watchpoints 1; on x86_64 all are 0.
 /// `change` runs with a spinlock held that comes before the ptrace code's.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn with_room_for_ptrace_breakpoints<R>(task: u64, change: impl FnOnce(usize) -> R) -> R {
-    breakpoint::with_room_for_ptrace(task, change)
+pub(crate) fn with_room_for_ptrace_breakpoints<R>(
+    task: u64,
+    kind: usize,
+    change: impl FnOnce(usize) -> R,
+) -> R {
+    breakpoint::with_room_for_ptrace(task, kind, change)
+}
+
+/// `do_breakpoint` or `do_watchpoint` for the perf breakpoints `numbers` of this
+/// CPU, which the running task hit in user mode with the registers `state`. In
+/// the handler of the exception, with interrupts masked.
+#[cfg(target_arch = "aarch64")]
+pub fn on_user_breakpoints(numbers: u32, state: &narf_interrupts::InterruptedUserState) {
+    breakpoint::on_user_hits(numbers, state);
 }
 
 /// `hw_breakpoint_handler` for the perf breakpoints `numbers` of this CPU, which
@@ -7421,7 +7429,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     }
     let sampling = attr.sample_period_or_freq != 0;
     // Reserved until the event is freed.
-    #[cfg(target_arch = "x86_64")]
     let mut breakpoint = if attr.type_ == PERF_TYPE_BREAKPOINT {
         Some(open_try!(
             ctx,
@@ -7430,8 +7437,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         None
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let breakpoint = None;
     // perf_try_init_event looks at the registers when the PMU has the event.
     if is_software_type(attr.type_) {
         open_try!(ctx, attr_rules::check_extended_regs(&attr));
@@ -7709,7 +7714,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         sched_state.tasks = sched::TaskCounts::of(target_task, software_clock::is_clock(&attr));
     }
     let id = NEXT_PERF_EVENT_ID.fetch_add(1, Ordering::Relaxed);
-    #[cfg(target_arch = "x86_64")]
     if let Some(breakpoint) = &mut breakpoint {
         breakpoint.bind(id, group_id.unwrap_or(id), clock);
     }
@@ -8367,7 +8371,7 @@ fn is_supported_event(attr: &PerfEventAttr) -> bool {
         PERF_TYPE_SOFTWARE => attr.config <= PERF_COUNT_SW_CGROUP_SWITCHES,
         PERF_TYPE_TRACEPOINT => trace::exists(attr.config),
         // `perf_breakpoint`
-        PERF_TYPE_BREAKPOINT => cfg!(target_arch = "x86_64"),
+        PERF_TYPE_BREAKPOINT => true,
         _ => false,
     }
 }
