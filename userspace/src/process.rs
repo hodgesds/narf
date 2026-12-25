@@ -465,7 +465,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // With the file goes the reference on the mount it was opened through,
     // which its segments hold as `vma->vm_file` does.
     let mut interp_mount = None;
-    // `load_elf_binary` keeps it from being written to until it is loaded.
+    // `load_elf_binary` has it open until it is loaded, and then its segments do.
+    let mut interp_open: Option<crate::proc_identity::ExecutableFile> = None;
+    // Nobody writes to it until it is loaded.
     let mut _interp_run = None;
     let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
         .interp
@@ -522,13 +524,18 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 }
             }
             interp_mount = crate::handlers::mount_active_at(task, &resolved);
-            match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
-                Ok(run) => _interp_run = run,
+            _interp_run = match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
+                Ok(run) => run,
                 Err(errno) => {
                     interp_refused = Some(errno);
                     return None;
                 }
-            }
+            };
+            let ops = alloc::sync::Arc::clone(&opened.0);
+            let interpreter = crate::handlers::executable_running(ops, &resolved, None);
+            interpreter.opened_to_run();
+            interpreter.accessed();
+            interp_open = Some(interpreter);
             Some(opened)
         });
     if let Some(errno) = interp_refused {
@@ -591,13 +598,14 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                     };
                     // What `/proc/<pid>/maps` printed from the exec image
                     // table for these segments, now on their owner rows.
+                    let opened = interp_open.as_ref().and_then(|file| file.opened.as_ref());
                     let provenance = alloc::sync::Arc::new(crate::mapped_file::MappingProvenance {
                         device: file.inode_attrs().dev,
                         inode: file.ino(),
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
                         _mount: interp_mount.take(),
-                        file: None,
+                        file: opened.map(alloc::sync::Arc::downgrade),
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
                     // (argument above): the interp segments cannot collide

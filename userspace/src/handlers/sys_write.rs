@@ -49,6 +49,12 @@ fn park_for_write_now(
 }
 
 pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_write(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::MODIFY);
+}
+
+fn vfs_write(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let user_ptr = args.arg1;
@@ -108,7 +114,12 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
             let context = handler_sys_ioctl::DeviceIoctlContext::new(endpoint.status_flags);
             match io.write_user(user_ptr, count, &context) {
-                Ok(written) => ctx.set_return(SyscallReturn::ok(written)),
+                Ok(written) => {
+                    if written != 0 {
+                        endpoint.modified();
+                    }
+                    ctx.set_return(SyscallReturn::ok(written));
+                }
                 Err(errno) => ctx.set_return(errno_ret(errno)),
             }
             return;
@@ -500,7 +511,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        endpoint.modified();
+        endpoint.transferred(crate::fsnotify::bits::MODIFY);
         // Re-enqueue a FIFO reader parked on the empty buffer (see the helper).
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }

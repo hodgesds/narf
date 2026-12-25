@@ -322,6 +322,7 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
     }
 
     if copied != 0 {
+        input.accessed();
         output.modified();
     }
     // `generic_write_sync` for the destination, as in `copy_fd_to_fd`: an

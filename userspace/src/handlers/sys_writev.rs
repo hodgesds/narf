@@ -75,6 +75,12 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
 /// [`sys_writev`] with the `RWF_*` flags of a pwritev2(2) that writes at the
 /// file's own position. The caller has looked at them.
 pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_writev(ctx, rwf);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::MODIFY);
+}
+
+fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let task = current_task_id();
@@ -407,7 +413,7 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        endpoint.modified();
+        endpoint.transferred(crate::fsnotify::bits::MODIFY);
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

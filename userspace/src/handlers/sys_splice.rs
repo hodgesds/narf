@@ -288,6 +288,12 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(copy_fs_errno(error)));
         }
         Ok(total) => {
+            if total != 0 {
+                // In this order, so that they merge with those of a sink that says
+                // the same itself.
+                output.modified();
+                input.accessed();
+            }
             // __do_splice writes explicit offsets back only after a
             // nonnegative result, in off_out then off_in order.
             if let Some(start) = explicit_out {

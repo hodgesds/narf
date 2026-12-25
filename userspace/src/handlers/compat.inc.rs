@@ -4656,16 +4656,15 @@ const _: () = assert!(BRK_ARENA_TOP <= narf_memory::AddressSpace::MMAP_CURSOR_BA
 const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
-/// the file's size at open time, its resolved host path for mount policy,
-/// the mount identity selected together with that opened file, and what keeps
-/// the file from being written to.
+/// the file's size at open time, its resolved host path for mount policy, and
+/// the open file, on the mount selected together with it, which keeps the file
+/// from being written to.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
-    (u64, bool),
-    Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    crate::proc_identity::ExecutableFile,
 );
 
 /// The image an `execve` is loading, as something the ELF loader can READ from
@@ -5057,6 +5056,12 @@ fn do_execve_resolved(
         // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
+        // `open_exec`'s `f_path.mnt`: the mount the image was found on, if it is
+        // still the one covering its path.
+        let active = crate::mqueue::mount_reference(current_task_id(), ep, Some(mount.0))
+            .map(|(_, active)| active);
+        let file = opened_executable(alloc::sync::Arc::clone(&ops), ep, Some(mount), active, run);
+        file.opened_to_run();
         let file_size = stat.size as usize;
         if file_size == 0 {
             return Err(-ENOEXEC); // ENOEXEC — empty file is not an executable
@@ -5119,8 +5124,9 @@ fn do_execve_resolved(
             }
         }
         buf.truncate(off);
+        file.accessed();
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
+        Ok((buf, ops, file_size as u64, walked.into_path(), file))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -5161,17 +5167,17 @@ fn do_execve_resolved(
             return;
         };
         let mut depth = 0u32;
-        // Nobody writes to a script before its interpreter was opened.
-        let mut _script = None;
+        // A script is open, and nobody writes to it, until its interpreter is.
+        let mut script = None;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path, mount, run) = match read_exec(walked)
-            {
+            let (prefix, resolved_ops, file_size, mount_path, file) = match read_exec(walked) {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
                     return;
                 }
             };
+            drop(script.take());
             if prefix.len() >= 2 && &prefix[..2] == b"#!" {
                 if depth >= 4 {
                     ctx.set_return(errno_ret(ELOOP)); // -ELOOP
@@ -5215,7 +5221,7 @@ fn do_execve_resolved(
                 };
                 cur_name = interp.into();
                 cur_argv = new_argv;
-                _script = run;
+                script = Some(file);
                 continue;
             }
             if file_size < 64 {
@@ -5227,18 +5233,7 @@ fn do_execve_resolved(
                 ops: alloc::sync::Arc::clone(&resolved_ops),
                 size: file_size,
             };
-            // `open_exec`'s `f_path.mnt`: the mount the image was found on, if
-            // it is still the one covering its path.
-            let active =
-                crate::mqueue::mount_reference(current_task_id(), &mount_path, Some(mount.0))
-                    .map(|(_, active)| active);
-            exe_identity = Some(opened_executable(
-                resolved_ops.clone(),
-                &mount_path,
-                Some(mount),
-                active,
-                run,
-            ));
+            exe_identity = Some(file);
             exec_file = Some(resolved_ops);
             // Where the links that were followed led to.
             cur_path = name_for(current_task_id(), &mount_path);
@@ -6163,7 +6158,7 @@ fn read_file_image(
     let name = description.name();
     // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file, on the
     // mount it was opened through.
-    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_PATH);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_RDONLY);
     crate::fd::names::bind_again(&opened, description);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
@@ -6171,6 +6166,8 @@ fn read_file_image(
         mount_root: name.is_some_and(|name| name.mount_root),
         opened: Some(opened),
     };
+    file.opened_to_run();
+    file.accessed();
     // A file of a mounted filesystem is read as it is needed, like one that a
     // path leads to.
     if !crate::landlock::is_internal(&*ops) {
@@ -11677,10 +11674,23 @@ pub fn set_proc_exe_at(task: u64, path: &str) {
     set_proc_exe_image(task, &alloc::format!("{HOST_ANCHORED}{path}"), file);
 }
 
-/// [`opened_executable`] on the mount that the host path `path` is on.
+/// [`opened_executable`] on the mount that the host path `path` is on, for a program
+/// that runs already. Who starts it (`umh`) asked before, and nobody writes to the
+/// program that the system boots with.
 fn executable_at(
     ops: Arc<dyn narf_filesystem::FileOps>,
     path: &str,
+) -> crate::proc_identity::ExecutableFile {
+    let active = mount_active_at(current_task_id(), path);
+    let run = crate::fd::deny_write_access(&ops, active.as_deref());
+    executable_running(ops, path, run.ok().flatten())
+}
+
+/// [`opened_executable`] on the mount that the host path `path` is on.
+pub(crate) fn executable_running(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    path: &str,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     let mount = match current_mount_namespace() {
         Some(ns) => ns.mount_reference_at(path),
@@ -11690,10 +11700,7 @@ fn executable_at(
         Some((id, root, active)) => (Some((id, root)), Some(active)),
         None => (None, None),
     };
-    // This one runs already. Who starts it (`umh`) asked before, and nobody writes to
-    // the program that the system boots with.
-    let run = crate::fd::deny_write_access(&ops, active.as_deref());
-    opened_executable(ops, path, mount, active, run.ok().flatten())
+    opened_executable(ops, path, mount, active, run)
 }
 
 /// `do_open_execat`: the program `ops` was found at the host path `path`, on the
@@ -11709,7 +11716,7 @@ fn opened_executable(
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;
     let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));
-    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_PATH);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_RDONLY);
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);

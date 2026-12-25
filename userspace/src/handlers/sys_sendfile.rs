@@ -142,7 +142,13 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
     };
     let (result, advanced) =
         match copied {
-            Ok(total) => (total as i64, total as u64),
+            Ok(total) => {
+                if total != 0 {
+                    input.accessed();
+                    output.modified();
+                }
+                (total as i64, total as u64)
+            }
             Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)) => {
                 if output.nonblocking() {
                     (-EAGAIN, 0)

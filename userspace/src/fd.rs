@@ -133,9 +133,10 @@ pub(crate) struct OpenFileDescription {
     fasync: IrqSafeSpinLock<FasyncConfig>,
     /// Persistent-readiness subscription key reserved for this description.
     fasync_waiter_id: u64,
-    /// Used only to remove the persistent readiness callback when the last
-    /// alias closes. Weak avoids a description -> file -> waker -> description
-    /// cycle; the callback itself also retains only a Weak description.
+    /// Used only when the last alias closes: to remove the persistent readiness
+    /// callback, and to tell of the close of a pipe or a socket. Weak avoids a
+    /// description -> file -> waker -> description cycle; the callback itself also
+    /// retains only a Weak description.
     fasync_ops: Weak<dyn FileOps>,
     /// What the file names — Linux `file::f_path`, kept as [`names`]
     /// describes. Set when the file is opened by path and read by everything
@@ -263,6 +264,9 @@ impl Drop for OpenFileDescription {
         let writable = accmode == O_WRONLY || accmode == O_RDWR;
         if let Some(name) = names::unbind(self) {
             crate::fsnotify::hooks::closed(&name, writable, self.is_unnotified());
+        } else if !self.is_unnotified() {
+            // The descriptor lets go of the file after this.
+            crate::fsnotify::hooks::closed_unnamed(&self.fasync_ops, writable);
         }
     }
 }
@@ -270,9 +274,9 @@ impl Drop for OpenFileDescription {
 pub(crate) type Description = Arc<OpenFileDescription>;
 
 /// An open file that no descriptor leads to: the one a program runs from
-/// (`mm->exe_file`). It has no name until it is bound to one, and like an
-/// `O_PATH` file it sends no close event. `run` is what [`deny_write_access`]
-/// said of it.
+/// (`mm->exe_file`), opened with `O_RDONLY`, or a place alone (`struct path`), with
+/// `O_PATH`. It has no name until it is bound to one. `run` is what
+/// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
     ops: &Arc<dyn FileOps>,
     run: Option<Arc<WriteCount>>,

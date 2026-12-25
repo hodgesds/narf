@@ -331,12 +331,14 @@ What an event is about besides its inode comes from the name of the open file
 directory once somebody watches a directory; before that nobody asks.
 
 `fsnotify::hooks` is what the system calls say, in Linux's order: an open that
-creates is `CREATE`, `OPEN` and, with `O_TRUNC`, `MODIFY`; `unlink` `ATTRIB` for the inode,
+creates is `CREATE`, `OPEN` and, with `O_TRUNC`, `MODIFY`; an exec `OPEN | OPEN_EXEC`
+for the program, each script and the ELF interpreter; `unlink` `ATTRIB` for the inode,
 `DELETE_SELF` if it is gone, and then `DELETE`; `link` `ATTRIB` and `CREATE`; `rename`
 `RENAME`, `MOVED_FROM`, `MOVED_TO` (one cookie), `ATTRIB` of what it replaces,
 `MOVE_SELF`, and the end of what it replaced. A change of both times is `ATTRIB`, of
 one `ACCESS` or `MODIFY`; a truncation that takes a set-user-ID bit is one event with
-`MODIFY | ATTRIB`. `O_PATH` opens and the descriptors that fanotify
+`MODIFY | ATTRIB`. `sendfile`, `copy_file_range`, `splice`, `tee`, `vmsplice` and
+asynchronous I/O tell of both files. `O_PATH` opens and the descriptors that fanotify
 hands out (`FMODE_NONOTIFY`) tell nobody. A rename of one name of a file to another
 name of it does nothing and tells nobody.
 What the kernel changes in `cgroup.events` is told by superblock and inode.

@@ -2243,6 +2243,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 if let Some(path) = peer_path {
                     let mount_id = current_mount_id_at(&path);
                     crate::mqueue::register_fd_path_owned(task, f, path, mount_id);
+                    crate::fsnotify::hooks::opened(task, f);
                 }
                 ctx.set_return(SyscallReturn::ok(f as u64));
             }

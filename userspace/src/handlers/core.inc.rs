@@ -6891,6 +6891,31 @@ enum CopyFdError {
     Fs(narf_filesystem::FsError),
 }
 
+/// `fsnotify_access` or `fsnotify_modify`, which `mask` is, for a read or a write of
+/// the calling task's descriptor `fd` if that is a socket. The families have ways of
+/// their own to move the bytes, so it goes by what the call returns.
+#[inline]
+fn socket_transferred(ctx: &dyn TrapContext, fd: u32, mask: u32) {
+    use crate::fsnotify::mark;
+    if mark::interested(mask) && mark::watches_unmounted() {
+        tell_socket_transfer(ctx, fd, mask);
+    }
+}
+
+#[inline(never)]
+fn tell_socket_transfer(ctx: &dyn TrapContext, fd: u32, mask: u32) {
+    let returned = ctx.pending_return();
+    if !returned.is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 > 0) {
+        return;
+    }
+    let Some(file) = fd::lookup(current_task_id(), fd) else {
+        return;
+    };
+    if file.ops.stat().mode.file_type == narf_filesystem::FileType::Socket {
+        crate::fsnotify::hooks::on_file(&file.description, &*file.ops, mask);
+    }
+}
+
 /// One fd-table snapshot held across a sendfile/splice transfer.  Linux's
 /// `fdget()` pins the open file while the syscall runs; cloning the FileOps
 /// Arc gives NARF the same lifetime even if a CLONE_FILES peer closes the
@@ -6929,9 +6954,25 @@ impl CopyFdEndpoint {
         self.status_flags & crate::fd::O_APPEND != 0
     }
 
+    /// `fsnotify_access`: something was read.
+    fn accessed(&self) {
+        crate::fsnotify::hooks::accessed(&self.description, &*self.ops);
+    }
+
     /// `fsnotify_modify`: something was written.
     fn modified(&self) {
         crate::fsnotify::hooks::modified(&self.description, &*self.ops);
+    }
+
+    /// [`Self::accessed`] or [`Self::modified`] in a call that has
+    /// [`socket_transferred`] tell of sockets.
+    fn transferred(&self, mask: u32) {
+        use crate::fsnotify::{hooks, mark};
+        let is_socket = || self.ops.stat().mode.file_type == narf_filesystem::FileType::Socket;
+        // Nobody is told of a socket while nobody watches one.
+        if mark::interested(mask) && !(mark::watches_unmounted() && is_socket()) {
+            hooks::on_file(&self.description, &*self.ops, mask);
+        }
     }
 
     fn is_pipe(&self) -> bool {
@@ -7032,6 +7073,9 @@ fn read_pipe_user(
     loop {
         match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
+                if n != 0 {
+                    endpoint.accessed();
+                }
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
             }
@@ -7181,6 +7225,7 @@ unsafe fn write_pipe_user(
         slept = true;
     }
     if total != 0 {
+        endpoint.modified();
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
@@ -7407,12 +7452,7 @@ fn copy_fd_to_tty(
     match end {
         Err(None) if total == 0 => None,
         Err(Some(error)) if total == 0 => Some(Err(CopyFdError::Fs(error))),
-        _ => {
-            if total != 0 {
-                output.modified();
-            }
-            Some(Ok(total))
-        }
+        _ => Some(Ok(total)),
     }
 }
 
@@ -7902,9 +7942,6 @@ fn copy_fd_to_fd(
         }
     }
 
-    if total != 0 {
-        output.modified();
-    }
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams
@@ -11481,6 +11518,41 @@ fn xattr_set_core(
     args: XattrSetArgs,
     ctx: &mut dyn TrapContext,
 ) {
+    let place = xattr_place(&path, held.as_ref());
+    if xattr_store(path, held, args, ctx) {
+        xattr_changed(place);
+    }
+}
+
+/// What an xattr call changes, if somebody watches for that: the host path, and
+/// the open file for one that no path leads to.
+type XattrPlace = Option<(alloc::string::String, Option<fd::Description>)>;
+
+fn xattr_place(path: &str, held: Option<&HeldXattr>) -> XattrPlace {
+    use crate::fsnotify::{bits, mark};
+    mark::interested(bits::ATTRIB).then(|| {
+        let opened = held.and_then(|held| held.opened.clone());
+        (alloc::string::String::from(path), opened)
+    })
+}
+
+/// `fsnotify_xattr`.
+fn xattr_changed(place: XattrPlace) {
+    use crate::fsnotify::{bits, hooks};
+    match place {
+        Some((_, Some(opened))) => hooks::changed_name(&opened, bits::ATTRIB),
+        Some((path, None)) => hooks::changed(&path, bits::ATTRIB),
+        None => {}
+    }
+}
+
+/// What [`xattr_set_core`] does, and whether it was done.
+fn xattr_store(
+    path: CheckedPath,
+    held: Option<HeldXattr>,
+    args: XattrSetArgs,
+    ctx: &mut dyn TrapContext,
+) -> bool {
     let XattrSetArgs {
         name,
         mut value,
@@ -11491,7 +11563,7 @@ fn xattr_set_core(
     // the inode: an attribute is state on the filesystem like any other.
     if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
@@ -11509,14 +11581,14 @@ fn xattr_set_core(
     .and_then(|()| xattr_resolve_name(&name));
     if let Err(errno) = checked {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     if name == XATTR_NAME_CAPS {
         value = match caps_from_user(task, value) {
             Ok(value) => value,
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         };
     }
@@ -11526,7 +11598,7 @@ fn xattr_set_core(
     // happily accept the create.
     if flags & XATTR_CREATE != 0 && xattr_side_contains(&path, &name) {
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
-        return;
+        return false;
     }
     let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
@@ -11544,7 +11616,7 @@ fn xattr_set_core(
             }
             let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
-            return;
+            return true;
         }
         // `XATTR_REPLACE` of a side-tabled value the real store does
         // not hold: the attribute exists, so the replace lands in the
@@ -11561,12 +11633,12 @@ fn xattr_set_core(
         // kernel refused.
         Some(Err(narf_filesystem::FsError::Unsupported)) if is_acl_xattr(&name) => {
             ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
-            return;
+            return false;
         }
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         }
         None => {}
@@ -11575,7 +11647,7 @@ fn xattr_set_core(
     // any name.
     if !xattr_side_contains(&path, &name) && !xattr_side_table_serves(&path, &name) {
         ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
-        return;
+        return false;
     }
     let key = (path.into_path(), name);
     let mut g = XATTR_TABLE.lock();
@@ -11583,17 +11655,18 @@ fn xattr_set_core(
     let exists = m.contains_key(&key);
     if flags & XATTR_CREATE != 0 && exists {
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
-        return;
+        return false;
     }
     if flags & XATTR_REPLACE != 0 && !exists {
         ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-        return;
+        return false;
     }
     if key.1 == XATTR_NAME_CAPS {
         note_caps_given(target.as_ref());
     }
     m.insert(key, value);
     ctx.set_return(SyscallReturn::ok(0));
+    true
 }
 
 /// `target` has just been given `security.capability`: a file whose attribute
@@ -11786,10 +11859,23 @@ fn xattr_remove_core(
     name: alloc::string::String,
     ctx: &mut dyn TrapContext,
 ) {
+    let place = xattr_place(&path, held.as_ref());
+    if xattr_forget(path, held, name, ctx) {
+        xattr_changed(place);
+    }
+}
+
+/// What [`xattr_remove_core`] does, and whether it was done.
+fn xattr_forget(
+    path: CheckedPath,
+    held: Option<HeldXattr>,
+    name: alloc::string::String,
+    ctx: &mut dyn TrapContext,
+) -> bool {
     let task = current_task_id();
     if let Err(errno) = xattr_want_write(&path, held.as_ref()) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let sb_flags = xattr_sb_flags(&path, held.as_ref());
     let target = held
@@ -11802,7 +11888,7 @@ fn xattr_remove_core(
         .and_then(|()| xattr_resolve_name(&name))
     {
         ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
+        return false;
     }
     let removed = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.remove_xattr(&name)),
@@ -11816,23 +11902,20 @@ fn xattr_remove_core(
             xattr_side_remove(&path, &name);
             let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
-            return;
+            return true;
         }
         // The real store does not hold it, but the side table may
         // (overlay copy-up): removing that entry is the remove, and
         // only a miss in both stores is ENODATA.
         Some(Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::NoData)) => {
-            if xattr_side_remove(&path, &name) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-            }
-            return;
+            let removed = xattr_side_remove(&path, &name);
+            ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+            return removed;
         }
         Some(Err(error)) => {
             if let Some(errno) = xattr_errno(error) {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
-                return;
+                return false;
             }
         }
         None => {}
@@ -11842,11 +11925,9 @@ fn xattr_remove_core(
         let mut g = XATTR_TABLE.lock();
         g.as_mut().map(|m| m.remove(&key).is_some())
     };
-    if removed == Some(true) {
-        ctx.set_return(SyscallReturn::ok(0));
-    } else {
-        ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
-    }
+    let removed = removed == Some(true);
+    ctx.set_return(SyscallReturn::ok(if removed { 0 } else { XE_NODATA as u64 }));
+    removed
 }
 
 // ── utime / utimes / futimesat / utimensat — real mtime updates ─────
@@ -12017,7 +12098,7 @@ pub(crate) fn do_utimes(
             .flatten()
         };
         match file {
-            Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
+            Some(file) => utimes_fd(ctx, task, file, times),
             None => ctx.set_return(errno_ret(EBADF)),
         }
         return;
@@ -14398,8 +14479,12 @@ fn transfer_iovecs_at(
         }
     }
 
-    if is_write && total != 0 {
-        endpoint.modified();
+    if total != 0 {
+        if is_write {
+            endpoint.modified();
+        } else {
+            endpoint.accessed();
+        }
     }
     Ok((start, total))
 }

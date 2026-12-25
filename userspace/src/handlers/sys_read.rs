@@ -249,6 +249,12 @@ pub(super) fn read_fanotify(
 
 /// `read(fd, buf, count)` with Linux `vfs_read` ordering and partial progress.
 pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_read(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::ACCESS);
+}
+
+fn vfs_read(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let user_ptr = args.arg1;
@@ -310,7 +316,12 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             let status_flags = endpoint.status_flags;
             let context = handler_sys_ioctl::DeviceIoctlContext::new(status_flags);
             match io.read_user(user_ptr, count, &context) {
-                Ok(read) => ctx.set_return(SyscallReturn::ok(read)),
+                Ok(read) => {
+                    if read != 0 {
+                        endpoint.accessed();
+                    }
+                    ctx.set_return(SyscallReturn::ok(read));
+                }
                 Err(EAGAIN) if !endpoint.nonblocking() => {
                     if has_interrupting_signal(task) {
                         ctx.set_return(errno_ret(EINTR));
@@ -693,6 +704,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // Mirror of the fifo wake in sys_write: draining a FIFO makes room, so a
     // writer parked on a full buffer must be re-enqueued now (see the helper).
     if total != 0 {
+        endpoint.transferred(crate::fsnotify::bits::ACCESS);
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }
     note_read_for_readahead(&endpoint, read_start, total);

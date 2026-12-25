@@ -38,6 +38,12 @@ fn scatter_to_iovecs(
 /// vector is range-checked before I/O; effective length is MAX_RW_COUNT-capped;
 /// and errors after a transferred prefix return that prefix.
 pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_readv(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::ACCESS);
+}
+
+fn vfs_readv(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let task = current_task_id();
@@ -209,7 +215,12 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         })
     {
         match outcome {
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
+            Ok(n) => {
+                if n != 0 {
+                    endpoint.transferred(crate::fsnotify::bits::ACCESS);
+                }
+                ctx.set_return(SyscallReturn::ok(n as u64));
+            }
             Err(handler_sys_read::TransactionalReadError::User(errno)) => {
                 ctx.set_return(errno_ret(errno as i64));
             }
@@ -359,6 +370,9 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
 
     if !endpoint.ops.is_stream() {
         endpoint.description.set_offset(offset);
+    }
+    if total != 0 {
+        endpoint.transferred(crate::fsnotify::bits::ACCESS);
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

@@ -30,6 +30,23 @@ pub(crate) struct ExecutableFile {
     pub opened: Option<crate::fd::Description>,
 }
 
+impl ExecutableFile {
+    /// `fsnotify_open`, for a file that was opened with `__FMODE_EXEC`.
+    pub(crate) fn opened_to_run(&self) {
+        use crate::fsnotify::{bits, hooks};
+        if let Some(opened) = &self.opened {
+            hooks::on_file(opened, &*self.ops, bits::OPEN | bits::OPEN_EXEC);
+        }
+    }
+
+    /// `fsnotify_access`: the kernel has read the file.
+    pub(crate) fn accessed(&self) {
+        if let Some(opened) = &self.opened {
+            crate::fsnotify::hooks::accessed(opened, &*self.ops);
+        }
+    }
+}
+
 impl core::fmt::Debug for ExecutableFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("ExecutableFile")

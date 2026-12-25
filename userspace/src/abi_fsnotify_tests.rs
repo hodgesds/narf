@@ -20,6 +20,7 @@ use crate::abi_fsnotify_ns_tests::{at, create, mount, told, touch, watch_for};
 use crate::abi_test_support::*;
 
 const O_WRONLY: u64 = 0o1;
+const O_RDWR: u64 = 0o2;
 const O_CREAT: u64 = 0o100;
 const O_TRUNC: u64 = 0o1000;
 const O_DIRECTORY: u64 = 0o200_000;
@@ -578,6 +579,206 @@ kernel_test_in!(
     "syscall_abi/inotify",
     smoke_abi_inotify_directory_events_in_order
 );
+
+/// What a file is told of each call that reads, writes or changes it.
+fn smoke_abi_inotify_file_events_of_each_call() -> TestResult {
+    const UTIME_OMIT: u64 = 0x3fff_fffe;
+    with_file(|| {
+        let file = open(FILE, O_RDWR)?;
+        let mut pipe = [0i32; 2];
+        let made = call(Syscall::Pipe2.raw(), a1(pipe.as_mut_ptr() as u64, 0));
+        done(made, "pipe2 failed")?;
+        let sink = open(NEW, O_CREAT | O_WRONLY)?;
+        let watched = watch_for(FILE, IN_ALL_EVENTS)?;
+        let mut buf = [b'x'; 8];
+        let buf = buf.as_mut_ptr() as u64;
+        let iov = [buf, 1u64];
+        let iov = iov.as_ptr() as u64;
+        // atime 1000 s and mtime 2000 s; one of the two; neither.
+        let (both, atime, mtime, none) = (
+            [1000u64, 0, 2000, 0],
+            [1000u64, 0, 0, UTIME_OMIT],
+            [0u64, UTIME_OMIT, 2000, 0],
+            [0u64, UTIME_OMIT, 0, UTIME_OMIT],
+        );
+        let utimes = |times: &[u64; 4]| a3(AT_FDCWD, at(FILE), times.as_ptr() as u64, 0);
+        let (name, unchanged) = (at(c"user.k"), u64::from(u32::MAX));
+        let calls = [
+            (Syscall::Read, a2(file, buf, 1), IN_ACCESS, "read"),
+            (Syscall::Readv, a2(file, iov, 1), IN_ACCESS, "readv"),
+            (Syscall::Pread64, a3(file, buf, 1, 0), IN_ACCESS, "pread64"),
+            (Syscall::Preadv, a4(file, iov, 1, 0, 0), IN_ACCESS, "preadv"),
+            (
+                Syscall::Pread64,
+                a3(file, buf, 1, 4096),
+                0,
+                "pread64 at the end of the file",
+            ),
+            (
+                Syscall::Splice,
+                a5(file, 0, pipe[1] as u64, 0, 1, 0),
+                IN_ACCESS,
+                "splice from the file",
+            ),
+            (
+                Syscall::Sendfile,
+                a3(sink, file, 0, 1),
+                IN_ACCESS,
+                "sendfile",
+            ),
+            (Syscall::Write, a2(file, buf, 1), IN_MODIFY, "write"),
+            (Syscall::Writev, a2(file, iov, 1), IN_MODIFY, "writev"),
+            (
+                Syscall::Pwrite64,
+                a3(file, buf, 1, 0),
+                IN_MODIFY,
+                "pwrite64",
+            ),
+            (
+                Syscall::Pwritev,
+                a4(file, iov, 1, 0, 0),
+                IN_MODIFY,
+                "pwritev",
+            ),
+            (Syscall::Write, a2(file, buf, 0), 0, "write of nothing"),
+            (
+                Syscall::Splice,
+                a5(pipe[0] as u64, 0, file, 0, 1, 0),
+                IN_MODIFY,
+                "splice to the file",
+            ),
+            (Syscall::Ftruncate, a1(file, 64), IN_MODIFY, "ftruncate"),
+            (Syscall::Truncate, a1(at(FILE), 32), IN_MODIFY, "truncate"),
+            (
+                Syscall::Fallocate,
+                a3(file, 0, 0, 64),
+                IN_MODIFY,
+                "fallocate",
+            ),
+            (Syscall::Fchmod, a1(file, 0o644), IN_ATTRIB, "fchmod"),
+            (Syscall::Fchown, a2(file, 0, 0), IN_ATTRIB, "fchown"),
+            (
+                Syscall::Fchown,
+                a2(file, unchanged, unchanged),
+                0,
+                "fchown of neither owner",
+            ),
+            (Syscall::Utimensat, utimes(&both), IN_ATTRIB, "utimensat"),
+            (
+                Syscall::Utimensat,
+                utimes(&atime),
+                IN_ACCESS,
+                "utimensat of the access time",
+            ),
+            (
+                Syscall::Utimensat,
+                utimes(&mtime),
+                IN_MODIFY,
+                "utimensat of the modification time",
+            ),
+            (Syscall::Utimensat, utimes(&none), 0, "utimensat of neither"),
+            (
+                Syscall::Setxattr,
+                a4(at(FILE), name, name, 1, 0),
+                IN_ATTRIB,
+                "setxattr",
+            ),
+            (
+                Syscall::Fremovexattr,
+                a1(file, name),
+                IN_ATTRIB,
+                "fremovexattr",
+            ),
+        ];
+        for (syscall, args, event, what) in calls {
+            if call(syscall.raw(), args).is_none_or(|result| result < 0) {
+                return Err(what);
+            }
+            let events = told(watched);
+            let is_right = if event == 0 {
+                events.is_empty()
+            } else {
+                are(&events, &[(event, "")])
+            };
+            if !is_right {
+                return Err(what);
+            }
+        }
+        close(file);
+        if !are(&told(watched), &[(IN_CLOSE_WRITE, "")]) {
+            return Err("close");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/inotify",
+    smoke_abi_inotify_file_events_of_each_call
+);
+
+/// A pipe and a socket, which only the link to a descriptor leads to, are watched
+/// for what goes through them.
+fn smoke_abi_inotify_pipes_and_sockets() -> TestResult {
+    use narf_filesystem::procfs::{__test_fd_path_hook_restore, __test_fd_path_hook_snapshot};
+    let body = || {
+        let watch = |fd: u64| {
+            let link = alloc::format!("/proc/self/fd/{fd}\0");
+            let link = CStr::from_bytes_with_nul(link.as_bytes()).map_err(|_| "no link")?;
+            watch_for(link, IN_ALL_EVENTS)
+        };
+        let pair = |made: Option<i64>, fds: [i32; 2]| match made {
+            Some(0) => Ok(fds.map(|fd| fd as u64)),
+            _ => Err("fixture: no pair of descriptors"),
+        };
+        let mut buf = [0u8; 8];
+        let mut fds = [0i32; 2];
+        let made = call(Syscall::Pipe2.raw(), a1(fds.as_mut_ptr() as u64, 0));
+        let [reader, writer] = pair(made, fds)?;
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        let made = call(
+            Syscall::SocketPair.raw(),
+            a3(AF_UNIX, SOCK_STREAM, 0, fds.as_mut_ptr() as u64),
+        );
+        let [receiver, sender] = pair(made, fds)?;
+        let read = |fd: u64, buf: &mut [u8; 8]| {
+            call(Syscall::Read.raw(), a2(fd, buf.as_mut_ptr() as u64, 8))
+        };
+
+        let pipe = watch(reader)?;
+        if write(writer, 2) != Some(2) || read(reader, &mut buf) != Some(2) {
+            return Err("the pipe does not work");
+        }
+        close(writer);
+        // Both ends are one inode.
+        let want = [(IN_MODIFY, ""), (IN_ACCESS, ""), (IN_CLOSE_WRITE, "")];
+        if !are(&told(pipe), &want) {
+            return Err("the watch of a pipe was not told of its use");
+        }
+
+        let (receiving, sending) = (watch(receiver)?, watch(sender)?);
+        if write(sender, 2) != Some(2) || read(receiver, &mut buf) != Some(2) {
+            return Err("the sockets do not work");
+        }
+        if !are(&told(sending), &[(IN_MODIFY, "")]) || !are(&told(receiving), &[(IN_ACCESS, "")]) {
+            return Err("the watch of a socket was not told of its use");
+        }
+        close(sender);
+        // `sock_alloc_file` opens a socket for reading and writing.
+        if !are(&told(sending), &[(IN_CLOSE_WRITE, "")]) {
+            return Err("the watch of a socket was not told of its close");
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let previous = __test_fd_path_hook_snapshot();
+        __test_fd_path_hook_restore(crate::handlers::fd_path_of as usize);
+        let outcome = body();
+        __test_fd_path_hook_restore(previous);
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/inotify", smoke_abi_inotify_pipes_and_sockets);
 
 /// `inotify_show_fdinfo`: one line for each watch, with the handle that
 /// name_to_handle_at(2) gives for its inode.
