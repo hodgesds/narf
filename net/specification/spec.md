@@ -1902,14 +1902,20 @@ Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP request, any other protocol.
+or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
+protocol. Where flows are tracked, received fragments are reassembled first, at
+PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
+sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
+fragments meet only chains of a lower priority one by one, a raw socket's none.
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error to the sender of the packet
 of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, sized by RAM as in
-`nf_conntrack_init_start`; when it is full the longest-idle unassured entry of
+namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
+`nf_conntrack_init_start`; that and the timeouts of each protocol and TCP state
+(`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one for all namespaces.
+When it is full the longest-idle unassured entry of
 those eight makes room, and with none the packet is dropped (`early_drop`).
 Assured flows are never evicted.
 
@@ -2137,9 +2143,13 @@ fragmented only after resolution, before device transmission.
 
 Received IPv4 fragments addressed to this host are reassembled by
 `ip_fragment::ip_defrag` at Linux's `ip_local_deliver` point: after the input
-routing decision (forwarded fragments are never reassembled) and before
-netfilter LOCAL_IN, which sees the whole datagram. Queues are keyed by
-(namespace, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
+routing decision and before netfilter LOCAL_IN, which sees the whole datagram.
+Fragments to forward are not reassembled, except where flows are tracked: there
+`ip_defrag_user` does it at PRE_ROUTING, and `ip_forward::try_forward_from` sends
+the datagram on in fragments no larger than the largest it came in
+(`Reassembled::frag_max_size`, `ip_output::ip_refragment`), with DF if that one
+had it; with DF that one has to fit the egress MTU. Queues are keyed by
+(namespace, user, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer

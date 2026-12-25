@@ -4427,8 +4427,12 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.set_tty_fg_pgrp(pgrp)
     }
 
-    fn tty_write_lock(&self) -> Option<&narf_filesystem::devfs_pty::WriteLock> {
+    fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
         self.inner.tty_write_lock()
+    }
+
+    fn tty_redirect(&self) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+        self.inner.tty_redirect()
     }
 
     fn tty_hung_up(&self) -> bool {
@@ -22318,6 +22322,7 @@ mod aio {
     /// descriptor or not, because this backend cannot leave a request in
     /// flight.
     fn do_rw(
+        ctx: &mut dyn TrapContext,
         tid: u64,
         file: &super::CopyFdEndpoint,
         iocb: &Iocb,
@@ -22338,6 +22343,11 @@ mod aio {
         if file.ops.as_dir().is_some() || file.ops.unsigned_offsets() {
             return EINVAL;
         }
+        if is_write {
+            if let Some(lock) = file.ops.tty_write_lock() {
+                return write_tty(ctx, file, lock, iocb, vectored).unwrap_or_else(|errno| -errno);
+            }
+        }
         let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
         let offset = iocb.aio_offset as u64;
         let moved = match (vectored, is_write) {
@@ -22351,6 +22361,48 @@ mod aio {
             // cannot be run again.
             Err(narf_lib::errno::ERESTARTSYS) => EINTR,
             Err(errno) => -errno,
+        }
+    }
+
+    /// A write to a tty, which is written whole before `io_submit` returns, as
+    /// `tty_write` does it. The error is a positive errno; a signal is `EINTR`
+    /// (`aio_rw_done`).
+    fn write_tty(
+        ctx: &mut dyn TrapContext,
+        file: &super::CopyFdEndpoint,
+        lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+        iocb: &Iocb,
+        vectored: bool,
+    ) -> Result<i64, i64> {
+        use super::TtyWriteEnd;
+        let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
+        let iovecs = if vectored {
+            super::import_rw_iovecs(buf, len).map_err(|errno| errno as i64)?
+        } else {
+            super::validate_rw_user_range(buf, len).map_err(|errno| errno as i64)?;
+            Vec::new()
+        };
+        let count: usize = if vectored {
+            iovecs.iter().map(|iov| iov.len).sum()
+        } else {
+            len
+        };
+        super::rw_verify_area_file(file.ops.as_ref(), iocb.aio_offset as u64, count)?;
+        let count = count.min(super::LINUX_MAX_RW_COUNT);
+        let (done, end) = super::write_tty(ctx, file, lock, count, &mut |offset, len| {
+            if vectored {
+                return super::handler_sys_writev::gather_iovecs(&iovecs, offset, len);
+            }
+            // SAFETY: the complete source range was validated above; the
+            // guarded copy still catches a racing unmap.
+            unsafe { super::copy_from_user_vec(buf + offset as u64, len) }
+        });
+        match end {
+            _ if done != 0 => Ok(done as i64),
+            TtyWriteEnd::Written => Ok(0),
+            TtyWriteEnd::Errno(errno) => Err(errno),
+            TtyWriteEnd::Interrupted => Err(super::EINTR),
+            TtyWriteEnd::NoStack => Err(super::EAGAIN),
         }
     }
 
@@ -22397,7 +22449,7 @@ mod aio {
     /// `O_PATH` descriptor is not open) and the eventfd second, and a request
     /// that names either wrongly does nothing. Both are held for the whole
     /// request, whatever another thread does to the descriptor numbers.
-    fn execute_iocb(tid: u64, iocb: &Iocb) -> i64 {
+    fn execute_iocb(ctx: &mut dyn TrapContext, tid: u64, iocb: &Iocb) -> i64 {
         let file = super::copy_fd_endpoint(tid, iocb.aio_fildes);
         let resfd = (iocb.aio_flags & IOCB_FLAG_RESFD != 0)
             .then(|| completion_eventfd(tid, iocb.aio_resfd));
@@ -22406,7 +22458,7 @@ mod aio {
             (_, Some(Err(errno))) => *errno,
             // NOOP: nothing to do, and no file to do it to.
             (None, _) => 0,
-            (Some(file), _) => run_iocb(tid, file, iocb),
+            (Some(file), _) => run_iocb(ctx, tid, file, iocb),
         };
         // `eventfd_signal(iocb->ki_eventfd)` when the completion is posted.
         if let Some(Ok(eventfd)) = &resfd {
@@ -22416,12 +22468,17 @@ mod aio {
     }
 
     /// The opcode switch of `__io_submit_one`, on an open file.
-    fn run_iocb(tid: u64, file: &super::CopyFdEndpoint, iocb: &Iocb) -> i64 {
+    fn run_iocb(
+        ctx: &mut dyn TrapContext,
+        tid: u64,
+        file: &super::CopyFdEndpoint,
+        iocb: &Iocb,
+    ) -> i64 {
         match iocb.aio_lio_opcode {
-            IOCB_CMD_PREAD => do_rw(tid, file, iocb, false, false),
-            IOCB_CMD_PWRITE => do_rw(tid, file, iocb, true, false),
-            IOCB_CMD_PREADV => do_rw(tid, file, iocb, false, true),
-            IOCB_CMD_PWRITEV => do_rw(tid, file, iocb, true, true),
+            IOCB_CMD_PREAD => do_rw(ctx, tid, file, iocb, false, false),
+            IOCB_CMD_PWRITE => do_rw(ctx, tid, file, iocb, true, false),
+            IOCB_CMD_PREADV => do_rw(ctx, tid, file, iocb, false, true),
+            IOCB_CMD_PWRITEV => do_rw(ctx, tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                 let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
                 match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
@@ -22506,7 +22563,7 @@ mod aio {
 
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
-            let res = execute_iocb(tid, &iocb);
+            let res = execute_iocb(ctx, tid, &iocb);
 
             pending.push(Completion {
                 data: iocb.aio_data,
@@ -23538,7 +23595,7 @@ pub(crate) use {
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
     handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
-    handler_sys_reboot::sys_reboot,
+    handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},
     handler_sys_renameat::sys_renameat,
