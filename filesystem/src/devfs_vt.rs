@@ -17,17 +17,15 @@
 //!    else "Couldn't get a file descriptor referring to the console"),
 //!    `KDSKBENT` for every key, `KDSKBSENT`, `KDSKBDIACRUC`.
 //! 4. `KDFONTOP(KD_FONT_OP_GET)` decides whether the console driver has a
-//!    font at all; `ENOSYS` (a console driver without `con_font_get`, e.g.
-//!    dummycon) makes vconsole-setup skip the font instead of failing.
+//!    font at all (`crate::devfs_vt_font`); `ENOSYS` (a console driver without
+//!    `con_font_get`, e.g. dummycon) makes vconsole-setup skip the font instead
+//!    of failing.
 //!
 //! References: `drivers/tty/vt/vt_ioctl.c::vt_k_ioctl`,
-//! `drivers/tty/vt/keyboard.c` (`vt_do_*`), `drivers/tty/vt/vt.c::
-//! con_font_op`, `drivers/tty/vt/vc_screen.c`.
+//! `drivers/tty/vt/keyboard.c` (`vt_do_*`), `drivers/tty/vt/vc_screen.c`.
 //!
-//! LINUX-GAP: NARF's console driver has no loadable font, so every font
-//! operation ends where dummycon's does (-ENOSYS). `/dev/vcs*` show the text the
-//! framebuffer console keeps for each VT, and are empty without one. They send no
-//! `SIGIO`.
+//! LINUX-GAP: `/dev/vcs*` show the text the framebuffer console keeps for each VT,
+//! and are empty without one. They send no `SIGIO`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -56,7 +54,6 @@ pub(crate) const KDGKBMETA: u32 = 0x4B62;
 pub(crate) const KDSKBMETA: u32 = 0x4B63;
 pub(crate) const KDGKBLED: u32 = 0x4B64;
 pub(crate) const KDSKBLED: u32 = 0x4B65;
-pub(crate) const KDFONTOP: u32 = 0x4B72;
 pub(crate) const KDGKBDIACRUC: u32 = 0x4BFA;
 pub(crate) const KDSKBDIACRUC: u32 = 0x4BFB;
 
@@ -80,18 +77,6 @@ const KB_101: u8 = 0x02;
 /// `CAP_SYS_TTY_CONFIG`, `CAP_SYS_ADMIN`.
 const CAP_SYS_TTY_CONFIG: u32 = 26;
 const CAP_SYS_ADMIN: u32 = 21;
-/// `KD_FONT_OP_*`.
-const KD_FONT_OP_SET: u32 = 0;
-const KD_FONT_OP_GET: u32 = 1;
-const KD_FONT_OP_SET_DEFAULT: u32 = 2;
-const KD_FONT_OP_COPY: u32 = 3;
-const KD_FONT_OP_SET_TALL: u32 = 4;
-const KD_FONT_OP_GET_TALL: u32 = 5;
-/// `vt.c`: `max_font_width` / `_height` / `_glyphs`.
-const MAX_FONT_WIDTH: u32 = 64;
-const MAX_FONT_HEIGHT: u32 = 128;
-const MAX_FONT_GLYPHS: u32 = 512;
-
 /// `conv_uni_to_8bit`, as a character of `struct kbdiacr`: -1 if there is none.
 fn conv_uni_to_8bit(uni: u32) -> u8 {
     narf_console::vt::unicode_to_byte(uni).unwrap_or(0xFF)
@@ -145,10 +130,15 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             let (cols, rows) = consize([0, 1, 2, 3, 4, 5].map(field))?;
             crate::vt::resize_all(cols, rows).map(|()| 0)
         }
-        // Fonts have at most 256 characters.
+        // The bit of a cell that a font of 512 characters takes from the attribute.
         VT_GETHIFONTMASK => {
+            let font = narf_console::vt::font_ops(vt).map(|ops| (ops.font)(vt, 128));
+            let mask = match font {
+                Some(Ok(font)) if font.count > 256 => 0x100u16,
+                _ => 0,
+            };
             // SAFETY: `arg` is the caller's `unsigned short *`.
-            unsafe { copy_out(arg, &0u16.to_ne_bytes())? };
+            unsafe { copy_out(arg, &mask.to_ne_bytes())? };
             Ok(0)
         }
         // `struct vt_consizecsrpos { __u16 con_rows, con_cols, csr_row, csr_col; }`.
@@ -172,7 +162,7 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
         KDGETKEYCODE | KDSETKEYCODE | KDKBDREP => keyboard_device_ioctl(cmd, arg),
         // "This could be easily finished."
         KDMAPDISP | KDUNMAPDISP => Err(FsError::InvalidData),
-        _ => Err(FsError::Unsupported),
+        _ => crate::devfs_vt_font::ioctl(vt_perm(port), vt, cmd, arg),
     }
 }
 
@@ -344,7 +334,7 @@ fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`, on
+/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c`, and what else there is, on
 /// `vt` through a file of `port`.
 pub(crate) fn vt_keyboard_ioctl(
     port: &TtyPort,
@@ -522,71 +512,7 @@ pub(crate) fn vt_keyboard_ioctl(
             crate::vt::set_accents(table);
             Ok(0)
         }
-        KDFONTOP => font_op(port, vt, arg),
         _ => vt_screen_ioctl(port, vt, cmd, arg),
-    }
-}
-
-/// `KDFONTOP` -> `con_font_op` for a console driver that has no font
-/// operations (`vc_sw->con_font_get/set/default == NULL`). `struct
-/// console_font_op { u32 op, flags, width, height, charcount; u8 *data; }` —
-/// 32 bytes on LP64, `data` at offset 24.
-fn font_op(port: &TtyPort, vt: u32, arg: usize) -> Result<u64, FsError> {
-    let mut raw = [0u8; 32];
-    // SAFETY: `arg` is the caller's `struct console_font_op *`.
-    unsafe { copy_in(arg, &mut raw)? };
-    let w = |o: usize| u32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-    let (op, width, height, charcount) = (w(0), w(8), w(12), w(16));
-    let data = u64::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8]));
-    // `if (!perm && op.op != KD_FONT_OP_GET) return -EPERM;`
-    if op != KD_FONT_OP_GET && !vt_perm(port) {
-        return Err(FsError::OperationNotPermitted);
-    }
-    // `if (vc->vc_mode != KD_TEXT) return -EINVAL;` comes before the missing
-    // driver operation.
-    let no_font_ops = || {
-        Err(if crate::vt::kd_mode(vt) == crate::vt::KD_TEXT {
-            FsError::NotImplemented
-        } else {
-            FsError::InvalidData
-        })
-    };
-    match op {
-        KD_FONT_OP_SET | KD_FONT_OP_SET_TALL => {
-            // `con_font_set`'s argument checks come first.
-            let vpitch = if op == KD_FONT_OP_SET_TALL {
-                height
-            } else {
-                32
-            };
-            if data == 0
-                || charcount > MAX_FONT_GLYPHS
-                || width == 0
-                || width > MAX_FONT_WIDTH
-                || height == 0
-                || height > MAX_FONT_HEIGHT
-                || vpitch < height
-            {
-                return Err(FsError::InvalidData);
-            }
-            no_font_ops()
-        }
-        KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
-            // `if (vpitch > max_font_height) return -EINVAL;`
-            let vpitch = if op == KD_FONT_OP_GET_TALL {
-                height
-            } else {
-                32
-            };
-            if vpitch > MAX_FONT_HEIGHT {
-                return Err(FsError::InvalidData);
-            }
-            no_font_ops()
-        }
-        KD_FONT_OP_SET_DEFAULT => no_font_ops(),
-        // "was buggy and never really used"
-        KD_FONT_OP_COPY => Err(FsError::InvalidData),
-        _ => Err(FsError::NotImplemented),
     }
 }
 

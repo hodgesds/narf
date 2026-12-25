@@ -30,6 +30,7 @@ use crate::vt::vc::{Palette, Vc, PALETTE};
 use crate::{Framebuffer, Pixel32};
 
 mod draw;
+mod font;
 mod tests;
 
 /// Vertical offset from the top of the framebuffer to the first
@@ -533,6 +534,7 @@ pub fn install_hooks() {
     narf_console::set_vt_switch_hook(repaint_installed);
     narf_console::set_vt_screen_hooks(prepare_vt, write_vt);
     narf_console::set_vt_text_ops(&VT_TEXT_OPS);
+    narf_console::vt::set_font_ops(&font::FONT_OPS);
 }
 
 /// Rebase the installed FbConsole's underlying pixel buffer in

@@ -3272,7 +3272,7 @@ fn smoke_dev_ioctls_refuse_non_user_pointers() -> TestResult {
                 crate::devfs_vt::KDGKBENT,
                 crate::devfs_vt::KDGKBSENT,
                 crate::devfs_vt::KDGKBDIACR,
-                crate::devfs_vt::KDFONTOP,
+                crate::devfs_vt_font::KDFONTOP,
             ],
         ),
     ];

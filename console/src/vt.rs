@@ -5,7 +5,8 @@
 //! What the layer of the VT devices and the console that draws them share: neither
 //! can call the other.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// `UNI_DIRECT_BASE`: a character that names a position in the font.
@@ -180,4 +181,93 @@ pub fn drawing() -> bool {
 /// Whether the console has the framebuffer back from somebody since the last call.
 pub fn take_returned() -> bool {
     RETURNED.load(Ordering::Acquire) && RETURNED.swap(false, Ordering::AcqRel)
+}
+
+/// `struct console_font`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VtFont {
+    /// Of a glyph, in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// How many glyphs there are, and how many rows each has in `data`.
+    pub count: u32,
+    pub pitch: u32,
+    /// The rows of the glyphs, whole bytes, the left pixel in the highest bit.
+    pub data: Vec<u8>,
+}
+
+/// Why a [`VtFontOps`] function did nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtFontError {
+    /// There is no framebuffer console.
+    NoConsole,
+    /// It cannot show such a font.
+    Invalid,
+    /// A glyph has more rows than were asked for.
+    TooHigh,
+    /// It knows no font of this name.
+    Unknown,
+}
+
+/// A character and the glyph for it (`struct unipair`).
+pub type VtUniPair = (u16, u16);
+/// Red, green and blue of the 16 colors, in the order of SGR.
+pub type VtPalette = [[u8; 3]; 16];
+
+/// The fonts of the framebuffer console, their maps and its colors, for the ioctls. The
+/// first argument is a VT that has a screen ([`crate::prepare_vt`]). None of them draws.
+#[derive(Debug)]
+pub struct VtFontOps {
+    /// `con_font_get`: the font, with so many rows for each glyph.
+    pub font: fn(u32, u32) -> Result<VtFont, VtFontError>,
+    /// `con_font_set`.
+    pub set_font: fn(u32, &VtFont) -> Result<(), VtFontError>,
+    /// `con_font_default`: a font that is there from boot on, by its name.
+    pub set_named_font: fn(u32, Option<&[u8]>) -> Result<(), VtFontError>,
+    /// `con_get_unimap`; `None` without a console.
+    pub map: fn(u32) -> Option<Vec<VtUniPair>>,
+    /// `con_set_unimap`, or `con_clear_unimap` for `None`. False without a console.
+    pub set_map: fn(u32, Option<&[VtUniPair]>) -> bool,
+    /// `conv_uni_to_pc`: the glyph for a character.
+    pub glyph: fn(u32, u32) -> Option<u16>,
+    /// `con_get_cmap`: the colors that a VT starts with.
+    pub palette: fn() -> Option<VtPalette>,
+    /// `con_set_cmap`: those, and the ones that every VT has now.
+    pub set_palette: fn(&VtPalette),
+}
+
+static FONT_OPS: AtomicPtr<VtFontOps> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the framebuffer console's [`VtFontOps`].
+pub fn set_font_ops(ops: &'static VtFontOps) {
+    FONT_OPS.store(core::ptr::from_ref(ops).cast_mut(), Ordering::Release);
+}
+
+/// The installed [`VtFontOps`], with a screen for `vt`.
+pub fn font_ops(vt: u32) -> Option<&'static VtFontOps> {
+    // SAFETY: null, or stored from a `&'static VtFontOps` by `set_font_ops`; nothing
+    // writes through it.
+    let ops = unsafe { FONT_OPS.load(Ordering::Acquire).as_ref() }?;
+    crate::prepare_vt(vt);
+    Some(ops)
+}
+
+/// Replace the installed [`VtFontOps`] and return the previous ones. Test-only.
+#[doc(hidden)]
+pub fn __test_swap_font_ops(ops: Option<&'static VtFontOps>) -> Option<&'static VtFontOps> {
+    let new = ops.map_or(core::ptr::null_mut(), |ops| {
+        core::ptr::from_ref(ops).cast_mut()
+    });
+    // SAFETY: as in `font_ops`.
+    unsafe { FONT_OPS.swap(new, Ordering::AcqRel).as_ref() }
+}
+
+/// Font or colors of VT `vt` changed: tell its tty the size of its text and have it
+/// drawn.
+pub fn refresh(vt: u32) {
+    if let Some((cols, rows)) = crate::vt_text_size(vt) {
+        size_changed(vt, cols, rows);
+        crate::vt_text_changed(vt);
+        crate::draw_vt();
+    }
 }

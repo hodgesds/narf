@@ -342,3 +342,41 @@ kernel_test_in!(
     "graphics/console",
     smoke_console_draws_attributes_and_the_cursor
 );
+
+/// A font for one VT gives that VT the columns and rows that there is room for, and a map
+/// and colors are kept apart from the text.
+fn smoke_console_font_of_a_vt_decides_its_size() -> TestResult {
+    let mut pixels = blank();
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    con.write_bytes(b"AB\nCD");
+    add_second(&mut con);
+    // Full glyphs of 9 by 12 pixels, and 512 of them.
+    let full = vec![[0xffu8, 0x80]; 25 * 256];
+    let font = |width, height, count| {
+        let font = Font::new(width, height, count, height, full.as_flattened());
+        font.map(Arc::new)
+    };
+    let (Some(tall), Some(large)) = (font(9, 12, 512), font(9, 25, 256)) else {
+        return TestResult::Fail("a font was refused");
+    };
+    if con.set_font(1, large) || con.shown().map(|s| s.vc.size()) != Some((2, 3)) {
+        return TestResult::Fail("a font without room for a row was taken");
+    }
+    if !con.set_font(1, tall) || text(&con, 1) != "AC" {
+        return TestResult::Fail("the text did not get the size for the font");
+    }
+    if con.screen(2).map(|s| s.vc.size()) != Some((2, 3)) {
+        return TestResult::Fail("another VT got the size too");
+    }
+    con.draw_all();
+    let at = |x: u32, y: u32| ((TOP_PX_OFFSET + y) * STRIDE + x) as usize;
+    let (on, off) = (Pixel32::WHITE.raw(), Pixel32::BLACK.raw());
+    if [at(0, 0), at(8, 23), at(9, 0)].map(|at| pixels[at]) != [on, on, off] {
+        return TestResult::Fail("the glyphs are not those of the font");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_font_of_a_vt_decides_its_size
+);

@@ -191,6 +191,13 @@ pub fn vt::size_changed(vt: u32, cols: u32, rows: u32);
 pub fn vt::has_framebuffer() -> bool;             // nobody took it
 pub fn vt::drawing() -> bool;                     // and the VT is in text mode
 pub fn vt::take_returned() -> bool;               // it came back since the last call
+pub struct vt::VtFont { width, height, count, pitch, data }
+pub enum vt::VtFontError { NoConsole, Invalid, TooHigh, Unknown }
+pub struct vt::VtFontOps { font, set_font, set_named_font, map, set_map, glyph, palette,
+                           set_palette }          // KDFONTOP, *_UNIMAP, *_CMAP
+pub fn vt::set_font_ops(ops: &'static VtFontOps);
+pub fn vt::font_ops(vt: u32) -> Option<&'static VtFontOps>;
+pub fn vt::refresh(vt: u32);                      // after a change through them
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's

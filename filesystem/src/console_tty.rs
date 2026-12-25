@@ -1652,6 +1652,11 @@ pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<
     }
 }
 
+/// Set in the number of a VT's ioctl whose structure is that of an i386 program
+/// (`vt_compat_ioctl`): the system call layer sets it for such a call, and refuses a
+/// number that has it from the program.
+pub const COMPAT_VT_IOCTL: u32 = 0x8000_0000;
+
 /// The ioctls about the keyboard and the font of a VT that `vt_k_ioctl` has
 /// beside the modes. A UART has none.
 pub fn keyboard_ioctl(port: &TtyPort, cmd: u32, arg: usize) -> Result<u64, crate::FsError> {

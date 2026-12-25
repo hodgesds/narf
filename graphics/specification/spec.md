@@ -154,7 +154,9 @@ change the cells in memory, and `console::prepare_vt(vt)`
 allocates the screen with no lock held. `console::draw()` then draws the cells of the
 shown VT that differ from what was drawn there last, 8192 pixels at most under the
 console's lock at a time; a dying CPU draws in `print`, and only tries the lock.
-`console::install_hooks()` has `narf_console` use all of them. Between `console::set_painting(false)` and
+`console::install_hooks()` has `narf_console` use all of them, and the ioctls about fonts,
+their maps and the colors (`narf_console::vt::VtFontOps`). A font belongs to a VT, which gets
+as many columns and rows as there is room for. Between `console::set_painting(false)` and
 `set_painting(true)`, while a display driver has the pixels, the console goes on
 keeping the text and touches no pixel; `repaint_installed` then paints what was
 written meanwhile. `set_reserved` fits every screen, and a newly

@@ -101,6 +101,8 @@ pub mod devfs_pty;
 pub mod devfs_rtc;
 pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
+mod devfs_vt_font;
+mod devfs_vt_font_tests;
 pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
