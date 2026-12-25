@@ -76,7 +76,9 @@ Per-node ops live on `Ext2Node`, which implements both `FileOps` and
 
 Pathname Unix sockets are created with an `S_IFSOCK` inode, their creator's
 filesystem ownership and permissions, and an `EXT2_FT_SOCK` directory entry
-on filetype-enabled volumes. The inode supports chmod and unlink.
+on filetype-enabled volumes. The inode supports chmod and unlink. `mknod` makes
+FIFOs and sockets, born with their owner and mode; a character or block device
+is `Unsupported` (Linux `ext4_mknod` makes those too).
 
 FITRIM (`fstrim`, #1166) is the first discard caller: `Ext2Volume::fitrim`
 scans the block bitmaps for free blocks in the requested byte range,

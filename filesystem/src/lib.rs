@@ -1674,8 +1674,8 @@ pub struct FsQuotaInherit {
     pub limit: [u64; 5],
 }
 
-/// What the root directory of a new subvolume is born with, worked out by the
-/// syscall layer (`btrfs_new_subvol_inode`, `posix_acl_create`).
+/// What a new directory, the root of a new subvolume too, is born with, worked
+/// out by the syscall layer (`inode_init_owner`, `posix_acl_create`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewDirAttrs {
     pub perms: u16,
@@ -4100,16 +4100,24 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create_socket(name, perms).await?;
-            file.set_owners(uid, gid).await?;
-            Ok(file)
+            match file.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => Ok(file),
+                Err(error) => {
+                    drop(file);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
         })
     }
 
-    /// Create a device node named `name` of the given file type (char or
+    /// Create a device node or FIFO named `name` of the given file type (char or
     /// block) with the Linux `dev_t` `rdev` (`(major << 8) | minor` in the
     /// common small-number encoding). Default: unsupported. devfs overrides it
     /// so `mknod`/`mknodat` from udev create a real `/dev/<name>` char/block
     /// node that `stat`s as `S_IFCHR`/`S_IFBLK` with the right `st_rdev`.
+    /// Until it is given an owner and a mode ([`Self::mknod_with_attrs`]) the
+    /// node is root's and nobody else's, 0600 as devtmpfs makes one.
     /// Linux ref: `vfs_mknod` → `shmem_mknod` / `devtmpfs` (drivers/base/devtmpfs.c).
     fn mknod<'a>(
         &'a self,
@@ -4120,9 +4128,64 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::mknod`] with the final mode and owner of the node, as
+    /// [`Self::create_with_attrs`] is [`Self::create`] with them. The default
+    /// is for a [`Self::mknod`] whose nodes begin as root's and for root alone:
+    /// each step opens the node to no one who may not have it in the end. If
+    /// one is refused, the node goes again and the refusal is the answer.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let node = self.mknod(name, file_type, rdev).await?;
+            let given = match node.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => node.set_perms(perms).await,
+                refused => refused,
+            };
+            match given {
+                Ok(()) | Err(FsError::Unsupported) => Ok(node),
+                Err(error) => {
+                    drop(node);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] with the final mode and owner of the directory. A
+    /// filesystem that keeps both overrides this and gives them to the inode
+    /// before its name is there; elsewhere they are set afterwards, and if that
+    /// is refused the directory goes again.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let dir = self.mkdir(name).await?;
+            let given = match dir.set_dir_owners_async(attrs.uid, attrs.gid).await {
+                Ok(()) => dir.set_dir_mode_async(attrs.perms).await,
+                refused => refused,
+            };
+            if let Err(error) = given {
+                drop(dir);
+                let _ = self.rmdir(name).await;
+                return Err(error);
+            }
+            Ok(dir)
+        })
     }
 
     /// [`Self::mkdir`] where it is a server that gives the new directory its

@@ -140,63 +140,35 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
     // `fuse_mkdir`: the server gets the mode and the umask, and it is the one
     // to give the directory its owner.
     let umask = current_umask() as u16;
-    let served = parent.mkdir_with_mode(&leaf, (mode & 0o1777) as u16 & !umask, umask);
-    let made_whole = served.is_some().then_some(Ok(()));
-    match poll_blocking(served.unwrap_or_else(|| parent.mkdir(&leaf))) {
+    let made = match parent.mkdir_with_mode(&leaf, (mode & 0o1777) as u16 & !umask, umask) {
+        Some(served) => served,
+        // `inode_init_owner`: a setgid parent hands its group to the new
+        // directory AND makes the new directory setgid too, which is what keeps
+        // a shared group tree shared all the way down.
+        //
+        // `vfs_prepare_mode(.., S_IRWXUGO | S_ISVTX, 0)` masks the CALLER's mode
+        // to rwx + sticky, so a caller cannot ask for setgid — the `& 0o1777`
+        // above. S_ISGID on a new directory comes only from `inode_init_owner`
+        // inheriting it from a setgid parent, which `inherited.mode` already
+        // carries.
+        None => {
+            let attrs = narf_filesystem::NewDirAttrs {
+                perms: inherited.born_mode(),
+                uid: inherited.uid,
+                gid: inherited.gid,
+            };
+            parent.mkdir_with_attrs(&leaf, attrs)
+        }
+    };
+    match poll_blocking(made) {
         Some(Ok(directory)) => {
             {
-                // `inode_init_owner`: a setgid parent hands its group to the
-                // new directory AND makes the new directory setgid too, which
-                // is what keeps a shared group tree shared all the way down.
-                let owner_result = made_whole.or_else(|| {
-                    poll_blocking(directory.set_dir_owners_async(inherited.uid, inherited.gid))
-                });
-                // `vfs_prepare_mode(.., S_IRWXUGO | S_ISVTX, 0)` masks
-                // the CALLER's mode to rwx + sticky, so a caller cannot
-                // ask for setgid — the `& 0o1777` above. S_ISGID on a
-                // new directory comes only from `inode_init_owner`
-                // inheriting it from a setgid parent, which
-                // `inherited.mode` already carries.
-                let mode_result = made_whole
-                    .or_else(|| poll_blocking(directory.set_dir_mode_async(inherited.mode)));
-                // Install the inherited ACLs before anything can observe
-                // the directory: an inode that is briefly visible without
-                // the ACL it should have been born with is a permission
-                // hole, not a cosmetic delay.
-                if let Some(blob) = inherited.access.as_ref() {
-                    let _ = poll_blocking(directory.set_xattr(
-                        narf_filesystem::AclType::Access.xattr_name(),
-                        blob,
-                        0,
-                    ));
-                }
-                if let Some(blob) = inherited.default.as_ref() {
-                    let _ = poll_blocking(directory.set_xattr(
-                        narf_filesystem::AclType::Default.xattr_name(),
-                        blob,
-                        0,
-                    ));
-                }
-                let metadata_error = owner_result
-                    .and_then(Result::err)
-                    .or_else(|| mode_result.and_then(Result::err));
-                if owner_result.is_none() || mode_result.is_none() || metadata_error.is_some() {
-                    // Do not report a successful-but-partially-initialized
-                    // directory. Best-effort rollback restores the pre-call
-                    // namespace when metadata persistence fails.
+                // A directory without the ACLs it is to be born with does not
+                // stay.
+                if let Err(error) = init_dir_acls(&*directory, &inherited) {
+                    drop(directory);
                     let _ = poll_blocking(parent.rmdir(&leaf));
-                    let errno = match metadata_error {
-                        Some(narf_filesystem::FsError::PermissionDenied) => EACCES,
-                        Some(narf_filesystem::FsError::OperationNotPermitted) => EPERM,
-                        Some(narf_filesystem::FsError::ReadOnly) => EROFS,
-                        Some(narf_filesystem::FsError::NoSpace) => ENOSPC,
-                        Some(narf_filesystem::FsError::QuotaExceeded) => EDQUOT,
-                        Some(narf_filesystem::FsError::Corrupted) => EUCLEAN,
-                        Some(narf_filesystem::FsError::BadChecksum) => EBADMSG,
-                        Some(narf_filesystem::FsError::Overflow) => EOVERFLOW,
-                        _ => EIO,
-                    };
-                    ctx.set_return(errno_ret(errno));
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
                 // `IS_DIRSYNC(dir)`: the new name commits before returning.
@@ -218,7 +190,9 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
         // above); a read-only backing fs → EROFS; anything else keeps a
         // precise errno rather than a bare -1 → EPERM (which aborts busybox
         // `mkdir -p` and systemd's cgroup/hierarchy setup).
-        Some(Err(narf_filesystem::FsError::Busy)) => ctx.set_return(errno_ret(EEXIST)),
+        Some(Err(
+            narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists,
+        )) => ctx.set_return(errno_ret(EEXIST)),
         Some(Err(narf_filesystem::FsError::ReadOnly)) => ctx.set_return(errno_ret(EROFS)),
         Some(Err(narf_filesystem::FsError::NoSpace)) => ctx.set_return(errno_ret(ENOSPC)),
         Some(Err(narf_filesystem::FsError::QuotaExceeded)) => ctx.set_return(errno_ret(EDQUOT)),

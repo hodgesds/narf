@@ -588,8 +588,36 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.file(self.inner.mknod(name, file_type, rdev).await?)) })
     }
 
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            let made = (self.inner).mknod_with_attrs(name, file_type, rdev, perms, uid, gid);
+            Ok(self.file(made.await?))
+        })
+    }
+
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
+            let attrs = NewDirAttrs { uid, gid, ..attrs };
+            Ok(self.dir(self.inner.mkdir_with_attrs(name, attrs).await?))
+        })
     }
 
     fn mkdir_with_mode<'a>(
