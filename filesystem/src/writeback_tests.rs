@@ -1707,6 +1707,12 @@ fn smoke_writeback_unlinked_inode_is_not_kept() -> TestResult {
     if Arc::strong_count(&node) != 1 {
         return TestResult::Fail("an unlinked inode is still held for writeback");
     }
+    // A name for it (`linkat` of an `O_TMPFILE` file), and gone again.
+    node.wb.restore_nlink();
+    if Arc::strong_count(&node) != 2 {
+        return TestResult::Fail("a dirty inode that got a link is not held for writeback");
+    }
+    node.wb.clear_nlink();
     drop(node);
     if fx.bdi.__listed_inodes() != 0 || fx.bdi.stat_sum(WbStat::Reclaimable) != 0 {
         return TestResult::Fail("an evicted inode left dirty state behind");

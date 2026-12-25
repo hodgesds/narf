@@ -2629,10 +2629,10 @@ fn open_impl_reserved(
     // O_TMPFILE: create an unnamed (nameless) regular inode inside the
     // directory named by `path`, and hand back a normal read/write fd to
     // it. The inode has no name until `linkat(fd, "", …, AT_EMPTY_PATH)`
-    // materialises it (see `sys_linkat`). It lives on the SAME tmpfs/memfs
-    // that backs the target directory, so `link_node` can file it in
+    // materialises it (see `sys_linkat`). It lives on the SAME filesystem
+    // as the target directory, so `link_node` can file it in
     // later. If the directory's filesystem can't hold such a node
-    // (`supports_tmpfile()` is false — ext2 / a read-only backing), report
+    // (`supports_tmpfile()` is false — FAT / a read-only backing), report
     // -EOPNOTSUPP so callers (systemd, Qt QSaveFile, libc tmpfile) fall
     // back to a named temp + rename. Linux ref: `vfs_tmpfile` →
     // `shmem_tmpfile`. `__O_TMPFILE` is set with O_DIRECTORY in the full

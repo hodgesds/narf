@@ -1455,6 +1455,10 @@ the owner of the link, in the same way; a FUSE server gives the owner itself.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.
+tmpfs, Btrfs, ext2/ext3/ext4, MINIX, overlayfs (its upper layer) and FUSE have
+it (`DirOps::supports_tmpfile`); elsewhere the open is EOPNOTSUPP.
+`DirOps::link_node` gives the open file its first name, and an open file that
+has one another.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -3609,7 +3613,8 @@ nothing below runs for it.
    `sync_inodes_sb(&bdi)`, then the filesystem's `sync_fs`, reporting
    `bdi.check_errors()`.
 6. The node's drop calls `wb.evict()`; the last unlink calls
-   `wb.clear_nlink()`; the superblock's teardown awaits
+   `wb.clear_nlink()`, and the first name of a file made without one
+   `wb.restore_nlink()`; the superblock's teardown awaits
    `bdi.unregister_and_wait()` (the VFS does so after the final
    `sync_filesystem` of a deactivated superblock, §3.5.2), so unmount does
    not return while a flusher pass is still writing. The sync
@@ -3661,6 +3666,7 @@ impl WbInode {
                ino: u64, ops: Weak<dyn InodeWritebackOps>) -> Arc<Self>;
     pub fn mark_dirty(self: &Arc<Self>, flags: u32);  // __mark_inode_dirty
     pub fn clear_nlink(&self);                        // i_nlink reached 0
+    pub fn restore_nlink(&self);                      // and left it again
     pub fn evict(&self);                              // from the node's drop
     pub fn set_error(&self, error: FsError);          // mapping_set_error
     pub fn check_errors(&self) -> Result<(), FsError>;// filemap_check_errors

@@ -110,6 +110,9 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
     orphaned: core::sync::atomic::AtomicBool,
+    /// It never had a link and may get one (Linux `I_LINKABLE`): made by
+    /// `O_TMPFILE` without `O_EXCL`.
+    pub(crate) linkable: core::sync::atomic::AtomicBool,
     /// An active swap area (Linux `S_SWAPFILE`): its data must not change and
     /// its blocks must stay. Set under the volume's inode-update lock, which
     /// every such change holds, but for a store through a mapping, which
@@ -165,6 +168,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                 datasync_tid: core::sync::atomic::AtomicU32::new(tid),
                 remaps: core::sync::atomic::AtomicU64::new(0),
                 orphaned: core::sync::atomic::AtomicBool::new(false),
+                linkable: core::sync::atomic::AtomicBool::new(false),
                 swapfile: core::sync::atomic::AtomicBool::new(false),
                 crypt: IrqSafeSpinLock::new(None),
                 fifo: IrqSafeSpinLock::new(None),
@@ -214,6 +218,14 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // its last reference, dirty pages and all, so writeback stops
         // keeping the node.
         self.wb.clear_nlink();
+    }
+
+    /// The inode has its first link: it stays when the node drops.
+    pub(crate) fn mark_linked(&self) {
+        use core::sync::atomic::Ordering;
+        self.orphaned.store(false, Ordering::Release);
+        self.linkable.store(false, Ordering::Release);
+        self.wb.restore_nlink();
     }
 
     /// The cached inode, if loaded. It is authoritative over the disk
@@ -2284,7 +2296,13 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         Ok(None)
     }
 
-    /// For a directory's [`DirOps::check_open_child`] to find its own node.
+    fn forbid_first_link(&self) {
+        self.linkable
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// For a directory's [`DirOps::check_open_child`] and
+    /// [`DirOps::link_node`] to find its own node.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -2713,6 +2731,40 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             let old_parent = self.state.lock().inode_no;
             self.hardlink_into(old_parent, old_name, new_parent, new_name)
                 .await
+        })
+    }
+
+    /// `linkat(2)` of an open file: `vfs_link`, then `ext4_link`.
+    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let source = node
+                .as_any()
+                .and_then(|any| any.downcast_ref::<Ext2Node<B>>())
+                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .ok_or(FsError::CrossDevice)?;
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            let disk = self.prepare_link(source.inode_no, name).await?;
+            self.volume
+                .dir_hardlink(self.inode_no, &disk, source.inode_no)
+                .await
+        })
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        true
+    }
+
+    /// `ext4_tmpfile`: a file without a link on the orphan record, which the
+    /// last close releases unless [`Self::link_node`] gave it a name.
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let ctx = self.unnamed_context().await?;
+            let inode = Inode::new_regular((mode & 0o7777) as u16);
+            let node = self
+                .volume
+                .create_tmpfile(self.inode_no, inode, (uid, gid), ctx.as_deref())
+                .await?;
+            Ok(node as Arc<dyn FileOps>)
         })
     }
 

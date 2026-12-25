@@ -631,16 +631,16 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 .ok_or(FsError::NotFound)?
                 .ino,
         );
-        let mut target = self.volume.current_inode(target_ino).await?;
+        let target = self.volume.current_inode(target_ino).await?;
         if target.is_dir() {
             return Err(FsError::OperationNotPermitted);
         }
-        let mut new_dir = if new_parent == self.ino {
+        let new_dir = if new_parent == self.ino {
             old_dir
         } else {
             self.other_dir(new_parent).await?
         };
-        let mut new_bytes = if new_parent == self.ino {
+        let new_bytes = if new_parent == self.ino {
             old_bytes
         } else {
             self.volume.read_dir_bytes(&new_dir).await?
@@ -648,21 +648,104 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if find_entry(nl, &new_bytes, new_name).is_some() {
             return Err(FsError::AlreadyExists);
         }
+        self.add_name(
+            (target_ino, target),
+            (new_parent, new_dir),
+            new_bytes,
+            new_name,
+        )
+        .await
+    }
+
+    /// Give inode `target` one more link, `name` in directory `dir`, whose
+    /// contents `bytes` are and which has no such name. The caller holds the
+    /// volume's update lock.
+    async fn add_name(
+        &self,
+        (ino, mut target): (u32, Inode),
+        (dir_ino, mut dir): (u32, Inode),
+        mut bytes: Vec<u8>,
+        name: &str,
+    ) -> Result<(), FsError> {
         // Count first, then name it: a crash between leaves an
         // unreferenced link count, never a name pointing at an
         // inode a later unlink could free under it.
         if target.nlinks >= self.volume.max_links() {
             return Err(FsError::TooManyLinks);
         }
+        let before = target;
         target.nlinks += 1;
-        self.volume.write_inode(target_ino, &target).await?;
-        self.place_entry(&mut new_bytes, target_ino, new_name);
-        self.volume.write_file(&mut new_dir, 0, &new_bytes).await?;
-        self.volume.write_inode(new_parent, &new_dir).await?;
-        if new_parent == self.ino {
-            self.inode.store(new_dir);
+        target.ctime = Self::now_secs();
+        self.volume.write_inode(ino, &target).await?;
+        self.place_entry(&mut bytes, ino, name);
+        let written = self.volume.write_file(&mut dir, 0, &bytes).await;
+        if matches!(written, Err(FsError::NoSpace)) {
+            // The directory got no zone for the entry, so there is none.
+            let _ = self.volume.write_inode(ino, &before).await;
         }
-        Ok(())
+        written?;
+        self.volume.write_inode(dir_ino, &dir).await
+    }
+
+    /// `linkat(2)` of the open file `source` of this volume.
+    async fn link_open(&self, source: &Self, name: &str) -> Result<(), FsError> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(FsError::InvalidPath);
+        }
+        self.check_name_len(name)?;
+        let _update = self.volume.lock_updates().await;
+        let target = source.ensure_inode().await?;
+        if target.is_dir() {
+            return Err(FsError::OperationNotPermitted);
+        }
+        // A file whose names are gone gets no other; one of `O_TMPFILE` never
+        // had one.
+        let unnamed = target.nlinks == 0;
+        if unnamed && !source.inode.is_linkable() {
+            return Err(FsError::NotFound);
+        }
+        let dir = self.live_dir().await?;
+        let bytes = self.volume.read_dir_bytes(&dir).await?;
+        if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
+            return Err(FsError::Busy);
+        }
+        let added = self
+            .add_name((source.ino, target), (self.ino, dir), bytes, name)
+            .await;
+        // Also where writing the directory failed half-way: its entry may be on
+        // the disk, and the count was not taken back.
+        if unnamed && source.inode.get().is_some_and(|inode| inode.nlinks != 0) {
+            self.volume.keep_named(&source.inode);
+        }
+        added
+    }
+
+    /// A regular file without a name, which is freed when nothing has it open
+    /// unless [`Self::link_open`] gave it one. This directory does not change.
+    async fn create_unnamed(
+        &self,
+        perms: u16,
+        (uid, gid): (u32, u32),
+    ) -> Result<Arc<dyn FileOps>, FsError> {
+        let _update = self.volume.lock_updates().await;
+        if !self.ensure_inode().await?.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
+        let ino = self.volume.alloc_inode().await?;
+        let mut inode = Inode::new_regular(perms, Self::now_secs());
+        inode.nlinks = 0;
+        inode.uid = uid;
+        inode.gid = gid;
+        // As in `add_new_inode`: the number may have been another file's.
+        self.volume.bump_cache_generation(ino);
+        if let Err(error) = self.volume.write_inode(ino, &inode).await {
+            let _ = self.volume.free_inode(ino).await;
+            return Err(error);
+        }
+        let node = MinixNode::new_with_inode(self.volume.clone(), ino, inode);
+        self.volume.hold_unnamed(&node.inode);
+        Ok(Arc::new(node) as Arc<dyn FileOps>)
     }
 
     /// The owner as an inode of this volume holds it, if it can.
@@ -824,6 +907,15 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         self.attrs()
+    }
+
+    fn forbid_first_link(&self) {
+        self.inode.forbid_link();
+    }
+
+    /// For [`DirOps::link_node`], which has to know its own files.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
     }
 
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
@@ -1523,6 +1615,32 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
             let _path_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
             self.hardlink_into(old_name, new_parent, new_name).await
+        })
+    }
+
+    /// `linkat(2)` of an open file.
+    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let source = node
+                .as_any()
+                .and_then(|any| any.downcast_ref::<MinixNode<B>>())
+                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .ok_or(FsError::CrossDevice)?;
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            self.link_open(source, name).await
+        })
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        true
+    }
+
+    /// `O_TMPFILE`. The format has no record of a file without a name: after
+    /// a crash its inode stays allocated, for `fsck.minix` to find.
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let perms = (mode & 0o7777) as u16;
+            self.create_unnamed(perms, (uid, gid)).await
         })
     }
 
