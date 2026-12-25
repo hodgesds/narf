@@ -440,6 +440,70 @@ kernel_test_in!(
     smoke_btrfs_registered_again_is_the_same_disk
 );
 
+/// A disk that `btrfs device remove` took out of a mounted filesystem is no
+/// member any more: its superblocks are gone, and a mount that names it fails
+/// although it sits where the member sat.
+fn removed_disk_is_no_member() -> Result<(), &'static str> {
+    settle_unmounts()?;
+    let disks = writable_sparse_devices(FIXTURE_RAID1);
+    let third = blank_writable(disks[0].total);
+    {
+        let vol = mount_writable_devices(&disks).map_err(|_| "the filesystem did not mount")?;
+        if !matches!(
+            poll_once(vol.add_device(SyncBlock::new(as_source(&third)))),
+            Some(Ok(3))
+        ) || !matches!(poll_once(vol.sync_to_disk()), Some(Ok(())))
+        {
+            return Err("a third disk was not added");
+        }
+    }
+    let register = || {
+        narf_block::register_block_device_with_identity(
+            REMOVED,
+            as_source(&third),
+            DiskIdentity {
+                transport: "test",
+                bus_path: "0000:ff:1f.6".into(),
+                serial: "C".into(),
+                ..Default::default()
+            },
+        );
+        narf_block::find_block_device(REMOVED).ok_or("the test disk is not registered")
+    };
+    let named = register()?;
+    let source = as_source(&disks[0]);
+    let devices = [&source, &as_source(&disks[1]), &named]
+        .map(|disk| SyncBlock::new(disk.clone()))
+        .to_vec();
+    let vol = poll_once(crate::registry::mount(&source, devices, None, false))
+        .and_then(Result::ok)
+        .ok_or("the three disks did not mount")?;
+    let member = mount_shared(&named).map_err(|_| "a member gave no view")?;
+    if !Arc::ptr_eq(vol.core(), member.core()) {
+        return Err("a member got an instance of its own");
+    }
+    drop(member);
+    if !matches!(poll_once(vol.remove_device(3)), Some(Ok(()))) {
+        return Err("the third disk was not removed");
+    }
+    if mount_shared(&register()?).is_ok() {
+        return Err("a removed disk mounted as the filesystem it left");
+    }
+    Ok(())
+}
+
+const REMOVED: &str = "btrfs-removed0";
+
+fn smoke_btrfs_removed_disk_is_no_member() -> TestResult {
+    let result = removed_disk_is_no_member();
+    narf_block::unregister_block_device(REMOVED);
+    verdict(result)
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/members",
+    smoke_btrfs_removed_disk_is_no_member
+);
+
 /// One NVMe namespace registered once per path is one disk: a mount through
 /// the second path is a view of the first. A drive that only reports the same
 /// namespace identifiers is another disk, and so is another namespace of the

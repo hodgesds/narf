@@ -456,6 +456,7 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
     if let Some((owner, token)) = module_context_at(addr) {
         let _ = call_module_remove(owner, token);
         remove_device_ctx(token);
+        park_after_detach(authority, &bound.device);
         return Ok(true);
     }
     let remove = REMOVE_FNS
@@ -468,7 +469,34 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
             remove(bound.device, cap);
         }
     }
+    park_after_detach(authority, &bound.device);
     Ok(true)
+}
+
+/// Re-park mastering and MSI/MSI-X/PME delivery after detach
+/// (#4268): a detached function must not keep DMA or interrupt
+/// delivery armed into a rebind, and the audit record keeps its
+/// armed evidence so the re-probe gate applies again.
+fn park_after_detach(authority: &Cap<BusRegistryCap, Grant>, device: &BusDevice) {
+    if !matches!(device.kind, BusKind::Pcie { .. }) {
+        return;
+    }
+    if let Ok((_, cap)) = claim_device_cap(authority, device.addr) {
+        let mastering = crate::pci::park_inherited_mastering(&cap, device);
+        let interrupts = crate::pci::park_inherited_interrupts(&cap, device);
+        let drain = if mastering == Ok(true) {
+            crate::pci::drain_inherited_dma(&cap, device)
+        } else {
+            crate::reset_audit::DrainVerdict::NotChecked
+        };
+        crate::reset_audit::record_inherited(
+            device,
+            mastering == Ok(true),
+            interrupts == Ok(true),
+            mastering.is_ok() && interrupts.is_ok(),
+            drain,
+        );
+    }
 }
 
 /// `device_shutdown()` for bound PCI functions: every recorded binding,
@@ -712,6 +740,26 @@ pub fn probe_all(
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
         for m in candidates {
+            // Inherited-state reset gate (#4268): an armed
+            // reset-first function (storage/network/display)
+            // may only be probed by a reset-declared driver;
+            // bus-reset declarations reset + re-park first.
+            match crate::reset_audit::probe_gate(d, m.name) {
+                crate::reset_audit::GateDecision::Allow => {}
+                crate::reset_audit::GateDecision::Refuse => continue,
+                crate::reset_audit::GateDecision::AllowAfterBusReset => {
+                    let reset = crate::pci_reset::reset_function(authority, d);
+                    let ok = reset.is_ok()
+                        && claim_device_cap(authority, d.addr).is_ok_and(|(_, cap)| {
+                            crate::pci::park_inherited_mastering(&cap, d).is_ok()
+                                && crate::pci::park_inherited_interrupts(&cap, d).is_ok()
+                        });
+                    crate::reset_audit::note_bus_reset(d.addr, ok);
+                    if !ok {
+                        continue;
+                    }
+                }
+            }
             // Mint the per-device cap. We're inside a TCB-trusted
             // entry point (probe_all itself is cap-gated), so calling
             // claim_device_cap with our authority is the canonical
@@ -751,6 +799,7 @@ pub fn probe_all(
                     probe_log(_name, _vid, _did, /*pre=*/ false, err_dbg);
                 }
             }
+            crate::reset_audit::note_probe(d.addr);
             match result {
                 Ok(()) => {
                     record_binding(*d, m.name);

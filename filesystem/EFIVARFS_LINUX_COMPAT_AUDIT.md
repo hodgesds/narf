@@ -35,7 +35,8 @@ Repository search then confirmed that no boot path calls
 | Delete through unlink / zero-attribute empty SetVariable | Implemented |
 | Empty newly-created, uncommitted variable | Implemented as a zero-length inode |
 | Default immutable for variables outside Linux's safe whitelist | Implemented for write and unlink |
-| `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` immutable bit | Implemented |
+| `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` immutable bit | Implemented; the VFS checks the owner and `CAP_LINUX_IMMUTABLE` |
+| Reads limited to 100 a second for each user but root | Implemented; the second starts for all users at once |
 | Linux validation of BootOrder, BootNext, Timeout, Boot####/Driver####, console paths, language | Implemented |
 | Root/file mode and ownership | 0755 root, 0644 files, `uid=` and `gid=` |
 | Stable inode identity | Implemented from the case-sensitive name and binary GUID |
@@ -77,9 +78,6 @@ weaken that boundary or pretend the mappings exist.
 - NARF's `FileOps` has no close/release callback. A created but never committed
   zero-length inode therefore remains visible until unlink or unmount, whereas
   Linux removes it after the final close.
-- The immutable-flag ioctl is enforced by the file capability and ownership
-  checks available today; NARF has no separate Linux `CAP_LINUX_IMMUTABLE`
-  credential bit.
 - Linux's x86 `efi_no_storage_paranoia` reserved-space quirk is not projected;
   `f_bavail` equals firmware-reported remaining bytes rather than inventing an
   architecture-specific reservation.

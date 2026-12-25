@@ -1282,6 +1282,52 @@ kernel_test_in!(
     "drivers/wireless/ath10k/ap",
     smoke_ath10k_ap_native_loss_beyond_sixty_four_events_denies_original_data_before_pn_or_dma
 );
+/// mac80211 handles a received frame at once and has no queue that a burst
+/// could fill: every frame of one is delivered over the next passes and the
+/// BSS stays up, also with a frame waiting to be sent.
+fn smoke_ath10k_ap_delivers_a_burst_and_stays_up() -> TestResult {
+    let b = Bound::new();
+    if b.start(false).is_err() || b.add(false).is_err() {
+        return TestResult::Fail("AP burst setup");
+    }
+    let authority = b.authority();
+    if !matches!(
+        drive(
+            b.device
+                .register_mgmt_frame_ap_async(&authority, 0xb0, Vec::new())
+        ),
+        Poll::Ready(Ok(()))
+    ) {
+        return TestResult::Fail("AP burst frame registration");
+    }
+    drop(authority);
+    const BURST: usize = 150;
+    b.model(|m| {
+        for _ in 0..BURST {
+            native_management(m, 0xb0);
+        }
+    });
+    if b.device
+        .enqueue(&ethernet(), narf_net::TxMeta::default())
+        .is_err()
+    {
+        return TestResult::Fail("AP burst transmit queue");
+    }
+    for _ in 0..8 {
+        b.device.drain();
+    }
+    if !b.device.link_up() {
+        return TestResult::Fail("a burst of frames ended the BSS");
+    }
+    if b.source.messages.lock().len() != BURST {
+        return TestResult::Fail("frames of a burst were lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/ap",
+    smoke_ath10k_ap_delivers_a_burst_and_stays_up
+);
 fn smoke_ath10k_ap_prepublication_map_and_invalid_template_never_authorize_new_native_peer(
 ) -> TestResult {
     let b = Bound::new();

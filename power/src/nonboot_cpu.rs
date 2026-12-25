@@ -179,6 +179,13 @@ fn default_enable(cpu: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// `perf_event_init_cpu`, also for a CPU that was only parked.
+fn perf_cpu_up(cpu: u32) {
+    if narf_lib::smp::is_online(cpu) {
+        narf_lib::perf::cpu_up(cpu as usize);
+    }
+}
+
 fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
     let v = slot.load(Ordering::Acquire);
     // SAFETY: slot only holds a CpuHotplugHook from set_hotplug_hooks.
@@ -189,17 +196,27 @@ fn hook(slot: &AtomicUsize) -> Option<CpuHotplugHook> {
 /// order; a refusal rolls back the CPUs already disabled.
 /// With no hooks installed the default scheduler-lifecycle
 /// executor above runs the phase.
-pub fn disable_nonboot_cpus() -> Result<(), i32> {
+///
+/// `unplug` tells whether Linux takes the CPUs offline here, which ends the perf
+/// events of each. It does for a suspend to RAM. In s2idle they stay online
+/// there and only idle, so their events go on afterwards.
+pub fn disable_nonboot_cpus(unplug: bool) -> Result<(), i32> {
     let disable = hook(&DISABLE_HOOK).unwrap_or(default_disable);
     let online: Vec<u32> = (0..narf_lib::smp::cpu_count()).collect();
     let boot = narf_arch::current_cpu_id().raw() as u32;
     let plan = plan(&online, boot);
     let mut done = Vec::new();
     for cpu in &plan.disable_order {
+        if unplug {
+            // `perf_event_exit_cpu`.
+            narf_lib::perf::cpu_down(*cpu as usize, true);
+        }
         if let Err(e) = disable(*cpu) {
+            narf_lib::perf::cpu_up(*cpu as usize);
             let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
             for cpu in plan.rollback(*cpu) {
                 let _ = enable(cpu);
+                perf_cpu_up(cpu);
             }
             return Err(e);
         }
@@ -220,6 +237,7 @@ pub fn enable_nonboot_cpus() {
     let enable = hook(&ENABLE_HOOK).unwrap_or(default_enable);
     for cpu in disabled.iter().rev() {
         let _ = enable(*cpu);
+        perf_cpu_up(*cpu);
     }
 }
 

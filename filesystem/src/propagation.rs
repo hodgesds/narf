@@ -379,6 +379,9 @@ pub struct TreeMount {
     /// `mnt_devname`.
     pub devname: Option<Arc<str>>,
     pub propagation: MountPropagation,
+    /// Keeps the superblock active, if it is already: a filesystem that was
+    /// never mounted becomes active with its first mount.
+    pub active: Option<Arc<super_active::SuperActive>>,
 }
 
 impl fmt::Debug for TreeMount {
@@ -1741,6 +1744,10 @@ impl VfsRegistry {
                     flags: mount.flags() & !(mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
                     devname: mount.devname.clone(),
                     propagation: mount.propagation.copied(),
+                    // A walk's snapshot stands for one mount, and keeps none of
+                    // those on it.
+                    active: (purpose != CloneFor::Walk || index == source)
+                        .then(|| Arc::clone(&mount.active)),
                 }
             })
             .collect();

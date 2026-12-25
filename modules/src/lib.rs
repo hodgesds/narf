@@ -545,12 +545,17 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
 
     narf_init::register(Stage::Subsys, "modules-abi", || {
-        // #4011 S5 slice 1: `frame_confinement` reclaims key 15
-        // (SCRATCH) as FRAME_TCB; undeclared modules then refuse to
-        // load instead of sharing the TCB key. Off by default until
-        // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
-        // hardware. Set before any module can resolve a domain.
-        domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
+        // #4011 S5: `frame_confinement` reclaims key 15 (SCRATCH)
+        // as FRAME_TCB, on by default (Daniel most-secure call;
+        // `frame_confinement=off` opts out): undeclared modules
+        // refuse to load instead of sharing the TCB key. TCB page
+        // tagging/alias audit remain the hardware-gated remainder
+        // in docs/FRAME_CONFINEMENT.md. Set before any module can
+        // resolve a domain.
+        domain::set_frame_confinement(isolation_default_on(
+            narf_boot::cmdline(),
+            "frame_confinement",
+        ));
         // #4165: per-domain slab backing on by default (Daniel
         // most-secure call); `domain_slab=off` opts out, sysfs
         // (/sys/kernel/mm/domain_slab/enabled) toggles at runtime.

@@ -4941,6 +4941,81 @@ kernel_test_in!(
     smoke_abi_fsx2_file_setattr_getattr_round_trip
 );
 
+/// `mnt_want_write_file`: what changes a file's attributes through a descriptor
+/// goes by the mount it was opened on, as it does by path, and ahead of the
+/// other checks but the descriptor's own.
+fn smoke_abi_fsx2_attributes_by_descriptor_want_a_writable_mount() -> TestResult {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+    const NO_FD: u64 = 900;
+    const AT: &str = "/fattr-ro";
+    with_memfs(AT, "fattr-ro", &[("f", b"hi")], || {
+        let path = c"/fattr-ro/f";
+        let open = |flags: u32| match call_open(path.as_ptr() as u64, u64::from(flags)) {
+            Some(fd) if fd >= 0 => Ok(fd as u64),
+            _ => Err("open should succeed"),
+        };
+        let fd = open(crate::fd::O_RDONLY)?;
+        let by_path = open(crate::fd::O_PATH)?;
+        let flags = 0u32;
+        let attr = file_attr_buf(0);
+        let change = |fd: u64| {
+            let setattr = SyscallArgs {
+                arg0: fd,
+                arg1: c"".as_ptr() as u64,
+                arg2: attr.as_ptr() as u64,
+                arg3: FILE_ATTR_SIZE as u64,
+                arg4: AT_EMPTY_PATH,
+                ..Default::default()
+            };
+            [
+                call(Syscall::Fchmod.raw(), a1(fd, 0o640)),
+                call(Syscall::Fchown.raw(), a2(fd, 5, 6)),
+                call(
+                    Syscall::Ioctl.raw(),
+                    a2(fd, FS_IOC_SETFLAGS, &raw const flags as u64),
+                ),
+                call(Syscall::FileSetattr.raw(), setattr),
+            ]
+        };
+        let chownat = |fd: u64| {
+            let args = SyscallArgs {
+                arg0: fd,
+                arg1: c"".as_ptr() as u64,
+                arg2: 7,
+                arg3: 8,
+                arg4: AT_EMPTY_PATH,
+                ..Default::default()
+            };
+            call(Syscall::Fchownat.raw(), args)
+        };
+        let registry = narf_filesystem::registry();
+        if !registry.set_flags_at(AT, narf_filesystem::mnt_flags::READONLY) {
+            return Err("making the mount read-only failed");
+        }
+        let refused = change(fd);
+        let refused_at = chownat(by_path);
+        let none = change(NO_FD);
+        if !registry.set_flags_at(AT, 0) {
+            return Err("making the mount writable again failed");
+        }
+        if refused != [Some(EROFS); 4] || refused_at != Some(EROFS) {
+            return Err("an attribute change through a read-only mount was not EROFS");
+        }
+        if none != [Some(EBADF); 4] {
+            return Err("an attribute change through no descriptor was not EBADF");
+        }
+        if change(fd) != [Some(0); 4] || chownat(by_path) != Some(0) {
+            return Err("an attribute change through a writable mount failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx2_attributes_by_descriptor_want_a_writable_mount
+);
+
 /// The `usize` and `at_flags` rules.
 ///
 /// ```text
@@ -5370,6 +5445,42 @@ fn smoke_abi_fsx2_umount_open_file_is_busy() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_umount_open_file_is_busy);
+
+/// So is the fd that `open_tree` makes of a place without a copy.
+fn smoke_abi_fsx2_umount_open_tree_is_busy() -> TestResult {
+    with_setup(|| {
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let root = b"/abi-umount-tree\0";
+        mount_tmpfs_at(root)?;
+        let umount = |flags| call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, flags));
+        let close = |fd: i64| call(Syscall::Close.raw(), a0(fd as u64)) == Some(0);
+        let result = (|| {
+            let Some(dir) = call_open(root.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
+                return Err("opening the mount failed");
+            };
+            let args = a2(dir as u64, c"".as_ptr() as u64, AT_EMPTY_PATH);
+            let tree = call(Syscall::OpenTree.raw(), args);
+            let closed = close(dir);
+            let Some(tree) = tree.filter(|fd| *fd >= 0 && closed) else {
+                return Err("open_tree of an open directory failed");
+            };
+            let held = umount(0);
+            if !close(tree) {
+                return Err("closing the fd failed");
+            }
+            if held != Some(EBUSY) {
+                return Err("umount2 with an open_tree fd on the mount: want -EBUSY");
+            }
+            if umount(0) != Some(0) {
+                return Err("umount2 should succeed once the fd is closed");
+            }
+            Ok(())
+        })();
+        let _ = umount(MNT_DETACH);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx2_umount_open_tree_is_busy);
 
 /// `user_path_at` follows a trailing symlink unless UMOUNT_NOFOLLOW, so
 /// `umount2` through a symlink unmounts what it points at, while the flag

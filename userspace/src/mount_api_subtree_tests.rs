@@ -24,6 +24,7 @@ fn tree_mount(path: &str, fs: Arc<dyn FsInstance>) -> TreeMount {
         flags: 0,
         devname: None,
         propagation: MountPropagation::default(),
+        active: None,
     }
 }
 
@@ -60,6 +61,7 @@ fn fixture() -> Result<(MountObject, u64), &'static str> {
             flags: 0,
             devname: Some(String::from("source-device")),
             propagation: MountPropagation::default(),
+            active: None,
         },
         sub.ino(),
     ))
@@ -202,6 +204,9 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
         crate::handlers::poll_blocking(host.root().symlink("sub", "/target"))
             .and_then(Result::ok)
             .ok_or("caller absolute link creation failed")?;
+        // It is mounted somewhere, which is all that a walk knows of it.
+        let mounted = narf_filesystem::activate_created(&host, None)
+            .map_err(|_| "caller root activation failed")?;
         let mut root_calls = 0;
         let selected = base
             .clone_relative_with_root("absolute", CloneFor::Detached, false, false, || {
@@ -212,6 +217,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
                     flags: 0,
                     devname: Some(String::from("caller-device")),
                     propagation: MountPropagation::default(),
+                    active: None,
                 })
             })
             .map_err(|_| "absolute link lookup failed")?;
@@ -221,6 +227,9 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
             || selected.devname.as_deref() != Some("caller-device")
         {
             return Err("absolute link used detached root instead of caller root");
+        }
+        if !(selected.active.as_ref()).is_some_and(|active| Arc::ptr_eq(active, &mounted)) {
+            return Err("a copy made through an absolute link does not keep its superblock");
         }
         let link = base
             .clone_relative_with_root("absolute", CloneFor::Detached, false, true, || Err(EIO))

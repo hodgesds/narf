@@ -103,6 +103,32 @@ fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
 }
 
+/// Run `body` with the credential of an ordinary user, [`USER_ID`], who may write
+/// what is their own.
+fn as_user<R>(body: impl FnOnce() -> R) -> R {
+    use crate::cgroupfs::{Credential, __test_swap_current_cred_hook};
+
+    struct User;
+    impl Credential for User {
+        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
+            uid == USER_ID && perms & 0o200 != 0
+        }
+
+        fn fsids(&self) -> (u32, u32) {
+            (USER_ID, USER_ID)
+        }
+    }
+    fn user() -> Arc<dyn Credential> {
+        Arc::new(User)
+    }
+
+    let saved = __test_swap_current_cred_hook(Some(user));
+    let result = body();
+    __test_swap_current_cred_hook(saved);
+    result
+}
+const USER_ID: u32 = 1000;
+
 fn enumerate_has(dir: &Arc<dyn DirOps>, name: &str, ft: FileType) -> bool {
     dir.enumerate(0, 256)
         .into_iter()
@@ -864,28 +890,39 @@ fn smoke_cgroup_pids() -> TestResult {
         }
         let a: u64 = 4_100_000_001;
         let b: u64 = 4_100_000_002;
-        let r1 = attach_pid(cg, a); // within limit
-        let r2 = attach_pid(cg, b); // exceeds pids.max=1
+        // "Organisational operations are not blocked by cgroup policies": both
+        // moves succeed. A fork is refused from the limit on.
+        let within = attach_pid(cg, a);
+        let full = crate::cgroupfs::can_fork(a, a).is_none();
+        let beyond = attach_pid(cg, b);
         let cur = read_attr(cg, "pids.current").unwrap_or_default();
         task_exited(a);
         task_exited(b);
-        match (r1, r2) {
-            (Ok(()), Err(())) if cur.trim() == "1" => TestResult::Pass,
-            (Ok(()), Ok(())) => TestResult::Fail("pids.max not enforced"),
-            _ => TestResult::Fail("unexpected pids attach result"),
+        if within.is_err() || beyond.is_err() || cur.trim() != "2" {
+            return TestResult::Fail("pids.max refused a move");
         }
+        if !full {
+            return TestResult::Fail("pids.max not enforced for a fork");
+        }
+        TestResult::Pass
     })
 }
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids);
 
-/// A move that is refused leaves the process charged where it was, on every
-/// level, also when the limit there would not let it in again.
+/// A fork is counted at every level when it asks, so that those that ask next
+/// see it; it joins without being counted again, and one that comes to nothing
+/// gives its place back. A refusal takes nothing and is an event of the level
+/// that refused and of those above.
 #[cfg(feature = "cgroup-pids")]
-fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
+fn smoke_cgroup_pids_fork_is_counted_before_it_joins() -> TestResult {
+    use crate::cgroupfs::can_fork;
+
     const PID: u64 = 4_100_000_011;
+    const CHILD: u64 = 4_100_000_012;
+    const THREAD: u64 = 4_100_000_013;
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
-    with_root_controller("pids", "t_pids_move", |cg| {
+    with_root_controller("pids", "t_pids_fork_count", |cg| {
         let result = (|| {
             write_attr(cg, "cgroup.subtree_control", b"+pids")
                 .map_err(|()| "enabling pids in the parent failed")?;
@@ -894,26 +931,53 @@ fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
                 _ => return Err("mkdir of the children failed"),
             };
             attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
-            for dir in [&a, &b] {
-                write_attr(dir, "pids.max", b"0").map_err(|()| "setting pids.max failed")?;
+            write_attr(&a, "pids.max", b"3").map_err(|()| "setting pids.max failed")?;
+            let shows = |dir: &Arc<dyn DirOps>, file: &str, want: &str| {
+                read_attr(dir, file).unwrap_or_default().trim() == want
+            };
+            let count =
+                |want: &str| shows(cg, "pids.current", want) && shows(&a, "pids.current", want);
+            let (first, second) = (can_fork(PID, PID), can_fork(PID, PID));
+            let (Some(mut first), Some(second)) = (first, second) else {
+                return Err("a fork within pids.max was refused");
+            };
+            if can_fork(PID, PID).is_some() || !count("3") {
+                return Err("forks under way are not counted");
             }
-            if attach_pid(&b, PID).is_ok() {
-                return Err("a move past pids.max was not refused");
+            if !shows(&a, "pids.events.local", "max 1")
+                || !shows(&a, "pids.events", "max 1")
+                || !shows(cg, "pids.events", "max 1")
+                || !shows(cg, "pids.events.local", "max 0")
+            {
+                return Err("a refused fork is not the event of the right levels");
             }
-            let charged =
-                |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current").unwrap_or_default();
-            if charged(cg).trim() != "1" || charged(&a).trim() != "1" {
-                return Err("a refused move lost the charge of the old cgroup");
+            drop(second);
+            if !count("2") {
+                return Err("a fork that failed kept its place");
             }
-            if charged(&b).trim() != "0" {
-                return Err("a refused move charged the new cgroup");
+            first.join_process(PID, PID, CHILD);
+            drop(first);
+            if !count("2") {
+                return Err("a child was not counted once");
             }
+            let mut third = can_fork(PID, PID).ok_or("the last place was refused")?;
+            // Whoever forks is moved meanwhile: the child starts there.
+            attach_pid(&b, PID).map_err(|()| "moving the pid failed")?;
+            third.join_thread(PID, PID, THREAD);
+            drop(third);
+            if !shows(&a, "pids.current", "1") || !shows(&b, "pids.current", "2") {
+                return Err("a child is not counted where it started");
+            }
+            crate::cgroupfs::thread_exited(THREAD);
+            task_exited(CHILD);
             task_exited(PID);
-            if charged(cg).trim() != "0" || charged(&a).trim() != "0" {
-                return Err("the exit did not take the charge back");
+            if !count("0") || !shows(&b, "pids.current", "0") {
+                return Err("the exits did not take the counts back");
             }
             Ok(())
         })();
+        crate::cgroupfs::thread_exited(THREAD);
+        task_exited(CHILD);
         task_exited(PID);
         let _ = poll_once(cg.rmdir("a"));
         let _ = poll_once(cg.rmdir("b"));
@@ -926,8 +990,66 @@ fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!(
     "filesystem/cgroupfs",
-    smoke_cgroup_pids_refused_move_keeps_the_charge
+    smoke_cgroup_pids_fork_is_counted_before_it_joins
 );
+
+/// `cgroup.kill` reaches a child that is not in the cgroup yet: the fork sees
+/// the write, at this level or above, until it has ended.
+fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
+    const PID: u64 = 4_100_000_021;
+    const CHILD: u64 = 4_100_000_022;
+    let root = root_dir();
+    let (Some(Ok(top)), Some(Ok(other))) = (
+        poll_once(root.mkdir("t_kill_fork")),
+        poll_once(root.mkdir("t_kill_other")),
+    ) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let result = (|| {
+        let Some(Ok(leaf)) = poll_once(top.mkdir("leaf")) else {
+            return Err("mkdir of the leaf failed");
+        };
+        attach_pid(&leaf, PID).map_err(|()| "attaching the pid failed")?;
+        let begin = || crate::cgroupfs::can_fork(PID, PID).ok_or("a fork was refused");
+        let kill = |dir: &Arc<dyn DirOps>| {
+            write_attr(dir, "cgroup.kill", b"1").map_err(|()| "writing cgroup.kill failed")
+        };
+        kill(&top)?;
+        let mut fork = begin()?;
+        fork.join_process(PID, PID, CHILD);
+        if fork.is_killed() {
+            return Err("a kill from before a fork killed the child");
+        }
+        kill(&other)?;
+        if fork.is_killed() {
+            return Err("the kill of another cgroup killed the child");
+        }
+        kill(&top)?;
+        if !fork.is_killed() {
+            return Err("a child survived the kill of a cgroup above");
+        }
+        task_exited(CHILD);
+        // Killed first, then moved away and forked on.
+        let mut fork = begin()?;
+        kill(&leaf)?;
+        attach_pid(&other, PID).map_err(|()| "moving the pid failed")?;
+        fork.join_process(PID, PID, CHILD);
+        if !fork.is_killed() {
+            return Err("a move made a fork forget the kill");
+        }
+        Ok(())
+    })();
+    task_exited(CHILD);
+    task_exited(PID);
+    let _ = poll_once(top.rmdir("leaf"));
+    let _ = poll_once(root.rmdir("t_kill_fork"));
+    let _ = poll_once(root.rmdir("t_kill_other"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_kill_is_seen_by_a_fork);
 
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc() -> TestResult {
@@ -2186,9 +2308,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_nested_procs_membership);
 // ── pids: events counter + free decrements current ──────────────────
 //
 // Sets pids.max=2, then: two attaches succeed and drive pids.current to
-// 2; a third attach is denied and increments the pids.events `max`
-// counter; freeing a member (task_exited) decrements pids.current so the
-// slot can be reused by a subsequent attach.
+// 2; a fork is denied and increments the pids.events `max` counter;
+// freeing a member (task_exited) decrements pids.current so the slot can
+// be reused by a subsequent fork.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_pids_events_and_free() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
@@ -2219,12 +2341,11 @@ fn smoke_cgroup_pids_events_and_free() -> TestResult {
             task_exited(b);
             return TestResult::Fail("pids.events not initially 'max 0'");
         }
-        // Third attach is denied and bumps the events `max` counter.
-        if attach_pid(cg, c).is_ok() {
+        // A fork is denied and bumps the events `max` counter.
+        if crate::cgroupfs::can_fork(a, a).is_some() {
             task_exited(a);
             task_exited(b);
-            task_exited(c);
-            return TestResult::Fail("over-limit attach was allowed");
+            return TestResult::Fail("over-limit fork was allowed");
         }
         if !read_attr(cg, "pids.events")
             .unwrap_or_default()
@@ -2240,12 +2361,13 @@ fn smoke_cgroup_pids_events_and_free() -> TestResult {
             task_exited(a);
             return TestResult::Fail("free did not decrement pids.current");
         }
-        // The freed slot is reusable: attach now succeeds again.
-        if attach_pid(cg, c).is_err() {
+        // The freed slot is reusable: a fork now succeeds again.
+        let Some(mut fork) = crate::cgroupfs::can_fork(a, a) else {
             task_exited(a);
-            task_exited(c);
-            return TestResult::Fail("attach after free was denied");
-        }
+            return TestResult::Fail("fork after free was denied");
+        };
+        fork.join_process(a, a, c);
+        drop(fork);
         let cur = read_attr(cg, "pids.current").unwrap_or_default();
         task_exited(a);
         task_exited(c);
@@ -2310,6 +2432,8 @@ fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
             "nr_periods",
             "nr_throttled",
             "throttled_usec",
+            "nr_bursts",
+            "burst_usec",
         ] {
             if !stat.contains(field) {
                 return TestResult::Fail("cpu.stat missing a required field");
@@ -2354,7 +2478,9 @@ fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
         if attach_pid(&b, pid).is_err() {
             return Some("attach pid to leaf failed");
         }
-        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        // Without a config of its own a task has the default one.
+        let config = || narf_scheduler::cgroup_cpu_config_for_key(pid).unwrap_or_default();
+        let cfg = config();
         if cfg.weight != 400 {
             return Some("hierarchical effective weight != 400 (root overwrote leaf?)");
         }
@@ -2373,12 +2499,25 @@ fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
         {
             return Some("set cpu.idle/cpu.max failed");
         }
-        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        let cfg = config();
         if !cfg.idle {
             return Some("cpu.idle not in effective config");
         }
-        if cfg.quotas.iter().filter(|&&g| g != 0).count() != 2 {
+        let levels = narf_scheduler::cgroup::__quota_levels_for_test;
+        if levels(cfg.quota) != 2 {
             return Some("ancestor+leaf cpu.max quota groups not both published");
+        }
+        // The one between a task and an outer limit goes, and that one stays.
+        if write_attr(&b, "cpu.max", b"max").is_err() || levels(config().quota) != 1 {
+            return Some("the ancestor's cpu.max did not outlive the leaf's");
+        }
+        if write_attr(&b, "cpu.max", b"17592186044416 100000").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"18446744073709552").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"1000").is_err()
+            || write_attr(&b, "cpu.max", b"17592186044000 100000").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"0").is_err()
+        {
+            return Some("cpu.max does not end at what tg_set_cfs_bandwidth allows");
         }
         // Detach restore: moving to the root clears the config.
         if attach_pid(root, pid).is_err() {
@@ -2406,6 +2545,65 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_cpu_hierarchy_effective_config
 );
+
+/// A task answers to the `cpu.max` of every level above it, whatever their
+/// number, order in time and ratios.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_max_of_every_level() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const DEPTH: usize = 8;
+    const PID: u64 = 4_100_371_102;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let mut levels: alloc::vec::Vec<Arc<dyn ControllerState>> = alloc::vec::Vec::new();
+    for _ in 0..DEPTH {
+        levels.push(controller.new_state(levels.last().cloned()));
+    }
+    let limited = || {
+        narf_scheduler::cgroup_cpu_config_for_key(PID).map_or(0, |config| {
+            narf_scheduler::cgroup::__quota_levels_for_test(config.quota)
+        })
+    };
+    for level in levels.iter().rev() {
+        level.on_attach(PID);
+    }
+    let outcome = (|| {
+        // The outermost last, and the least strict.
+        for (count, level) in levels.iter().rev().enumerate() {
+            let quota = alloc::format!("{} 100000", 50_000 + count * 1_000);
+            if level.write("cpu.max", quota.as_bytes()).is_err() || limited() != count + 1 {
+                return Err("a task does not answer to every cpu.max above it");
+            }
+        }
+        let middle = levels.get(DEPTH / 2).ok_or("no level in the middle")?;
+        if middle.write("cpu.max", b"max").is_err() || limited() != DEPTH - 1 {
+            return Err("taking one limit away left the wrong ones");
+        }
+        // A limit that is set again is another group, or a task could keep the old one.
+        let group = || narf_scheduler::cgroup_cpu_config_for_key(PID).map_or(0, |cfg| cfg.quota);
+        let inner = levels.last().ok_or("no innermost level")?;
+        let before = group();
+        let again = inner.write("cpu.max", b"max").is_ok()
+            && inner.write("cpu.max", b"50000 100000").is_ok();
+        if !again || before == 0 || group() == 0 || group() == before {
+            return Err("a limit that was set again is the group that went");
+        }
+        if limited() != DEPTH - 1 {
+            return Err("a limit that was set again left out those above it");
+        }
+        Ok(())
+    })();
+    for level in levels.iter().rev() {
+        level.on_detach(PID);
+    }
+    match outcome {
+        Err(message) => TestResult::Fail(message),
+        Ok(()) if limited() != 0 => TestResult::Fail("a detached task still has a quota group"),
+        Ok(()) => TestResult::Pass,
+    }
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_max_of_every_level);
 
 // ── cpuset: mems round-trip + effective reflects parent when unset ──
 //
@@ -3219,16 +3417,13 @@ fn smoke_cgroup_delegation_chown_persists() -> TestResult {
                 return TestResult::Fail("cgroup attribute file missing");
             }
         };
-        // NOTE: this used to assert the file was still root-owned here, i.e.
-        // that chowning the DIRECTORY left its files behind. That expectation
-        // was wrong and actively harmful: a new cgroup's files belong to its
-        // creator (`cgroup_kn_set_ugid`), and reporting root/0644 to an
-        // unprivileged `systemd --user` made open(O_WRONLY) on cgroup.procs
-        // fail, killing every user unit with 219/EXIT_CGROUP. The directory
-        // was chowned to 1000 above, so the file follows it — see
-        // smoke_cgroup_new_child_files_inherit_creator. The per-file
-        // independence this test cares about is still checked, by the
-        // explicit chown below and the sibling check at the end.
+        // A file belongs to who made the cgroup
+        // (smoke_cgroup_new_child_files_inherit_creator), and a chown of the
+        // directory leaves it there.
+        if file.owners() != (0, 0) {
+            let _ = poll_once(root.rmdir("t_delegate"));
+            return TestResult::Fail("a chown of the directory changed a file's owner");
+        }
         match poll_once(file.set_owners(1000, 1000)) {
             Some(Ok(())) => {}
             _ => {
@@ -3355,15 +3550,16 @@ kernel_test_in!(
 /// whole session bus — died 219/EXIT_CGROUP.
 fn smoke_cgroup_new_child_files_inherit_creator() -> TestResult {
     let root = root_dir();
-    let group = match poll_once(root.mkdir("t_creator")) {
+    // Everything below must follow from the mkdir alone — no explicit per-file
+    // chown.
+    let group = match as_user(|| poll_once(root.mkdir("t_creator"))) {
         Some(Ok(group)) => group,
         _ => return TestResult::Fail("creator cgroup mkdir failed"),
     };
-
-    // Stand in for what sys_mkdir does: stamp the creating task's ids on the
-    // new directory. Everything below must follow from that alone — no
-    // explicit per-file chown.
-    group.set_dir_owners(1000, 1000);
+    if group.dir_owners() != (USER_ID, USER_ID) {
+        let _ = poll_once(root.rmdir("t_creator"));
+        return TestResult::Fail("a new cgroup does not belong to its creator");
+    }
 
     for name in ["cgroup.procs", "cgroup.subtree_control", "memory.pressure"] {
         let file = match group.lookup(name) {
@@ -3691,22 +3887,9 @@ kernel_test_in!(
 /// A `cgroup.threads` write needs write permission on the `cgroup.procs` of
 /// the common ancestor, and it is the opener's that counts.
 fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
-    use crate::cgroupfs::{
-        __test_swap_current_cred_hook, fork_thread_inherit, thread_exited, Credential,
-    };
-    const UID: u32 = 1000;
+    use crate::cgroupfs::{fork_thread_inherit, thread_exited};
     const PID: u64 = 3_300_000_731;
     const TID: u64 = 3_300_000_732;
-
-    struct User;
-    impl Credential for User {
-        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
-            uid == UID && perms & 0o200 != 0
-        }
-    }
-    fn user() -> Arc<dyn Credential> {
-        Arc::new(User)
-    }
 
     let root = root_dir();
     let result = (|| {
@@ -3721,7 +3904,6 @@ fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
         for dir in [&from, &to] {
             write_attr(dir, "cgroup.type", b"threaded")
                 .map_err(|()| "a cgroup could not become threaded")?;
-            dir.set_dir_owners(UID, UID);
         }
         attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
         fork_thread_inherit(PID, PID, TID);
@@ -3735,16 +3917,18 @@ fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
         if !matches!(file.open_instance_checked(false), Ok(None)) {
             return Err("an open for reading made a file of its own");
         }
-        let saved = __test_swap_current_cred_hook(Some(user));
-        let opened = file.open_instance_checked(true);
-        __test_swap_current_cred_hook(saved);
-        let Ok(Some(opened)) = opened else {
+        let Ok(Some(opened)) = as_user(|| file.open_instance_checked(true)) else {
             return Err("an open for writing did not keep who opened it");
         };
         if poll_once(opened.write(0, tid.as_bytes())) != Some(Err(FsError::PermissionDenied)) {
             return Err("a thread moved without write permission on the common ancestor");
         }
-        dom.set_dir_owners(UID, UID);
+        let procs = dom
+            .lookup("cgroup.procs")
+            .ok_or("cgroup.procs of the common ancestor is missing")?;
+        if poll_once(procs.set_owners(USER_ID, USER_ID)) != Some(Ok(())) {
+            return Err("chown of cgroup.procs failed");
+        }
         if !matches!(poll_once(opened.write(0, tid.as_bytes())), Some(Ok(_))) {
             return Err("the owner of the common ancestor could not move a thread");
         }
@@ -3767,6 +3951,51 @@ kernel_test_in!(
     smoke_cgroup_threads_write_needs_the_common_ancestor
 );
 
+/// `cgroup_add_file`: the files of a controller belong to who enables it, not to
+/// who made the cgroup.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_controller_files_belong_to_who_enables_it() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    let root = root_dir();
+    let result = (|| {
+        write_attr(&root, "cgroup.subtree_control", b"+pids").map_err(|()| "+pids at the root")?;
+        let Some(Ok(outer)) = poll_once(root.mkdir("t_enabler")) else {
+            return Err("mkdir of the outer cgroup failed");
+        };
+        let Some(Ok(inner)) = as_user(|| poll_once(outer.mkdir("inner"))) else {
+            return Err("mkdir of the inner cgroup failed");
+        };
+        for write in [&b"+pids"[..], b"-pids", b"+pids"] {
+            write_attr(&outer, "cgroup.subtree_control", write)
+                .map_err(|()| "a write of cgroup.subtree_control failed")?;
+            let Some(max) = inner.lookup("pids.max") else {
+                continue;
+            };
+            if max.owners() != (0, 0) {
+                return Err("pids.max does not belong to who enabled the controller");
+            }
+            if poll_once(max.set_owners(USER_ID, USER_ID)) != Some(Ok(())) {
+                return Err("chown of pids.max failed");
+            }
+        }
+        match inner.lookup("cgroup.procs") {
+            Some(procs) if procs.owners() == (USER_ID, USER_ID) => Ok(()),
+            _ => Err("cgroup.procs does not belong to the maker of the cgroup"),
+        }
+    })();
+    if let Some(outer) = root.lookup_dir("t_enabler") {
+        let _ = poll_once(outer.rmdir("inner"));
+    }
+    let _ = poll_once(root.rmdir("t_enabler"));
+    let _ = write_attr(&root, "cgroup.subtree_control", b"-pids");
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_controller_files_belong_to_who_enables_it
+);
+
 /// A task that exits while its move is being decided is not placed again: the
 /// write is `ESRCH`, for a thread and for a process.
 fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
@@ -3783,6 +4012,10 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
         fn may_write(&self, _uid: u32, _gid: u32, _perms: u16) -> bool {
             (self.0)();
             true
+        }
+
+        fn fsids(&self) -> (u32, u32) {
+            (0, 0)
         }
     }
     fn thread_exits() -> Arc<dyn Credential> {
@@ -5335,7 +5568,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_threaded_type_is_derived);
 // `cgroup.procs` writes move every thread; a fork from a threaded thread
 // starts the child in that thread's cgroup.
 fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
-    use crate::cgroupfs::{fork_inherit_thread, fork_thread_inherit, thread_exited};
+    use crate::cgroupfs::{can_fork, fork_thread_inherit, thread_exited};
 
     let root = root_dir();
     let dom_name = "t_thr_move_dom";
@@ -5405,7 +5638,11 @@ fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
         return cleanup("thread root cgroup.procs lost the process");
     }
     // A fork from a thread in the threaded child starts there.
-    fork_inherit_thread(tid1, pid, child);
+    let Some(mut fork) = can_fork(pid, tid1) else {
+        return cleanup("a fork was refused");
+    };
+    fork.join_process(tid1, pid, child);
+    drop(fork);
     if !ids(&thr, "cgroup.threads").contains(&child) || !ids(&dom, "cgroup.procs").contains(&child)
     {
         return cleanup("fork did not inherit the forking thread's cgroup");
@@ -5749,3 +5986,311 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_xattrs_go_with_the_cgroup
 );
+
+// ── Trees as deep as userspace makes them ───────────────────────────
+
+/// Levels of the trees below: far more than the kernel stack has room for if
+/// each one took a call.
+const DEEP: usize = 1500;
+
+/// Run `f` with the last of [`DEEP`] cgroups, each inside the one before it and
+/// the first inside `top`. `control` is written to `cgroup.subtree_control` of
+/// every one that gets a child. They are removed again afterwards.
+fn with_deep_tree(
+    top: &Arc<dyn DirOps>,
+    control: Option<&[u8]>,
+    f: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut dirs = alloc::vec![top.clone()];
+    let mut result = Ok(());
+    while dirs.len() <= DEEP {
+        let last = dirs[dirs.len() - 1].clone();
+        if control.is_some_and(|c| write_attr(&last, "cgroup.subtree_control", c).is_err()) {
+            result = Err("a level refused cgroup.subtree_control");
+            break;
+        }
+        let Some(Ok(next)) = poll_once(last.mkdir("d")) else {
+            result = Err("a level refused a child");
+            break;
+        };
+        dirs.push(next);
+    }
+    if result.is_ok() {
+        result = f(&dirs[dirs.len() - 1]);
+    }
+    while dirs.len() > 1 {
+        dirs.pop();
+        if poll_once(dirs[dirs.len() - 1].rmdir("d")) != Some(Ok(())) {
+            result = result.and(Err("an empty level could not be removed"));
+        }
+    }
+    result
+}
+
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// The files of a cgroup that tell or change something about all below it work
+/// at any depth, and so does letting go of a removed tree.
+fn smoke_cgroup_deep_tree() -> TestResult {
+    let root = root_dir();
+    let pid: u64 = 4_100_371_301;
+    let Some(Ok(top)) = poll_once(root.mkdir("t_deep")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let says = |dir: &Arc<dyn DirOps>, file: &str, line: &str| {
+        read_attr(dir, file).is_some_and(|text| text.lines().any(|l| l == line))
+    };
+    let mut kept = None;
+    let result = with_deep_tree(&top, None, |leaf| {
+        kept = Some(leaf.clone());
+        if !says(
+            &top,
+            "cgroup.stat",
+            &alloc::format!("nr_descendants {DEEP}"),
+        ) {
+            return Err("cgroup.stat does not count every level");
+        }
+        if !says(&top, "cgroup.events", "populated 0") {
+            return Err("an empty tree is populated");
+        }
+        if attach_pid(leaf, pid).is_err() {
+            return Err("the last level refused a process");
+        }
+        if !says(&top, "cgroup.events", "populated 1") {
+            return Err("a process in the last level does not populate the first");
+        }
+        if read_attr(&top, "cpu.stat").is_none() {
+            return Err("cpu.stat cannot be read");
+        }
+        if write_attr(&top, "cgroup.freeze", b"1").is_err()
+            || !says(leaf, "cgroup.events", "frozen 1")
+        {
+            return Err("freezing the first level does not freeze the last");
+        }
+        if write_attr(&top, "cgroup.freeze", b"0").is_err()
+            || !says(leaf, "cgroup.events", "frozen 0")
+        {
+            return Err("thawing the first level does not thaw the last");
+        }
+        task_exited(pid);
+        if !says(&top, "cgroup.events", "populated 0") {
+            return Err("the tree is populated after its last process left");
+        }
+        Ok(())
+    });
+    task_exited(pid);
+    let counted_out = says(&top, "cgroup.stat", "nr_descendants 0");
+    // The last level alone still holds every one above it.
+    drop(kept);
+    let _ = poll_once(root.rmdir("t_deep"));
+    if result.is_ok() && !counted_out {
+        return TestResult::Fail("cgroup.stat counts removed levels");
+    }
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_tree);
+
+/// `cgroup_check_hierarchy_limits`: `mkdir` over `cgroup.max.descendants` or
+/// `cgroup.max.depth` of a cgroup above is `EAGAIN`, and a removed cgroup makes
+/// room again.
+fn smoke_cgroup_mkdir_keeps_the_limits() -> TestResult {
+    let root = root_dir();
+    let Some(Ok(top)) = poll_once(root.mkdir("t_treemax")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let refused = |dir: &Arc<dyn DirOps>| {
+        matches!(poll_once(dir.mkdir("over")), Some(Err(FsError::TryAgain)))
+    };
+    let result = (|| {
+        write_attr(&top, "cgroup.max.descendants", b"2")
+            .map_err(|()| "cgroup.max.descendants refused a number")?;
+        let Some(Ok(a)) = poll_once(top.mkdir("a")) else {
+            return Err("mkdir under the limit failed");
+        };
+        let Some(Ok(b)) = poll_once(a.mkdir("b")) else {
+            return Err("mkdir under the limit failed");
+        };
+        if !refused(&top) || !refused(&b) {
+            return Err("more descendants were made than cgroup.max.descendants");
+        }
+        if poll_once(a.rmdir("b")) != Some(Ok(()))
+            || poll_once(a.mkdir("b")).is_none_or(|r| r.is_err())
+        {
+            return Err("a removed cgroup still counts");
+        }
+        write_attr(&top, "cgroup.max.descendants", b"max")
+            .and_then(|()| write_attr(&top, "cgroup.max.depth", b"2"))
+            .map_err(|()| "cgroup.max.depth refused a number")?;
+        let Some(b) = a.lookup_dir("b") else {
+            return Err("a cgroup is missing");
+        };
+        if !refused(&b) {
+            return Err("a cgroup was made deeper than cgroup.max.depth");
+        }
+        Ok(())
+    })();
+    if let Some(a) = top.lookup_dir("a") {
+        if let Some(b) = a.lookup_dir("b") {
+            let _ = poll_once(b.rmdir("over"));
+        }
+        let _ = poll_once(a.rmdir("b"));
+    }
+    for name in ["a", "over"] {
+        let _ = poll_once(top.rmdir(name));
+    }
+    let _ = poll_once(root.rmdir("t_treemax"));
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_mkdir_keeps_the_limits);
+
+/// `populated` follows each of a cgroup's processes and children, not only the
+/// first that comes or the last that goes.
+fn smoke_cgroup_populated_counts() -> TestResult {
+    let root = root_dir();
+    let (a, b, c): (u64, u64, u64) = (4_100_371_311, 4_100_371_312, 4_100_371_313);
+    let Some(Ok(top)) = poll_once(root.mkdir("t_popcount")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let populated = || read_attr(&top, "cgroup.events").is_some_and(|t| t.contains("populated 1"));
+    let result = (|| {
+        let Some(Ok(one)) = poll_once(top.mkdir("one")) else {
+            return Err("mkdir failed");
+        };
+        let Some(Ok(two)) = poll_once(top.mkdir("two")) else {
+            return Err("mkdir failed");
+        };
+        for (dir, pid) in [(&one, a), (&one, b), (&two, c)] {
+            if attach_pid(dir, pid).is_err() || !populated() {
+                return Err("a process in a child does not populate the parent");
+            }
+        }
+        task_exited(a);
+        if !populated() {
+            return Err("one of two processes left and the parent is empty");
+        }
+        // From one child to the other: `one` is empty after it, `two` is not.
+        if attach_pid(&two, b).is_err() || !populated() {
+            return Err("a move between two children empties the parent");
+        }
+        task_exited(c);
+        if !populated() {
+            return Err("a process is left and the parent is empty");
+        }
+        task_exited(b);
+        if populated() {
+            return Err("every process left and the parent is populated");
+        }
+        Ok(())
+    })();
+    for pid in [a, b, c] {
+        task_exited(pid);
+    }
+    for name in ["one", "two"] {
+        let _ = poll_once(top.rmdir(name));
+    }
+    let _ = poll_once(root.rmdir("t_popcount"));
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_populated_counts);
+
+/// The first and the last of [`DEEP`] states of `ctrl`, each the parent of the
+/// next. Only the last one keeps those between them.
+#[cfg(any(feature = "cgroup-cpu", feature = "cgroup-cpuset"))]
+fn deep_states(
+    ctrl: &dyn crate::cgroupfs::Controller,
+) -> [Arc<dyn crate::cgroupfs::ControllerState>; 2] {
+    let first = ctrl.new_state(None);
+    let mut last = first.clone();
+    for _ in 1..DEEP {
+        last = ctrl.new_state(Some(last));
+    }
+    [first, last]
+}
+
+/// `cpu.weight` of the first level counts in the last one's effective weight.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_deep_cpu_states() -> TestResult {
+    let pid: u64 = 4_100_371_321;
+    let [first, last] = deep_states(&crate::cgroupfs::cpu::CpuController);
+    last.on_attach(pid);
+    let written = first.write("cpu.weight", b"200").is_ok();
+    let config = narf_scheduler::cgroup_cpu_config_for_key(pid);
+    last.on_detach(pid);
+    drop(last);
+    if !written || config.is_none_or(|config| config.weight != 200) {
+        return TestResult::Fail("the weight of the first level did not reach the last");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_cpu_states);
+
+/// `cpuset.cpus` of the first level bounds the last one's effective set.
+#[cfg(feature = "cgroup-cpuset")]
+fn smoke_cgroup_deep_cpuset_states() -> TestResult {
+    const EFFECTIVE: &str = "cpuset.cpus.effective";
+    let pid: u64 = 4_100_371_331;
+    let [first, last] = deep_states(&crate::cgroupfs::cpuset::CpuSetController);
+    let inherited = last.read(EFFECTIVE) == first.read(EFFECTIVE);
+    last.on_attach(pid);
+    let narrowed = first.write("cpuset.cpus", b"0").is_ok() && last.read(EFFECTIVE) == "0\n";
+    let isolated = first.read("cpuset.cpus.isolated");
+    last.on_detach(pid);
+    drop(last);
+    if !inherited {
+        return TestResult::Fail("the last level does not inherit the first one's CPUs");
+    }
+    if !narrowed {
+        return TestResult::Fail("narrowing the first level did not reach the last");
+    }
+    if isolated != "\n" {
+        return TestResult::Fail("CPUs are isolated without an isolated partition");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpuset")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_cpuset_states);
+
+/// An event of the last level counts in the first, and the states go when the
+/// last one does.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_cgroup_deep_memory_states() -> TestResult {
+    use crate::cgroupfs::{memory, with_chain_states};
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+
+    let pid: u64 = 4_200_000_341;
+    with_root_controller("memory", "t_deep_memory", |top| {
+        let mut kept = None;
+        let result = with_deep_tree(top, Some(b"+memory"), |leaf| {
+            if attach_pid(leaf, pid).is_err() || write_attr(leaf, "memory.high", b"4096").is_err() {
+                return Err("the last level could not be set up");
+            }
+            with_chain_states(pid, "memory", |state| {
+                if kept.is_none() {
+                    kept = Some(state.clone());
+                }
+            });
+            let charged = memory::charge_hook_for_test(pid, 8192);
+            let events = read_attr(top, "memory.events").unwrap_or_default();
+            if charged {
+                let _ = memory::charge_hook_for_test(pid, -8192);
+            }
+            let node = narf_memory::frame::local_node();
+            let _ = narf_memory::reclaim::take_reclaim_request(node);
+            if !charged || !events.contains("high 1") {
+                return Err("an event of the last level is not counted in the first");
+            }
+            Ok(())
+        });
+        task_exited(pid);
+        drop(kept);
+        verdict(result)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_memory_states);

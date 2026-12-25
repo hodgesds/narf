@@ -438,7 +438,7 @@ fn getroute_dump_honors_table_filter() -> narf_kernel_test::TestResult {
     // `inet_dump_fib` applies rtm_table only under NETLINK_GET_STRICT_CHK
     // (`ip_valid_fib_dump_req`); a legacy dump ignores it and lets the caller
     // filter, as iproute2 does.
-    let replies = build_get_in(0, &request, true, false);
+    let replies = build_get_in(0, &request, true, false, true);
     narf_kernel_test::kt_assert_eq!(
         parse_hdr(replies.last().unwrap()).unwrap().msg_type,
         NLMSG_DONE
@@ -483,7 +483,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
         body[0] = AF_INET;
         body[5] = protocol;
         let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 64, 0, &body);
-        build_get_in(0, &request, true, false)
+        build_get_in(0, &request, true, false, true)
             .into_iter()
             .filter(|m| {
                 parse_hdr(m).is_some_and(|h| h.msg_type == RTM_NEWROUTE)
@@ -2494,4 +2494,169 @@ fn devices_at_the_end_of_a_network_namespace() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     devices_at_the_end_of_a_network_namespace
+);
+
+/// The answer to `request` from a socket of namespace `net_ns_id`.
+fn request_in(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
+    let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 7, 0, body);
+    let options = ReplyOptions {
+        net_admin: true,
+        ..ReplyOptions::default()
+    };
+    build_replies_with_options_in(net_ns_id, &request, None, options)
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4))
+        .map_or(i32::MIN, |e| i32::from_ne_bytes(e.try_into().unwrap()))
+}
+
+/// A namespace has its own addresses, routes and rules (`struct net`): the
+/// initial one has as many as before, a request finds those of its namespace, and
+/// they end with it. So do the settings of a device, whose name starts afresh.
+fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResult {
+    const NET: u64 = 0x6e73_6366;
+    const DEV: &str = "nsconf0";
+    const DST: [u8; 4] = [10, 77, 9, 0];
+    const DST6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0x77, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    use narf_lib::sysctl::ipv4::{
+        device_forwarding_value, set_device_forwarding, IP_FORWARD_DEFAULT,
+    };
+    let make = || {
+        let ops = link_ops::rtnl_link_ops_get("dummy").ok_or("dummy kind")?;
+        let req = link_ops::LinkReq {
+            ifname: Some(DEV),
+            net_ns_id: NET,
+            ..link_ops::LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map_err(|_| "dummy newlink")?;
+        crate::iface::ifindex_of(DEV).ok_or("no dummy")
+    };
+    let host = || {
+        (
+            crate::route::held_in(0),
+            crate::ipv6::route::held_in(0),
+            crate::ipv6::addrs::held_in(0),
+        )
+    };
+    let result = (|| {
+        crate::create_network_namespace(NET);
+        let before = host();
+        let oif = make()?.to_ne_bytes();
+        let route = |family: u8, len: u8, dst: &[u8]| {
+            let mut body = vec![
+                family,
+                len,
+                0,
+                0,
+                crate::route::TABLE_MAIN,
+                4,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+            ];
+            push_rtattr(&mut body, RTA_DST, dst);
+            push_rtattr(&mut body, RTA_OIF, &oif);
+            body
+        };
+        const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+        for body in [route(AF_INET, 24, &DST), route(AF_INET6, 64, &DST6)] {
+            if request_in(NET, RTM_NEWROUTE, CREATE, &body) != 0 {
+                return Err("a route in the namespace refused");
+            }
+            if request_in(NET, RTM_NEWROUTE, CREATE, &body) != -EEXIST {
+                return Err("the namespace's own route not found");
+            }
+        }
+        if crate::route::held_in(NET) != 1 || crate::ipv6::route::held_in(NET) != 1 {
+            return Err("the namespace has not the two routes");
+        }
+        if host() != before {
+            return Err("the initial namespace got an entry of another one");
+        }
+        for body in [route(AF_INET, 24, &DST), route(AF_INET6, 64, &DST6)] {
+            if request_in(NET, RTM_DELROUTE, 0, &body) != 0 {
+                return Err("the namespace's own route not deleted");
+            }
+        }
+
+        // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
+        // An address of the namespace's own `lo` counts like any other.
+        let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
+        if crate::iface::change_namespace_loopback(NET, on_lo) != Some(true) {
+            return Err("no address on the namespace's lo");
+        }
+        crate::route::fill_rules_for_test(NET, MAX_CONFIGURED - 1);
+        let body = route(AF_INET, 24, &DST);
+        if request_in(NET, RTM_NEWROUTE, CREATE, &body) != -105 {
+            return Err("a route past the limit not -ENOBUFS");
+        }
+
+        set_device_forwarding(DEV, true);
+        crate::release_network_namespace(NET);
+        if crate::route::held_in(NET) != 0 || !crate::route::fib_rules_in(NET).is_empty() {
+            return Err("routes or rules outlived their namespace");
+        }
+        if device_forwarding_value(DEV)
+            != IP_FORWARD_DEFAULT.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return Err("the settings of a device outlived it");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NET);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    a_namespace_keeps_its_configuration_to_itself
+);
+
+/// The initial namespace's devices come first in the registry, whatever order
+/// they and those of another namespace were made in.
+fn devices_of_the_initial_namespace_come_first() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    const NET: u64 = 0x6e73_6f72;
+    const FIRST: &str = "nsorder0";
+    const HOST: &str = "nsorder1";
+    let in_order =
+        || crate::iface::snapshot_every_namespace().is_sorted_by_key(|dev| dev.net_ns_id != 0);
+    let mac = [0x02, 0, 0, 0, 0x6f, 1];
+    crate::iface::register(FIRST, mac, discard);
+    let result = (|| {
+        use narf_lib::sysctl::ipv4;
+        let default = ipv4::RP_FILTER_DEFAULT.load(core::sync::atomic::Ordering::Relaxed);
+        ipv4::set_device_rp_filter(FIRST, default ^ 1);
+        crate::iface::dev_change_net_namespace(FIRST, NET).map_err(|_| "move")?;
+        let moved = in_order();
+        if ipv4::device_rp_filter_value(FIRST) != default {
+            return Err("a device kept its settings in another namespace");
+        }
+        crate::iface::register(HOST, mac, discard);
+        if !moved || !in_order() {
+            return Err("a device of another namespace stands before one of the initial");
+        }
+        crate::iface::dev_change_net_namespace(FIRST, 0).map_err(|_| "move back")?;
+        if !in_order() || crate::iface::lookup_in(0, FIRST).is_none() {
+            return Err("a device that came back is out of order");
+        }
+        Ok(())
+    })();
+    crate::iface::unregister(FIRST);
+    crate::iface::unregister(HOST);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    devices_of_the_initial_namespace_come_first
 );

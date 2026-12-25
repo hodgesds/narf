@@ -100,25 +100,6 @@ impl CapType for BootstrapClock {
     const KIND: CapKind = CapKind::Timer;
 }
 
-/// Root creator provenance (#2543/#1538): the scheduler is
-/// the task creator; it mints its `Cap<Task, Create>` once
-/// at first task preparation and holds it kernel-side
-/// forever. It is never installed into any task table.
-pub(crate) fn root_creator() -> Cap<crate::Task, Create> {
-    static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
-    let mut slot = CREATOR.lock();
-    if let Some(cap) = *slot {
-        return cap;
-    }
-    // Primordial mint (#1538): the root creator is claimed
-    // exactly once, here, by the task creator; there is no
-    // ungated path left to mint it (or anything else) with.
-    let cap = narf_capabilities::claim_root_creator::<crate::Task>()
-        .expect("root creator claimed exactly once (#1538)");
-    *slot = Some(cap);
-    cap
-}
-
 /// Enumerated bootstrap set (#2543): slots 0..6 =
 /// Task(Read), SubmissionRing(Write), CompletionRing(Read),
 /// Endpoint(Write), Memory(Write), Clock(Read). Validated
@@ -171,7 +152,7 @@ impl CallerAuthority {
         if self.bootstrap_populated() {
             return Ok(self.bootstrap_count());
         }
-        let creator = root_creator();
+        let creator = crate::creator::creator();
         let plan = bootstrap_plan();
         self.install_bootstrap_plan(&plan, &mut |entry| {
             use crate::bootstrap_slot_plan::BootstrapKind;

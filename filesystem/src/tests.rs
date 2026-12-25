@@ -5765,7 +5765,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
                 return;
             }
         };
-        let tmpfile = match root.tmpfile(0o600).await {
+        let tmpfile = match root.tmpfile(0o600, 0, 0).await {
             Ok(file) => file,
             Err(_) => {
                 OUTCOME.store(6, Ordering::Relaxed);
@@ -6436,6 +6436,15 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
+/// `file` as the server's descriptor for it, open for writing or not.
+fn opened(file: alloc::sync::Arc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
+    crate::OpenedFile {
+        file,
+        writable,
+        description: None,
+    }
+}
+
 fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
     use crate::fuse::{FuseOpenOut, FOPEN_PASSTHROUGH};
     use crate::fuse_conn::{FuseConnection, FuseFs};
@@ -6482,7 +6491,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             return;
         }
         let backing: Arc<dyn FileOps> = Arc::new(Backing);
-        let id = match client_conn.register_backing(Arc::clone(&backing), true, true) {
+        let id = match client_conn.register_backing(opened(Arc::clone(&backing), true), true) {
             Ok(id) => id,
             Err(_) => {
                 DONE.store(3, Ordering::Relaxed);
@@ -6548,7 +6557,7 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
         fs.init().await.map_err(|_| 4)?;
         // The server of these tests opens `backed-<id>` onto backing `id`.
         for (id, writable) in [(1, false), (2, true)] {
-            if conn.register_backing(Arc::clone(&backing), true, writable) != Ok(id) {
+            if conn.register_backing(opened(Arc::clone(&backing), writable), true) != Ok(id) {
                 return Err(5);
             }
         }
@@ -6568,7 +6577,7 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
         {
             return Err(9);
         }
-        if conn.register_backing(read_write, true, true) != Err(FsError::SymlinkLoop) {
+        if conn.register_backing(opened(read_write, true), true) != Err(FsError::SymlinkLoop) {
             return Err(10);
         }
         let overlay = OverlayFs::new_read_only("fuse-overlay", alloc::vec![store.root()]);
@@ -7785,7 +7794,7 @@ fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
         return TestResult::Fail("overlay unlink(gone) failed");
     }
-    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600)) else {
+    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600, 0, 0)) else {
         return TestResult::Fail("overlay tmpfile failed");
     };
     exclusive.forbid_first_link();
@@ -7798,7 +7807,7 @@ fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     if root.lookup("gone").is_some() {
         return TestResult::Fail("a refused link brought a removed lower file back");
     }
-    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600)) else {
+    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600, 0, 0)) else {
         return TestResult::Fail("overlay tmpfile failed");
     };
     if !matches!(

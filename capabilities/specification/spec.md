@@ -654,7 +654,7 @@ to the semantics of any existing granted cap.
 
 Provenance and migration (#1538, landed): the root creator is
 claimed exactly once by `claim_root_creator` from the scheduler's
-task-creation path (`scheduler::authority::root_creator`) and held
+task-creation path (`scheduler::creator::creator`) and held
 kernel-side there, never installed into a task table. Every other
 minting subsystem crate holds one scoped creator
 (`Cap<Creator, Create>`) claimed exactly once through its

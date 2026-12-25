@@ -303,7 +303,7 @@ fn smoke_mount_overlay_uses_linux_data_argument() -> TestResult {
             .mount_arc(&authority, UPPER, upper.clone())
             .is_err()
         || narf_filesystem::registry()
-            .mount_arc(&authority, WORK, work)
+            .mount_arc(&authority, WORK, work.clone())
             .is_err()
     {
         return TestResult::Fail("could not mount overlay test layers");
@@ -343,8 +343,21 @@ fn smoke_mount_overlay_uses_linux_data_argument() -> TestResult {
         return TestResult::Fail("mounted overlay did not merge/copy into upper");
     }
 
-    for path in [TARGET, WORK, UPPER, LOWER] {
+    // `clone_private_mount`: the layers' superblocks go with the overlay.
+    drop(root);
+    for path in [WORK, UPPER, LOWER] {
         let _ = unmount_for_test(path);
+    }
+    let layers = || {
+        [&lower, &upper, &work].map(|fs| {
+            let fs: Arc<dyn FsInstance> = fs.clone();
+            narf_filesystem::active_of(&*fs).is_some()
+        })
+    };
+    let below = layers();
+    let _ = unmount_for_test(TARGET);
+    if below != [true; 3] || layers() != [false; 3] {
+        return TestResult::Fail("a layer was shut down before or not with its overlay");
     }
     TestResult::Pass
 }

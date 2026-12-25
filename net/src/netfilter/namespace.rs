@@ -24,6 +24,8 @@ pub struct NetfilterNamespace {
     id: u64,
     pub(crate) filter: Filter,
     pub(crate) conntrack: Conntrack,
+    /// The flows of IPv6 packets.
+    pub(crate) conntrack6: Conntrack<[u8; 16]>,
     pub(crate) nat: Nat,
 }
 
@@ -50,10 +52,12 @@ impl NetfilterRights {
     }
 }
 
-/// Revocable authority inseparably bound to one network namespace.
+/// Authority inseparably bound to one network namespace: delegated until it
+/// is revoked, or found for one request.
 #[derive(Clone, Debug)]
 pub struct NetfilterAdminHandle {
-    cap: Cap<NetfilterAdminCap, Invoke>,
+    /// `None` for the authority of one request.
+    cap: Option<Cap<NetfilterAdminCap, Invoke>>,
     net_ns_id: u64,
     rights: NetfilterRights,
 }
@@ -61,10 +65,24 @@ pub struct NetfilterAdminHandle {
 impl NetfilterAdminHandle {
     pub fn mint(net_ns_id: u64, rights: NetfilterRights) -> Self {
         Self {
-            cap: Cap::bootstrap_with(&crate::creator::creator())
-                .expect("creator-gated mint (#1538)"),
+            cap: Some(
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ),
             net_ns_id,
             rights,
+        }
+    }
+
+    /// The authority of one request over namespace `net_ns_id`. For a caller
+    /// that has just found opener and sender of the socket to hold
+    /// CAP_NET_ADMIN over it (`netlink_net_capable`), and that drops it when
+    /// the request is answered.
+    pub fn for_request(net_ns_id: u64) -> Self {
+        Self {
+            cap: None,
+            net_ns_id,
+            rights: NetfilterRights::ALL,
         }
     }
 
@@ -73,9 +91,10 @@ impl NetfilterAdminHandle {
     }
 
     pub fn check(&self, required: NetfilterRights) -> Result<(), NetfilterAuthorityError> {
-        self.cap
-            .check_live()
-            .map_err(|_| NetfilterAuthorityError::Revoked)?;
+        if let Some(cap) = &self.cap {
+            cap.check_live()
+                .map_err(|_| NetfilterAuthorityError::Revoked)?;
+        }
         self.rights
             .contains(required)
             .then_some(())
@@ -83,7 +102,9 @@ impl NetfilterAdminHandle {
     }
 
     pub fn revoke(self) {
-        self.cap.revoke();
+        if let Some(cap) = self.cap {
+            cap.revoke();
+        }
     }
 }
 
@@ -95,10 +116,12 @@ pub enum NetfilterAuthorityError {
 
 impl NetfilterNamespace {
     fn new(id: u64) -> Self {
+        let (conntrack, conntrack6) = super::conntrack::tables(0);
         Self {
             id,
             filter: Filter::new(),
-            conntrack: Conntrack::sized_by_ram(),
+            conntrack,
+            conntrack6,
             nat: Nat::new(),
         }
     }
@@ -127,14 +150,23 @@ pub(crate) fn lookup(id: u64) -> Option<Arc<NetfilterNamespace>> {
 }
 
 pub(crate) fn remove(id: u64) {
-    if id != 0 {
-        NAMESPACES.lock().remove(&id);
+    if id == 0 {
+        return;
+    }
+    let gone = NAMESPACES.lock().remove(&id);
+    // Not under the lock, which every packet of a namespace takes. A packet on
+    // another CPU may still hold the namespace: it finds little to free.
+    if let Some(gone) = gone {
+        gone.filter.clear();
+        gone.conntrack.clear();
+        gone.conntrack6.clear();
     }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn reset_all() {
-    NAMESPACES.lock().clear();
+    let ids: alloc::vec::Vec<u64> = NAMESPACES.lock().keys().copied().collect();
+    ids.into_iter().for_each(remove);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
