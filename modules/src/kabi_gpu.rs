@@ -293,7 +293,12 @@ pub(crate) fn scanout_publish(owner: u64, token: u64, generation: u64, desc: Sca
 /// device. The host registers the framebuffer (console ownership
 /// follows registration); geometry-only publish stays available
 /// through [`scanout_publish`] and never takes the console.
-pub(crate) fn scanout_publish_fb(owner: u64, token: u64, generation: u64, desc: ScanoutDesc) -> i32 {
+pub(crate) fn scanout_publish_fb(
+    owner: u64,
+    token: u64,
+    generation: u64,
+    desc: ScanoutDesc,
+) -> i32 {
     if desc.fb_dma == 0 {
         return EINVAL;
     }

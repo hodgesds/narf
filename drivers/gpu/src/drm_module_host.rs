@@ -163,14 +163,7 @@ impl HostState {
         0
     }
 
-    fn submit(
-        &mut self,
-        owner: u64,
-        token: u64,
-        generation: u64,
-        bytes: u64,
-        seq: u64,
-    ) -> i32 {
+    fn submit(&mut self, owner: u64, token: u64, generation: u64, bytes: u64, seq: u64) -> i32 {
         if bytes == 0 || seq == 0 {
             return -22; // EINVAL
         }
@@ -384,7 +377,10 @@ mod tests {
     #[test]
     fn submit_sequence_must_advance_and_is_generation_fenced() {
         let mut state = HostState::default();
-        assert_eq!(state.bind(7, 11, 100, caps::SCANOUT | caps::SUBMIT, None), 0);
+        assert_eq!(
+            state.bind(7, 11, 100, caps::SCANOUT | caps::SUBMIT, None),
+            0
+        );
         assert_eq!(state.submit(7, 11, 100, 4096, 1), 0);
         assert_eq!(state.submit(7, 11, 100, 4096, 1), -22);
         assert_eq!(state.submit(7, 11, 99, 4096, 2), ESTALE);
