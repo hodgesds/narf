@@ -3173,6 +3173,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::ConnectionRefused => 111, // ECONNREFUSED
+                        narf_filesystem::FsError::ConnectionAborted => 103, // ECONNABORTED
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -7331,6 +7332,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::ConnectionRefused => narf_lib::errno::ECONNREFUSED,
+        narf_filesystem::FsError::ConnectionAborted => narf_lib::errno::ECONNABORTED,
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
@@ -23061,6 +23063,10 @@ static FUSE_CALLER: narf_filesystem::fuse_conn::FuseCallerProvider =
         keeps_suidgid: || task_capable(current_task_id(), CAP_FSETID),
         lock_owner: || {
             fd::with_table(current_task_id(), |table| table.record_lock_owner(false)).unwrap_or(0)
+        },
+        in_group: |gid| {
+            let task = current_task_id();
+            cred_in_group_p(task, read_uidgid(task), gid)
         },
     };
 

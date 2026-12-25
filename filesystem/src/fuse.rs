@@ -88,8 +88,30 @@ pub struct FuseInHeader {
     pub uid: u32,
     pub gid: u32,
     pub pid: u32,
-    pub _padding: u32,
+    /// The bytes of the extensions behind the body, by 8.
+    pub total_extlen: u16,
+    pub padding: u16,
 }
+
+/// An extension of a request with the security contexts of something new. The
+/// number of them stands where [`FuseExtHeader`] has its type, and is below any.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FuseSecctxHeader {
+    pub size: u32,
+    pub nr_secctx: u32,
+}
+
+/// Any other extension.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FuseExtHeader {
+    pub size: u32,
+    pub type_: u32,
+}
+
+/// [`FuseExtHeader::type_`] of supplementary groups: their number, and then they.
+pub const FUSE_EXT_GROUPS: u32 = 32;
 
 /// Header prepended to every FUSE response.
 #[repr(C)]
@@ -159,6 +181,7 @@ pub enum FuseInitFlag {
     NoOpenSupport = 1 << 17,
     ParallelDirops = 1 << 18,
     HandleKillpriv = 1 << 19,
+    AbortError = 1 << 21,
     MaxPages = 1 << 22,
     CacheSymlinks = 1 << 23,
     NoOpenDirSupport = 1 << 24,
@@ -168,6 +191,15 @@ pub enum FuseInitFlag {
     InitExt = 1 << 30,
 }
 
+/// What is made comes with its security contexts ([`FuseSecctxHeader`]).
+pub const FUSE_SECURITY_CTX: u64 = 1 << 32;
+/// What is made comes with the group of the directory, if that is one of the
+/// caller's supplementary groups ([`FUSE_EXT_GROUPS`]).
+pub const FUSE_CREATE_SUPP_GROUP: u64 = 1 << 34;
+/// FUSE_NOTIFY_INVAL_ENTRY knows [`FUSE_EXPIRE_ONLY`].
+pub const FUSE_HAS_EXPIRE_ONLY: u64 = 1 << 35;
+/// The name is to be asked for again, and may be the same.
+pub const FUSE_EXPIRE_ONLY: u32 = 1 << 0;
 /// A file with [`FOPEN_DIRECT_IO`] may be mapped as shared.
 pub const FUSE_DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
 pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
@@ -210,12 +242,16 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::ParallelDirops as u64
     | FuseInitFlag::HandleKillpriv as u64
     | FuseInitFlag::HandleKillprivV2 as u64
+    | FuseInitFlag::AbortError as u64
     | FuseInitFlag::MaxPages as u64
     | FuseInitFlag::CacheSymlinks as u64
     | FuseInitFlag::NoOpenDirSupport as u64
     | FuseInitFlag::ExplicitInvalData as u64
     | FuseInitFlag::SetxattrExt as u64
     | FuseInitFlag::InitExt as u64
+    | FUSE_SECURITY_CTX
+    | FUSE_CREATE_SUPP_GROUP
+    | FUSE_HAS_EXPIRE_ONLY
     | FUSE_DIRECT_IO_ALLOW_MMAP
     | FUSE_PASSTHROUGH
     | FUSE_HAS_RESEND

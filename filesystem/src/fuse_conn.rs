@@ -841,6 +841,9 @@ pub struct FuseCallerProvider {
     /// What tells `current->files` from others: the owner of the record locks
     /// that the calling task sets.
     pub lock_owner: fn() -> u64,
+    /// `in_group_p`: whether the task is in this group, with its filesystem gid or
+    /// a supplementary one.
+    pub in_group: fn(u32) -> bool,
 }
 
 static CALLER_PROVIDER: AtomicPtr<FuseCallerProvider> = AtomicPtr::new(core::ptr::null_mut());
@@ -1040,6 +1043,9 @@ pub struct FuseConnection {
     next_unique: AtomicU64,
     connected: core::sync::atomic::AtomicBool,
     destroyed: AtomicBool,
+    /// Somebody ended the connection through sysfs, and the server wants to know
+    /// that from other ends (`fc->aborted`).
+    aborted: AtomicBool,
     /// Number of distinct `/dev/fuse` daemon endpoints attached to this
     /// connection. `dup()` shares one endpoint; FUSE_DEV_IOC_CLONE creates
     /// another and the connection dies only when the last endpoint closes.
@@ -1147,6 +1153,7 @@ impl FuseConnection {
             next_unique: AtomicU64::new(FUSE_REQ_ID_STEP),
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
             daemon_endpoints: AtomicUsize::new(1),
             installed: AtomicBool::new(false),
             mounts: AtomicUsize::new(0),
@@ -1418,6 +1425,10 @@ impl FuseConnection {
         let abort = Arc::downgrade(self);
         crate::sysfs::kobject_add_writable_attr(&node, "abort", String::new, move |_data| {
             let conn = abort.upgrade().ok_or(FsError::NotFound)?;
+            // `fuse_conn_abort_write`.
+            if conn.has(FuseInitFlag::AbortError) {
+                conn.aborted.store(true, Ordering::Release);
+            }
             conn.disconnect();
             Ok(())
         });
@@ -1667,13 +1678,17 @@ impl FuseConnection {
     ) -> u64 {
         let unique = self.alloc_unique();
         let msg = encode(context, opcode, unique, nodeid, &[body]);
+        self.enqueue(unique, answer_sizes(opcode, body), msg);
+        unique
+    }
+
+    fn enqueue(&self, unique: u64, sizes: (usize, usize), message: Vec<u8>) {
         let slot = FuseReplySlot {
-            sizes: answer_sizes(opcode, body),
+            sizes,
             ..Default::default()
         };
         self.replies.lock().insert(unique, slot);
-        self.queue_request(msg);
-        unique
+        self.queue_request(message);
     }
 
     /// Enqueue an operation whose reply will not be awaited.
@@ -1923,7 +1938,7 @@ impl FuseConnection {
             uid: header.uid,
             gid: header.gid,
             pid: header.pid,
-            _padding: 0,
+            ..Default::default()
         });
         request.extend_from_slice(&pod_as_bytes(&batch));
         for entry in entries {
@@ -1955,7 +1970,10 @@ impl FuseConnection {
             return Err(FsError::InvalidData);
         }
         if !self.is_connected() {
-            return Err(FsError::NoDevice);
+            return Err(match self.aborted.load(Ordering::Acquire) {
+                true => FsError::ConnectionAborted,
+                false => FsError::NoDevice,
+            });
         }
         let message = self.take_pending_request(max)?.ok_or(FsError::WouldBlock)?;
         let header: FuseInHeader = pod_from_bytes(&message).ok_or(FsError::InvalidData)?;
@@ -2000,7 +2018,7 @@ impl FuseConnection {
             uid: context.uid,
             gid: context.gid,
             pid: context.pid,
-            _padding: 0,
+            ..Default::default()
         };
         let mut request = pod_as_bytes(&header);
         request
@@ -2155,12 +2173,15 @@ impl FuseConnection {
             }
             FUSE_NOTIFY_INVAL_ENTRY => {
                 let (notify, name) = notification_front::<FuseNotifyInvalEntryOut>(len, fetch)?;
-                self.entry_notified(notify.parent, 0, (notify.namelen, name), len, fetch)
+                let expires = notify.flags & FUSE_EXPIRE_ONLY != 0;
+                let name = (notify.namelen, name);
+                self.entry_notified(notify.parent, 0, expires, name, len, fetch)
             }
             FUSE_NOTIFY_DELETE => {
                 let (notify, name) = notification_front::<FuseNotifyDeleteOut>(len, fetch)?;
                 let child = notify.child;
-                self.entry_notified(notify.parent, child, (notify.namelen, name), len, fetch)
+                let name = (notify.namelen, name);
+                self.entry_notified(notify.parent, child, false, name, len, fetch)
             }
             FUSE_NOTIFY_STORE => {
                 let (notify, data) = notification_front::<FuseNotifyStoreOut>(len, fetch)?;
@@ -2214,6 +2235,7 @@ impl FuseConnection {
         &self,
         parent: u64,
         child: u64,
+        expires: bool,
         (name_len, rest): (u32, usize),
         len: usize,
         fetch: &mut MessageFetch<'_>,
@@ -2230,8 +2252,13 @@ impl FuseConnection {
             return Err(FsError::NotADirectory);
         }
         let name = String::from_utf8(name).map_err(|_| FsError::NotFound)?;
-        let node = parent.forget_entry(&name).ok_or(FsError::NotFound)?;
+        let node = match expires {
+            true => parent.expire_entry(&name).then_some(None),
+            false => parent.forget_entry(&name),
+        };
+        let node = node.ok_or(FsError::NotFound)?;
         parent.outdate(STATX_BASIC_STATS);
+        parent.names_changed();
         match node.filter(|_| child != 0) {
             Some(node) if node.nodeid != child => Err(FsError::NotFound),
             Some(node) => {
@@ -2492,6 +2519,10 @@ impl FuseConnection {
             flags,
             ..Default::default()
         });
+        if !self.has(FuseInitFlag::SetxattrExt) {
+            // `FUSE_COMPAT_SETXATTR_IN_SIZE`.
+            body.truncate(8);
+        }
         body.extend_from_slice(name.as_bytes());
         body.push(0);
         body.extend_from_slice(value);
@@ -2733,6 +2764,7 @@ pub(crate) fn errno_to_fs_error(neg_errno: i32) -> FsError {
         32 => FsError::BrokenPipe,          // EPIPE
         40 => FsError::SymlinkLoop,         // ELOOP
         107 => FsError::NotConnected,       // ENOTCONN
+        103 => FsError::ConnectionAborted,  // ECONNABORTED
         111 => FsError::ConnectionRefused,  // ECONNREFUSED
         7 => FsError::ArgumentListTooLong,  // E2BIG
         13 => FsError::PermissionDenied,    // EACCES
@@ -3934,7 +3966,17 @@ impl FuseDir {
             body.push(0);
         }
         self.inode.check_good()?;
-        let reply = self.conn.exchange(opcode, self.nodeid, &body).await?;
+        let extensions = match opcode {
+            FuseOpcode::Create
+            | FuseOpcode::Tmpfile
+            | FuseOpcode::Mknod
+            | FuseOpcode::Mkdir
+            | FuseOpcode::Symlink => self.create_extensions(),
+            _ => Vec::new(),
+        };
+        let reply = (self.conn)
+            .exchange_extended(opcode, self.nodeid, &body, &extensions)
+            .await?;
         // A name that is there after all, or one that is not: what is known of
         // it is wrong.
         if WRONGLY_KNOWN.contains(&reply.error) {
@@ -3943,6 +3985,38 @@ impl FuseDir {
             }
         }
         Ok(reply)
+    }
+
+    /// `get_create_ext`: what the server gets to know beside a request for
+    /// something new.
+    fn create_extensions(&self) -> Vec<u8> {
+        let mut extensions = Vec::new();
+        let flags = self.conn.negotiated_flags();
+        if flags & FUSE_SECURITY_CTX != 0 {
+            // No security module here has a context for it.
+            extensions.extend(pod_as_bytes(&FuseSecctxHeader {
+                size: core::mem::size_of::<FuseSecctxHeader>() as u32,
+                nr_secctx: 0,
+            }));
+        }
+        if flags & FUSE_CREATE_SUPP_GROUP != 0 {
+            // `get_create_supp_group`: a directory with the set-group-ID bit
+            // gives its group on, whoever that is.
+            let group = self.inode.attr().gid;
+            let in_group = |provider: &FuseCallerProvider| (provider.in_group)(group);
+            let supplementary = group != u32::MAX
+                && group != request_context().gid
+                && caller_provider().is_some_and(in_group);
+            if supplementary {
+                extensions.extend(pod_as_bytes(&FuseExtHeader {
+                    size: 16,
+                    type_: FUSE_EXT_GROUPS,
+                }));
+                extensions.extend(1u32.to_ne_bytes());
+                extensions.extend(group.to_ne_bytes());
+            }
+        }
+        extensions
     }
 
     /// `fuse_lookup`: the node of `name` in this directory. The server is asked

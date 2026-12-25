@@ -353,6 +353,12 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
         )?;
         look("file")?.map_err(|_| "no file after FUSE_NOTIFY_INVAL_ENTRY")?;
         asked(1, "an invalidated name was not asked for")?;
+        check(
+            entry(FUSE_EXPIRE_ONLY) == Ok(()) && entry(FUSE_EXPIRE_ONLY) == Ok(()),
+            "a name is no longer known because it expired",
+        )?;
+        look("file")?.map_err(|_| "no file after FUSE_EXPIRE_ONLY")?;
+        asked(1, "an expired name was not asked for")?;
         reply(&conn, 0, FUSE_NOTIFY_INC_EPOCH, &[]).map_err(|_| "no epoch")?;
         look("file")?.map_err(|_| "no file after FUSE_NOTIFY_INC_EPOCH")?;
         asked(1, "a name of an earlier epoch was not asked for")?;
@@ -387,24 +393,25 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
         look("file")?.map_err(|_| "no file after an unlink")?;
         asked(2, "a name without a time was not asked for each time")?;
 
-        // Seven answers named the node.
+        // Eight answers named the node.
         drop(first);
         serve_queued(&conn, &server);
         check(
-            forgotten.get() == 7,
+            forgotten.get() == 8,
             "the server was not told how often it had named the node",
         )
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_names_and_attributes_hold);
 
-/// Whoever asks may not keep the set-user-ID bit, and has the record locks of
-/// owner 9.
+/// Whoever asks may not keep the set-user-ID bit, has the record locks of owner
+/// 9, and is in the group 77.
 static PLAIN_CALLER: FuseCallerProvider = FuseCallerProvider {
     ids: FuseCaller::default,
     in_user_ns: |_| true,
     keeps_suidgid: || false,
     lock_owner: || 9,
+    in_group: |gid| gid == 77,
 };
 
 /// Run `checks` as [`PLAIN_CALLER`].
@@ -1414,3 +1421,85 @@ fn smoke_fs_fuse_listings_and_links_are_kept() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_listings_and_links_are_kept);
+
+/// `get_create_ext`, `fuse_setxattr` and `fuse_dev_do_read`: a server that asked
+/// for it learns beside a request for something new that there is no security
+/// context for it, and the group of the directory if the caller has that as a
+/// supplementary one; and that somebody else ended the connection. Any other
+/// server gets the shorter requests, and ENODEV.
+fn smoke_fs_fuse_tells_a_server_what_it_asked_for() -> TestResult {
+    use core::cell::RefCell;
+
+    as_plain_caller(|| {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
+        let fs = FuseFs::new("fuse-extensions", Arc::clone(&conn));
+        let root = fs.root();
+        let last: RefCell<(u16, Vec<u8>)> = RefCell::new((0, Vec::new()));
+        let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            if is(FuseOpcode::Getattr) {
+                return Some(Ok(pod_as_bytes(&FuseAttrOut {
+                    attr: FuseAttr {
+                        gid: 77,
+                        ..node_attr(FUSE_ROOT_ID, S_IFDIR | 0o755)
+                    },
+                    ..Default::default()
+                })));
+            }
+            *last.borrow_mut() = (header.total_extlen, body.to_vec());
+            Some(Ok(if is(FuseOpcode::Mkdir) {
+                pod_as_bytes(&entry_of(2, S_IFDIR | 0o755))
+            } else {
+                Vec::new()
+            }))
+        };
+        serve(&conn, root.refresh_mode(), &server)?.map_err(|_| "no attributes")?;
+
+        let all = FUSE_SECURITY_CTX
+            | FUSE_CREATE_SUPP_GROUP
+            | FuseInitFlag::SetxattrExt as u64
+            | FuseInitFlag::AbortError as u64;
+        let extensions: [u32; 6] = [8, 0, 16, FUSE_EXT_GROUPS, 1, 77];
+        let extensions: Vec<u8> = extensions.iter().flat_map(|n| n.to_ne_bytes()).collect();
+        for (flags, by_8, extensions, setxattr) in
+            [(0, 0, &extensions[..0], 8), (all, 3, &extensions[..], 16)]
+        {
+            conn.negotiated_flags.store(flags, Ordering::Release);
+            serve(&conn, root.mkdir("dir"), &server)?.map_err(|_| "mkdir failed")?;
+            let (total_extlen, body) = last.take();
+            let name = core::mem::size_of::<FuseMkdirIn>();
+            check(
+                total_extlen == by_8
+                    && body.get(name..name + 4) == Some(&b"dir\0"[..])
+                    && body.get(name + 4..) == Some(extensions),
+                "FUSE_MKDIR does not have the extensions agreed on, and no others",
+            )?;
+            let set = conn.set_xattr(FUSE_ROOT_ID, "user.a", b"v", 0);
+            serve(&conn, set, &server)?.map_err(|_| "setxattr failed")?;
+            check(
+                last.take().1.get(setxattr..) == Some(&b"user.a\0v"[..]),
+                "FUSE_SETXATTR has the other layout",
+            )?;
+        }
+
+        let node = crate::sysfs::get_root()
+            .get_child("fs")
+            .and_then(|fs| fs.get_child("fuse"))
+            .and_then(|fuse| fuse.get_child("connections"))
+            .and_then(|all| all.get_child(&alloc::format!("{}", conn.connection_id())))
+            .ok_or("no connection in sysfs")?;
+        let read = || conn.read_message(1 << 21, &mut |_| Ok(()));
+        check(
+            matches!(node.attr_store("abort", b"1\n"), Some(Ok(())))
+                && read() == Err(FsError::ConnectionAborted),
+            "the server was not told that the connection was aborted",
+        )?;
+        conn.aborted.store(false, Ordering::Release);
+        check(
+            read() == Err(FsError::NoDevice),
+            "a connection that ended by itself reads as one that was aborted",
+        )
+    })
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_tells_a_server_what_it_asked_for);

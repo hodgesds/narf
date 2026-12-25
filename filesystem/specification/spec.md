@@ -3891,7 +3891,9 @@ connections do not send DESTROY.
 Every `/dev/fuse` or direct `FuseFs` connection is represented at
 `/sys/fs/fuse/connections/<id>`. Its `waiting` attribute reports queued plus
 in-flight requests, and writing `abort` disconnects the daemon and completes
-parked callers with `ENOTCONN`. Writable `max_background` and
+parked callers with `ENOTCONN`; with `FUSE_ABORT_ERROR` the daemon then reads
+`ECONNABORTED` (`FsError::ConnectionAborted`) instead of `ENODEV`. Writable
+`max_background` and
 `congestion_threshold` attributes use Linux's defaults of 12 and 9, accept
 16-bit unsigned limits, and reflect non-zero daemon values negotiated in
 FUSE_INIT 7.13 or newer. The directory is removed when the connection object
@@ -3912,6 +3914,11 @@ With `FUSE_HAS_RESEND`, `FUSE_NOTIFY_RESEND` puts every request that the server
 has read and not answered at the head of the queue again, the oldest first
 (`fuse_resend`). The ID of such a request has `FUSE_UNIQUE_RESEND` (bit 63), and
 only an answer with that ID counts from then on.
+
+`FUSE_SUPPORTED_INIT_FLAGS` is what `FUSE_INIT` offers. LINUX-GAP: it leaves out
+`FUSE_EXPORT_SUPPORT`, `FUSE_NO_EXPORT_SUPPORT`, the three `FUSE_SPLICE_*`,
+`FUSE_HAS_IOCTL_DIR`, `FUSE_POSIX_ACL`, `FUSE_ALLOW_IDMAP`, `FUSE_OVER_IO_URING` and
+those for DAX.
 
 NARF advertises Linux's `FUSE_NO_OPEN_SUPPORT` and
 `FUSE_NO_OPENDIR_SUPPORT` negotiation bits. An `ENOSYS` response to the first
@@ -3959,6 +3966,14 @@ matching Linux's connection-level timeout behavior.
   umask is off the mode unless the server negotiated `FUSE_DONT_MASK`, and beside
   it in any case, as for `FUSE_MKDIR`. No `FUSE_SETATTR` follows. A server that
   answers `FUSE_CREATE` with `ENOSYS` gets `FUSE_MKNOD` from then on.
+- `FUSE_CREATE`, `FUSE_TMPFILE`, `FUSE_MKNOD`, `FUSE_MKDIR` and `FUSE_SYMLINK` end
+  with the extensions that `total_extlen` counts (`get_create_ext`): with
+  `FUSE_SECURITY_CTX` a list of security contexts, always empty since no security
+  module here labels files, and with `FUSE_CREATE_SUPP_GROUP` the group of the
+  directory if that is one of the caller's supplementary groups
+  (`FuseCallerProvider::in_group`).
+- `FUSE_NOTIFY_INVAL_ENTRY` with `FUSE_EXPIRE_ONLY` has the name asked for again and
+  keeps what it was until then.
 - `FOPEN_NONSEEKABLE` and `FOPEN_STREAM` make lseek(2), pread(2) and the like
   `ESPIPE` (`FileOps::positioned`); a stream has no position at all.
 - `FUSE_SETATTR` names the open file that a change comes through (`FATTR_FH`), for

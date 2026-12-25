@@ -20,8 +20,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
-    answer_sizes, errno_to_fs_error, FuseConnection, FuseReply, FuseRequestContext, ENOTCONN,
-    FUSE_INT_REQ_BIT,
+    answer_sizes, errno_to_fs_error, request_context, FuseConnection, FuseReply,
+    FuseRequestContext, ENOTCONN, FUSE_INT_REQ_BIT,
 };
 use crate::fuse::*;
 use crate::{FsError, POLL_IN};
@@ -69,7 +69,7 @@ pub(super) fn encode(
         uid: context.uid,
         gid: context.gid,
         pid: context.pid,
-        _padding: 0,
+        ..Default::default()
     }));
     for part in body {
         message.extend_from_slice(part);
@@ -156,6 +156,25 @@ impl FuseConnection {
             true => Ok(()),
             false => Err(FsError::NotConnected),
         }
+    }
+
+    /// [`Self::exchange`] with extensions behind the body (`args->is_ext`).
+    pub(super) async fn exchange_extended(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+        extensions: &[u8],
+    ) -> Result<FuseReply, FsError> {
+        self.admit().await?;
+        let unique = self.alloc_unique();
+        let parts = [body, extensions];
+        let mut message = encode(request_context(), opcode, unique, nodeid, &parts);
+        let field = core::mem::offset_of!(FuseInHeader, total_extlen);
+        let len = (extensions.len() / FUSE_DIRENT_ALIGN) as u16;
+        message[field..field + 2].copy_from_slice(&len.to_ne_bytes());
+        self.enqueue(unique, answer_sizes(opcode, body), message);
+        self.await_reply(opcode, unique).await
     }
 
     /// [`Self::request`] of an operation that a server need not have: its first

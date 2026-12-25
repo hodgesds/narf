@@ -1162,6 +1162,9 @@ pub enum FsError {
     /// (`fuse_conn::conn_error`). Linux returns `-ECONNREFUSED`. Maps to
     /// `ECONNREFUSED`.
     ConnectionRefused,
+    /// Somebody ended the connection from outside it (`fuse_conn_abort_write`).
+    /// Linux returns `-ECONNABORTED`. Maps to `ECONNABORTED`.
+    ConnectionAborted,
 }
 
 impl FsError {

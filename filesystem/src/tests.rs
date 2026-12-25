@@ -7586,6 +7586,7 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         in_user_ns,
         keeps_suidgid: || true,
         lock_owner: || 0,
+        in_group: |_| false,
     };
 
     fn ids() -> FuseCaller {

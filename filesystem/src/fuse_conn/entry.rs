@@ -195,6 +195,16 @@ impl FuseInode {
         gone.map(|mut entry| entry.node.take())
     }
 
+    /// `fuse_invalidate_entry_cache`: `name` in this directory is to be asked for
+    /// again, and what it was may still be so. Returns whether it was known.
+    pub(super) fn expire_entry(&self, name: &str) -> bool {
+        let key = self.name(name);
+        let mut cache = self.conn.entries.lock();
+        cache.changes += 1;
+        let known = cache.entries.get_mut(&key);
+        known.map(|entry| entry.valid = 0).is_some()
+    }
+
     /// `d_move` after a rename: `name` here is `new_name` in `target` now, for
     /// as long as it held before.
     pub(super) fn move_entry(&self, name: &str, target: &Arc<FuseInode>, new_name: &str) {
