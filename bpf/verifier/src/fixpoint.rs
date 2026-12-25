@@ -92,6 +92,8 @@ struct Analysis<'a, 'p> {
     /// every duplicate of a given index is byte-identical because the field is a
     /// pure function of the instruction and the schema.
     typed_load_sites: Vec<TypedLoadSite>,
+    /// [`VerifiedProgram::ctx_reads`].
+    ctx_reads: core::ops::Range<u32>,
     /// Every kfunc `call` the fixpoint resolved. Appended per visit, so the
     /// same site lands here once per worklist round; deduped at the end, as
     /// `fault_sites` is.
@@ -123,6 +125,7 @@ pub fn run(prog: &Program<'_>) -> Result<VerifiedProgram, VerifyError> {
         fault_sites: Vec::new(),
         bare_access_sites: Vec::new(),
         typed_load_sites: Vec::new(),
+        ctx_reads: 0..0,
         kfunc_calls: Vec::new(),
         uses_arena: false,
         entry: vec![None; ir.subprogs.len()],
@@ -223,6 +226,7 @@ pub fn run(prog: &Program<'_>) -> Result<VerifiedProgram, VerifyError> {
         fault_sites,
         bare_access_sites,
         typed_load_sites,
+        ctx_reads: a.ctx_reads,
         subprogs,
         uses_arena: a.uses_arena,
         kfunc_calls,
@@ -1233,7 +1237,11 @@ impl Analysis<'_, '_> {
                 // that pointer. Nothing but the width is left.
                 AbsValue::Scalar(Scalar::unsigned_bits(size.bits()))
             }
-            (PtrClass::Ctx, Resolved::Const(a)) => self.ctx_field(at, a, size)?,
+            (PtrClass::Ctx, Resolved::Const(a)) => {
+                let value = self.ctx_field(at, a, size)?;
+                self.note_ctx_read(a as u32, size);
+                value
+            }
             // // LINUX-GAP: Linux types a load through a `PTR_TO_BTF_ID` using
             // in-kernel BTF, so `task->pid` comes back as a `u32` and a nested
             // pointer field comes back as another typed pointer. NARF has no
@@ -1374,6 +1382,18 @@ impl Analysis<'_, '_> {
             return Err(VerifyError::OutOfBounds { at });
         }
         Ok(AbsValue::Scalar(Scalar::unsigned_bits(size.bits())))
+    }
+
+    /// A direct load of `size` at byte `from` of the context, which
+    /// [`Self::ctx_field`] admitted.
+    fn note_ctx_read(&mut self, from: u32, size: Size) {
+        let end = from + size.bits() / 8;
+        if self.ctx_reads.is_empty() {
+            self.ctx_reads = from..end;
+        } else {
+            self.ctx_reads.start = self.ctx_reads.start.min(from);
+            self.ctx_reads.end = self.ctx_reads.end.max(end);
+        }
     }
 
     fn note_depth(&mut self, depth: u32) {

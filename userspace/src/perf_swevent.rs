@@ -60,7 +60,7 @@ pub(super) fn excluded(attr: &PerfEventAttr, user: Option<bool>) -> bool {
 pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
     let every = event.attr.sample_type & PERF_SAMPLE_PERIOD != 0;
     let now = narf_time::local_clock();
-    let (samples, period) = event.trace_meter.lock().hit(now, every);
+    let (samples, period) = event.swevent_meter.lock().hit(now, 1, every);
     if samples == 0 {
         return;
     }
@@ -79,7 +79,7 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
         overflow.periods[0] = period;
         overflow.addr = addr;
         overflow.task = Some(task);
-        let stage = || capture_sample(cpu, &overflow, Some((event.id, needs, event.clock)));
+        let stage = || capture_sample(cpu, &overflow, Some((event.id, needs, event.clock)), None);
         let staged = if in_scheduler(event.attr.config) {
             // perf_fetch_caller_regs, with no frame pointer to go on from.
             let here = super::note_task_sw_event as fn(u64, usize, u64) as usize as u64;
