@@ -1703,6 +1703,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
         crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
         crate::amdgpu_gem::unregister_vram_heap(card);
         crate::amdgpu_vm::unregister_table_heap(card);
+        crate::amdgpu_gart::detach(card);
     }
     // 1. Quiesce.
     crate::amdgpu_navi22_tdr::stop();

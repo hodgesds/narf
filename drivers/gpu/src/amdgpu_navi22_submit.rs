@@ -325,13 +325,24 @@ pub struct VmRef {
 pub struct RingState {
     context: u64,
     gds_max_wave_id: Option<u32>,
+    /// What the next frame writes in VMID 0 besides its fences.
+    writes: RingWrites,
 }
 impl RingState {
     pub const fn new() -> Self {
         Self {
             context: 0,
             gds_max_wave_id: None,
+            writes: RingWrites {
+                flush: None,
+                user_fence: None,
+            },
         }
+    }
+    /// The next [`submit`] on this ring emits `writes`, or drops them if it
+    /// refuses.
+    pub(crate) fn set_writes(&mut self, writes: RingWrites) {
+        self.writes = writes;
     }
     /// gfx_v10_0_set_gds_init uses discovery maxima, not harvested CUs.
     pub(crate) fn configure_gds(&mut self, gc: Option<crate::amdgpu_discovery::GcInfo>) {
@@ -727,6 +738,7 @@ pub(crate) fn submit<I: Io>(
         context,
         ibs,
     } = args;
+    let writes = core::mem::take(&mut state.writes);
     validate(ring, vm, ibs)?;
     if ring == Ring::Compute
         && ibs
@@ -764,7 +776,7 @@ pub(crate) fn submit<I: Io>(
         fence: fence_address,
         seq,
         wptr: queue.wptr,
-        writes: RingWrites::default(),
+        writes,
     };
     let result = hw.access(|io, l| {
         let words = match queue.kind {

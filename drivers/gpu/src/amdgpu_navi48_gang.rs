@@ -330,6 +330,18 @@ impl Submitter {
                     pair.ibs[ring][0].flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
                 vmids.commit(requests[ring], grant, tickets[ring]);
             }
+            let buffer = submission.fence_buffer.as_ref();
+            let writes = match crate::amdgpu_gart::writes(self.card, buffer, tickets[pair.leader]) {
+                // Running jobs use every entry: wait, as for a VMID.
+                Err(FsError::OutOfMemory) => {
+                    admitted = false;
+                    Default::default()
+                }
+                writes => writes?,
+            };
+            // amdgpu_cs_pass1: the user fence is the leader's.
+            jobs[pair.leader].user_fence = writes.user_fence;
+            jobs[pair.leader].gart_flush = writes.flush;
             let prepared = if admitted {
                 // SAFETY: OWNER excludes every queue publisher/reset; both
                 // jobs use this retained client's root and PASID grants.
@@ -377,6 +389,9 @@ impl Submitter {
                 }
             }
             self.gangs.lock().push(tickets, pair.leader);
+            if writes.flush.is_some() {
+                crate::amdgpu_gart::settle_after(self.card, tickets[pair.leader]);
+            }
             // The leader receipt covers both physical jobs through the gang ledger.
             *self.vmids.lock() = vmids;
             for context in self.contexts[..2].iter() {

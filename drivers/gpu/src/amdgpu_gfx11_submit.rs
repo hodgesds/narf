@@ -94,6 +94,7 @@ use crate::amdgpu_clearstate;
 use crate::amdgpu_ctx::Health;
 use crate::amdgpu_discovery::GcInfo;
 use crate::amdgpu_fence_navi22::signaled;
+use crate::amdgpu_gart::RingWrites;
 use crate::amdgpu_pm4_defs as pm4;
 use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{Geometry, VmState};
@@ -466,7 +467,7 @@ pub fn release_mem_fence(address: u64, seq: u32) -> [u32; 8] {
 /// `gfx_v11_0_ring_emit_fence`, 64-bit data, no interrupt: the user fence
 /// write (`amdgpu_ring_emit_fence` after the IBs, as in Linux). DATA_SEL 2
 /// writes the full ticket in one packet, so a polling reader never sees a
-/// torn value; the address must be 8-byte aligned (the submitter filters).
+/// torn value; the address must be 8-byte aligned (`amdgpu_cs` checks it).
 pub fn release_mem_fence_64(address: u64, ticket: u64) -> [u32; 8] {
     [
         pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6),
@@ -945,6 +946,7 @@ struct Emit<'a> {
     grant: Grant,
     context: u64,
     ibs: &'a [Ib],
+    writes: RingWrites,
 }
 
 impl Navi31Submitter {
@@ -1379,9 +1381,8 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
-            // `amdgpu_cs::UserFence` stores a client's when its job retires.
-            user_fence: None,
-            gart_flush: None,
+            user_fence: job.writes.user_fence,
+            gart_flush: job.writes.flush,
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1508,6 +1509,11 @@ impl Navi31Submitter {
                 Self::park(observed, deadline).await;
                 continue;
             };
+            let writes = crate::amdgpu_gart::writes(
+                self.card,
+                submission.fence_buffer.as_ref(),
+                job.ticket,
+            )?;
             let result = {
                 // Only this ring's state lock is taken, for the emit
                 // itself: a submit on GFX never waits on compute.
@@ -1520,6 +1526,7 @@ impl Navi31Submitter {
                         grant,
                         context,
                         ibs: &ibs,
+                        writes,
                     },
                     completed,
                 )
@@ -1531,6 +1538,9 @@ impl Navi31Submitter {
                         .lock()
                         .commit_with_flush(request, grant, ticket, ticket | (1 << 63));
                     self.jobs.lock().published(job.ticket, ticket, grant.vmid);
+                    if writes.flush.is_some() {
+                        crate::amdgpu_gart::settle_after(self.card, job.ticket);
+                    }
                     break;
                 }
                 Err(Error::Busy) => {
