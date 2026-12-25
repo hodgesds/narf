@@ -243,7 +243,8 @@ pub fn ops_of(dev: &str) -> Option<&'static RtnlLinkOps> {
 /// The end of network namespace `net_ns_id` for its devices. Every device of a
 /// link kind goes with it, through its kind's `dellink`
 /// (`default_device_exit_batch`); the others return to the initial namespace,
-/// closed and without their configuration (`default_device_exit_net`).
+/// closed and without their configuration, and with another name if theirs is
+/// taken there (`default_device_exit_net`).
 #[inline(never)] // Keeps `release_network_namespace`'s frame small.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let _rtnl = crate::rtnl::rtnl_lock();
@@ -259,7 +260,8 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     }
     // The namespace's own `lo` is not among these.
     for dev in crate::iface::snapshot_all_in(net_ns_id) {
-        if super::change_net_namespace(&dev.name, 0).is_ok() {
+        let pat = crate::iface::exit_pattern(dev.ifindex);
+        if super::change_net_namespace(&dev.name, 0, Some(&pat)).is_ok() {
             super::rtmsg_ifinfo(0, &dev.name, super::RTM_NEWLINK);
         }
     }

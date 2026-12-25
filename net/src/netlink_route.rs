@@ -2616,12 +2616,14 @@ pub(crate) fn configure_link_up(name: &str) -> Result<(), i32> {
 /// `do_setlink` with a namespace for device `name` →
 /// `__dev_change_net_namespace`: it leaves its master, loses its addresses,
 /// routes and neighbours, and is a removed device to the namespace it was in
-/// and a new one to `net_ns_id`.
+/// and a new one to `net_ns_id`. If a device there has its name, it takes `pat`
+/// (`IFLA_IFNAME`).
 #[inline(never)]
 fn setlink_net(
     name: &str,
     net_ns_id: u64,
     authority: &MutationAuthority<'_>,
+    pat: Option<&str>,
     events: &mut Vec<(u32, Vec<u8>)>,
 ) -> Result<(), i32> {
     if !authority.net_admin {
@@ -2642,15 +2644,21 @@ fn setlink_net(
     }
     crate::iface::check_room(net_ns_id)?;
     let gone = link_message(authority.net_ns_id, name, RTM_DELLINK);
-    change_net_namespace(name, net_ns_id)?;
+    change_net_namespace(name, net_ns_id, pat).inspect_err(|errno| {
+        if *errno == EEXIST && pat.is_none() {
+            link_ops::set_extack("An interface with the same name exists in the target netns");
+        }
+    })?;
     events.extend(gone);
     rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
     Ok(())
 }
 
 /// Device `name`, closed and without its master, addresses, routes and
-/// neighbours, in namespace `net_ns_id` (`__dev_change_net_namespace`).
-fn change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
+/// neighbours, in namespace `net_ns_id` (`__dev_change_net_namespace`). Nothing
+/// happens to one that finds no name there.
+fn change_net_namespace(name: &str, net_ns_id: u64, pat: Option<&str>) -> Result<(), i32> {
+    crate::iface::check_ifname_in(net_ns_id, name, pat)?;
     if let Some(bond) = crate::bonding::bond_of_slave(name) {
         crate::bonding::release_slave(&bond, name)?;
     }
@@ -2658,7 +2666,7 @@ fn change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
     // `inetdev_init` in the new namespace.
     narf_lib::sysctl::ipv4::init_device_conf(name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
-    crate::iface::dev_change_net_namespace(name, net_ns_id)
+    crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat)
 }
 
 /// Run `f`, whose failure may have an extended-ACK text for `msg`.
@@ -2875,7 +2883,8 @@ fn apply_mutation(
                 return Err(EINVAL);
             }
             // `nlmsg_parse_deprecated(.., ifla_policy, ..)` is the first step.
-            let ifname = requested_ifname(request)?;
+            // An empty one is none (`ifname[0]`).
+            let ifname = requested_ifname(request)?.filter(|name| !name.is_empty());
             // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
             // and `validate` run before the device is looked up.
             let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
@@ -2957,7 +2966,7 @@ fn apply_mutation(
             // The move comes first; the rest changes the device where it is.
             if let Some(net_ns_id) = target_ns {
                 with_extack(msg, || {
-                    setlink_net(&iface_name, net_ns_id, authority, events)
+                    setlink_net(&iface_name, net_ns_id, authority, ifname, events)
                 })?;
                 admin = crate::stack::kernel_admin(&iface_name).ok_or(ENODEV)?;
             }

@@ -772,7 +772,9 @@ calls `rebind_name(name)`, which returns the name while it is retired and
 unregistered and `None` otherwise. The new generation then registers it. That
 registration restores the retired entry's ifindex, admin state, addresses,
 MTU, namespace and counters, as an in-place same-name re-registration does,
-so the interface keeps its `wlan%d` name and ifindex across generations.
+so the interface keeps its `wlan%d` name and ifindex across generations. When
+its namespace ends in the meantime, the entry goes to the initial one, closed and
+without addresses, as registered devices do.
 
 ### 3.1a Monitor link representation
 
@@ -1492,6 +1494,14 @@ from `ifname`, `ifname_of(key)` or, where the device may be a namespace's own `l
 `ifname_in(net_ns_id, key)`. This holds for rtnetlink, the device ioctls,
 `SO_BINDTODEVICE`, ethtool, `nl80211`, WireGuard, firewall rules (`meta iifname`),
 the files of bonds and VLANs, `/proc/net` and `/proc/sys/net/*/conf`.
+
+The visible name belongs to the device's network namespace (`net->dev_name_head`):
+two namespaces may each have an `eth0`, and a `%d` template counts the names of its
+own. A device that moves to another namespace (`__dev_change_net_namespace`) keeps its
+name. If a device there has it, the move is `EEXIST`, or takes the name or template
+that `IFLA_IFNAME` gives. A device that returns from a namespace that ended is
+called `dev<ifindex>` when its name is taken, or else the first free `dev%d`
+(`default_device_exit_net`).
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
@@ -3534,8 +3544,7 @@ attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
 (`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
 to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
 past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
-(-EPERM) and a name `dev_valid_name` takes (-EINVAL); interface names are unique
-across namespaces, so one in use elsewhere is -EEXIST. `tun_detach(id)` ends an
+(-EPERM) and a name `dev_valid_name` takes (-EINVAL). `tun_detach(id)` ends an
 attachment: with the last one the queued packets go, and the device too unless
 `tun_set_persist` kept it; a kept device has no carrier until a file attaches
 again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`

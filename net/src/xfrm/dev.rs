@@ -97,7 +97,7 @@ pub struct XfrmIfParms {
 /// `struct xfrm_if`.
 #[derive(Copy, Clone, Debug)]
 struct XfrmIf {
-    /// The device (NARF ifindexes are unique across namespaces).
+    /// The device (NARF's ifindexes are unique across namespaces).
     ifindex: u32,
     /// The transmit hook's cookie.
     token: u64,
