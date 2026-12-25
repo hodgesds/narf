@@ -623,6 +623,7 @@ pub async unsafe fn recover() -> Result<boot::Report, crate::amdgpu_navi22_recov
     use crate::amdgpu_navi22_recovery::Error;
     let mut recovery = RECOVERY.try_lock().ok_or(Error::Busy)?;
     let device = amdgpu::pci_device().ok_or(Error::Busy)?;
+    let _in_reset = crate::amdgpu_ctx::InReset::begin();
     let result = {
         let mut owner = OWNER.lock().await;
         let mut backend = Recovering {

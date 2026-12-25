@@ -1386,8 +1386,8 @@ fn dump_to_file(
         );
         return;
     };
-    if let Some((victim_uid, victim_gid, _)) = old_core {
-        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err()
+    if let Some(victim) = old_core {
+        if crate::handlers::may_delete_in(&*parent, victim, task).is_err()
             || crate::landlock::path_remove(task, &path, &*parent, false).is_err()
         {
             let _ = writeln!(

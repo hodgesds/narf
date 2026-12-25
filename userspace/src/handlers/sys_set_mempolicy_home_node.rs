@@ -36,15 +36,44 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
     let scope = mbind_scope();
     let start = a.arg0;
     let home_node = a.arg2 as u32;
-    let walk = || set_home_node(scope, start, end, home_node);
-    let errno = match current_address_space() {
-        Some(space) => space.with_vma_transaction(walk),
-        None => walk(),
-    };
+    let (errno, shared) = in_vma_transaction(current_address_space().as_deref(), || {
+        let mut changed = alloc::vec::Vec::new();
+        let errno = set_home_node(scope, start, end, home_node, &mut changed);
+        (errno, changed_files(scope, &changed))
+    });
+    // `mbind_range` also hands the changed policy to `vm_ops->set_policy`,
+    // which can run out of memory. With the transaction let go, as in `mbind`.
+    let done = shared.map(|shared| {
+        shared.iter().all(|(files, policy)| {
+            crate::mapped_file::set_shared_policy(files, Some(policy.to_range())).is_ok()
+        })
+    });
     ctx.set_return(match errno {
+        _ if done != Ok(true) => errno_ret(ENOMEM),
         0 => SyscallReturn::ok(0),
         errno => errno_ret(errno),
     });
+}
+
+/// Files of shared memory, and the policy each of them gets.
+type SharedChanges = alloc::vec::Vec<(
+    alloc::vec::Vec<crate::mapped_file::PolicyFile>,
+    StoredPolicy,
+)>;
+
+/// The files of shared memory in the ranges that `changed` gives a policy.
+fn changed_files(
+    scope: u64,
+    changed: &[(u64, u64, StoredPolicy)],
+) -> Result<SharedChanges, narf_memory::SharedPolicyFull> {
+    let mut shared = SharedChanges::new();
+    for &(start, end, policy) in changed {
+        let files = crate::mapped_file::shared_policy_files(scope, start, end)?;
+        if !files.is_empty() {
+            shared.push((files, policy));
+        }
+    }
+    Ok(shared)
 }
 
 /// Linux's VMA walk: a VMA without a policy is passed over; one whose
@@ -53,8 +82,15 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
 /// through `mbind_range`, which splits it at the range's ends unless the
 /// policy is already that one (`mpol_equal`). A mapping whose
 /// `vm_ops->may_split` refuses (`perf_mmap_may_split`) stops the walk there
-/// with `EINVAL`. `ENOENT` if nothing had a policy; 0 otherwise.
-fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
+/// with `EINVAL`. `ENOENT` if nothing had a policy; 0 otherwise. `shared` gets
+/// the ranges it changed, whose files are to change too if they have policies.
+fn set_home_node(
+    scope: u64,
+    start: u64,
+    end: u64,
+    home_node: u32,
+    shared: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>,
+) -> i64 {
     let takes_home = |policy: &StoredPolicy| {
         matches!(
             policy.mode & !MPOL_MODE_FLAGS,
@@ -89,10 +125,12 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
                 break;
             }
             changed = true;
-            if policy.home_node != home_node && (from < start || walk_end < to) {
-                policy.home_node = home_node;
-                let cut = (from.max(start), to.min(walk_end), policy);
-                cuts[usize::from(cuts[0].is_some())] = Some(cut);
+            let cut = policy.home_node != home_node && (from < start || walk_end < to);
+            policy.home_node = home_node;
+            let part = (from.max(start), to.min(walk_end), policy);
+            shared.push(part);
+            if cut {
+                cuts[usize::from(cuts[0].is_some())] = Some(part);
             }
         }
         let walk_end = other.unwrap_or(walk_end);
@@ -106,6 +144,7 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
     if other.is_some() {
         return EOPNOTSUPP;
     }
+    drop(table);
     if refused.is_some() {
         EINVAL
     } else if changed {

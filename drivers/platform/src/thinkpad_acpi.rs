@@ -197,10 +197,6 @@ pub fn init() {
     if let Some(hkey) = hkey {
         // The battery subdriver (`tpacpi_battery_init`) on `hkey_handle`.
         let _ = crate::battery_charge::thinkpad::register(&hkey);
-        // An HKEY device is present, so the EC fan field HFSP is too:
-        // expose it as a CoolingDevice so the thermal governor can
-        // drive it (#911).
-        crate::fan::register_thinkpad_fan();
     }
 }
 

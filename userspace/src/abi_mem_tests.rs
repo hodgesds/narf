@@ -584,7 +584,7 @@ fn smoke_abi_mem_set_mempolicy_home_node_pos() -> TestResult {
         let mask = 1u64;
         if call(
             Syscall::Mbind.raw(),
-            a3(0x1000, 0x1000, 2, &mask as *const u64 as u64),
+            a4(0x1000, 0x1000, 2, &mask as *const u64 as u64, 64),
         ) != Some(0)
         {
             return Err("failed to install MPOL_BIND prerequisite");
@@ -724,7 +724,7 @@ fn smoke_abi_mem_mbind_pos() -> TestResult {
         let mask = 1u64;
         match call(
             Syscall::Mbind.raw(),
-            a3(0x1000, 0x1000, 2, &mask as *const u64 as u64),
+            a4(0x1000, 0x1000, 2, &mask as *const u64 as u64, 64),
         ) {
             Some(0) => Ok(()),
             Some(_) => Err("mbind with a valid aligned range should return 0"),
@@ -906,7 +906,7 @@ fn smoke_abi_mem_numa_scan_cursor_is_per_address_space() -> TestResult {
         let scan_start = FLOOR + 0x2000;
         if call(
             Syscall::Mbind.raw(),
-            a3(scan_start, 0x1000, mode, &mask as *const u64 as u64),
+            a4(scan_start, 0x1000, mode, &mask as *const u64 as u64, 64),
         ) != Some(0)
         {
             return Err("mbind(MPOL_F_NUMA_BALANCING) failed");
@@ -988,7 +988,7 @@ fn smoke_abi_mem_numa_fork_copies_all_three_rows() -> TestResult {
         let scan_start = FLOOR + 0x2000;
         if call(
             Syscall::Mbind.raw(),
-            a3(scan_start, 0x1000, mode, &mask as *const u64 as u64),
+            a4(scan_start, 0x1000, mode, &mask as *const u64 as u64, 64),
         ) != Some(0)
         {
             return Err("mbind(MPOL_F_NUMA_BALANCING) failed");
@@ -1030,7 +1030,7 @@ fn smoke_abi_mem_mbind_ranges_inherited_by_forked_child() -> TestResult {
         let mask = 1u64;
         if call(
             Syscall::Mbind.raw(),
-            a3(0x1000, 0x1000, 2, &mask as *const u64 as u64),
+            a4(0x1000, 0x1000, 2, &mask as *const u64 as u64, 64),
         ) != Some(0)
         {
             return Err("mbind did not record a range policy");
@@ -1110,11 +1110,26 @@ fn smoke_abi_mem_mbind_move_all_requires_privilege_neg() -> TestResult {
             arg5: 1 << 2,
             ..Default::default()
         };
-        match call(Syscall::Mbind.raw(), args) {
-            Some(v) if v == EPERM => Ok(()),
-            Some(_) => Err("mbind(MPOL_MF_MOVE_ALL) should require privilege"),
-            None => Err("mbind(MOVE_ALL) should be Ok(-EPERM)"),
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let refused = call(Syscall::Mbind.raw(), args);
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let mask = 1u64;
+        let allowed = call(
+            Syscall::Mbind.raw(),
+            SyscallArgs {
+                arg3: &mask as *const u64 as u64,
+                arg4: 64,
+                ..args
+            },
+        );
+        if refused != Some(EPERM) {
+            return Err("mbind(MPOL_MF_MOVE_ALL) should need CAP_SYS_NICE");
         }
+        // It used to be refused with the capability too.
+        if allowed != Some(0) {
+            return Err("CAP_SYS_NICE should allow mbind(MPOL_MF_MOVE_ALL)");
+        }
+        Ok(())
     })
 }
 kernel_test_in!(
@@ -1886,9 +1901,11 @@ kernel_test_in!(
 fn smoke_abi_mem_migrate_pages_nodemask_precedes_pid_pos() -> TestResult {
     with_setup(|| {
         const DEAD_PID: u64 = 0x7FFF_F001;
-        // maxnode == 0 with null masks: get_nodes fails first, whoever the
-        // pid names.
-        match call(Syscall::MigratePages.raw(), a3(DEAD_PID, 0, 0, 0)) {
+        let mask = 1u64;
+        let nodes = &mask as *const u64 as u64;
+        // maxnode == 0 is one less than no bits, a size `get_nodes` refuses
+        // first, whoever the pid names. (Null masks are empty, not an error.)
+        match call(Syscall::MigratePages.raw(), a3(DEAD_PID, 0, nodes, nodes)) {
             Some(v) if v == EINVAL => {}
             Some(v) if v == ESRCH || v == EPERM => {
                 return Err("migrate_pages validates the node masks before the pid")
@@ -1896,14 +1913,7 @@ fn smoke_abi_mem_migrate_pages_nodemask_precedes_pid_pos() -> TestResult {
             _ => return Err("migrate_pages with maxnode == 0 must be -EINVAL"),
         }
         // Well-formed masks, unresolvable pid → ESRCH.
-        let mask = 1u64;
-        let args = a3(
-            DEAD_PID,
-            1,
-            &mask as *const u64 as u64,
-            &mask as *const u64 as u64,
-        );
-        match call(Syscall::MigratePages.raw(), args) {
+        match call(Syscall::MigratePages.raw(), a3(DEAD_PID, 64, nodes, nodes)) {
             Some(v) if v == ESRCH => Ok(()),
             Some(v) if v == EPERM => Err("migrate_pages on a dead pid is ESRCH, not EPERM"),
             _ => Err("migrate_pages with an unknown pid must be -ESRCH"),
@@ -1929,7 +1939,8 @@ fn smoke_abi_mem_mbind_nodemask_efault_precedes_flag_einval_pos() -> TestResult 
             arg1: 0x1000,
             arg2: 2, // MPOL_BIND
             arg3: NON_CANONICAL,
-            arg4: 0,
+            // `get_nodes` reads the mask only for a sane size.
+            arg4: 64,
             arg5: 1 << 3, // not in MPOL_MF_VALID
         };
         match call(Syscall::Mbind.raw(), args) {

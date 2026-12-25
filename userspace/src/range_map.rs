@@ -68,6 +68,14 @@ impl<T: Copy + PartialEq> RangeMap<T> {
         Ok(())
     }
 
+    /// The mapping at `bottom` now starts at `new_bottom`, and its value with it.
+    /// That needs no room, as it is one range with what was there.
+    pub(crate) fn grow_down(&mut self, bottom: u64, new_bottom: u64) {
+        if let Some(value) = self.at(bottom) {
+            let _ = self.replace(new_bottom, bottom, Some(value), u64::MAX);
+        }
+    }
+
     /// Take `[start, end)` out. A cut that has no memory for the second part
     /// takes that part out too.
     pub(crate) fn remove(&mut self, start: u64, end: u64) {

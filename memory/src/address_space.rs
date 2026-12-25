@@ -517,8 +517,10 @@ pub enum FileFaultError {
     /// error other than `-ENOMEM` here).
     Bus,
     /// `VM_FAULT_OOM`: no frame could be allocated. The fault waits for
-    /// reclaim and retries, as an anonymous fault under reserve pressure does.
-    NoMemory,
+    /// reclaim and retries, as an anonymous fault under reserve pressure does:
+    /// for the cycle that the refused allocation asked for, or, when nobody
+    /// knows it, for one where the mapping's memory policy puts the page.
+    NoMemory(Option<crate::reclaim::ReclaimTicket>),
 }
 static FILE_FAULT_HOOK: IrqSafeSpinLock<Option<FileFaultHook>> = IrqSafeSpinLock::new(None);
 
@@ -602,27 +604,19 @@ fn file_fault_frames_batch(address_space_id: u64, first_vaddr: u64, out: &mut [u
 
 /// The `AddressSpaceError` a failed file fault surfaces as. `NoMemory` asks the
 /// fault path to wait for reclaim and retry (`VM_FAULT_OOM`); with no reclaim
-/// to wait for it stays unresolved, as an exhausted anonymous fault does.
-fn file_fault_error(error: FileFaultError) -> AddressSpaceError {
+/// to wait for it stays unresolved, as an exhausted anonymous fault does. The
+/// page at `va` of address space `space` was refused. Without the refusal's own
+/// ticket, the memory policy there says which node has to make room.
+fn file_fault_error(space: u64, va: u64, error: FileFaultError) -> AddressSpaceError {
     match error {
         FileFaultError::NoOwner => AddressSpaceError::Unmapped,
         FileFaultError::Bus => AddressSpaceError::Bus,
-        FileFaultError::NoMemory => {
-            // A page of shared memory that the task's cgroup refused.
-            if let Some(ticket) = crate::memcg::request_reclaim_if_full() {
-                return AddressSpaceError::ReclaimPressure(ticket);
-            }
-            let node = crate::frame::local_node();
-            crate::reclaim::request_reclaim_ticket(
-                node,
-                1,
-                crate::reclaim::user_pressure_arms_oom(),
-            )
+        FileFaultError::NoMemory(ticket) => ticket
+            .or_else(|| crate::mempolicy::request_mapping_room(space, va))
             .map_or(
                 AddressSpaceError::OutOfRange,
                 AddressSpaceError::ReclaimPressure,
-            )
-        }
+            ),
     }
 }
 
@@ -2462,6 +2456,9 @@ static NEXT_COW_TICKET: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 #[derive(Debug, PartialEq, Eq)]
 pub struct HugeRegion {
     pub base: VirtAddr,
+    /// Which huge page of the mapped file `base` shows (`vm_pgoff`): a part
+    /// cut off keeps its pages' places, which an interleave policy goes by.
+    pub index: u64,
     pub len: u64,
     pub perms: RegionPerms,
     pub size: crate::hugepage::HugeSize,
@@ -2491,6 +2488,7 @@ impl ForkHugeRegions {
                     }
                     HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: region.len,
                         perms: region.perms,
                         size: region.size,
@@ -3178,6 +3176,39 @@ impl MremapLimits {
     };
 }
 
+/// Where [`AddressSpace::conform_range_to_nodes`] moves the page at an address,
+/// which has this [`HugeRegion::index`] if it is a hugetlb page: the node to try
+/// first, and the mask of nodes to fall back on.
+pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
+
+/// How [`AddressSpace::conform_range_to_nodes`] moves a page of shared memory,
+/// which belongs to its owner: to try the page at an address on a node, and to
+/// say whether it is there now.
+pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
+
+/// What [`AddressSpace::conform_range_to_nodes`] does with a page on the wrong
+/// node.
+#[derive(Copy, Clone)]
+pub enum Conform<'a> {
+    /// Count it.
+    Audit,
+    /// Count it if it cannot be moved, and move none.
+    CountUnmovable,
+    /// Move it to where the first says, or count it if that fails. The second
+    /// is for the base pages of shared mappings.
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
+}
+
+impl core::fmt::Debug for Conform<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Audit => "Audit",
+            Self::CountUnmovable => "CountUnmovable",
+            Self::Move(..) => "Move",
+        })
+    }
+}
+
 /// Outcome of one serialized `brk(2)` address-space transaction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BrkUpdateResult {
@@ -3208,11 +3239,10 @@ fn mlock_population_error(error: AddressSpaceError) -> AddressSpaceError {
     match error {
         AddressSpaceError::OutOfRange => AddressSpaceError::LockFailed,
         AddressSpaceError::ReclaimPressure(ticket) => {
-            // A user #PF registers `ticket` in frame's fixed waiter table, so
-            // its waiter-scoped OOM authority stays live until kswapd finishes
-            // the matching cycle. Eager mlock is a synchronous population
-            // syscall, not a trap retry: it returns EAGAIN and never registers
-            // that waiter. Promote this genuine reserve refusal to the
+            // While a task waits for `ticket`, its waiter-scoped OOM authority
+            // stays live until kswapd finishes the matching cycle. This one is
+            // done waiting (`retry_at_limit`), or could not, and returns
+            // EAGAIN. Promote this genuine reserve refusal to the
             // explicitly scoped non-fault OOM path before returning, otherwise
             // the waiter requirement expires and repeated mlock failures can
             // leave every hog resident while kernel work drains the reserve.
@@ -11571,11 +11601,17 @@ impl AddressSpace {
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
-                    return Err(file_fault_error(error));
+                    return Err(file_fault_error(self.identity(), v, error));
                 }
             }
         } else {
-            let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+            let allocated = if fault_task == 0 {
+                crate::mempolicy::alloc_filled_frame(self.identity(), v)
+            } else {
+                // The fault published the policy.
+                crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+            };
+            let frame = match allocated {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
@@ -11786,7 +11822,7 @@ impl AddressSpace {
                 // this batch owns it exclusively — the anonymous half
                 // of demand_page_in, per page.
                 if let Ok(frame) =
-                    crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+                    crate::mempolicy::alloc_demand_frame(self.identity(), claimed[index].v)
                 {
                     let phys = frame.start_address();
                     // SAFETY: the frame is exclusively owned by this
@@ -12153,11 +12189,17 @@ impl AddressSpace {
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
-                    return Err(file_fault_error(error));
+                    return Err(file_fault_error(self.identity(), v, error));
                 }
             }
         } else {
-            let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+            let allocated = if fault_task == 0 {
+                crate::mempolicy::alloc_filled_frame(self.identity(), v)
+            } else {
+                // The fault published the policy.
+                crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+            };
+            let frame = match allocated {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
@@ -12538,6 +12580,8 @@ impl AddressSpace {
             .set(Some((plan.new_guard_base + 0x1000, plan.total_stack_bytes)));
         drop(regions);
         drop(huge);
+        // `expand_downwards` moves the start of the VMA, which keeps its policy.
+        crate::mempolicy::stack_grew(self.identity(), plan.guard_base + 0x1000, plan.v_page);
         drop(_vma_guard);
 
         if plan.grown_perms.contains(RegionPerms::LOCKED)
@@ -12545,9 +12589,12 @@ impl AddressSpace {
         {
             self.populate_locked_range_best_effort(plan.v_page, plan.v_page + plan.npages * 0x1000);
         }
-        // SAFETY: the lazy stack VMA now owns this address and the caller
-        // supplied the live root/kernel alias/allocator contract.
-        unsafe { self.demand_alloc_page(VirtAddr::new(plan.v_page)) }
+        // Where a fault on the page would put it.
+        crate::mempolicy::with_mapping_policy(self.identity(), plan.v_page, || {
+            // SAFETY: the lazy stack VMA now owns this address and the caller
+            // supplied the live root/kernel alias/allocator contract.
+            unsafe { self.demand_alloc_page(VirtAddr::new(plan.v_page)) }
+        })
     }
 
     /// Return whether base-page regions cover every byte in `[lo, hi)`.
@@ -12589,11 +12636,15 @@ impl AddressSpace {
         Self::mappings_covered_prefix_end(&huge, &regions, lo, hi) >= hi
     }
 
-    /// Whether anything is mapped in `[base, base + len)`.
-    pub fn range_has_mapping(&self, base: VirtAddr, len: u64) -> bool {
+    /// Does any mapping, ordinary or hugetlb, reach into
+    /// `[base, base + len)`?
+    pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool {
         let lo = base.as_u64();
         let hi = lo.saturating_add(len);
-        self.huge_intersects(base, len) || self.regions.lock().overlapping(lo, hi).next().is_some()
+        let huge = self.huge_regions.lock().iter().any(|region| {
+            region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+        });
+        huge || self.regions.lock().overlapping(lo, hi).next().is_some()
     }
 
     /// End of the contiguous mapped prefix across ordinary and explicit
@@ -12915,6 +12966,8 @@ impl AddressSpace {
             return true;
         }
         let mut va = lo & !0xFFF;
+        // Reclaim could not make room for one page, so the rest don't wait.
+        let mut gave_up = false;
         while va < hi {
             if should_abort() {
                 return false;
@@ -12926,9 +12979,21 @@ impl AddressSpace {
             let Some(page) = candidate else {
                 break;
             };
-            // SAFETY: this is the same live-root population operation as an
-            // ordinary user page fault. Failure is deliberately ignored.
-            let _ = unsafe { self.demand_alloc_page(VirtAddr::new(page)) };
+            let fill = || {
+                // Where a fault on the page would put it.
+                crate::mempolicy::with_mapping_policy(self.identity(), page, || {
+                    // SAFETY: this is the same live-root population operation
+                    // as an ordinary user page fault.
+                    unsafe { self.demand_alloc_page(VirtAddr::new(page)) }
+                })
+            };
+            // Failure is deliberately ignored.
+            let filled = if gave_up {
+                fill()
+            } else {
+                crate::reclaim::retry_at_limit(fill)
+            };
+            gave_up |= matches!(filled, Err(AddressSpaceError::ReclaimPressure(_)));
             va = page.saturating_add(4096);
         }
         true
@@ -13046,9 +13111,11 @@ impl AddressSpace {
                 break;
             };
             crate::reclaim::retry_at_limit(|| {
-                // SAFETY: mlock operates on this live address-space root and the
-                // same allocator/MMU prerequisites as a user page fault.
-                unsafe { self.demand_alloc_page(VirtAddr::new(va)) }
+                crate::mempolicy::with_mapping_policy(self.identity(), va, || {
+                    // SAFETY: mlock operates on this live address-space root and
+                    // the same allocator/MMU prerequisites as a user page fault.
+                    unsafe { self.demand_alloc_page(VirtAddr::new(va)) }
+                })
             })
             .map_err(mlock_population_error)?;
             // `demand_alloc_page` returns Ok when a peer owns this page's
@@ -13549,6 +13616,7 @@ impl AddressSpace {
                 if !head_frames.is_empty() {
                     rebuilt.push(HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: head_frames.len() as u64 * page_size,
                         perms: region.perms,
                         size: region.size,
@@ -13563,6 +13631,7 @@ impl AddressSpace {
                 }
                 rebuilt.push(HugeRegion {
                     base: VirtAddr::new(split_lo),
+                    index: region.index.wrapping_add(head as u64),
                     len: middle_frames.len() as u64 * page_size,
                     perms,
                     size: region.size,
@@ -13571,6 +13640,7 @@ impl AddressSpace {
                 if !tail_frames.is_empty() {
                     rebuilt.push(HugeRegion {
                         base: VirtAddr::new(split_hi),
+                        index: region.index.wrapping_add((head + middle) as u64),
                         len: tail_frames.len() as u64 * page_size,
                         perms: region.perms,
                         size: region.size,
@@ -15545,6 +15615,7 @@ impl AddressSpace {
                     child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
                     child.map_huge_region(HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: region.len,
                         perms: child_perms,
                         size: region.size,
@@ -15598,6 +15669,7 @@ impl AddressSpace {
                 child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
                 child.map_huge_region(HugeRegion {
                     base: region.base,
+                    index: region.index,
                     len: region.len,
                     perms: child_perms,
                     size: region.size,
@@ -15687,12 +15759,54 @@ impl AddressSpace {
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
     ///
+    /// When the nodes the mapping's memory policy allows are full, this waits
+    /// for one reclaim cycle there if the caller may sleep.
+    ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
     pub(crate) unsafe fn cow_split_mode(
         &self,
         vaddr: VirtAddr,
         force: bool,
+    ) -> Result<(), AddressSpaceError> {
+        // SAFETY: forwarded caller contract.
+        let first = unsafe { self.cow_split_attempt(vaddr, force, false) };
+        let Err(AddressSpaceError::ReclaimPressure(ticket)) = first else {
+            return first;
+        };
+        let pressure = crate::FrameAllocError::ReservePressure(ticket);
+        let _ = crate::reclaim::wait_to_retry(pressure, 0);
+        // SAFETY: forwarded caller contract.
+        unsafe { self.cow_split_attempt(vaddr, force, true) }
+    }
+
+    /// [`Self::cow_split_on_write`] for a page fault, which does its own
+    /// waiting: `ReclaimPressure` carries the ticket of a reclaim cycle on a
+    /// node the mapping's memory policy allows, and nothing has changed. After
+    /// the wait the fault asks again with `waited`, and that takes the copy from
+    /// any node before it fails.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`].
+    pub unsafe fn cow_split_for_fault(
+        &self,
+        vaddr: VirtAddr,
+        waited: bool,
+    ) -> Result<(), AddressSpaceError> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.cow_split_attempt(vaddr, false, waited) }
+    }
+
+    /// One try of [`Self::cow_split_mode`]; see [`Self::cow_split_for_fault`]
+    /// for `waited`.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`].
+    unsafe fn cow_split_attempt(
+        &self,
+        vaddr: VirtAddr,
+        force: bool,
+        waited: bool,
     ) -> Result<(), AddressSpaceError> {
         let splittable = |perms: RegionPerms| {
             if force {
@@ -15772,18 +15886,19 @@ impl AddressSpace {
         // A CoW break must not be refused at the `min` watermark: the faulting
         // task already owns this shared page and is doing a legitimate write, so
         // failing here would deliver a spurious SIGSEGV on writable memory.
-        // `alloc_user_frame_urgent` stays `Movable` (frees in bulk on teardown)
+        // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
         // but may consume the reserve, matching Linux's CoW-break policy.
-        let new_frame = match crate::frame::alloc_user_frame_urgent() {
+        // The copy goes where the mapping's memory policy puts it.
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v, waited) {
             Ok(frame) => frame,
-            Err(_) => {
+            Err(error) => {
                 let mut regions = self.regions.lock();
                 if regions.cow_pages.get(&v).copied() == Some(ticket) {
                     regions.cow_pages.remove(&v);
                 }
                 drop(regions);
                 crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
-                return Err(AddressSpaceError::OutOfRange);
+                return Err(anonymous_demand_alloc_error(error));
             }
         };
         let new_phys = new_frame.start_address();
@@ -16554,14 +16669,11 @@ impl AddressSpace {
         Ok(failed)
     }
 
-    /// Check or migrate resident pages in `[start, start + len)` so their
-    /// backing lies in `target_nodes`.
+    /// Count, or migrate, the resident pages in `[start, start + len)` whose
+    /// backing lies outside `keep_nodes` (Linux `queue_pages_range` with
+    /// `MPOL_MF_INVERT`, then `migrate_pages`). Holes are passed over.
     ///
-    /// When `do_move` is false this is a placement audit and the return value
-    /// is the number of resident pages outside the mask. When true, private
-    /// pages are migrated round-robin across the target nodes and the return
-    /// value is the number that remain misplaced. A hole in the requested
-    /// virtual range returns [`AddressSpaceError::Unmapped`].
+    /// The return value is the number of base pages counted ([`Conform`]).
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16570,42 +16682,24 @@ impl AddressSpace {
         &self,
         start: VirtAddr,
         len: u64,
-        target_nodes: u64,
-        do_move: bool,
-    ) -> Result<usize, AddressSpaceError> {
-        if len == 0 || target_nodes == 0 {
-            return Err(AddressSpaceError::InvalidNode);
-        }
+        keep_nodes: u64,
+        conform: Conform<'_>,
+    ) -> usize {
         let begin = start.as_u64();
-        let end = begin
-            .checked_add(len)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-        let destinations: Vec<usize> = (0..crate::frame::MAX_NUMA_NODES)
-            .filter(|node| (target_nodes >> node) & 1 != 0)
-            .collect();
-        if destinations.is_empty() {
-            return Err(AddressSpaceError::InvalidNode);
-        }
-
-        let (mut candidates, mut shared_misplaced, mut coverage) = {
-            let regions = self.regions.lock();
-            let coverage: Vec<(u64, u64)> = regions
-                .iter()
-                .filter_map(|region| {
-                    let lo = region.base.as_u64().max(begin);
-                    let hi = region.base.as_u64().saturating_add(region.len).min(end);
-                    (lo < hi).then_some((lo, hi))
-                })
-                .collect();
-            let mut pages = Vec::new();
-            let mut shared = 0usize;
-            for region in regions.iter() {
+        let end = begin.saturating_add(len);
+        // Address, index of a hugetlb page, base pages, shared.
+        let mut candidates: Vec<(VirtAddr, Option<u64>, usize, bool)> = Vec::new();
+        let mut failed = 0usize;
+        let audit = matches!(conform, Conform::Audit);
+        let moves = matches!(conform, Conform::Move(..));
+        self.regions
+            .lock()
+            .for_each_overlapping(begin, end, |region| {
                 let rbase = region.base.as_u64();
-                let rlimit = rbase.saturating_add(region.len);
                 let lo = begin.max(rbase);
-                let hi = end.min(rlimit);
+                let hi = end.min(rbase.saturating_add(region.len));
                 if lo >= hi {
-                    continue;
+                    return;
                 }
                 let first = ((lo - rbase) >> 12) as usize;
                 let last = ((hi - rbase + 4095) >> 12) as usize;
@@ -16615,81 +16709,75 @@ impl AddressSpace {
                     }
                     // SAFETY: narf-frame supplies the topology hook.
                     let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
-                    if (target_nodes >> node) & 1 != 0 {
+                    if (keep_nodes >> node) & 1 != 0 {
                         continue;
                     }
-                    if region.perms.contains(RegionPerms::SHARED) {
-                        shared += 1;
-                    } else {
-                        pages.push((VirtAddr::new(rbase + (idx as u64) * 4096), 1));
+                    let shared = region.perms.contains(RegionPerms::SHARED);
+                    if moves {
+                        let va = VirtAddr::new(rbase + (idx as u64) * 4096);
+                        candidates.push((va, None, 1, shared));
+                    } else if audit || shared {
+                        failed += 1;
                     }
                 }
+            });
+        for region in self.huge_regions.lock().iter() {
+            let rbase = region.base.as_u64();
+            let lo = begin.max(rbase);
+            let hi = end.min(rbase.saturating_add(region.len));
+            if lo >= hi {
+                continue;
             }
-            (pages, shared, coverage)
-        };
-        let huge_coverage = {
-            let huge = self.huge_regions.lock();
-            let mut coverage = Vec::new();
-            for region in huge.iter() {
-                let rbase = region.base.as_u64();
-                let rlimit = rbase.saturating_add(region.len);
-                let lo = begin.max(rbase);
-                let hi = end.min(rlimit);
-                if lo >= hi {
+            let page_size = match region.size {
+                crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
+                crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
+            };
+            let first = ((lo - rbase) / page_size) as usize;
+            let last = (hi - rbase).div_ceil(page_size) as usize;
+            for idx in first..last.min(region.frames.len()) {
+                if (keep_nodes >> region.frames[idx].node()) & 1 != 0 {
                     continue;
                 }
-                coverage.push((lo, hi));
-                let page_size = match region.size {
-                    crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
-                    crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
-                };
-                let first = ((lo - rbase) / page_size) as usize;
-                let last = (hi - rbase).div_ceil(page_size) as usize;
-                for idx in first..last.min(region.frames.len()) {
-                    let frame = region.frames[idx];
-                    if (target_nodes >> frame.node()) & 1 != 0 {
-                        continue;
-                    }
-                    let covered_lo = lo.max(rbase + idx as u64 * page_size);
-                    let covered_hi = hi.min(rbase + (idx as u64 + 1) * page_size);
-                    let pages = ((covered_hi - covered_lo + 4095) >> 12) as usize;
-                    if region.perms.contains(RegionPerms::SHARED) {
-                        shared_misplaced += pages;
-                    } else {
-                        candidates.push((VirtAddr::new(rbase + idx as u64 * page_size), pages));
-                    }
+                let index = idx as u64;
+                let covered_lo = lo.max(rbase + index * page_size);
+                let covered_hi = hi.min(rbase + (index + 1) * page_size);
+                let pages = ((covered_hi - covered_lo + 4095) >> 12) as usize;
+                if audit || region.perms.contains(RegionPerms::SHARED) {
+                    failed += pages;
+                } else if moves {
+                    let va = VirtAddr::new(rbase + index * page_size);
+                    let index = region.index.wrapping_add(index);
+                    candidates.push((va, Some(index), pages, false));
                 }
             }
-            coverage
+        }
+
+        let Conform::Move(place, move_shared) = conform else {
+            return failed;
         };
-
-        coverage.extend(huge_coverage);
-        coverage.sort_by_key(|&(lo, _)| lo);
-        let mut cursor = begin;
-        for &(lo, hi) in &coverage {
-            if lo > cursor {
-                return Err(AddressSpaceError::Unmapped);
-            }
-            cursor = cursor.max(hi);
-        }
-        if cursor < end {
-            return Err(AddressSpaceError::Unmapped);
-        }
-
-        if !do_move {
-            return Ok(candidates.iter().map(|(_, pages)| *pages).sum::<usize>() + shared_misplaced);
-        }
-        let mut failed = shared_misplaced;
-        for (idx, (va, pages)) in candidates.into_iter().enumerate() {
-            // SAFETY: each VA came from this AS's locked backing snapshot and
-            // migrate_page_to_node revalidates it under the same region lock.
-            if unsafe { self.migrate_page_to_node(va, destinations[idx % destinations.len()]) }
-                .is_err()
-            {
+        for (va, index, pages, shared) in candidates {
+            let (first, others) = place(va, index);
+            // The policy's node first, then the rest of its mask, as
+            // `folio_alloc_mpol` falls back.
+            let moved = core::iter::once(first)
+                .chain(
+                    (0..crate::frame::MAX_NUMA_NODES)
+                        .filter(|&node| node != first && (others >> node) & 1 != 0),
+                )
+                .any(|node| {
+                    if shared {
+                        return move_shared(va, node);
+                    }
+                    // SAFETY: each VA came from this AS's locked backing
+                    // snapshot and migrate_page_to_node revalidates it under
+                    // the same region lock.
+                    unsafe { self.migrate_page_to_node(va, node) }.is_ok()
+                });
+            if !moved {
                 failed += pages;
             }
         }
-        Ok(failed)
+        failed
     }
 
     /// Re-install the PTE for the page containing `vaddr` to
@@ -18224,6 +18312,13 @@ fn fire_armed_test_zap() {
     );
 }
 
+/// What the test hook's refused allocation asked for, on no real node.
+const TEST_FAULT_TICKET: crate::reclaim::ReclaimTicket = crate::reclaim::ReclaimTicket {
+    node: crate::frame::MAX_NUMA_NODES - 1,
+    sequence: 77,
+    memcg: false,
+};
+
 fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
     use core::sync::atomic::Ordering;
     let page = TEST_FAULT_PAGE.load(Ordering::Relaxed);
@@ -18232,7 +18327,8 @@ fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFa
         TEST_FAULT_ADDRESS_SPACE_ID.store(address_space_id, Ordering::Relaxed);
         match TEST_FAULT_ERROR.load(Ordering::Relaxed) {
             1 => return Err(FileFaultError::Bus),
-            2 => return Err(FileFaultError::NoMemory),
+            2 => return Err(FileFaultError::NoMemory(None)),
+            3 => return Err(FileFaultError::NoMemory(Some(TEST_FAULT_TICKET))),
             _ => {}
         }
         // A truncate landing mid-fill strikes here: after this fault's
@@ -19458,6 +19554,9 @@ fn smoke_memory_file_demand_errors_keep_their_meaning() -> TestResult {
     // SAFETY: as the test above.
     let oom = unsafe { a.demand_alloc_page(VirtAddr::new(vbase)) };
     let oom_unbacked = unbacked(&a);
+    TEST_FAULT_ERROR.store(3, Ordering::Relaxed);
+    // SAFETY: as the test above.
+    let known = unsafe { a.demand_alloc_page(VirtAddr::new(vbase)) };
 
     TEST_FAULT_ERROR.store(0, Ordering::Relaxed);
     TEST_FAULT_PAGE.store(0, Ordering::Relaxed);
@@ -19471,6 +19570,11 @@ fn smoke_memory_file_demand_errors_keep_their_meaning() -> TestResult {
         Err(AddressSpaceError::ReclaimPressure(_)) | Err(AddressSpaceError::OutOfRange)
     ) {
         return TestResult::Fail("a file's out-of-memory fault did not ask for reclaim");
+    }
+    // The policy of a page of the cache is not the mapping's, so only the
+    // refused allocation knows which node to wait for.
+    if known != Err(AddressSpaceError::ReclaimPressure(TEST_FAULT_TICKET)) {
+        return TestResult::Fail("a file fault waits for another node than the one that was full");
     }
     if !bus_unbacked || !oom_unbacked {
         return TestResult::Fail("a failed file fault backed the page anyway");

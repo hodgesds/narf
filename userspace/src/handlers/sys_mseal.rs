@@ -47,6 +47,18 @@ pub(crate) fn fork_address_space_seals(
     crate::range_map::fork(&SEALED, parent_id, child_id, withheld)
 }
 
+/// The VMA at `bottom` now starts at `new_bottom`: a sealed stack is sealed
+/// where it grew too.
+pub(crate) fn stack_seal_grew(address_space_id: u64, bottom: u64, new_bottom: u64) {
+    if let Some(sealed) = SEALED
+        .lock()
+        .as_mut()
+        .and_then(|m| m.get_mut(&address_space_id))
+    {
+        sealed.grow_down(bottom, new_bottom);
+    }
+}
+
 /// Is any part of `[start, end)` sealed in this address space?
 ///
 /// Any OVERLAP counts, not containment: `munmap` over a range that is half
