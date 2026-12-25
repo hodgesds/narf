@@ -128,7 +128,7 @@ impl Native {
         {
             return Err(WirelessError::Denied);
         }
-        if name.is_empty() || name.len() > 15 || name.as_bytes().contains(&0) {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0 || mac == self.mac) {
