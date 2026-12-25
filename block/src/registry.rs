@@ -84,7 +84,8 @@ pub trait BlockDeviceSync: Send + Sync {
     fn accounts_process_io(&self) -> bool {
         false
     }
-    /// LBA size in bytes (typically 512 or 4096).
+    /// LBA size in bytes: a power of two from 512 to
+    /// [`crate::MAX_BLOCK_SIZE`].
     fn lba_size(&self) -> u32;
     /// Total capacity in LBAs.
     fn capacity(&self) -> u64;
@@ -247,6 +248,39 @@ pub trait BlockDeviceSync: Send + Sync {
         let _ = (write, lba, n_blocks, data, crypt);
         Err(BlockIoError::DriverError)
     }
+}
+
+/// Fill `out` from byte `offset` of `dev`, whatever the size of its blocks.
+pub fn read_bytes(
+    dev: &dyn BlockDeviceSync,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<(), BlockIoError> {
+    if !crate::is_valid_block_size(dev.lba_size()) {
+        return Err(BlockIoError::DriverError);
+    }
+    let size = dev.lba_size() as usize;
+    let mut block = Vec::new();
+    let mut done = 0;
+    while done < out.len() {
+        let at = offset
+            .checked_add(done as u64)
+            .ok_or(BlockIoError::OutOfRange)?;
+        let (lba, within) = (at / size as u64, (at % size as u64) as usize);
+        let rest = &mut out[done..];
+        if within == 0 && rest.len() >= size {
+            let blocks = (rest.len() / size).min(usize::from(u16::MAX));
+            dev.read(lba, blocks as u16, &mut rest[..blocks * size])?;
+            done += blocks * size;
+        } else {
+            block.resize(size, 0);
+            dev.read(lba, 1, &mut block)?;
+            let n = rest.len().min(size - within);
+            rest[..n].copy_from_slice(&block[within..within + n]);
+            done += n;
+        }
+    }
+    Ok(())
 }
 
 /// Optional per-partition metadata attached to a registered block
@@ -682,6 +716,16 @@ fn register_entry(
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
 ) -> Result<(), BlockIoError> {
+    // `blk_validate_limits`, with its message.
+    let block_size = dev.lba_size();
+    if !crate::is_valid_block_size(block_size) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "Invalid logical block size ({block_size})"
+        );
+        return Err(BlockIoError::DriverError);
+    }
     let (entry, replaced) = {
         let mut g = REGISTRY.lock();
         let entry = build_entry(

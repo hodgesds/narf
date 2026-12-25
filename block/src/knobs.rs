@@ -143,7 +143,8 @@ impl DeviceLimits {
         } else {
             hw.min(BLK_DEF_MAX_SECTORS_CAP)
         };
-        sectors - sectors % self.lbs_sectors()
+        // A user may set less than a block, of which one request moves one.
+        (sectors - sectors % self.lbs_sectors()).max(self.lbs_sectors())
     }
 
     /// One request carries one contiguous buffer through the synchronous
