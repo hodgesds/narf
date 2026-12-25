@@ -23982,7 +23982,7 @@ pub(crate) use {
     handler_sys_setxattr::{sys_lsetxattr, sys_setxattr},
     handler_sys_cachestat::sys_cachestat,
     handler_sys_file_attr::{sys_file_getattr, sys_file_setattr},
-    handler_sys_mseal::{drop_address_space_seals, sys_mseal},
+    handler_sys_mseal::{drop_address_space_seals, fork_address_space_seals, sys_mseal},
     handler_sys_statmount::{sys_listmount, sys_statmount},
     handler_sys_xattrat::{
         sys_getxattrat, sys_listxattrat, sys_removexattrat, sys_setxattrat, xattr_get_at,
