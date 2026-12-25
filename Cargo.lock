@@ -3236,6 +3236,7 @@ dependencies = [
  "narf-drivers-extcon",
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
+ "narf-drivers-net-core",
  "narf-drivers-sound",
  "narf-drivers-usb-ax88179",
  "narf-drivers-usb-cdc-acm",

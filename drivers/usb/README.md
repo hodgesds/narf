@@ -54,8 +54,9 @@ vendor quirk tables for Apple, Microsoft, Logitech (Unifying/DJ
 receivers and HID++), and Wacom. Communications Device Class support
 covers CDC descriptor parsing, ACM (USB serial modems, feeding the
 `/dev/ttyACM*` nodes through a devfs bridge) and NCM (USB networking),
-alongside dedicated USB-Ethernet drivers for the Realtek RTL8152/8153
-family. Mass Storage uses Bulk-Only Transport with an embedded SCSI
+alongside dedicated USB-Ethernet drivers for the Realtek RTL8152/8153,
+ASIX AX88179 and AX88172/772/178, and SMSC LAN95xx families.
+Mass Storage uses Bulk-Only Transport with an embedded SCSI
 command set to present USB drives to the block layer. USB Audio (UAC)
 and USB Video (UVC, with a streaming path) feed the audio and video
 subsystems. Bluetooth-over-USB provides the HCI transport, including a

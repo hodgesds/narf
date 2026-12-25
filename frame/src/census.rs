@@ -576,9 +576,11 @@ pub fn capture() {
 // Late gains `mptfusion-monitor` (before `pvscsi-monitor`).
 // DELTA (2026-12-24, NBD): Subsys gains `nbd` (after `mptfusion`).
 // DELTA (2026-12-24, ENA): Subsys gains `ena` (after `e1000`).
+// DELTA (2026-12-24, ASIX): Subsys gains `usb-asix`, twice, each after
+// `usb-lan95xx` in `drivers/usb/src/lib.rs`.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
-// `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
+// `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
 // Subsys (pre-existing duplicate registrations; the census exists to
 // surface exactly this kind of drift — fixing them is not this lane's
 // scope).
@@ -698,6 +700,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        "usb-asix",
         "usb-cdc-ncm",
         "usb-cdc-ecm",
         "usb-rndis",
@@ -715,6 +718,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        "usb-asix",
         #[cfg(not(feature = "btusb-no-builtin"))]
         "usb-btusb",
         "video-devfs",
