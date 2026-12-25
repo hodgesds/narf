@@ -5,9 +5,17 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// How many mappings the page has that `current` maps at `va`, if it is one of
+/// the shared-memory registry.
+pub(crate) fn registry_page_mappings(current: &AddressSpace, va: u64) -> Option<usize> {
+    let vtable = shmem_vtable()?;
+    let phys = mapped_phys(current, va).filter(|&phys| (vtable.owns_frame)(phys))?;
+    Some((vtable.frame_refs)(phys))
+}
+
 /// Move the page of the shared-memory registry that `current` maps at `va` to
 /// `target`.
-fn migrate_registry_shared_page(
+pub(crate) fn migrate_registry_shared_page(
     current: &Arc<AddressSpace>,
     va: u64,
     target: usize,
@@ -108,6 +116,13 @@ pub(crate) fn move_registry_frame(
 /// so a stale pid beats a null `pages` pointer. Checking the pointers first
 /// answered EFAULT for a request Linux answers ESRCH.
 ///
+/// `do_pages_move` puts what it finds wrong with a page into that page's status
+/// and goes on: no mapping (`-EFAULT`), no page (`-ENOENT`), a page that others
+/// map too without `MPOL_MF_MOVE_ALL` (`-EACCES`), or one it cannot take
+/// (`-EBUSY`). It stops at a node without memory (`-ENODEV`), at one outside the
+/// target's cpuset (`-EACCES`), and at a page that could not be moved, for which
+/// the result is how many pages are left. The statuses before that are written.
+///
 /// `flags` is an `int`: only the low 32 bits are the caller's request, so a
 /// caller whose libc wrapper leaves junk in the high half of `r9` must not be
 /// told its flags are invalid.
@@ -126,7 +141,8 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if flags & MPOL_MF_MOVE_ALL != 0 {
+    let all = flags & MPOL_MF_MOVE_ALL != 0;
+    if all && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -178,7 +194,13 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let mut not_moved = 0u64;
+    // `cpuset_mems_allowed(task)`: the target shares the caller's address space.
+    let allowed = online_mems_allowed(current_task_id());
+    // `vma_lookup`.
+    let mapped = |va: u64| as_ref.range_any_mapped(VirtAddr::new(va & !0xFFF), 4096);
+    let mut result = SyscallReturn::ok(0);
+    // How many statuses there are to write.
+    let mut done = count;
     for i in 0..count {
         let off = i * 8;
         let va = u64::from_ne_bytes(page_bytes[off..off + 8].try_into().unwrap());
@@ -191,47 +213,58 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
             let noff = i * 4;
             let target = i32::from_ne_bytes(nodes[noff..noff + 4].try_into().unwrap());
             if target < 0 || target as u32 >= numa_node_count() {
-                not_moved += 1;
-                -EINVAL as i32
-            } else if vm_flags.refuses_gup() {
+                (result, done) = (errno_ret(ENODEV), i);
+                break;
+            }
+            if (allowed >> target) & 1 == 0 {
+                (result, done) = (errno_ret(EACCES), i);
+                break;
+            }
+            if vm_flags.refuses_gup() {
                 -EFAULT as i32
             } else {
                 // SAFETY: the live current AS owns its root and backing list.
                 match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
                     Ok(_) => target,
-                    Err(narf_memory::AddressSpaceError::Unmapped) => {
-                        not_moved += 1;
-                        -ENOENT as i32
-                    }
+                    Err(narf_memory::AddressSpaceError::Unmapped) if mapped(va) => -ENOENT as i32,
+                    Err(narf_memory::AddressSpaceError::Unmapped) => -EFAULT as i32,
                     Err(narf_memory::AddressSpaceError::SharedMapping) => {
-                        match migrate_registry_shared_page(&as_ref, va, target as usize) {
-                            Ok(()) => target,
-                            Err(narf_memory::AddressSpaceError::Pinned) => {
-                                not_moved += 1;
-                                -EBUSY as i32
-                            }
-                            Err(_) => {
-                                not_moved += 1;
-                                -EACCES as i32
+                        // `__add_folio_for_migration`: where the page is comes
+                        // first, then whether others map it (`-EACCES`).
+                        let there = mapped_phys(&as_ref, va)
+                            .is_some_and(|phys| numa_node_for_phys(phys) == target as u32);
+                        let mappings = registry_page_mappings(&as_ref, va);
+                        if there {
+                            target
+                        } else if !all && mappings.is_some_and(|count| count != 1) {
+                            -EACCES as i32
+                        } else {
+                            match migrate_registry_shared_page(&as_ref, va, target as usize) {
+                                Ok(()) => target,
+                                Err(narf_memory::AddressSpaceError::Pinned) => -EBUSY as i32,
+                                Err(narf_memory::AddressSpaceError::OutOfRange) => {
+                                    // No memory on the node.
+                                    (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                                    break;
+                                }
+                                // LINUX-GAP: the page of a tmpfs file or a
+                                // memfd stays, mapped once or not.
+                                Err(_) => -EACCES as i32,
                             }
                         }
                     }
-                    Err(narf_memory::AddressSpaceError::InvalidNode) => {
-                        not_moved += 1;
-                        -EINVAL as i32
-                    }
-                    Err(narf_memory::AddressSpaceError::Pinned) => {
-                        not_moved += 1;
-                        -EBUSY as i32
-                    }
+                    Err(narf_memory::AddressSpaceError::Pinned) => -EBUSY as i32,
                     Err(_) => {
-                        not_moved += 1;
-                        -ENOMEM as i32
+                        // `migrate_pages` failed: this page and the rest.
+                        (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                        break;
                     }
                 }
             }
         } else if vm_flags.pfn_map {
             -ENOENT as i32
+        } else if !mapped(va) {
+            -EFAULT as i32
         } else {
             mapped_phys(&as_ref, va)
                 .map(|phys| numa_node_for_phys(phys) as i32)
@@ -240,9 +273,9 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         statuses[i * 4..i * 4 + 4].copy_from_slice(&status.to_ne_bytes());
     }
     // SAFETY: copy_to_user range-validates the status array.
-    if unsafe { copy_to_user(status_ptr, &statuses) }.is_err() {
+    if done != 0 && unsafe { copy_to_user(status_ptr, &statuses[..done * 4]) }.is_err() {
         ctx.set_return(errno_ret(EFAULT));
         return;
     }
-    ctx.set_return(SyscallReturn::ok(not_moved));
+    ctx.set_return(result);
 }
