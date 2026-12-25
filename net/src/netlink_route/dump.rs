@@ -1310,9 +1310,7 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         // `fib_get_table`: local and main always exist (the local table's
         // creation creates main); other tables exist from their first route
         // until the namespace ends.
-        let exists = u8::try_from(filter.table_id)
-            .is_ok_and(|id| crate::route::table_exists_in(d.net_ns_id, id));
-        if !exists {
+        if !crate::route::table_exists_in(d.net_ns_id, filter.table_id) {
             if d.family != AF_INET {
                 return Ok(());
             }
@@ -1329,7 +1327,7 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     let links = core::mem::take(&mut d.links);
     for alias in &routes {
         let route = &alias.route;
-        if filter.table_id != 0 && route.table as u32 != filter.table_id {
+        if filter.table_id != 0 && route.table != filter.table_id {
             continue;
         }
         let Some(link) = links.iter().find(|link| link.name == route.iface) else {

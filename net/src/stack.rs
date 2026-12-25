@@ -163,7 +163,7 @@ pub struct AdminIpv4Route {
     pub preferred_src: Option<[u8; 4]>,
     pub metric: u32,
     pub scope: crate::route::Scope,
-    pub table: u8,
+    pub table: u32,
     /// `rtm_protocol` of the request.
     pub protocol: u8,
     /// `rtm_tos`: the type of service the route is for, 0 for any.
@@ -178,7 +178,7 @@ pub struct AdminIpv4Route {
 pub struct AdminIpv4RouteKey {
     pub dst: [u8; 4],
     pub prefix_len: u8,
-    pub table: u8,
+    pub table: u32,
     pub tos: u8,
     pub metric: Option<u32>,
     pub gateway: Option<[u8; 4]>,

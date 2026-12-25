@@ -175,7 +175,7 @@ pub(crate) fn gateway_route(
     net_ns_id: u64,
     gateway: Ipv4Addr,
     oif: Option<&str>,
-    table: u8,
+    table: u32,
     scope: Scope,
 ) -> Option<Route> {
     let flow = Flow4 {

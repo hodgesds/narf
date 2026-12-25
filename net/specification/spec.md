@@ -1452,8 +1452,9 @@ here packets are looked up one by one. A lookup takes at most 33 steps however m
 nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A
-table exists from its first route until its namespace ends. Table 0 in a route
-request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
+table exists from its first route until its namespace ends; where there are 256,
+those without a route go when another is made. Table numbers have 32 bits
+(`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
 local table's rule (`fib_default_rule_pref`), several rules may have one
 priority, and `RTM_DELRULE` takes the first rule with all that the request
 names (`rule_find`), else `ENOENT`. A rule that asks for another action or

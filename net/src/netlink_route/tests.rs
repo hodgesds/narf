@@ -212,7 +212,7 @@ fn getroute_dump_has_loopback_and_terminates() -> narf_kernel_test::TestResult {
     // runs, so the loopback route is found by content, not position.
     let Some(lo) = msgs.iter().find(|m| {
         m.len() > NLMSG_HDRLEN + 12
-            && m[NLMSG_HDRLEN + 4] == crate::route::TABLE_LOCAL
+            && m[NLMSG_HDRLEN + 4] == crate::route::TABLE_LOCAL as u8
             && find_rtattr(m, 12, RTA_DST).as_deref() == Some(&[127, 0, 0, 0][..])
     }) else {
         return narf_kernel_test::TestResult::Fail("no 127.0.0.0/8 local route in the dump");
@@ -227,7 +227,7 @@ fn getroute_dump_has_loopback_and_terminates() -> narf_kernel_test::TestResult {
     // is AF_INET 127.0.0.0/8, local-table, host-scope, with oif=1.
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN], AF_INET);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 1], 8);
-    narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 4], crate::route::TABLE_LOCAL);
+    narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 4], crate::route::TABLE_LOCAL as u8);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 6], crate::route::Scope::Host as u8);
     narf_kernel_test::kt_assert_eq!(lo[NLMSG_HDRLEN + 7], RTN_LOCAL);
     narf_kernel_test::kt_assert_eq!(
@@ -384,7 +384,7 @@ fn getroute_point_query_uses_longest_prefix_match() -> narf_kernel_test::TestRes
     }
 
     // `ip route get fibmatch`: RTM_F_FIB_MATCH asks for the FIB entry itself.
-    let mut body = vec![AF_INET, 32, 0, 0, crate::route::TABLE_MAIN, 0, 0, 0];
+    let mut body = vec![AF_INET, 32, 0, 0, crate::route::TABLE_MAIN as u8, 0, 0, 0];
     body.extend_from_slice(&0x2000u32.to_ne_bytes());
     push_rtattr(&mut body, RTA_DST, &[198, 18, 7, 99]);
     let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 62, 8, &body);
@@ -433,7 +433,7 @@ narf_kernel_test::kernel_test_in!(
 fn getroute_dump_honors_table_filter() -> narf_kernel_test::TestResult {
     let mut body = [0u8; 12];
     body[0] = AF_INET;
-    body[4] = crate::route::TABLE_MAIN;
+    body[4] = crate::route::TABLE_MAIN as u8;
     let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 63, 0, &body);
     // `inet_dump_fib` applies rtm_table only under NETLINK_GET_STRICT_CHK
     // (`ip_valid_fib_dump_req`); a legacy dump ignores it and lets the caller
@@ -445,7 +445,7 @@ fn getroute_dump_honors_table_filter() -> narf_kernel_test::TestResult {
     );
     for reply in &replies[..replies.len() - 1] {
         narf_kernel_test::kt_assert_eq!(parse_hdr(reply).unwrap().msg_type, RTM_NEWROUTE);
-        narf_kernel_test::kt_assert_eq!(reply[NLMSG_HDRLEN + 4], crate::route::TABLE_MAIN);
+        narf_kernel_test::kt_assert_eq!(reply[NLMSG_HDRLEN + 4], crate::route::TABLE_MAIN as u8);
     }
     narf_kernel_test::TestResult::Pass
 }
@@ -756,7 +756,7 @@ fn ipv6_ra_and_requested_routes_keep_protocol_metric_and_pref() -> narf_kernel_t
         64,
         0,
         0,
-        crate::route::TABLE_MAIN,
+        crate::route::TABLE_MAIN as u8,
         RTPROT_RA,
         0,
         RTN_UNICAST,
@@ -1020,14 +1020,14 @@ fn getrule_dump_has_linux_default_ipv4_rules() -> narf_kernel_test::TestResult {
     for (msg, (table, priority)) in msgs.iter().zip(expected) {
         narf_kernel_test::kt_assert_eq!(hdr_of(msg).1, RTM_NEWRULE);
         narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET);
-        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN + 4], table);
+        narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 4]), table);
         narf_kernel_test::kt_assert_eq!(
             find_rtattr(msg, 12, FRA_PRIORITY).as_deref(),
             Some(&priority.to_ne_bytes()[..])
         );
         narf_kernel_test::kt_assert_eq!(
             find_rtattr(msg, 12, FRA_TABLE).as_deref(),
-            Some(&(table as u32).to_ne_bytes()[..])
+            Some(&table.to_ne_bytes()[..])
         );
     }
     narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
@@ -1434,7 +1434,7 @@ fn delegated_admin_can_add_and_delete_ipv4_route() -> narf_kernel_test::TestResu
             24,
             0,
             0,
-            crate::route::TABLE_MAIN,
+            crate::route::TABLE_MAIN as u8,
             RTPROT_KERNEL,
             crate::route::Scope::Link as u8,
             RTN_UNICAST,
@@ -1654,7 +1654,7 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             64,
             0,
             0,
-            crate::route::TABLE_MAIN,
+            crate::route::TABLE_MAIN as u8,
             RTPROT_KERNEL,
             0,
             RTN_UNICAST,
@@ -2527,7 +2527,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
                 len,
                 0,
                 0,
-                crate::route::TABLE_MAIN,
+                crate::route::TABLE_MAIN as u8,
                 4,
                 0,
                 1,
@@ -2603,6 +2603,8 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
     const NET: u64 = 0x6e73_7275;
     const DEV: &str = "nsrule0";
     const EXCL: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    /// A table whose number needs FRA_TABLE and RTA_TABLE.
+    const WIDE: u32 = 51_820;
     let rule = |table: u8, attrs: &[(u16, u32)]| {
         let mut body = vec![AF_INET, 0, 0, 0, table, 0, 0, 1, 0, 0, 0, 0];
         for (kind, value) in attrs {
@@ -2610,7 +2612,7 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
         }
         body
     };
-    let rules = || -> Vec<(u32, u32, u8)> {
+    let rules = || -> Vec<(u32, u32, u32)> {
         crate::route::fib_rules_in(NET)
             .iter()
             .map(|r| (r.priority, r.mark, r.table))
@@ -2628,13 +2630,14 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             return Err("a rule without a priority does not go ahead of the others");
         }
         let same = [(FRA_FWMARK, 3), (FRA_PRIORITY, 32_765)];
+        let wide = [(FRA_FWMARK, 9), (FRA_PRIORITY, 50), (FRA_TABLE, WIDE)];
         let answers = [
             request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
             request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
             request_in(NET, RTM_NEWRULE, EXCL, &rule(101, &same)),
-            request_in(NET, RTM_NEWRULE, EXCL, &rule(0, &[(FRA_TABLE, 256)])),
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(0, &wide)),
         ];
-        if answers != [0, -EEXIST, 0, -EINVAL] {
+        if answers != [0, -EEXIST, 0, 0] {
             return Err("several rules of one priority, or the same one twice");
         }
         let answers = [
@@ -2642,7 +2645,8 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 7)])),
             request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 32_765)])),
         ];
-        if answers != [0, -ENOENT, 0] || rules() != [(32_764, 2, 100), (32_765, 3, 101)] {
+        let left = [(50, 9, WIDE), (32_764, 2, 100), (32_765, 3, 101)];
+        if answers != [0, -ENOENT, 0] || rules() != left {
             return Err("a delete takes another rule than the first it names");
         }
         // FRA_L3MDEV, FRA_IP_PROTO; a source of 24 bits; `not`.
@@ -2678,6 +2682,24 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
             || crate::route::snapshot_in(NET).len() != 1
         {
             return Err("a route for table 0 is not in the main table");
+        }
+        push_rtattr(&mut body, RTA_TABLE, &WIDE.to_ne_bytes());
+        let added = request_in(NET, RTM_NEWROUTE, EXCL, &body);
+        let told = crate::route::alias_list_in(NET)
+            .iter()
+            .map(|alias| build_newroute(alias, oif, 0, 0))
+            .filter(|m| find_rtattr(m, 12, RTA_TABLE).as_deref() == Some(&WIDE.to_ne_bytes()[..]))
+            .map(|m| m[NLMSG_HDRLEN + 4])
+            .collect::<Vec<u8>>();
+        let to = crate::ipv4::Ipv4Addr([192, 0, 2, 7]);
+        let marked = crate::route::Flow4 {
+            mark: 9,
+            ..crate::route::Flow4::to(NET, to)
+        };
+        let taken = crate::route::lookup_raw(&marked).map(|alias| alias.route.table);
+        let gone = request_in(NET, RTM_DELROUTE, 0, &body);
+        if added != 0 || told != [252] || taken != Some(WIDE) || gone != 0 {
+            return Err("a route in a table above 255 is not added, told or deleted");
         }
         Ok(())
     })();
@@ -2717,7 +2739,7 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
             AF_INET => (8, vec![10, 0, 0, 0]),
             _ => (48, v6(9, 0).to_vec()),
         };
-        let mut body = vec![family, len, 0, 0, crate::route::TABLE_MAIN, 4, 0, 1];
+        let mut body = vec![family, len, 0, 0, crate::route::TABLE_MAIN as u8, 4, 0, 1];
         body.extend_from_slice(&flags.to_ne_bytes());
         push_rtattr(&mut body, RTA_DST, &dst);
         if let Some(gateway) = gateway {
@@ -2878,7 +2900,7 @@ fn an_address_with_a_peer_leads_to_the_peer() -> narf_kernel_test::TestResult {
             push_rtattr(&mut body, IFA_ADDRESS, peer);
             body
         };
-        let mut default = vec![AF_INET, 0, 0, 0, crate::route::TABLE_MAIN, 4, 0, 1];
+        let mut default = vec![AF_INET, 0, 0, 0, crate::route::TABLE_MAIN as u8, 4, 0, 1];
         default.extend_from_slice(&0u32.to_ne_bytes());
         push_rtattr(&mut default, RTA_GATEWAY, &PEER);
         push_rtattr(&mut default, RTA_OIF, &oif.to_ne_bytes());

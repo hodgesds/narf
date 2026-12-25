@@ -122,7 +122,7 @@ fn prefix_trie_agrees_with_a_list() -> TestResult {
 }
 kernel_test_in!("net/route", prefix_trie_agrees_with_a_list);
 
-fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u8, metric: u32) -> Route {
+fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u32, metric: u32) -> Route {
     Route {
         net_ns_id,
         dst: Ipv4Net {
@@ -131,7 +131,7 @@ fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u8, metric: u32) 
         },
         gateway: None,
         iface: String::from("fibtest0"),
-        src_hint: Some(Ipv4Addr([192, 0, 2, table])),
+        src_hint: Some(Ipv4Addr([192, 0, 2, table as u8])),
         metric,
         scope: Scope::Link,
         table,
@@ -192,10 +192,10 @@ kernel_test_in!("net/route", many_routes_are_found_as_in_a_list);
 /// destination leaves it to the next, and one no rule names is not read.
 fn the_rules_order_the_tables() -> TestResult {
     const NS: u64 = 0x5eed_0007_0000_0011;
-    const FIRST: u8 = 100;
-    const SECOND: u8 = 101;
+    const FIRST: u32 = 100;
+    const SECOND: u32 = 101;
     let ip = Ipv4Addr([198, 51, 100, 9]);
-    let table = |mark| route_lookup_marked_in(NS, ip, mark).map(|r| r.src.0[3]);
+    let table = |mark| route_lookup_marked_in(NS, ip, mark).map(|r| u32::from(r.src.0[3]));
     let run = || {
         for (priority, mark, table) in [(200, 7, SECOND), (100, 7, FIRST), (50, 8, TABLE_DEFAULT)] {
             fib_rule_add(FibRule {

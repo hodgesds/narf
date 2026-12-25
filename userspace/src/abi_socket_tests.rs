@@ -8652,7 +8652,7 @@ fn smoke_abi_netlink_route_point_lookup() -> TestResult {
         req[8..12].copy_from_slice(&14u32.to_ne_bytes());
         req[16] = AF_INET as u8;
         req[17] = 32;
-        req[20] = narf_net::route::TABLE_MAIN;
+        req[20] = narf_net::route::TABLE_MAIN as u8;
         // RTA_DST { len=8, type=1, address=198.19.7.42 }.
         req[28..30].copy_from_slice(&8u16.to_ne_bytes());
         req[30..32].copy_from_slice(&1u16.to_ne_bytes());

@@ -98,9 +98,9 @@ pub enum Scope {
 }
 
 /// Route table IDs (subset of Linux RT_TABLE_*).
-pub const TABLE_MAIN: u8 = 254;
-pub const TABLE_LOCAL: u8 = 255;
-pub const TABLE_DEFAULT: u8 = 253;
+pub const TABLE_MAIN: u32 = 254;
+pub const TABLE_LOCAL: u32 = 255;
+pub const TABLE_DEFAULT: u32 = 253;
 
 /// A single routing table entry.
 #[derive(Clone, Debug)]
@@ -121,7 +121,7 @@ pub struct Route {
     /// routes have equal prefix length.
     pub metric: u32,
     pub scope: Scope,
-    pub table: u8,
+    pub table: u32,
     /// `rtm_protocol`: who installed the route (`RTPROT_KERNEL` for the
     /// kernel's own connected and local routes, `RTPROT_BOOT` for an
     /// administrator's, `RTPROT_DHCP`, `RTPROT_RA`, ...). Reported back in
@@ -294,11 +294,11 @@ pub struct RouteResult {
 // ── Global table ───────────────────────────────────────────────────────
 
 /// The routing tables of a network namespace (`net->ipv4.fib_table_hash`).
-/// One that had a route stays, as in Linux (`fib_new_table`).
+/// One that had a route stays, as in Linux (`fib_new_table`), while there are few.
 #[derive(Debug, Default)]
 struct Fib {
     /// By table ID.
-    tables: Vec<(u8, PrefixTrie<FibAlias>)>,
+    tables: Vec<(u32, PrefixTrie<FibAlias>)>,
 }
 
 impl Fib {
@@ -307,18 +307,23 @@ impl Fib {
     }
 
     /// `fib_get_table`.
-    fn table(&self, id: u8) -> Option<&PrefixTrie<FibAlias>> {
+    fn table(&self, id: u32) -> Option<&PrefixTrie<FibAlias>> {
         let at = self.tables.binary_search_by_key(&id, |t| t.0).ok()?;
         Some(&self.tables[at].1)
     }
 
-    fn table_mut(&mut self, id: u8) -> Option<&mut PrefixTrie<FibAlias>> {
+    fn table_mut(&mut self, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
         let at = self.tables.binary_search_by_key(&id, |t| t.0).ok()?;
         Some(&mut self.tables[at].1)
     }
 
     /// `fib_new_table`.
-    fn new_table(&mut self, id: u8) -> &mut PrefixTrie<FibAlias> {
+    fn new_table(&mut self, id: u32) -> &mut PrefixTrie<FibAlias> {
+        /// So many are kept although they may have no route any more.
+        const KEPT: usize = 256;
+        if self.tables.len() >= KEPT && self.table(id).is_none() {
+            self.tables.retain(|(_, table)| table.len() != 0);
+        }
         let at = match self.tables.binary_search_by_key(&id, |t| t.0) {
             Ok(at) => at,
             Err(at) => {
@@ -453,11 +458,11 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
 }
 
 /// Delete the first route whose (dst, iface, table) matches.
-pub fn route_delete(dst: Ipv4Net, iface_name: &str, table: u8) {
+pub fn route_delete(dst: Ipv4Net, iface_name: &str, table: u32) {
     route_delete_in(0, dst, iface_name, table);
 }
 
-pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u8) {
+pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u32) {
     let _ = route_delete_matching_in(
         net_ns_id,
         dst,
@@ -474,7 +479,7 @@ pub fn route_delete_in(net_ns_id: u64, dst: Ipv4Net, iface_name: &str, table: u8
 pub fn route_delete_matching_in(
     net_ns_id: u64,
     dst: Ipv4Net,
-    table: u8,
+    table: u32,
     m: RouteMatch<'_>,
 ) -> bool {
     let table_of = ROUTE_TABLE.of(net_ns_id);
@@ -499,7 +504,7 @@ pub fn route_delete_matching_in(
 pub(crate) fn device_of_in(
     net_ns_id: u64,
     dst: Ipv4Net,
-    table: u8,
+    table: u32,
     m: RouteMatch<'_>,
 ) -> Option<String> {
     let fib = ROUTE_TABLE.of(net_ns_id);
@@ -534,7 +539,7 @@ pub(crate) fn alias_list_in(net_ns_id: u64) -> Vec<FibAlias> {
 
 /// Whether there is a table `id` (`fib_get_table`). The local table and main
 /// are always there.
-pub(crate) fn table_exists_in(net_ns_id: u64, id: u8) -> bool {
+pub(crate) fn table_exists_in(net_ns_id: u64, id: u32) -> bool {
     matches!(id, TABLE_LOCAL | TABLE_MAIN) || ROUTE_TABLE.of(net_ns_id).lock().table(id).is_some()
 }
 
@@ -676,7 +681,7 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
     let Flow4 {
         net_ns_id, mark, ..
     } = *flow;
-    let find = |fib: &mut Fib, id: u8| {
+    let find = |fib: &mut Fib, id: u32| {
         let table = fib.table_mut(id)?;
         let (node, mut at) = table_lookup(table, flow)?;
         let held = table.items_mut(node);
@@ -765,7 +770,7 @@ pub struct FibRule {
     pub priority: u32,
     pub mark: u32,
     pub mask: u32,
-    pub table: u8,
+    pub table: u32,
 }
 
 impl FibRule {
@@ -1004,7 +1009,7 @@ pub(crate) fn update_connected_route(
 /// `fib_magic` files in the local table at host scope (`local 127.0.0.0/8
 /// dev lo table local scope host`, the same route `install_loopback_route`
 /// installs); every other device gets a link-scope main-table route.
-fn connected_route_placement(iface_name: &str) -> (u8, Scope) {
+fn connected_route_placement(iface_name: &str) -> (u32, Scope) {
     if iface_name == "lo" {
         (TABLE_LOCAL, Scope::Host)
     } else {

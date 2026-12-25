@@ -542,6 +542,12 @@ fn clear_multipart(message: &mut [u8]) {
     }
 }
 
+/// `rtm_table`, and the same field of a rule, for table `id`: a number that does
+/// not fit is only in the attribute (RT_TABLE_COMPAT).
+fn table_byte(id: u32) -> u8 {
+    u8::try_from(id).unwrap_or(252)
+}
+
 /// `ifa_address`: the other end of the link of `addr` on `iface`, or `addr`.
 fn peer_of(iface: &str, addr: [u8; 4], prefix_len: u8) -> [u8; 4] {
     let addr = crate::ipv4::Ipv4Addr(addr);
@@ -662,7 +668,7 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     body.push(route.dst.prefix_len); // rtm_dst_len
     body.push(0); // rtm_src_len
     body.push(alias.tos); // rtm_tos
-    body.push(route.table); // rtm_table (all current table IDs fit in u8)
+    body.push(table_byte(route.table)); // rtm_table
     body.push(route.protocol); // rtm_protocol, as installed
     body.push(route.scope as u8); // rtm_scope
     body.push(if route.table == crate::route::TABLE_LOCAL {
@@ -701,9 +707,7 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if let Some(src) = route.src_hint {
         push_rtattr(&mut body, RTA_PREFSRC, &src.0);
     }
-    // Keep the full table ID available to parsers even though current IDs
-    // also fit in rtmsg.rtm_table.
-    push_rtattr(&mut body, RTA_TABLE, &(route.table as u32).to_le_bytes());
+    push_rtattr(&mut body, RTA_TABLE, &route.table.to_ne_bytes());
 
     frame_message(RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body)
 }
@@ -733,7 +737,7 @@ fn build_route_v6(
     body.push(AF_INET6);
     body.push(route.prefix_len);
     body.extend_from_slice(&[0, 0]);
-    body.push(crate::route::TABLE_MAIN);
+    body.push(table_byte(crate::route::TABLE_MAIN));
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
     body.push(RTN_UNICAST);
@@ -772,7 +776,7 @@ fn build_route_v6(
     push_rtattr(
         &mut body,
         RTA_TABLE,
-        &(crate::route::TABLE_MAIN as u32).to_ne_bytes(),
+        &crate::route::TABLE_MAIN.to_ne_bytes(),
     );
     // `rtnl_put_cacheinfo`: an RTF_EXPIRES route's remaining lifetime in
     // clock_t (USER_HZ = 100); then RTA_PREF on every route.
@@ -816,13 +820,13 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
 }
 
-fn build_newrule(family: u8, table: u8, priority: u32, seq: u32, pid: u32) -> Vec<u8> {
+fn build_newrule(family: u8, table: u32, priority: u32, seq: u32, pid: u32) -> Vec<u8> {
     build_newrule_fwmark(family, table, priority, None, seq, pid)
 }
 
 fn build_newrule_fwmark(
     family: u8,
-    table: u8,
+    table: u32,
     priority: u32,
     fwmark: Option<(u32, u32)>,
     seq: u32,
@@ -833,7 +837,7 @@ fn build_newrule_fwmark(
     let mut body = Vec::new();
     body.push(family);
     body.extend_from_slice(&[0, 0, 0]);
-    body.push(table);
+    body.push(table_byte(table));
     body.extend_from_slice(&[0, 0]);
     body.push(FR_ACT_TO_TBL);
     body.extend_from_slice(&0u32.to_ne_bytes());
@@ -844,7 +848,7 @@ fn build_newrule_fwmark(
             push_rtattr(&mut body, FRA_FWMASK, &mask.to_ne_bytes());
         }
     }
-    push_rtattr(&mut body, FRA_TABLE, &(table as u32).to_ne_bytes());
+    push_rtattr(&mut body, FRA_TABLE, &table.to_ne_bytes());
     frame_message(RTM_NEWRULE, NLM_F_MULTI, seq, pid, &body)
 }
 
@@ -1465,7 +1469,7 @@ struct ClonedRoute {
     prefsrc: [u8; 4],
     gateway: Option<[u8; 4]>,
     oif: u32,
-    table: u8,
+    table: u32,
     rtn_type: u8,
     tos: u8,
 }
@@ -1546,12 +1550,12 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     body.push(32); // rtm_dst_len
     body.push(if route.src.is_some() { 32 } else { 0 }); // rtm_src_len
     body.push(route.tos); // rtm_tos
-    body.push(route.table);
+    body.push(table_byte(route.table));
     body.push(0); // rtm_protocol RTPROT_UNSPEC
     body.push(0); // rtm_scope RT_SCOPE_UNIVERSE
     body.push(route.rtn_type);
     body.extend_from_slice(&RTM_F_CLONED.to_ne_bytes());
-    push_rtattr(&mut body, RTA_TABLE, &u32::from(route.table).to_ne_bytes());
+    push_rtattr(&mut body, RTA_TABLE, &route.table.to_ne_bytes());
     push_rtattr(&mut body, RTA_DST, &route.dst);
     if let Some(src) = route.src {
         push_rtattr(&mut body, RTA_SRC, &src);
@@ -3341,10 +3345,8 @@ fn apply_mutation(
                     return Err(EINVAL);
                 }
                 u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?)
-                    .try_into()
-                    .map_err(|_| EINVAL)?
             } else {
-                request[NLMSG_HDRLEN + 4]
+                u32::from(request[NLMSG_HDRLEN + 4])
             };
             // `fib_new_table`, `fib_get_table`: RT_TABLE_UNSPEC is main.
             let table = if table == 0 {
@@ -3687,7 +3689,6 @@ fn apply_mutation(
             let whole = mark.map_or(0, |m| if m == 0 { 0 } else { u32::MAX });
             let mask = attr_u32(FRA_FWMASK).unwrap_or(whole);
             let table = attr_u32(FRA_TABLE).unwrap_or(u32::from(request[NLMSG_HDRLEN + 4]));
-            let table = u8::try_from(table).map_err(|_| EINVAL)?;
             if hdr.msg_type == RTM_DELRULE {
                 // `rule_find`: the first with all that the request names.
                 let named = |r: &crate::route::FibRule| {

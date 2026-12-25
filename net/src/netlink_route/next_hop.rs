@@ -47,7 +47,7 @@ fn is_up(net_ns_id: u64, dev: &str) -> bool {
 #[inline(never)]
 pub(super) fn check4(
     net_ns_id: u64,
-    table: u8,
+    table: u32,
     scope: Scope,
     gateway: Option<[u8; 4]>,
     oif: Option<&str>,
