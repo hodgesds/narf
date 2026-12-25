@@ -398,7 +398,8 @@ pub struct FrameClosePrerequisites {
     /// Per-domain slab backing (slice 2): driver heap objects live
     /// on domain-keyed pages, so domain code never needs the shared
     /// FRAME heap. Without this, closing FRAME faults on the first
-    /// allocation.
+    /// allocation. The fallback to the shared heap past a driver's
+    /// quota has to be off for it too.
     pub per_domain_slab: bool,
     /// Domain-keyed stack: the executing stack is not FRAME key 0.
     /// Without this, closing FRAME faults on the first push/call.
