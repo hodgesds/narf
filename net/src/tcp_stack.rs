@@ -1293,6 +1293,17 @@ pub fn nf_tx_filter_in(
     iface_out: &str,
     ipv4_packet: &mut [u8],
 ) -> crate::netfilter::Verdict {
+    nf_tx_filter_csum_in(net_ns_id, iface_out, ipv4_packet, false)
+}
+
+/// [`nf_tx_filter_in`] for a packet whose transport checksum the device will
+/// finish, if `csum_partial` ([`crate::TxMeta::csum_l4`]).
+pub(crate) fn nf_tx_filter_csum_in(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+) -> crate::netfilter::Verdict {
     let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
@@ -1316,6 +1327,7 @@ pub fn nf_tx_filter_in(
         )
         .with_net_ns(net_ns_id)
         .with_conntrack(ct);
+        ctx.csum_partial = csum_partial;
         crate::netfilter::nf_dispatch(&mut ctx)
     };
     // IPsec output: a packet an outbound policy covers leaves transformed.

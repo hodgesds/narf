@@ -1941,10 +1941,14 @@ includes a wrong checksum unless `nf_conntrack_checksum` is 0. A checksum summed
 up here is not summed up again. Address translation leaves packets without a flow
 alone, and translates back only answers in the flow. The mapping is the flow's
 reply tuple, so a port or ICMP identifier is taken as long as the flow lasts and
-towards its peer alone (`get_unique_tuple`). A UDP flow is a stream, with the
-longer timeout and assured, once it goes on two seconds after it began and an
-answer was seen. A protocol without a tracker of its own, SCTP and GRE included,
-has the generic timeout. Expired entries are not found,
+towards its peer alone (`get_unique_tuple`). An ICMP error about a translated flow
+is translated with the packet it quotes, and a redirect is dropped
+(`nf_nat_icmp_reply_translation`). Where a masquerade rule exists, a flow that
+none translates keeps its address but not its port if the answers could be taken
+for those of another flow (`nf_nat_alloc_null_binding`). A UDP flow is a stream,
+with the longer timeout and assured, once it goes on two seconds after it began
+and an answer was seen. A protocol without a tracker of its own, SCTP and GRE
+included, has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
 namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
 `nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for

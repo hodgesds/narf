@@ -22,9 +22,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::conntrack::{self, Conntrack, CtState};
 use super::{
-    HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST, IPV4_OFF_SRC, L4_OFF_DPORT,
-    L4_OFF_SPORT,
+    ipv4_datagram, HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_MIN_HDR_LEN, IPV4_OFF_DST,
+    IPV4_OFF_PROTO, IPV4_OFF_SRC, L4_OFF_DPORT, L4_OFF_SPORT,
 };
+use crate::pkt_icmp_extra::ICMP_REDIRECT;
 
 /// `NF_NAT_MAX_ATTEMPTS`: how many ports in a row are tried before the search
 /// begins somewhere else, for half as many.
@@ -211,8 +212,10 @@ fn put_l4_csum(l4: &mut [u8], csum_off: usize, proto: u8, value: u16) {
     l4[csum_off..csum_off + 2].copy_from_slice(&value.to_be_bytes());
 }
 
-/// Update IP src/dst + L4 checksums after rewriting `src_ip`.
-fn rewrite_src_ip(packet: &mut [u8], new_src: [u8; 4]) {
+/// Update IP src/dst + L4 checksums after rewriting `src_ip`. With `partial`
+/// ([`PktCtx::csum_partial`]) the L4 one is the sum of the pseudo-header, which is
+/// not inverted (`inet_proto_csum_replace4`).
+fn rewrite_src_ip(packet: &mut [u8], new_src: [u8; 4], partial: bool) {
     let old = [
         packet[IPV4_OFF_SRC],
         packet[IPV4_OFF_SRC + 1],
@@ -252,8 +255,9 @@ fn rewrite_src_ip(packet: &mut [u8], new_src: [u8; 4]) {
         let cur = u16::from_be_bytes([l4[csum_off], l4[csum_off + 1]]);
         // UDP csum=0 means "no checksum" — leave it.
         if cur != 0 || proto == 6 {
+            let flip = if partial { 0xFFFF } else { 0 };
             let mut new_l4 = csum_incremental(
-                cur,
+                cur ^ flip,
                 u16::from_be_bytes([old[0], old[1]]),
                 u16::from_be_bytes([new_src[0], new_src[1]]),
             );
@@ -262,7 +266,7 @@ fn rewrite_src_ip(packet: &mut [u8], new_src: [u8; 4]) {
                 u16::from_be_bytes([old[2], old[3]]),
                 u16::from_be_bytes([new_src[2], new_src[3]]),
             );
-            put_l4_csum(l4, csum_off, proto, new_l4);
+            put_l4_csum(l4, csum_off, proto, new_l4 ^ flip);
         }
     }
 }
@@ -318,8 +322,9 @@ fn rewrite_dst_ip(packet: &mut [u8], new_dst: [u8; 4]) {
     }
 }
 
-/// Update L4 src port + L4 checksum after rewriting `src_port`.
-fn rewrite_src_port(packet: &mut [u8], new_port: u16) {
+/// Update L4 src port + L4 checksum after rewriting `src_port`. With `partial`
+/// the device sums up the port (`inet_proto_csum_replace2`).
+fn rewrite_src_port(packet: &mut [u8], new_port: u16, partial: bool) {
     let proto = packet[9];
     let Some(l4_off) = l4_rewrite_offset(packet) else {
         return;
@@ -335,7 +340,7 @@ fn rewrite_src_port(packet: &mut [u8], new_port: u16) {
         L4Proto::Udp => (6, l4.len() >= 8),
         _ => (0, false),
     };
-    if applies {
+    if applies && !partial {
         let cur = u16::from_be_bytes([l4[csum_off], l4[csum_off + 1]]);
         if cur != 0 || proto == 6 {
             let new_l4 = csum_incremental(cur, old, new_port);
@@ -384,6 +389,45 @@ fn rewrite_icmp_id(packet: &mut [u8], new_id: u16) {
     let sum = csum_incremental(sum, old_id, new_id);
     icmp[2..4].copy_from_slice(&sum.to_be_bytes());
     icmp[4..6].copy_from_slice(&new_id.to_be_bytes());
+}
+
+/// `nf_nat_icmp_reply_translation`: the ICMP error `packet` quotes a packet of a
+/// translated flow as it was on the side of the translation that the error comes
+/// from. On the other side its source, or if `destination` its destination, is
+/// `ip` with `number`, a port or ICMP identifier. `false` for a packet that may
+/// not pass: a wrong checksum would be a right one afterwards, and a redirect
+/// makes no sense on the other side.
+fn rewrite_quoted(packet: &mut [u8], destination: bool, ip: [u8; 4], number: u16) -> bool {
+    let end = ipv4_datagram(packet).len();
+    let Some(l4_off) = l4_rewrite_offset(packet) else {
+        return false;
+    };
+    // Tracking found the flow by it, so there is a whole header.
+    let Some(icmp) = packet
+        .get_mut(l4_off..end)
+        .filter(|icmp| icmp.len() >= 8 + IPV4_MIN_HDR_LEN)
+    else {
+        return false;
+    };
+    if crate::pkt::ip_checksum(icmp) != 0 || icmp[0] == ICMP_REDIRECT {
+        return false;
+    }
+    let quoted = &mut icmp[8..];
+    if destination {
+        rewrite_dst_ip(quoted, ip);
+    } else {
+        rewrite_src_ip(quoted, ip, false);
+    }
+    match L4Proto::from_u8(quoted[IPV4_OFF_PROTO]) {
+        L4Proto::Tcp | L4Proto::Udp if destination => rewrite_dst_port(quoted, number),
+        L4Proto::Tcp | L4Proto::Udp => rewrite_src_port(quoted, number, false),
+        L4Proto::Icmp => rewrite_icmp_id(quoted, number),
+        L4Proto::Other(_) => {}
+    }
+    icmp[2..4].fill(0);
+    let sum = crate::pkt::ip_checksum(icmp);
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    true
 }
 
 // ── Hooks ───────────────────────────────────────────────────────────
@@ -446,8 +490,13 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         let table = namespace
             .as_ref()
             .map_or(conntrack::ct(), |ns| &ns.conntrack);
-        if let Some(rule) = nat.lookup_rule(ctx.iface_out, original.src_ip) {
-            let Some(reply) = unique_reply(table, &original, rule.iface_ip) else {
+        // Without a rule the flow keeps its address, but its answers must not be
+        // taken for those of a translated one (`nf_nat_alloc_null_binding`).
+        let source = nat
+            .lookup_rule(ctx.iface_out, original.src_ip)
+            .map_or(original.src_ip, |rule| rule.iface_ip);
+        if nat.has_rules() {
+            let Some(reply) = unique_reply(table, &original, source) else {
                 return Verdict::Drop; // port pressure
             };
             ct.set_reply(reply);
@@ -459,15 +508,20 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         return Verdict::Accept;
     }
     let related = ct.state() == CtState::Related;
+    let partial = ctx.csum_partial;
     let packet = ctx.packet_mut();
-    rewrite_src_ip(packet, reply.dst_ip);
-    // An ICMP error about the flow has no port or identifier of its own.
-    if !related {
-        match L4Proto::from_u8(original.proto) {
-            L4Proto::Tcp | L4Proto::Udp => rewrite_src_port(packet, reply.dst_port),
-            L4Proto::Icmp => rewrite_icmp_id(packet, reply.dst_port),
-            L4Proto::Other(_) => {}
+    if related {
+        if !rewrite_quoted(packet, true, reply.dst_ip, reply.dst_port) {
+            return Verdict::Drop;
         }
+        rewrite_src_ip(packet, reply.dst_ip, false);
+        return Verdict::Accept;
+    }
+    rewrite_src_ip(packet, reply.dst_ip, partial);
+    match L4Proto::from_u8(original.proto) {
+        L4Proto::Tcp | L4Proto::Udp => rewrite_src_port(packet, reply.dst_port, partial),
+        L4Proto::Icmp => rewrite_icmp_id(packet, reply.dst_port),
+        L4Proto::Other(_) => {}
     }
     Verdict::Accept
 }
@@ -478,16 +532,20 @@ pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
     let Some(ct) = ctx.ct.as_ref().filter(|ct| ct.is_reply()) else {
         return Verdict::Accept;
     };
-    // An error about the flow is not the flow's own packet.
-    if ct.state() == CtState::Related {
-        return Verdict::Accept;
-    }
+    let related = ct.state() == CtState::Related;
     let (original, reply) = ct.tuples();
     let answer = original.invert();
     if reply == answer {
         return Verdict::Accept;
     }
     let packet = ctx.packet_mut();
+    if related {
+        if !rewrite_quoted(packet, false, answer.dst_ip, answer.dst_port) {
+            return Verdict::Drop;
+        }
+        rewrite_dst_ip(packet, answer.dst_ip);
+        return Verdict::Accept;
+    }
     rewrite_dst_ip(packet, answer.dst_ip);
     match L4Proto::from_u8(original.proto) {
         L4Proto::Tcp | L4Proto::Udp => rewrite_dst_port(packet, answer.dst_port),

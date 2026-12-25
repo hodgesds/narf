@@ -730,3 +730,67 @@ fn masquerade_port_ends_with_its_flow() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netfilter/nat", masquerade_port_ends_with_its_flow);
+
+/// `nf_nat_icmp_reply_translation`: an ICMP error about a masqueraded flow goes
+/// to the host that sent the packet it quotes, and quotes it as it was sent.
+fn masquerade_translates_icmp_errors() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    let ns = Ns::new(0x7566_780A);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    let sent = udp((REMOTE, 5000), (SERVER, 53), b"?", true);
+    let Some(left) = masqueraded(&ns, sent.clone()) else {
+        return TestResult::Fail("the query did not get through");
+    };
+    let arrives = |packet: &mut Vec<u8>| {
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "wan", "", packet).with_net_ns(ns.0);
+        super::nf_dispatch(&mut ctx)
+    };
+    // Destination unreachable, says a router on the way.
+    let mut error = icmp([198, 51, 100, 254], PUBLIC, 3, 0, &left);
+    kt_assert_eq!(arrives(&mut error), Verdict::Accept);
+    kt_assert_eq!(&error[16..20], &REMOTE[..]);
+    kt_assert_eq!(&error[28..], &sent[..]);
+    kt_assert_eq!(crate::pkt::ip_checksum(&error[20..]), 0);
+    // A redirect makes no sense on the other side.
+    let mut redirect = icmp([198, 51, 100, 254], PUBLIC, 5, 0, &left);
+    kt_assert_eq!(arrives(&mut redirect), Verdict::Drop);
+
+    // The inner host's own error about the answer leaves as the router's.
+    let answer = udp((SERVER, 53), (PUBLIC, 5000), b"!", true);
+    let mut inside = answer.clone();
+    kt_assert_eq!(arrives(&mut inside), Verdict::Accept);
+    let Some(error) = masqueraded(&ns, icmp(REMOTE, SERVER, 3, 0, &inside)) else {
+        return TestResult::Fail("the inner host's error did not get through");
+    };
+    kt_assert_eq!(&error[12..16], &PUBLIC[..]);
+    kt_assert_eq!(&error[28..], &answer[..]);
+    kt_assert_eq!(crate::pkt::ip_checksum(&error[20..]), 0);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/nat", masquerade_translates_icmp_errors);
+
+/// `nf_nat_alloc_null_binding`: a connection of this host from the port of a
+/// masqueraded one to the same peer gets another port. A checksum that the
+/// device will finish stays the sum of the pseudo-header.
+fn own_connection_makes_way_for_a_masqueraded_one() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    let ns = Ns::new(0x7566_780B);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    kt_assert!(masqueraded(&ns, tcp((REMOTE, 5000), (SERVER, 80), SYN)).is_some());
+    let mut own = tcp((PUBLIC, 5000), (SERVER, 80), SYN);
+    let seed = crate::pkt_tcp::ipv4_tcp_pseudo_seed(PUBLIC, SERVER, 20).to_be_bytes();
+    own[36..38].copy_from_slice(&seed);
+    let verdict = crate::tcp_stack::nf_tx_filter_csum_in(ns.0, "wan", &mut own, true);
+    kt_assert_eq!(verdict, Verdict::Accept);
+    kt_assert_eq!(&own[12..16], &PUBLIC[..]);
+    kt_assert!(own[20..22] != 5000u16.to_be_bytes());
+    kt_assert_eq!(&own[36..38], &seed[..]);
+    kt_assert_eq!(ns.flows(), 2);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/nat",
+    own_connection_makes_way_for_a_masqueraded_one
+);

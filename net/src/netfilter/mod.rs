@@ -229,6 +229,9 @@ pub struct PktCtx<'a> {
     pub mark: u32,
     /// `CHECKSUM_UNNECESSARY`: the transport checksum is known to be right.
     pub csum_unnecessary: bool,
+    /// `CHECKSUM_PARTIAL`: the device will finish the transport checksum, whose
+    /// field has the sum of the pseudo-header alone.
+    pub csum_partial: bool,
     /// `IPCB(skb)->frag_max_size`: the packet was reassembled on its way, and
     /// this was the length of its largest fragment. 0 for any other.
     pub frag_max_size: usize,
@@ -255,6 +258,7 @@ impl<'a> PktCtx<'a> {
             ct: None,
             mark: 0,
             csum_unnecessary: false,
+            csum_partial: false,
             frag_max_size: 0,
         }
     }
@@ -281,6 +285,7 @@ impl<'a> PktCtx<'a> {
             ct: None,
             mark: 0,
             csum_unnecessary: false,
+            csum_partial: false,
             frag_max_size: 0,
         }
     }
