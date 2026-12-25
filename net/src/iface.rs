@@ -34,6 +34,7 @@ pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
+pub(crate) use names::check_room;
 pub use names::{dev_valid_name, ifname_attr, keep_name, KeptName, IFNAMSIZ};
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
@@ -1128,17 +1129,16 @@ pub fn register_static(pattern: &str, mac: [u8; 6], send: SendFn) -> &'static st
 /// and before procfs is up. Registration is then simply skipped; the
 /// per-interface values still live in `narf_lib::sysctl` and the datapath
 /// still honours them, so only the /proc files are missing.
-/// There is no companion unregister hook because NARF has no interface
-/// removal path — `register` replaces a same-named entry in place, and
-/// re-registering refreshes rather than duplicates.
+/// Re-registering a name refreshes its keys rather than duplicating them, and
+/// they go with the device (`devinet_sysctl_unregister`).
 static DEV_CONF_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// `fn(iface_name)` — publish an interface's conf keys.
-pub type DevConfFn = fn(&str);
+/// `fn(iface_name, present)` — publish an interface's conf keys, or remove them.
+pub type DevConfFn = fn(&str, bool);
 
 /// Install the procfs registration hook. Idempotent.
-pub fn install_dev_conf_hook(register: DevConfFn) {
-    DEV_CONF_HOOK.store(register as usize, Ordering::Release);
+pub fn install_dev_conf_hook(hook: DevConfFn) {
+    DEV_CONF_HOOK.store(hook as usize, Ordering::Release);
 }
 
 /// `fn(name)`: whether device `name` belongs to a registered wiphy.
@@ -1191,17 +1191,31 @@ pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     f(event);
 }
 
-fn dev_conf_register(iface_name: &str) {
+/// `inetdev_init` in a new namespace: the device's conf values are those that
+/// `conf.default` gives, whatever they were before.
+fn reset_dev_conf(iface_name: &str) {
+    dev_conf_event(iface_name, false);
+    dev_conf_event(iface_name, true);
+}
+
+/// Seed interface `iface_name`'s conf values and publish their keys, or forget
+/// both.
+fn dev_conf_event(iface_name: &str, present: bool) {
     let v = DEV_CONF_HOOK.load(Ordering::Acquire);
     if v == 0 {
         // No procfs yet — still seed the value so the datapath has one.
-        narf_lib::sysctl::ipv4::init_device_conf(iface_name);
+        if present {
+            narf_lib::sysctl::ipv4::init_device_conf(iface_name);
+        } else {
+            narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
+            narf_lib::sysctl::ipv6::forget_device_conf(iface_name);
+        }
         return;
     }
     // SAFETY: v was stored by install_dev_conf_hooks as a DevConfFn
     // fn-pointer; non-zero confirms it.
     let f: DevConfFn = unsafe { core::mem::transmute(v) };
-    f(iface_name);
+    f(iface_name, present);
 }
 
 static OWNERSHIP_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -1422,7 +1436,10 @@ pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
 /// entry of its earlier registration.
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
     names::check_new(name)?;
-    let claim = Claim::User { kept: false };
+    let claim = Claim::User {
+        net_ns_id: 0,
+        kept: false,
+    };
     register_inner(name, mac, send, None, None, ifindex, claim).map_err(|(_, e)| e)
 }
 
@@ -1480,7 +1497,8 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
 
 /// [`register_with_context`] for a device that user space asked the driver for
 /// under the name `name` (`cfg80211_register_netdevice`). The rules and the
-/// errors are those of [`try_register`]. The caller keeps the name with
+/// errors are those of [`try_register`], and like there the device is one of the
+/// initial namespace, where all radios are. The caller keeps the name with
 /// [`keep_name`] while the driver prepares the device.
 #[inline(never)]
 pub fn register_requested(
@@ -1497,14 +1515,19 @@ pub fn register_requested(
         Some((cookie, send)),
         None,
         0,
-        Claim::User { kept: true },
+        Claim::User {
+            net_ns_id: 0,
+            kept: true,
+        },
     )
     .map_err(|(_, e)| e)
 }
 
 /// [`register_with_context`] with [`try_register`]'s requested ifindex and
-/// result (the rtnl link kinds' `register_netdevice`).
+/// result (the rtnl link kinds' `register_netdevice`). The device is one of the
+/// network namespace `net_ns_id` from the start (`dev_net_set`).
 pub fn try_register_with_context(
+    net_ns_id: u64,
     name: &str,
     mac: [u8; 6],
     cookie: u64,
@@ -1519,7 +1542,10 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
-        Claim::User { kept: false },
+        Claim::User {
+            net_ns_id,
+            kept: false,
+        },
     )
     .map_err(|(_, e)| e)
 }
@@ -1552,17 +1578,18 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
-/// Who registers a device, which decides about its name.
+/// Who registers a device, which decides about its name and its network
+/// namespace.
 #[derive(Clone, Copy, Debug)]
 enum Claim {
     /// A driver, for its hardware. It takes over the entry of its earlier
     /// registration, and never one that user space asked for: where user space
     /// has the name, the device gets the next free one.
     Driver,
-    /// User space asked for a new device, and no other one has the name. With
-    /// `kept`, a driver makes the device, and its name may be in
+    /// User space asked for a new device in `net_ns_id`, and no other one has the
+    /// name. With `kept`, a driver makes the device, and its name may be in
     /// [`crate::registry`] and with [`keep_name`] already.
-    User { kept: bool },
+    User { net_ns_id: u64, kept: bool },
 }
 
 /// `register_netdevice`. `Err` carries the name with the errno of a
@@ -1589,8 +1616,10 @@ fn register_inner(
     let v = g.get_or_insert_with(Vec::new);
     let mut name = alloc_name(v, &RESERVED.lock(), name, Some(mac));
     match claim {
-        Claim::User { kept } => {
-            if let Err(e) = names::check_free(v, &typed, &name, kept) {
+        Claim::User { net_ns_id, kept } => {
+            if let Err(e) = names::room_in(v, net_ns_id)
+                .and_then(|()| names::check_free(v, &typed, &name, kept))
+            {
                 return Err((name, e));
             }
         }
@@ -1653,7 +1682,10 @@ fn register_inner(
         None => ([0; 4], [0; 4], name == "lo"),
     };
     let mtu = old.as_ref().map_or(1500, |old| old.mtu);
-    let net_ns_id = old.as_ref().map_or(0, |old| old.net_ns_id);
+    let net_ns_id = match claim {
+        Claim::User { net_ns_id, .. } => net_ns_id,
+        Claim::Driver => old.as_ref().map_or(0, |old| old.net_ns_id),
+    };
     let name_assign_type = old.as_ref().map_or_else(
         || {
             if name == "lo" {
@@ -1704,7 +1736,13 @@ fn register_inner(
         .as_ref()
         .map_or_else(Vec::new, |old| old.hw_addrs.clone());
     v.retain(|i| i.name != name);
-    v.push(NetIfaceEntry {
+    // The initial namespace's devices come first, so that its packets find
+    // theirs without a look at those of the others.
+    let at = match net_ns_id {
+        0 => v.partition_point(|i| i.net_ns_id == 0),
+        _ => v.len(),
+    };
+    let entry = NetIfaceEntry {
         name: name.clone(),
         mac,
         link_layer: old
@@ -1800,11 +1838,12 @@ fn register_inner(
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
         sw_netstats: false,
         requested: matches!(claim, Claim::User { .. }),
-    });
+    };
+    v.insert(at, entry);
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
     let registered = if old.is_none() {
-        v.last().map(snapshot)
+        v.get(at).map(snapshot)
     } else {
         None
     };
@@ -1823,8 +1862,12 @@ fn register_inner(
     // forwarding value from `conf.default`. Done with IFACES released: the
     // hook reaches into the procfs registry, which must not be entered under
     // this lock.
-    dev_conf_register(&name);
+    dev_conf_event(&name, true);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
+    // Sysfs makes the queues of the initial namespace's devices.
+    if net_ns_id != 0 {
+        crate::rps::register_queues(net_ns_id, ifindex, &name);
+    }
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;
         let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
@@ -1857,6 +1900,15 @@ pub(crate) fn forget_configuration(name: &str) {
     crate::ipv6_stack::remove_interface(name);
     // `inetdev_destroy`: the `conf` values go with the device.
     narf_lib::sysctl::ipv4::forget_device_conf(name);
+}
+
+/// What is kept under the name of a device that is gone for good: its conf keys
+/// and values, and the kernel's administrative handle. Not part of
+/// [`unregister`], as [`forget_configuration`].
+#[inline(never)]
+fn forget_device(name: &str) {
+    dev_conf_event(name, false);
+    crate::stack::forget_kernel_admin(name);
 }
 
 /// Take the device `name` off the interface list (`unlist_netdevice`) and end
@@ -1930,6 +1982,7 @@ pub fn unregister(name: &str) -> bool {
     forget_queues(old.ifindex);
     crate::macsec::netdev_unregister(&old);
     forget_configuration(name);
+    forget_device(name);
     crate::arp_cache::remove_interface(name);
     crate::tcp_stack::neigh_del_timers_on(name);
     net_sysfs_notify(NetSysfsEvent::Removed(name));
@@ -2060,7 +2113,7 @@ pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
     snapshot_all_in(0)
 }
 
-/// Every interface of every network namespace, in registration order
+/// Every interface of every network namespace, those of the initial one first
 /// (`for_each_net` + `for_each_netdev`, for the netdev notifier replay).
 pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
     IFACES
@@ -2068,6 +2121,33 @@ pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
         .as_ref()
         .map(|v| v.iter().map(snapshot).collect())
         .unwrap_or_default()
+}
+
+/// The network namespace of device `name`; not of a namespace's own `lo`.
+pub fn net_ns_of(name: &str) -> Option<u64> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    let dev = entries.iter().find(|entry| entry.name == name)?;
+    Some(dev.net_ns_id)
+}
+
+/// The names of the devices of namespace `net_ns_id`, without its own `lo`.
+pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    entries
+        .iter()
+        .filter(|entry| entry.net_ns_id == net_ns_id)
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// How many IPv4 addresses namespace `net_ns_id`'s own `lo` has.
+pub(crate) fn loopback_addrs_in(net_ns_id: u64) -> usize {
+    NAMESPACE_LOOPBACKS
+        .lock()
+        .get(&net_ns_id)
+        .map_or(0, |lo| lo.ipv4.len())
 }
 
 pub fn snapshot_all_in(net_ns_id: u64) -> Vec<NetIfaceSnapshot> {
@@ -2569,6 +2649,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if crate::bonding::netns_immutable(name) {
         return Err(EINVAL);
     }
+    check_room(net_ns_id)?;
     // "If device is running close it first."
     if dev.link_up {
         let _ = admin::apply_name(name, admin::Change::Link(false));
@@ -2587,12 +2668,23 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if !move_net_ns(name, net_ns_id) {
         return Err(19);
     }
+    // KOBJ_REMOVE in the old namespace and KOBJ_ADD in the new one: sysfs has the
+    // devices of the initial namespace.
+    net_sysfs_notify(NetSysfsEvent::Updated(name));
+    // `inetdev_destroy`, then `inetdev_init` in the new namespace.
+    reset_dev_conf(name);
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
         crate::netdev_adj::sysfs_resync(&moved);
     }
     Ok(())
+}
+
+/// The initial namespace's devices before the others, as [`register_inner`]
+/// keeps them, after a device changed its namespace.
+fn initial_first(ifaces: &mut [NetIfaceEntry]) {
+    ifaces.sort_by_key(|entry| entry.net_ns_id != 0);
 }
 
 /// The namespace switch of [`dev_change_net_namespace`] (and of a released
@@ -2621,6 +2713,9 @@ fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
         }
     }
     let moved = snapshot(entry);
+    if let Some(ifaces) = g.as_mut() {
+        initial_first(ifaces);
+    }
     drop(g);
     crate::route::move_iface_routes(name, net_ns_id);
     // `dev_change_net_namespace` unregisters the device from its old
@@ -2654,7 +2749,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         let Some(entries) = interfaces.as_mut() else {
             return;
         };
-        entries
+        let moved = entries
             .iter_mut()
             .filter(|entry| entry.net_ns_id == net_ns_id)
             .map(|entry| {
@@ -2670,7 +2765,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
                 }
                 (snapshot(entry), native)
             })
-            .collect()
+            .collect();
+        initial_first(entries);
+        moved
     };
     for (entry, _) in &moved {
         crate::arp_cache::remove_interface(&entry.name);
@@ -2679,8 +2776,9 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::route::move_iface_routes(&entry.name, 0);
     }
     drop(_capture);
-    for (_, retirement) in moved {
+    for (entry, retirement) in moved {
         retirement.notify();
+        net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
     }
 }
 

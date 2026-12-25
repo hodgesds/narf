@@ -1794,7 +1794,9 @@ proofs before fixed typed event delivery or either Ethernet endpoint.
 Known-peer management copies retain that peer's post-event denial/native
 fence: genuine loss management can deliver immediately, while delete/re-add
 or later authorization cannot rebind an old copy. Management remains
-independent of DATA authorization.
+independent of DATA authorization. A pass that has 64 received frames delivers
+them before it reads further events, and what a target event brings beyond 512
+frames is dropped; neither ends the BSS.
 
 Actual HTT and by-reference WMI management terminals alone release packet
 IDs and supply ACK status; CE credits and ECHO do neither. Multicast success

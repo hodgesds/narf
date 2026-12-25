@@ -6433,6 +6433,44 @@ fn cross_dir_rename(
     }
 }
 
+/// `may_linkat`: whether `task` may give `file` another name. The error is a
+/// positive errno.
+///
+/// "Inode writeback is not safe when the uid or gid are invalid." And with
+/// `fs.protected_hardlinks`, a file of another owner has to pass
+/// `safe_hardlink_source`: an ordinary file, neither set-user-ID nor an
+/// executable set-group-ID one, that the caller may read and write.
+#[inline(never)]
+fn may_linkat(task: u64, file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    let (uid, gid) = file.owners();
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return Err(EOVERFLOW);
+    }
+    if !narf_filesystem::procfs::sys_fs::protected_hardlinks()
+        || inode_owner_or_capable(task, uid, gid)
+    {
+        return Ok(());
+    }
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o0010;
+    let mode = file.stat().mode;
+    let read_write = narf_filesystem::AccessRequest {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let safe = mode.file_type == narf_filesystem::FileType::File
+        && mode.perms & S_ISUID == 0
+        && mode.perms & (S_ISGID | S_IXGRP) != S_ISGID | S_IXGRP
+        && node_permission(task, Some(file), mode.perms, uid, gid, false, read_write).is_ok();
+    if safe {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 // ── link / linkat — hard links ─────────────────────────────────────
 //
 // Cross-parent links are routed through `DirOps::link_to` when both
@@ -6510,13 +6548,11 @@ fn link_impl(
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
-    // `may_linkat`: "Inode writeback is not safe when the uid or gid are
-    // invalid."
-    if resolve_file_absolute_ext(&old_path, false)
-        .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
-    {
-        ctx.set_return(errno_ret(EOVERFLOW));
-        return;
+    if let Some(file) = resolve_file_absolute_ext(&old_path, false) {
+        if let Err(errno) = may_linkat(task, &*file) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     // `/` is in no directory, and is refused as one.
     let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
@@ -6775,9 +6811,8 @@ fn link_fd_node_impl(
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
-    // `may_linkat`.
-    if narf_filesystem::has_unmapped_id(node.owners()) {
-        return -EOVERFLOW;
+    if let Err(errno) = may_linkat(task, &*node) {
+        return -errno;
     }
     // `security_path_link`, before `vfs_link`.
     if let Err(errno) = landlock_link_fd(task, &description, &*node, new_path, &*dir) {

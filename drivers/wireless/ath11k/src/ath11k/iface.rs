@@ -4920,8 +4920,10 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     // `ath11k_pcic_ext_grp_napi_poll` and the CE tasklets run on the CPU that
     // took the interrupt: the service loop follows the vector. Without one
     // (AHB lines, no MSI) it runs on any CPU.
+    // Built in the heap: by value they would be on this frame, which is on the
+    // kernel's deepest call path.
     let d = dev.clone();
-    let service = Box::pin(async move { d.run().await });
+    let service = super::future_heap::build(move || d.run());
     match transport.vector {
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
@@ -4930,8 +4932,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
             narf_scheduler::spawn(service);
         }
     }
-    let d = dev.clone();
-    narf_scheduler::spawn(async move { d.tx_pump(tx_cons).await });
+    narf_scheduler::spawn(super::future_heap::build(move || dev.tx_pump(tx_cons)));
     Ok(())
 }
 

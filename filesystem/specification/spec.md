@@ -1278,7 +1278,10 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
+                                 // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
+fn uid(&self) -> Option<u32>;    // current_uid(): whose limits apply
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
 fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
@@ -4556,6 +4559,10 @@ it.
 An event takes its variables from the lines of the device's `uevent` attribute.
 `uevent::uevent_value(text)` makes a string that a device, its firmware or user
 space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+`uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
+the network namespace of its socket: `Initial` all of them; `Untagged`, for another
+namespace that the initial user namespace owns, all but those of the classes `net`
+and `ieee80211`; `Nothing` for the rest.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4832,7 +4839,10 @@ firmware backend. Directory enumeration, create, unlink, `uid=`/`gid=`,
 `QueryVariableInfo`-backed `statfs`, stable inode identities, GUID
 case-insensitive lookup, and Linux's default-immutable protection for unknown
 variables are supported. `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` expose and change
-`FS_IMMUTABLE_FL`.
+`FS_IMMUTABLE_FL` through `inode_flags`/`set_inode_flags`, so the VFS asks for
+the owner and `CAP_LINUX_IMMUTABLE`; any other flag is `EOPNOTSUPP`. As a read
+calls the firmware, each user but root gets 100 reads a second, by the real uid
+of whoever opened the file, and waits for more (`efivarfs_file_read`).
 
 An efivarfs mount is rejected when EFI Runtime Services and their persistent
 memory mappings were not installed by the boot path. NARF never substitutes a
@@ -5044,6 +5054,20 @@ are rejected at mount with `FsError::Unsupported` until bounded no_std
 decoders are available. The complete compatibility matrix and fixture
 coverage are recorded in
 `drivers/fs/squashfs/SQUASHFS_LINUX_COMPAT_AUDIT.md`.
+
+### 3.12a Network sysctls
+
+`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
+device's, and those that the socket layer registers for itself
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+namespace's; the others hold for the machine, where Linux has them once for each
+network namespace. The initial namespace may write everything, another one the keys
+of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+device that is gone is `ENOENT`; reads are not restricted. `conf` has the
+directories of the devices of the reader's namespace, `all`, `default` and `lo`
+only: `install_device_net(fn(&str) -> Option<u64>)` tells where a device is. A
+device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+namespace only (`ProcFile::net_ns_id`).
 
 ### 3.13 Pid sysctls
 
