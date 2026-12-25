@@ -32,7 +32,8 @@ fn queued_on(cpu: usize, id: TaskId) -> bool {
 
 /// `kthreads=` decides for every spec that names no CPU and for no other.
 fn smoke_default_spec_follows_kthreads() -> TestResult {
-    let cap: Cap<CpuBudget, Spend> = Cap::bootstrap_with(&crate::creator::creator());
+    let cap: Cap<CpuBudget, Spend> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let defaults = || {
         [
             TaskSpec::unthrottled(),
@@ -272,7 +273,8 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
     let there = CpuId(cpu as u32);
     crate::__reset_queues_for_test();
     __test_reset_online_mask();
-    let cap: Cap<CpuLifecycle, Invoke> = Cap::bootstrap_with(&crate::creator::creator());
+    let cap: Cap<CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     RAN.store(false, Ordering::Release);
 
     let up = cpu_bring_up(there, &cap);
