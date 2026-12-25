@@ -1526,7 +1526,7 @@ fn smoke_v6_path_mtu_only_for_own_traffic() -> TestResult {
             return Err("the path MTU of our own traffic was not taken");
         }
         // `rt6_nh_dump_exceptions`: it is a route of its own.
-        let own_route = route::exceptions_in(0).into_iter().any(|(route, mtu)| {
+        let own_route = route::exceptions_in(0).into_iter().any(|(_, route, mtu)| {
             (route.prefix, route.prefix_len, route.gateway) == (dst, 128, Some(router))
                 && (mtu, route.iface.as_str()) == (Some(1400), iface)
                 && route.valid_deadline_ns > monotonic_ns()

@@ -18,12 +18,15 @@ use narf_lib::errno::{EEXIST, ENOENT, EPERM};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
+use crate::fib_rules::{RuleFlow, THIS_HOST};
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::prefix_trie::At;
+use crate::route::{RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RouteKey<'a> {
+    pub(crate) table: u32,
     pub(crate) prefix: [u8; 16],
     pub(crate) prefix_len: u8,
     /// `None` is any.
@@ -60,7 +63,8 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
         ..held.partition_point(|r| r.route.metric <= metric)
 }
 
-/// `fib6_add_rt2node`: add `route` as an RTM_NEWROUTE with `nlflags` asks.
+/// `fib6_add_rt2node`: add `route` to `table` as an RTM_NEWROUTE with `nlflags`
+/// asks.
 ///
 /// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
 /// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
@@ -71,12 +75,14 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 /// away (`EPERM`).
 pub(crate) fn insert_in(
     net_ns_id: u64,
+    table: u32,
     route: Route,
     nlflags: u16,
     any_iface: bool,
 ) -> Result<(), i32> {
     let routes = ROUTES.of_mut(net_ns_id);
-    let mut g = routes.lock();
+    let mut tables = routes.lock();
+    let g = tables.new_table(table);
     let entry = NamespacedRoute::new(net_ns_id, route, false);
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
@@ -86,8 +92,8 @@ pub(crate) fn insert_in(
             return Err(EEXIST as i32);
         }
         if replace {
-            replace_at(&mut g, node, equals, entry, any_iface)?;
-            drop(g);
+            replace_at(g, node, equals, entry, any_iface)?;
+            drop(tables);
             forget_orphaned_redirects();
             return Ok(());
         }
@@ -102,7 +108,7 @@ pub(crate) fn insert_in(
     if replace && nlflags & NLM_F_CREATE == 0 {
         return Err(ENOENT as i32);
     }
-    insert_sorted(&mut g, entry);
+    insert_sorted(g, entry);
     Ok(())
 }
 
@@ -141,7 +147,10 @@ fn replace_at(
 /// all. Returns whether there was one.
 pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -> bool {
     let routes = ROUTES.of(net_ns_id);
-    let mut g = routes.lock();
+    let mut tables = routes.lock();
+    let Some(g) = tables.table_mut(which.table) else {
+        return false;
+    };
     let Some(node) = g.find(key(&which.prefix), which.prefix_len) else {
         return false;
     };
@@ -157,7 +166,7 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
             i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
-    drop(g);
+    drop(tables);
     forget_orphaned_redirects();
     true
 }
@@ -165,21 +174,42 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
 /// The device of the first route that `which` names.
 pub(crate) fn device_of_in(net_ns_id: u64, which: &RouteKey<'_>) -> Option<String> {
     let routes = ROUTES.of(net_ns_id);
-    let g = routes.lock();
+    let tables = routes.lock();
+    let g = tables.table(which.table)?;
     let held = g.items(g.find(key(&which.prefix), which.prefix_len)?);
     Some(held[which.first(held)?].route.iface.clone())
 }
 
-/// `ip6_route_check_nh`: the device of the route to `gateway`, out of `oif` if
-/// that is given; `None` when there is none, or it leads through a gateway too.
+/// `ip6_route_check_nh` for a route of `table`: the device of the route to
+/// `gateway`, out of `oif` if that is given; `None` when there is none, or it
+/// leads through a gateway too. Another table than main is asked first, and
+/// then those that the rules name (`ip6_nh_lookup_table`).
 pub(crate) fn gateway_device_in(
     net_ns_id: u64,
+    table: u32,
     gateway: &[u8; 16],
     oif: Option<&str>,
 ) -> Option<String> {
-    let now = monotonic_ns();
     let routes = ROUTES.of(net_ns_id);
-    let g = routes.lock();
+    let tables = routes.lock();
+    if table != TABLE_MAIN {
+        let found = tables.table(table).and_then(|g| on_link(g, gateway, oif));
+        if let Some(Some(dev)) = found {
+            return Some(dev);
+        }
+    }
+    let flow = Flow6::default();
+    let found = tables.rules.lookup(
+        || flow.for_rules(gateway, oif),
+        |id, _| on_link(tables.table(id)?, gateway, oif).map(Ok),
+    );
+    found?.ok()?
+}
+
+/// The device of the route to `gateway` in one table, `Some(None)` if it leads
+/// through a gateway.
+fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<String>> {
+    let now = monotonic_ns();
     let mut up = g.longest(key(gateway));
     while let Some(node) = up {
         let found = g.items(node).iter().map(|r| &r.route).find(|r| {
@@ -187,7 +217,7 @@ pub(crate) fn gateway_device_in(
                 && oif.is_none_or(|oif| r.iface == oif)
         });
         if let Some(r) = found {
-            return r.gateway.is_none().then(|| r.iface.clone());
+            return Some(r.gateway.is_none().then(|| r.iface.clone()));
         }
         up = g.shorter(node);
     }
@@ -199,8 +229,9 @@ pub(crate) fn gateway_device_in(
 /// (`cleanup_prefix_route`).
 pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Option<u64>) {
     let routes = ROUTES.of(net_ns_id);
-    let mut g = routes.lock();
-    let found = super::position(&g, &own.prefix, own.prefix_len, |r| {
+    let mut tables = routes.lock();
+    let g = &mut tables.main;
+    let found = super::position(g, &own.prefix, own.prefix_len, |r| {
         r.route.iface == own.iface
             && r.route.protocol == own.protocol
             && r.route.metric == own.metric
@@ -244,17 +275,50 @@ pub(super) fn select_path(
 /// What tells the packets to one destination apart (`struct flowi6`); all 0
 /// where only the destination is known.
 #[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct Flow6 {
-    pub(crate) src: [u8; 16],
+pub struct Flow6<'a> {
+    /// The mark, the user and the traffic class.
+    pub by: RouteBy,
+    /// The device that packets came in from; empty for those of this host
+    /// (`flowi6_iif`).
+    pub iif: &'a str,
+    /// All 0 while the sender has no source yet.
+    pub src: [u8; 16],
     /// Where it is another one than the packets go to: that of the packet an
     /// ICMPv6 error is about.
-    pub(crate) dst: Option<[u8; 16]>,
+    pub dst: Option<[u8; 16]>,
     /// `flowlabel`, 20 bits.
-    pub(crate) label: u32,
-    pub(crate) proto: u8,
+    pub label: u32,
+    /// The protocol, and the ports where it has some.
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
 }
 
-impl Flow6 {
+impl Flow6<'_> {
+    /// What the rules ask of the packets, which go to `dst` and, if that is
+    /// given, out of `oif`.
+    pub(super) fn for_rules<'f>(&'f self, dst: &[u8; 16], oif: Option<&'f str>) -> RuleFlow<'f> {
+        RuleFlow {
+            iif: if self.iif.is_empty() {
+                THIS_HOST
+            } else {
+                self.iif
+            },
+            oif: oif.unwrap_or(""),
+            mark: self.by.mark,
+            uid: self.by.uid,
+            tos: self.by.tos,
+            label: self.label,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            src: key(&self.src),
+            dst: key(dst),
+            // `RT6_LOOKUP_F_HAS_SADDR`.
+            sourceless: self.src == [0; 16],
+        }
+    }
+
     /// Of the packet with the IPv6 header `ip`, which holds 40 bytes; with
     /// `quoted`, of the ICMPv6 error that quotes it.
     pub(crate) fn of_header(ip: &[u8], quoted: bool) -> Self {
@@ -268,13 +332,14 @@ impl Flow6 {
             dst: quoted.then(|| address(24)),
             label: u32::from_be_bytes([0, ip[1] & 0x0f, ip[2], ip[3]]),
             proto: ip[6],
+            ..Self::default()
         }
     }
 }
 
 /// `rt6_multipath_hash` with `fib_multipath_hash_policy` 0: by the addresses,
 /// the flow label and the protocol.
-pub(super) fn multipath_hash(dst: &[u8; 16], flow: &Flow6) -> u32 {
+pub(super) fn multipath_hash(dst: &[u8; 16], flow: &Flow6<'_>) -> u32 {
     let (src, dst) = (key(&flow.src), key(flow.dst.as_ref().unwrap_or(dst)));
     // `__flow_hash_consistentify`: both directions of a flow are one.
     let (src, dst) = (src.min(dst), src.max(dst));
@@ -288,11 +353,21 @@ pub(super) fn multipath_hash(dst: &[u8; 16], flow: &Flow6) -> u32 {
     (crate::ip_output::siphash24(&crate::rps::HASHRND.get(), &words) as u32) >> 1
 }
 
-/// Every route as rtnetlink shows them: siblings together, the others each for
-/// itself, in the order of [`super::list_all`].
-pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<Vec<Route>> {
+/// Every route as rtnetlink shows them, with the number of its table: siblings
+/// together, the others each for itself, in the order of [`super::list_all`].
+pub(crate) fn list_groups_in(net_ns_id: u64) -> Vec<(u32, Vec<Route>)> {
+    let tables = ROUTES.of(net_ns_id);
+    let tables = tables.lock();
+    let mut groups = Vec::new();
+    for (id, table) in tables.all() {
+        groups.extend(groups_of(table).into_iter().map(|group| (id, group)));
+    }
+    groups
+}
+
+fn groups_of(table: &Fib6) -> Vec<Vec<Route>> {
     let mut groups: Vec<(bool, Vec<Route>)> = Vec::new();
-    for r in ROUTES.of(net_ns_id).lock().inner_first() {
+    for r in table.inner_first() {
         let shares = r.shares();
         // Routes of one prefix are listed one after the other, by metric.
         let group = groups.iter_mut().rev().take_while(|(_, group)| {

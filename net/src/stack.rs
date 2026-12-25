@@ -212,6 +212,8 @@ impl AdminIpv4RouteKey {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AdminIpv6Route {
+    /// `rtm_table` or RTA_TABLE.
+    pub table: u32,
     pub dst: [u8; 16],
     pub prefix_len: u8,
     pub gateway: Option<[u8; 16]>,
@@ -226,6 +228,7 @@ pub struct AdminIpv6Route {
 /// (`ip6_route_del`). No gateway, metric 0 and protocol 0 are any.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdminIpv6RouteKey {
+    pub table: u32,
     pub dst: [u8; 16],
     pub prefix_len: u8,
     pub gateway: Option<[u8; 16]>,
@@ -544,7 +547,7 @@ impl AdminHandle {
             },
             pref: route.pref,
         };
-        crate::ipv6::route::insert_in(iface.net_ns_id, new, nlflags, any_iface)
+        crate::ipv6::route::insert_in(iface.net_ns_id, route.table, new, nlflags, any_iface)
             .map_err(AdminError::DeviceError)
     }
 
@@ -563,6 +566,7 @@ impl AdminHandle {
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let which = crate::ipv6::route::RouteKey {
+            table: key.table,
             prefix: key.dst,
             prefix_len: key.prefix_len,
             iface: Some(&self.iface_name),

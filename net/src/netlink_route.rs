@@ -713,24 +713,42 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     frame_message(RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body)
 }
 
-/// `rt6_fill_node` of a route, or of several that share its packets, each with
-/// its device.
-fn build_newroute_v6(routes: &[(&crate::ipv6::route::Route, u32)], seq: u32, pid: u32) -> Vec<u8> {
-    let (route, ifindex) = routes[0];
-    build_route_v6(route, 0, None, ifindex, &routes[1..], seq, pid)
-}
-
-/// `rt6_fill_node`: `route` with `rtm_flags` and, if it has one, its own MTU.
-/// With `siblings` the next hops are in RTA_MULTIPATH.
-fn build_route_v6(
-    route: &crate::ipv6::route::Route,
-    rtm_flags: u32,
-    mtu: Option<u32>,
-    ifindex: u32,
-    siblings: &[(&crate::ipv6::route::Route, u32)],
+/// `rt6_fill_node` of a route of `table`, or of several that share its packets,
+/// each with its device.
+fn build_newroute_v6(
+    table: u32,
+    hops: &[(&crate::ipv6::route::Route, u32)],
     seq: u32,
     pid: u32,
 ) -> Vec<u8> {
+    let node = Node6 {
+        table,
+        rtm_flags: 0,
+        mtu: None,
+        hops,
+    };
+    build_route_v6(&node, seq, pid)
+}
+
+/// What [`build_route_v6`] shows.
+struct Node6<'a> {
+    table: u32,
+    rtm_flags: u32,
+    /// The MTU of the route itself, if it has one.
+    mtu: Option<u32>,
+    /// One route, or those that share its packets, each with its device.
+    hops: &'a [(&'a crate::ipv6::route::Route, u32)],
+}
+
+/// `rt6_fill_node`. Several next hops are in RTA_MULTIPATH.
+fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
+    let &Node6 {
+        table,
+        rtm_flags,
+        mtu,
+        hops,
+    } = node;
+    let (route, ifindex) = hops[0];
     const RTA_METRICS: u16 = 8;
     const RTA_MULTIPATH: u16 = 9;
     const RTAX_MTU: u16 = 2;
@@ -738,7 +756,7 @@ fn build_route_v6(
     body.push(AF_INET6);
     body.push(route.prefix_len);
     body.extend_from_slice(&[0, 0]);
-    body.push(table_byte(crate::route::TABLE_MAIN));
+    body.push(table_byte(table));
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
     body.push(RTN_UNICAST);
@@ -751,14 +769,14 @@ fn build_route_v6(
         push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
         push_rtattr(&mut body, RTA_METRICS, &metrics);
     }
-    if siblings.is_empty() {
+    if hops.len() == 1 {
         push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
         if let Some(gateway) = route.gateway {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
         }
     } else {
-        let mut hops = Vec::new();
-        for (route, ifindex) in core::iter::once(&(route, ifindex)).chain(siblings) {
+        let mut paths = Vec::new();
+        for (route, ifindex) in hops {
             // `struct rtnexthop`: length, flags, weight - 1, device.
             let mut hop = alloc::vec![0u8; 4];
             hop.extend_from_slice(&ifindex.to_ne_bytes());
@@ -767,18 +785,14 @@ fn build_route_v6(
             }
             let len = hop.len() as u16;
             hop[..2].copy_from_slice(&len.to_ne_bytes());
-            hops.append(&mut hop);
+            paths.append(&mut hop);
         }
-        push_rtattr(&mut body, RTA_MULTIPATH, &hops);
+        push_rtattr(&mut body, RTA_MULTIPATH, &paths);
     }
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
     }
-    push_rtattr(
-        &mut body,
-        RTA_TABLE,
-        &crate::route::TABLE_MAIN.to_ne_bytes(),
-    );
+    push_rtattr(&mut body, RTA_TABLE, &table.to_ne_bytes());
     // `rtnl_put_cacheinfo`: an RTF_EXPIRES route's remaining lifetime in
     // clock_t (USER_HZ = 100); then RTA_PREF on every route.
     const RTA_CACHEINFO: u16 = 12;
@@ -3457,9 +3471,6 @@ fn apply_mutation(
             };
             let onlink = next_hop::wants_onlink(request);
             if family == AF_INET6 {
-                if table != crate::route::TABLE_MAIN {
-                    return Err(EOPNOTSUPP);
-                }
                 let dst = match find_attr(request, 12, RTA_DST) {
                     Some(raw) if raw.len() == 16 => raw.try_into().map_err(|_| EINVAL)?,
                     Some(_) => return Err(EINVAL),
@@ -3486,6 +3497,7 @@ fn apply_mutation(
                 let protocol = request[NLMSG_HDRLEN + 5];
                 if hdr.msg_type == RTM_DELROUTE {
                     let key = crate::AdminIpv6RouteKey {
+                        table,
                         dst,
                         prefix_len,
                         gateway,
@@ -3496,6 +3508,7 @@ fn apply_mutation(
                         Some(admin) => admin.clone(),
                         None => {
                             let which = crate::ipv6::route::RouteKey {
+                                table,
                                 prefix: dst,
                                 prefix_len,
                                 iface: None,
@@ -3523,11 +3536,12 @@ fn apply_mutation(
                     Some(p @ (crate::ipv6::route::PREF_LOW | crate::ipv6::route::PREF_HIGH)) => p,
                     _ => crate::ipv6::route::PREF_MEDIUM,
                 };
-                let dev = next_hop::check6(authority.net_ns_id, gateway, oif, onlink, msg)?;
+                let dev = next_hop::check6(authority.net_ns_id, table, gateway, oif, onlink, msg)?;
                 authority
                     .for_iface(&dev)?
                     .add_ipv6_route(
                         crate::AdminIpv6Route {
+                            table,
                             dst,
                             prefix_len,
                             gateway,

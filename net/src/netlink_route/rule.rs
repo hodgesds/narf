@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md (`net/core/fib_rules.c`,
-// `net/ipv4/fib_rules.c`).
+// `net/ipv4/fib_rules.c`, `net/ipv6/fib6_rules.c`).
 
 //! RTM_NEWRULE and RTM_DELRULE, and the message that shows a rule.
 
@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::dump::{self, Tb};
 use super::{
-    frame_message, push_rtattr, table_byte, MutationAuthority, NlMsgHdr, AF_INET, EINVAL,
+    frame_message, push_rtattr, table_byte, MutationAuthority, NlMsgHdr, AF_INET, AF_INET6, EINVAL,
     FRA_FWMARK, FRA_FWMASK, FRA_PRIORITY, FRA_TABLE, NLMSG_HDRLEN, NLM_F_EXCL, NLM_F_MULTI,
     RTM_NEWRULE,
 };
@@ -154,6 +154,7 @@ fn ports(
 /// (`fib4_nl2rule_dscp`, `fib6_nl2rule_dscp`).
 fn dscp(
     attrs: &Attrs<'_>,
+    family: u8,
     tos: u8,
     rule: &mut FibRule,
     msg: &mut Option<&'static str>,
@@ -163,11 +164,16 @@ fn dscp(
     if tos & !DSCP_MASK != 0 {
         return refuse(msg, "Invalid dsfield (tos): ECN bits must be 0");
     }
-    if tos & !TOS_MASK != 0 {
+    let whole = if family == AF_INET {
+        TOS_MASK
+    } else {
+        DSCP_MASK
+    };
+    if tos & !whole != 0 {
         return refuse(msg, "Invalid tos");
     }
     rule.dscp = tos;
-    rule.dscp_mask = if tos == 0 { 0 } else { TOS_MASK };
+    rule.dscp_mask = if tos == 0 { 0 } else { whole };
     let (dscp, mask) = (attrs.u8(FRA_DSCP), attrs.u8(FRA_DSCP_MASK));
     if dscp
         .into_iter()
@@ -196,8 +202,39 @@ fn dscp(
     Ok(())
 }
 
-/// `fib_nl2rule` with `fib4_rule_configure`: the rule that a request describes,
-/// and the priority it names.
+/// The flow label of a rule for IPv6, which has a mask always
+/// (`fib6_nl2rule_flowlabel`).
+fn flow_label(
+    attrs: &Attrs<'_>,
+    family: u8,
+    rule: &mut FibRule,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
+    /// `IPV6_FLOWLABEL_MASK`.
+    const LABEL_MASK: u32 = 0x000f_ffff;
+    let word = |kind: u16| attrs.bytes(kind).map(u32::from_be_bytes);
+    let (label, mask) = match (word(FRA_FLOWLABEL), word(FRA_FLOWLABEL_MASK)) {
+        (None, None) => return Ok(()),
+        _ if family == AF_INET => {
+            return refuse(msg, "Flow label cannot be specified for IPv4 FIB rules");
+        }
+        (Some(label), Some(mask)) => (label, mask),
+        // `NL_REQ_ATTR_CHECK` says no more than which one is missing.
+        _ => return Err(EINVAL),
+    };
+    if mask & !LABEL_MASK != 0 {
+        return refuse(msg, "Invalid flow label mask");
+    }
+    if label & !mask != 0 {
+        return refuse(msg, "Flow label and mask do not match");
+    }
+    rule.label = label;
+    rule.label_mask = mask;
+    Ok(())
+}
+
+/// `fib_nl2rule` with `fib4_rule_configure` or `fib6_rule_configure`: the rule
+/// that a request describes, and the priority it names.
 fn parse(
     request: &[u8],
     authority: &MutationAuthority<'_>,
@@ -215,15 +252,20 @@ fn parse(
     let attrs = Attrs { request, tb };
     let hdr = &request[NLMSG_HDRLEN..NLMSG_HDRLEN + HDR_LEN];
     let (dst_len, src_len, tos, table, action) = (hdr[1], hdr[2], hdr[3], hdr[4], hdr[7]);
+    let family = hdr[0];
 
     // An address counts only with a length.
     let address = |kind: u16, len: u8| -> Option<u128> {
         if len == 0 {
             return Some(0);
         }
-        let raw = attrs.raw(kind).filter(|raw| raw.len() == 4 && len <= 32)?;
-        let addr = u32::from_be_bytes(raw.try_into().ok()?);
-        Some(u128::from(addr) << 96)
+        let size = address_len(family);
+        let raw = attrs
+            .raw(kind)
+            .filter(|raw| raw.len() == size && usize::from(len) <= size * 8)?;
+        let mut addr = [0u8; 16];
+        addr[..size].copy_from_slice(raw);
+        Some(u128::from_be_bytes(addr))
     };
     let Some(src) = address(FRA_SRC, src_len) else {
         return refuse(msg, "Invalid source address");
@@ -289,16 +331,27 @@ fn parse(
     }
     rule.sport = ports(&attrs, FRA_SPORT_RANGE, FRA_SPORT_MASK, msg)?;
     rule.dport = ports(&attrs, FRA_DPORT_RANGE, FRA_DPORT_MASK, msg)?;
-    if attrs.raw(FRA_FLOWLABEL).is_some() || attrs.raw(FRA_FLOWLABEL_MASK).is_some() {
-        return refuse(msg, "Flow label cannot be specified for IPv4 FIB rules");
-    }
-    dscp(&attrs, tos, &mut rule, msg)?;
+    flow_label(&attrs, family, &mut rule, msg)?;
+    dscp(&attrs, family, tos, &mut rule, msg)?;
     Ok((rule, attrs.u32(FRA_PRIORITY)))
 }
 
+/// The bytes of an address of `family`.
+fn address_len(family: u8) -> usize {
+    if family == AF_INET6 {
+        16
+    } else {
+        4
+    }
+}
+
 /// Run `f` on the rules of `net_ns_id` for `family` (`lookup_rules_ops`).
-fn with_rules<T>(net_ns_id: u64, _family: u8, f: impl FnOnce(&mut RuleSet) -> T) -> T {
-    crate::route::with_rules(net_ns_id, f)
+fn with_rules<T>(net_ns_id: u64, family: u8, f: impl FnOnce(&mut RuleSet) -> T) -> T {
+    if family == AF_INET6 {
+        crate::ipv6::route::with_rules(net_ns_id, f)
+    } else {
+        crate::route::with_rules(net_ns_id, f)
+    }
 }
 
 /// `fib_newrule`, `fib_delrule`.
@@ -318,16 +371,23 @@ pub(super) fn apply(
         return refuse(msg, "Invalid msg length");
     }
     let family = request[NLMSG_HDRLEN];
-    if family != AF_INET {
+    if !matches!(family, AF_INET | AF_INET6) {
         *msg = Some("Rule family not supported");
         return Err(super::EAFNOSUPPORT);
     }
     let net_ns_id = authority.net_ns_id;
     let (mut rule, priority) = parse(request, authority, msg)?;
     let rule = if hdr.msg_type == RTM_NEWRULE {
-        if rule.table == 0 && rule.action == ACT_TO_TABLE {
-            const ENOBUFS: i32 = 105;
-            rule.table = crate::route::empty_table_in(net_ns_id).ok_or(ENOBUFS)?;
+        if rule.action == ACT_TO_TABLE {
+            if family == AF_INET6 {
+                if rule.table == 0 {
+                    return refuse(msg, "Invalid table");
+                }
+                crate::ipv6::route::make_table_in(net_ns_id, rule.table);
+            } else if rule.table == 0 {
+                const ENOBUFS: i32 = 105;
+                rule.table = crate::route::empty_table_in(net_ns_id).ok_or(ENOBUFS)?;
+            }
         }
         let exclusive = hdr.flags & NLM_F_EXCL != 0;
         with_rules(net_ns_id, family, |rules| {
@@ -349,9 +409,15 @@ pub(super) fn apply(
     let mut message = build_newrule(&rule, &shown, 0, 0);
     super::clear_multipart(&mut message);
     message[4..6].copy_from_slice(&hdr.msg_type.to_ne_bytes());
-    /// RTNLGRP_IPV4_RULE as a legacy mask.
+    /// RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE as legacy masks.
     const IPV4_RULE_GROUP: u32 = 1 << (8 - 1);
-    events.push((IPV4_RULE_GROUP, message));
+    const IPV6_RULE_GROUP: u32 = 1 << (19 - 1);
+    let group = if family == AF_INET6 {
+        IPV6_RULE_GROUP
+    } else {
+        IPV4_RULE_GROUP
+    };
+    events.push((group, message));
     Ok(())
 }
 
@@ -365,7 +431,7 @@ pub(super) struct Shown<'a> {
     pub(super) uid_to_user: &'a dyn Fn(u32) -> u32,
 }
 
-/// `fib_nl_fill_rule` with `fib4_rule_fill`.
+/// `fib_nl_fill_rule` with `fib4_rule_fill` or `fib6_rule_fill`.
 pub(super) fn build_newrule(rule: &FibRule, shown: &Shown<'_>, seq: u32, pid: u32) -> Vec<u8> {
     let is_there = |name: &str| crate::iface::lookup_in(shown.net_ns_id, name).is_some();
     let mut flags = rule.flags;
@@ -448,8 +514,17 @@ pub(super) fn build_newrule(rule: &FibRule, shown: &Shown<'_>, seq: u32, pid: u3
         (FRA_SRC, rule.src, rule.src_len),
     ] {
         if len != 0 {
-            push_rtattr(&mut body, kind, &addr.to_be_bytes()[..4]);
+            let size = address_len(shown.family);
+            push_rtattr(&mut body, kind, &addr.to_be_bytes()[..size]);
         }
+    }
+    if rule.label_mask != 0 {
+        push_rtattr(&mut body, FRA_FLOWLABEL, &rule.label.to_be_bytes());
+        push_rtattr(
+            &mut body,
+            FRA_FLOWLABEL_MASK,
+            &rule.label_mask.to_be_bytes(),
+        );
     }
     frame_message(RTM_NEWRULE, NLM_F_MULTI, seq, pid, &body)
 }

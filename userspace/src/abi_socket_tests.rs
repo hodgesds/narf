@@ -8714,11 +8714,12 @@ fn smoke_abi_netlink_route_getrule_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETRULE) did not echo the request length");
         }
-        for expected_priority in [0u32, 32_766, 32_767] {
+        // Those of IPv4, then those of IPv6.
+        for expected_priority in [0u32, 32_766, 32_767, 0, 32_766] {
             let mut buf = [0u8; 512];
             let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
             if n < (NLMSG_HDRLEN + 12) as i64 || nlmsg_type_of(&buf) != RTM_NEWRULE {
-                return Err("RTM_GETRULE did not return three RTM_NEWRULE entries");
+                return Err("RTM_GETRULE did not return the default RTM_NEWRULE entries");
             }
             if !window_contains(&buf[..n as usize], &expected_priority.to_ne_bytes()) {
                 return Err("RTM_NEWRULE priority was missing");

@@ -102,10 +102,11 @@ pub(super) fn check4(
     Ok(found.iface)
 }
 
-/// `fib6_nh_init`: the device of a new IPv6 route.
+/// `fib6_nh_init`: the device of a new IPv6 route of `table`.
 #[inline(never)]
 pub(super) fn check6(
     net_ns_id: u64,
+    table: u32,
     gateway: Option<[u8; 16]>,
     oif: Option<&str>,
     onlink: bool,
@@ -127,7 +128,7 @@ pub(super) fn check6(
         }
         if !link_local && !onlink {
             // `ip6_route_check_nh`.
-            let found = crate::ipv6::route::gateway_device_in(net_ns_id, &gateway, oif);
+            let found = crate::ipv6::route::gateway_device_in(net_ns_id, table, &gateway, oif);
             dev = Some(found.ok_or(errno::EHOSTUNREACH as i32)?);
         }
         let Some(dev) = dev.as_deref() else {

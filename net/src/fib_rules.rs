@@ -178,7 +178,7 @@ impl FibRule {
         let source = if flow.sourceless && self.src_len != 0 {
             self.flags & RULE_FIND_SADDR != 0
         } else {
-            (flow.src ^ self.src) & mask(self.src_len) == 0
+            self.has_source(flow.src)
         };
         (self.mark ^ flow.mark) & self.mask == 0
             && (self.iif.is_empty() || self.iif == flow.iif)
@@ -206,6 +206,16 @@ impl FibRule {
             || self.suppress_ifgroup.is_some_and(|group| {
                 !iface.is_empty() && crate::iface::group_of(iface) == Some(group)
             })
+    }
+
+    /// `FIB_RULE_FIND_SADDR` in a rule for some sources: a packet without one
+    /// takes a route of its table only if the source it then gets is one of them.
+    pub(crate) fn finds_source(&self) -> bool {
+        self.flags & RULE_FIND_SADDR != 0 && self.src_len != 0
+    }
+
+    pub(crate) fn has_source(&self, src: u128) -> bool {
+        (src ^ self.src) & mask(self.src_len) == 0
     }
 
     /// `rule_exists`: whether there is no need of `new` beside this one. What a
@@ -285,7 +295,7 @@ fn default_rules(defaults: &[(u32, u32)]) -> Vec<FibRule> {
 }
 
 /// The rules of a namespace for one address family (`struct fib_rules_ops`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuleSet {
     /// The priorities and tables of `fib_default_rules_init`.
     defaults: &'static [(u32, u32)],

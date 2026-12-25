@@ -30,11 +30,11 @@ use super::{
     build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
     build_newroute_v6, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in,
     frame_message, ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    LinkInfo, NeighInfo, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP,
-    NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER,
-    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
-    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETQDISC,
-    RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_LOCAL, RTN_UNICAST,
+    LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
+    EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI,
+    NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION,
+    RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP,
+    RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_LOCAL, RTN_UNICAST,
 };
 
 pub const ERANGE: i32 = 34;
@@ -44,8 +44,6 @@ pub const AF_BRIDGE: u8 = 7;
 pub const RTNL_FAMILY_IPMR: u8 = 128;
 pub const RTNL_FAMILY_IP6MR: u8 = 129;
 pub const RT_TABLE_DEFAULT: u32 = 253;
-pub const RT_TABLE_MAIN: u32 = 254;
-pub const RT_TABLE_LOCAL: u32 = 255;
 
 const NLA_HDRLEN: usize = 4;
 const NLA_F_NESTED: u16 = 1 << 15;
@@ -1364,19 +1362,16 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         filter.flags = RTM_F_PREFIX;
     }
     if filter.table_id != 0 {
-        // `fib6_get_table`: main and local are created at netns init; NARF
-        // installs every IPv6 route in main.
-        if filter.table_id != RT_TABLE_MAIN && filter.table_id != RT_TABLE_LOCAL {
+        // `fib6_get_table`: main and local are created at netns init.
+        if !crate::ipv6::route::table_exists_in(d.net_ns_id, filter.table_id) {
             if d.family != AF_INET6 {
                 return Ok(());
             }
             d.extack.set("ipv6: FIB table does not exist");
             return Err(ENOENT);
         }
-        if filter.table_id != RT_TABLE_MAIN {
-            return Ok(());
-        }
     }
+    let shown = |table: u32| filter.table_id == 0 || filter.table_id == table;
     // `rt6_dump_route`: RTM_F_PREFIX keeps only RTF_PREFIX_RT routes, which
     // NARF does not track, and RTM_F_CLONED only exceptions: destinations
     // that were redirected or have a path MTU of their own.
@@ -1393,7 +1388,10 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
     };
     if filter.dump_routes {
-        for group in crate::ipv6::route::list_groups_in(d.net_ns_id) {
+        for (table, group) in crate::ipv6::route::list_groups_in(d.net_ns_id) {
+            if !shown(table) {
+                continue;
+            }
             // `rt6_dump_route`: a filter that one of several next hops passes
             // shows the whole route.
             let passes = group.iter().any(|route| link_of(route).is_some());
@@ -1405,16 +1403,21 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                 // An attribute holds 64 KiB, and programs read 32 KiB at once:
                 // a route with more next hops is shown in parts.
                 for hops in hops.chunks(1024) {
-                    d.push(build_newroute_v6(hops, d.seq, 0), flags);
+                    d.push(build_newroute_v6(table, hops, d.seq, 0), flags);
                 }
             }
         }
     }
     if filter.dump_exceptions {
-        for (route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
-            if let Some(ifindex) = link_of(&route) {
-                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, &[], d.seq, 0);
-                d.push(message, flags);
+        for (table, route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
+            if let Some(ifindex) = link_of(&route).filter(|_| shown(table)) {
+                let exception = Node6 {
+                    table,
+                    rtm_flags: RTM_F_CLONED,
+                    mtu,
+                    hops: &[(&route, ifindex)],
+                };
+                d.push(build_route_v6(&exception, d.seq, 0), flags);
             }
         }
     }
@@ -1644,16 +1647,22 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
         }
     }
     match d.family {
-        0 | AF_INET => {
-            let rules = crate::route::fib_rules_in(d.net_ns_id);
-            push_rules(d, AF_INET, &rules);
-            // LINUX-GAP: an AF_UNSPEC dump also walks the IPv6, IPMR, and
-            // IP6MR rules_ops (their default rules); NARF has IPv4 rules only.
+        0 | AF_INET | AF_INET6 => {
+            if d.family != AF_INET6 {
+                let rules = crate::route::fib_rules_in(d.net_ns_id);
+                push_rules(d, AF_INET, &rules);
+            }
+            if d.family != AF_INET {
+                let rules = crate::ipv6::route::fib_rules_in(d.net_ns_id);
+                push_rules(d, AF_INET6, &rules);
+            }
+            // LINUX-GAP: an AF_UNSPEC dump also walks the IPMR and IP6MR
+            // rules_ops (their default rules), which NARF does not have.
             Ok(())
         }
-        // LINUX-GAP: `lookup_rules_ops` finds IPv6/IPMR/IP6MR rule tables
-        // whose default rules NARF does not model; the dump is empty.
-        AF_INET6 | RTNL_FAMILY_IPMR | RTNL_FAMILY_IP6MR => Ok(()),
+        // LINUX-GAP: `lookup_rules_ops` finds IPMR/IP6MR rule tables whose
+        // default rules NARF does not model; the dump is empty.
+        RTNL_FAMILY_IPMR | RTNL_FAMILY_IP6MR => Ok(()),
         _ => Err(EAFNOSUPPORT),
     }
 }

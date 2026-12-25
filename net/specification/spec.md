@@ -1485,8 +1485,20 @@ communication prohibited, and one for a blackhole not at all (`ip_error`).
 `net.ipv4.conf.{all,<dev>}.src_valid_mark` is set. RTM_GETROUTE answers for the
 mark, user, protocol, ports and input device that it names.
 
-`ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
-(`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router
+`ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree for
+each table (`ip6_fib.c`). The rules for IPv6 are a list of their own, which
+requests of family AF_INET6 change and RTNLGRP_IPV6_RULE is told: local (0) and
+main (32766) by default (`fib6_rules_net_init`). They name packets by the same
+and by the flow label with its mask; one that leads to a table names it and
+makes it if need be, and one for some sources with `FIB_RULE_FIND_SADDR` leads a
+packet without a source to a route only if the address picked for that is one of
+them (`fib6_rule_saddr`). The kernel's own routes and those of Router
+Advertisements are in main. A redirect belongs to the routes of the tables that
+packets for its destination are looked up in. A new route's gateway is looked for
+in the route's own table and then in those of the rules (`ip6_route_check_nh`).
+Dumps show the tables by their number, `/proc/net/ipv6_route` all of them.
+
+Within a table the longest prefix wins, then the lowest metric, then the router
 preference; a route that has expired, or whose router does not answer, leaves it
 to the next and to shorter prefixes. Routes are listed with each prefix after
 those within it, so the default route is last (`fib6_walk`). Routes of one

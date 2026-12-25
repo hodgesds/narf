@@ -14,6 +14,7 @@ use crate::ipv6::route::{
     PREF_HIGH, PREF_LOW, PREF_MEDIUM, RTPROT_BOOT,
 };
 use crate::prefix_trie::PrefixTrie;
+use crate::route::TABLE_MAIN;
 use crate::route_tests::{mask, result, Numbers};
 
 /// `fib6_walk`: a prefix comes after all within it, and prefixes apart by
@@ -169,7 +170,7 @@ fn ipv6_route_flags_do_as_in_linux() -> TestResult {
         if iface.starts_with(|c: char| c.is_ascii_uppercase()) {
             r.gateway = None;
         }
-        insert_in(NS, r, flags, any_iface)
+        insert_in(NS, TABLE_MAIN, r, flags, any_iface)
             .err()
             .map_or(0, i64::from)
     };
@@ -217,14 +218,14 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
     const PREFIX: u128 = 0x2001_0db8 << 96;
     let dst = (PREFIX | 9).to_be_bytes();
     let of = |dev: &str| route(PREFIX, 32, dev, 7, PREF_MEDIUM);
-    let way = |flow: &Flow6| match lookup_flow_in(NS, &dst, None, flow) {
+    let way = |flow: &Flow6<'_>| match lookup_flow_in(NS, &dst, None, flow) {
         NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
         _ => None,
     };
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, of(dev), flags, true).map_err(|_| "a sibling is refused")?;
+            insert_in(NS, TABLE_MAIN, of(dev), flags, true).map_err(|_| "a sibling is refused")?;
         }
         if !learn_in(NS, of("fib6m4")) {
             return Err("an advertised route is refused");
@@ -253,12 +254,14 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
         if taken.iter().any(|n| *n < 100) {
             return Err("the siblings do not share the flows evenly");
         }
-        let sizes: Vec<usize> = list_groups_in(NS).iter().map(Vec::len).collect();
+        let groups = list_groups_in(NS);
+        let sizes: Vec<usize> = groups.iter().map(|(_, routes)| routes.len()).collect();
         if sizes != [3, 1] {
             return Err("siblings are not shown as one route");
         }
         let first = of(DEVS[0]);
         let mut which = RouteKey {
+            table: TABLE_MAIN,
             prefix: first.prefix,
             prefix_len: 32,
             iface: Some(DEVS[0]),
@@ -300,8 +303,8 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, route(PREFIX, 32, dev, 7, PREF_MEDIUM), flags, true)
-                .map_err(|_| "a sibling is refused")?;
+            let sibling = route(PREFIX, 32, dev, 7, PREF_MEDIUM);
+            insert_in(NS, TABLE_MAIN, sibling, flags, true).map_err(|_| "a sibling is refused")?;
         }
         let mut taken = [0u32; 2];
         for i in 0..200u128 {

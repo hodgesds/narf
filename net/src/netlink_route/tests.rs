@@ -846,7 +846,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         protocol: crate::ipv6::route::RTPROT_KERNEL,
         pref: crate::ipv6::route::PREF_MEDIUM,
     };
-    let msg = build_newroute_v6(&[(&route, 7)], 47, 0);
+    let msg = build_newroute_v6(crate::route::TABLE_MAIN, &[(&route, 7)], 47, 0);
     narf_kernel_test::kt_assert_eq!(hdr_of(&msg).1, RTM_NEWROUTE);
     narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET6);
     narf_kernel_test::kt_assert_eq!(
@@ -1009,17 +1009,19 @@ fn getneigh_dump_honors_ifindex_filter() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getneigh_dump_honors_ifindex_filter);
 
-fn getrule_dump_has_linux_default_ipv4_rules() -> narf_kernel_test::TestResult {
+fn getrule_dump_has_linux_default_rules() -> narf_kernel_test::TestResult {
     let msgs = build_dump(&req(RTM_GETRULE, 52, 9));
-    narf_kernel_test::kt_assert_eq!(msgs.len(), 4);
+    narf_kernel_test::kt_assert_eq!(msgs.len(), 6);
     let expected = [
-        (crate::route::TABLE_LOCAL, 0u32),
-        (crate::route::TABLE_MAIN, 32_766u32),
-        (crate::route::TABLE_DEFAULT, 32_767u32),
+        (AF_INET, crate::route::TABLE_LOCAL, 0u32),
+        (AF_INET, crate::route::TABLE_MAIN, 32_766u32),
+        (AF_INET, crate::route::TABLE_DEFAULT, 32_767u32),
+        (AF_INET6, crate::route::TABLE_LOCAL, 0u32),
+        (AF_INET6, crate::route::TABLE_MAIN, 32_766u32),
     ];
-    for (msg, (table, priority)) in msgs.iter().zip(expected) {
+    for (msg, (family, table, priority)) in msgs.iter().zip(expected) {
         narf_kernel_test::kt_assert_eq!(hdr_of(msg).1, RTM_NEWRULE);
-        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET);
+        narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], family);
         narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 4]), table);
         narf_kernel_test::kt_assert_eq!(
             find_rtattr(msg, 12, FRA_PRIORITY),
@@ -1033,10 +1035,7 @@ fn getrule_dump_has_linux_default_ipv4_rules() -> narf_kernel_test::TestResult {
     narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
     narf_kernel_test::TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!(
-    "net/netlink_route",
-    getrule_dump_has_linux_default_ipv4_rules
-);
+narf_kernel_test::kernel_test_in!("net/netlink_route", getrule_dump_has_linux_default_rules);
 
 fn getqdisc_reports_noqueue_for_loopback() -> narf_kernel_test::TestResult {
     // `tc_dump_qdisc` parses a full struct tcmsg; a shorter request is -EINVAL.

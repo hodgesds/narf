@@ -399,3 +399,215 @@ kernel_test_in!(
     "net/netlink_route",
     a_received_packet_is_looked_up_by_its_header
 );
+
+/// Run `f` in namespace `net_ns_id`, which has an IPv6 default route in main out
+/// of "rule6main0", and in table 100 out of "rule6test0".
+fn in_namespace6(net_ns_id: u64, f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    crate::create_network_namespace(net_ns_id);
+    let added = [(TABLE_MAIN, "rule6main0"), (100, "rule6test0")]
+        .into_iter()
+        .all(|(table, dev)| {
+            let route = crate::ipv6::route::Route {
+                prefix: [0; 16],
+                prefix_len: 0,
+                gateway: None,
+                iface: String::from(dev),
+                metric: 1024,
+                valid_deadline_ns: 0,
+                protocol: 4,
+                pref: crate::ipv6::route::PREF_MEDIUM,
+            };
+            crate::ipv6::route::insert_in(net_ns_id, table, route, CREATE, true).is_ok()
+        });
+    let result = if added {
+        f()
+    } else {
+        Err("a route of another table was refused")
+    };
+    crate::release_network_namespace(net_ns_id);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+/// The rules for IPv6 lead packets to a table by their addresses, mark, user,
+/// device, protocol, ports, traffic class and flow label, and refuse them with
+/// an errno (`fib6_rule_match`, `__fib6_rule_action`).
+fn a_rule_is_for_the_ipv6_packets_it_names() -> TestResult {
+    use crate::ipv6::route::{find_in, Flow6, NextHop};
+    use crate::route::RouteBy;
+    const NET: u64 = 0x6e73_7280;
+    const DST: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let any = Flow6::default();
+    let by = |by: RouteBy| Flow6 { by, ..any };
+    let device = |flow: &Flow6<'_>| match find_in(NET, &DST, None, flow) {
+        Ok(NextHop::Direct(dev)) => Ok(dev),
+        Ok(_) => Err(0),
+        Err(errno) => Err(errno),
+    };
+    let leads = |flow: &Flow6<'_>, dev: &str| device(flow).is_ok_and(|found| found == dev);
+    let mark = 7u32.to_ne_bytes();
+    let users = [1000u32.to_ne_bytes(), 1000u32.to_ne_bytes()].concat();
+    let port = [53u16.to_ne_bytes(), 53u16.to_ne_bytes()].concat();
+    let label = 0x0001_2345u32.to_be_bytes();
+    let whole = 0x000f_ffffu32.to_be_bytes();
+    let source = [0x20, 1, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    // The attributes, the length of a source, and the packets the rule is for.
+    type Case<'a> = (&'a [(u16, &'a [u8])], u8, Flow6<'a>);
+    let cases: [Case<'_>; 8] = [
+        (
+            &[(FRA_FWMARK, &mark)],
+            0,
+            by(RouteBy {
+                mark: 7,
+                ..RouteBy::default()
+            }),
+        ),
+        (
+            &[(20, &users)],
+            0,
+            by(RouteBy {
+                uid: 1000,
+                ..RouteBy::default()
+            }),
+        ),
+        (
+            &[(25, &[46])],
+            0,
+            by(RouteBy {
+                tos: 0xb8,
+                ..RouteBy::default()
+            }),
+        ),
+        (
+            &[(3, b"rulein0\0")],
+            0,
+            Flow6 {
+                iif: "rulein0",
+                ..any
+            },
+        ),
+        (&[(22, &[17])], 0, Flow6 { proto: 17, ..any }),
+        (&[(24, &port)], 0, Flow6 { dport: 53, ..any }),
+        (
+            &[(26, &label), (27, &whole)],
+            0,
+            Flow6 {
+                label: 0x0001_2345,
+                ..any
+            },
+        ),
+        (&[(2, &source)], 64, Flow6 { src: source, ..any }),
+    ];
+    in_namespace6(NET, || {
+        for (attrs, src_len, inside) in &cases {
+            let mut rule = body(AF_INET6, FR_ACT_TO_TBL, 0, 100, attrs);
+            rule[2] = *src_len;
+            if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                return Err("a selector was refused");
+            }
+            if !leads(inside, "rule6test0") || !leads(&any, "rule6main0") {
+                return Err("a rule took other packets than those it names");
+            }
+            let shown = Shown {
+                family: AF_INET6,
+                net_ns_id: NET,
+                followed: false,
+                uid_to_user: &|uid: u32| uid,
+            };
+            let held = crate::ipv6::route::fib_rules_in(NET);
+            let told = held.get(1).map(|rule| build_newrule(rule, &shown, 0, 0));
+            let told = told.ok_or("a rule is not listed")?;
+            if attrs
+                .iter()
+                .any(|(kind, value)| find_rtattr(&told, 12, *kind).as_deref() != Some(*value))
+            {
+                return Err("a rule is not told as it is");
+            }
+            if request_in(NET, RTM_DELRULE, 0, &rule) != 0
+                || crate::ipv6::route::fib_rules_in(NET).len() != 2
+            {
+                return Err("a rule is not deleted by what it was added with");
+            }
+        }
+        let prohibit = body(AF_INET6, ACT_PROHIBIT, 0, 0, &[(FRA_FWMARK, &mark)]);
+        if request_in(NET, RTM_NEWRULE, CREATE, &prohibit) != 0
+            || device(&cases[0].2) != Err(13)
+            || !leads(&any, "rule6main0")
+        {
+            return Err("a rule does not refuse the packets it names");
+        }
+        // A default route of the first table is left out, so main is next.
+        let not_default = body(AF_INET6, FR_ACT_TO_TBL, 0, 100, &[(14, &[0; 4])]);
+        if request_in(NET, RTM_NEWRULE, CREATE, &not_default) != 0 || !leads(&any, "rule6main0") {
+            return Err("a route that is too wide was taken");
+        }
+        let refused = [
+            body(AF_INET6, FR_ACT_TO_TBL, 0, 0, &[]),
+            body(AF_INET6, FR_ACT_TO_TBL, 0, 100, &[(26, &label)]),
+            body(
+                AF_INET6,
+                FR_ACT_TO_TBL,
+                0,
+                100,
+                &[(26, &label), (27, &[0; 4])],
+            ),
+            body(
+                AF_INET,
+                FR_ACT_TO_TBL,
+                0,
+                100,
+                &[(26, &label), (27, &whole)],
+            ),
+        ];
+        if refused
+            .iter()
+            .any(|rule| request_in(NET, RTM_NEWRULE, CREATE, rule) != -EINVAL)
+        {
+            return Err("a rule without a table, or with half a flow label, was added");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_rule_is_for_the_ipv6_packets_it_names);
+
+/// A rule for some sources with FIB_RULE_FIND_SADDR leaves its table to a packet
+/// without one only if the address it would then take is one of them
+/// (`fib6_rule_saddr`).
+fn a_rule_finds_the_source_of_ipv6_packets() -> TestResult {
+    use crate::ipv6::addrs::{configure_in, Ifa6Config, IFA_F_NODAD, IFA_F_NOPREFIXROUTE};
+    use crate::ipv6::route::{lookup_in, NextHop};
+    const NET: u64 = 0x6e73_7281;
+    const DST: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let own = |subnet: u8| {
+        let mut addr = DST;
+        addr[5] = subnet;
+        addr
+    };
+    in_namespace6(NET, || {
+        let config = Ifa6Config {
+            flags: IFA_F_NODAD | IFA_F_NOPREFIXROUTE,
+            ..Ifa6Config::default()
+        };
+        configure_in(NET, "rule6test0", own(1), 64, config);
+        for (subnet, dev) in [(2, "rule6main0"), (1, "rule6test0")] {
+            let mut rule = body(
+                AF_INET6,
+                FR_ACT_TO_TBL,
+                crate::fib_rules::RULE_FIND_SADDR,
+                100,
+                &[(2, &own(subnet))],
+            );
+            rule[2] = 64;
+            if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                return Err("a rule by source was refused");
+            }
+            if lookup_in(NET, &DST, None) != NextHop::Direct(String::from(dev)) {
+                return Err("a table was read for a source its rule does not name");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_rule_finds_the_source_of_ipv6_packets);
