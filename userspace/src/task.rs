@@ -1057,10 +1057,9 @@ pub(crate) fn thread_group_cpu_ns_try(tid: u64) -> Option<u64> {
         .map(narf_scheduler::TaskTimes::total_ns)
 }
 
-/// Non-blocking form for timer-trap callers (the unix-latency-trace
-/// diagnostics). `None` means registry lock contention; an absent task is a
-/// successful zero snapshot.
-#[cfg(feature = "unix-latency-trace")]
+/// Non-blocking form for an interrupt or NMI (perf's clocks, and the
+/// unix-latency-trace diagnostics). `None` means registry lock contention; an
+/// absent task is a successful zero snapshot.
 pub(crate) fn cpu_times_try(tid: u64) -> Option<narf_scheduler::TaskTimes> {
     let tasks = task_registry_shard(tid).tasks.try_lock()?;
     Some(

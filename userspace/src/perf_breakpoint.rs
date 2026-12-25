@@ -39,7 +39,7 @@ use super::*;
 use core::cell::UnsafeCell;
 use core::sync::atomic::fence;
 #[cfg(target_arch = "aarch64")]
-use narf_arch::aarch64::debug::{self as debugreg, PerfBreakpoint};
+use narf_arch::aarch64::debug::{self as debugreg, prepare, PerfBreakpoint};
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::debugreg::{self, PerfBreakpoint};
 #[cfg(target_arch = "x86_64")]
@@ -73,6 +73,13 @@ const TYPE_INVALID: u32 = 7;
 
 /// The breakpoint events that are open.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether there is the memory that the CPUs need to have breakpoints. x86 has
+/// it in any case.
+#[cfg(target_arch = "x86_64")]
+fn prepare() -> bool {
+    true
+}
 
 /// `find_slot_idx`.
 #[cfg(target_arch = "x86_64")]
@@ -423,6 +430,9 @@ impl Breakpoint {
     /// `register_perf_hw_breakpoint` for an event of `task`, or of the CPU
     /// `cpu`.
     pub(super) fn open(attr: &PerfEventAttr, task: Option<u64>, cpu: i32) -> Result<Self, i64> {
+        if !prepare() || !ensure_installed() {
+            return Err(ENOMEM);
+        }
         if matches!(attr.bp_type, TYPE_EMPTY | TYPE_INVALID) {
             return Err(EINVAL);
         }
@@ -690,20 +700,50 @@ impl Drop for Breakpoint {
 
 type List = [Option<Arc<Core>>; REGISTERS];
 
-/// The perf breakpoints in the registers of a CPU, in the order that
-/// [`debugreg::set_perf_breakpoints`] had them, which numbers them.
-struct Installed(UnsafeCell<List>);
-
-// SAFETY: only its CPU uses an entry, with interrupts masked, and changes it
-// only while no breakpoint of it is armed, so that not even the #DB handler can
-// come in between.
-unsafe impl Sync for Installed {}
-
-static INSTALLED: [Installed; narf_lib::percpu::MAX_CPUS] =
-    [const { Installed(UnsafeCell::new([const { None }; REGISTERS])) }; narf_lib::percpu::MAX_CPUS];
+/// The perf breakpoints in the registers of each CPU, in the order that
+/// [`debugreg::set_perf_breakpoints`] had them, which numbers them. Only its CPU
+/// uses an entry, with interrupts masked, and changes it only while no breakpoint
+/// of it is armed, so that not even the #DB handler can come in between.
+/// [`ensure_installed`] makes them.
+static INSTALLED: [AtomicPtr<UnsafeCell<List>>; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; narf_lib::percpu::MAX_CPUS];
 /// How many breakpoints each CPU's entry has.
 static INSTALLED_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// Allocate the entry of every CPU that can run, which stays. `false` when there
+/// is no memory.
+fn ensure_installed() -> bool {
+    (INSTALLED.iter().take(narf_lib::smp::cpu_id_bound())).all(|slot| {
+        if !slot.load(Ordering::Acquire).is_null() {
+            return true;
+        }
+        let empty: List = [const { None }; REGISTERS];
+        let Ok(entry) = Box::try_new(UnsafeCell::new(empty)) else {
+            return false;
+        };
+        let entry = Box::into_raw(entry);
+        let published = slot.compare_exchange(
+            core::ptr::null_mut(),
+            entry,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if published.is_err() {
+            // SAFETY: made above, and nothing else has it.
+            drop(unsafe { Box::from_raw(entry) });
+        }
+        true
+    })
+}
+
+/// The entry of `cpu`. `None` before the first breakpoint is opened.
+fn installed(cpu: usize) -> Option<&'static UnsafeCell<List>> {
+    let entry = INSTALLED[cpu].load(Ordering::Acquire);
+    // SAFETY: an entry that is not null was published by `ensure_installed` and
+    // is never freed.
+    unsafe { entry.as_ref() }
+}
 
 /// Whether each CPU is in [`hits`]. A CPU that waits for a lock runs the calls
 /// that others make to it ([`cross_cpu`]), so a call can come in the middle of the
@@ -714,6 +754,9 @@ static IN_HITS: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
 
 /// Make `list` the breakpoints of this CPU, `cpu`. Interrupts are masked.
 fn apply(cpu: usize, list: List) {
+    let Some(entry) = installed(cpu) else {
+        return;
+    };
     let mut kept: List = [const { None }; REGISTERS];
     let mut registers = [PerfBreakpoint::default(); REGISTERS];
     let mut len = 0;
@@ -733,12 +776,12 @@ fn apply(cpu: usize, list: List) {
     unsafe { debugreg::set_perf_breakpoints(cpu, &[]) };
     // SAFETY: nothing of the entry is armed, and nothing else on this CPU can
     // run before this is done.
-    let old = unsafe { core::mem::replace(&mut *INSTALLED[cpu].0.get(), kept) };
+    let old = unsafe { core::mem::replace(&mut *entry.get(), kept) };
     INSTALLED_LEN[cpu].store(len, Ordering::Release);
     // SAFETY: as above. Every address is a user one (`parse`).
     unsafe { debugreg::set_perf_breakpoints(cpu, &registers[..len]) };
     // SAFETY: a shared look at what this CPU has just written.
-    let now = unsafe { &*INSTALLED[cpu].0.get() };
+    let now = unsafe { &*entry.get() };
     for gone in old.iter().flatten() {
         if !now.iter().flatten().any(|core| Arc::ptr_eq(core, gone)) {
             gone.cpus.clear(cpu, Ordering::AcqRel);
@@ -755,8 +798,11 @@ fn remove_here(core: u64) -> u64 {
     if IN_HITS[cpu].load(Ordering::Acquire) {
         return cross_cpu::AGAIN;
     }
+    let Some(entry) = installed(cpu) else {
+        return 0;
+    };
     // SAFETY: this CPU's entry, with interrupts masked.
-    let mut list = unsafe { &*INSTALLED[cpu].0.get() }.clone();
+    let mut list = unsafe { &*entry.get() }.clone();
     let mut found = false;
     for entry in &mut list {
         if entry
@@ -921,10 +967,13 @@ pub(super) fn on_cgroup_switch(task: u64, cpu: usize) {
 /// owed a SIGTRAP for. Returns whether an instruction breakpoint was among them.
 fn hits(numbers: u32, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> bool {
     let cpu = narf_lib::percpu::current_cpu();
+    let Some(entry) = installed(cpu) else {
+        return false;
+    };
     IN_HITS[cpu].store(true, Ordering::Release);
     // SAFETY: this CPU's entry, in its #DB handler: it does not change while
     // `IN_HITS` is set.
-    let list = unsafe { &*INSTALLED[cpu].0.get() };
+    let list = unsafe { &*entry.get() };
     let mut resume = false;
     for (n, core) in list.iter().enumerate() {
         let Some(core) = core.as_ref().filter(|_| numbers & (1 << n) != 0) else {

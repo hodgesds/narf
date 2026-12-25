@@ -64,8 +64,8 @@ impl SampledPages {
                     .as_mut()
                     .map_or(0, |reader| reader.page_size(address))
             } else {
-                // SAFETY: interrupts are masked. 0 is no kernel address.
-                unsafe { narf_memory::kernel_page_size(address) }
+                // 0 is no kernel address.
+                narf_memory::kernel_page_size(address)
             }
         };
         let (data_page_size, code_page_size) = (size_at(addr), size_at(ip));

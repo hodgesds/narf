@@ -304,6 +304,9 @@ pub(crate) fn get(tid: u64, watch: bool) -> Vec<u8> {
 /// takes its address and control in turn; a slot cut inside its address is
 /// EINVAL, and the first error stops it, the slots before keeping theirs.
 pub(super) fn set(tid: u64, watch: bool, buf: &[u8]) -> Result<(), i64> {
+    if !narf_arch::aarch64::debug::prepare() {
+        return Err(ENOMEM);
+    }
     crate::perf_event::with_room_for_ptrace_breakpoints(tid, usize::from(watch), |room| {
         set_within(tid, watch, buf, room)
     })

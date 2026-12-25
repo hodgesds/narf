@@ -340,12 +340,8 @@ pub(super) fn check_branches(attr: &PerfEventAttr) -> Result<(), i64> {
 /// (`PERF_PMU_CAP_EXTENDED_REGS`).
 pub(super) fn has_extended_regs(attr: &PerfEventAttr) -> bool {
     // PERF_REG_EXTENDED_MASK
-    const EXTENDED: u64 = if cfg!(target_arch = "x86_64") {
-        0xffff_ffff_0000_0000
-    } else {
-        0
-    };
-    (attr.sample_regs_user | attr.sample_regs_intr) & EXTENDED != 0
+    const EXTENDED: u64 = 0xffff_ffff_0000_0000;
+    cfg!(target_arch = "x86_64") && (attr.sample_regs_user | attr.sample_regs_intr) & EXTENDED != 0
 }
 
 /// What `perf_try_init_event` refuses once `event_init` has taken the event.

@@ -24,7 +24,9 @@
 //! `arch/arm64/kernel/hw_breakpoint.c`).
 
 use core::arch::asm;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 use narf_lib::percpu::MAX_CPUS;
 
@@ -76,18 +78,33 @@ impl PerfBreakpoint {
     }
 }
 
-/// What the slots of a CPU are to have, and which of them have what.
+/// What a CPU has of the user task that it runs.
+#[derive(Debug)]
+struct Running {
+    /// Which of [`Wanted::task_ctrl`] are enabled.
+    armed: AtomicU32,
+    /// `MDSCR_EL1.SS`.
+    step: AtomicBool,
+    /// [`TaskDebug::over`].
+    over: AtomicU8,
+}
+
+/// Only the CPU itself changes its entry, with interrupts masked.
+static RUNNING: [Running; MAX_CPUS] = [const {
+    Running {
+        armed: AtomicU32::new(0),
+        step: AtomicBool::new(false),
+        over: AtomicU8::new(0),
+    }
+}; MAX_CPUS];
+
+/// What the slots of a CPU are to have, and which of them have what. All-zero
+/// bytes are an empty one.
 #[derive(Debug)]
 struct Wanted {
-    /// The registers of the user task that the CPU runs, by slot, and which of
-    /// them are enabled.
+    /// The registers of the user task that the CPU runs, by slot.
     task_value: [AtomicU64; ALL_SLOTS],
     task_ctrl: [AtomicU32; ALL_SLOTS],
-    task_armed: AtomicU32,
-    /// `MDSCR_EL1.SS` for the task.
-    step: AtomicBool,
-    /// [`TaskDebug::over`] of the task.
-    over: AtomicU8,
     /// The perf core's: its breakpoints from the first on, its watchpoints from
     /// [`MAX_SLOTS`] on, and `perf_len` of each. `perf_number` is the place of
     /// each in the list that perf gave, and 1 more.
@@ -101,21 +118,6 @@ struct Wanted {
 }
 
 impl Wanted {
-    const fn new() -> Self {
-        Self {
-            task_value: [const { AtomicU64::new(0) }; ALL_SLOTS],
-            task_ctrl: [const { AtomicU32::new(0) }; ALL_SLOTS],
-            task_armed: AtomicU32::new(0),
-            step: AtomicBool::new(false),
-            over: AtomicU8::new(0),
-            perf_value: [const { AtomicU64::new(0) }; ALL_SLOTS],
-            perf_ctrl: [const { AtomicU32::new(0) }; ALL_SLOTS],
-            perf_number: [const { AtomicU8::new(0) }; ALL_SLOTS],
-            perf_len: [const { AtomicU8::new(0) }; 2],
-            held: [const { AtomicU8::new(0) }; ALL_SLOTS],
-        }
-    }
-
     /// Whether perf has nothing for the slots.
     fn no_perf(&self) -> bool {
         (self.perf_len.iter()).all(|len| len.load(Ordering::Relaxed) == 0)
@@ -138,8 +140,50 @@ impl Wanted {
     }
 }
 
-/// Only the CPU itself changes its entry, with interrupts masked.
-static WANTED: [Wanted; MAX_CPUS] = [const { Wanted::new() }; MAX_CPUS];
+/// What [`prepare`] has made for each CPU. Only the CPU itself changes what its
+/// entry points to, with interrupts masked.
+static WANTED: [AtomicPtr<Wanted>; MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+
+/// Allocate what every CPU that can run needs to have breakpoints in its slots,
+/// which then stays. Call it before the first [`TaskDebug::set_slots`] or
+/// [`set_perf_breakpoints`], where memory can be allocated. `false` when there
+/// is none.
+pub fn prepare() -> bool {
+    let layout = core::alloc::Layout::new::<Wanted>();
+    WANTED
+        .iter()
+        .take(narf_lib::smp::cpu_id_bound())
+        .all(|slot| {
+            if !slot.load(Ordering::Acquire).is_null() {
+                return true;
+            }
+            // SAFETY: `Wanted` does not have the size 0.
+            let memory = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<Wanted>();
+            if memory.is_null() {
+                return false;
+            }
+            let published = slot.compare_exchange(
+                core::ptr::null_mut(),
+                memory,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if published.is_err() {
+                // SAFETY: allocated above with `layout`, never published.
+                unsafe { alloc::alloc::dealloc(memory.cast(), layout) };
+            }
+            true
+        })
+}
+
+/// The entry of `cpu` in [`WANTED`], if it has one yet.
+fn wanted(cpu: usize) -> Option<&'static Wanted> {
+    let wanted = WANTED[cpu].load(Ordering::Acquire);
+    // SAFETY: an entry that is not null is a zeroed allocation, which is a valid
+    // `Wanted`, published by `prepare` and never freed.
+    unsafe { wanted.as_ref() }
+}
 
 /// `ID_AA64DFR0_EL1`: the breakpoint and watchpoint slots of this CPU, at
 /// most [`MAX_SLOTS`] each, and its debug architecture (`DebugVer`), as
@@ -253,28 +297,30 @@ impl TaskDebug {
         let armed = self.armed.load(Ordering::Relaxed);
         let over = self.over.load(Ordering::Relaxed);
         let step = self.step() || over != 0;
-        let wanted = &WANTED[cpu];
+        let running = &RUNNING[cpu];
         if armed == 0
             && !step
-            && wanted.task_armed.load(Ordering::Relaxed) == 0
-            && !wanted.step.load(Ordering::Relaxed)
+            && running.armed.load(Ordering::Relaxed) == 0
+            && !running.step.load(Ordering::Relaxed)
         {
             return;
         }
         // Masked, so no interrupt handler sees the per-CPU words and the
         // registers apart.
         narf_lib::sync::without_interrupts(|| {
-            let own = self.bvr.iter().chain(&self.wvr);
-            for (to, from) in wanted.task_value.iter().zip(own) {
-                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+            if let Some(wanted) = wanted(cpu) {
+                let own = self.bvr.iter().chain(&self.wvr);
+                for (to, from) in wanted.task_value.iter().zip(own) {
+                    to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                let own = self.bcr.iter().chain(&self.wcr);
+                for (to, from) in wanted.task_ctrl.iter().zip(own) {
+                    to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
             }
-            let own = self.bcr.iter().chain(&self.wcr);
-            for (to, from) in wanted.task_ctrl.iter().zip(own) {
-                to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-            wanted.task_armed.store(armed, Ordering::Relaxed);
-            wanted.step.store(step, Ordering::Relaxed);
-            wanted.over.store(over, Ordering::Relaxed);
+            running.armed.store(armed, Ordering::Relaxed);
+            running.step.store(step, Ordering::Relaxed);
+            running.over.store(over, Ordering::Relaxed);
             // SAFETY: the caller's contract, with interrupts masked.
             unsafe { reload(cpu) };
         });
@@ -287,26 +333,29 @@ impl TaskDebug {
 /// # Safety
 /// EL1, on CPU `cpu`, which the caller does not leave meanwhile.
 pub unsafe fn switch_out(cpu: usize) {
-    let wanted = &WANTED[cpu];
-    if wanted.task_armed.load(Ordering::Relaxed) == 0 && !wanted.step.load(Ordering::Relaxed) {
+    let running = &RUNNING[cpu];
+    if running.armed.load(Ordering::Relaxed) == 0 && !running.step.load(Ordering::Relaxed) {
         return;
     }
     narf_lib::sync::without_interrupts(|| {
-        wanted.task_armed.store(0, Ordering::Relaxed);
-        wanted.step.store(false, Ordering::Relaxed);
-        wanted.over.store(0, Ordering::Relaxed);
+        running.armed.store(0, Ordering::Relaxed);
+        running.step.store(false, Ordering::Relaxed);
+        running.over.store(0, Ordering::Relaxed);
         // SAFETY: the caller's contract, with interrupts masked.
         unsafe { reload(cpu) };
     });
 }
 
 /// Make `perf` the perf core's breakpoints and watchpoints on CPU `cpu`, all on
-/// user addresses. One that finds no slot is left out.
+/// user addresses, once [`prepare`] has been called. One that finds no slot is
+/// left out.
 ///
 /// # Safety
 /// EL1, on CPU `cpu`, with interrupts masked.
 pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]) {
-    let wanted = &WANTED[cpu];
+    let Some(wanted) = wanted(cpu) else {
+        return;
+    };
     if perf.is_empty() && wanted.no_perf() {
         return;
     }
@@ -361,14 +410,16 @@ fn place(task: u32, perf: usize, count: usize) -> [Option<usize>; MAX_SLOTS] {
 /// # Safety
 /// EL1, on CPU `cpu`, with interrupts masked.
 unsafe fn reload(cpu: usize) {
-    let wanted = &WANTED[cpu];
+    let running = &RUNNING[cpu];
+    // Without an entry no slot is to have anything.
+    let wanted = wanted(cpu);
     // Only the slots this CPU has: one a smaller CPU lacks is UNDEFINED
     // to write, and the task's breakpoint there does not fire on it.
     let (brps, wrps, _) = slots();
-    let task_armed = wanted.task_armed.load(Ordering::Relaxed);
-    let over = wanted.over.load(Ordering::Relaxed);
-    let step = wanted.step.load(Ordering::Relaxed);
-    if step || task_armed != 0 || !wanted.no_perf() {
+    let task_armed = wanted.map_or(0, |_| running.armed.load(Ordering::Relaxed));
+    let over = running.over.load(Ordering::Relaxed);
+    let step = running.step.load(Ordering::Relaxed);
+    if step || task_armed != 0 || wanted.is_some_and(|wanted| !wanted.no_perf()) {
         // SAFETY: EL1 (the caller's contract).
         unsafe { clear_os_lock() };
     }
@@ -380,22 +431,25 @@ unsafe fn reload(cpu: usize) {
     {
         let base = kind * MAX_SLOTS;
         let task = task_armed >> base;
-        let perf = usize::from(wanted.perf_len[kind].load(Ordering::Relaxed));
+        let perf = wanted.map_or(0, |wanted| wanted.perf_len[kind].load(Ordering::Relaxed));
+        let perf = usize::from(perf);
         let placed = place(task, perf, count);
         for (slot, place) in placed.into_iter().enumerate().take(count) {
             let n = base + slot;
             let held = place.map_or(0, |place| base + place + 1);
-            wanted.held[n].store(held as u8, Ordering::Relaxed);
             // toggle_bp_registers
             let on = (held != 0 || task & (1 << slot) != 0) && over & off == 0;
-            let (value, ctrl) = if on {
-                live |= 1 << n;
-                let (value, ctrl, _) = wanted.in_slot(n);
-                (value, ctrl)
-            } else if stale & (1 << n) != 0 {
-                (0, 0)
-            } else {
-                continue;
+            let own = wanted.map(|wanted| {
+                wanted.held[n].store(held as u8, Ordering::Relaxed);
+                wanted.in_slot(n)
+            });
+            let (value, ctrl) = match own.filter(|_| on) {
+                Some((value, ctrl, _)) => {
+                    live |= 1 << n;
+                    (value, ctrl)
+                }
+                None if stale & (1 << n) != 0 => (0, 0),
+                None => continue,
             };
             // SAFETY: EL1 (the caller's contract), and the CPU has the slot.
             unsafe { write_slot(kind == 1, slot, value, ctrl) };
@@ -429,9 +483,11 @@ impl Hits {
 /// `pc`, in the exception that one raised.
 pub fn breakpoints_at(pc: u64) -> Hits {
     let cpu = narf_lib::percpu::current_cpu();
-    let wanted = &WANTED[cpu];
     let armed = ARMED[cpu].load(Ordering::Relaxed);
     let mut hits = Hits::default();
+    let Some(wanted) = wanted(cpu) else {
+        return hits;
+    };
     for n in (0..MAX_SLOTS).filter(|n| armed & (1 << n) != 0) {
         let (value, ctrl, number) = wanted.in_slot(n);
         if value == pc & !3 && (ctrl >> 5) & (1 << (pc & 3)) != 0 {
@@ -464,10 +520,12 @@ fn distance(addr: u64, value: u64, ctrl: u32) -> u64 {
 /// be only near what is watched: with none that fits, the closest one is it.
 pub fn watchpoints_at(addr: u64, store: bool) -> Hits {
     let cpu = narf_lib::percpu::current_cpu();
-    let wanted = &WANTED[cpu];
     let armed = ARMED[cpu].load(Ordering::Relaxed);
     let access = if store { 2 } else { 1 };
     let mut hits = Hits::default();
+    let Some(wanted) = wanted(cpu) else {
+        return hits;
+    };
     let mut closest: Option<(u64, u8)> = None;
     for n in (MAX_SLOTS..ALL_SLOTS).filter(|n| armed & (1 << n) != 0) {
         let (value, ctrl, number) = wanted.in_slot(n);

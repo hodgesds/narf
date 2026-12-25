@@ -3853,11 +3853,12 @@ private scheduler TaskIds remain internal to event matching and memory lookup.
 `PHYS_ADDR`, `DATA_PAGE_SIZE` and `CODE_PAGE_SIZE` are looked up when the sample
 is taken, in the interrupt or NMI (`perf_pages.rs`, `perf_virt_to_phys`,
 `perf_get_page_size`): for a user address in the running program's region tables,
-if their lock is free, for a kernel address in the kernel's page tables. A size is
+if their lock is free, for a kernel address in the kernel's page tables, if their
+lock is free or the address is of the direct map or the image. A size is
 that of the page that maps the address, 4 KiB, 2 MiB or 1 GiB. A physical address
 is that of readable RAM of the program, of the direct map or of the kernel's
 image. All are 0 for an address that is not mapped, for none, and for what cannot
-be looked up at once; aarch64 looks up no kernel address outside the direct map.
+be looked up at once.
 The two weight union views are mutually exclusive.
 `PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
 disabled or running on whatever CPU, where a call on that CPU

@@ -225,30 +225,25 @@ pub fn kernel_phys_addr(address: u64) -> Option<PhysAddr> {
 }
 
 /// The size of the page that maps a kernel address, 0 if none does
-/// (`perf_get_page_size`).
-///
-/// # Safety
-/// Interrupts are masked, or this is an NMI. On x86 whoever frees a page table
-/// of the kernel first waits for an interrupt on every CPU
-/// (`free_empty_pt`), so none that is walked here goes meanwhile.
-pub unsafe fn kernel_page_size(address: u64) -> u64 {
-    // arm64 has the hardware tell the other CPUs and waits for none of them, so
-    // only what is mapped for good is looked at there.
-    if address >> 63 == 0 || (cfg!(target_arch = "aarch64") && kernel_phys_addr(address).is_none())
-    {
+/// (`perf_get_page_size`), or if that cannot be told now. For any context.
+pub fn kernel_page_size(address: u64) -> u64 {
+    if address >> 63 == 0 {
         return 0;
     }
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return 0;
     };
-    let address = VirtAddr::new(address);
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: the kernel's own root, which stays; the tables below it do as the
-    // caller's contract has it.
-    let leaf = unsafe { crate::x86_64::paging::leaf_flags_at(root, address) };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: as above.
-    let leaf = unsafe { crate::aarch64::paging::leaf_flags_at(root, address) };
+    // Whoever frees a page table of the kernel has taken it out of the one above
+    // with this lock held (`free_empty_pt`). An interrupt on every CPU does not
+    // do in its place: arm64 has none, and a hypervisor may flush the TLB of a
+    // CPU that it is not running. Those of the direct map and the image stay.
+    let guard = crate::paging::pt_lock_for(root).try_lock();
+    if guard.is_none() && kernel_phys_addr(address).is_none() {
+        return 0;
+    }
+    // SAFETY: the kernel's own root, which stays, as do the tables below it, by
+    // the lock or for good.
+    let leaf = unsafe { crate::paging::leaf_flags_at(root, VirtAddr::new(address)) };
     leaf.map_or(0, |(_, size)| size)
 }
 

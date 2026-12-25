@@ -906,6 +906,9 @@ pub mod aarch64::debug {
     pub const MAX_SLOTS: usize = 16;
     /// (breakpoint slots, watchpoint slots, DebugVer) of ID_AA64DFR0_EL1.
     pub fn slots() -> (usize, usize, u8);
+    /// Allocates what each CPU that can run needs to have breakpoints, before
+    /// the first is made. `false` when there is no memory.
+    pub fn prepare() -> bool;
     pub struct TaskDebug; // new, set_step, step, set_slots(bps, wps),
                           // step_over(watch), stepped_over,
                           // unsafe switch_in(cpu)

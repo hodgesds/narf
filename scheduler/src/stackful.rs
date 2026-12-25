@@ -8004,6 +8004,9 @@ pub mod tests {
         let task = KernelTask::new(core::future::ready(()));
         // An EL0-only (PMC 0b10) A64 breakpoint (BAS 0b1111), enabled.
         let bcr = 1 | (2 << 1) | (0xf << 5);
+        if !debug::prepare() {
+            return TestResult::Skip("no memory for the breakpoints of the CPUs");
+        }
         task.user_debug.set_slots(&[(0x1000, bcr)], &[]);
         task.user_debug.set_step(true);
         let cpu = this_cpu();
