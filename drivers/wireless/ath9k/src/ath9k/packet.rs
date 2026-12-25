@@ -994,7 +994,13 @@ impl<P: Port> Packet<P> {
         } else {
             None
         };
-        self.submit_inner(frame, |address| {
+        // `ieee80211_nullfunc_get` puts a QoS Null frame on `IEEE80211_AC_VO`.
+        let queue = if self.qos.is_some() && frame.first() == Some(&0xc8) {
+            super::qos::queue(7)
+        } else {
+            0
+        };
+        self.submit_queue(frame, queue, |address| {
             descriptor::transmit(copy.as_deref().unwrap_or(frame), local, address, rate)
         })
     }
