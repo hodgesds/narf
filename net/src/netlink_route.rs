@@ -2461,13 +2461,12 @@ fn change_own_loopback_link(
         if mtu > i32::MAX as u32 {
             return Err(EINVAL);
         }
-        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))
-            .ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))?;
     }
     setlink_name("lo", net_ns_id, authority, rename)?;
     if change & IFF_UP != 0 {
         let up = crate::iface::LoopbackChange::Link(flags & IFF_UP != 0);
-        crate::iface::change_namespace_loopback(net_ns_id, up).ok_or(ENODEV)?;
+        crate::iface::change_namespace_loopback(net_ns_id, up)?;
     }
     Ok(())
 }
@@ -2501,7 +2500,7 @@ fn change_own_loopback_ipv6(
         if prefix_len > 128 {
             return Err((EINVAL, Some("ipv6: Invalid prefix length")));
         }
-        crate::ipv6::addrs::add_in(
+        return crate::ipv6::addrs::add_for_task_in(
             net_ns_id,
             crate::ipv6::addrs::Ipv6IfAddr {
                 iface: alloc::string::String::from("lo"),
@@ -2513,8 +2512,8 @@ fn change_own_loopback_ipv6(
                 valid_deadline_ns: u64::MAX,
                 temporary: false,
             },
-        );
-        return Ok(());
+        )
+        .map_err(|errno| (errno, None));
     }
     // `inet6_addr_del` matches prefix length and address. The built-in
     // `::1` belongs to the device's up state and is not deleted here.
@@ -3000,9 +2999,10 @@ impl MutationAuthority<'_> {
 }
 
 /// The most addresses, routes and rules together that a network namespace other
-/// than the initial one has. Linux has no number: it charges each to the memory
-/// cgroup of the task that adds it (`GFP_KERNEL_ACCOUNT`), which NARF does for
-/// user memory only.
+/// than the initial one has. Linux has no number, only the memory cgroup of the
+/// task that adds one, to which each is charged here too
+/// ([`crate::obj_memory`]). The number is for how long the lists of addresses and
+/// rules, which are looked through with interrupts off, can get.
 const MAX_CONFIGURED: usize = 65_536;
 
 /// Whether namespace `net_ns_id` may have one address, route or rule more
@@ -3306,8 +3306,7 @@ fn apply_mutation(
                             net_ns_id,
                             crate::iface::LoopbackChange::AddIpv4(addr, prefix_len),
                         )
-                        .map(|_| ())
-                        .ok_or(ENODEV);
+                        .map(|_| ());
                     }
                     let admin = authority.for_iface(&iface_name)?;
                     let exists = ipv4_addrs_of(admin.iface_name())
@@ -3391,8 +3390,7 @@ fn apply_mutation(
                         net_ns_id,
                         crate::iface::LoopbackChange::DelIpv4(addr, prefix),
                     )
-                    .map(|_| ())
-                    .ok_or(ENODEV),
+                    .map(|_| ()),
                     (None, Some(admin)) => admin.del_ipv4(addr, prefix).map_err(admin_errno),
                     (None, None) => Err(ENODEV),
                 };
@@ -3891,11 +3889,7 @@ fn apply_mutation(
                 table,
             };
             let exclusive = hdr.flags & NLM_F_EXCL != 0;
-            if crate::route::fib_rule_insert(rule, priority, exclusive) {
-                Ok(())
-            } else {
-                Err(EEXIST)
-            }
+            crate::route::fib_rule_insert(rule, priority, exclusive)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),

@@ -2568,7 +2568,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
         // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
         // An address of the namespace's own `lo` counts like any other.
         let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
-        if crate::iface::change_namespace_loopback(NET, on_lo) != Some(true) {
+        if crate::iface::change_namespace_loopback(NET, on_lo) != Ok(true) {
             return Err("no address on the namespace's lo");
         }
         crate::route::fill_rules_for_test(NET, MAX_CONFIGURED - 1);

@@ -52,6 +52,7 @@ use alloc::vec::Vec;
 
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 
@@ -149,6 +150,9 @@ pub struct FibAlias {
     pub(crate) onlink: bool,
     /// `fa_default`: which of the default routes was taken last.
     pub(crate) default_at: i32,
+    /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
+    /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
+    pub(crate) _memory: ObjMemory,
 }
 
 impl From<Route> for FibAlias {
@@ -160,11 +164,15 @@ impl From<Route> for FibAlias {
             silent: false,
             onlink: false,
             default_at: -1,
+            _memory: ObjMemory::default(),
         }
     }
 }
 
 impl FibAlias {
+    /// What a route of its own prefix takes.
+    pub(crate) const MEMORY: usize = PrefixTrie::<Self>::NODE + size_of::<Self>();
+
     /// `fib_find_alias`: the order of the routes of one prefix, the highest
     /// type of service first, then the lowest metric.
     fn rank(&self) -> (core::cmp::Reverse<u8>, u32) {
@@ -395,11 +403,16 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
 /// NLM_F_APPEND puts it behind them, and none of these before them. The very
 /// same route twice is `EEXIST`. A route is made only with NLM_F_CREATE
 /// (`ENOENT`). A caller that may not change `any_iface` takes no route out of
-/// another device away (`EPERM`).
+/// another device away (`EPERM`). `ENOBUFS` when the memory cgroup of the task
+/// has no room for it.
 pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
     use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
-    use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+    use narf_lib::errno::{EEXIST, ENOBUFS, ENOENT, EPERM};
     let has = |flag: u16| nlflags & flag != 0;
+    let alias = FibAlias {
+        _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
+        ..alias
+    };
     let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);
@@ -705,6 +718,7 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
     let of_rules = |priorities: core::ops::RangeInclusive<u32>| {
         rules
             .iter()
+            .map(|r| &r.rule)
             .filter(move |r| priorities.contains(&r.priority) && r.selects(mark))
             .map(|r| r.table)
     };
@@ -775,41 +789,69 @@ impl FibRule {
     }
 }
 
-static FIB_RULES: PerNet<Vec<FibRule>> = PerNet::new(Vec::new());
+/// A rule as the namespace keeps it (`struct fib_rule`).
+#[derive(Debug)]
+struct HeldRule {
+    rule: FibRule,
+    /// `fib_nl2rule` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: ObjMemory,
+}
+
+impl From<FibRule> for HeldRule {
+    fn from(rule: FibRule) -> Self {
+        Self {
+            rule,
+            _memory: ObjMemory::default(),
+        }
+    }
+}
+
+static FIB_RULES: PerNet<Vec<HeldRule>> = PerNet::new(Vec::new());
 
 pub fn fib_rule_add(rule: FibRule) {
     let rules = FIB_RULES.of_mut(rule.net_ns_id);
     let mut rules = rules.lock();
-    rules.retain(|r| r.priority != rule.priority);
-    rules.push(rule);
-    rules.sort_by_key(|r| r.priority);
+    rules.retain(|r| r.rule.priority != rule.priority);
+    rules.push(rule.into());
+    rules.sort_by_key(|r| r.rule.priority);
 }
 
 /// `fib_nl_newrule`: add `rule` behind those of its priority; without a
 /// `priority`, ahead of all but the one for the local table
-/// (`fib_default_rule_pref`). `false` when `exclusive` (NLM_F_EXCL) and there
-/// is one just like it.
-pub(crate) fn fib_rule_insert(rule: FibRule, priority: Option<u32>, exclusive: bool) -> bool {
+/// (`fib_default_rule_pref`). `EEXIST` when `exclusive` (NLM_F_EXCL) and there
+/// is one just like it, `ENOMEM` when the memory cgroup of the task has no room
+/// for it.
+pub(crate) fn fib_rule_insert(
+    rule: FibRule,
+    priority: Option<u32>,
+    exclusive: bool,
+) -> Result<(), i32> {
+    use narf_lib::errno::{EEXIST, ENOMEM};
+    let memory = ObjMemory::take(size_of::<HeldRule>(), ENOMEM as i32)?;
     let rules = FIB_RULES.of_mut(rule.net_ns_id);
     let mut rules = rules.lock();
     let first = rules
         .first()
-        .map_or(MAIN_PRIORITY, |r| r.priority.min(MAIN_PRIORITY));
+        .map_or(MAIN_PRIORITY, |r| r.rule.priority.min(MAIN_PRIORITY));
     let priority = priority.unwrap_or(first.saturating_sub(1));
     let rule = FibRule { priority, ..rule };
-    if exclusive && rules.contains(&rule) {
-        return false;
+    if exclusive && rules.iter().any(|r| r.rule == rule) {
+        return Err(EEXIST as i32);
     }
-    let at = rules.partition_point(|r| r.priority <= priority);
-    rules.insert(at, rule);
-    true
+    let at = rules.partition_point(|r| r.rule.priority <= priority);
+    let held = HeldRule {
+        rule,
+        _memory: memory,
+    };
+    rules.insert(at, held);
+    Ok(())
 }
 
 /// `fib_nl_delrule`: remove the first rule for which `named` holds.
 pub(crate) fn fib_rule_delete_if(net_ns_id: u64, named: impl Fn(&FibRule) -> bool) -> bool {
     let rules = FIB_RULES.of(net_ns_id);
     let mut rules = rules.lock();
-    let Some(at) = rules.iter().position(named) else {
+    let Some(at) = rules.iter().position(|r| named(&r.rule)) else {
         return false;
     };
     rules.remove(at);
@@ -820,12 +862,14 @@ pub fn fib_rule_delete(net_ns_id: u64, priority: u32) -> bool {
     let rules = FIB_RULES.of(net_ns_id);
     let mut rules = rules.lock();
     let before = rules.len();
-    rules.retain(|r| r.priority != priority);
+    rules.retain(|r| r.rule.priority != priority);
     rules.len() != before
 }
 
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
-    FIB_RULES.of(net_ns_id).lock().to_vec()
+    let rules = FIB_RULES.of(net_ns_id);
+    let rules = rules.lock();
+    rules.iter().map(|r| r.rule).collect()
 }
 
 /// `ip_route_output` with `flowi4_mark` (SO_MARK, #4093): the table of
@@ -1092,7 +1136,8 @@ pub(crate) fn fill_rules_for_test(net_ns_id: u64, n: usize) {
         table: 0,
     };
     let rules = FIB_RULES.of_mut(net_ns_id);
-    rules.lock().extend((0..n as u32).map(rule));
+    let held = (0..n as u32).map(|priority| HeldRule::from(rule(priority)));
+    rules.lock().extend(held);
 }
 
 /// Flush the routing table. For unit tests only.

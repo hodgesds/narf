@@ -46,6 +46,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 
@@ -126,7 +127,12 @@ struct NamespacedRoute {
     silent_since: Option<u64>,
     /// [`ask_silent_routers`] is to ask the gateway again.
     ask: bool,
+    /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
+    _memory: ObjMemory,
 }
+
+/// What a route of its own prefix takes.
+pub(super) const ROUTE_MEMORY: usize = Fib6::NODE + size_of::<NamespacedRoute>();
 
 impl NamespacedRoute {
     fn new(net_ns_id: u64, route: Route, learned: bool) -> Self {
@@ -136,6 +142,7 @@ impl NamespacedRoute {
             learned,
             silent_since: None,
             ask: false,
+            _memory: ObjMemory::default(),
         }
     }
 

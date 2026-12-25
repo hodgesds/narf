@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_io::pool::DmaPool;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::obj_memory::ObjMemory;
+
 pub use crate::txq::TxSkbInfo;
 
 #[path = "iface_admin.rs"]
@@ -2739,7 +2741,15 @@ pub const LOOPBACK_IFINDEX: u32 = 1;
 struct NamespaceLoopbackEntry {
     entry: NetIfaceEntry,
     /// `in_dev->ifa_list` in insertion order; `entry.ipv4` is its head.
-    ipv4: Vec<([u8; 4], u8)>,
+    ipv4: Vec<LoopbackAddr>,
+}
+
+/// An address and prefix length of a [`NamespaceLoopbackEntry`].
+#[derive(Debug)]
+struct LoopbackAddr {
+    addr: ([u8; 4], u8),
+    /// As for the addresses of other devices ([`crate::ifaddr`]).
+    _memory: ObjMemory,
 }
 
 static NAMESPACE_LOOPBACKS: IrqSafeSpinLock<
@@ -2815,7 +2825,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
     Some(NamespaceLoopback {
         ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
-        ipv4: lo.ipv4.clone(),
+        ipv4: lo.ipv4.iter().map(|a| a.addr).collect(),
         mtu: lo.entry.mtu,
         stats: stats_of(&lo.entry),
     })
@@ -2836,13 +2846,22 @@ pub enum LoopbackChange {
     Mtu(u32),
 }
 
-/// Apply `change` to `net_ns_id`'s own `lo`. `None` when the namespace has
-/// none (the initial namespace's `lo` changes through its `AdminHandle`);
-/// `Some(false)` when nothing changed, e.g. an address already present.
-pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Option<bool> {
+/// Apply `change` to `net_ns_id`'s own `lo`. `ENODEV` when the namespace has
+/// none (the initial namespace's `lo` changes through its `AdminHandle`),
+/// `ENOBUFS` when the memory cgroup of the task has no room for an address;
+/// `Ok(false)` when nothing changed, e.g. an address already present.
+pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
+    let memory = match change {
+        LoopbackChange::AddIpv4(..) | LoopbackChange::SetPrimaryIpv4(..) => {
+            crate::ifaddr::addr_memory()?
+        }
+        _ => ObjMemory::default(),
+    };
     let changed = {
         let mut g = NAMESPACE_LOOPBACKS.lock();
-        let lo = g.get_mut(&net_ns_id)?;
+        let lo = g
+            .get_mut(&net_ns_id)
+            .ok_or(narf_lib::errno::ENODEV as i32)?;
         match change {
             LoopbackChange::Link(up) => {
                 let changed = lo.entry.link_up != up;
@@ -2851,29 +2870,33 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
                     // `inetdev_event(NETDEV_UP)`: a loopback device gets
                     // 127.0.0.1/8; `inet_insert_ifa` drops it when the same
                     // address is already configured.
-                    lo.insert_ipv4([127, 0, 0, 1], 8);
+                    lo.insert_ipv4([127, 0, 0, 1], 8, memory);
                 }
                 changed
             }
-            LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len),
+            LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len, memory),
             LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
                 let new = (addr, prefix_len);
-                if lo.ipv4.first() == Some(&new) {
-                    return Some(false);
+                if lo.ipv4.first().is_some_and(|a| a.addr == new) {
+                    return Ok(false);
                 }
                 if !lo.ipv4.is_empty() {
                     lo.ipv4.remove(0);
                 }
-                lo.ipv4.retain(|a| *a != new);
-                lo.ipv4.insert(0, new);
+                lo.ipv4.retain(|a| a.addr != new);
+                let first = LoopbackAddr {
+                    addr: new,
+                    _memory: memory,
+                };
+                lo.ipv4.insert(0, first);
                 lo.entry.ipv4 = addr;
                 true
             }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
-                let at = lo.ipv4.iter().position(|a| *a == (addr, prefix_len));
+                let at = lo.ipv4.iter().position(|a| a.addr == (addr, prefix_len));
                 if let Some(at) = at {
                     lo.ipv4.remove(at);
-                    lo.entry.ipv4 = lo.ipv4.first().map_or([0; 4], |(a, _)| *a);
+                    lo.entry.ipv4 = lo.ipv4.first().map_or([0; 4], |a| a.addr.0);
                 }
                 at.is_some()
             }
@@ -2894,17 +2917,20 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
             crate::route::device_down(net_ns_id, "lo");
         }
     }
-    Some(changed)
+    Ok(changed)
 }
 
 impl NamespaceLoopbackEntry {
     /// `__inet_insert_ifa`: append unless the same address and prefix is
     /// already there; the first address is the primary.
-    fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8) -> bool {
-        if self.ipv4.contains(&(addr, prefix_len)) {
+    fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8, memory: ObjMemory) -> bool {
+        if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
             return false;
         }
-        self.ipv4.push((addr, prefix_len));
+        self.ipv4.push(LoopbackAddr {
+            addr: (addr, prefix_len),
+            _memory: memory,
+        });
         if self.entry.ipv4 == [0; 4] {
             self.entry.ipv4 = addr;
         }
@@ -5287,17 +5313,20 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// [`add_addr`]; `prefix_route` false is an address added with
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
-    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route);
+    let memory = ObjMemory::default();
+    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route, memory);
 }
 
 /// [`add_addr_with`] for an address whose link leads to `peer`
-/// (`ip addr add ADDR peer PEER`).
+/// (`ip addr add ADDR peer PEER`), with the `memory` of
+/// [`crate::ifaddr::addr_memory`] if a program asked for it.
 pub(crate) fn add_peer_addr(
     iface_name: &str,
     addr: [u8; 4],
     peer: [u8; 4],
     prefix_len: u8,
     prefix_route: bool,
+    memory: ObjMemory,
 ) {
     crate::ifaddr::iface_add_peer(
         iface_name,
@@ -5305,6 +5334,7 @@ pub(crate) fn add_peer_addr(
         crate::ipv4::Ipv4Addr(peer),
         prefix_len,
         prefix_route,
+        memory,
     );
     // The first address a device gets is its primary: the source address
     // the stack sends from (Linux `inet_select_addr` picks the primary).
@@ -5321,7 +5351,12 @@ pub(crate) fn add_peer_addr(
 
 /// Keep the source used by transmit in sync with the address table. The
 /// gateway belongs to route configuration and is independent of this change.
-pub(crate) fn set_primary_ipv4(dev: &NetIfaceSnapshot, addr: [u8; 4], prefix_len: u8) {
+pub(crate) fn set_primary_ipv4(
+    dev: &NetIfaceSnapshot,
+    addr: [u8; 4],
+    prefix_len: u8,
+    memory: ObjMemory,
+) {
     use crate::ipv4::Ipv4Addr;
     crate::ifaddr::replace_primary(
         dev.net_ns_id,
@@ -5331,6 +5366,7 @@ pub(crate) fn set_primary_ipv4(dev: &NetIfaceSnapshot, addr: [u8; 4], prefix_len
             addr: Ipv4Addr(addr),
             prefix_len,
         },
+        memory,
     );
     if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
         ifaces
@@ -5386,7 +5422,7 @@ pub(crate) fn is_configured_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
     let on_loopback = NAMESPACE_LOOPBACKS
         .lock()
         .get(&net_ns_id)
-        .is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip));
+        .is_some_and(|lo| lo.ipv4.iter().any(|a| a.addr.0 == ip));
     if on_loopback {
         return true;
     }

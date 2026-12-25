@@ -1318,10 +1318,11 @@ counters; it returns `None` for the initial namespace. A frame sent on it is
 received on it, in that namespace only. Kernel IPv6 frames are dropped there
 until the IPv6 receive path takes its device rather than a name.
 
-`iface::change_namespace_loopback(ns, LoopbackChange) -> Option<bool>` is the
-only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
+`iface::change_namespace_loopback(ns, LoopbackChange) -> Result<bool, i32>` is
+the only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
 `AddIpv4(addr, prefix)`, `DelIpv4(addr, prefix)` or `Mtu(mtu)`. It returns
-`None` when the namespace has no `lo` of its own and `Some(false)` when
+`ENODEV` when the namespace has no `lo` of its own, `ENOBUFS` when the memory
+cgroup of the task has no room for an address, and `Ok(false)` when
 nothing changed. It applies the Linux side effects: bringing `lo` up adds
 127.0.0.1/8 unless that address is already there (`inetdev_event`
 NETDEV_UP), and it holds `::1/128` while it is up. Taking it down keeps its

@@ -2365,6 +2365,8 @@ fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
         narf_net::AdminError::DeviceError(19) => FsError::NoDevice,
         narf_net::AdminError::DeviceError(16) => FsError::Busy,
+        // No room in the memory cgroup of the task.
+        narf_net::AdminError::DeviceError(12 | 105) => FsError::OutOfMemory,
         narf_net::AdminError::DeviceError(95) => FsError::Unsupported,
         narf_net::AdminError::DeviceError(_) => FsError::Io(narf_block::BlockError::IOError),
         narf_net::AdminError::AuthorityRevoked => FsError::OperationNotPermitted,
@@ -5339,7 +5341,9 @@ impl FileOps for SocketFile {
                             LoopbackChange::SetPrimaryIpv4(addr, prefix)
                         };
                         narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
-                            .ok_or(FsError::NoDevice)?;
+                            .map_err(|e| {
+                                map_admin_ioctl_error(narf_net::AdminError::DeviceError(e))
+                            })?;
                     } else {
                         let admin = delegated
                             .or_else(|| narf_net::kernel_admin(&name))
@@ -5414,7 +5418,7 @@ impl FileOps for SocketFile {
                         _ => return Err(FsError::Unsupported),
                     };
                     narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
-                        .ok_or(FsError::NoDevice)?;
+                        .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                     return Ok(0);
                 }
                 SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR => {

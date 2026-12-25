@@ -162,6 +162,7 @@ pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
+mod obj_memory;
 mod per_net;
 pub mod pkt;
 pub mod pkt_coap;

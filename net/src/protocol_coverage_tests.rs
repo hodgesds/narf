@@ -670,7 +670,7 @@ fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
     const NS: u64 = 0x6c6f_0079;
     const PORT: u16 = 30_211;
     crate::create_network_namespace(NS);
-    crate::iface::change_namespace_loopback(NS, crate::iface::LoopbackChange::Link(true));
+    let _ = crate::iface::change_namespace_loopback(NS, crate::iface::LoopbackChange::Link(true));
     let queued = match (
         udp_bind_in(NS, SocketAddrV4::new(LOOPBACK, PORT), Default::default()),
         crate::iface::lookup_in(NS, "lo"),

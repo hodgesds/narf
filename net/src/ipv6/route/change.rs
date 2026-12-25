@@ -14,11 +14,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+use narf_lib::errno::{EEXIST, ENOENT, ENOMEM, EPERM};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
+use super::{
+    forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES,
+    ROUTE_MEMORY,
+};
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+use crate::obj_memory::ObjMemory;
 use crate::prefix_trie::At;
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
@@ -68,16 +72,19 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 /// siblings of that one go; with nothing to replace it is `ENOENT` unless
 /// NLM_F_CREATE is set too. Without NLM_F_CREATE a route is still added. A
 /// caller that may not change `any_iface` takes no route out of another device
-/// away (`EPERM`).
+/// away (`EPERM`). `ENOMEM` when the memory cgroup of the task has no room for it.
 pub(crate) fn insert_in(
     net_ns_id: u64,
     route: Route,
     nlflags: u16,
     any_iface: bool,
 ) -> Result<(), i32> {
+    let entry = NamespacedRoute {
+        _memory: ObjMemory::take(ROUTE_MEMORY, ENOMEM as i32)?,
+        ..NamespacedRoute::new(net_ns_id, route, false)
+    };
     let routes = ROUTES.of_mut(net_ns_id);
     let mut g = routes.lock();
-    let entry = NamespacedRoute::new(net_ns_id, route, false);
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
     let equals = node.map(|node| (node, of_metric(g.items(node), entry.route.metric)));

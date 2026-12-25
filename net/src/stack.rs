@@ -385,12 +385,14 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
+        let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
         crate::iface::add_peer_addr(
             &self.iface_name,
             addr,
             peer,
             prefix_len,
             ifa_flags & IFA_F_NOPREFIXROUTE == 0,
+            memory,
         );
         crate::route::address_added(&self.iface_name);
         Ok(())
@@ -404,7 +406,8 @@ impl AdminHandle {
             return Err(AdminError::InvalidPrefix);
         }
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
-        crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
+        let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
+        crate::iface::set_primary_ipv4(&dev, addr, prefix_len, memory);
         crate::route::address_added(&self.iface_name);
         Ok(())
     }
@@ -439,8 +442,8 @@ impl AdminHandle {
             addr,
             prefix_len,
             config,
-        );
-        Ok(())
+        )
+        .map_err(AdminError::DeviceError)
     }
 
     pub fn del_ipv6(&self, addr: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {

@@ -29,6 +29,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_lib::errno::ENOBUFS;
+
+use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 
 use super::route::{self, Route};
@@ -91,7 +94,13 @@ struct NamespacedAddr {
     /// The address has no on-link route of its own for its prefix
     /// (`IFA_F_NOPREFIXROUTE`).
     noprefixroute: bool,
+    /// `ipv6_add_addr` allocates with `__GFP_ACCOUNT`. Empty for an address that
+    /// the kernel gave itself.
+    _memory: ObjMemory,
 }
+
+/// What a configured address and the route to its prefix take.
+const ADDR_MEMORY: usize = size_of::<NamespacedAddr>() + route::ROUTE_MEMORY;
 
 /// What an RTM_NEWADDR asks for beside the address (`struct ifa6_config`).
 #[derive(Copy, Clone, Debug)]
@@ -253,6 +262,18 @@ pub fn add(addr: Ipv6IfAddr) {
 }
 
 pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
+    insert_in(net_ns_id, addr, ObjMemory::default());
+}
+
+/// [`add_in`] for a program: `ENOBUFS` when the memory cgroup of the task has no
+/// room for the address.
+pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i32> {
+    let memory = ObjMemory::take(size_of::<NamespacedAddr>(), ENOBUFS as i32)?;
+    insert_in(net_ns_id, addr, memory);
+    Ok(())
+}
+
+fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
     let existed = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
@@ -266,6 +287,7 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
             announce: false,
             // Its owner installs its routes.
             noprefixroute: true,
+            _memory: memory,
         });
         existed
     };
@@ -280,7 +302,8 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
 /// is tentative until nobody on the link claims it, or used at once with
 /// [`IFA_F_NODAD`]; a known one takes the new lifetimes and keeps its prefix
 /// length and what the detection found. Its prefix is on the link while it is
-/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given.
+/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given. `ENOBUFS` when the memory
+/// cgroup of the task has no room for a new one.
 #[inline(never)]
 pub(crate) fn configure_in(
     net_ns_id: u64,
@@ -288,7 +311,8 @@ pub(crate) fn configure_in(
     addr: [u8; 16],
     prefix_len: u8,
     config: Ifa6Config,
-) {
+) -> Result<(), i32> {
+    let memory = ObjMemory::take(ADDR_MEMORY, ENOBUFS as i32)?;
     ensure_notifier();
     let now_ns = narf_scheduler::narf_time::monotonic_ns();
     let deadline = |lifetime_s: u32| match lifetime_s {
@@ -311,7 +335,15 @@ pub(crate) fn configure_in(
         valid_deadline_ns: deadline(config.valid_lft),
         temporary: false,
     };
-    let had_prefix_route = add_configured(net_ns_id, &mut entry, dad, noprefixroute, now_ns);
+    let new = NamespacedAddr {
+        net_ns_id,
+        addr: entry.clone(),
+        dad,
+        announce: false,
+        noprefixroute,
+        _memory: memory,
+    };
+    let had_prefix_route = add_configured(new, &mut entry, now_ns);
     if !noprefixroute {
         add_prefix_route(net_ns_id, &entry, config.rt_priority);
     } else if had_prefix_route == Some(true) {
@@ -322,7 +354,7 @@ pub(crate) fn configure_in(
         super::timer::arm_gc();
     }
     if had_prefix_route.is_some() {
-        return;
+        return Ok(());
     }
     mc_hw_addr(net_ns_id, iface, &addr, true);
     match dad {
@@ -331,19 +363,14 @@ pub(crate) fn configure_in(
         Some(_) => super::timer::arm_tick(),
         None => {}
     }
+    Ok(())
 }
 
-/// Enter `entry`, or change the one that is known to it, and bring `entry` up
-/// to what the table holds then. For a known one, returns whether it had a
-/// prefix route without an end.
-fn add_configured(
-    net_ns_id: u64,
-    entry: &mut Ipv6IfAddr,
-    dad: Option<Dad>,
-    noprefixroute: bool,
-    now_ns: u64,
-) -> Option<bool> {
-    let addrs = ADDRS.of_mut(net_ns_id);
+/// Enter `new`, whose address is `entry`, or change the one that is known to it,
+/// and bring `entry` up to what the table holds then. For a known one, returns
+/// whether it had a prefix route without an end.
+fn add_configured(mut new: NamespacedAddr, entry: &mut Ipv6IfAddr, now_ns: u64) -> Option<bool> {
+    let addrs = ADDRS.of_mut(new.net_ns_id);
     let mut g = addrs.lock();
     let known = g
         .iter_mut()
@@ -357,19 +384,14 @@ fn add_configured(
         };
         let had_prefix_route = e.addr.permanent() && !e.noprefixroute;
         e.addr = entry.clone();
-        e.noprefixroute = noprefixroute;
+        e.noprefixroute = new.noprefixroute;
         return Some(had_prefix_route);
     }
-    if dad.is_none() {
+    if new.dad.is_none() {
         entry.state = entry.usable_state(now_ns);
+        new.addr.state = entry.state;
     }
-    g.push(NamespacedAddr {
-        net_ns_id,
-        addr: entry.clone(),
-        dad,
-        announce: false,
-        noprefixroute,
-    });
+    g.push(new);
     None
 }
 
@@ -556,6 +578,7 @@ pub(super) fn autoconf_in(
             dad,
             announce: dad.is_none(),
             noprefixroute: false,
+            _memory: ObjMemory::default(),
         });
     }
     mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
@@ -660,6 +683,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         dad,
         announce: dad.is_none(),
         noprefixroute: false,
+        _memory: ObjMemory::default(),
     });
     mc_hw_addr(net_ns_id, iface, &next_addr, true);
     super::timer::arm_tick();
