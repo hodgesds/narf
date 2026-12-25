@@ -1985,6 +1985,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
         owner.cpu_timers.close();
         owner.io_group.leave(&owner.io_accounting);
         owner.cred.release();
+        crate::task_events::freed(&owner.cputime);
     }
     // Every retained-target transaction takes this task's binding gate before
     // revalidating TASKS. Unregistration therefore needs no shared process
