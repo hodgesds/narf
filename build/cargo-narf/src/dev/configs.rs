@@ -1265,8 +1265,8 @@ mod tests {
 
     #[test]
     fn sound_config_snd_dummy_m_hda_acp_m_refused() {
-        let config = resolve_text("[drivers.sound]\nsnd_dummy = \"m\"\n")
-            .expect("snd_dummy m resolves");
+        let config =
+            resolve_text("[drivers.sound]\nsnd_dummy = \"m\"\n").expect("snd_dummy m resolves");
         assert!(config
             .features
             .iter()
