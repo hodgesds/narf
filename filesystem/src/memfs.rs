@@ -4490,11 +4490,14 @@ impl DirOps for MemDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let file = Arc::new(MemFile::new(&self.superblock, &[])?);
+            // `shmem_tmpfile` -> `shmem_get_inode`: the owner's quota is charged
+            // before there is an inode.
+            let perms = (mode & 0o7777) as u16;
+            let file = MemFile::new_with_attrs(&self.superblock, &[], perms, uid, gid)?;
             file.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            file.perms.store(mode & 0o7777, Ordering::Relaxed);
+            let file = Arc::new(file);
             // An O_TMPFILE inode has NO name: `shmem_tmpfile` reaches
             // `d_tmpfile`, which does `inode_dec_link_count(inode)` from 1
             // to 0. `fstat` on the fd reporting `st_nlink == 0` is how
