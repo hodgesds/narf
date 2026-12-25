@@ -178,7 +178,8 @@ the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
 (`CAP_SYS_ADMIN`, once, ≤ 128 bytes); options are `EBUSY` once a keyed
 operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
 when an address is requested); accepted before the key, it answers `ENOKEY`
-until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
+until the parent is keyed, unless the key of the hash is optional (`blake2b-*`,
+`blake2s-*`, `crc32`, `crc32c`). Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
 none of its input, so its message may be of any length. Cipher
