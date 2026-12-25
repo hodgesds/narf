@@ -171,6 +171,16 @@ also consult upstream Linux GPL sources.
   transfer may be outstanding per endpoint (isochronous
   pipeline depth 1, unlike xHCI), and stale handles fail
   closed by generation after disconnect.
+  An unlinked queue head, its descriptors and its transfer buffers
+  stay allocated until a running controller has let go of them:
+  three frame boundaries on all three kinds, on EHCI also an
+  async-advance cycle, an overlay at rest and a second cycle (Linux
+  `end_unlink_async`; a cycle counts as ended after 10 ms,
+  `ehci_iaa_watchdog`), on OHCI also `HcControlCurrentED` and
+  `HcBulkCurrentED` elsewhere. Queue heads are released in the order
+  they were unlinked in. An endpoint with a cancelled transfer refuses
+  a new one until then, and goes on with the data toggle that the
+  controller left.
 
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most
