@@ -108,6 +108,8 @@ pub(in crate::ath9k) struct Peer {
     rx_sequence: u16,
     /// Accept uplink QoS TIDs 0..7 (N85Q); otherwise only TID0.
     pub(in crate::ath9k) qos_tids: bool,
+    /// Null frames of connection polls.
+    pub(in crate::ath9k) nulls: Vec<Vec<u8>>,
     pub(in crate::ath9k) ps_test: bool,
     pub(in crate::ath9k) ps_asleep: bool,
     pub(in crate::ath9k) ps_notices: Vec<Vec<u8>>,
@@ -183,6 +185,7 @@ impl Peer {
             sender_reorder: None,
             rx_sequence: 0,
             qos_tids: false,
+            nulls: Vec::new(),
             ps_test: false,
             ps_asleep: false,
             ps_notices: Vec::new(),
@@ -236,6 +239,21 @@ impl Peer {
         &mut self,
         frame: &[u8],
     ) -> Result<(Vec<Vec<u8>>, bool), &'static str> {
+        // Under power save a plain Null frame is a PM notice; that case is an
+        // HT one, whose connection poll uses a QoS Null frame.
+        if frame.first() == Some(&0xc8) || !self.ps_test && frame.first() == Some(&0x48) {
+            if narf_wireless::conn_monitor::null_frame_qos(frame) != Some(self.ht_active)
+                || frame[4..10] != AP
+                || frame[10..16] != self.plan.station
+                || self.ap.phase() != ApPhase::Authorized
+                || self.ht_active && frame[22..24] != [0, 0]
+            {
+                return Err("native connection poll form/identity/phase");
+            }
+            self.ps_asleep = false;
+            self.nulls.push(frame.to_vec());
+            return Ok((Vec::new(), false));
+        }
         if self.ps_test && frame.len() == 24 && frame[0] == 0x48 {
             if !matches!(frame[1], 1 | 0x11)
                 || frame[4..10] != AP
