@@ -243,6 +243,7 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_new_inode_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;

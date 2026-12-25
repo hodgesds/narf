@@ -305,7 +305,7 @@ impl OverlayMount {
     async fn make_file(&self, dir: &dyn DirOps, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
         let file = match self.access.ids() {
             Some((uid, gid)) => dir.create_with_attrs(name, 0o600, uid, gid).await?,
-            None => return dir.create(name).await,
+            None => return dir.create_with_attrs(name, 0o600, 0, 0).await,
         };
         self.claim(dir, name, file).await
     }

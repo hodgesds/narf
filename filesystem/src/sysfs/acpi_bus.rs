@@ -43,6 +43,7 @@ use super::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_fallible_attr,
     kobject_add_uevent_attr, register_provider, Kobject, SysfsProvider,
 };
+use crate::uevent::uevent_value;
 use crate::FsError;
 
 /// One `struct acpi_device` as its sysfs directory shows it, recorded at
@@ -269,6 +270,7 @@ pub(super) fn platform_device_in(slot: &Slot, handle: &str, driver: &str) -> Opt
     bus_devices.add_symlink(name, rel_link(&bus_devices.path(), &node.path()));
     let alias = format!("{modalias}\n");
     kobject_add_attr(&node, "modalias", move || alias.clone());
+    let modalias = uevent_value(&modalias);
     kobject_add_uevent_attr(&node, format!("DRIVER={driver}\nMODALIAS={modalias}\n"));
     let _ = bind_in(slot, &node, handle);
     Some(node)
@@ -474,7 +476,7 @@ fn device_attrs(node: &Arc<Kobject>, dev: &AcpiSysfsDevice) {
     let uevent = if dev.ids.is_empty() {
         String::new()
     } else {
-        format!("MODALIAS={}\n", dev.modalias)
+        format!("MODALIAS={}\n", uevent_value(&dev.modalias))
     };
     kobject_add_uevent_attr(node, uevent);
 }
