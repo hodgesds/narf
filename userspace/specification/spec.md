@@ -2147,6 +2147,10 @@ the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
 A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
 it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
 whose tracer exits without waiting for it goes to its parent.
+A child tells its parent of its exit with the signal that clone(2) named, or
+with SIGCHLD once the parent has executed another program since then
+(`parent_exec_id` and `self_exec_id`); `__WCLONE` still selects by the signal
+that clone(2) named.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
