@@ -81,6 +81,8 @@ pub enum UeventAction {
     Bind,
     /// The driver released it.      Linux: `KOBJ_UNBIND`.
     Unbind,
+    /// The device got another name. Linux: `KOBJ_MOVE`.
+    Move,
 }
 
 impl UeventAction {
@@ -92,6 +94,7 @@ impl UeventAction {
             UeventAction::Change => "change",
             UeventAction::Bind => "bind",
             UeventAction::Unbind => "unbind",
+            UeventAction::Move => "move",
         }
     }
 }

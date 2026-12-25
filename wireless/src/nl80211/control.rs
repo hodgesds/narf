@@ -2908,17 +2908,21 @@ fn virtual_interface_handle(
                     .any(|iface| iface.name() == name)
             };
             if routes_async_control(radio.as_ref(), iftype) {
-                if !narf_net::iface::dev_valid_name(name) {
-                    return Err(EINVAL);
-                }
-                if in_use(name) || narf_net::iface::lookup(name).is_some() {
+                // The driver knows it by a key, as it does a device, so a device
+                // of another namespace is not in its way.
+                let kept = narf_net::iface::keep_name(name)?;
+                let taken = crate::registry::list().iter().any(|iface| {
+                    iface.control_namespace().is_some()
+                        && iface.name().split(':').next() == kept.as_str().split(':').next()
+                });
+                if taken {
                     return Err(EEXIST);
                 }
                 return virtual_async::create(
                     radio,
                     admin,
                     context.net_ns_id,
-                    name.into(),
+                    kept,
                     iftype,
                     mac,
                     deferred,

@@ -91,6 +91,7 @@ impl Devices {
                 )
             },
             detach: narf_net::tun_pi::tun_detach,
+            name: narf_net::tun_pi::tun_name,
             read: narf_net::tun_pi::tun_read,
             write: narf_net::tun_pi::tun_write,
             set_persist: narf_net::tun_pi::tun_set_persist,

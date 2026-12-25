@@ -24,7 +24,7 @@
 //! - `linux/net/xdp/xsk.c::xsk_setsockopt` — option dispatch.
 //! - `linux/Documentation/networking/af_xdp.rst` — userspace model.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -98,6 +98,9 @@ pub struct SockAddrXdp {
     pub queue_id: u32,
     /// 16-byte fixed-size iface name. Trailing NUL-padded.
     pub iface_name: [u8; 16],
+    /// `sxdp_ifindex` of an address in Linux's layout, else 0: the device then goes
+    /// by this and not by `iface_name`.
+    pub ifindex: u32,
 }
 
 // ── XdpSocket state ────────────────────────────────────────────────
@@ -436,20 +439,22 @@ pub fn handle_bind(
     if state.bound.load(Ordering::Acquire) {
         return Err(XdpOpError::AlreadyRegistered);
     }
-    // Trim NUL from the iface name.
-    let n = addr
-        .iface_name
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(addr.iface_name.len());
-    let iface_str = match core::str::from_utf8(&addr.iface_name[..n]) {
-        Ok(s) => s.to_string(),
-        Err(_) => return Err(XdpOpError::InvalidArg),
-    };
     // Before anything that reports on the device or its queues.
-    if narf_net::iface::lookup_in(net_ns_id, &iface_str).is_none() {
-        return Err(XdpOpError::NoDevice);
-    }
+    let device = if addr.ifindex != 0 {
+        narf_net::iface::by_index_in(net_ns_id, addr.ifindex)
+    } else {
+        // Trim NUL from the iface name.
+        let n = addr
+            .iface_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(addr.iface_name.len());
+        let name = core::str::from_utf8(&addr.iface_name[..n]);
+        let name = name.map_err(|_| XdpOpError::InvalidArg)?;
+        narf_net::iface::dev_get_by_name(net_ns_id, name)
+    };
+    // The kernel's own name of the device.
+    let iface_str = device.ok_or(XdpOpError::NoDevice)?.name;
     let parts_owned = state.kernel_parts.lock().is_some();
     if !parts_owned {
         return Err(XdpOpError::RingsNotCreated);
@@ -764,6 +769,7 @@ pub fn parse_sockaddr_xdp(net_ns_id: u64, body: &[u8]) -> Result<SockAddrXdp, Xd
                 flags,
                 queue_id,
                 iface_name,
+                ifindex: 0,
             });
         }
     }
@@ -777,18 +783,14 @@ pub fn parse_sockaddr_xdp(net_ns_id: u64, body: &[u8]) -> Result<SockAddrXdp, Xd
             let _ = shared_umem_fd;
             return Err(XdpOpError::InvalidArg);
         }
-        let name = narf_net::iface::by_index_in(net_ns_id, ifindex)
-            .ok_or(XdpOpError::NoDevice)?
-            .name;
-        if name.len() >= 16 {
-            return Err(XdpOpError::InvalidArg);
+        if narf_net::iface::by_index_in(net_ns_id, ifindex).is_none() {
+            return Err(XdpOpError::NoDevice);
         }
-        let mut iface_name = [0u8; 16];
-        iface_name[..name.len()].copy_from_slice(name.as_bytes());
         return Ok(SockAddrXdp {
             flags,
             queue_id,
-            iface_name,
+            iface_name: [0; 16],
+            ifindex,
         });
     }
     Err(XdpOpError::InvalidArg)

@@ -93,7 +93,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -365,31 +365,75 @@ fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
 
 // ── What a network namespace has ─────────────────────────────────────────
 
-/// `fn(name)`: the network namespace that network device `name` is in.
-pub type DeviceNetFn = fn(&str) -> Option<u64>;
-
-static DEVICE_NET: AtomicUsize = AtomicUsize::new(0);
-
-/// Install the hook that tells where a network device is. Idempotent.
-pub fn install_device_net(hook: DeviceNetFn) {
-    DEVICE_NET.store(hook as usize, Ordering::Release);
+/// What the net stack tells about the names of network devices. The registry has
+/// the entries of a device under the kernel's own name for it, which never
+/// changes and is unique; a program sees the name that the device has in its
+/// network namespace.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceNames {
+    /// The network namespace that the device of a kernel's name is in.
+    pub net: fn(&str) -> Option<u64>,
+    /// The kernel's name of the device that programs in a network namespace call
+    /// this.
+    pub key: fn(u64, &str) -> Option<alloc::string::String>,
+    /// What programs in a network namespace call the device of a kernel's name.
+    pub shown: fn(u64, &str) -> Option<alloc::string::String>,
 }
 
-fn device_net(name: &str) -> Option<u64> {
-    let raw = DEVICE_NET.load(Ordering::Acquire);
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: only `install_device_net` stores here, a valid `DeviceNetFn`.
-    let hook: DeviceNetFn = unsafe { core::mem::transmute::<usize, DeviceNetFn>(raw) };
-    hook(name)
+static DEVICE_NAMES: narf_lib::sync::IrqSafeSpinLock<Option<DeviceNames>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the hooks that tell of network devices. Idempotent.
+pub fn install_device_names(hooks: DeviceNames) {
+    *DEVICE_NAMES.lock() = Some(hooks);
+}
+
+/// The hooks, copied out so that none runs with their lock held.
+fn device_names() -> Option<DeviceNames> {
+    *DEVICE_NAMES.lock()
+}
+
+fn device_net(key: &str) -> Option<u64> {
+    (device_names()?.net)(key)
 }
 
 fn callers_net() -> u64 {
     super::net::callers_net_ns_id().unwrap_or(0)
 }
 
-/// Whether the caller's network namespace has what is at `path`, below `/proc`:
+/// Whether the entries of the directory `dir`, below `/proc`, are named after
+/// network devices.
+fn has_devices(dir: &[&str]) -> bool {
+    matches!(
+        dir,
+        ["net", "bonding" | "vlan"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
+    )
+}
+
+/// The component under which the registry has what a program calls `name` in the
+/// directory `dir`; `None` for a name that is no device's any more.
+pub(super) fn component_of(dir: &[&str], name: &str) -> Option<alloc::string::String> {
+    let own = || Some(alloc::string::String::from(name));
+    let Some(hooks) = device_names().filter(|_| has_devices(dir)) else {
+        return own();
+    };
+    let net = callers_net();
+    (hooks.key)(net, name).or_else(|| match (hooks.shown)(net, name) {
+        Some(shown) if shown != name => None,
+        _ => own(),
+    })
+}
+
+/// What a program sees of the registry's component `name` in the directory `dir`.
+pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::string::String {
+    if !has_devices(dir) {
+        return name;
+    }
+    let shown = device_names().and_then(|hooks| (hooks.shown)(callers_net(), &name));
+    shown.unwrap_or(name)
+}
+
+/// Whether the caller's network namespace has what the registry has at `path`:
 /// of the directories `conf/<device>` those of its own devices, `all`, `default`
 /// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device).
 pub(super) fn is_here(path: &[&str]) -> bool {

@@ -953,7 +953,6 @@ impl SocketFile {
         {
             let mut o = self.options.lock();
             o.bindtodevice_index = 0;
-            o.bindtodevice = None;
         }
         if let Some(p) = freed_port {
             if let Some(map) = bound.as_mut() {

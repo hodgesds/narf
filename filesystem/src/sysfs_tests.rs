@@ -759,6 +759,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
     fn two_devices() -> Vec<NetIfaceInfo> {
         alloc::vec![
             NetIfaceInfo {
+                key: "lo".to_string(),
                 name: "lo".to_string(),
                 mac: [0; 6],
                 mtu: 65536,
@@ -773,6 +774,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 ..NetIfaceInfo::default()
             },
             NetIfaceInfo {
+                key: "eth0".to_string(),
                 name: "eth0".to_string(),
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
                 mtu: 1500,
@@ -946,6 +948,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
     fn three_devices() -> Vec<NetIfaceInfo> {
         let mut devices = alloc::vec![
             NetIfaceInfo {
+                key: "lo".to_string(),
                 name: "lo".to_string(),
                 mac: [0; 6],
                 mtu: 65536,
@@ -960,6 +963,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 ..NetIfaceInfo::default()
             },
             NetIfaceInfo {
+                key: "eth0".to_string(),
                 name: "eth0".to_string(),
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
                 mtu: 1500,
@@ -1113,6 +1117,7 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
     crate::uevent::__reset_for_test();
     fn wireless_device() -> Vec<NetIfaceInfo> {
         alloc::vec![NetIfaceInfo {
+            key: "wlan0".to_string(),
             name: "wlan0".to_string(),
             mac: [0x14, 0x5a, 0xfc, 0x12, 0x34, 0x56],
             mtu: 1500,
@@ -1223,6 +1228,7 @@ fn smoke_sysfs_net_sync_and_unpublish_late_wireless() -> TestResult {
 
     fn virtual_wlan() -> Vec<NetIfaceInfo> {
         alloc::vec![NetIfaceInfo {
+            key: "wlan0".to_string(),
             name: "wlan0".to_string(),
             mac: [0xf0, 0xa6, 0x54, 0x13, 0x95, 0x7b],
             mtu: 1500,

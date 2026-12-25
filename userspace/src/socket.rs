@@ -1679,7 +1679,6 @@ pub struct SockOptions {
     pub linger_sec: u32,
     pub rcvbuf: u32,
     pub sndbuf: u32,
-    pub bindtodevice: Option<String>,
     /// The resolved `sk_bound_dev_if`. Linux stores the INDEX, not the
     /// name, and resolves it back for getsockopt — an index survives a
     /// rename, which a stored string would not.
@@ -1775,7 +1774,6 @@ impl Default for SockOptions {
             linger_sec: 0,
             rcvbuf: 212_992,
             sndbuf: 212_992,
-            bindtodevice: None,
             bindtodevice_index: 0,
             timestamp_enabled: false,
             timestamp_ns: false,
@@ -3002,10 +3000,13 @@ impl SocketFile {
             .unwrap_or(15);
         let name = core::str::from_utf8(&ifreq[..name_len]).map_err(|_| FsError::NotFound)?;
         // Every network namespace has its own `lo`.
-        let iface = narf_net::iface::lookup_in(self.net_ns_id(), name);
-        if iface.is_none() && name != "lo" {
-            return Err(FsError::NotFound);
-        }
+        let iface = narf_net::iface::dev_get_by_name(self.net_ns_id(), name);
+        // From here on `name` is the kernel's own name of the device.
+        let name = match &iface {
+            Some(dev) => dev.name.as_str(),
+            None if name == "lo" => name,
+            None => return Err(FsError::NotFound),
+        };
         let sub_cmd = if ethcmd == ETHTOOL_PERQUEUE {
             let mut sub = [0u8; 4];
             // SAFETY: as above; the sub-command follows the command word.
@@ -3070,8 +3071,8 @@ impl SocketFile {
             ETHTOOL_GLINK => {
                 // `ethtool_get_link`: netif_running && the driver's carrier;
                 // `lo` is always on.
-                let link =
-                    u32::from(name == "lo" || iface.is_some_and(|nic| nic.link_up && nic.carrier));
+                let on = |nic: &narf_net::iface::NetIfaceSnapshot| nic.link_up && nic.carrier;
+                let link = u32::from(name == "lo" || iface.as_ref().is_some_and(on));
                 let mut value = [0u8; 8];
                 value[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
                 value[4..8].copy_from_slice(&link.to_ne_bytes());
@@ -4980,7 +4981,10 @@ impl FileOps for SocketFile {
                 .position(|b| *b == 0 || *b == b':')
                 .unwrap_or(15);
             let name = core::str::from_utf8(&req[..end]).map_err(|_| FsError::InvalidPath)?;
-            narf_net::iface::lookup_in(self.net_ns_id(), name).ok_or(FsError::NoDevice)?;
+            let dev = narf_net::iface::dev_get_by_name(self.net_ns_id(), name)
+                .ok_or(FsError::NoDevice)?;
+            // The kernel's own name of the device.
+            let name = dev.name.as_str();
             let ptr = u64::from_ne_bytes(req[16..24].try_into().unwrap());
             let config = if cmd == 0x89b0 {
                 if !self.task_net_admin(crate::handlers::current_task_id()) {
@@ -5137,13 +5141,13 @@ impl FileOps for SocketFile {
                     .ok()
                     .and_then(|index| narf_net::iface::by_index_in(self.net_ns_id(), index))
                     .ok_or(FsError::NoDevice)?;
-                if iface.name.len() >= 16 {
+                if iface.ifname.len() >= 16 {
                     // `register_netdevice` caps names at IFNAMSIZ - 1, so a
                     // larger registry entry cannot be represented by ifreq.
                     return Err(FsError::InvalidData);
                 }
                 ifreq[..16].fill(0);
-                ifreq[..iface.name.len()].copy_from_slice(iface.name.as_bytes());
+                ifreq[..iface.ifname.len()].copy_from_slice(iface.ifname.as_bytes());
                 // SAFETY: the same validated fixed-size ifreq is copied back.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                     return Err(FsError::InvalidData);
@@ -5165,10 +5169,14 @@ impl FileOps for SocketFile {
                 SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
             )
             .then(narf_net::rtnl::rtnl_lock);
+            let iface = narf_net::iface::dev_get_by_name(self.net_ns_id(), &name);
             let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
             {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
-                    admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
+                    let named =
+                        |dev: &narf_net::iface::NetIfaceSnapshot| dev.name == admin.iface_name();
+                    iface.as_ref().is_some_and(named)
+                        && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
                 if delegated.is_none() && !self.task_net_admin(crate::handlers::current_task_id()) {
                     return Err(FsError::OperationNotPermitted);
@@ -5180,8 +5188,9 @@ impl FileOps for SocketFile {
             if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
                 return Err(FsError::InvalidPath);
             }
-            let iface =
-                narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
+            let iface = iface.ok_or(FsError::NotFound)?;
+            // The kernel's own name of the device.
+            let name = iface.name.clone();
             match cmd {
                 SIOCGIFFLAGS => {
                     const IFF_UP: i16 = 0x1;
@@ -10207,18 +10216,11 @@ impl SocketFile {
                 }
 
                 if name.is_empty() {
-                    opts.bindtodevice = None;
                     opts.bindtodevice_index = 0;
                 } else {
-                    // Loopback owns ifindex 1 even when the link is synthetic.
-                    let idx = if name == "lo" {
-                        1
-                    } else if let Some(dev) = narf_net::iface::lookup_in(self.net_ns_id(), name) {
-                        dev.ifindex
-                    } else {
+                    let Some(idx) = sockopt::ifindex_by_ifname(self.net_ns_id(), name) else {
                         return SocketOpResult::Err(SockError::NoDevice);
                     };
-                    opts.bindtodevice = Some(String::from(name));
                     opts.bindtodevice_index = idx;
                 }
                 drop(opts);
@@ -10696,13 +10698,18 @@ impl SocketFile {
             (SOL_SOCKET, SO_RCVBUF) => write_u32(buf, opts.rcvbuf),
             (SOL_SOCKET, SO_SNDBUF) => write_u32(buf, opts.sndbuf),
             (SOL_SOCKET, SO_BINDTODEVICE) => {
-                let Some(name) = opts.bindtodevice.as_deref() else {
+                if opts.bindtodevice_index == 0 {
                     return SocketOpResult::OptValue { n: 0 };
-                };
+                }
                 const IFNAMSIZ: usize = 16;
                 if buf.len() < IFNAMSIZ {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // `netdev_get_name`: what the device is called now.
+                let index = opts.bindtodevice_index;
+                let Some(name) = sockopt::ifindex_ifname(self.net_ns_id(), index) else {
+                    return SocketOpResult::Err(SockError::NoDevice);
+                };
                 let bytes = name.as_bytes();
                 // `sock_getbindtodevice`: a name in an array of IFNAMSIZ.
                 let bytes = &bytes[..bytes.len().min(IFNAMSIZ - 1)];

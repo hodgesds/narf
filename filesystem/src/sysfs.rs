@@ -379,6 +379,10 @@ pub struct NetIfaceStats {
 
 #[derive(Clone, Debug, Default)]
 pub struct NetIfaceInfo {
+    /// The net stack's own name of the device. It never changes, and the stack's
+    /// hooks and events call the device by it.
+    pub key: String,
+    /// The name that programs see.
     pub name: String,
     pub mac: [u8; 6],
     pub mtu: u32,
@@ -418,10 +422,11 @@ pub struct NetIfaceInfo {
     pub pci_parent: Option<NetPciParent>,
 }
 
-/// The current snapshot of interface `name`, so attributes read live state
-/// (link up/down, MTU) rather than whatever held when sysfs was populated.
-fn net_snapshot(name: &str) -> Option<NetIfaceInfo> {
-    net_snapshots().into_iter().find(|info| info.name == name)
+/// The current snapshot of the interface that the net stack calls `key`, so
+/// attributes read live state (link up/down, MTU) rather than whatever held when
+/// sysfs was populated.
+fn net_snapshot(key: &str) -> Option<NetIfaceInfo> {
+    net_snapshots().into_iter().find(|info| info.key == key)
 }
 
 /// Hook type: returns a Vec of `NetIfaceInfo` for all registered interfaces.
@@ -1087,6 +1092,7 @@ pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
         "remove" => UeventAction::Remove,
         "bind" => UeventAction::Bind,
         "unbind" => UeventAction::Unbind,
+        "move" => UeventAction::Move,
         _ => UeventAction::Change,
     }
 }
@@ -2505,7 +2511,10 @@ pub fn dm_activated(registry_name: &str) {
 
 // Lock order: NET_PUBLICATION -> IFACES (via `net_snapshots` / `net_snapshot`).
 // Callers in `narf-net` must release `IFACES` before invoking sysfs sync hooks.
-static NET_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// The names that the interfaces are published under, by their
+/// [`NetIfaceInfo::key`].
+static NET_PUBLICATION: IrqSafeSpinLock<BTreeMap<String, String>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// The network stack's `queues/rx-<n>/` attributes (Linux
 /// `net-sysfs.c` `rx_queue_default_groups`: `rps_cpus`, `rps_flow_cnt`):
@@ -2528,7 +2537,7 @@ static NET_RX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetRxQueueHooks>> = IrqSafeSpi
 pub fn install_net_rx_queue_hooks(hooks: NetRxQueueHooks) {
     *NET_RX_QUEUE_HOOKS.lock() = Some(hooks);
     for info in net_snapshots() {
-        sync_net_iface(&info.name, false);
+        sync_net_iface(&info.key, false);
     }
 }
 
@@ -2610,7 +2619,7 @@ static NET_TX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetTxQueueHooks>> = IrqSafeSpi
 pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
     *NET_TX_QUEUE_HOOKS.lock() = Some(hooks);
     for info in net_snapshots() {
-        sync_net_iface(&info.name, false);
+        sync_net_iface(&info.key, false);
     }
 }
 
@@ -2773,7 +2782,7 @@ fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
 /// The net-interface data comes from the hook installed via
 /// `install_net_snapshot_hook` — avoids a hard dep on `narf-net`.
 pub fn populate_net_class() {
-    let _publication = NET_PUBLICATION.lock();
+    let mut published = NET_PUBLICATION.lock();
     let root = get_root();
     let class_net = {
         let class_dir = get_or_create_child(&root, "class");
@@ -2784,6 +2793,7 @@ pub fn populate_net_class() {
     let virtual_net = get_or_create_child(&virtual_devices, "net");
 
     for info in net_snapshots() {
+        published.insert(info.key.clone(), info.name.clone());
         publish_net_iface_entry(&root, &class_net, &devices, &virtual_net, &info, false);
     }
 }
@@ -2857,13 +2867,15 @@ fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
 /// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
-/// `REMOVE` if absent) uevents.
-pub fn sync_net_iface(name: &str, emit: bool) {
-    let _publication = NET_PUBLICATION.lock();
-    let Some(info) = net_snapshot(name) else {
-        unpublish_net_iface_locked(name, emit);
+/// `REMOVE` if absent) uevents. One that got another name moves there
+/// (`device_rename`). `key` is [`NetIfaceInfo::key`].
+pub fn sync_net_iface(key: &str, emit: bool) {
+    let mut published = NET_PUBLICATION.lock();
+    let Some(info) = net_snapshot(key) else {
+        unpublish_net_iface_locked(&mut published, key, emit);
         return;
     };
+    let before = published.insert(info.key.clone(), info.name.clone());
     let root = get_root();
     let class_net = {
         let class_dir = get_or_create_child(&root, "class");
@@ -2872,17 +2884,41 @@ pub fn sync_net_iface(name: &str, emit: bool) {
     let devices = get_or_create_child(&root, "devices");
     let virtual_devices = get_or_create_child(&devices, "virtual");
     let virtual_net = get_or_create_child(&virtual_devices, "net");
-    publish_net_iface_entry(&root, &class_net, &devices, &virtual_net, &info, emit);
+    let renamed = before.filter(|before| *before != info.name);
+    let moved_from = renamed.and_then(|before| {
+        class_net.remove_symlink(&before);
+        let (net_dir, kobj) = find_net_kobjects(&devices, &before).into_iter().next()?;
+        net_dir.remove_child(&before);
+        Some(kobj.path())
+    });
+    let publish = |emit| {
+        publish_net_iface_entry(&root, &class_net, &devices, &virtual_net, &info, emit);
+    };
+    let Some(from) = moved_from else {
+        publish(emit);
+        return;
+    };
+    publish(false);
+    // `kobject_rename`: "DEVPATH_OLD=%s" with KOBJ_MOVE.
+    let from = from.strip_prefix("/sys").unwrap_or(&from);
+    for (_, kobj) in find_net_kobjects(&devices, &info.name) {
+        if emit {
+            kobject_emit_uevent_env(&kobj, UeventAction::Move, &[("DEVPATH_OLD", from)]);
+        }
+    }
 }
 
 /// Remove a network interface's `/sys/class/net/<name>` symlink and canonical
-/// `/sys/devices/.../net/<name>` kobject, emitting a `REMOVE` uevent.
-pub fn unpublish_net_iface(name: &str) {
-    let _publication = NET_PUBLICATION.lock();
-    unpublish_net_iface_locked(name, true);
+/// `/sys/devices/.../net/<name>` kobject, emitting a `REMOVE` uevent. `key` is
+/// [`NetIfaceInfo::key`].
+pub fn unpublish_net_iface(key: &str) {
+    let mut published = NET_PUBLICATION.lock();
+    unpublish_net_iface_locked(&mut published, key, true);
 }
 
-fn unpublish_net_iface_locked(name: &str, emit: bool) {
+fn unpublish_net_iface_locked(published: &mut BTreeMap<String, String>, key: &str, emit: bool) {
+    let name = published.remove(key).unwrap_or_else(|| String::from(key));
+    let name = name.as_str();
     let root = get_root();
     let Some(devices) = root.get_child("devices") else {
         return;
@@ -3025,7 +3061,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_symlink(name_owned.clone(), class_target);
-    publish_bonding_attrs(&kobj, &name_owned);
+    publish_bonding_attrs(&kobj, &info.key);
 
     if info.is_wireless {
         let class_ieee80211 = {
@@ -3074,7 +3110,7 @@ fn publish_net_iface_entry(
     // (its database file is `n<ifindex>`), so it must be the same number
     // rtnetlink reports; `type` is the ARPHRD_* NetworkManager and udev's
     // net_id builtin classify the link by.
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "mtu", move || {
         format!("{}\n", net_snapshot(&live).map_or(0, |i| i.mtu))
     });
@@ -3083,14 +3119,14 @@ fn publish_net_iface_entry(
     kobject_add_attr(&kobj, "type", move || {
         format!("{}\n", if loopback { 772 } else { 1 })
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "name_assign_type", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.name_assign_type)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "addr_assign_type", move || {
         format!(
             "{}\n",
@@ -3098,26 +3134,26 @@ fn publish_net_iface_entry(
         )
     });
     kobject_add_attr(&kobj, "addr_len", || "6\n".to_string());
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "dev_id", move || {
         format!("{:#x}\n", net_snapshot(&live).map_or(0, |info| info.dev_id))
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "dev_port", move || {
         format!("{}\n", net_snapshot(&live).map_or(0, |info| info.dev_port))
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "link_mode", move || {
         format!("{}\n", net_snapshot(&live).map_or(0, |info| info.link_mode))
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "netdev_group", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.netdev_group)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "address", move || {
         net_snapshot(&live).map_or_else(String::new, |info| {
             let mac = info.mac;
@@ -3134,20 +3170,20 @@ fn publish_net_iface_entry(
             "ff:ff:ff:ff:ff:ff\n".to_string()
         }
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "operstate", move || match net_snapshot(&live) {
         Some(i) if i.loopback => "unknown\n".to_string(),
         Some(i) if i.link_up && i.carrier => "up\n".to_string(),
         _ => "down\n".to_string(),
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "carrier", move || {
         format!(
             "{}\n",
             u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "speed", move || {
         format!(
             "{}\n",
@@ -3156,7 +3192,7 @@ fn publish_net_iface_entry(
                 .map_or(-1, |speed| speed as i64)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "duplex", move || {
         match net_snapshot(&live).and_then(|info| info.duplex) {
             Some(NetDuplex::Half) => "half\n",
@@ -3165,81 +3201,81 @@ fn publish_net_iface_entry(
         }
         .to_string()
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "dormant", move || {
         format!(
             "{}\n",
             u8::from(net_snapshot(&live).is_some_and(|info| info.dormant))
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "testing", move || {
         format!(
             "{}\n",
             u8::from(net_snapshot(&live).is_some_and(|info| info.testing))
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "carrier_changes", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.carrier_changes)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "carrier_up_count", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.carrier_up_count)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "carrier_down_count", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.carrier_down_count)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "ifalias", move || {
         net_snapshot(&live).map_or_else(String::new, |info| info.ifalias)
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "tx_queue_len", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.tx_queue_len)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "gro_flush_timeout", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.gro_flush_timeout_ns)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "napi_defer_hard_irqs", move || {
         format!(
             "{}\n",
             net_snapshot(&live).map_or(0, |info| info.napi_defer_hard_irqs)
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "proto_down", move || {
         format!(
             "{}\n",
             u8::from(net_snapshot(&live).is_some_and(|info| info.proto_down))
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "threaded", move || {
         format!(
             "{}\n",
             u8::from(net_snapshot(&live).is_some_and(|info| info.threaded))
         )
     });
-    let live = name_owned.clone();
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "flags", move || {
         // `dev->flags`: IFF_BROADCAST | IFF_MULTICAST (+ IFF_UP once
         // up), or IFF_UP | IFF_LOOPBACK for `lo`. The volatile
@@ -3278,8 +3314,8 @@ fn publish_net_iface_entry(
     // Linux's `netstat_group` is present on every netdev. Read the same
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
-    add_net_rx_queues(&kobj, &name_owned);
-    add_net_tx_queues(&kobj, &name_owned);
+    add_net_rx_queues(&kobj, &info.key);
+    add_net_tx_queues(&kobj, &info.key);
 
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [
@@ -3308,7 +3344,7 @@ fn publish_net_iface_entry(
         "tx_compressed",
         "rx_nohandler",
     ] {
-        let live = name_owned.clone();
+        let live = info.key.clone();
         kobject_add_attr(&statistics, name, move || {
             format!(
                 "{}\n",

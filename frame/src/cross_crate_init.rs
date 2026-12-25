@@ -250,7 +250,8 @@ fn install_proc_ext_hooks() {
                     || wireless_ifaces.iter().any(|iface| iface.name() == nic.name);
                 narf_filesystem::sysfs::NetIfaceInfo {
                     loopback: nic.name == "lo",
-                    name: nic.name,
+                    key: nic.name,
+                    name: alloc::string::String::from(&*nic.ifname),
                     is_wireless,
                     mac: nic.mac,
                     mtu: nic.mtu,
@@ -586,6 +587,7 @@ fn install_procfs_net_hooks() {
             )
         },
         detach: narf_net::tun_pi::tun_detach,
+        name: narf_net::tun_pi::tun_name,
         read: narf_net::tun_pi::tun_read,
         write: narf_net::tun_pi::tun_write,
         set_persist: narf_net::tun_pi::tun_set_persist,
@@ -624,7 +626,17 @@ fn install_procfs_net_hooks() {
     pn::register_all();
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
-    narf_filesystem::procfs::sys_net::install_device_net(narf_net::iface::net_ns_of);
+    narf_filesystem::procfs::sys_net::install_device_names(
+        narf_filesystem::procfs::sys_net::DeviceNames {
+            net: narf_net::iface::net_ns_of,
+            key: |net_ns_id, name| {
+                narf_net::iface::dev_get_by_name(net_ns_id, name).map(|dev| dev.name)
+            },
+            shown: |net_ns_id, key| {
+                narf_net::iface::net_ns_of(key).map(|_| device_name(net_ns_id, key))
+            },
+        },
+    );
 
     // The reverse direction: let `narf-net` publish each interface's
     // `/proc/sys/net/ipv4/conf/<dev>/*` keys as it registers the interface.
@@ -700,13 +712,18 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
         .collect()
 }
 
+/// The name that programs see of the device that the net stack calls `key`.
+fn device_name(net_ns_id: u64, key: &str) -> alloc::string::String {
+    alloc::string::String::from(&*narf_net::iface::ifname_in(net_ns_id, key))
+}
+
 fn arp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::ArpSnapshot> {
     narf_net::arp_cache::snapshot_in(net_ns_id)
         .into_iter()
         .map(|a| narf_filesystem::procfs::net::ArpSnapshot {
             ip: a.ip,
             mac: a.mac,
-            iface: a.iface,
+            iface: device_name(net_ns_id, &a.iface),
             flags: a.flags,
         })
         .collect()
@@ -716,7 +733,7 @@ fn route_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net
     narf_net::route::snapshot_in(net_ns_id)
         .into_iter()
         .map(|r| narf_filesystem::procfs::net::RouteSnapshot {
-            iface: r.iface,
+            iface: device_name(net_ns_id, &r.iface),
             dst: r.dst,
             gateway: r.gateway,
             flags: r.flags,
@@ -764,7 +781,7 @@ fn ipv6_ifaddr_adapter(
     narf_net::ipv6::addrs::snapshot_in(net_ns_id)
         .into_iter()
         .map(|a| narf_filesystem::procfs::net::Ipv6IfAddrSnapshot {
-            iface: a.iface,
+            iface: device_name(net_ns_id, &a.iface),
             addr: a.addr,
             ifindex: a.ifindex,
             prefix_len: a.prefix_len,
@@ -789,7 +806,7 @@ fn ipv6_route_adapter(
             refcnt: r.refcnt,
             use_count: r.use_count,
             flags: r.flags,
-            iface: r.iface,
+            iface: device_name(net_ns_id, &r.iface),
         })
         .collect()
 }

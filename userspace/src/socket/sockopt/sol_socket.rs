@@ -306,11 +306,6 @@ impl SocketFile {
                     return Some(EINVAL_R);
                 }
                 o.bindtodevice_index = val as u32;
-                o.bindtodevice = if val == 0 {
-                    None
-                } else {
-                    ifindex_name(self.net_ns_id(), val as u32)
-                };
                 drop(o);
                 self.update_listener_device();
                 OK
