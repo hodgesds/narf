@@ -254,6 +254,24 @@ pub(crate) struct Flow6 {
     pub(crate) proto: u8,
 }
 
+impl Flow6 {
+    /// Of the packet with the IPv6 header `ip`, which holds 40 bytes; with
+    /// `quoted`, of the ICMPv6 error that quotes it.
+    pub(crate) fn of_header(ip: &[u8], quoted: bool) -> Self {
+        let address = |at: usize| {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&ip[at..at + 16]);
+            a
+        };
+        Self {
+            src: address(8),
+            dst: quoted.then(|| address(24)),
+            label: u32::from_be_bytes([0, ip[1] & 0x0f, ip[2], ip[3]]),
+            proto: ip[6],
+        }
+    }
+}
+
 /// `rt6_multipath_hash` with `fib_multipath_hash_policy` 0: by the addresses,
 /// the flow label and the protocol.
 pub(super) fn multipath_hash(dst: &[u8; 16], flow: &Flow6) -> u32 {

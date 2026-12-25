@@ -10,8 +10,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::ipv6::route::{
     add_in, delete_in, held_in, insert_in, learn_in, list_all_in, list_groups_in, lookup_flow_in,
-    lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey, PREF_HIGH, PREF_LOW,
-    PREF_MEDIUM, RTPROT_BOOT,
+    lookup_from_in, lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey,
+    PREF_HIGH, PREF_LOW, PREF_MEDIUM, RTPROT_BOOT,
 };
 use crate::prefix_trie::PrefixTrie;
 use crate::route_tests::{mask, result, Numbers};
@@ -284,3 +284,51 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/route", ipv6_siblings_share_the_flows);
+
+/// Packets sent from here take a sibling by the source their socket is bound
+/// to, always the same one, and one of the device that is asked for.
+fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
+    const NS: u64 = 0x5eed_0007_0000_0024;
+    const DEVS: [&str; 2] = ["fib6l1", "fib6l2"];
+    const PREFIX: u128 = 0x2001_0db8 << 96;
+    const UDP: u8 = 17;
+    let dst = (PREFIX | 9).to_be_bytes();
+    let way = |src: [u8; 16], dev: Option<&str>| match lookup_from_in(NS, &dst, dev, src, UDP) {
+        NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
+        _ => None,
+    };
+    let run = || {
+        for dev in DEVS {
+            let flags = crate::netlink_route::NLM_F_CREATE;
+            insert_in(NS, route(PREFIX, 32, dev, 7, PREF_MEDIUM), flags, true)
+                .map_err(|_| "a sibling is refused")?;
+        }
+        let mut taken = [0u32; 2];
+        for i in 0..200u128 {
+            let src = (PREFIX | (1 << 64) | i).to_be_bytes();
+            let Some(at) = way(src, None) else {
+                return Err("a packet sent from here took no sibling");
+            };
+            if way(src, None) != Some(at) {
+                return Err("the packets of one socket went different ways");
+            }
+            taken[at] += 1;
+            for (at, dev) in DEVS.into_iter().enumerate() {
+                if way(src, Some(dev)) != Some(at) {
+                    return Err("a lookup for a device gave the route of another");
+                }
+            }
+        }
+        if taken.iter().any(|n| *n < 50) {
+            return Err("the siblings do not share what is sent from here");
+        }
+        if way([0; 16], None).is_none() || way([0; 16], None) != way([0; 16], None) {
+            return Err("the packets of a socket bound to nothing went different ways");
+        }
+        Ok(())
+    };
+    let r = run();
+    remove_namespace(NS);
+    result(r)
+}
+kernel_test_in!("net/route", ipv6_siblings_share_what_is_sent_from_here);

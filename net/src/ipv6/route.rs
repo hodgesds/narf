@@ -561,6 +561,24 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
     lookup_flow_in(net_ns_id, dst, scope_iface, &Flow6::default())
 }
 
+/// [`lookup_in`], for the packets of protocol `proto` that a socket bound to
+/// `src` sends. One bound to none has 0 there (`fl6->saddr`): the address its
+/// packets then carry is one of the device found here.
+pub fn lookup_from_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+    src: [u8; 16],
+    proto: u8,
+) -> NextHop {
+    let flow = Flow6 {
+        src,
+        proto,
+        ..Flow6::default()
+    };
+    lookup_flow_in(net_ns_id, dst, scope_iface, &flow)
+}
+
 /// [`lookup_in`], for the packets of `flow`.
 pub(crate) fn lookup_flow_in(
     net_ns_id: u64,
@@ -581,7 +599,7 @@ pub(crate) fn lookup_flow_in(
             Some(iface) => NextHop::Direct(String::from(iface)),
             None => {
                 // That of the route to the group, else of some route.
-                if let Some((iface, _)) = table_lookup(net_ns_id, dst, flow) {
+                if let Some((iface, _)) = table_lookup(net_ns_id, dst, None, flow) {
                     return NextHop::Direct(iface);
                 }
                 let routes = ROUTES.of(net_ns_id);
@@ -594,7 +612,7 @@ pub(crate) fn lookup_flow_in(
             }
         };
     }
-    let Some((iface, gateway)) = table_lookup(net_ns_id, dst, flow) else {
+    let Some((iface, gateway)) = table_lookup(net_ns_id, dst, scope_iface, flow) else {
         return NextHop::Unreachable;
     };
     let Some(router) = gateway else {
@@ -613,17 +631,20 @@ pub(crate) fn lookup_flow_in(
     }
 }
 
-/// `ip6_pol_route`: the interface and gateway of the route to `dst`.
+/// `ip6_pol_route`: the interface and gateway of the route to `dst`. Where the
+/// flow would leave by another device than `oif`, it takes the route out of
+/// `oif` if there is one (`rt6_device_match`).
 fn table_lookup(
     net_ns_id: u64,
     dst: &[u8; 16],
+    oif: Option<&str>,
     flow: &Flow6,
 ) -> Option<(String, Option<[u8; 16]>)> {
     let mut ask = false;
     let found = {
         let routes = ROUTES.of(net_ns_id);
         let mut g = routes.lock();
-        choose(&mut g, dst, &mut ask).map(|(node, at)| {
+        let any = choose(&mut g, dst, None, &mut ask).map(|(node, at)| {
             let held = g.items(node);
             let at = if held.len() > 1 {
                 let hash = change::multipath_hash(dst, flow);
@@ -632,7 +653,16 @@ fn table_lookup(
             } else {
                 at
             };
-            let route = &held[at].route;
+            (node, at)
+        });
+        let place = match any {
+            Some((node, at)) if oif.is_some_and(|o| g.items(node)[at].route.iface != o) => {
+                choose(&mut g, dst, oif, &mut ask).or(any)
+            }
+            _ => any,
+        };
+        place.map(|(node, at)| {
+            let route = &g.items(node)[at].route;
             (route.iface.clone(), route.gateway)
         })
     };
@@ -649,14 +679,20 @@ fn table_lookup(
 /// The place of the route to `dst`: one through a router that does not answer
 /// only if there is no other, not even a less specific one. A router
 /// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
-fn choose(routes: &mut Fib6, dst: &[u8; 16], ask: &mut bool) -> Option<(At, usize)> {
+/// With `oif`, only routes out of that device count.
+fn choose(
+    routes: &mut Fib6,
+    dst: &[u8; 16],
+    oif: Option<&str>,
+    ask: &mut bool,
+) -> Option<(At, usize)> {
     let now = monotonic_ns();
     let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
-        select_up(routes, dst, now, Some(ask))
+        select_up(routes, dst, oif, now, Some(ask))
     } else {
         None
     };
-    answering.or_else(|| select_up(routes, dst, now, None))
+    answering.or_else(|| select_up(routes, dst, oif, now, None))
 }
 
 /// `fib6_node_lookup`, then `rt6_select` for one prefix after the other, from
@@ -664,12 +700,13 @@ fn choose(routes: &mut Fib6, dst: &[u8; 16], ask: &mut bool) -> Option<(At, usiz
 fn select_up(
     routes: &mut Fib6,
     dst: &[u8; 16],
+    oif: Option<&str>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<(At, usize)> {
     let mut up = routes.longest(key(dst));
     while let Some(node) = up {
-        if let Some(at) = find_rr_leaf(routes.items_mut(node), now_ns, ask.as_deref_mut()) {
+        if let Some(at) = find_rr_leaf(routes.items_mut(node), oif, now_ns, ask.as_deref_mut()) {
             return Some((node, at));
         }
         up = routes.shorter(node);
@@ -683,6 +720,7 @@ fn select_up(
 /// `ask` is set if that router is to be asked again (`rt6_probe`).
 fn find_rr_leaf(
     routes: &mut [NamespacedRoute],
+    oif: Option<&str>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<usize> {
@@ -693,6 +731,9 @@ fn find_rr_leaf(
         let mut best: Option<(usize, u8)> = None;
         for at in range {
             let r = &mut routes[at];
+            if oif.is_some_and(|o| r.route.iface != o) {
+                continue;
+            }
             // `fib6_check_expired`.
             if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
                 continue;

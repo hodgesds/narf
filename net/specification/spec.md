@@ -1460,11 +1460,15 @@ to the next and to shorter prefixes. Routes are listed with each prefix after
 those within it, so the default route is last (`fib6_walk`). Routes of one
 prefix and metric through gateways are siblings: each packet takes one by a hash
 of its addresses, flow label and protocol, an ICMPv6 error by those of the packet
-it is about (`fib6_select_path`; a packet sent from here by its destination only), RTM_GETROUTE shows them as one route with
+it is about (`fib6_select_path`), RTM_GETROUTE shows them as one route with
 RTA_MULTIPATH, NLM_F_REPLACE replaces them all, and RTM_DELROUTE without a
 gateway removes them all. Under `NLM_F_EXCL` a route of the same prefix and
 metric is `EEXIST`, and one to the same next hop always (`fib6_add_rt2node`). A
 delegated `AdminHandle` changes no route out of another interface (`EPERM`).
+The flow of a packet sent from here has the source that its socket is bound to
+(`route::lookup_from_in`), or none, so that the device, its address as the source
+and the next hop come from one route. A lookup for a device takes a route out of
+that device if there is one.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /

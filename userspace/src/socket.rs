@@ -11504,7 +11504,13 @@ impl SocketFile {
                     };
                     let iface_name = match iface_name {
                         Some(name) => name,
-                        None => match narf_net::ipv6::route::lookup_in(net_ns_id, &dest.0, None) {
+                        None => match narf_net::ipv6::route::lookup_from_in(
+                            net_ns_id,
+                            &dest.0,
+                            None,
+                            local_addr,
+                            IPPROTO_ICMPV6 as u8,
+                        ) {
                             narf_net::ipv6::route::NextHop::Direct(iface)
                             | narf_net::ipv6::route::NextHop::Gateway { iface, .. } => iface,
                             narf_net::ipv6::route::NextHop::Unreachable => {

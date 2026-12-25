@@ -761,18 +761,7 @@ fn multipath_flow6(packet: &[u8]) -> crate::ipv6::route::Flow6 {
     let inner = packet
         .get(48..88)
         .filter(|_| packet[6] == 58 && matches!(packet[40], 1..=4));
-    let ip = inner.unwrap_or(packet);
-    let address = |at: usize| {
-        let mut a = [0u8; 16];
-        a.copy_from_slice(&ip[at..at + 16]);
-        a
-    };
-    crate::ipv6::route::Flow6 {
-        src: address(8),
-        dst: inner.is_some().then(|| address(24)),
-        label: u32::from_be_bytes([0, ip[1] & 0x0f, ip[2], ip[3]]),
-        proto: ip[6],
-    }
+    crate::ipv6::route::Flow6::of_header(inner.unwrap_or(packet), inner.is_some())
 }
 
 /// Try to forward `packet` (an IPv6 packet, no Ethernet header)
