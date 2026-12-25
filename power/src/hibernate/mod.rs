@@ -13,7 +13,8 @@
 //! 3. Preallocate the snapshot; run the devices' freeze callbacks.
 //! 4. With interrupts off, capture the CPU state and take the snapshot.
 //! 5. Thaw the devices to write the image, sealed under a TPM-enrolled
-//!    slot.
+//!    slot. The TPM is one of those devices: it is suspended for the
+//!    snapshot and again on the way down, whichever way that is.
 //! 6. Run the devices' poweroff callbacks and power down; or, by
 //!    `/sys/power/disk`, suspend to RAM with the image on disk (`suspend`),
 //!    or read the image back and restore it at once (`test_resume`).
@@ -180,6 +181,9 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     // come back if this one stops before it writes its own. (Linux takes no
     // swap file that still holds one: its signature is not a swap file's.)
     unmark(&file.store(), None).map_err(HibernateError::Seal)?;
+    // `hibernate()`: `PM_HIBERNATION_PREPARE` before the sync, and
+    // `PM_POST_HIBERNATION` after the thaw, in the restored image too.
+    let _notified = suspend::SleepNotifiers::prepare().await;
     // `pm_sleep_fs_sync()`, unconditionally for hibernation (Linux does
     // not consult `sync_on_suspend` here), the image file's own metadata
     // included.
@@ -294,6 +298,9 @@ fn snapshot_and_write(
             narf_acpi::ioapic::restore_all(&ioapic);
         }
         crate::sleep_clock::timekeeping_resume_after_reset();
+        // The HPET as the restoring kernel left it is not this kernel's.
+        #[cfg(target_arch = "x86_64")]
+        narf_interrupts::x86_64::timer_pump::resume();
     } else {
         let _ = narf_time::timekeeping_resume();
     }
@@ -648,6 +655,8 @@ pub fn software_resume() -> ResumeSkip {
         return ResumeSkip::NotConfigured;
     };
     let offset: u64 = args.parse_value("narf.resume_offset").unwrap_or(0);
+    // `PM_RESTORE_PREPARE`, and `PM_POST_RESTORE` when the boot goes on.
+    let _notified = suspend::SleepNotifiers::prepare_sync();
     let skip = resume_from(device, offset, false);
     narf_console::write_str(&alloc::format!("  hibernate: no resume: {skip:?}\n"));
     skip

@@ -20,6 +20,12 @@ requests an OS-control handshake through the validated SMI_CMD port.
 `FadtPm::preferred_pm_profile` is the FADT `Preferred_PM_Profile` byte
 (offset 45) as ACPICA's `acpi_gbl_FADT.preferred_profile` holds it: 0 for a
 FADT no longer than 132 bytes. amd-pstate picks its default policy from it.
+`FadtPm::reset_register()` decodes `RESET_REG` as Linux's `acpi_reboot` does:
+none without the `RESET_REG_SUP` flag (bit 10), else system memory, an I/O port,
+or the configuration space of a function on PCI bus 0. `parse_fadt_pm` maps a
+register in system memory, since the restart after a panic cannot.
+`reboot_via_fadt` returns `false` when it can write no register. LINUX-GAP: a
+PCI register past the first 256 bytes is not reached.
 
 Logical CPU ids are dense `0..cpu_count_from_madt()`: logical 0 is the boot
 CPU (its CPUID APIC ID, `boot_cpu_apic_id_from_cpuid`), the other enabled

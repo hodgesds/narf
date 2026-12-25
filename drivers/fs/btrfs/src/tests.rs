@@ -42,6 +42,7 @@ mod item_limits;
 mod member_selection;
 mod metadata_times;
 mod mirror_repair;
+mod node_check;
 mod ordered_data;
 mod overwrite_cost;
 mod release_cost;
@@ -3949,8 +3950,8 @@ kernel_test_in!(
 /// #680; the minix/FAT smokes of the same name are the shape): the
 /// generation lives in the shared core, keyed by (fs tree, inode),
 /// so every open of one file reports the same value and a mutation
-/// through any open — or the inode's destruction, or a create that
-/// recycles its number — moves it for all of them.
+/// through any open — or the inode's destruction — moves it for all of
+/// them. A deleted file's number and generation go to no other file.
 fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_fixture() {
@@ -4033,9 +4034,9 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     if doomed.mmap_cache_generation() != dg || read_all(&doomed, 8).as_deref() != Some(b"bye") {
         return TestResult::Fail("unlink invalidated a still-open inode's contents");
     }
-    // Inode numbers are issued max+1: the next create reuses the
-    // highest freed number, and the recycled file must not inherit
-    // its predecessor's generation.
+    // An inode number is given once while the filesystem is mounted
+    // (`btrfs_get_free_objectid`): neither while the deleted file is open nor
+    // after its eviction does another file get it.
     let victim = match poll_once(root.create("gen-last.dat")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create gen-last.dat failed"),
@@ -4053,27 +4054,28 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
         _ => return TestResult::Fail("create while victim open failed"),
     };
     if still_open.ino() == victim_ino {
-        return TestResult::Fail("still-open inode number was recycled");
+        return TestResult::Fail("the number of an open deleted file was given again");
     }
+    let highest = still_open.ino();
     drop(victim);
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
     }
-    // The victim's last handle went after its unlink, so its number is free
-    // once the delayed iputs have evicted it.
+    // The victim's last handle went after its unlink: the delayed iputs evict
+    // it.
     if poll_once(vol.run_delayed_iputs()).is_none() {
         return TestResult::Fail("the delayed iputs did not finish");
     }
-    let recycled = match poll_once(root.create("gen-recycled.dat")) {
+    let next = match poll_once(root.create("gen-next.dat")) {
         Some(Ok(f)) => f,
-        _ => return TestResult::Fail("create gen-recycled.dat failed"),
+        _ => return TestResult::Fail("create gen-next.dat failed"),
     };
-    if recycled.ino() != victim_ino {
-        return TestResult::Fail("inode number was not recycled; test premise broken");
+    if next.ino() <= highest {
+        return TestResult::Fail("the number of a deleted file was given again");
     }
-    if recycled.mmap_cache_generation() == Some(vg) {
-        return TestResult::Fail("recycled inode inherited its predecessor's generation");
+    if next.mmap_cache_generation() == Some(vg) {
+        return TestResult::Fail("a new file has the generation of a deleted one");
     }
     // A directory is not a cacheable file.
     let dir = match poll_once(root.lookup_async("subdir")) {
@@ -5220,6 +5222,55 @@ fn smoke_btrfs_create_file() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_create_file);
+
+/// `btrfs_create_new_inode` after `btrfs_new_inode_prepare`: the operation
+/// that names a new file also gives it its owner and its whole mode, and they
+/// are there after a remount.
+fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let device = vol.device.clone();
+    // The inode item that is stored in the same transaction as the name.
+    let parent = vol.root().ino();
+    let made = crate::write::create_file(&vol, parent, "item", 0o600, (1000, 1001));
+    match poll_once(made) {
+        Some(Ok((_, inode)))
+            if (inode.uid, inode.gid) == (1000, 1001) && inode.mode == 0o100600 => {}
+        _ => return TestResult::Fail("the new inode item has another owner or mode"),
+    }
+    let own = match poll_once(vol.root().create_with_attrs("own", 0o4750, 1000, 1001)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create_with_attrs failed"),
+    };
+    if own.owners() != (1000, 1001) || own.stat().mode.perms != 0o4750 {
+        return TestResult::Fail("the new file has another owner or mode");
+    }
+    // The ordinary create, for callers inside the kernel.
+    match poll_once(vol.root().create("plain")) {
+        Some(Ok(file)) if file.owners() == (0, 0) && file.stat().mode.perms == 0o644 => {}
+        _ => return TestResult::Fail("a plain create is not root's 0644 file"),
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    for (name, perms) in [("item", 0o600), ("own", 0o4750)] {
+        match poll_once(again.root().lookup_async(name)) {
+            Some(Ok(file)) if file.owners() == (1000, 1001) && file.stat().mode.perms == perms => {}
+            _ => return TestResult::Fail("the disk has another owner or mode"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_new_file_is_born_with_owner_and_mode
+);
 
 /// A `create`d empty file is then writable: the write allocates the file's first
 /// data extent (inserting a fresh `EXTENT_DATA`), and after a remount the content
@@ -8085,6 +8136,57 @@ fn smoke_btrfs_zstd_window_is_limited() -> TestResult {
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_window_is_limited);
 
+/// A zstd block decodes to at most `Block_Maximum_Size`, the smaller of the
+/// window and 128 KiB (RFC 8878 section 3.1.1.2.4); a frame with a larger one
+/// is refused. A block below it is decoded.
+fn smoke_btrfs_zstd_block_is_limited() -> TestResult {
+    // An RLE block of eight bytes, then a last compressed block without
+    // literals: `copies` sequences whose three codes are RLE coded, each a
+    // match of 65539 bytes with 16 zero extra bits.
+    let decode = |window: u8, copies: u8| {
+        let size = 7 + 2 * copies;
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, window];
+        frame.extend_from_slice(&[0x42, 0, 0, b'n']);
+        frame.extend_from_slice(&[(size << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&[0, copies, 0x54, 0, 0, 52]);
+        frame.resize(frame.len() + 2 * usize::from(copies), 0);
+        frame.push(1);
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match decode(7 << 3, 1) {
+        Some(data) if data.len() == 8 + 65539 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 64 KiB did not decode"),
+    }
+    if decode(0, 1).is_some() {
+        return TestResult::Fail("a block larger than its frame's window was decoded");
+    }
+    if decode(7 << 3, 2).is_some() {
+        return TestResult::Fail("a block larger than 128 KiB was decoded");
+    }
+    // The decoder that refused a frame decodes the next one.
+    if decode(7 << 3, 1).is_none() {
+        return TestResult::Fail("a frame after a refused one did not decode");
+    }
+    // One last compressed block in a window of 1 KiB: literals that are one
+    // byte repeated, and no sequences.
+    let literals = |size: u32| {
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+        frame.extend_from_slice(&[(5 << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&((size << 4) | 0b1101).to_le_bytes()[..3]);
+        frame.extend_from_slice(b"n\0");
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match literals(1000) {
+        Some(data) if data.len() == 1000 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 1000 literals did not decode"),
+    }
+    if literals(2000).is_some() {
+        return TestResult::Fail("more literals than the frame's window were decoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_block_is_limited);
+
 fn smoke_btrfs_lzo_read() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_sparse(FIXTURE_LZO_SPARSE) {
@@ -9815,6 +9917,82 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_destroy_ioctl);
 
+/// `btrfs_get_free_objectid`: a subvolume id is given once while the
+/// filesystem is mounted. What is open in a deleted subvolume reads and writes
+/// nothing any more, and the subvolumes made afterwards are not affected.
+fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let root = vol.root();
+    let parent = root.ino();
+    let make = |name: &str| {
+        let id = poll_once(crate::write::create_subvolume(&vol, parent, name, false))?.ok()?;
+        let dir = poll_once(root.lookup_dir_async(name))?.ok()?;
+        Some((id, dir))
+    };
+    let Some((first, old_dir)) = make("first") else {
+        return TestResult::Fail("the first subvolume was not made");
+    };
+    let old_file = match poll_once(old_dir.create_with_attrs("f", 0o644, 1000, 1000)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create in the first subvolume failed"),
+    };
+    if !matches!(poll_once(old_file.write(0, b"old")), Some(Ok(3))) {
+        return TestResult::Fail("write in the first subvolume failed");
+    }
+    let deleted = crate::write::destroy_subvolume(&vol, parent, Some("first"), None);
+    if !matches!(poll_once(deleted), Some(Ok(()))) {
+        return TestResult::Fail("the first subvolume was not deleted");
+    }
+
+    let Some((second, new_dir)) = make("second") else {
+        return TestResult::Fail("the second subvolume was not made");
+    };
+    if second <= first {
+        return TestResult::Fail("the id of a deleted subvolume was given again");
+    }
+    let new_file = match poll_once(new_dir.create_with_attrs("f", 0o600, 0, 0)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create in the second subvolume failed"),
+    };
+    if !matches!(poll_once(new_file.write(0, b"new")), Some(Ok(3))) {
+        return TestResult::Fail("write in the second subvolume failed");
+    }
+    if new_file.owners() != (0, 0) || new_dir.dir_owners() != (0, 0) {
+        return TestResult::Fail("the second subvolume has owners of the first");
+    }
+
+    let mut buf = [0u8; 8];
+    if matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(_)))
+        || matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(_)))
+        || matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
+        || matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
+        || matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
+        || matches!(poll_once(old_dir.unlink("f")), Some(Ok(_)))
+    {
+        return TestResult::Fail("a deleted subvolume was read or written");
+    }
+    if !matches!(poll_once(old_file.fsync(false)), Some(Ok(())))
+        || !matches!(poll_once(old_file.stat_async()), Some(Ok(stat)) if stat.size == 3)
+    {
+        return TestResult::Fail("fsync or stat of an open file of a deleted subvolume failed");
+    }
+    match poll_once(new_file.read(0, &mut buf)) {
+        Some(Ok(3)) if &buf[..3] == b"new" => {}
+        _ => return TestResult::Fail("the second subvolume lost its data"),
+    }
+    // A third id is above both, with the second still there.
+    match make("third") {
+        Some((third, _)) if third > second => TestResult::Pass,
+        _ => TestResult::Fail("the third subvolume has no new id"),
+    }
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_id_is_given_once);
+
 /// A writable multi-component `subvol=` mount commits into that subvolume's
 /// own tree id. The new root must be published through its `ROOT_ITEM`, data
 /// backrefs must name the subvolume rather than tree 5, and both an explicit
@@ -10208,6 +10386,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
             gid: 0,
             nlink: 1,
             rdev,
+            flags: 0,
             atime_sec: 0,
             atime_nsec: 0,
             ctime_sec: 0,

@@ -595,6 +595,15 @@ impl VmidManager {
         grant.filter(|_| !needs_sample.get())
     }
 
+    /// `amdgpu_vmid_had_gpu_reset`: after a reset the next job of every VMID
+    /// flushes it and maps its PASID again. Unfinished jobs keep their VMIDs.
+    pub(crate) fn gpu_reset(&mut self) {
+        for id in &mut self.ids {
+            id.last_flush = 0;
+            id.pasid_mapping = 0;
+        }
+    }
+
     /// Record that job `ticket` runs `req` under `grant` (from `grab`).
     pub fn commit(&mut self, req: GrabRequest, grant: Grant, ticket: u64) {
         self.commit_with_flush(req, grant, ticket, ticket);

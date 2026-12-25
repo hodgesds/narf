@@ -36,6 +36,8 @@ narf-rcu          = { path = "../rcu" }
 narf-observability = { path = "../observability" }
 narf-virt          = { path = "../virt" }
 async-trait       = "0.1"
+# Compressed pstore records of a Linux kernel are raw deflate streams.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
@@ -55,9 +57,8 @@ container = []
 # freeze/kill/events. Resource controllers are additive sub-features
 # below, each implying `cgroup`. `cgroup-all` turns on everything.
 # Orthogonal to the container feature.
-# Forwards to `narf-scheduler/cgroup`, which is not optional: `place()`
-# attributes a cgroup switch to the moved task through the scheduler's
-# pid→task resolver, and that module is behind scheduler's `cgroup`.
+# Forwards to `narf-scheduler/cgroup`: the scheduler keeps its own view of
+# the hierarchy whenever there is one.
 cgroup = ["narf-scheduler/cgroup"]
 
 # Resource controllers (each implies the base `cgroup`).

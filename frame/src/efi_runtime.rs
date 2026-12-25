@@ -59,6 +59,31 @@
 //! handler resumes the guarded-call trampoline, the call returns
 //! `EFI_ABORTED` and the runtime is disabled for the rest of the boot.
 //!
+//! Kexec adoption (#4269): when the previous kernel already ran
+//! `SetVirtualAddressMap`, the bzImage handoff records the
+//! carried `efi_info`/`SETUP_EFI` state
+//! (`narf_boot::kexec_firmware`) and the recorded memory map
+//! carries each runtime region's Linux-chosen `virtual_start`.
+//! `enter_virtual_mode` then adopts instead of transitioning:
+//! it reads the system table at its physical address, takes the
+//! already-converted `RuntimeServices` pointer from it, and
+//! validates the region set with
+//! `narf_boot::kexec_admission::plan_runtime_adoption`
+//! (`rerun_svam = false`; a second SVAM is refused by name).
+//! `install_runtime_window_and_table` maps every runtime region
+//! at its recorded `virtual_start` — the addresses firmware's
+//! converted pointers already name — registers the call
+//! environment, and installs the table at the converted
+//! address. From there efivarfs, the Secure Boot snapshot and
+//! `/sys/firmware/efi` work through the same paths as a firmware
+//! boot; the carried `secure_boot` byte is never trusted for
+//! policy. Any malformed or colliding carryover fails closed:
+//! runtime unavailable, efivars refusing, Secure Boot unknown.
+//! ACPI `_OSC`/`_REG` state is inherited, not renegotiated:
+//! NARF evaluates no `_OSC` on this path and claims no control
+//! the previous kernel negotiated (the audit verdict is logged
+//! at adoption).
+//!
 //! Known limitation: on aarch64 the final memory-map buffer is a
 //! pool allocation at an arbitrary address; when it lands at or
 //! above the TTBR1 window's end (PA 0x8000_0000, i.e. on machines
@@ -82,6 +107,16 @@ use narf_memory::VirtAddr;
 /// `enter_virtual_mode` (the table does not move across SVAM, only
 /// its addressing changes). 0 = no transition performed.
 static RT_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Converted RuntimeServices virtual address adopted from a
+/// kexec carryover (#4269). 0 = no adoption; the SVAM path above
+/// is the only other way the runtime becomes live.
+static RT_VIRT: AtomicU64 = AtomicU64::new(0);
+
+/// True once `enter_virtual_mode` adopted a previous kernel's
+/// virtual map; `install_runtime_window_and_table` then maps at
+/// recorded `virtual_start`s instead of the firmware window.
+static ADOPTED: AtomicBool = AtomicBool::new(false);
 
 /// A bring-up failure. The caller logs it and continues booting
 /// with the runtime unavailable.
@@ -110,6 +145,10 @@ pub enum EfiRuntimeError {
     WindowBusy,
     /// A window mapping failed.
     MapFailed,
+    /// Kexec carryover failed adoption validation (unmapped,
+    /// overlapping or malformed runtime regions, converted
+    /// pointers outside them, or a second SVAM would be needed).
+    AdoptionRefused,
     /// A runtime code region is not executable through the
     /// pre-SVAM identity map (aarch64 only).
     #[cfg(target_arch = "aarch64")]
@@ -154,6 +193,11 @@ pub fn enter_virtual_mode() -> Result<(), EfiRuntimeError> {
     let Some(map) = (unsafe { boot_firmware::efi_memory_map_mut() }) else {
         return Err(EfiRuntimeError::NoEfiMap);
     };
+    // Kexec carryover (#4269): the previous kernel already ran
+    // SVAM. Adopt its virtual map; never re-run the transition.
+    if let Some(fw) = boot_firmware::kexec_firmware() {
+        return adopt_prepare(fw.systab, map);
+    }
     let handoff = boot_firmware::firmware_handoff();
     let Some(systab) = handoff.efi_system_table else {
         return Err(EfiRuntimeError::NoSystemTable);
@@ -349,6 +393,157 @@ fn clear_ttbr0_exec_block(start: u64, end: u64) -> Result<(), EfiRuntimeError> {
     Ok(())
 }
 
+/// Kexec adoption, prepare half (#4269), x86_64 before
+/// `init_mmu`: read the system table at its physical address
+/// through boot.S's identity map, take the already-converted
+/// `RuntimeServices` pointer, and validate the recorded runtime
+/// regions against the admission plan. Nothing is mapped here
+/// and no firmware code runs; mapping happens in
+/// `install_runtime_window_and_table` after `init_mmu`, at the
+/// same point the SVAM path installs its window, so the
+/// PML4[256..512] snapshot propagates the adopted mappings.
+#[cfg(target_arch = "x86_64")]
+fn adopt_prepare(
+    systab: u64,
+    map: &[efi_runtime::EfiMemoryDescriptor],
+) -> Result<(), EfiRuntimeError> {
+    use narf_boot::kexec_admission::{plan_runtime_adoption, RuntimeRegion};
+    if systab == 0 || systab >= (4u64 << 30) {
+        return Err(EfiRuntimeError::NoSystemTable);
+    }
+    let read = |phys: u64, out: &mut [u8]| -> bool {
+        let Some(end) = phys.checked_add(out.len() as u64) else {
+            return false;
+        };
+        if end > (4u64 << 30) {
+            return false;
+        }
+        // SAFETY: phys < 4 GiB is identity-mapped by boot.S; the
+        // range was bounds-checked above.
+        unsafe {
+            let src = core::slice::from_raw_parts(phys as *const u8, out.len());
+            out.copy_from_slice(src);
+        }
+        true
+    };
+    // On this path the field is already a virtual address: the
+    // previous kernel's SVAM converted it. It must be a canonical
+    // high-half address inside a recorded runtime region.
+    let Some(rt_virt) = boot_firmware::runtime_services_table(systab, &read) else {
+        return Err(EfiRuntimeError::NoRuntimeServices);
+    };
+    if rt_virt < 0xFFFF_8000_0000_0000 {
+        return Err(EfiRuntimeError::AdoptionRefused);
+    }
+    let mut regions = [RuntimeRegion {
+        phys_start: 0,
+        virtual_start: 0,
+        pages: 0,
+    }; 128];
+    let mut count = 0usize;
+    for d in map {
+        if !d.is_runtime() {
+            continue;
+        }
+        if count >= regions.len() {
+            return Err(EfiRuntimeError::AdoptionRefused);
+        }
+        regions[count] = RuntimeRegion {
+            phys_start: d.physical_start,
+            virtual_start: d.virtual_start,
+            pages: d.number_of_pages,
+        };
+        count += 1;
+    }
+    let regions = &regions[..count];
+    // The system table's own virtual address, translated through
+    // the region that contains it physically; when the table
+    // sits outside every runtime region (legal: only the
+    // RuntimeServices table must be runtime), validate the
+    // converted RuntimeServices pointer in its place.
+    let systab_virt = regions
+        .iter()
+        .find(|r| systab >= r.phys_start && systab < r.phys_start.saturating_add(r.pages * 4096))
+        .map(|r| r.virtual_start + (systab - r.phys_start))
+        .unwrap_or(rt_virt);
+    plan_runtime_adoption(regions, systab_virt, false)
+        .map_err(|_| EfiRuntimeError::AdoptionRefused)?;
+    plan_runtime_adoption(regions, rt_virt, false).map_err(|_| EfiRuntimeError::AdoptionRefused)?;
+    RT_VIRT.store(rt_virt, Ordering::Release);
+    ADOPTED.store(true, Ordering::Release);
+    let _ = writeln!(
+        narf_console::Writer,
+        "  efi: kexec carryover — adopting previous kernel's runtime map ({count} regions, no SVAM rerun); ACPI _OSC/_REG inherited unnegotiated"
+    );
+    Ok(())
+}
+
+/// Kexec adoption, install half (#4269): map every runtime
+/// region at its recorded `virtual_start` under the live kernel
+/// root and install the table at the converted address. A
+/// recorded VA that collides with an existing kernel mapping
+/// fails the whole adoption (`MapFailed`) rather than
+/// overwriting it — firmware stays unavailable, boot continues.
+fn install_adopted(
+    map: &[efi_runtime::EfiMemoryDescriptor],
+    root: narf_memory::PhysAddr,
+) -> Result<(), EfiRuntimeError> {
+    let rt_virt = RT_VIRT.load(Ordering::Acquire);
+    if rt_virt == 0 {
+        return Err(EfiRuntimeError::NoRuntimeServices);
+    }
+    let attributes = memory_attributes_table();
+    let mut regions = 0usize;
+    for d in map {
+        if !d.is_runtime() {
+            continue;
+        }
+        let len = d.byte_len();
+        if len == 0 {
+            continue;
+        }
+        if d.physical_start % 4096 != 0 || d.virtual_start % 4096 != 0 {
+            return Err(EfiRuntimeError::AdoptionRefused);
+        }
+        let Some(end) = d.physical_start.checked_add(len) else {
+            return Err(EfiRuntimeError::AdoptionRefused);
+        };
+        regions += 1;
+        let mut phys = d.physical_start;
+        while phys < end {
+            let flags = window_flags(memattr::page_perms(d, phys, attributes.as_ref()));
+            let va = d.virtual_start + (phys - d.physical_start);
+            // SAFETY: root is the live kernel root; phys is a
+            // firmware runtime page; va is the address the
+            // previous kernel's SVAM assigned it, validated by
+            // `adopt_prepare`. Occupied leaves refuse in
+            // `map_4kb`, so a collision cannot overwrite kernel
+            // mappings.
+            unsafe {
+                narf_memory::paging::map_4kb(
+                    root,
+                    VirtAddr::new(va),
+                    narf_memory::PhysAddr::new(phys),
+                    flags,
+                )
+            }
+            .map_err(|_| EfiRuntimeError::MapFailed)?;
+            phys += 4096;
+        }
+    }
+    efi_runtime::set_call_env(call_env);
+    // SAFETY: the mappings above cover the table's region at the
+    // converted address the previous kernel left in the system
+    // table; `install` validates the table header before use.
+    unsafe { efi_runtime::install(rt_virt as *const efi_runtime::EfiRuntimeServicesTable) }
+        .map_err(|_| EfiRuntimeError::BadTable)?;
+    let _ = writeln!(
+        narf_console::Writer,
+        "  efi: runtime services live — adopted {regions} runtime regions at previous kernel's virtual addresses"
+    );
+    Ok(())
+}
+
 /// Map every runtime region into the firmware window under the
 /// live kernel root and install the Runtime Services table at its
 /// window address.
@@ -367,6 +562,15 @@ pub fn install_runtime_window_and_table() -> Result<(), EfiRuntimeError> {
     let Some(map) = boot_firmware::efi_memory_map() else {
         return Err(EfiRuntimeError::NoEfiMap);
     };
+    if ADOPTED.load(Ordering::Acquire) {
+        // SAFETY: CR3 / TTBR1 reads at EL1 are always legal.
+        #[cfg(target_arch = "x86_64")]
+        let root = unsafe { narf_memory::paging::read_cr3() };
+        // SAFETY: TTBR1 read at EL1 is always legal.
+        #[cfg(target_arch = "aarch64")]
+        let root = unsafe { narf_memory::paging::read_ttbr1_el1() };
+        return install_adopted(map, root);
+    }
     let rt_phys = RT_PHYS.load(Ordering::Acquire);
     if rt_phys == 0 {
         return Err(EfiRuntimeError::NoRuntimeServices);
@@ -626,6 +830,25 @@ impl RtLockGuard {
         }
         RtLockGuard
     }
+
+    fn try_acquire() -> Option<Self> {
+        // The guard may only exist once the lock is taken: dropping it frees
+        // the lock.
+        match RT_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => Some(RtLockGuard),
+            Err(_) => None,
+        }
+    }
+
+    /// Wait for the lock, or only try it. After a panic its holder may be a
+    /// CPU stopped inside firmware, or this one.
+    fn take(wait: bool) -> Option<Self> {
+        if wait {
+            Some(Self::acquire())
+        } else {
+            Self::try_acquire()
+        }
+    }
 }
 
 impl Drop for RtLockGuard {
@@ -641,9 +864,15 @@ impl Drop for RtLockGuard {
 /// §2.3.4.1; firmware may use SSE and the kernel never saves user
 /// FPU state on syscall entry), and firmware faults contained.
 #[cfg(target_arch = "x86_64")]
-unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+unsafe fn call_env(
+    thunk: unsafe extern "C" fn(*mut u8),
+    data: *mut u8,
+    wait: bool,
+) -> efi_runtime::CallEnd {
     let _preempt = narf_scheduler::preempt_disable();
-    let _serial = RtLockGuard::acquire();
+    let Some(_serial) = RtLockGuard::take(wait) else {
+        return efi_runtime::CallEnd::Busy;
+    };
     // User FP/SIMD state is restored lazily under CR0.TS, and a
     // kernel-mode #NM is fatal: with TS armed, the XSAVE below (or the
     // firmware's first SSE instruction) would fault. The scheduler's
@@ -662,26 +891,33 @@ unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool 
     let completed = guard::call(thunk, data);
     // SAFETY: restores what `save` wrote above.
     unsafe { fpu::restore(area) };
-    if !completed {
-        let (vector, rip, addr) = guard::last_fault();
-        let _ = writeln!(
-            narf_console::Writer,
-            "efi: firmware fault during a runtime call (vector {vector} rip={rip:#x} addr={addr:#x}) — EFI runtime services disabled"
-        );
+    if completed {
+        return efi_runtime::CallEnd::Completed;
     }
-    completed
+    let (vector, rip, addr) = guard::last_fault();
+    let _ = writeln!(
+        narf_console::Writer,
+        "efi: firmware fault during a runtime call (vector {vector} rip={rip:#x} addr={addr:#x}) — EFI runtime services disabled"
+    );
+    efi_runtime::CallEnd::Faulted
 }
 
 /// aarch64: serialised with preemption off. FP/SIMD preservation and
 /// fault containment (Linux `__efi_fpsimd_begin`, the arm64
 /// `efi_runtime_fixup_exception`) are not wired here yet.
 #[cfg(target_arch = "aarch64")]
-unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+unsafe fn call_env(
+    thunk: unsafe extern "C" fn(*mut u8),
+    data: *mut u8,
+    wait: bool,
+) -> efi_runtime::CallEnd {
     let _preempt = narf_scheduler::preempt_disable();
-    let _serial = RtLockGuard::acquire();
-    // SAFETY: forwarded from `narf_efi::runtime::rt_call`.
+    let Some(_serial) = RtLockGuard::take(wait) else {
+        return efi_runtime::CallEnd::Busy;
+    };
+    // SAFETY: forwarded from `narf_efi::runtime::rt_call_env`.
     unsafe { thunk(data) };
-    true
+    efi_runtime::CallEnd::Completed
 }
 
 /// FPU save area for runtime calls (Linux `efi_fpu_begin` /
@@ -774,7 +1010,7 @@ mod fpu {
 /// `iretq` lands back in the trampoline, which restores the saved
 /// registers and RFLAGS and returns "aborted". The firmware frames
 /// (and the thunk's) are abandoned without unwinding, which is why
-/// `narf_efi::runtime::rt_call` closures may own nothing with a
+/// `narf_efi::runtime::rt_call_env` closures may own nothing with a
 /// destructor.
 ///
 /// Linux only contains page faults, and leaves faults on page 0 to
@@ -942,7 +1178,9 @@ mod tests {
     use narf_memory::paging::PtFlags;
     use narf_memory::{PhysFrame, VirtAddr};
 
-    use super::{call_env, guard, RT_LOCK};
+    use narf_efi::runtime::CallEnd;
+
+    use super::{call_env, guard, RtLockGuard, RT_LOCK};
 
     /// `mov eax, 42; ret`.
     const RETURN_42: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
@@ -1119,13 +1357,13 @@ mod tests {
                 options(nomem, nostack, preserves_flags));
         }
         // SAFETY: the fake firmware is mapped; `call` outlives the call.
-        let completed = unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) };
+        let end = unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>(), true) };
         // SAFETY: as above.
         unsafe {
             core::arch::asm!(".byte 0x66, 0x48, 0x0f, 0x7e, 0xc0", out("rax") after,
                 options(nomem, nostack, preserves_flags));
         }
-        if !completed || call.ret != 0 {
+        if end != CallEnd::Completed || call.ret != 0 {
             return TestResult::Fail("call through the environment failed");
         }
         if after != PATTERN {
@@ -1138,8 +1376,9 @@ mod tests {
             Err(r) => return r,
         };
         let mut call = Call { va: fw.va, ret: 0 };
+        let data = core::ptr::addr_of_mut!(call).cast::<u8>();
         // SAFETY: as above.
-        if unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) } {
+        if unsafe { call_env(call_fake, data, true) } != CallEnd::Faulted {
             return TestResult::Fail("a firmware fault was not reported");
         }
         if RT_LOCK.load(core::sync::atomic::Ordering::Acquire) {
@@ -1148,6 +1387,33 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("efi/runtime", smoke_efi_call_env_preserves_fpu_and_lock);
+
+    /// A call that may not wait gives up while another one is in progress, and
+    /// does not enter firmware or take the lock from it.
+    fn smoke_efi_call_env_does_not_wait() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        let fw = match FakeFirmware::map(RETURN_42) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let mut call = Call { va: fw.va, ret: 0 };
+        let data = core::ptr::addr_of_mut!(call).cast::<u8>();
+        let held = RtLockGuard::acquire();
+        // SAFETY: the fake firmware is mapped; `call` outlives the call.
+        let busy = unsafe { call_env(call_fake, data, false) };
+        let kept = RT_LOCK.load(core::sync::atomic::Ordering::Acquire);
+        drop(held);
+        if busy != CallEnd::Busy || call.ret != 0 || !kept {
+            return TestResult::Fail("a nonblocking call must give up on a busy runtime");
+        }
+        // SAFETY: as above.
+        let free = unsafe { call_env(call_fake, data, false) };
+        if free != CallEnd::Completed || call.ret != 42 {
+            return TestResult::Fail("a nonblocking call must run on a free runtime");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_call_env_does_not_wait);
 }
 
 /// The Memory Attributes Table on real memory, in boot order: the

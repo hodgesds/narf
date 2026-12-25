@@ -40,6 +40,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
@@ -236,8 +237,15 @@ extern "C" fn s3_resume_hook_entry() {
     if narf_interrupts::x86_64::remap::resume().is_err() {
         narf_console::write_str("  s3: interrupt remapping did not come back\n");
     }
+    // `ioapic_resume`, a syscore resume too.
+    #[cfg(target_arch = "x86_64")]
+    suspend::restore_ioapic();
     // `timekeeping_resume`, a syscore resume too.
     sleep_clock::timekeeping_resume_after_reset();
+    // `clocksource_resume` (the HPET's) and `tick_resume`: the broadcast's
+    // next event is in the resumed clock.
+    #[cfg(target_arch = "x86_64")]
+    narf_interrupts::x86_64::timer_pump::resume();
     let _ = device_pm::resume_all_devices();
     suspend::restore_irq_masks();
     suspend::invoke_fb_resume();
@@ -455,6 +463,8 @@ pub fn register_initcalls() {
     // s2idle resume. Registration only — no AML is evaluated here.
     narf_init::register(Stage::Late, "power-battery-ac-resume", || {
         resume::install_resume_hook();
+        // The random pool's, on the same occasion.
+        resume::install_random_hook();
         InitResult::Ok
     });
     // ACPI battery / thermal-zone / AC adapter discovery. These walk

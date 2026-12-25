@@ -8,16 +8,17 @@
 //! `\\_GPE._Exx` (edge-triggered) methods, registers one `GpeHandler`
 //! per unique GPE number, and dispatches either the AML method or a
 //! registered native handler when `dispatch(gpe_num)` is called.
+//! `update_all_gpes` enables the GPEs that have a method.
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_acpi::gpe_wake::GpeDispatch;
+use narf_acpi::gpe_wake::{self, GpeDispatch};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::NodeKind;
+use crate::{NodeKind, Value};
 
 // ── GpeHandler ────────────────────────────────────────────────────────────────
 
@@ -34,6 +35,16 @@ pub struct GpeHandler {
     pub aml_path: Option<String>,
     /// Native (kernel-side) handler function pointer, if any.
     pub native: Option<fn(u32)>,
+    /// `ACPI_GPE_AUTO_ENABLED`: [`update_all_gpes`] holds a runtime
+    /// reference for the method.
+    auto_enabled: bool,
+}
+
+impl GpeHandler {
+    /// `ACPI_GPE_DISPATCH_METHOD`: the method runs, no handler replaced it.
+    fn runs_method(&self) -> bool {
+        self.native.is_none() && self.aml_path.is_some()
+    }
 }
 
 impl core::fmt::Debug for GpeHandler {
@@ -42,6 +53,7 @@ impl core::fmt::Debug for GpeHandler {
             .field("gpe_num", &self.gpe_num)
             .field("aml_path", &self.aml_path)
             .field("native", &self.native.map(|_| "<fn>"))
+            .field("auto_enabled", &self.auto_enabled)
             .finish()
     }
 }
@@ -149,6 +161,7 @@ pub fn install_aml_handlers() -> u32 {
                 gpe_num,
                 aml_path: Some(node.path.clone()),
                 native: None,
+                auto_enabled: false,
             });
             count += 1;
         }
@@ -159,17 +172,132 @@ pub fn install_aml_handlers() -> u32 {
 
 /// Register a native (kernel-side) handler for a GPE number. If an
 /// entry for `gpe_num` already exists, its `native` field is replaced;
-/// otherwise a new entry with no AML path is created.
+/// otherwise a new entry with no AML path is created. The runtime reference
+/// [`update_all_gpes`] took for the method is dropped: from here on the
+/// handler's owner enables the GPE (`acpi_ev_install_gpe_handler`).
 pub fn register_native_handler(gpe_num: u32, handler: fn(u32)) {
     let mut g = HANDLERS.lock();
-    if let Some(existing) = g.iter_mut().find(|h| h.gpe_num == gpe_num) {
+    let auto_enabled = if let Some(existing) = g.iter_mut().find(|h| h.gpe_num == gpe_num) {
         existing.native = Some(handler);
+        core::mem::take(&mut existing.auto_enabled)
     } else {
         g.push(GpeHandler {
             gpe_num,
             aml_path: None,
             native: Some(handler),
+            auto_enabled: false,
         });
+        false
+    };
+    drop(g);
+    if auto_enabled {
+        let _ = gpe_wake::acpi_disable_gpe(gpe_num);
+    }
+}
+
+/// The FADT GPE a device's `_PRW` at `path` names, when the package is one
+/// `acpi_bus_extract_wakeup_device_power_package` accepts: the GPE, the sleep
+/// state, then power resources only.
+fn wake_gpe(path: &str) -> Option<u32> {
+    let (items, strict) = match crate::eval::strict::evaluate_object(path, &[]) {
+        Ok(Value::Package(items)) => (items, true),
+        // A Serialized `_PRW`, which the strict evaluator refuses. The other
+        // one does not resolve the power resources; the GPE is what counts.
+        _ => match crate::eval::evaluate_object(path, &[]) {
+            Ok(Value::Package(items)) => (items, false),
+            _ => return None,
+        },
+    };
+    let [Value::Integer(gpe), Value::Integer(_), resources @ ..] = items.as_slice() else {
+        return None;
+    };
+    let is_resource = |item: &Value| {
+        matches!(item, Value::String(path) if crate::find_node(path)
+            .is_some_and(|node| node.kind == NodeKind::PowerResource))
+    };
+    (!strict || resources.iter().all(is_resource)).then_some(*gpe as u32)
+}
+
+/// The GPEs that may wake the system (`ACPI_GPE_CAN_WAKE`, set by
+/// `acpi_setup_gpe_for_wake`): those the devices' `_PRW` name.
+fn wake_gpes() -> Vec<u32> {
+    let mut nodes: Vec<crate::AmlNode> = Vec::new();
+    crate::copy_nodes(&mut nodes);
+    nodes
+        .iter()
+        .filter_map(|node| Some((node, node.path.strip_suffix("._PRW")?)))
+        .filter(|(_, parent)| {
+            nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::Device && n.path == *parent)
+        })
+        .filter_map(|(node, _)| wake_gpe(&node.path))
+        .collect()
+}
+
+/// ACPICA `acpi_update_all_gpes` (`acpi_ev_initialize_gpe_block`): enable
+/// every GPE that has a `_Lxx` / `_Exx` method, for the method. Left out are
+/// a GPE a native handler took over and one that a `_PRW` names: the owner of
+/// the handler or of the device enables those. A GPE that has become one of
+/// these since the last call loses the reference it got then. Returns how many
+/// GPEs were enabled.
+///
+/// Evaluates `_PRW`, so task context only, and one call at a time.
+pub fn update_all_gpes() -> u32 {
+    let wake = wake_gpes();
+    let mut changes: Vec<(u32, bool)> = Vec::new();
+    for handler in HANDLERS.lock().iter_mut() {
+        let wanted = handler.runs_method() && !wake.contains(&handler.gpe_num);
+        if wanted != handler.auto_enabled {
+            handler.auto_enabled = wanted;
+            changes.push((handler.gpe_num, wanted));
+        }
+    }
+    let mut enabled = 0;
+    for (gpe_num, wanted) in changes {
+        if !wanted {
+            let _ = gpe_wake::acpi_disable_gpe(gpe_num);
+        } else if gpe_wake::enable_method_gpe(gpe_num).is_ok() {
+            enabled += 1;
+        } else if let Some(handler) = HANDLERS.lock().iter_mut().find(|h| h.gpe_num == gpe_num) {
+            // Outside every GPE block.
+            handler.auto_enabled = false;
+        }
+    }
+    enabled
+}
+
+/// For a button's or lid's device: if its wake GPE has a method, enable the
+/// GPE, since its method also reports the button while the system runs
+/// (`acpi_enable_gpe_cond(gpe, ACPI_GPE_DISPATCH_METHOD)` in
+/// `acpi_button_probe`). Returns whether it did.
+pub fn enable_button_gpe(device: &str) -> bool {
+    let Some(gpe_num) = wake_gpe(&alloc::format!("{device}._PRW")) else {
+        return false;
+    };
+    let has_method = HANDLERS
+        .lock()
+        .iter()
+        .any(|h| h.gpe_num == gpe_num && h.runs_method());
+    has_method && gpe_wake::acpi_enable_gpe(gpe_num).is_ok()
+}
+
+/// Called after a run-time table load that may have added GPE methods.
+static LOAD_HOOK: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+
+/// Have `hook` called after every run-time table load. It runs inside the
+/// evaluation that loads the table, so it only arranges for
+/// [`update_all_gpes`] to run in a task.
+pub fn set_load_hook(hook: fn()) {
+    *LOAD_HOOK.lock() = Some(hook);
+}
+
+/// `acpi_ev_update_gpes`: a table was loaded; register its GPE methods.
+pub(crate) fn table_loaded() {
+    install_aml_handlers();
+    let hook = *LOAD_HOOK.lock();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -250,4 +378,16 @@ pub fn handler_count() -> usize {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     HANDLERS.lock().clear();
+}
+
+/// Replace the handler table; returns the old one, to put back. Test-only.
+#[doc(hidden)]
+pub fn __swap_handlers_for_test(handlers: Vec<GpeHandler>) -> Vec<GpeHandler> {
+    core::mem::replace(&mut *HANDLERS.lock(), handlers)
+}
+
+/// Replace the table-load hook; returns the old one. Test-only.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __swap_load_hook_for_test(hook: Option<fn()>) -> Option<fn()> {
+    core::mem::replace(&mut *LOAD_HOOK.lock(), hook)
 }

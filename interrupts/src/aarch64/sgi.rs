@@ -18,7 +18,7 @@
 //! |-------|----------------|--------------------------------|
 //! | 0     | RESCHED        | "wake target CPU's scheduler"  |
 //! | 1     | TLB_SHOOTDOWN  | "invalidate VA range"          |
-//! | 2     | PANIC_HALT     | "halt — printer is using serial"|
+//! | 2     | PANIC_HALT     | "another CPU panics: stop"     |
 //! | 3     | MEMBARRIER     | "execute a full barrier + ack"  |
 //! | 4..15 | reserved       |                                |
 
@@ -28,28 +28,21 @@ use narf_arch::aarch64::sysreg;
 
 /// IPI vector for "yield to scheduler / pick up new work."
 pub const SGI_RESCHED: u8 = 0;
-/// IPI vector for "invalidate VA range" (TLB shootdown).
+/// Reserved for a TLB shootdown and never sent. The number stays taken so that
+/// the others keep theirs.
 ///
-/// Note: under ARM DDI0487 D5.10, `TLBI *E1IS` (inner-shareable)
-/// variants — `TLBI VAE1IS`, `TLBI ASIDE1IS`, `TLBI VMALLE1IS` —
-/// are broadcast in hardware to every CPU in the inner-shareable
-/// domain. The local TLBI from `narf_memory::tlb_shootdown` already
-/// covers peers in that domain, so this SGI is currently a delivery
-/// /diagnostic surface only (no tag-aware peer handler is needed).
-/// Tag-aware peer-IPI logic on aarch64 only becomes necessary if a
-/// future SoC reports a partitioned inner-shareable domain. Until
-/// then, the x86_64 path in `interrupts/src/x86_64/ipi.rs` carries
-/// the tag-aware contract for cross-CPU invalidation.
+/// Under ARM DDI0487 D5.10, the inner-shareable `TLBI *E1IS` operations are
+/// broadcast in hardware to every CPU in the inner-shareable domain, and
+/// `narf_memory::tlb_shootdown` uses no other.
 pub const SGI_TLB_SHOOTDOWN: u8 = 1;
-/// IPI vector for "panic — stop touching the serial port + halt."
+/// IPI vector for "another CPU panics: stop" (`IPI_CPU_STOP`).
 pub const SGI_PANIC_HALT: u8 = 2;
 /// IPI vector for the `membarrier(2)` rendezvous: execute a full memory
 /// barrier and acknowledge the CPUs waiting on it.
 ///
-/// Unlike [`SGI_TLB_SHOOTDOWN`], this one carries a real contract on
-/// aarch64. TLB invalidation rides on hardware inner-shareable broadcast,
-/// so that SGI is diagnostic only; a memory barrier on a *peer* CPU has no
-/// such hardware equivalent, and the sender genuinely has to wait for the
+/// TLB invalidation rides on hardware inner-shareable broadcast
+/// ([`SGI_TLB_SHOOTDOWN`] is never sent); a memory barrier on a *peer* CPU has
+/// no such hardware equivalent, and the sender genuinely has to wait for the
 /// handler to run. The handler and its ack protocol live in
 /// `narf_lib::smp::service_pending_barriers`; `narf_interrupts::
 /// install_membarrier_ipi` binds them to this INTID.
@@ -138,26 +131,6 @@ pub fn raise_resched_on_self() -> bool {
     false
 }
 
-/// Default PANIC_HALT handler — masks IRQs + spins in WFI. Used
-/// when one CPU panics and broadcasts to the others before
-/// printing the trap frame so the serial port isn't raced.
-fn default_panic_halt_handler() -> ! {
-    // SAFETY: called from IRQ context on the receiving CPU; we
-    // never want to leave halt, so masking IRQs is permanent here.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        narf_arch::disable_interrupts();
-    }
-    loop {
-        // SAFETY: WFI in EL1 is always defined; with IRQs masked
-        // we never wake.
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            core::arch::asm!("wfi", options(nostack, preserves_flags));
-        }
-    }
-}
-
 /// Install the framework-default handlers for RESCHED + PANIC_HALT.
 /// Called once at boot on the BSP and once per AP entry. Drivers
 /// can override via `set_handler` after this runs.
@@ -169,25 +142,8 @@ pub fn install_defaults() {
     narf_scheduler::set_resched_ipi_hook(send_resched);
     narf_time::hrtimer::set_remote_kick(send_resched);
     narf_rcu::set_expedite_kick(rcu_expedite_kick);
-    // PANIC_HALT is `fn() -> !` while SgiHandler is `fn()`; the
-    // never-returning fn fits with one extra trampoline.
-    fn panic_halt_trampoline() {
-        default_panic_halt_handler();
-    }
-    set_handler(SGI_PANIC_HALT, panic_halt_trampoline);
-}
-
-/// Convenience: broadcast PANIC_HALT to every other CPU. Called
-/// from the panic path before the printer runs.
-///
-/// # Safety
-/// Caller is in panic state — already accepts that we're tearing
-/// down. The IPI handler on receiving CPUs masks IRQs + halts.
-pub unsafe fn broadcast_panic_halt() {
-    // SAFETY: GIC up (caller contract of the panic path).
-    unsafe {
-        broadcast_others(SGI_PANIC_HALT);
-    }
+    set_handler(SGI_PANIC_HALT, super::panic_stop::stop_this_cpu);
+    narf_console::set_panic_stop_hook(super::panic_stop::stop_other_cpus);
 }
 
 /// Per-(CPU, INTID) receive count. Drivers can sample to confirm

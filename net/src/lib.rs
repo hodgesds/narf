@@ -75,6 +75,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ip_fragment::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
+    alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
@@ -92,7 +93,6 @@ pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
 pub mod bonding;
-pub mod bonding_sysfs;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bonding_tests;
 pub mod bridge;
@@ -176,6 +176,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
@@ -190,6 +191,7 @@ pub mod strparser;
 pub mod stun;
 pub mod tbf;
 pub mod tcp;
+pub mod tcp_bpf;
 pub mod tcp_stack;
 pub mod tls;
 pub mod tls_client;

@@ -34,7 +34,6 @@ use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const EBUSY: i32 = 16;
-const EEXIST: i32 = 17;
 const EADDRNOTAVAIL: i32 = 99;
 
 /// `IFLA_MACVLAN_MODE` (`enum macvlan_mode`).
@@ -76,6 +75,12 @@ pub fn lower_ifindex(name: &str) -> Option<u32> {
         .iter()
         .find(|m| m.name == name)
         .map(|m| m.lower_ifindex)
+}
+
+/// `netif_is_macvlan_port`: whether a macvlan is on the device `ifindex`.
+/// Its `rx_handler` is taken on Linux; here the macvlan registers none.
+pub(crate) fn is_macvlan_port(ifindex: u32) -> bool {
+    active() && MACVLANS.lock().iter().any(|m| m.lower_ifindex == ifindex)
 }
 
 fn valid_mode(mode: u32) -> bool {
@@ -172,18 +177,11 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
         return Err(EBUSY);
     }
     let mode = parse_mode(data)?;
-    let pattern = match req.ifname {
-        Some(name) if crate::veth::dev_valid_name(name) => String::from(name),
-        Some(_) => return Err(EINVAL),
-        None => String::from("macvlan%d"),
-    };
-    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = req.ifname.unwrap_or("macvlan%d");
     ensure_notifier();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
-    let name = iface::try_register_with_context(&pattern, mac, id, macvlan_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(pattern, mac, id, macvlan_xmit_ctx, req.ifindex)?;
     iface::set_send_info(&name, id, macvlan_hard_start_xmit);
     if req.net_ns_id != 0 {
         if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {

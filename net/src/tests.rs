@@ -5621,11 +5621,7 @@ fn smoke_ct_udp_new_then_reply_established() -> TestResult {
 kernel_test_in!("net/netfilter", smoke_ct_udp_new_then_reply_established);
 
 fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
-    use crate::netfilter::{
-        __reset_all_for_test,
-        conntrack::{ct, UDP_DEFAULT_EXPIRY_NS},
-        Tuple,
-    };
+    use crate::netfilter::{__reset_all_for_test, conntrack::ct, Tuple};
     __reset_all_for_test();
     let t = Tuple {
         src_ip: [10, 0, 0, 5],
@@ -5639,7 +5635,7 @@ fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
         return TestResult::Fail("entry should exist");
     }
     // Reap with now > expiry: UDP default 30s.
-    let removed = ct().reap_expired(UDP_DEFAULT_EXPIRY_NS + 1);
+    let removed = ct().reap_expired(30 * 1_000_000_000 + 1);
     if removed != 1 {
         return TestResult::Fail("expected 1 entry reaped");
     }
@@ -9507,6 +9503,41 @@ fn smoke_packet_memberships_reference_the_device() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/raw", smoke_packet_memberships_reference_the_device);
+
+/// A device that leaves while a membership on it is being added: -ENODEV, and
+/// the socket keeps no entry for a device that nobody will flush.
+fn smoke_packet_membership_on_a_device_that_leaves() -> TestResult {
+    use crate::raw_sock::{NetDev, PacketMreq, ETH_P_ALL, MAX_ADDR_LEN, SOCK_RAW};
+    let name = crate::iface::register("nrfm%d", [0x02, 0, 0, 0, 0xbe, 2], |_, _| Ok(()));
+    let Some(found) = crate::iface::lookup(&name) else {
+        return TestResult::Fail("test interface is not registered");
+    };
+    // `packet_dev_mc` accepts a type it does not know and does nothing for
+    // it, so the device is not missed before the entry is on the list.
+    let mreq = PacketMreq {
+        ifindex: found.ifindex as i32,
+        mr_type: 9,
+        alen: 0,
+        addr: [0; MAX_ADDR_LEN],
+    };
+    let sock = packet_open(SOCK_RAW, ETH_P_ALL);
+    let present = sock.mc_add(&mreq);
+    let listed = sock.__memberships_for_test();
+    sock.mc_drop(&mreq);
+    let dropped = sock.__memberships_for_test();
+    crate::iface::unregister(&name);
+    let gone = sock.mc_add_on(&NetDev::from_snapshot(&found), &mreq);
+    let left = sock.__memberships_for_test();
+    sock.release();
+    if present.is_err() || (listed, dropped) != (1, 0) {
+        return TestResult::Fail("a membership on a present device");
+    }
+    if gone != Err(crate::raw_sock::errno::ENODEV) || left != 0 {
+        return TestResult::Fail("a membership on a device that left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/raw", smoke_packet_membership_on_a_device_that_leaves);
 
 type CbpfInsn = (u16, u8, u8, u32);
 

@@ -219,10 +219,14 @@ impl core::fmt::Debug for EspCrypto {
     }
 }
 
-fn random_u64() -> u64 {
+/// The salt of the IVs that no generator makes; an error until the random pool
+/// is seeded, as `aead_init_geniv` has it (`crypto_get_default_rng`).
+fn iv_salt() -> Result<u64, CryptoError> {
     let mut b = [0u8; 8];
-    crate::ip_output::get_random_bytes(&mut b);
-    u64::from_ne_bytes(b)
+    if !crate::ip_output::get_random_bytes_seeded(&mut b) {
+        return Err(CryptoError::Entropy);
+    }
+    Ok(u64::from_ne_bytes(b))
 }
 
 /// Constant-time equality of two ICVs.
@@ -321,7 +325,8 @@ impl EspCrypto {
             iv_len,
             block: esp_block(bs),
             icv_len,
-            iv_salt: random_u64(),
+            // `ecb(cipher_null)` has no IV, and one of a block cipher is random.
+            iv_salt: if iv_len == 0 || bs > 1 { 0 } else { iv_salt()? },
         })
     }
 
@@ -385,7 +390,9 @@ impl EspCrypto {
                 let mut out = Vec::with_capacity(self.iv_len + plain.len() + self.icv_len);
                 let mut iv = alloc::vec![0u8; self.iv_len];
                 if *bs > 1 {
-                    crate::ip_output::get_random_bytes(&mut iv);
+                    if !crate::ip_output::get_random_bytes_seeded(&mut iv) {
+                        return Err(CryptoError::Entropy);
+                    }
                 } else {
                     let v = (seq64 ^ self.iv_salt).to_be_bytes();
                     let n = self.iv_len.min(8);

@@ -144,6 +144,7 @@ pub(crate) fn prepare(object: &GemObject) -> Option<narf_filesystem::FsFuture<'s
         card,
         fences,
         narf_time::monotonic_ns(),
+        false,
     )))
 }
 
@@ -258,6 +259,42 @@ pub(crate) fn published(lifetime: Option<&Arc<dyn narf_filesystem::MmapLifetime>
             map.backing.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+/// The kernel's mapping of a dma-buf ([`vmap`]).
+struct KernelMap {
+    object: Arc<GemObject>,
+    /// Counts as a process's mapping of the buffer, so that it moves only as
+    /// a mapped one does.
+    _mapping: Option<Arc<dyn narf_filesystem::MmapLifetime>>,
+}
+
+impl narf_filesystem::dma_buf::DmaBufVmap for KernelMap {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        // The placement lock excludes a move's commit, and the count tells a
+        // copy made before it that it is out of date.
+        let placement = self.object.placement.lock();
+        self.object.leases.fetch_add(1, Ordering::AcqRel);
+        placement
+            .write_bytes(offset, data)
+            .ok_or(FsError::InvalidData)
+    }
+}
+
+/// `amdgpu_dma_buf_vmap`: the kernel's mapping of `object`, after the clear or
+/// move that is still pending.
+pub(crate) async fn vmap(
+    object: Arc<GemObject>,
+) -> Result<Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>, FsError> {
+    if let Some(settled) = prepare(&object) {
+        settled.await?;
+    }
+    let mapping = backing(object.clone(), 0, object.byte_len as usize)?.lifetime;
+    published(mapping.as_ref());
+    Ok(Arc::new(KernelMap {
+        object,
+        _mapping: mapping,
+    }))
 }
 
 /// Prepare allocations before entering the CPU VM freeze. Registered GPU

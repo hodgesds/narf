@@ -23,6 +23,7 @@ use crate::errno::{to_ret, *};
 use crate::fd;
 use crate::handlers::current_task_id;
 use crate::syscall::{SyscallReturn, TrapContext};
+use crate::ucounts::{Held, Holding, Ucounts};
 
 // ── epoll event flag constants ───────────────────────────────────────
 // Matches Linux `<sys/epoll.h>` (GPL-2.0-or-later, kernel.org).
@@ -161,6 +162,9 @@ struct EpollRegistration {
     file: Weak<dyn FileOps>,
     /// `is_file_epoll(epi->ffd.file)`.
     nests: bool,
+    /// The epoll's user has it (`epoll_watches`). `None` if that is one too
+    /// many: it is then not linked.
+    counted: Option<Holding>,
     offset: u64,
     state: IrqSafeSpinLock<EpollItemState>,
     /// The instance this registration belongs to; see [`EpollBackref`]. Every
@@ -215,6 +219,7 @@ impl EpollRegistration {
             ready_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             file: Arc::downgrade(file),
             nests: as_epoll(file).is_some(),
+            counted: None,
             offset,
             state: IrqSafeSpinLock::new(EpollItemState {
                 events,
@@ -315,6 +320,8 @@ pub struct EpollInstance {
     /// Linux's single `rdllist`: callbacks only link/refresh registrations,
     /// while delivery snapshots a bounded window and polls without the lock.
     ready: IrqSafeTicketSpinLock<EpollReady>,
+    /// `ep->user`: who made it, for whom its watches are counted.
+    user: Ucounts,
     /// What `ready` held at its last release; see [`ReadySummary`].
     ready_summary: ReadySummary,
     /// Shared-epoll sleepers, kept off the ready-list lock.
@@ -1187,10 +1194,12 @@ impl EpollInstance {
     }
 
     pub fn new() -> Arc<Self> {
+        let uid = crate::cred::read(current_task_id(), |cred| cred.ids.uid);
         Arc::new(Self {
             inner: IrqSafeTicketSpinLock::new(EpollInner {
                 interest: BTreeMap::new(),
             }),
+            user: Ucounts::of(0, uid, None),
             ready: IrqSafeTicketSpinLock::new(EpollReady {
                 head: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 tail: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
@@ -1232,7 +1241,14 @@ impl EpollInstance {
         // sound only for the instance that lives behind the epoll file.
         debug_assert!(as_epoll(epfd_file).is_some_and(|instance| core::ptr::eq(instance, self)));
         let sub_id = next_sub_id();
-        let registration = EpollRegistration::new(fd, sub_id, file, offset, events, data, self);
+        let mut counted = self.user.hold(Held::EpollWatches);
+        if counted.is_none() && self.drop_closed_watches() {
+            counted = self.user.hold(Held::EpollWatches);
+        }
+        let mut registration = EpollRegistration::new(fd, sub_id, file, offset, events, data, self);
+        if let Some(new) = Arc::get_mut(&mut registration) {
+            new.counted = counted;
+        }
         with_nesting(self, registration.nests, |held| {
             if held {
                 Some(self.link_nested(&registration, file))
@@ -1245,6 +1261,46 @@ impl EpollInstance {
         // ready-list if the fd is already ready (Linux ep_insert's initial poll).
         self.arm_item_persistent(&registration, file, sub_id, events);
         Ok(())
+    }
+
+    /// `eventpoll_release_file`: Linux takes a watch away when the last
+    /// descriptor of its file closes. Here it stays until its descriptor number
+    /// is added again, or until the user has no room for another, when this
+    /// drops all such watches of the epoll. `false` if there were none.
+    fn drop_closed_watches(&self) -> bool {
+        const AT_ONCE: usize = 256;
+        let mut from = Some(i32::MIN);
+        let mut any = false;
+        while let Some(start) = from {
+            let closed = with_nesting(self, false, |held| {
+                let mut g = self.inner.lock();
+                if !held && self.tracked.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut closed = None;
+                from = None;
+                for (seen, (&fd, item)) in g.interest.range(start..).enumerate() {
+                    let gone = item.registration.file.strong_count() == 0;
+                    if gone || seen == AT_ONCE {
+                        from = Some(fd);
+                        closed = gone.then_some(fd);
+                        break;
+                    }
+                }
+                let closed = closed.and_then(|fd| g.interest.remove(&fd));
+                drop(g);
+                if let Some(item) = &closed {
+                    self.forget_watch(&item.registration);
+                }
+                Some(closed)
+            });
+            if let Some(item) = closed {
+                self.retire_registration(&item.registration);
+                any = true;
+            }
+            crate::handlers::cond_resched();
+        }
+        any
     }
 
     /// Enter `registration` into the interest set. `held` says whether the
@@ -1261,6 +1317,9 @@ impl EpollInstance {
                 .is_some_and(|existing| existing.registration.file.strong_count() != 0)
             {
                 return Some(Err(EEXIST));
+            }
+            if registration.counted.is_none() {
+                return Some(Err(ENOSPC));
             }
             // Linux removes an epoll interest when the watched open file's
             // last descriptor closes. Lazily reap the equivalent dead Weak
@@ -1282,7 +1341,8 @@ impl EpollInstance {
 
     /// [`Self::link`] with [`NESTING`] held, for a registration that can make a
     /// wakeup pass through more than one epoll. `do_epoll_ctl`'s order: ELOOP
-    /// for the nesting, EEXIST, then EINVAL for the number of wakeup paths.
+    /// for the nesting, EEXIST, ENOSPC for the user's watches, then EINVAL for
+    /// the number of wakeup paths.
     fn link_nested(
         &self,
         registration: &Arc<EpollRegistration>,
@@ -1300,6 +1360,9 @@ impl EpollInstance {
             .is_some_and(|existing| existing.registration.file.strong_count() != 0);
         if taken {
             return Err(EEXIST);
+        }
+        if registration.counted.is_none() {
+            return Err(ENOSPC);
         }
         if let Some(target) = as_epoll(file) {
             target.track(&mut files);

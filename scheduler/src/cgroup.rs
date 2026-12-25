@@ -163,10 +163,8 @@ fn process_task(pid: u64) -> Option<TaskId> {
     resolve(pid).map(TaskId)
 }
 
-/// Resolve a process id to the executor task id of its main thread, for
-/// perf attribution: a cgroup move is counted for the task that moved.
-/// `None` when no task is known for the pid — the caller skips the count
-/// rather than attributing the move to a stale or wrong task.
+/// Resolve a process id to the executor task id of its main thread. `None`
+/// when no task is known for the pid.
 pub fn task_id_for_process(pid: u64) -> Option<u64> {
     process_task(pid).map(|task| task.0)
 }
@@ -805,6 +803,33 @@ pub fn cgroup_cycles_for(pids: &[u64]) -> u64 {
                 if pids.contains(&entry.slot.id.0) {
                     total = total.saturating_add(entry.slot.account.cycles_spent);
                 }
+            }
+        }
+    }
+    total
+}
+
+/// Cycles that SMT siblings were forced idle by core scheduling while tasks
+/// whose raw ids appear in `pids` ran (Linux `CPUTIME_FORCEIDLE`). As
+/// best-effort as [`cgroup_cycles_for`].
+pub fn cgroup_forced_idle_for(pids: &[u64]) -> u64 {
+    let of = |slot: &crate::TaskSlot| {
+        if pids.contains(&slot.id.0) {
+            slot.awake.core_forced_idle.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    };
+    let mut total: u64 = 0;
+    for q in READY.iter() {
+        for slot in q.lock().iter().flatten() {
+            total = total.saturating_add(of(slot));
+        }
+    }
+    for q in PARKED.iter() {
+        if let Some(parked) = q.lock().as_ref() {
+            for entry in parked.values() {
+                total = total.saturating_add(of(&entry.slot));
             }
         }
     }

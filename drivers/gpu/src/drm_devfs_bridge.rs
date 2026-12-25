@@ -317,7 +317,7 @@ impl Drop for DriCardFile {
         for (handle, resource, attached) in self.virtgpu.drain_resources() {
             crate::drm_ioctl_bridge::release_virtgpu_resource(ctx_id, resource, attached);
             if let Some(mode_state) = crate::drm_registry::mode_state(self.index) {
-                mode_state.lock().remove_virtgpu_import(handle);
+                mode_state.lock().close_virtgpu_handle(handle);
             }
         }
         // drm_master_release: if this fd held DRM master, drop it so the device
@@ -646,6 +646,7 @@ impl FileOps for DriCardFile {
             {
                 match crate::drm_ioctl_bridge::dispatch_virtgpu_render_for_card(
                     self.index,
+                    self.open_id,
                     cmd,
                     arg,
                     &self.virtgpu,
@@ -1136,13 +1137,13 @@ impl FileOps for DriCardFile {
         };
         mode_state
             .lock()
-            .register_virtgpu_import(handle, Arc::clone(&prime.resource))
+            .register_virtgpu_import(self.open_id, handle, Arc::clone(&prime.resource))
             .map_err(|_| FsError::OutOfMemory)?;
         if let Err(error) = self
             .virtgpu
             .import_resource(handle, Arc::clone(&prime.resource))
         {
-            mode_state.lock().remove_virtgpu_import(handle);
+            mode_state.lock().close_virtgpu_handle(handle);
             return Err(error);
         }
         Ok(handle)
@@ -1316,6 +1317,14 @@ impl FileOps for IntelPrimeDmaBufFile {
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         self.object.backing(offset, len)
+    }
+    fn dma_buf_vmap<'a>(
+        &'a self,
+    ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
+        Some(Box::pin(crate::intel_gpu_gem::cpu_mapping::vmap(
+            self.card,
+            self.object.clone(),
+        )))
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         crate::intel_gpu_gem::cpu_mapping::published(lifetime);
@@ -1724,6 +1733,13 @@ impl FileOps for AmdgpuDmaBufFile {
         len: usize,
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)
+    }
+    fn dma_buf_vmap<'a>(
+        &'a self,
+    ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
+        Some(Box::pin(crate::amdgpu_gem::cpu_mapping::vmap(
+            self.object.clone(),
+        )))
     }
     /// The buffer's pending clear or move.
     fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {

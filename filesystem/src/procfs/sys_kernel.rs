@@ -20,7 +20,7 @@
 //! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
 //! `boot_id` one generated at first read and then fixed for the boot
 //! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
-//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! `csprng` pool (`csprng::fill`) and always answer, also while
 //! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
@@ -30,6 +30,7 @@ use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
 
 use super::sys::{register_sysctl, SysctlEntry};
 use crate::FsError;
@@ -53,8 +54,6 @@ static CORE_PIPE_LIMIT: AtomicU32 = AtomicU32::new(0);
 
 static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
-static PANIC_SECS: AtomicI32 = AtomicI32::new(0);
-static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 // `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
 // the scheduler (`narf_scheduler::tunables`), which enforces them on
 // the RT pool and DL admission; procfs only presents them. Storing a
@@ -100,7 +99,7 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
 /// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
 fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    crate::csprng::random_id_bytes(&mut bytes);
+    crate::csprng::fill(&mut bytes);
     fmt_uuid(bytes)
 }
 
@@ -528,26 +527,82 @@ fn read_seccomp_actions_logged() -> String {
     String::from("kill_process kill_thread trap errno user_notif trace log\n")
 }
 
+/// `kernel.panic` (`panic_timeout`): the panic path reads it.
 fn read_panic() -> String {
-    format!("{}\n", PANIC_SECS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_timeout())
 }
 fn write_panic(v: &str) -> Result<(), FsError> {
-    let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    PANIC_SECS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_timeout(n as i32);
     Ok(())
 }
 
+/// `kernel.panic_on_oops`. Every fatal exception panics here, whatever it says
+/// (`narf_console::fatal_exception`).
 fn read_panic_on_oops() -> String {
-    format!("{}\n", PANIC_ON_OOPS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_on_oops())
 }
 fn write_panic_on_oops(v: &str) -> Result<(), FsError> {
-    let n: u32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if n > 1 {
-        return Err(FsError::InvalidData);
-    }
-    PANIC_ON_OOPS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_on_oops(n as i32);
     Ok(())
 }
+
+/// `kernel.panic_print` (`sysctl_panic_print_handler`): what a panic prints
+/// besides its report, by number.
+fn read_panic_print() -> String {
+    format!("{}\n", narf_console::panic_print())
+}
+fn write_panic_print(v: &str) -> Result<(), FsError> {
+    let mask = parse_dointvec_minmax(v, 0, i64::MAX)?;
+    narf_console::note_panic_print_deprecated();
+    narf_console::set_panic_print(mask as u64);
+    Ok(())
+}
+
+/// `kernel.panic_sys_info` (`sysctl_sys_info_handler`): the same mask by name.
+fn read_panic_sys_info() -> String {
+    format!(
+        "{}\n",
+        narf_console::SysInfoNames(narf_console::panic_print())
+    )
+}
+fn write_panic_sys_info(v: &str) -> Result<(), FsError> {
+    narf_console::set_panic_print(narf_console::parse_sys_info(v));
+    Ok(())
+}
+
+/// `kernel.kernel_sys_info`: what counts while `panic_print` is 0.
+fn read_kernel_sys_info() -> String {
+    format!(
+        "{}\n",
+        narf_console::SysInfoNames(narf_console::default_sys_info())
+    )
+}
+fn write_kernel_sys_info(v: &str) -> Result<(), FsError> {
+    narf_console::set_default_sys_info(narf_console::parse_sys_info(v));
+    Ok(())
+}
+
+/// The file of `LockupKnob::ALL[KNOB]` (`watchdog_sysctls`).
+fn read_lockup<const KNOB: usize>() -> String {
+    format!("{}\n", LOCKUP_CONFIG.get(LockupKnob::ALL[KNOB]))
+}
+fn write_lockup<const KNOB: usize>(v: &str) -> Result<(), FsError> {
+    let knob = LockupKnob::ALL[KNOB];
+    let value = parse_dointvec_minmax(v, 0, i64::from(knob.max()))?;
+    LOCKUP_CONFIG.set(knob, value as u32);
+    Ok(())
+}
+type LockupFile = (fn() -> String, fn(&str) -> Result<(), FsError>);
+const LOCKUP_FILES: [LockupFile; LockupKnob::ALL.len()] = [
+    (read_lockup::<0>, write_lockup::<0>),
+    (read_lockup::<1>, write_lockup::<1>),
+    (read_lockup::<2>, write_lockup::<2>),
+    (read_lockup::<3>, write_lockup::<3>),
+    (read_lockup::<4>, write_lockup::<4>),
+    (read_lockup::<5>, write_lockup::<5>),
+];
 
 fn read_sched_rt_runtime_us() -> String {
     format!("{}\n", narf_scheduler::tunables::rt_runtime_us())
@@ -797,8 +852,10 @@ fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     set_perf_event_paranoid(n)
 }
 
-/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=` on the kernel
-/// command line, once at boot. A value the file refuses changes nothing.
+/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=`,
+/// `sysctl.kernel.perf_event_max_sample_rate=` and
+/// `sysctl.kernel.perf_cpu_time_max_percent=` on the kernel command line, once
+/// at boot. A value the file refuses changes nothing.
 fn apply_boot_args() {
     static APPLIED: AtomicBool = AtomicBool::new(false);
     if APPLIED.swap(true, Ordering::AcqRel) {
@@ -807,6 +864,24 @@ fn apply_boot_args() {
     if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_paranoid") {
         let _ = write_perf_event_paranoid(value.trim());
     }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_max_sample_rate") {
+        let _ = write_perf_event_max_sample_rate(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_cpu_time_max_percent") {
+        let _ = write_perf_cpu_time_max_percent(value.trim());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_perf_user_access() -> String {
+    format!("{}\n", u32::from(narf_arch::aarch64::pmu::user_access()))
+}
+/// `armv8pmu_proc_user_access_handler` over `proc_dointvec_minmax`, 0 or 1.
+#[cfg(target_arch = "aarch64")]
+fn write_perf_user_access(v: &str) -> Result<(), FsError> {
+    let enabled = parse_dointvec_minmax(v, 0, 1)? != 0;
+    narf_arch::aarch64::pmu::set_user_access(enabled);
+    Ok(())
 }
 
 fn read_perf_event_mlock_kb() -> String {
@@ -816,6 +891,37 @@ fn read_perf_event_mlock_kb() -> String {
 fn write_perf_event_mlock_kb(v: &str) -> Result<(), FsError> {
     let kb = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
     set_perf_event_mlock_kb(kb as i32);
+    Ok(())
+}
+
+/// `perf_event_max_sample_rate_handler` (`kernel/events/core.c`). The rate
+/// also falls by itself when the samples take too long
+/// ([`narf_lib::perf_limits::sample_event_took`]).
+fn read_perf_event_max_sample_rate() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.max_sample_rate())
+}
+/// A `proc_dointvec_minmax` from 1 (`SYSCTL_ONE`), refused with `EINVAL` while
+/// `kernel.perf_cpu_time_max_percent` is 0 or 100.
+fn write_perf_event_max_sample_rate(v: &str) -> Result<(), FsError> {
+    let rate = parse_dointvec_minmax(v, 1, i64::from(i32::MAX))?;
+    narf_lib::perf_limits::LIMITS
+        .set_max_sample_rate(rate as i32)
+        .map_err(|_| FsError::InvalidData)
+}
+
+fn read_perf_cpu_time_max_percent() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.cpu_time_max_percent())
+}
+/// `perf_cpu_time_max_percent_handler`: a `proc_dointvec_minmax` from 0 to 100,
+/// either of which switches the throttle off, with Linux's warning.
+fn write_perf_cpu_time_max_percent(v: &str) -> Result<(), FsError> {
+    let percent = parse_dointvec_minmax(v, 0, 100)?;
+    let throttle = narf_lib::perf_limits::LIMITS
+        .set_cpu_time_max_percent(percent as i32)
+        .map_err(|_| FsError::InvalidData)?;
+    if !throttle {
+        narf_console::klog!("perf: Dynamic interrupt throttling disabled, can hang your system!");
+    }
     Ok(())
 }
 
@@ -1114,6 +1220,36 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "kernel/panic_print",
+        read: read_panic_print,
+        write: Some(write_panic_print),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/panic_sys_info",
+        read: read_panic_sys_info,
+        write: Some(write_panic_sys_info),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/kernel_sys_info",
+        read: read_kernel_sys_info,
+        write: Some(write_kernel_sys_info),
+        perms: 0o644,
+    });
+    // Like Linux without `CONFIG_LOCKUP_DETECTOR`, a kernel without the
+    // detectors has no files for them.
+    if LOCKUP_CONFIG.is_built() {
+        for (knob, (read, write)) in LockupKnob::ALL.into_iter().zip(LOCKUP_FILES) {
+            register_sysctl(SysctlEntry {
+                path: knob.path(),
+                read,
+                write: Some(write),
+                perms: 0o644,
+            });
+        }
+    }
+    register_sysctl(SysctlEntry {
         path: "kernel/sched_rt_runtime_us",
         read: read_sched_rt_runtime_us,
         write: Some(write_sched_rt_runtime_us),
@@ -1219,6 +1355,29 @@ pub fn register_all() {
         write: Some(write_perf_event_max_contexts_per_stack),
         perms: 0o644,
     });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_sample_rate",
+        read: read_perf_event_max_sample_rate,
+        write: Some(write_perf_event_max_sample_rate),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_cpu_time_max_percent",
+        read: read_perf_cpu_time_max_percent,
+        write: Some(write_perf_cpu_time_max_percent),
+        perms: 0o644,
+    });
+    // drivers/perf/arm_pmuv3.c `armv8_pmu_sysctl_table`, registered with the
+    // first PMU.
+    #[cfg(target_arch = "aarch64")]
+    if narf_arch::aarch64::pmu::pmus().next().is_some() {
+        register_sysctl(SysctlEntry {
+            path: "kernel/perf_user_access",
+            read: read_perf_user_access,
+            write: Some(write_perf_user_access),
+            perms: 0o644,
+        });
+    }
     register_sysctl(SysctlEntry {
         path: "kernel/modprobe",
         read: read_modprobe,
@@ -1640,6 +1799,45 @@ kernel_test_in!(
     smoke_kernel_perf_event_paranoid_validation
 );
 
+/// perf_user_access is there with an Arm PMU, boots at 0 and takes 0 and 1
+/// only.
+#[cfg(target_arch = "aarch64")]
+fn smoke_kernel_perf_user_access() -> TestResult {
+    use narf_arch::aarch64::pmu;
+    register_all();
+    let Some(file) = lookup_sys("kernel/perf_user_access") else {
+        return if pmu::pmus().next().is_some() {
+            TestResult::Fail("no perf_user_access although there is a PMU")
+        } else {
+            TestResult::Skip("no PMUv3")
+        };
+    };
+    let before = pmu::user_access();
+    let boot = read_sys("kernel/perf_user_access");
+    let on = file.write(b"1\n").is_ok() && pmu::user_access();
+    let shown = read_sys("kernel/perf_user_access");
+    let refused = matches!(file.write(b"2\n"), Err(FsError::InvalidData))
+        && matches!(file.write(b"-1\n"), Err(FsError::InvalidData))
+        && pmu::user_access();
+    let off = file.write(b"0\n").is_ok() && !pmu::user_access();
+    pmu::set_user_access(before);
+    if file.perms() != 0o644 || before || boot.as_deref() != Some("0\n") {
+        return TestResult::Fail("perf_user_access does not boot as a 0644 file that reads 0");
+    }
+    if !on || shown.as_deref() != Some("1\n") || !off {
+        return TestResult::Fail("perf_user_access does not take 1 and 0");
+    }
+    if !refused {
+        return TestResult::Fail("perf_user_access takes other numbers than 0 and 1");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_user_access
+);
+
 /// perf_event_mlock_kb boots at Linux's 512 + PAGE_SIZE / 1024, is a 0644
 /// `proc_dointvec` (any int, negative included, round-trips; text that is not
 /// an int is EINVAL and changes nothing).
@@ -1680,6 +1878,66 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// perf_event_max_sample_rate and perf_cpu_time_max_percent are 0644 files
+/// with Linux's bounds, and a share of 0 or 100 makes the rate read-only.
+fn smoke_kernel_perf_sampling_limits() -> TestResult {
+    use narf_lib::perf_limits::LIMITS;
+    register_all();
+    let (rate_before, percent_before) = (LIMITS.max_sample_rate(), LIMITS.cpu_time_max_percent());
+    let verdict = (|| {
+        let rate = lookup_sys("kernel/perf_event_max_sample_rate")
+            .ok_or("perf_event_max_sample_rate not found")?;
+        let percent = lookup_sys("kernel/perf_cpu_time_max_percent")
+            .ok_or("perf_cpu_time_max_percent not found")?;
+        if rate.perms() != 0o644
+            || percent.perms() != 0o644
+            || !rate.writable()
+            || !percent.writable()
+        {
+            return Err("the perf sampling limits are not writable 0644 files");
+        }
+        if percent.write(b"25\n").is_err() || rate.write(b"50000\n").is_err() {
+            return Err("a perf sampling limit refused a valid value");
+        }
+        if read_sys("kernel/perf_event_max_sample_rate").as_deref() != Some("50000\n")
+            || read_sys("kernel/perf_cpu_time_max_percent").as_deref() != Some("25\n")
+        {
+            return Err("a perf sampling limit does not read back");
+        }
+        let refused = |file: &dyn super::ProcFile, text: &[u8]| {
+            matches!(file.write(text), Err(FsError::InvalidData))
+        };
+        if !refused(&*rate, b"0\n")
+            || !refused(&*rate, b"-1\n")
+            || !refused(&*rate, b"2147483648\n")
+            || !refused(&*percent, b"101\n")
+            || !refused(&*percent, b"-1\n")
+        {
+            return Err("a perf sampling limit took a value out of its range");
+        }
+        for off in [b"0\n".as_slice(), b"100\n".as_slice()] {
+            if percent.write(off).is_err() || !refused(&*rate, b"60000\n") {
+                return Err("the sample rate could be written with the throttle off");
+            }
+        }
+        if LIMITS.max_sample_rate() != 50_000 {
+            return Err("a refused write changed the sample rate");
+        }
+        Ok(())
+    })();
+    let _ = LIMITS.set_cpu_time_max_percent(narf_lib::perf_limits::DEFAULT_CPU_TIME_MAX_PERCENT);
+    let _ = LIMITS.set_max_sample_rate(rate_before);
+    let _ = LIMITS.set_cpu_time_max_percent(percent_before);
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_sampling_limits
 );
 
 /// The call-chain limits boot at 127 and 8, take 0 to 640 Ki and 0 to 1000,
@@ -1863,28 +2121,115 @@ kernel_test_in!(
     smoke_kernel_threads_max_is_ram_derived_and_writable
 );
 
-fn smoke_kernel_panic_default() -> TestResult {
+/// `kernel.panic` and `kernel.panic_on_oops` are `proc_dointvec` files over the
+/// values the panic path reads: any int, and nothing else.
+fn smoke_kernel_panic_sysctls() -> TestResult {
     register_all();
-    PANIC_SECS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic mismatch"),
+    let saved = (narf_console::panic_timeout(), narf_console::panic_on_oops());
+    let write = |path: &str, v: &[u8]| lookup_sys(path).is_some_and(|f| f.write(v).is_ok());
+    let r = (|| {
+        narf_console::set_panic_timeout(0);
+        narf_console::set_panic_on_oops(0);
+        if read_sys("kernel/panic").as_deref() != Some("0\n")
+            || read_sys("kernel/panic_on_oops").as_deref() != Some("0\n")
+        {
+            return Err("defaults are not 0");
+        }
+        if !write("kernel/panic", b"30\n")
+            || narf_console::panic_timeout() != 30
+            || !write("kernel/panic", b"-1")
+            || narf_console::panic_timeout() != -1
+        {
+            return Err("a kernel.panic write did not reach the panic path");
+        }
+        if write("kernel/panic", b"4294967296") || write("kernel/panic", b"soon") {
+            return Err("kernel.panic took a value that is no int");
+        }
+        if !write("kernel/panic_on_oops", b"1") || narf_console::panic_on_oops() != 1 {
+            return Err("a kernel.panic_on_oops write did not stick");
+        }
+        if read_sys("kernel/panic").as_deref() != Some("-1\n") {
+            return Err("kernel.panic does not read back");
+        }
+        Ok(())
+    })();
+    narf_console::set_panic_timeout(saved.0);
+    narf_console::set_panic_on_oops(saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
     }
 }
-kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_default);
+kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_sysctls);
 
-fn smoke_kernel_panic_on_oops_default() -> TestResult {
+/// `kernel.panic_print` and `kernel.panic_sys_info` are one mask, by number and
+/// by name, and `kernel.kernel_sys_info` is another.
+fn smoke_kernel_sys_info_sysctls() -> TestResult {
     register_all();
-    PANIC_ON_OOPS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic_on_oops") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic_on_oops mismatch"),
+    let saved = (
+        narf_console::panic_print(),
+        narf_console::default_sys_info(),
+    );
+    let write = |path: &str, v: &[u8]| lookup_sys(path).is_some_and(|f| f.write(v).is_ok());
+    let r = (|| {
+        if !write("kernel/panic_sys_info", b"tasks,mem\n")
+            || narf_console::panic_print() != 3
+            || read_sys("kernel/panic_print").as_deref() != Some("3\n")
+        {
+            return Err("names written to kernel.panic_sys_info did not reach the panic path");
+        }
+        if !write("kernel/panic_print", b"0x22\n")
+            || read_sys("kernel/panic_sys_info").as_deref() != Some("mem\n")
+        {
+            return Err("kernel.panic_print is not the mask that kernel.panic_sys_info names");
+        }
+        if write("kernel/panic_print", b"-1") || narf_console::panic_print() != 0x22 {
+            return Err("kernel.panic_print took a negative number");
+        }
+        if !write("kernel/kernel_sys_info", b"locks")
+            || narf_console::default_sys_info() != 8
+            || narf_console::panic_print() != 0x22
+            || read_sys("kernel/kernel_sys_info").as_deref() != Some("locks\n")
+        {
+            return Err("kernel.kernel_sys_info is a mask of its own");
+        }
+        Ok(())
+    })();
+    narf_console::set_panic_print(saved.0);
+    narf_console::set_default_sys_info(saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
     }
 }
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
-    smoke_kernel_panic_on_oops_default
+    smoke_kernel_sys_info_sysctls
 );
+
+/// The lockup detectors' files exist in a kernel that has the detectors, and
+/// each one reads and writes its own setting, within its range.
+fn smoke_kernel_lockup_sysctls() -> TestResult {
+    register_all();
+    let off = LOCKUP_CONFIG.get(LockupKnob::Watchdog) == 0;
+    for (knob, (read, write)) in LockupKnob::ALL.into_iter().zip(LOCKUP_FILES) {
+        if lookup_sys(knob.path()).is_some() != LOCKUP_CONFIG.is_built() {
+            return TestResult::Fail("a detector's file does not follow the detector");
+        }
+        let saved = LOCKUP_CONFIG.get(knob);
+        let shown = read() == format!("{saved}\n");
+        let over = write(&format!("{}", u64::from(knob.max()) + 1)).is_err();
+        let max = write(&format!("{}\n", knob.max())).is_ok()
+            // A detector shows as off while `kernel.watchdog` is.
+            && (off || LOCKUP_CONFIG.get(knob) == knob.max());
+        LOCKUP_CONFIG.set(knob, saved);
+        if !shown || !over || !max {
+            return TestResult::Fail("a detector's file reads or takes the wrong values");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_lockup_sysctls);
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();

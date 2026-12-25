@@ -235,19 +235,43 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   0 means the default, 1024):
 
   ```rust
-  pub trait HwRng: Send + Sync { /* read(buf, wait), init, cleanup */ }
+  pub trait HwRng: Send + Sync { /* read(buf, wait), read_sleeping, killable, init, cleanup */ }
   pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
   pub fn unregister(name: &str) -> bool;
-  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // /dev/hwrng
+  pub trait Interrupt: Send { /* pending, sleep, killed: the reader's signals */ }
+  pub async fn read_sleeping(buf: &mut [u8], wait: bool,                 // /dev/hwrng
+      interrupt: &mut dyn Interrupt) -> Result<usize, HwRngError>;
+  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // synchronous callers
   pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
   pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
   pub fn set_entropy_sink(sink: EntropySink);
+  pub async fn pm_suspend_prepare();                                     // hwrng_pm_notifier
+  pub fn pm_suspend_prepare_sync();                                      // PM_RESTORE_PREPARE
+  pub fn pm_post_suspend();
   ```
+
+  One read runs at a time (Linux `reading_mutex`), so a source needs no
+  lock against itself; the core calls `HwRng::read_sleeping`, in which a
+  source that waits for its device sleeps. A signal of a `/dev/hwrng`
+  reader, or the freezer, ends its read between two chunks and while it
+  waits for its turn: with the bytes it has, or, with none, so that the
+  call runs again (`-ERESTARTSYS`, Linux `rng_dev_read`). A source whose
+  device raises an interrupt when it has data (virtio-rng) is `killable`: its
+  read sleeps for as long as the device takes, and SIGKILL, the freezer or a
+  stop of the feeder ends that, but no other signal (Linux
+  `wait_for_completion_killable`). Any other source does a bounded wait.
+  `unregister` returns once no read of the source is in flight and its
+  `cleanup` has run (Linux `hwrng_unregister`, `cleanup_done`); it is called
+  from process context.
 
   The best-quality source is current unless the user chose one. A
   feeder task moves the current source's output into the kernel pool
   with `bytes × quality / 1024` bits of credit (Linux `hwrng_fillfn`),
-  on a reseed interval that lengthens with uptime. The pool records a
+  on a reseed interval that lengthens with uptime. A suspend or
+  hibernation stops the feeder before the tasks are frozen, waits for its
+  read in flight, but not for that of a `/dev/hwrng` reader, and lets it run again after they are thawed; a boot that
+  restores an image does the same around the restore (Linux
+  `hwrng_pm_notifier`). The pool records a
   pool seeded this way as the `HwRng` seed class (`filesystem/` spec),
   never as architectural entropy.
 - **Crypto API RNGs.** `stdrng` resolves to the SP 800-90A DRBGs

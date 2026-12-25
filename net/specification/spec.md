@@ -469,7 +469,7 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `iface::netdev_rx_handler_register` / `_unregister` / `netdev_rx_handler`
   (`NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &RxMeta,
   Option<u16> /* skb_get_rx_queue */) -> RxHandlerResult`,
-  `RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
+  `RxHandlerResult::{Consumed, Pass(window), Exact}`, run after the packet taps),
   `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
   `iface::note_tx_dropped` / `note_rx_errors` / `note_tx_carrier_errors` /
   `note_collisions` / `note_tx_aborted_errors`, and
@@ -591,8 +591,10 @@ map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
 calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
 in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
 queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
-descriptor (`-ENOBUFS`); `xsk_generic_rcv` for the stack's generic XDP. A
-zero-copy queue publishes its own UMEM buffer to its bound socket instead.
+descriptor (`-ENOBUFS`); `xsk_generic_rcv(id, net_ns_id, iface, queue, bytes)`
+for the stack's generic XDP, where `iface` is the device of that name in
+`net_ns_id`. A zero-copy queue publishes its own UMEM buffer to its bound socket
+instead.
 
 **Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
 for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
@@ -694,6 +696,12 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32>;
+pub fn register_requested(name: &str, mac: [u8; 6], cookie: u64, send: SendCtxFn)
+    -> Result<String, i32>;
+pub fn keep_name(want: &str) -> Result<KeptName, i32>;
+impl KeptName { pub fn as_str(&self) -> &str; pub fn registered(self); }
+pub fn dev_valid_name(name: &str) -> bool;
+pub fn ifname_attr(raw: &[u8]) -> Result<&str, i32>;
 pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str;
 pub fn unregister(name: &str) -> bool;
 pub fn retire_for_rebind(name: &str) -> bool;
@@ -716,8 +724,25 @@ The `try_` forms are `register_netdevice` with its result: a non-zero
 any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
 ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
 unregisters the new device again (`unregister_netdevice_queue`, so listeners
-see NETDEV_UNREGISTER) and is returned. The infallible forms behave the same
-but return the name either way. Allocated ifindexes skip indexes in use.
+see NETDEV_UNREGISTER) and is returned. The name must be one that a device may
+have (`dev_valid_name`: 1 to 15 bytes, not `.` or `..`, no `/`, `:` or white
+space; at most one `%`, of a `%d`; not `all` or `default`: -EINVAL) and that no
+device, in any namespace, has and no driver keeps (-EEXIST); a template whose
+next name has more than 15 bytes is -ENFILE. User space makes devices through
+these forms only. The infallible forms are for drivers: they return the name
+either way, and one that registers a name again takes over its earlier entry;
+where user space has a device of that name it gets another name (`eth%d`), which
+it is told. Allocated ifindexes skip indexes in use.
+
+`register_requested` is for a driver that makes a device for user space
+(`NL80211_CMD_NEW_INTERFACE`), with the rules of the `try_` forms. The caller
+keeps the name with `keep_name` before the driver prepares the device: until
+`KeptName` is dropped, or its `registered` says that the device has the name,
+nothing else gets it.
+
+`ifname_attr` reads an `IFLA_IFNAME` as `ifla_policy` and `nla_strscpy` do: an
+empty one or one of more than 15 bytes is -ERANGE, and the name ends at the first
+NUL.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -1010,6 +1035,7 @@ pub fn set_link(admin: &AdminHandle, up: bool) -> Result<(), AdminError>;
 pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
+pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
@@ -1025,6 +1051,12 @@ pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
 Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
+
+`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
+It preserves secondary bindings and the primary's prefix-route policy,
+updates the connected routes for the affected prefixes, and leaves the
+gateway unchanged. A non-initial namespace stores its own loopback primary
+through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
 metadata that sysfs and rtnetlink expose: name/address assignment types,
@@ -1077,8 +1109,11 @@ Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
-reentrant/concurrent changes return EBUSY. Metadata commits only after the
-driver accepts. Re-registration clears the old hook. Drivers without a hook
+reentrant/concurrent changes return EBUSY, but a receive mode of a device that
+is configured under rtnl (`configures_under_rtnl`) goes into the registry and
+the device is told later (`rx_mode::defer`). Metadata commits only after the
+driver accepts; a receive-mode change is then applied to what the registry has
+by that time, and a new address gives a new ownership epoch. Re-registration clears the old hook. Drivers without a hook
 retain registry-only behavior. `try_set_mtu`/`try_set_mac` preserve driver
 errnos; bool wrappers remain available. `AdminError::DeviceError(errno)` carries
 hardware failures through administrative handles to rtnetlink and ioctl
@@ -1867,14 +1902,20 @@ Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP request, any other protocol.
+or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
+protocol. Where flows are tracked, received fragments are reassembled first, at
+PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
+sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
+fragments meet only chains of a lower priority one by one, a raw socket's none.
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error to the sender of the packet
 of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, sized by RAM as in
-`nf_conntrack_init_start`; when it is full the longest-idle unassured entry of
+namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
+`nf_conntrack_init_start`; that and the timeouts of each protocol and TCP state
+(`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one for all namespaces.
+When it is full the longest-idle unassured entry of
 those eight makes room, and with none the packet is dropped (`early_drop`).
 Assured flows are never evicted.
 
@@ -1946,9 +1987,16 @@ IP_PKTINFO).
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
 after PRE_ROUTING, before the delivery-or-forward decision
-(`ip_route_input_slow` with `route_localnet` = 0, which has no switch here),
-and IPv6 input drops a `::1` source or destination, and a v4-mapped source on
-any device (`ip6_rcv_core`). Packet taps still see them.
+(`ip_route_input_slow`; `conf/<dev>/route_localnet` admits them), IPv6 input a
+`::1` source or destination and, on any device, a v4-mapped source
+(`ip6_rcv_core`). The same places drop a source that no other host can have:
+for IPv4 a group, the limited broadcast, an address of the namespace's own
+(`fib_validate_source`, whatever `rp_filter` is; `conf/<dev>/accept_local`
+admits it) and 0.0.0.0, except to the limited broadcast, to 224.0.0.0/24 and
+for IGMP, and drop the destination 0.0.0.0 from any other source; for IPv6 a group, and a destination group of scope 0 or, away from
+`lo`, 1. Packet taps still see them. IPv4 drops, `rp_filter`'s among them, are
+counted in `ip_local::MARTIAN_SOURCES` and `MARTIAN_DESTINATIONS` and, with
+`conf/<dev>/log_martians`, logged under `net_ratelimit`, except for groups.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
@@ -1959,8 +2007,8 @@ datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
 ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
 defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
-loopback target is dropped; a request for any address local to the
-namespace is answered from the device it arrived on, with that device's MAC
+(without `route_localnet`) loopback target is dropped; a request for any
+address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);
 an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
 same way and teaches no neighbour. With the default `arp_accept=0`, an
@@ -2023,6 +2071,13 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
+Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
+through `stir` a device's MAC address goes into the pool when it is opened and
+when the address changes (`add_device_randomness`).
+`get_random_bytes` always answers, `get_random_bytes_seeded` also says whether
+from the seeded pool, and `random_ready` whether that is seeded. The hash keys
+behind initial sequence numbers, ephemeral ports, IP IDs and RPS are drawn once
+(`OnceKey`); one drawn before the pool is seeded is replaced when it is.
 A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
 SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
 segment without RST passes `tcp_validate_incoming`'s checks before it is
@@ -2102,9 +2157,13 @@ fragmented only after resolution, before device transmission.
 
 Received IPv4 fragments addressed to this host are reassembled by
 `ip_fragment::ip_defrag` at Linux's `ip_local_deliver` point: after the input
-routing decision (forwarded fragments are never reassembled) and before
-netfilter LOCAL_IN, which sees the whole datagram. Queues are keyed by
-(namespace, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
+routing decision and before netfilter LOCAL_IN, which sees the whole datagram.
+Fragments to forward are not reassembled, except where flows are tracked: there
+`ip_defrag_user` does it at PRE_ROUTING, and `ip_forward::try_forward_from` sends
+the datagram on in fragments no larger than the largest it came in
+(`Reassembled::frag_max_size`, `ip_output::ip_refragment`), with DF if that one
+had it; with DF that one has to fit the egress MTU. Queues are keyed by
+(namespace, user, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
@@ -2190,7 +2249,11 @@ first send, and expose Linux `SOL_NETLINK` membership and feature-option
 round trips. Group membership is not limited to the legacy 32-bit
 `sockaddr_nl.nl_groups` mask; `NETLINK_ADD_MEMBERSHIP`,
 `NETLINK_DROP_MEMBERSHIP`, and `NETLINK_LIST_MEMBERSHIPS` retain and report
-the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
+the full group-number bitmap. A protocol has 32 groups, rtnetlink `RTNLGRP_MAX`
+(39), and generic netlink those of its registered families in whole words of 64
+(`netlink_generic::multicast_groups`): a group above that is `EINVAL`, and the
+bitmap has that size once the socket has asked for a group
+(`netlink_realloc_groups`). Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
@@ -2415,7 +2478,11 @@ encapsulations).
   `if_id`, `XFRMA_SA_DIR`), the SPD (`policy.rs`: in/out/fwd, priorities,
   selectors, templates, `SETDEFAULT`, policy lifetimes) and the
   `LINUX_MIB_XFRM*` counters (`Mib`, `stat_snapshot`). `remove_namespace`
-  drops both. `replay.rs` is the legacy, bitmap and ESN windows.
+  drops both. A namespace other than the initial one has at most 4096
+  states and 4096 policies (`-ENOMEM`; Linux has no number). `alloc_spi`
+  gives an SPI of the range that no SA of the protocol has, as long as there is
+  one, else `-ENOENT`.
+  `replay.rs` is the legacy, bitmap and ESN windows.
   `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
   `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
   the SA.
@@ -2585,7 +2652,14 @@ encapsulations).
   `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
   `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
   else the last error stands (so a malformed `IP_XFRM_POLICY` is
-  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `-EOPNOTSUPP`, as on Linux with both built in). The table of these
+  sockets has the innermost lock: a packet copies the sockets it may belong
+  to, and asks each for its binding (`XfrmSock::xfrm_binding`), or lets go of
+  the last reference to one, after the table is unlocked. It takes references
+  only to sockets of its namespace and protocol (`XfrmSock::xfrm_proto`), so
+  the segments of a closing TCP socket keep no other socket. Only UDP sockets
+  have a binding: a policy on a TCP, raw or ping socket is stored and does not
+  apply to its packets, unlike on Linux. `UDP_ENCAP` takes 0,
   `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
   reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
   counters (Linux 7.3's 32, through `XfrmInIptfsError` and
@@ -2885,7 +2959,12 @@ EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
 
 Traffic that is not new TCP data goes through the queue's qdisc
-(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
+(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
+`sch_fifo` kinds bypass an empty queue when their limit admits one frame,
+`psched_mtu` bytes for `bfifo`, and `pfifo_head_drop` drops the head of
+`sch->q`, never a requeued frame. The counters charge
+`qdisc_pkt_len_segs_init`'s length and segments, so a TSO frame counts as
+the packets it becomes, TCP's own offers to the driver included): with the
 queue stopped it waits there and leaves at the wake, ahead of the waiting
 connections. With the queue running it uses the interface's ordinary send
 hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
@@ -3040,7 +3119,9 @@ and the recorded queue. In Linux's order:
 - `skb->dev->rx_handler` (`iface::run_rx_handler`, MACsec) after
   `vlan_do_receive` found no VLAN device and before `check_vlan_id` (Linux's
   order): consumed stops, a window passed on
-  becomes the frame.
+  becomes the frame, and after `RxHandlerResult::Exact` the frame goes
+  through `check_vlan_id` like any other and then only to hooks bound to a
+  device (`deliver_exact`).
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
@@ -3255,56 +3336,109 @@ egress map's PCP for `skb->priority`.
 
 ### Bonding devices (`bonding`, Linux `drivers/net/bonding`)
 
-`ip link add <name> type bond mode <mode> [miimon <ms>]` creates an
-interface through the `bond` link kind (`bonding::BOND_LINK_OPS`, default
-name `bond%d`, driver info "bonding" 5.4.0, carrier off, no address until
-`IFLA_ADDRESS` or the first slave). `IFLA_INFO_DATA` (`bonding::parse_data`,
-`bond_policy`) holds `IFLA_BOND_MODE`, `IFLA_BOND_MIIMON`,
-`IFLA_BOND_ACTIVE_SLAVE`, `IFLA_BOND_PRIMARY`,
-`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP`,
-`IFLA_BOND_MIN_LINKS`, and the delay, peer notifier, `fail_over_mac` and
-LACP rate / selection options, which are stored and reported. All seven
-modes are accepted; an out-of-range mode is -EINVAL. ARP monitoring
-(except at its off defaults), `use_carrier` 0 and any attribute not
-listed in `parse_data` are -EOPNOTSUPP. A mode change needs the bond down
-with no slaves (-EBUSY otherwise).
+`ip link add <name> type bond [options]` (`bonding::BOND_LINK_OPS`, default
+name `bond%d`) or `+<name>` written to `/sys/class/net/bonding_masters`
+creates a bond in the caller's network namespace, or in the one the link
+request names: carrier off, a random
+locally administered address (`NET_ADDR_RANDOM`), mode balance-rr, driver
+info "bonding" with firmware version 2. A bond never changes its namespace
+(-EINVAL) and goes with it. `RTM_DELLINK` and `-<name>` close it, release
+its slaves and unregister it.
 
-- Enslave / release (`bonding::enslave` / `release_slave`, from
-  `IFLA_MASTER` in `RTM_NEWLINK` / `RTM_SETLINK`; index 0 is `nomaster`,
-  a non-bond master -EOPNOTSUPP): the slave must be Ethernet, down and
-  masterless (-EBUSY up or already mastered, including when another upper
-  device holds its `rx_handler`). It takes the bond's address (the bond
-  takes the first slave's, `NET_ADDR_STOLEN`) and MTU; release restores
-  both. The adjacency is the master link (`netdev_adj`), so `IFLA_MASTER`
-  dumps and the master dump filter see it.
-- Transmit (the device's send hook): usable slaves are up with carrier
-  (carrier never reported counts as present); none usable drops the
-  frame. `balance-rr` round-robins, `active-backup` uses the active
-  slave (the primary when usable), `balance-xor` hashes by
-  `xmit_hash_policy` (layer2 / layer2+3 / layer3+4; encap policies hash
-  as their inner equivalents), `broadcast` sends on every usable slave.
-  Offloads are the slaves' intersection; an offload a chosen slave lost
-  after the stack built the frame is done in software (TSO segmented,
-  L4 checksum completed).
-- Receive: the slave's `rx_handler` (`bond_handle_frame`) delivers on
-  the bond device; a down bond drops, and in active-backup a frame on a
-  non-active slave drops.
-- Carrier is present while usable slaves exceed `min_links`
-  (`bond_set_carrier`); slave up/down/carrier/feature events re-derive
-  carrier, the active slave (`NETDEV_BONDING_FAILOVER` on change) and
-  the offload intersection. `miimon` is stored and reported; failover is
-  driven by carrier events directly (no MII poll timer). MTU, address
-  and promiscuity/allmulti changes on the bond propagate to the slaves.
-  `RTM_DELLINK` releases every slave, then unregisters.
-- `ip -d link show`: `bond_fill_info` (`IFLA_BOND_MODE`, `ACTIVE_SLAVE`,
-  `MIIMON`, `PRIMARY`, `XMIT_HASH_POLICY`, `RESEND_IGMP`, `MIN_LINKS`,
-  the stored delay, peer notifier, `fail_over_mac` and LACP options, and
-  the off defaults of ARP monitoring).
-- Not yet: ARP monitoring, and a timer for `bond_tick` (periodic LACPDUs,
-  up/down delays) and peer notifications after failover (remainder of
-  #4060). An 802.3ad bond therefore spreads its traffic by hash and records
-  the partner, but sends no LACPDU, so a switch that waits for one does not
-  aggregate its ports.
+Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
+`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `alb`.
+
+- Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
+  spinlock over the parameters and slaves, never held over a transmit, an
+  interface setter, a notifier or the proc and sysfs hooks. Works
+  (`mii_work`, `mcast_work`) run on the bond's own ordered workqueue, only
+  try rtnl and come back after a jiffy; a pending work holds a reference on
+  its bond, and none is queued once the bond is closed. A workqueue is
+  never freed: a new bond takes the one of a bond that is gone.
+- `DeviceControl::configure` of a bond or MACsec device does not wait for
+  `rtnl_lock`: a receive mode comes from the receive path or with a lock
+  held. It tries rtnl; while another owner has it, or the device is being
+  configured, the registry keeps the mode and a work passes it on
+  (`rx_mode::defer`). The device above keeps account of what a lower one
+  has, and tells one that answers -EBUSY later. Where nothing is left to do
+  it later (a slave's release, its address and MTU, a MACsec device's close)
+  it waits, at most 100 ms (`rx_mode::retry_busy`).
+- MTU and address setters take rtnl before the transaction
+  (`configures_under_rtnl`), and a transaction commits only what it changed.
+  `packet_mc_add` and `packet_mc_drop` hold rtnl, not the socket's lock,
+  while the device is told; a device that left meanwhile is -ENODEV.
+- Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
+  `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
+  device, -EBUSY for a device with another master, an `rx_handler` or a
+  macvlan on it,
+  -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
+  namespaces. The first slave gives the bond its address
+  (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,
+  address (by `fail_over_mac`), VLAN ids and receive mode, and is opened; a
+  step that fails undoes the ones before it. A bond can be a slave of
+  another bond, not of itself through one (-EBUSY).
+- Release (`release_slave`; `nomaster`; `-<slave>`; the slave's
+  unregistration): the slave is closed and gets its own address and MTU
+  back; a bond without slaves takes a random address again.
+- VLAN ids: the bond filters both protocols
+  (`NETIF_F_HW_VLAN_CTAG_FILTER`, `_STAG_FILTER`), so an id registered on it
+  goes to every slave (`bond_vlan_rx_add_vid`), or to none when one refuses
+  it. A slave remembers which ids it holds for the bond and gives back
+  those. VLAN devices are made and deleted under `rtnl_lock`.
+- `IFLA_MASTER` (`do_set_master`, also on creation): a device leaves its
+  current master before it joins the new one; -EINVAL for no such device,
+  -EOPNOTSUPP for one that takes no slaves.
+- Options (`options`, `bond_opts[]`): one table for netlink and sysfs with
+  each option's names, range, modes and state. -EINVAL for a value outside
+  it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
+  -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
+  -ERANGE for an attribute shorter than its type. Not implemented, and
+  therefore -EOPNOTSUPP after those checks unless set to what the bond does
+  anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
+  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`, `arp_missed_max`),
+  LACP (`lacp_active` off, `lacp_rate` fast, `lacp_strict`,
+  `coupled_control` off, `broadcast_neighbor`, `ad_select`,
+  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`) and the
+  learning packets of `lp_interval`.
+- Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
+  up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
+  and `peer_notif_delay` count its rounds. The up delay is ignored while no
+  slave is usable. With `miimon` 0 a slave's link always counts as up.
+- Active slave (`bond_select_active_slave`): the primary by
+  `primary_reselect`, else the current one, else the first of the highest
+  priority, else the one whose up delay ends first. A change moves the
+  bond's promiscuity, allmulti and address lists, applies `fail_over_mac`
+  and raises `NETDEV_BONDING_FAILOVER`, `NETDEV_RESEND_IGMP`
+  (`resend_igmp` times). The events of `rtnetlink_event`
+  (`netlink_route::rtnetlink_event`) go out as `RTM_NEWLINK`, with
+  `IFLA_EVENT` where they have a number, also for the VLAN devices on the
+  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. NARF's IPv4 stack sends
+  no IGMP reports, so nothing on the wire follows `NETDEV_RESEND_IGMP` and
+  `resend_igmp` has no other effect.
+- After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
+  `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
+  request per IPv4 address and an unsolicited neighbour advertisement per
+  IPv6 address of the bond and of the VLAN devices on it.
+- Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
+  (0: at random) and IGMP to the active one; active-backup the active slave;
+  balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that
+  can transmit; broadcast every slave; balance-tlb and balance-alb the slave
+  that sent least, or by hash with `tlb_dynamic_lb` 0. A slave's `queue_id`
+  takes the frames of that transmit queue. Offloads are the slaves'
+  intersection; one the chosen slave lost since is done in software.
+- Receive (`bond_handle_frame`): a frame goes on as the bond's, with its
+  VLAN tag. On an inactive slave a link-local one (LLDP) stays with the
+  slave (`RxHandlerResult::Pass`) and the rest reaches only packet sockets
+  bound to the slave (`RxHandlerResult::Exact`), unless `all_slaves_active`.
+- Carrier while a slave's link is up; 802.3ad needs `min_links` of them.
+  Speed is the sum over the slaves that transmit, in broadcast the lowest.
+- 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
+  sent. balance-alb does not balance received traffic yet.
+- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
+  and `/proc/net/bonding/<bond>`, which only the bond's network namespace
+  has, report the state in Linux's formats. The
+  files `ad_actor_*`, `ad_partner_*` and `ad_user_port_key` read empty
+  without CAP_NET_ADMIN.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 
@@ -3447,6 +3581,13 @@ own code with the driver's observable behaviour.
   Handshake messages go to one workqueue item (`system_unbound_wq`); a
   backlog of 512 or one within the last second means "under load":
   MAC2 / cookie replies and the per-source rate limiter (20/s, burst 5).
+  No ephemeral key and no cookie nonce is made before the random pool is
+  seeded: Linux waits for it, here the initiation is tried again by the
+  retransmit timer.
+- `device::expire_all_sessions` (`wg_vm_notification`) stops sending on every
+  current session, gives up every handshake under way and lets the next one
+  start at once. The boot code registers it for a copied virtual machine
+  (`csprng::register_vmfork_notifier`).
 - *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
   after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
   Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of
@@ -3563,15 +3704,18 @@ rec_seq sizes, crypto-info length, crypto API name).
   seq, rcd_sn, dir)`, and `tls_dev_xmit(netdev, ctx, seq, payload)` — the
   TLS step of its `ndo_start_xmit`, since NARF's transmit hook carries no
   socket) and installs it with `set_tlsdev_ops(name, ops)`
-  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier refuses
-  TLS features without ops (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs
-  `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
+  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier
+  (`tls_device_init`, at network init) refuses TLS features without ops
+  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
   (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
   on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
   `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
   copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
-  `EOPNOTSUPP` without the feature bit / ops or not TLS 1.2, `EINVAL`
-  non-GCM TX or device down, the driver's errno) and count
+  `EOPNOTSUPP` without the feature bit / ops, not TLS 1.2, or the other
+  direction on another device or on one that went down
+  (`tls_device_can_attach`), `EINVAL` non-GCM TX or device down, the
+  driver's errno; a device that goes down while the driver installs the
+  keys takes the context down too, as under `device_offload_lock`) and count
   `Tls{Tx,Rx}Device` / `TlsCurr{Tx,Rx}Device`; `cleanup_tx` / `cleanup_rx`
   release them. TX: `tx_push(ctx, cipher, type, data)` (plaintext record
   onto the record list), `push_record`, `clean_acked(seq)`,
@@ -3624,10 +3768,13 @@ running programs through `PsockProg`, both traits so the module knows
 neither the socket layer nor the BPF runtime. `Psock::new(sock, cookie,
 listener)`; `Psock::link(map, key, progs)` takes a map's programs
 (`EBUSY` when the socket already runs a program of a kind they set,
-`sock_map_link`) and starts the receive side once a receive verdict is set
-(a stream parser with a stream verdict runs through the stream parser, a
-verdict alone judges each received chunk); `unlink_from` reverses one
-link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
+`sock_map_link`; `EOPNOTSUPP` when its receive path takes no psock) and
+starts the receive side once a receive verdict is set (a stream parser with
+a stream verdict runs through the stream parser, a verdict alone judges each
+received chunk); `unlink_from` reverses one link and frees the slots of the
+receive programs it stops (`sock_map_del_link`); `release(psock)` takes it
+out of every map (`PsockMap::unlink`), and leaves its backlog to its one
+drainer.
 
 - `sendmsg(psock, buf, depth)` is `tcp_bpf_sendmsg` /
   `tcp_bpf_send_verdict`: messages of at most `SK_MSG_MAX` bytes, the
@@ -3640,14 +3787,63 @@ link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
 - `rx_input(psock, data, depth) -> Option<usize>` takes received stream
   bytes while the receive side runs (`None` otherwise). Pass queues them
   for the socket's own reader (`PsockSocket::psock_ingress`), redirect to
-  the target psock's backlog, drop discards. `pump(psock)` drains a
-  backlog stalled behind a full destination.
-- Bounds: one backlog per psock of at most `PSOCK_BACKLOG_MAX` bytes
-  (input past it is refused, a redirect into a full one is dropped and
-  counted in `PsockStats::drops`), redirect chains drained at most
-  `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
-  `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
-  when its psock is next touched.
+  the target psock's backlog, drop discards. `rx_take(psock, data, depth)`
+  is the same for bytes that already left the receive queue; a
+  `Psock::rx_hold` from before they did keeps the programs for them.
+  `pump(psock)`
+  drains a backlog stalled behind a full destination.
+- The backlog is three queues that move independently: the socket's own
+  stream still to be judged (`input`), judged bytes for its reader
+  (`ingress`) and judged bytes to send out of it (`egress`). A socket that
+  cannot send still has its input judged, so sockets that redirect to each
+  other do not block. Its own stream, what others redirect to its reader and
+  what waits to be sent are bounded by `PSOCK_BACKLOG_MAX` bytes each. A
+  redirect whose target is full waits at the head of its source's input and
+  goes on when the target has room; input past the bound is refused, which
+  closes the sender's window (Linux queues redirects without a bound). A
+  released psock drops what waits for its reader or to be sent, judges the
+  rest of the stream it took, and its redirects go to their targets, waiting
+  for room there with the psock (Linux judges on arrival and has them in the
+  target's `ingress_skb` by then).
+  `Psock::rx_room` and `Psock::rx_pending` tell a socket to wait, and
+  `PsockSocket::psock_rx_progress` that it may look again. Bytes are lost
+  only to a target that is gone or cannot send any more, and with a psock
+  whose reader did not get to them (`PsockStats::drops`).
+- A send out of a socket that fails with `ENOMEM` is tried again a jiffy
+  later (Linux's `-EAGAIN`). Any other error breaks the pipe as in
+  `sk_psock_backlog`: what waits to be sent is dropped, the socket reports
+  the error (`PsockSocket::psock_error`, `sk_psock_report_error`), and the
+  psock takes neither a redirect nor a pass from then on
+  (`SK_PSOCK_TX_ENABLED`).
+- Redirect chains are drained at most `MAX_REDIRECT_DEPTH` psocks deep in
+  one call; the rest, a long backlog and a failed allocation go on in the
+  psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`), which
+  also puts the last reference to a socket that was closed while its backlog
+  was drained. Stream messages are at most `STRP_MAX_MSG` bytes.
+- A listener's psock takes no programs (`sock_map_link`, `no_progs`).
+
+`narf_net::tcp_bpf` puts a psock on a kernel-TCP connection
+(`tcp_bpf.c`): `attach(tcb, psock)` / `detach(tcb, psock)`, `set_rx(tcb,
+psock, on)` when its receive programs start and stop; only the psock that is
+on the connection can stop them. TCP calls
+`after_segment(tcb)` once a segment is processed: with a receive verdict
+the queued bytes are taken and judged in order (`sk_psock_verdict_data_ready`
+/ `sk_psock_strp_data_ready`), as far as the backlog has room, so a slow
+reader or redirect target closes TCP's window; the backlog is drained again
+(`sk_psock_write_space`), and `rx_progress(tcb)` takes more of the stream
+once it has room. `ingress(tcb, data)` queues bytes for the socket's reader
+(`ingress_msg`, at most `PSOCK_BACKLOG_MAX`), which `recv(tcb, buf, peek) ->
+Option<Result<usize, i32>>` returns before TCP's
+(`tcp_bpf_recvmsg{,_parser}`; `None`: ask TCP), `poll_state` / `readable`
+count as readable and `queue_ioctl(Inq)` reports (`tcp_bpf_ioctl`: TCP's
+own queue only without a receive verdict). TCP's error and end of stream
+come after the last byte that may be for this reader: while some are being
+judged, or wait in the backlog or in TCP for room in it, a read is `EAGAIN`,
+`poll` reports neither TCP's bytes nor its end of stream, and the reader is
+notified when that is over. A connection that reaches TIME-WAIT or CLOSED or
+whose socket closes is unhashed (`unhash(tcb)`, `sock_map_unhash`,
+`sock_map_close`): its psock is released from every map, once it has taken
+and judged all that TCP still holds.
 
 ## 4. Invariants & safety properties
 

@@ -261,7 +261,7 @@ pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
 pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
 /// charged to the current task's memory cgroup as shmem. Not zeroed.
-pub fn frame::alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError>;
+pub fn frame::alloc_shmem_frame(file: Option<RangePolicy>, position: u64) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
@@ -316,16 +316,74 @@ pub struct Mempolicy {
     /// MPOL_BIND/MPOL_PREFERRED_MANY distance anchor; u32::MAX selects
     /// the policy's default anchor.
     pub home_node: u32,
-    /// Position in an interleave cycle: a fault's page number, or the
-    /// task's sequence position for hugetlb mappings.
+    /// Position in an interleave cycle: the page's place in its mapping, or
+    /// the task's sequence position for a page without one.
     pub interleave_index: u64,
 }
 pub fn mempolicy_set(policy: Mempolicy);
 pub fn mempolicy_clear();
+/// Whose policy an allocation outside a fault's published one follows: a
+/// mapping's, a shared-memory file's, or the task's own at its running
+/// interleave position. The syscall layer installs the lookup.
+pub enum PolicyOf {
+    Mapping { space: u64, va: u64 },
+    File { file: Option<RangePolicy>, position: u64 },
+    Task,
+}
+/// A policy as `mbind` was given it, and the ones a shared-memory file keeps
+/// by page (Linux `struct shared_policy`).
+pub struct RangePolicy { pub mode: u32, pub nodemask: u64, pub home_node: u32 }
+/// A change makes a new list with interrupts on and swaps it in; equal
+/// neighbours are one range, and a file has at most `MAX_RANGES` of them.
+impl SharedPolicy {
+    pub const MAX_RANGES: usize = 65536;
+    pub const fn new() -> Self;
+    pub fn at(&self, index: u64) -> Option<RangePolicy>;
+    pub fn set(
+        &self,
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<(), SharedPolicyFull>;
+}
+/// Whether any file can have such a policy (`mbind`, or tmpfs `mpol=`).
+pub fn shared_policy_possible() -> bool;
+pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
+/// Told under the VMA transaction that the stack of address space `space` that
+/// began at `bottom` begins at `new_bottom`, so that its range policy grows too.
+pub type StackGrowthHook = fn(space: u64, bottom: u64, new_bottom: u64);
+pub fn install_stack_growth_hook(hook: StackGrowthHook);
+/// Allocations under a policy try one node at a time, nearest first: its
+/// default zone, then Dma32 above that zone's reserve; a node whose memory is
+/// all below 4 GiB begins with Dma32, also under a policy that only prefers
+/// it. When all nodes are full the error is
+/// `ReservePressure` with a ticket for the nearest one's reclaimer.
+/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
+pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
+pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// A cache page was refused and the filesystem did not say why: ask for room
+/// where the task's policy, or its full memory cgroup, needs it.
+pub fn request_cache_room() -> Option<ReclaimTicket>;
+/// The page a private mapping of a file keeps: the mapping's policy.
+pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
+/// A page that `mmap` fills before the mapping is there: the policy `own` that
+/// the file has for it, else the task's.
+pub fn alloc_new_mapping_frame(
+    own: Option<RangePolicy>,
+    position: u64,
+    file: bool,
+) -> Result<PhysFrame, FrameAllocError>;
+/// Shared anonymous memory: the file's policy, else the task's.
+pub fn alloc_shared_anonymous_frame(
+    file: Option<RangePolicy>,
+    index: u64,
+) -> Result<PhysFrame, FrameAllocError>;
 /// Global Linux MPOL_WEIGHTED_INTERLEAVE ratios (valid weights 1..=255).
 pub fn interleave_weight(node: usize) -> Option<u8>;
 pub fn set_interleave_weight(node: usize, weight: u8) -> Result<(), ()>;
 pub fn interleave_node_at(mask: u64, weighted: bool, index: u64) -> usize;
+/// The node of `mask` nearest to `anchor`, itself first.
+pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize>;
 pub fn interleave_auto() -> bool;
 pub fn set_interleave_auto(enabled: bool) -> Result<(), ()>;
 pub fn set_interleave_bandwidth(node: usize, bandwidth: u64) -> Result<(), ()>;
@@ -719,6 +777,7 @@ pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
 
 pub struct HugeRegion {
     pub base: VirtAddr,
+    pub index: u64, // which huge page of the mapped file `base` shows
     pub len: u64,
     pub perms: RegionPerms,
     pub size: HugeSize,
@@ -1229,9 +1288,11 @@ impl AddressSpace {
     /// `FileFaultError::NoOwner` → `Unmapped` (SIGSEGV);
     /// `FileFaultError::Bus` → `AddressSpaceError::Bus` — the file refused a
     /// mapped page (past EOF, out of space, I/O error; `VM_FAULT_SIGBUS`),
-    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory` →
-    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry), or
-    /// `OutOfRange` when no reclaim can be requested. No failure backs the page.
+    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory(ticket)` →
+    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry) with the
+    /// refused allocation's ticket, or without one for a cycle where the
+    /// mapping's policy puts the page, or `OutOfRange` when no reclaim can be
+    /// requested. No failure backs the page.
     /// `address_space_id` is the stable [`AddressSpace::identity`] of the
     /// faulting root, not an implicit "currently active" address space: a
     /// ptrace tracer may materialize a stopped tracee's FILE_DEMAND page while
@@ -1299,6 +1360,8 @@ impl AddressSpace {
     /// finish transaction, so a batch-installed page is
     /// indistinguishable from a faulted one.
     ///
+    /// The range is worked off 512 pages at a time, whatever its length.
+    ///
     /// The batch is advisory: it reports a count, never an error, and
     /// a skipped page faults later through `demand_alloc_page`, which
     /// keeps its all-or-nothing (fatal) semantics — the batch must
@@ -1320,6 +1383,8 @@ impl AddressSpace {
     /// borrowed frame but loses its leaf, and no installer (fault repair,
     /// `materialize`, mprotect, mremap) maps it until the marker is removed.
     /// Populate (mlock, MAP_POPULATE) skips guarded pages.
+    /// Markers are kept as runs of pages, whatever their length; one run more
+    /// than `vm.max_map_count` is `AllocationFailed` (ENOMEM), for both calls.
     ///
     /// Errors follow `madvise_walk_vmas`: VMAs are visited in order; a
     /// LOCK_EXEMPT (`VM_SPECIAL`) or hugetlb VMA — or, for install only, a
@@ -1331,6 +1396,9 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// Place and permissions of the base-page mapping at `vaddr`. Allocates
+    /// nothing; `lookup` copies the list of all the region's pages.
+    pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
     /// Whether the page containing `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool;
     /// Materialize only current regions intersecting a page-aligned user range.
@@ -1840,10 +1908,14 @@ impl AddressSpace {
 /// row retired like a punch).
 pub enum ZapOutcome { Retained, RangeRemoved }
 
-/// Largest run of 4 KiB pages a CPU invalidates one INVLPG at a time; a
-/// longer run gets one local flush of every non-global entry (Linux
-/// `tlb_single_page_flush_ceiling`, arch/x86/mm/tlb.c).
+/// Largest run of 4 KiB pages a CPU invalidates one page at a time; a longer
+/// run gets one wider flush (Linux `tlb_single_page_flush_ceiling`,
+/// arch/x86/mm/tlb.c, and `MAX_DVM_OPS` on arm64). `tlb_shootdown` requests
+/// become tag-wide, x86_64 kernel ranges drop everything, the x86_64
+/// user-range helpers flush this CPU's non-global entries, and the aarch64
+/// range helpers use one `TLBI VMALLE1IS`.
 pub const x86_64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 33;
+pub const aarch64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 511;
 
 /// Clear a contiguous x86_64 leaf range under one per-root mutation-lock hold.
 /// A run of at most `TLB_SINGLE_PAGE_FLUSH_CEILING` pages receives a local
@@ -1894,7 +1966,8 @@ pub unsafe fn aarch64::paging::rewrite_4kb_scatter_range(
 ) -> Result<(), MapError>;
 
 /// Clear a contiguous aarch64 leaf run under one root lock, issuing one
-/// last-level all-ASID TLBI per VA bracketed by one shared barrier sequence.
+/// last-level all-ASID TLBI per VA bracketed by one shared barrier sequence
+/// (one TLBI of everything past the ceiling).
 pub unsafe fn aarch64::paging::unmap_4kb_range(
     root: PhysAddr,
     base: VirtAddr,
@@ -1902,8 +1975,11 @@ pub unsafe fn aarch64::paging::unmap_4kb_range(
 ) -> Result<u64, MapError>;
 
 /// Tagged invalidation applies locally and targets only conservatively
-/// resident busy peers. Remote-only variants are used after batched paging
-/// helpers have already completed their local invalidation phase.
+/// resident busy peers. The local flush, the choice of targets and the wait
+/// are one section with interrupts masked, so the CPU left out of the targets
+/// is the one that was flushed (`asid-pcid-isolation.md` §4.1). So are
+/// `x86_64::paging::{invlpg_global, invlpg_global_range,
+/// flush_user_tlb_all_cpus}`.
 pub fn tlb_shootdown::shootdown(req: ShootdownRequest);
 /// `shootdown` for the address space rooted at `owner_root`. A tag-0 request
 /// targets only CPUs whose live or announced CR3 root is the owner (while the
@@ -1926,8 +2002,12 @@ pub fn tlb_shootdown::shootdown_owned_freeing_tables(owner_root: u64, req: Shoot
 /// senders use `shootdown*`.
 pub fn tlb_shootdown::root_holder_mask(root: u64) -> u64;
 /// Kernel-range unmap (Linux `vunmap_range` + one `flush_tlb_kernel_range`):
-/// clear up to 32 leaves per `pt_lock` hold, invalidate once on every online
-/// CPU, then release each frame. aarch64 loops `unmap_4kb` (TLBI ...IS).
+/// make every leaf not present, invalidate the whole range once on every
+/// online CPU, the calling one included, then release each frame. Until then
+/// the frame stays parked in its not-present entry, with the address inverted
+/// as in Linux `pgtable-invert.h`. `free_empty_pt` keeps a table that has a
+/// parked entry. `pt_lock` is held for up to 32 leaves at a time. aarch64
+/// loops `unmap_4kb` (TLBI ...IS).
 pub unsafe fn x86_64::paging::unmap_kernel_pages(root: PhysAddr, base: VirtAddr, pages: u64,
                                                  release: &mut dyn FnMut(PhysAddr)) -> u64;
 pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
@@ -1939,8 +2019,11 @@ pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
 /// `unmap_kernel_pages`, `free_empty_pt`, and the untagged remote handler)
 /// runs this after its INVLPGs.
 pub unsafe fn x86_64::paging::flush_nonglobal_all_pcids_local();
-pub fn tlb_shootdown::shootdown_remote(req: ShootdownRequest);
-pub fn tlb_shootdown::shootdown_remote_full_for_tag(tag: u16);
+/// The local half of a kernel-range invalidation, run by the sender and by
+/// each receiver: the INVLPGs and the flush above, or for a range past the
+/// ceiling everything this CPU caches, GLOBAL entries included (INVPCID type
+/// 2, else a CR4.PGE toggle; Linux `__flush_tlb_all`).
+pub unsafe fn x86_64::paging::flush_kernel_range_local(va_base: VirtAddr, pages: u64);
 /// Residency is published before a context load and cleared only after a
 /// local invalidation. Publication and remote mask sampling use a StoreLoad
 /// barrier pair. Idle debt is discharged before the next task dispatch.
@@ -1997,14 +2080,30 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Audit or migrate resident pages in a virtual range to a node mask.
+    /// Does any mapping, ordinary or hugetlb, reach into the range?
+    pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool;
+
+    /// Count the resident pages of a virtual range outside `keep_nodes`
+    /// (`Conform::Audit`), only those that cannot be moved
+    /// (`CountUnmovable`), or migrate them (`Move`) and count those left.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
         len: u64,
-        target_nodes: u64,
-        do_move: bool,
-    ) -> Result<usize, AddressSpaceError>;
+        keep_nodes: u64,
+        conform: Conform<'_>,
+    ) -> usize;
+}
+
+/// A page's first node and the mask to fall back on, from its address and, for
+/// a hugetlb page, its index in the mapped file.
+pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
+/// Try the page of a shared mapping on a node: whether it is there now.
+pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
+pub enum Conform<'a> {
+    Audit,
+    CountUnmovable,
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared
@@ -2854,6 +2953,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   key across a concurrent resize), and single-owner migration reads its owner
   with the allocation-free `rmap::sole_owner`. Compaction migrates only
   single-owner frames; a COW-shared frame leaves its block uncompacted.
+- **Panic reserve** (`panic_reserve::reserve(bytes) -> bool`). A panic hook
+  that has to allocate sets memory aside when it is installed. While the kernel
+  panics, `GlobalAlloc` on the panicking CPU serves requests from that memory
+  without a lock and frees nothing to the backend, since a stopped CPU may hold
+  the backend's locks. The reserve is a stack: freeing its newest block makes
+  room again. A request that does not fit goes to the backend.
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an
@@ -2902,8 +3007,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   admits passive strong owners (active-mm handoff, process metadata, `/proc`
   snapshots) without mistaking them for executable threads. A live victim is
   kept on the bounded queue without consuming retries and its one-to-zero
-  transition wakes the boot-preallocated reaper. Only a post-quiescence
-  `try_lock` collision consumes the bounded retry budget. The queue is a
+  transition wakes the boot-preallocated reaper, which runs on any CPU. Only a
+  post-quiescence `try_lock` collision consumes the bounded retry budget. The queue is a
   pre-reserved `VecDeque`: front pop and back requeue are O(1), a serialized
   pass holds at most one victim outside it, and the reserved extra slot makes
   requeue allocation-free even if selection fills the logical backlog.
@@ -3261,7 +3366,8 @@ breakdown. Modules in tree:
 - `atomic_pool.rs` — driver-side `AtomicPool<T>` fixed-capacity
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.
-- `context.rs` — `is_sleepable()`, `irqs_enabled()`,
+- `context.rs` — `is_sleepable()`, `irqs_enabled()`, `may_hold_spinlock()`
+  (IRQs off, and on aarch64 a held IRQ-safe lock too),
   `AllocContext` enum, debug assert at slab-alloc entry.
 
 Stage 2 / 4 still owe: domain tagging through `SlabOpts` and per-domain

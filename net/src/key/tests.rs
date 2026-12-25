@@ -1804,6 +1804,10 @@ kernel_test_in!("net/ipsec", smoke_pfkey_sub_policies_hidden);
 struct TestSock(SockBinding);
 
 impl XfrmSock for TestSock {
+    fn xfrm_proto(&self) -> Option<u8> {
+        Some(self.0.proto)
+    }
+
     fn xfrm_binding(&self) -> Option<SockBinding> {
         Some(self.0)
     }

@@ -19,7 +19,10 @@
 //! * `rtnl_lock` is [`crate::rtnl::rtnl_lock`]: every configuration path
 //!   holds it while it changes a SecY and calls the offload. The SecY tree itself sits under
 //!   its device's leaf lock (`MacsecDev::secy`), which the datapath and
-//!   offloads take only briefly and never across a call out.
+//!   offloads take only briefly and never across a call out. A receive mode
+//!   may come from the receive path and does not wait for rtnl: it goes to
+//!   the lower device at once or, while somebody else has it, from a work
+//!   ([`crate::rx_mode`]).
 //! * GCM runs synchronously (`crypto_aead_encrypt` never returns
 //!   -EINPROGRESS), so `macsec_encrypt_done` / `macsec_decrypt_done` are
 //!   the inline continuations.
@@ -48,6 +51,8 @@
 //!   it); a device created in another namespace is registered in the
 //!   initial one and moved (NETDEV_UNREGISTER / NETDEV_REGISTER there).
 use super::*;
+use crate::rx_mode::{note_result, retry_busy};
+use alloc::boxed::Box;
 use core::sync::atomic::AtomicU8;
 
 /// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
@@ -66,6 +71,7 @@ pub const MACSEC_NEEDED_HEADROOM: usize = macsec_extra_len(true);
 pub const MACSEC_NEEDED_TAILROOM: usize = MACSEC_STD_ICV_LEN as usize;
 
 const ENOMEM: i32 = 12;
+const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
@@ -306,17 +312,6 @@ fn view(dev: &MacsecDev) -> SecY {
 
 // ── device creation ─────────────────────────────────────────────────
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// What `macsec_newlink` needs from the rtnl request besides the
 /// `IFLA_MACSEC_*` data.
 pub(crate) struct NewLink<'a> {
@@ -554,17 +549,9 @@ fn newlink_locked(
         macsec_changelink_common(&mut secy, d)?;
     }
 
-    // register_netdevice.
-    if !pattern.contains("%d") {
-        if !dev_valid_name(pattern) {
-            return Err(EINVAL);
-        }
-        if crate::iface::lookup(pattern).is_some() {
-            return Err(EEXIST);
-        }
-    }
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    // register_netdevice.
     let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
     // `dev_net_set(dev, net)` before `register_netdevice`: the real
@@ -658,13 +645,24 @@ fn unregister_locked(dev: &Arc<MacsecDev>) {
 /// a device `iface::unregister` already took out of the registry: the
 /// lower device or this one.
 fn macsec_unlink(dev: &MacsecDev, gone: Option<&crate::iface::NetIfaceSnapshot>) {
-    let find = |ifindex: u32| {
-        gone.filter(|g| g.ifindex == ifindex)
-            .cloned()
-            .or_else(|| crate::iface::lookup_ifindex(ifindex))
-    };
-    if let (Some(real), Some(me)) = (find(dev.real_ifindex), find(dev.ifindex)) {
+    let real = snapshot_of(dev.real_ifindex, gone);
+    let me = snapshot_of(dev.ifindex, gone);
+    if let (Some(real), Some(me)) = (real, me) {
         crate::netdev_adj::netdev_upper_dev_unlink(&real, &me);
+    }
+}
+
+/// Device `ifindex` as it is, or as it was when it is `gone`. On the heap and
+/// out of line: a snapshot is large, and [`macsec_unlink`] is on the kernel's
+/// deepest call path.
+#[inline(never)]
+fn snapshot_of(
+    ifindex: u32,
+    gone: Option<&crate::iface::NetIfaceSnapshot>,
+) -> Option<Box<crate::iface::NetIfaceSnapshot>> {
+    match gone {
+        Some(gone) if gone.ifindex == ifindex => Some(Box::new(gone.clone())),
+        _ => crate::iface::lookup_ifindex(ifindex).map(Box::new),
     }
 }
 
@@ -859,7 +857,10 @@ pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
     common_dellink_locked(dev, None);
 }
 
-/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`].
+/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`]. It and
+/// [`crate::iface::unregister`] lead to each other for a device on top of this
+/// one, so both are out of line and neither calls itself.
+#[inline(never)]
 fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     if dev.dead.swap(true, Ordering::AcqRel) {
         return;
@@ -1058,6 +1059,9 @@ fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
         let r = macsec_dev_open_locked(dev);
         if r.is_err() {
             dev.running.store(false, Ordering::Release);
+        } else if crate::iface::netif_rx_mode_sync(dev.ifindex) == Err(EBUSY) {
+            // `dev_set_rx_mode` of `__dev_open`: the address lists go down.
+            crate::rx_mode::defer_busy(dev.ifindex);
         }
         r
     } else {
@@ -1085,25 +1089,26 @@ fn macsec_dev_open_locked(dev: &Arc<MacsecDev>) -> Result<()> {
         let m = dev.rx_mode.lock();
         (m.mac, m.promisc, m.allmulti)
     };
-    crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, mac, true)?;
+    let real = dev.real_ifindex;
+    retry_busy(|| crate::iface::dev_hw_addr_add(real_ns, real, mac, true))?;
     let undo = |stage: u8| {
         if stage >= 2 && promisc {
-            let _ = crate::iface::dev_set_promiscuity(real_ns, dev.real_ifindex, -1);
+            let _ = retry_busy(|| crate::iface::dev_set_promiscuity(real_ns, real, -1));
         }
         if stage >= 1 && allmulti {
-            let _ = crate::iface::dev_set_allmulti(real_ns, dev.real_ifindex, -1);
+            let _ = retry_busy(|| crate::iface::dev_set_allmulti(real_ns, real, -1));
         }
-        let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, mac, true);
+        let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, real, mac, true));
         crate::iface::set_link_metadata(&dev.name, false, None, None);
     };
     if allmulti {
-        if let Err(e) = crate::iface::dev_set_allmulti(real_ns, dev.real_ifindex, 1) {
+        if let Err(e) = retry_busy(|| crate::iface::dev_set_allmulti(real_ns, real, 1)) {
             undo(0);
             return Err(e);
         }
     }
     if promisc {
-        if let Err(e) = crate::iface::dev_set_promiscuity(real_ns, dev.real_ifindex, 1) {
+        if let Err(e) = retry_busy(|| crate::iface::dev_set_promiscuity(real_ns, real, 1)) {
             undo(1);
             return Err(e);
         }
@@ -1155,19 +1160,22 @@ fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetI
         let mut m = dev.rx_mode.lock();
         (m.mac, m.promisc, m.allmulti, core::mem::take(&mut m.synced))
     };
+    // Nothing remembers these references after this, so a lower device in the
+    // middle of another change is waited for.
+    let real = dev.real_ifindex;
     // dev_mc_unsync / dev_uc_unsync.
     for a in synced {
         for _ in 0..a.refcount {
-            let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, a.addr, a.unicast);
+            let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, real, a.addr, a.unicast));
         }
     }
     if allmulti {
-        let _ = crate::iface::dev_set_allmulti(real_ns, dev.real_ifindex, -1);
+        let _ = retry_busy(|| crate::iface::dev_set_allmulti(real_ns, real, -1));
     }
     if promisc {
-        let _ = crate::iface::dev_set_promiscuity(real_ns, dev.real_ifindex, -1);
+        let _ = retry_busy(|| crate::iface::dev_set_promiscuity(real_ns, real, -1));
     }
-    let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, mac, true);
+    let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, real, mac, true));
 }
 
 /// The device-control hook: `macsec_change_mtu`,
@@ -1185,46 +1193,66 @@ impl crate::iface::DeviceControl for MacsecControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
     }
+    fn configures_under_rtnl(&self) -> bool {
+        true
+    }
     fn configure(&self, c: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
         if self.dev.dead.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
         let dev = self.dev.clone();
-        let _rtnl = rtnl_lock();
+        // The MTU and the address change with rtnl held since before `c` was
+        // made; without it this is a receive mode, which does not wait here.
+        let setter = crate::rtnl::rtnl_is_held();
+        let Some(_rtnl) = crate::rtnl::rtnl_trylock() else {
+            crate::rx_mode::defer(dev.ifindex, 1);
+            return Ok(());
+        };
         let (mtu, mac, promisc, allmulti) = {
             let m = dev.rx_mode.lock();
             (m.mtu, m.mac, m.promisc, m.allmulti)
         };
-        if c.mtu != mtu {
+        if setter && c.mtu != mtu {
             macsec_change_mtu(&dev, c.mtu)?;
         }
-        if c.mac != mac {
+        if setter && c.mac != mac {
             macsec_set_mac_address(&dev, c.mac)?;
         }
         let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
         let up = dev.running();
+        let mut result = Ok(());
         if c.all_multicast != allmulti {
-            if up {
-                crate::iface::dev_set_allmulti(
-                    real_ns,
-                    dev.real_ifindex,
-                    if c.all_multicast { 1 } else { -1 },
-                )?;
+            let inc = if c.all_multicast { 1 } else { -1 };
+            let r = if up {
+                crate::iface::dev_set_allmulti(real_ns, dev.real_ifindex, inc)
+            } else {
+                Ok(())
+            };
+            if r.is_ok() {
+                dev.rx_mode.lock().allmulti = c.all_multicast;
             }
-            dev.rx_mode.lock().allmulti = c.all_multicast;
+            note_result(&mut result, r);
         }
         if c.promiscuous != promisc {
-            if up {
-                crate::iface::dev_set_promiscuity(
-                    real_ns,
-                    dev.real_ifindex,
-                    if c.promiscuous { 1 } else { -1 },
-                )?;
+            let inc = if c.promiscuous { 1 } else { -1 };
+            let r = if up {
+                crate::iface::dev_set_promiscuity(real_ns, dev.real_ifindex, inc)
+            } else {
+                Ok(())
+            };
+            if r.is_ok() {
+                dev.rx_mode.lock().promisc = c.promiscuous;
             }
-            dev.rx_mode.lock().promisc = c.promiscuous;
+            note_result(&mut result, r);
         }
         if up {
-            macsec_dev_set_rx_mode(&dev, real_ns, &c.addresses);
+            let r = macsec_dev_set_rx_mode(&dev, real_ns, &c.addresses);
+            note_result(&mut result, r);
+        }
+        // Linux's two operations return nothing. A lower device in the middle
+        // of another change is told later.
+        if result == Err(EBUSY) {
+            crate::rx_mode::defer_busy(dev.ifindex);
         }
         Ok(())
     }
@@ -1324,7 +1352,7 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
     let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);
     let up = dev.running();
     if up {
-        crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, addr, true)?;
+        retry_busy(|| crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, addr, true))?;
     }
     let old = {
         let mut m = dev.rx_mode.lock();
@@ -1348,7 +1376,9 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
         };
         if let Err(e) = r {
             if up {
-                let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, addr, true);
+                let _ = retry_busy(|| {
+                    crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, addr, true)
+                });
             }
             dev.rx_mode.lock().mac = old;
             dev.secy.lock().mac = old;
@@ -1356,41 +1386,54 @@ fn macsec_set_mac_address(dev: &Arc<MacsecDev>, addr: [u8; 6]) -> Result<()> {
         }
     }
     if up {
-        let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, old, true);
+        let _ = retry_busy(|| crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, old, true));
     }
     Ok(())
 }
 
 /// `macsec_dev_set_rx_mode`: `dev_mc_sync` / `dev_uc_sync` onto the
-/// lower device.
-fn macsec_dev_set_rx_mode(dev: &MacsecDev, real_ns: u64, want: &[crate::iface::HwAddr]) {
-    let mut m = dev.rx_mode.lock();
-    let synced = core::mem::take(&mut m.synced);
-    drop(m);
-    for a in &synced {
-        if !want
-            .iter()
-            .any(|w| w.addr == a.addr && w.unicast == a.unicast)
-        {
-            let _ = crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, a.addr, a.unicast);
+/// lower device. `synced` follows every step that worked; the result is
+/// [`note_result`]'s of all of them.
+fn macsec_dev_set_rx_mode(
+    dev: &MacsecDev,
+    real_ns: u64,
+    want: &[crate::iface::HwAddr],
+) -> Result<()> {
+    use crate::iface::HwAddr;
+    let same = |a: &HwAddr, b: &HwAddr| a.addr == b.addr && a.unicast == b.unicast;
+    let synced = core::mem::take(&mut dev.rx_mode.lock().synced);
+    let mut result = Ok(());
+    let mut now = Vec::new();
+    for a in synced {
+        if want.iter().any(|w| same(w, &a)) {
+            now.push(a);
+            continue;
+        }
+        match crate::iface::dev_hw_addr_del(real_ns, dev.real_ifindex, a.addr, a.unicast) {
+            // -ENOENT: the lower device's lists were flushed.
+            Ok(()) | Err(ENOENT) => {}
+            r => {
+                now.push(a);
+                note_result(&mut result, r);
+            }
         }
     }
-    let mut now = Vec::new();
     for w in want {
-        let had = synced
-            .iter()
-            .any(|a| a.addr == w.addr && a.unicast == w.unicast);
-        if had
-            || crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, w.addr, w.unicast).is_ok()
-        {
-            now.push(crate::iface::HwAddr {
+        if now.iter().any(|a| same(a, w)) {
+            continue;
+        }
+        let r = crate::iface::dev_hw_addr_add(real_ns, dev.real_ifindex, w.addr, w.unicast);
+        if r.is_ok() {
+            now.push(HwAddr {
                 addr: w.addr,
                 unicast: w.unicast,
                 refcount: 1,
             });
         }
+        note_result(&mut result, r);
     }
     dev.rx_mode.lock().synced = now;
+    result
 }
 
 /// `macsec_update_offload`.

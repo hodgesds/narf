@@ -1729,7 +1729,7 @@ fn pick_local_port(port_offset: u64, mut in_use: impl FnMut(u16) -> bool) -> Opt
 /// [`secure_tcp_seq`] under the same key.
 fn ipv4_port_offset(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], dport: u16) -> u64 {
     crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             u64::from(dport),
@@ -1744,7 +1744,7 @@ fn ipv6_port_offset(net_ns_id: u64, saddr: [u8; 16], daddr: [u8; 16], dport: u16
     let [s0, s1] = addr6_words(&saddr);
     let [d0, d1] = addr6_words(&daddr);
     crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[s0, s1, d0, d1, u64::from(dport), net_ns_id, 0],
     )
 }
@@ -2059,10 +2059,14 @@ pub fn remove_tcb(id: u32) {
         let timer = arc.lock().timer;
         timer.shutdown();
     }
-    let mut g = TCB_TABLE[tcb_shard(id)].lock();
-    if let Some(m) = g.as_mut() {
-        m.remove(&id);
+    {
+        let mut g = TCB_TABLE[tcb_shard(id)].lock();
+        if let Some(m) = g.as_mut() {
+            m.remove(&id);
+        }
     }
+    // `tcp_set_state(sk, TCP_CLOSE)` → `sk->sk_prot->unhash`.
+    crate::tcp_bpf::unhash(id);
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
@@ -2363,7 +2367,25 @@ pub enum TcpQueueIoctl {
 /// Linux `tcp_ioctl` for SIOCINQ / SIOCOUTQ / SIOCOUTQNSD: `Err(EINVAL)` on a
 /// listener, 0 during the handshake. A connection already torn down (no
 /// TCB) has nothing left to send, only its unread received bytes.
+///
+/// For a socket in a sockmap `SIOCINQ` also counts the bytes waiting for
+/// its reader outside TCP, and leaves out TCP's own while a verdict judges
+/// them first (`tcp_bpf_ioctl`).
 pub fn queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32> {
+    if which == TcpQueueIoctl::Inq {
+        if let Some((queued, judged_first)) = crate::tcp_bpf::inq(id) {
+            let own = if judged_first {
+                0
+            } else {
+                tcp_queue_ioctl(id, which)?
+            };
+            return Ok(own.saturating_add(queued));
+        }
+    }
+    tcp_queue_ioctl(id, which)
+}
+
+fn tcp_queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32> {
     let Some(arc) = lookup_tcb(id) else {
         return Ok(match which {
             TcpQueueIoctl::Inq => inq_dead(id),
@@ -2938,7 +2960,37 @@ pub fn poll_state(id: u32) -> PollState {
         p.writable &= writable;
         p.err |= err;
     }
+    // `sk_is_readable`: what a sockmap verdict or redirect left to read.
+    if let Some((queued, blocked)) = crate::tcp_bpf::poll(id) {
+        if blocked {
+            // The peer's FIN is behind those bytes, so it is not here yet.
+            p.readable = false;
+            p.rcv_bytes = 0;
+            p.rdhup = false;
+        }
+        if queued != 0 {
+            p.readable = true;
+            p.rcv_bytes = p.rcv_bytes.saturating_add(queued);
+        }
+    }
     p
+}
+
+/// In-order bytes waiting in connection `id`'s receive queue.
+pub(crate) fn queued_bytes(id: u32) -> usize {
+    match lookup_tcb(id) {
+        Some(t) => t.lock().recv_buf.in_order_len(),
+        None => inq_dead(id) as usize,
+    }
+}
+
+/// `sk->sk_err = err` for connection `id`, which reports it once.
+pub(crate) fn set_sk_err(id: u32, err: i32) {
+    if let Some(t) = lookup_tcb(id) {
+        t.lock().sk_err = err;
+    } else if let Some(ts) = TOMBSTONES.lock().as_mut().and_then(|m| m.get_mut(&id)) {
+        ts.err = err;
+    }
 }
 
 fn poll_state_tcp(id: u32) -> PollState {
@@ -3056,19 +3108,7 @@ pub fn connect6_errno_in(
 
 /// `net_secret`: the boot-random SipHash key behind every ISN
 /// (`net_secret_init` → `net_get_random_once`).
-static TCP_SEQ_KEY: narf_lib::sync::OnceLock<[u64; 2]> = narf_lib::sync::OnceLock::new();
-
-fn tcp_seq_key() -> &'static [u64; 2] {
-    TCP_SEQ_KEY.get_or_init(|| {
-        let mut b = [0u8; 16];
-        crate::ip_output::get_random_bytes(&mut b);
-        let (k0, k1) = b.split_at(8);
-        [
-            u64::from_le_bytes(k0.try_into().unwrap_or([0; 8])),
-            u64::from_le_bytes(k1.try_into().unwrap_or([0; 8])),
-        ]
-    })
-}
+static TCP_SEQ_KEY: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
 
 /// `seq_scale`: add a 64 ns clock (period 274 s), so one 4-tuple's ISNs keep
 /// increasing across incarnations. A peer's TIME-WAIT accepts a new SYN only
@@ -3088,7 +3128,7 @@ fn seq_scale(hash: u32) -> u32 {
 fn secure_tcp_seq(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16) -> u32 {
     let ports = u64::from(sport) << 16 | u64::from(dport);
     let hash = crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             ports | (net_ns_id & 0xFFFF_FFFF) << 32,
@@ -3108,7 +3148,7 @@ fn secure_tcpv6_seq(
 ) -> u32 {
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
     let hash = crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             word(&saddr[..8]),
             word(&saddr[8..]),
@@ -3164,6 +3204,11 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
 pub fn readable(id: u32) -> bool {
     if let Some((readable, _, _)) = crate::xfrm::espintcp::poll(id) {
         return readable;
+    }
+    match crate::tcp_bpf::poll(id) {
+        Some((queued, _)) if queued != 0 => return true,
+        Some((_, true)) => return false,
+        _ => {}
     }
     match lookup_tcb(id) {
         Some(arc) => arc.lock().user_can_read(),
@@ -3616,6 +3661,9 @@ pub fn close_linger_wait(id: u32, linger_on: bool, linger_secs: u32) -> Result<(
 ///   FIN-WAIT-2 is bounded by `tcp_fin_timeout` (60 s) rather than waiting
 ///   for the peer's FIN forever.
 pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
+    // `sock_map_close` runs before `tcp_close`: what a sockmap verdict still
+    // has to judge is not unread data.
+    crate::tcp_bpf::unhash(id);
     release(id);
     let arc = lookup_tcb(id).ok_or(())?;
     let (unread, state, seq, ack) = {
@@ -6018,6 +6066,11 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, dif);
         }
+        // `sk_data_ready` / `sk_write_space` of a socket in a sockmap.
+        if crate::tcp_bpf::any() {
+            let id = arc.lock().id;
+            crate::tcp_bpf::after_segment(id);
+        }
         return;
     }
     // LISTEN bucket: any listener on (dst | 0.0.0.0, dst_port) drives the
@@ -6061,6 +6114,10 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, 0);
+        }
+        if crate::tcp_bpf::any() {
+            let id = arc.lock().id;
+            crate::tcp_bpf::after_segment(id);
         }
         return;
     }

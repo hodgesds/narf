@@ -81,7 +81,9 @@ armed. Both empty and parked queues use the power governor with typed deadline
 hints and per-CPU residency feedback. Governor selection finishes before the
 final wake check; no policy lock spans sleep. Supported local clockevents stop
 the periodic tick when the governor permits it and restart it before either
-normal or nested task dispatch. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
+normal or nested task dispatch. A CPU that holds objects waiting for an RCU
+grace period (`rcu::needs_cpu`) keeps its tick, as Linux's
+`tick_nohz_next_event` does. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
 retains its historical public name but supplies scheduler clockevents, not
 an idle recovery timer.
 
@@ -226,6 +228,11 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
 /// lock is released, so it changes only with the cell, and before any
 /// switch hook that runs for the published address space.
 pub fn active_user_as_identity(cpu: usize) -> u64;
+/// The online CPUs that run a user task whose address space `selects` picks.
+/// Read under the lock of each cell, so the memory accesses of a task that is
+/// left out are ordered before or after those of the caller, who needs a
+/// barrier only on the CPUs returned (`membarrier(2)`).
+pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
@@ -511,11 +518,25 @@ preempt its waker is placed by priority like after any other wake (Linux
 `select_task_rq_rt` does not look at `WF_SYNC`).
 
 The wait-queue locks of pipes and sockets mask interrupts, and a wake with
-interrupts masked is not placed on an idle CPU (§3.3). Such a provider therefore
-collects the waiter it selected in `SyncWakes` and wakes it when its locks are
-gone, as Linux's `wake_q_add` and `wake_up_q` do. The waker cannot be preempted
-in between, because nobody else wakes a waiter that was taken off its queue. A
-provider that is called with interrupts masked already wakes in place.
+interrupts masked is not placed on an idle CPU (§3.3): an affine one takes the
+wakee to the waker's CPU, any other leaves it on its own. A pipe, a FIFO or a
+connected AF_UNIX socket therefore collects the blocked reader or writer that it
+selected in `SyncWakes`, for every transfer size and for a relay to the next one
+too, and wakes it when its locks are gone, as Linux's `wake_q_add` and `wake_up_q`
+do. The waker is not preempted in between, because nobody else wakes a waiter
+that was taken off its queue: a user task is not preempted in a system call at
+all, and any other task holds a `PreemptGuard` from the first waiter on. A
+transfer that wakes nobody touches no preemption count. A provider that is called
+with interrupts masked already wakes in place.
+
+Still different from Linux, whose `select_task_rq` runs under the wait-queue lock
+with interrupts off: poll, select and epoll observers, the waiters that a last
+close wakes, and every waiter of another file with a readiness cell, such as an
+INET socket, are woken under such a lock. No idle CPU is looked for, so an epoll
+server whose CPU runs another task waits until it is dispatched there or a tick
+has an idle CPU come for it. The number of observers has no bound, and an epoll
+registration passes the wake on under a lock of its own, so `SyncWakes` cannot
+take them. The other files do not use it yet.
 
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
@@ -1526,6 +1547,46 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
   permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
   as an interrupt thread follows its interrupt.
+- **Kernel tasks and the boot CPU.** A Linux kthread runs anywhere unless
+  something binds it. `spawn`, `spawn_stackful` and `TaskSpec::unthrottled`
+  still bind a kernel task to CPU 0, because most were written for one CPU: no
+  two of them run at once, and what they share may count on that. A task leaves
+  CPU 0 one by one, at its spawn site, with `TaskSpec::kernel_any()`, once these
+  hold for it:
+  - Everything it shares with another task or with an interrupt handler is
+    behind a lock or an atomic, and nothing depends on two tasks taking turns:
+    no unlocked state that is only consistent between two `.await`s, no order
+    of two tasks that comes from their order in one queue.
+  - A waker is stored before the condition is looked at again. On one CPU
+    nothing runs between the two; from another CPU the wake can fall there.
+  - Two spinlocks are always taken in the same order. On one CPU the two orders
+    never meet, on two CPUs they deadlock.
+  - It keeps nothing of one CPU (`current_cpu()`, per-CPU state, registers)
+    across an `.await`, and does not have to run where an interrupt is
+    delivered or on CPU 0. Linux runs the work of ACPI GPEs on CPU 0
+    (`acpi_os_execute`), because the SMI it can cause corrupts memory elsewhere
+    on some machines.
+  - One side that clears a flag and then looks for work, and another that adds
+    work and then looks at the flag, use `SeqCst` on both sides. A release
+    store and a later acquire load may change places, on x86_64 too, which one
+    CPU never shows.
+  - Its spawner needs nothing done before the task starts: it can start before
+    the spawning function returns.
+  - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
+    for its other tasks, but not for those elsewhere, so a task that uses a
+    device stops for the suspend itself (Linux: a freezable kthread or a PM
+    notifier). No poll of it takes long: a CPU has 100 ms to come between two
+    polls when it is parked.
+  - Its deepest poll fits in 64 KiB. A task without a stack of its own is polled
+    on the executor's, which is 128 KiB on the boot CPU of aarch64 and 64 KiB
+    on every other CPU.
+
+  Code that a system call runs too meets these on x86_64, where user tasks run
+  on every CPU on stacks of 64 KiB. aarch64 keeps user tasks on CPU 0, so there
+  the kernel task that moves is the first to run it elsewhere. A test uses
+  `__wait_off_this_cpu_for_test` to show that such a task needs no turn on the
+  boot CPU; kernel tests otherwise run with work stealing off, where every task
+  stays on the CPU that spawned it.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
@@ -1645,6 +1706,97 @@ pub struct TaskSpec {
   separate from Linux process compatibility. The Linux-compat
   `sched_setaffinity(2)` bridge authorises self/same-uid processes and calls
   the task-identity/online-mask checked scheduler path.
+
+### 3.3.1 Core scheduling (`core_sched`, Linux `CONFIG_SCHED_CORE`)
+
+```rust
+/// sched_smt_active(): some core has more than one thread, and user tasks have
+/// a kernel stack of their own.
+pub fn core_sched_available() -> bool;
+/// 0 for none, else a number no other cookie has had.
+pub fn core_sched_cookie(id: TaskId) -> u64;
+/// A new cookie for `task`.
+pub fn core_sched_create(task: TaskId);
+/// The cookie of `from`, or none, for `task`.
+pub fn core_sched_share(from: TaskId, task: TaskId);
+/// One cookie for the group that `list` puts into `tasks`: a new one, or that of
+/// `from`. `false`: `tasks` had no room. An error of `list` changes nothing.
+pub fn core_sched_set_group<E>(
+    from: Option<TaskId>,
+    tasks: &mut Vec<u64>,
+    list: impl FnOnce(&mut Vec<u64>) -> Result<bool, E>,
+) -> Result<bool, E>;
+/// sched_core_fork(): the cookie of `parent`, or none, for its new `child`.
+pub fn core_sched_fork(parent: TaskId, child: TaskId);
+/// The cookie of `thread`, or none, for the task `leader` that it execs as.
+pub fn core_sched_exec(thread: TaskId, leader: TaskId);
+/// kvm_vcpu_exit_request(), the scheduler's part.
+pub fn stackful::guest_entry_must_wait() -> bool;
+pub fn stackful::resched_requests_served();
+pub fn stackful::settle_wakes_before_guest();
+```
+
+A user task may carry a cookie (`UserControl`, mirrored in its wake cell). A
+child inherits it, an exec keeps it, and it ends with the last task that has it.
+While one thread of a core runs a task, the others run only tasks of the same
+cookie, or idle. Tasks without a cookie have cookie 0; kernel tasks are among
+them, as Linux's kernel threads are.
+
+- **Off** until the first cookie exists: one relaxed load per dispatch, per return
+  to user mode, per direct handoff and per placement question. Turning it on
+  brings every CPU through its executor. It goes off at a dispatch at least one
+  second after the last cookie is gone, so a loop that makes and drops a cookie
+  interrupts the CPUs once a second at most (Linux leaves the last
+  `sched_core_put` to a work item).
+- **Groups.** A group-wide change lists its tasks, checks and changes them under
+  one lock, which a new task's copy of its creator's cookie takes too, after the
+  task can be found in all its groups and before it runs (`tasklist_lock` in
+  `sched_core_share_pid` and `copy_process`). No clone escapes a change. Others
+  can find the new task a little before that step, which Linux makes one: a
+  cookie that `PR_SCHED_CORE` gave it by then, or took from it, stands
+  (`CookieState::given`).
+- **The pick.** Each CPU picks with its own policy, then asks its core
+  (`core_sched::start`). A core has one seat per thread: idle, running, forced
+  idle, or evicted. The strongest of the caller's task and what the siblings run
+  or wait to run decides the cookie (`pick_next_task`, `prio_less`): class,
+  realtime priority or deadline, and among fair tasks (`SCHED_IDLE` included)
+  the virtual runtime past the CPU's floor, placed as for a dispatch
+  (`settle_for_dispatch`). The floors stay as they were while the core has a
+  forced idle thread (`cfs_rq_fi_update`), so waiting counts. Of equals, a
+  running one keeps the core and a waiting one loses to the caller: two realtime
+  tasks of one priority do not evict each other.
+- **The caller's cookie wins:** siblings running another one are evicted. They
+  are marked (`must_leave`) and interrupted, and the caller goes on at once, as
+  in Linux. **Another cookie wins:** the caller runs its best queued task of that
+  cookie (`sched_core_find`), else it is forced idle and halts.
+- **A forced idle CPU** looks again when a sibling's seat changes in its favour,
+  when it is given a task, and at a deadline of its own: when its task's virtual
+  runtime is the lower one, not before the running task had half a slice
+  (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
+  sibling, so a sibling without a tick starves nobody.
+- **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
+  woken for, only a task that its core lets it run. Fork and exec placement
+  skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
+  `fork_balance::Request::fits`). A forced idle CPU is not an
+  idle one to placement, its only task may be stolen, and it asks an idle CPU
+  that fits to come for it.
+- **Forced idle time** is charged to the tasks that ran meanwhile
+  (`__sched_core_account_forceidle`), read through `cgroup_forced_idle_for`.
+
+- **Guests.** `KVM_RUN` asks `stackful::guest_entry_must_wait` with interrupts
+  masked right before each entry and keeps them masked into the guest, whose turn
+  the next interrupt ends. An evicted task's guest is so not entered, and one that
+  runs leaves (`virt/`). A reschedule request, a wake that this CPU has not taken
+  in and a timer softirq that has not run keep the guest out as well, for their
+  interrupt is over. The task then goes through the executor, and takes in what
+  has come since (`settle_wakes_before_guest`) before it asks again.
+
+SMT siblings are known on x86_64, so elsewhere no core has two threads and the
+prctl answers `ENODEV`. The checks are the same on aarch64: every exception from
+EL0 returns through `finish_user_return`, IRQ and synchronous alike, and the first
+entry of a task and the entry after an exec call
+`settle_core_before_user_entry`. A CPU that starts later joins its core with
+`topology::register_current_cpu`.
 
 ### 3.4 Resource accounting (CPU share)
 
@@ -1943,7 +2095,11 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   remains logically parked while Draining/Offline. A bounded acknowledgement
   timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
   migrates the queue without holding source and destination locks together
-  before publishing `Offline`.
+  before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
+  objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
+  The target sees to those objects before it acknowledges, and takes no RCU
+  lock from the acknowledgement on while it is `Draining`: the CPU that asked
+  may take the objects over, or stop the target at any instruction.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.
@@ -1976,6 +2132,12 @@ pub fn set_park_syscall_hook(hook: ParkSyscallHook);
 pub fn set_park_violation_hook(hook: fn(&ParkViolation));
 pub fn park_violation_count() -> u64;
 ```
+
+`preempt_disable` puts off the switch and not the tick, as `preempt_count` does
+for Linux `sched_tick`: a tick that lands under a guard still runs the policy's
+`on_tick`, and a user task finds the reschedule request when it returns to user
+mode. A kernel task is switched at the first tick after the guard; Linux does it
+in `preempt_enable`. The count of each CPU has a cache line of its own.
 
 `CpuDemand` reads only one CPU-local queue and copied/atomic counters. It
 reports runnable work-kind counts, RT reservation, next deadline, state, and
@@ -2203,6 +2365,20 @@ contract.
   parked-set lock, so exactly one of them gets the slot. A pull never takes a
   running continuation or one under a direct-handoff claim, and takes every
   victim-side lock except the leaf inbox gate without blocking.
+- **Two threads of a core do not run user code of tasks with different core
+  scheduling cookies** (§3.3.1), but for the time an interrupt takes to arrive.
+  Every start of a task asks the core: both executor rounds under the core's
+  lock, and a direct handoff by going only to a task of the cookie that the CPU
+  holds. A CPU marked `must_leave` does not enter user mode: `finish_user_return`,
+  the first entry of a task and the entry after an exec
+  (`stackful::settle_core_before_user_entry`) look at the mark with
+  interrupts masked, and the eviction sends its interrupt after setting it. The
+  mark is cleared only by the CPU's own next pick. A cookie that changes evicts
+  the task if it runs. Kernel code is not covered, as in Linux: a system call of
+  an evicted task finishes beside the new one, and the kernel tasks that a nested
+  round polls inside a system call count as work of its task. For that reason no
+  CPU ever waits for a sibling, and nothing that spins in the kernel can deadlock
+  on it.
 - A woken or enqueued task never depends on a CPU that is not rescheduling to
   reach it: the waker or enqueuer moves it to an idle CPU or IPIs an idle CPU
   to pull it (§3.3), and every move is a whole-slot `enqueue_on(...,
@@ -2321,6 +2497,10 @@ contract.
   the caller in between. The switch-out itself holds a `PreemptGuard` from the
   lookup of the current task until that task is no longer current; the timer
   leaves a CPU without a current task alone.
+  A CPU that panics (`lib/` §3.16) switches to no other task:
+  `cooperative_yield` returns `false` there, and `block_on` waits as
+  `block_on_spin` does, without the sleep pumps and timers and with interrupts
+  still masked.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:

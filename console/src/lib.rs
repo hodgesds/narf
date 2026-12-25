@@ -15,7 +15,7 @@
 
 extern crate alloc;
 
-use core::fmt::{self, Write};
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -23,6 +23,19 @@ use narf_memory::{PhysAddr, VirtAddr};
 
 pub mod dynamic_debug;
 pub mod klog;
+pub mod kmsg_dump;
+mod panicking;
+mod sys_info;
+
+pub use panicking::{
+    begin_fatal_report, fatal_exception, may_not_wait, note_panic_print_deprecated,
+    panic_console_replay, panic_on_oops, panic_print, panic_restart, panic_setup, panic_sink,
+    panic_timeout, panicking, panicking_here, register_panic_notifier, run_persist_hook,
+    set_panic_console_replay, set_panic_on_oops, set_panic_print, set_panic_restart_hook,
+    set_panic_stop_hook, set_panic_timeout, set_persist_hook, PanicNotifier, PanicParams,
+    PanicRestart, PanicRestartHook, PanicStopHook, PersistFlush, PersistHook,
+};
+pub use sys_info::{default_sys_info, parse_sys_info, set_default_sys_info, SysInfoNames};
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
@@ -231,10 +244,6 @@ static CONSOLE_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 /// until a writer takes it again, so a stuck holder costs one wait.
 static TRAP_CONSOLE_EXPIRED: AtomicBool = AtomicBool::new(false);
 
-/// The panic path is running: trap text never waits for the console (the
-/// CPUs it stopped may hold it).
-static PANICKING: AtomicBool = AtomicBool::new(false);
-
 /// How long a holder of the console may go without finishing a chunk before
 /// trap text stops waiting for it. A chunk is [`MASKED_CHUNK`] bytes, about
 /// 1.4 ms at 115200 baud.
@@ -263,8 +272,14 @@ fn own_console(lock: narf_lib::sync::IrqSafeSpinLockGuard<'static, ()>) -> Conso
     ConsoleGuard { _lock: lock }
 }
 
-fn lock_console() -> ConsoleGuard {
-    own_console(CONSOLE.lock.lock())
+/// Wait for the console. A dying CPU gets it only when it is free, and writes
+/// without it otherwise: its holder may have been stopped (Linux
+/// `bust_spinlocks`).
+fn lock_console() -> Option<ConsoleGuard> {
+    if may_not_wait() {
+        return try_lock_console();
+    }
+    Some(own_console(CONSOLE.lock.lock()))
 }
 
 fn try_lock_console() -> Option<ConsoleGuard> {
@@ -280,7 +295,7 @@ fn lock_console_for_trap() -> Option<ConsoleGuard> {
     if let Some(g) = try_lock_console() {
         return Some(g);
     }
-    if PANICKING.load(Ordering::Acquire)
+    if panicking()
         || TRAP_CONSOLE_EXPIRED.load(Ordering::Relaxed)
         || CONSOLE_OWNER.load(Ordering::Acquire) == narf_lib::percpu::current_cpu() + 1
     {
@@ -310,7 +325,7 @@ fn lock_console_for_trap() -> Option<ConsoleGuard> {
         } else {
             spins >= TRAP_CONSOLE_STALL_SPINS
         };
-        if stalled || PANICKING.load(Ordering::Acquire) {
+        if stalled || panicking() {
             TRAP_CONSOLE_EXPIRED.store(true, Ordering::Relaxed);
             return None;
         }
@@ -381,6 +396,7 @@ fn write_chunked(bytes: &[u8], mut uart: impl FnMut(&[u8])) {
         },
         text,
     );
+    vt_text_changed(vt);
 }
 
 /// [`write_chunked`] with the framebuffer fan-out optional: `fb == false`
@@ -481,17 +497,16 @@ pub fn write_uart_raw(bytes: &[u8]) {
 pub fn write_vt_raw(vt: u32, bytes: &[u8]) {
     prepare_vt(vt);
     let _g = lock_console();
+    let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
     if shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0 {
         write_chunked_sinks(bytes, |_| {}, true);
-        return;
-    }
-    let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
-    if raw != 0 {
+    } else if raw != 0 {
         // SAFETY: stored as `VtWriteHook as usize` by `set_vt_screen_hooks`;
         // fn pointers and usize share size and alignment.
         let write: VtWriteHook = unsafe { core::mem::transmute(raw) };
         write_chunked_sinks(bytes, |chunk| write(vt, chunk), false);
     }
+    vt_text_changed(vt);
 }
 
 /// Enable RX-data-available IRQ on the active UART. After this
@@ -726,6 +741,7 @@ pub fn set_shown_vt(vt: u32, text: bool) {
     let _g = lock_console();
     let shown = if text { vt } else { vt | SHOWN_GRAPHICS };
     SHOWN_VT.store(shown, Ordering::Release);
+    vt_text_changed(vt);
 }
 
 /// See [`set_vt_screen_hooks`].
@@ -744,6 +760,149 @@ static VT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook) {
     VT_PREPARE_HOOK.store(prepare as usize, Ordering::Release);
     VT_WRITE_HOOK.store(write as usize, Ordering::Release);
+}
+
+/// The text of a VT, as `/dev/vcs*` shows it.
+#[derive(Clone, Debug)]
+pub struct VtText {
+    pub cols: u32,
+    pub rows: u32,
+    /// Column and row.
+    pub cursor: (u32, u32),
+    /// `cols * rows` characters, row by row; 0 is an empty cell.
+    pub chars: alloc::vec::Vec<u8>,
+}
+
+/// What `/dev/vcs*` and `VT_DISALLOCATE` do to the screens of the framebuffer
+/// console. `write` and `set_cursor` run under the console lock.
+#[derive(Debug)]
+pub struct VtTextOps {
+    /// Columns and rows, the same for every VT; `None` without a framebuffer
+    /// console.
+    pub size: fn() -> Option<(u32, u32)>,
+    /// The text of a VT; `None` without a framebuffer console.
+    pub read: fn(u32) -> Option<VtText>,
+    /// Replace characters from a cell on, and draw them if the flag is set.
+    pub write: fn(u32, usize, &[u8], bool),
+    /// Move the cursor to a column and a row.
+    pub set_cursor: fn(u32, u32, u32),
+    /// Forget the text of a VT that is not shown.
+    pub free: fn(u32),
+}
+
+static VT_TEXT_OPS: AtomicPtr<VtTextOps> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the framebuffer console's [`VtTextOps`].
+pub fn set_vt_text_ops(ops: &'static VtTextOps) {
+    VT_TEXT_OPS.store(core::ptr::from_ref(ops).cast_mut(), Ordering::Release);
+}
+
+/// Replace the installed [`VtTextOps`] and return the previous ones. Test-only.
+#[doc(hidden)]
+pub fn __test_swap_vt_text_ops(ops: Option<&'static VtTextOps>) -> Option<&'static VtTextOps> {
+    let old = vt_text_ops();
+    let new = ops.map_or(core::ptr::null_mut(), |ops| {
+        core::ptr::from_ref(ops).cast_mut()
+    });
+    VT_TEXT_OPS.store(new, Ordering::Release);
+    old
+}
+
+fn vt_text_ops() -> Option<&'static VtTextOps> {
+    // SAFETY: null, or stored from a `&'static VtTextOps` by `set_vt_text_ops`;
+    // nothing writes through it.
+    unsafe { VT_TEXT_OPS.load(Ordering::Acquire).as_ref() }
+}
+
+/// How often the text of each VT changed (`notify_update`). Slot 0 counts for
+/// the VT in the foreground, and a switch too.
+static VT_TEXT_GEN: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+/// Set by a change until [`flush_vt_text_wakeups`] has told [`VT_TEXT_WAIT`].
+static VT_TEXT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Where the pollers of `/dev/vcs*` wait. A change comes from any context, the
+/// kernel log's included, so the wake waits for [`flush_vt_text_wakeups`], as
+/// that of `/dev/kmsg` does ([`klog::flush_kmsg_wakeups`]).
+pub static VT_TEXT_WAIT: narf_lib::readiness::WaitQueue = narf_lib::readiness::WaitQueue::new();
+
+/// The text of VT `vt` changed, or it came to the foreground.
+fn vt_text_changed(vt: u32) {
+    if let Some(count) = VT_TEXT_GEN.get(vt as usize) {
+        count.fetch_add(1, Ordering::AcqRel);
+    }
+    if vt == shown_vt().0 {
+        VT_TEXT_GEN[0].fetch_add(1, Ordering::AcqRel);
+    }
+    VT_TEXT_WAKE_PENDING.store(true, Ordering::Release);
+}
+
+/// How often the text of VT `vt` changed, or for 0 that of the VT in the
+/// foreground. Only good for a comparison with an earlier answer.
+pub fn vt_text_generation(vt: u32) -> u32 {
+    VT_TEXT_GEN
+        .get(vt as usize)
+        .map_or(0, |count| count.load(Ordering::Acquire))
+}
+
+/// Wake the pollers of `/dev/vcs*` if a text changed since the last call. Runs
+/// in task context, where a wake may take the scheduler's locks.
+pub fn flush_vt_text_wakeups() {
+    /// `POLLPRI`, `POLLERR` and `POLLHUP`.
+    const CHANGED: u32 = 0x02 | 0x08 | 0x10;
+    if VT_TEXT_WAKE_PENDING.load(Ordering::Acquire)
+        && VT_TEXT_WAKE_PENDING.swap(false, Ordering::AcqRel)
+    {
+        VT_TEXT_WAIT.wake(CHANGED);
+    }
+}
+
+/// Columns and rows of the text of every VT; `None` without a framebuffer
+/// console.
+pub fn vt_text_size() -> Option<(u32, u32)> {
+    vt_text_ops().and_then(|ops| (ops.size)())
+}
+
+/// The text of VT `vt`; `None` without a framebuffer console.
+pub fn vt_text(vt: u32) -> Option<VtText> {
+    vt_text_ops().and_then(|ops| (ops.read)(vt))
+}
+
+/// Replace the characters of VT `vt` from cell `first` on (`vcs_write`). They
+/// are drawn if the VT's text is on the screen.
+pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]) {
+    let Some(ops) = vt_text_ops() else {
+        return;
+    };
+    prepare_vt(vt);
+    let _g = lock_console();
+    let draw = shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0;
+    for (i, part) in chars.chunks(MASKED_CHUNK).enumerate() {
+        if i != 0 {
+            narf_lib::sync::service_masked_work();
+        }
+        (ops.write)(vt, first + i * MASKED_CHUNK, part, draw);
+    }
+    vt_text_changed(vt);
+}
+
+/// Move the cursor of VT `vt` (`putconsxy`).
+pub fn set_vt_cursor(vt: u32, col: u32, row: u32) {
+    if let Some(ops) = vt_text_ops() {
+        prepare_vt(vt);
+        let _g = lock_console();
+        (ops.set_cursor)(vt, col, row);
+        vt_text_changed(vt);
+    }
+}
+
+/// Forget the text of VT `vt` (`vc_deallocate`), unless it is shown.
+pub fn free_vt(vt: u32) {
+    if let Some(ops) = vt_text_ops() {
+        (ops.free)(vt);
+    }
+    // For whoever polls it: it is gone.
+    vt_text_changed(vt);
 }
 
 /// Atomically replace the VT screen hooks by a token from an earlier call, or
@@ -970,196 +1129,15 @@ pub fn scanout_gen() -> usize {
     SCANOUT_GEN.load(Ordering::Acquire)
 }
 
-/// Panic sink — no allocation, no re-entry, lock-free.
-///
-/// Bypasses the regular `CONSOLE.lock` because the panicking
-/// CPU may already hold it (e.g. panicked mid-`write_str`); a
-/// blocking lock attempt would deadlock against itself. Writes
-/// directly to the UART backend AND to the framebuffer hook
-/// (when installed) so the message reaches both serial and the
-/// laptop screen.
-///
-/// Re-entrance guard: `IN_PANIC` short-circuits a recursive
-/// panic (e.g. if the FB hook panics during its own write) so
-/// we don't loop forever.
-pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
-    use core::sync::atomic::AtomicBool;
-
-    static IN_PANIC: AtomicBool = AtomicBool::new(false);
-    if IN_PANIC.swap(true, Ordering::AcqRel) {
-        // Recursive panic — just halt without trying to log
-        // anything new.
-        narf_arch::halt_forever();
-    }
-    // From here no console output waits for the console lock: the CPUs
-    // stopped below may hold it.
-    PANICKING.store(true, Ordering::Release);
-
-    // Stop every other CPU before anything else (Linux `panic()` →
-    // `smp_send_stop()`): from here on no other CPU runs a task, so none
-    // keeps issuing filesystem or disk I/O against state this panic has
-    // declared inconsistent. Lock-free; bounded by its own wait.
-    run_panic_stop_hook();
-
-    // Status-panel diag: latch the panic location into the shared
-    // diag state so the FB status panel turns red and shows a
-    // compact marker (file/line hashed into a u64). First-only
-    // semantics inside latch_panic mean the panic that caused us
-    // is preserved even if the FB hook or RBP walk below tries to
-    // re-panic. Atomic-only — no allocation, no lock acquisition.
-    {
-        let mut marker: u64 = 0;
-        if let Some(loc) = info.location() {
-            // Cheap FNV-1a 64 of file path + line. Compact enough
-            // for the panel; the operator can grep the kernel for
-            // the matching file/line later.
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in loc.file().as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01B3);
-            }
-            h ^= loc.line() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-            marker = h;
-        }
-        narf_memory::diag::latch_panic(marker);
-    }
-
-    // Format into a small fixed-size buffer + emit to both
-    // sinks. Using `core::fmt::Write` against a stack buffer
-    // avoids allocation and avoids the CONSOLE.lock path.
-    struct StackBuf {
-        bytes: [u8; 1024],
-        len: usize,
-    }
-    impl fmt::Write for StackBuf {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            for &b in s.as_bytes() {
-                if self.len < self.bytes.len() {
-                    self.bytes[self.len] = b;
-                    self.len += 1;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    let mut buf = StackBuf {
-        bytes: [0; 1024],
-        len: 0,
-    };
-    let _ = writeln!(buf, "\n*** KERNEL PANIC ***");
-    let _ = writeln!(buf, "{info}");
-    // The KASLR offset, so the slid addresses below can be symbolised
-    // (`cargo narf build kallsyms --print-slide`). Linux prints it from its panic
-    // notifier and nowhere else; the boot log deliberately does not carry
-    // it. Early in the report so the fixed-size buffer cannot cut it off.
-    let _ = writeln!(buf, "{}", narf_memory::kaslr::KernelOffset::current());
-    // Best-effort RBP-chain walk. The kernel is built with frame
-    // pointers; each frame is `[saved_rbp, return_addr]`. Stop at
-    // null / unaligned / outside [0xffff_8000_0000_0000, 0xffff_ffff_ffff_ffff]
-    // to avoid a fault during panic.
-    #[cfg(target_arch = "x86_64")]
-    {
-        let _ = writeln!(buf, "  backtrace (return addresses):");
-        let mut rbp: u64;
-        let mut rsp: u64;
-        // SAFETY: reading rbp is always legal at CPL=0.
-        unsafe {
-            core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nostack, preserves_flags));
-            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
-        }
-        let _ = writeln!(buf, "    rbp={:#x} rsp={:#x}", rbp, rsp);
-        for depth in 0..16 {
-            // Require a kernel HIGH-HALF rbp before dereferencing it.
-            //
-            // This also accepted low-half values, for "pre-Wave-2 stack swap"
-            // frames. That allowance is both obsolete and actively harmful:
-            //
-            //   * obsolete, because `boot.S` switches rsp to the slid high-half
-            //     alias (`add rsp, KERNEL_VIRT_BASE + slide`) BEFORE it calls
-            //     `_start_rust`, so no Rust frame ever runs on a low stack; and
-            //   * harmful, because `init_mmu` unmaps the low identity window
-            //     apart from the AP trampoline. A stale low value that happens
-            //     to be 8-aligned and outside the canonical hole — 0x400040, say
-            //     — then passes every check here and faults when read. That
-            //     fault happens INSIDE the panic handler, so it replaces the
-            //     panic message with a bare #PF report and the original reason
-            //     for the panic is lost entirely. It cost a boot-failure
-            //     diagnosis on a 32 GiB machine, where the real panic was never
-            //     printed.
-            //
-            // The stack scan below starts from rsp and is unaffected, so a panic
-            // that reaches here with an unusable rbp still gets a backtrace.
-            if rbp == 0 || rbp & 0x7 != 0 || rbp < 0xffff_8000_0000_0000 {
-                break;
-            }
-            // SAFETY: rbp validated above; reading [rbp + 8] is the
-            // return address of the current frame, [rbp] is the
-            // saved rbp.
-            // SAFETY: Valid memory or trusted environment
-            let (next_rbp, ret_addr): (u64, u64) = unsafe {
-                let frame = rbp as *const u64;
-                (frame.read_volatile(), frame.add(1).read_volatile())
-            };
-            let _ = writeln!(buf, "    #{depth} {ret_addr:#018x}");
-            if next_rbp <= rbp {
-                // Walk only goes deeper; loop detection.
-                break;
-            }
-            rbp = next_rbp;
-        }
-        // Stack-scan fallback for a chain that ends early (assembly, a frame
-        // that was overwritten): also scan the stack from rsp for words that
-        // land in the kernel .text — approximate return addresses to symbolize
-        // with addr2line (`+off` from __text_start). Same technique as the
-        // trap handler.
-        extern "C" {
-            static __text_start: u8;
-            static __text_end: u8;
-        }
-        let tstart = core::ptr::addr_of!(__text_start) as u64;
-        let tend = core::ptr::addr_of!(__text_end) as u64;
-        if tend > tstart && rsp != 0 && rsp & 0x7 == 0 {
-            let _ = writeln!(
-                buf,
-                "  backtrace (stack words in kernel .text [{tstart:#x}..{tend:#x}], +off = addr2line):"
-            );
-            let mut printed = 0u32;
-            for i in 0..256u64 {
-                if printed >= 24 {
-                    break;
-                }
-                // SAFETY: rsp is the live (aligned) kernel stack pointer; the
-                // window stays on the current stack. Fatal path — best effort.
-                let v = unsafe { core::ptr::read_volatile((rsp + i * 8) as *const u64) };
-                if v >= tstart && v < tend {
-                    let _ = writeln!(buf, "    [{:#06x}] {v:#018x}  (+{:#x})", i * 8, v - tstart);
-                    printed += 1;
-                }
-            }
-        }
-    }
-    let msg = &buf.bytes[..buf.len];
-
-    panic_uart_emit(msg);
-
-    // Direct call into the FB hook, also lock-free.
+/// The panic report, or a fatal exception's, on the framebuffer console:
+/// straight into its hook.
+fn panic_fb_emit(msg: &[u8]) {
     let h = FB_HOOK.load(Ordering::Acquire);
     if h != 0 {
         // SAFETY: stored as `FbHook as usize` in `set_fb_hook`.
         let f: FbHook = unsafe { core::mem::transmute(h) };
         f(msg);
     }
-
-    // Every screen has the message; a hypervisor may stop the machine here.
-    run_panic_notifiers();
-
-    // Last: the persistent-log sink. It may touch storage and is the only
-    // step that can stall, so the message is already on every screen.
-    run_persist_hook(Some(msg));
-
-    narf_arch::halt_forever();
 }
 
 /// The panic report's UART write: direct to the backend, no lock — the
@@ -1179,105 +1157,6 @@ fn panic_uart_emit(msg: &[u8]) {
     }
 }
 
-/// Persistent-log flush callback. `Some(text)` on the panic path (the panic
-/// report, which never enters the kernel log store), `None` before a
-/// deliberate reboot or power-off. The hook must bound its own work and must
-/// never block on a lock: on the panic path any other CPU may have died
-/// holding it.
-pub type PersistHook = fn(Option<&[u8]>);
-
-/// Stored as `PersistHook as usize`, like [`FB_HOOK`].
-static PERSIST_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Told that the kernel died: Linux's `panic_notifier_list`. Runs on the
-/// dying CPU with the others stopped, so it must neither wait for a lock nor
-/// allocate. The machine may be gone once it returns.
-pub type PanicNotifier = fn();
-
-/// Each stored as `PanicNotifier as usize`; 0 = free.
-static PANIC_NOTIFIERS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
-
-/// Add a panic notifier; adding one again changes nothing. `false` when the
-/// table is full.
-pub fn register_panic_notifier(notifier: PanicNotifier) -> bool {
-    let new = notifier as usize;
-    PANIC_NOTIFIERS.iter().any(|slot| {
-        match slot.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => true,
-            Err(taken) => taken == new,
-        }
-    })
-}
-
-/// Run the panic notifiers, each once: one that panics itself is not run
-/// again. Called by [`panic_sink`] and by the fatal CPU exception handlers,
-/// after the report is out.
-pub fn run_panic_notifiers() {
-    for slot in &PANIC_NOTIFIERS {
-        let f = slot.swap(0, Ordering::AcqRel);
-        if f != 0 {
-            // SAFETY: only `register_panic_notifier` stores non-zero values,
-            // each a `PanicNotifier as usize`.
-            let f: PanicNotifier = unsafe { core::mem::transmute(f) };
-            f();
-        }
-    }
-}
-
-/// Panic-time "stop the other CPUs" callback (`smp_send_stop`), installed by
-/// the interrupt layer that can send the NMIs. Returns the (targeted,
-/// stopped) CPU sets. Must be lock-free and bounded.
-pub type PanicStopHook = fn() -> (narf_lib::cpumask::CpuMask, narf_lib::cpumask::CpuMask);
-
-/// Stored as `PanicStopHook as usize`; 0 = none.
-static PANIC_STOP_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Install the panic-time CPU stop hook (a later call replaces it).
-pub fn set_panic_stop_hook(hook: PanicStopHook) {
-    PANIC_STOP_HOOK.store(hook as usize, Ordering::Release);
-}
-
-/// Run the panic-time CPU stop hook once, if installed, and report CPUs that
-/// did not acknowledge — straight to the UART, no lock.
-fn run_panic_stop_hook() {
-    let h = PANIC_STOP_HOOK.swap(0, Ordering::AcqRel);
-    if h == 0 {
-        return;
-    }
-    // SAFETY: stored as `PanicStopHook as usize` in `set_panic_stop_hook`.
-    let f: PanicStopHook = unsafe { core::mem::transmute(h) };
-    let (targeted, stopped) = f();
-    let missing = targeted.and_not(&stopped);
-    if !missing.is_empty() {
-        let _ = writeln!(
-            TrapWriter,
-            "panic: CPUs {} did not stop (targeted {})",
-            missing.list(),
-            targeted.list()
-        );
-    }
-}
-
-/// Install the persistent-log flush hook (one sink; a later call replaces it).
-pub fn set_persist_hook(hook: PersistHook) {
-    PERSIST_HOOK.store(hook as usize, Ordering::Release);
-}
-
-/// Run the persistent-log flush hook, if installed. Lock-free; re-entry (a
-/// panic inside the hook) is suppressed by the hook slot being taken first.
-pub fn run_persist_hook(msg: Option<&[u8]>) {
-    let h = PERSIST_HOOK.swap(0, Ordering::AcqRel);
-    if h != 0 {
-        // SAFETY: stored as `PersistHook as usize` in `set_persist_hook`.
-        let f: PersistHook = unsafe { core::mem::transmute(h) };
-        f(msg);
-        // A reboot hook that returns may run again on a later transition.
-        if msg.is_none() {
-            PERSIST_HOOK.store(h, Ordering::Release);
-        }
-    }
-}
-
 /// String emit used by the CPU trap path: the stall watchdog, CPU samples,
 /// fatal reports. One call is one record (`TrapWriter` formats a whole
 /// `write!` first), and it reaches the UART whole: it takes the console lock
@@ -1285,13 +1164,24 @@ pub fn run_persist_hook(msg: Option<&[u8]>) {
 /// progress ([`lock_console_for_trap`]). When this CPU holds the lock (the
 /// trap interrupted its own write), the holder is stuck, or the system is
 /// panicking, it writes without the lock as before — never a deadlock. The
-/// framebuffer hook is not used: it takes its own locks.
+/// framebuffer hook is used only for a fatal exception's report
+/// ([`begin_fatal_report`]): it takes its own lock, which it then only tries.
 pub fn trap_sink(s: &str) {
     // The normal record path waits for the store lock, which the faulting
     // code may hold. Only try it: serial output must still work if the store
     // is busy, while an available store lets dmesg and persistent capture see
     // watchdogs, CPU samples and fatal reports without a serial connection.
     klog::try_record_trap(s);
+    trap_uart_emit(s.as_bytes());
+    // After the serial port: drawing is slower, and touches more that a broken
+    // kernel may have damaged.
+    if panicking::in_fatal_report() {
+        panic_fb_emit(s.as_bytes());
+    }
+}
+
+/// [`trap_sink`]'s UART write.
+fn trap_uart_emit(mut rest: &[u8]) {
     let Some(kind) = CONSOLE.kind.get() else {
         return;
     };
@@ -1300,7 +1190,6 @@ pub fn trap_sink(s: &str) {
         return;
     }
     let held = lock_console_for_trap();
-    let mut rest = s.as_bytes();
     while !rest.is_empty() {
         let (chunk, tail) = rest.split_at(rest.len().min(MASKED_CHUNK));
         uart_tap(chunk);

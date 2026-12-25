@@ -4862,6 +4862,40 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                         ..Default::default()
                     }),
                 ))
+            } else if matches!(
+                (input.cmd, input.in_size, input.out_size),
+                (0x8008_6601, 0, 4)
+                    | (0x4008_6602, 4, 0)
+                    | (0x801c_581f, 0, 28)
+                    | (0x401c_5820, 28, 0)
+            ) {
+                // `chattr`'s four, on a file or a directory. The flags are
+                // kept, xflags are only looked at.
+                let dir = u32::from(hdr.nodeid == 1) * FUSE_IOCTL_DIR;
+                if input.flags != dir {
+                    return Some(fuse_reply(unique, -22, &[]));
+                }
+                let mut out = pod_as_bytes(&FuseIoctlOut::default());
+                match input.cmd {
+                    0x8008_6601 => out.extend_from_slice(
+                        &FUSE_CHATTR_FLAGS
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            .to_ne_bytes(),
+                    ),
+                    0x4008_6602 => FUSE_CHATTR_FLAGS.store(
+                        u32::from_ne_bytes(payload.try_into().ok()?),
+                        core::sync::atomic::Ordering::Relaxed,
+                    ),
+                    // FS_XFLAG_NODUMP, 1, 2, 3 and 4.
+                    0x801c_581f => {
+                        for word in [0x80u32, 1, 2, 3, 4, 0, 0] {
+                            out.extend_from_slice(&word.to_ne_bytes());
+                        }
+                    }
+                    _ if payload[..4] == 0x80u32.to_ne_bytes() && payload[12] == 9 => {}
+                    _ => return Some(fuse_reply(unique, -22, &[])),
+                }
+                Some(fuse_reply(unique, 0, &out))
             } else {
                 Some(fuse_reply(unique, -22, &[]))
             }
@@ -5629,6 +5663,74 @@ fn smoke_fs_fuse_metadata_queries() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_metadata_queries);
 
+/// The flags that the FUSE test server has been given.
+static FUSE_CHATTR_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `fuse_fileattr_get` and `fuse_fileattr_set`: the server is asked, with an
+/// `unsigned int` or a `struct fsxattr`, on a file and on a directory.
+fn smoke_fs_fuse_chattr_asks_the_server() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FileAttr, FsInstance, FS_IMMUTABLE_FL, FS_NODUMP_FL};
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-chattr", Arc::clone(&conn)));
+    let mut asks = core::pin::pin!(async {
+        if fs.init().await.is_err() {
+            return Err("FUSE_INIT failed");
+        }
+        let dir = fs.root();
+        let Ok(file) = dir.lookup_async("hello").await else {
+            return Err("FUSE_LOOKUP failed");
+        };
+        let nodump = FileAttr::from_flags(FS_NODUMP_FL);
+        let immutable = FileAttr::from_flags(FS_IMMUTABLE_FL);
+        let fsx = FileAttr {
+            extsize: 1,
+            nextents: 2,
+            projid: 3,
+            cowextsize: 4,
+            ..FileAttr::from_xflags(0x80)
+        };
+        let project = FileAttr { projid: 9, ..fsx };
+        if file.fileattr_set(nodump).await != Ok(()) || file.fileattr_get(false).await != Ok(nodump)
+        {
+            return Err("FS_IOC_SETFLAGS and FS_IOC_GETFLAGS on a file failed");
+        }
+        if file.fileattr_get(true).await != Ok(fsx) || file.fileattr_set(project).await != Ok(()) {
+            return Err("FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR on a file failed");
+        }
+        if file.fileattr_set(fsx).await != Err(crate::FsError::InvalidData) {
+            return Err("the server's error was lost");
+        }
+        if dir.dir_fileattr_set(immutable).await != Ok(())
+            || dir.dir_fileattr_get(false).await != Ok(immutable)
+            || dir.dir_fileattr_get(true).await != Ok(fsx)
+        {
+            return Err("chattr on a directory failed");
+        }
+        Ok(())
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..1000 {
+        if let Poll::Ready(done) = asks.as_mut().poll(&mut cx) {
+            return match done {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            };
+        }
+        while let Some(request) = conn.dequeue_request() {
+            if let Some(reply) = fuse_daemon_answer(&request) {
+                let _ = conn.complete_reply(&reply);
+            }
+        }
+    }
+    TestResult::Fail("a FUSE request was not answered")
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_chattr_asks_the_server);
+
 /// Linux mutation operations traverse the real VFS trait surface and
 /// produce replies with the expected entry/open shapes.
 fn smoke_fs_fuse_mutations() -> TestResult {
@@ -5820,6 +5922,146 @@ fn smoke_fs_fuse_mutations() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_mutations);
+
+/// `fuse_create_open`: FUSE_CREATE carries the mode of the new file and flags
+/// that make it, and no FUSE_SETATTR follows it. The owner is the server's to
+/// give.
+fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseCreateIn, FuseEntryOut, FuseInHeader,
+        FuseOpcode, FuseOpenOut,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    static SETATTRS: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    SETATTRS.store(0, Ordering::Relaxed);
+
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Create as u32 {
+            if header.opcode == FuseOpcode::Setattr as u32 {
+                SETATTRS.fetch_add(1, Ordering::Relaxed);
+            }
+            // -EPERM
+            return Some(fuse_reply(header.unique, -1, &[]));
+        }
+        let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let input: FuseCreateIn = pod_from_bytes(body)?;
+        // O_RDWR | O_CREAT | O_EXCL
+        if input.flags != 0o302 {
+            return Some(fuse_reply(header.unique, -22, &[]));
+        }
+        let mut out = pod_as_bytes(&FuseEntryOut {
+            nodeid: 4,
+            generation: 1,
+            attr: FuseAttr {
+                ino: 4,
+                mode: input.mode,
+                nlink: 1,
+                uid: 77,
+                gid: 78,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        out.extend_from_slice(&pod_as_bytes(&FuseOpenOut {
+            fh: 1,
+            ..Default::default()
+        }));
+        Some(fuse_reply(header.unique, 0, &out))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-create", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(conn, &OUTCOME, answer);
+    narf_scheduler::spawn(async move {
+        let made = fs.root().create_with_attrs("new", 0o600, 1000, 1000).await;
+        let right = matches!(
+            made,
+            Ok(file) if file.owners() == (77, 78) && file.stat().mode.perms == 0o600
+        );
+        OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the new file has another mode than FUSE_CREATE was to ask for");
+    }
+    if SETATTRS.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("a FUSE_SETATTR followed the FUSE_CREATE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_create_sends_the_mode);
+
+/// `fuse_atomic_open`: a server without FUSE_CREATE is asked for one once, and
+/// makes its files with FUSE_MKNOD.
+fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseMknodIn, FuseOpcode,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    static CREATES: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    CREATES.store(0, Ordering::Relaxed);
+
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode == FuseOpcode::Create as u32 {
+            CREATES.fetch_add(1, Ordering::Relaxed);
+        }
+        if header.opcode != FuseOpcode::Mknod as u32 {
+            // -ENOSYS
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let input: FuseMknodIn = pod_from_bytes(body)?;
+        let out = pod_as_bytes(&FuseEntryOut {
+            nodeid: 4,
+            generation: 1,
+            attr: FuseAttr {
+                ino: 4,
+                mode: input.mode,
+                nlink: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Some(fuse_reply(header.unique, 0, &out))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-mknod", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(conn, &OUTCOME, answer);
+    narf_scheduler::spawn(async move {
+        let mut right = true;
+        for name in ["first", "second"] {
+            let made = fs.root().create_with_attrs(name, 0o4640, 0, 0).await;
+            right &= matches!(made, Ok(file) if file.stat().mode.perms == 0o4640);
+        }
+        OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a server without FUSE_CREATE made no file");
+    }
+    if CREATES.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("FUSE_CREATE was sent again after ENOSYS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_server_without_create_gets_mknod);
 
 /// A too-small `/dev/fuse` daemon buffer returns EINVAL-shaped
 /// `InvalidData` without consuming or truncating the queued request.
@@ -10250,6 +10492,229 @@ fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
 kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_dotdot_stops_at_a_root_with_another_dentry
+);
+
+/// The root that a pivot put in the place of the namespace's is the root of the
+/// namespace, and no `..` leads out of it, also not for a task whose own root is
+/// further down.
+fn smoke_dotdot_ends_at_the_root_of_the_namespace() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
+    use alloc::sync::Arc;
+    let Some((ns, _)) = pinned_walk_ns("ns-root-old") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    if ns.store().namespace_root() != "/" {
+        return TestResult::Fail("the root of a new namespace is not at /");
+    }
+    let new = Arc::new(MemFs::with_seeds("ns-root-new", &[]));
+    let auth = bootstrap_mount_authority();
+    if ["old", "sub"]
+        .iter()
+        .any(|dir| !matches!(poll_once_resolve(new.root().mkdir(dir)), Some(Ok(_))))
+        || ns.mount_arc(&auth, "/dir", new).is_err()
+        || ns.attach_old_root("/", "/dir", "/dir/old").is_err()
+        || ns.unmount_tree("/dir/old").is_err()
+    {
+        return TestResult::Fail("could not pivot");
+    }
+    // A copy of the namespace has the copy of its root.
+    for ns in [&ns, &ns.snapshot()] {
+        let Some(root) = ns.store().namespace_root_mount() else {
+            return TestResult::Fail("nothing is mounted at the root of the namespace");
+        };
+        if root.path != "/dir" || ns.mount_id_at("/dir") != Some(root.id) {
+            return TestResult::Fail("the new root is not the root of the namespace");
+        }
+        let Some(sub) = pinned_walk(ns, &root, root.root.clone(), &root, "sub") else {
+            return TestResult::Fail("the walk down did not complete");
+        };
+        let start = PinnedStart {
+            dentry: root.root.clone(),
+            mount: root.clone(),
+        };
+        let bound = PinnedStart {
+            dentry: sub.dir,
+            mount: sub.mount,
+        };
+        for path in ["..", "../..", "old/../../..", "../../marker", "../dir"] {
+            let walk = crate::resolve_pinned_async(
+                start.clone(),
+                bound.clone(),
+                path,
+                true,
+                crate::PinnedScope::default(),
+                &**ns,
+                None,
+            );
+            let Some(Ok(walk)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("the walk up did not complete");
+            };
+            if walk.mount.id != root.id || !Arc::ptr_eq(&walk.dir, &root.root) {
+                return TestResult::Fail(".. led out of the root of the namespace");
+            }
+        }
+        let way = crate::ancestors_async(root.root.clone(), root.clone(), &**ns);
+        if !matches!(poll_once_resolve(way), Some(Ok(way)) if way.len() == 1) {
+            return TestResult::Fail("there is something above the root of the namespace");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_ends_at_the_root_of_the_namespace
+);
+
+/// `step_into` after a `..`: where something is mounted on the directory, the
+/// walk goes on to that. So a root that was moved over the old one stays the
+/// root for everybody.
+fn smoke_dotdot_goes_on_to_what_is_mounted_there() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
+    use alloc::sync::Arc;
+    let Some((ns, lower)) = pinned_walk_ns("dotdot-lower") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let upper = Arc::new(MemFs::with_seeds("dotdot-upper", &[]));
+    let auth = bootstrap_mount_authority();
+    if !matches!(poll_once_resolve(upper.root().mkdir("sub")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", upper).is_err()
+        || ns.move_mount("/dir", "/").is_err()
+    {
+        return TestResult::Fail("could not move a mount over the root");
+    }
+    let Some(upper) = (ns.store().namespace_root_mount()).filter(|top| top.id != lower.id) else {
+        return TestResult::Fail("the moved mount is not on top at the root");
+    };
+    let Some(sub) = pinned_walk(&ns, &upper, upper.root.clone(), &upper, "sub") else {
+        return TestResult::Fail("the walk down did not complete");
+    };
+    let bound = PinnedStart {
+        dentry: sub.dir,
+        mount: sub.mount,
+    };
+    let covered = PinnedStart {
+        dentry: lower.root.clone(),
+        mount: lower,
+    };
+    let top = PinnedStart {
+        dentry: upper.root.clone(),
+        mount: upper.clone(),
+    };
+    for (start, bound, path) in [
+        (&top, &bound, ".."),
+        (&top, &bound, "../../.."),
+        (&covered, &covered, "dir/.."),
+        (&covered, &covered, ".."),
+        (&covered, &covered, "../.."),
+    ] {
+        let walk = crate::resolve_pinned_async(
+            start.clone(),
+            bound.clone(),
+            path,
+            true,
+            crate::PinnedScope::default(),
+            &*ns,
+            None,
+        );
+        let Some(Ok(walk)) = poll_once_resolve(walk) else {
+            return TestResult::Fail("the walk up did not complete");
+        };
+        if walk.mount.id != upper.id || !Arc::ptr_eq(&walk.dir, &upper.root) {
+            return TestResult::Fail(".. ended below what is mounted on the directory");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_goes_on_to_what_is_mounted_there
+);
+
+/// The root that a pivot left is still the end for who stands in it or comes
+/// through it, also the one of the first process.
+fn smoke_dotdot_ends_at_a_root_that_was_left() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, bottom)) = pinned_walk_ns("left-bottom") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let first = Arc::new(MemFs::with_seeds("left-first", &[]));
+    let second = Arc::new(MemFs::with_seeds("left-second", &[]));
+    if !matches!(poll_once_resolve(first.root().mkdir("next")), Some(Ok(_)))
+        || !matches!(poll_once_resolve(second.root().mkdir("old")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", first).is_err()
+    {
+        return TestResult::Fail("could not mount the first root");
+    }
+    ns.store().leave_outside("/dir");
+    let Some(first) = ns.store().namespace_root_mount() else {
+        return TestResult::Fail("the first root is not the root of the namespace");
+    };
+    if ns.mount_arc(&auth, "/dir/next", second).is_err()
+        || ns
+            .attach_old_root("/dir", "/dir/next", "/dir/next/old")
+            .is_err()
+        || ns.unmount_tree("/dir/next/old").is_err()
+    {
+        return TestResult::Fail("could not pivot");
+    }
+    let Some(root) = ns.store().namespace_root_mount() else {
+        return TestResult::Fail("the new root is not the root of the namespace");
+    };
+    for (start, path) in [(&first, ".."), (&first, "../.."), (&bottom, "dir/..")] {
+        let Some(walk) = pinned_walk(&ns, start, start.root.clone(), &root, path) else {
+            return TestResult::Fail("the walk up did not complete");
+        };
+        if walk.mount.id != first.id || !Arc::ptr_eq(&walk.dir, &first.root) {
+            return TestResult::Fail(".. led out of a root that a pivot left");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_ends_at_a_root_that_was_left
+);
+
+/// `attach_mnt(root_mnt, ..)`: the old root goes to `put_old` with what is on it.
+/// What it was moved over is not on it.
+fn smoke_pivot_leaves_what_the_old_root_covers() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, _)) = pinned_walk_ns("covers-bottom") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let covered = Arc::new(MemFs::with_seeds("covers-covered", &[]));
+    let over = Arc::new(MemFs::with_seeds("covers-over", &[]));
+    let next = Arc::new(MemFs::with_seeds("covers-next", &[]));
+    if ["dir", "next"]
+        .iter()
+        .any(|dir| !matches!(poll_once_resolve(over.root().mkdir(dir)), Some(Ok(_))))
+        || !matches!(poll_once_resolve(next.root().mkdir("old")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", covered).is_err()
+        || ns.mount_arc(&auth, "/up", over).is_err()
+        || ns.move_mount("/up", "/").is_err()
+    {
+        return TestResult::Fail("could not move a mount over the root");
+    }
+    if ns.child_mounts("/").iter().any(|(name, _)| name == "dir") {
+        return TestResult::Fail("a directory lists a mount that is covered");
+    }
+    if ns.mount_arc(&auth, "/next", next).is_err()
+        || ns.attach_old_root("/", "/next", "/next/old").is_err()
+    {
+        return TestResult::Fail("could not pivot from a root moved over another");
+    }
+    if ns.list().iter().any(|path| path == "/next/old/dir") {
+        return TestResult::Fail("the old root brought along what it covers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pivot_leaves_what_the_old_root_covers
 );
 
 /// The kernel mounts `/tmp` and the like before the root. A mount on top of one

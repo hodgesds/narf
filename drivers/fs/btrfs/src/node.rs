@@ -472,7 +472,11 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// transaction: the shared inode stays authoritative while a mutation of
     /// it runs.
     async fn refresh_inode(&self) -> Result<InodeItem, FsError> {
-        let vol = self.volume()?;
+        let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
+        // Its tree is gone: the inode as last read, as Linux's in memory.
+        if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
+            return Ok(self.inode());
+        }
         let _reader = vol.begin_reader();
         let seq = self
             .anchor
@@ -646,8 +650,17 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         )
     }
 
+    /// The volume this node reads through. `NotFound` once the filesystem was
+    /// unmounted or the node's own subvolume deleted.
+    ///
+    /// LINUX-GAP: Linux keeps a deleted subvolume's tree until the last inode
+    /// of it is gone (`btrfs_add_dead_root`), so what is open goes on working.
     fn volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
-        self.vol.upgrade().ok_or(FsError::NotFound)
+        let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
+        if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
+            return Err(FsError::NotFound);
+        }
+        Ok(vol)
     }
 
     /// The volume a mutation of this node operates through
@@ -717,6 +730,13 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             mtime_ns: self.inode().mtime_ns(),
             has_times: true,
             nlink: self.inode().nlink,
+            // LINUX-GAP: they cannot be changed (`btrfs_fileattr_set`).
+            flags: Some(self.inode().fs_flags()),
+            // `btrfs_getattr`.
+            statx_flags: narf_filesystem::FS_APPEND_FL
+                | narf_filesystem::FS_COMPR_FL
+                | narf_filesystem::FS_IMMUTABLE_FL
+                | narf_filesystem::FS_NODUMP_FL,
             ..Default::default()
         }
     }
@@ -1272,6 +1292,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                 // Track it live (#3275): its root follows commits
                 // and mutations can take a view of its tree.
                 vol.track_subvol(entry.location.objectid, subvol_root, lvl, flags);
+                if vol.subvol_is_dead(entry.location.objectid) {
+                    return Err(FsError::NotFound);
+                }
                 let ino = format::FIRST_FREE_OBJECTID;
                 let child = vol.load_inode_in(subvol_root, ino).await?;
                 Ok(BtrfsNode::new_in_subvolume(
@@ -1300,6 +1323,10 @@ fn parse_subvol_name(raw: &[u8]) -> Result<String, FsError> {
 }
 
 impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
+    fn inode_flags(&self) -> u32 {
+        self.inode().fs_flags()
+    }
+
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
     /// inode — a FIFO or device node living in this filesystem dispatches
     /// elsewhere on open and stays pollable. See `fs_inode_can_poll`.
@@ -1479,7 +1506,12 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
             // change of this inode to make durable. Not `write_volume`: a
             // read-only subvolume's file has nothing to write, and its
             // `fsync` succeeds.
-            let vol = self.volume()?;
+            let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
+            // `btrfs_log_inode_parent`: an inode of a deleted root is not
+            // logged, the transaction is committed instead.
+            if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
+                return vol.sync_to_disk_exclusive().await;
+            }
             let vol = match self.tree_id {
                 Some(id) => vol.view_for_nested(id),
                 None => vol,
@@ -1542,11 +1574,9 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// node of this volume's trees — each bumps before it mutates —
     /// through the write engine when an inode is destroyed (a final
     /// `unlink`, a rename whose destination is destroyed, both bump
-    /// there), or at `create`, which bumps the new inode's key
-    /// because inode numbers are issued max+1 and a freed number is
-    /// reissued. Snapshots and subvolume creation mint a new tree
-    /// (no entries under it; a reissued tree id had its entries
-    /// pruned at destruction), and COW guarantees a write never
+    /// there), or at `create`, which bumps the new inode's key.
+    /// Inode numbers and tree ids are given once while the
+    /// filesystem is mounted, and COW guarantees a write never
     /// mutates a shared extent in place, so no path changes one
     /// file's bytes under another file's key. Every node of one
     /// inode reports the same value, so a mutation through any one
@@ -1728,6 +1758,10 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
 }
 
 impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
+    fn dir_inode_flags(&self) -> u32 {
+        self.inode().fs_flags()
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -1742,7 +1776,10 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     /// `fdatasync` of a directory is no weaker: its entries are metadata,
     /// and they are durable only once committed.
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.volume()?.sync_to_disk_exclusive().await })
+        Box::pin(async move {
+            let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
+            vol.sync_to_disk_exclusive().await
+        })
     }
 
     /// `syncfs(2)`, and the generic `sync(2)` / pre-shutdown sync of every
@@ -1750,7 +1787,10 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     /// superblock (pre-flush, FUA primary, mirrors), then flush once more so
     /// the mirror copies are durable too before the caller powers off.
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.volume()?.sync_fs().await })
+        Box::pin(async move {
+            let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
+            vol.sync_fs().await
+        })
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
@@ -1945,6 +1985,18 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `btrfs_create`: the inode item has its owner and mode before a
+    /// directory entry names it.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             // Nested-subvolume directories write through a view of
             // their tree (#3275, `write_volume`).
@@ -1955,7 +2007,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 async {
-                    let (ino, inode) = crate::write::create_file(&vol, self.ino, name).await?;
+                    let (ino, inode) =
+                        crate::write::create_file(&vol, self.ino, name, perms, (uid, gid)).await?;
                     vol.bump_cache_generation(vol.fs_tree_id(), ino);
                     // Pin before releasing the locks: another task may immediately
                     // unlink the new name, but this returned handle must survive.

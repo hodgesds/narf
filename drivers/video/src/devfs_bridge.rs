@@ -44,14 +44,14 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
-    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR,
-    POLL_HUP, POLL_IN, POLL_PRI,
+    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode, Stat,
+    POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -128,6 +128,13 @@ pub struct VideoDevice {
     pub stream_ops: Option<crate::v4l2_ioctl::StreamOps>,
     /// `V4L2_MEMORY_MMAP` buffer pool (`VIDIOC_REQBUFS`).
     pub buffers: Vec<crate::v4l2_ioctl::V4l2Buffer>,
+    /// The open that has the buffer queue (`vb2_queue::owner`), by its event
+    /// queue: from the `REQBUFS` that made the pool to the one that frees it,
+    /// or to the last close.
+    pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
+    /// The last close of `owner` has happened, and a task is still stopping
+    /// the stream or giving up the buffers.
+    pub(crate) releasing: bool,
     /// Running capture sequence counter, stamped into dequeued buffers.
     pub sequence: u32,
     /// Poll/epoll readiness cell. `POLL_IN` is raised when a frame is ready
@@ -170,6 +177,8 @@ impl VideoDevice {
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
+            owner: None,
+            releasing: false,
             sequence: 0,
             readiness: Arc::new(Readiness::new(0)),
             queue_error: false,
@@ -273,17 +282,16 @@ impl VideoDevice {
         self.frames.clear();
     }
 
+    /// The queue has no buffers, stream or owner any more.
+    pub(crate) fn give_up_queue(&mut self) {
+        self.clear_frames();
+        self.owner = None;
+        self.refresh_readiness();
+    }
+
     /// `true` when at least one frame is waiting.
     pub fn has_frame(&self) -> bool {
         !self.frames.is_empty()
-    }
-}
-
-impl Drop for VideoDevice {
-    /// Release every streaming buffer's physical frames back to the allocator
-    /// when the device is torn down.
-    fn drop(&mut self) {
-        crate::v4l2_ioctl::free_buffer_pool(&mut self.buffers);
     }
 }
 
@@ -481,6 +489,28 @@ fn register_sysfs(idx: usize, camera_name: &str) {
 
 // ── devfs file node ───────────────────────────────────────────────────────
 
+/// One open of a node (`struct v4l2_fh`). It lasts until the last descriptor
+/// and the last mapping of that open are gone, wherever that happens.
+#[derive(Debug)]
+struct VideoOpen {
+    dev: Arc<IrqSafeSpinLock<VideoDevice>>,
+    /// V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`).
+    events: Arc<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>,
+}
+
+impl Drop for VideoOpen {
+    fn drop(&mut self) {
+        crate::v4l2_ioctl::release(&self.dev, &self.events);
+    }
+}
+
+/// What a mapping of a capture buffer keeps: the memory, and, as
+/// `vma->vm_file` does, the open file.
+struct BufferMapping {
+    _memory: Arc<crate::v4l2_ioctl::PoolFrames>,
+    _open: Arc<VideoOpen>,
+}
+
 /// `/dev/video<N>` file node.
 #[derive(Debug)]
 pub struct VideoFile {
@@ -488,18 +518,21 @@ pub struct VideoFile {
     /// Shared readiness cell (cloned from the device) so `readiness()` can
     /// return a borrow without taking the device lock.
     readiness: Arc<Readiness>,
-    /// Per-open-file V4L2 event state (`SUBSCRIBE_EVENT`/`DQEVENT`). Minted
-    /// fresh per `open` by [`VideoFile::open_instance_checked`].
-    events: Arc<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>,
+    /// Minted fresh per `open` by [`VideoFile::open_instance_checked`].
+    open: Arc<VideoOpen>,
 }
 
 impl VideoFile {
     pub fn new(dev: Arc<IrqSafeSpinLock<VideoDevice>>) -> Self {
         let readiness = dev.lock().readiness.clone();
+        let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
         VideoFile {
+            open: Arc::new(VideoOpen {
+                dev: dev.clone(),
+                events,
+            }),
             dev,
             readiness,
-            events: Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new())),
         }
     }
 }
@@ -519,13 +552,18 @@ impl FileOps for VideoFile {
     /// DMABUF/MMAP buffer mapping; this simple read path is sufficient for
     /// a single-frame capture test without ioctl support.
     ///
+    /// While another open has the buffer queue, `EBUSY` (`vb2_fop_read`).
+    ///
     /// Linux ref: `v4l2_read` → `vb2_read` in
     /// `drivers/media/common/videobuf2/videobuf2-v4l2.c`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let n = {
+        Box::pin(async move {
+            crate::v4l2_ioctl::wait_for_release(&self.dev).await;
             let mut dev = self.dev.lock();
-            let frame = dev.pop_frame();
-            let n = match frame {
+            if crate::v4l2_ioctl::is_busy(&dev, &self.open.events) {
+                return Err(FsError::Busy);
+            }
+            let n = match dev.pop_frame() {
                 Some(f) => {
                     let copy = f.data.len().min(buf.len());
                     buf[..copy].copy_from_slice(&f.data[..copy]);
@@ -534,9 +572,8 @@ impl FileOps for VideoFile {
                 None => 0,
             };
             dev.refresh_readiness();
-            n
-        };
-        Box::pin(async move { Ok(n) })
+            Ok(n)
+        })
     }
 
     /// Video capture devices do not support write.
@@ -571,7 +608,7 @@ impl FileOps for VideoFile {
     /// a V4L2 event is pending for this fd (`DQEVENT`).
     fn poll_readiness(&self) -> u32 {
         let mut mask = self.readiness.mask();
-        if self.events.lock().has_events() {
+        if self.open.events.lock().has_events() {
             mask |= POLL_PRI;
         }
         mask
@@ -592,7 +629,7 @@ impl FileOps for VideoFile {
         arg: u64,
         ctx: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
-        crate::v4l2_ioctl::dispatch(self.dev.clone(), cmd, arg, ctx, self.events.clone())
+        crate::v4l2_ioctl::dispatch(self.dev.clone(), cmd, arg, ctx, self.open.events.clone())
     }
 
     /// Mint a fresh per-open instance so each descriptor gets its own V4L2
@@ -610,14 +647,25 @@ impl FileOps for VideoFile {
     /// reported in `v4l2_buffer.m.offset` by `REQBUFS`/`QUERYBUF`.
     ///
     /// Linux ref: `drivers/media/common/videobuf2/videobuf2-core.c::vb2_mmap`.
-    fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        crate::v4l2_ioctl::mmap_buffer_frames(&self.dev, offset, len)
+    fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
+        let (frames, memory) = crate::v4l2_ioctl::map_buffer(&self.dev, offset, len)?;
+        let mapping = BufferMapping {
+            _memory: memory,
+            _open: self.open.clone(),
+        };
+        Ok(MmapBacking {
+            frames,
+            lifetime: Some(Arc::new(mapping)),
+            memory_type: narf_memory::MemoryType::WriteBack,
+        })
     }
 
-    /// Pin the device (and thus its buffer pool's frames) for the life of any
-    /// mapping, so `REQBUFS(0)` / close cannot recycle still-mapped pages.
-    fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
-        Some(self.dev.clone() as Arc<dyn MmapLifetime>)
+    fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        Ok(self.mmap_backing(offset, len)?.frames)
+    }
+
+    fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        self.mmap_backing(offset, len).ok()?.lifetime
     }
 }
 
@@ -781,6 +829,7 @@ pub mod v4l2_tests {
     use super::*;
     use alloc::vec;
     use core::future::Future;
+    use core::sync::atomic::AtomicBool;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1202,7 +1251,9 @@ pub mod v4l2_tests {
         queue_error_and_disconnect_wake_readers
     );
 
-    fn mmap_frames_blocks_reqbufs() -> TestResult {
+    /// REQBUFS replaces a pool that is still mapped; the mapping keeps the
+    /// memory it has.
+    fn mapped_buffer_outlives_its_pool() -> TestResult {
         let dev = fresh("c");
         let m = Mock::new(true);
         m.put_u32(0, 1);
@@ -1210,23 +1261,210 @@ pub mod v4l2_tests {
         m.put_u32(8, 1);
         ioctl(&dev, &m, ioc(DIR_WR, 8, 20));
         let vf = VideoFile::new(dev.clone());
-        let frames = match vf.mmap_frames(0, 4096) {
-            Ok(f) => f,
-            Err(_) => return TestResult::Fail("mmap_frames(offset 0) should map buffer 0"),
+        let mapped = || {
+            m.put_u32(0, 0);
+            m.put_u32(4, 1);
+            ioctl(&dev, &m, ioc(DIR_WR, 9, 88)) == 0 && m.get_u32(12) & 1 != 0
         };
-        if frames.len() != 1 {
-            return TestResult::Fail("one page mapped → one frame address");
+        let mapping = match vf.mmap_backing(0, 4096) {
+            Ok(mapping) if mapping.frames.len() == 1 => mapping,
+            _ => return TestResult::Fail("mmap of one page at offset 0 should map buffer 0"),
+        };
+        if !mapped() {
+            return TestResult::Fail("QUERYBUF should report a mapped buffer");
         }
-        // REQBUFS while mapped → EBUSY.
+        let memory = Arc::downgrade(dev.lock().buffers[0].own.as_ref().unwrap());
         m.put_u32(0, 2);
         m.put_u32(4, 1);
         m.put_u32(8, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != eno(16) {
-            return TestResult::Fail("REQBUFS while mapped should be EBUSY");
+        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || m.get_u32(0) != 2 {
+            return TestResult::Fail("REQBUFS should replace a mapped pool");
+        }
+        if m.get_u32(12) & (1 << 4) == 0 {
+            return TestResult::Fail("REQBUFS caps should advertise SUPPORTS_ORPHANED_BUFS");
+        }
+        if mapped() {
+            return TestResult::Fail("a new buffer should not be reported mapped");
+        }
+        let reused = dev.lock().buffers.iter().any(|buf| {
+            let mut frames = buf.frames.iter();
+            frames.any(|frame| frame.start_address().raw() == mapping.frames[0])
+        });
+        if reused || memory.upgrade().is_none() {
+            return TestResult::Fail("the pool took the memory of a mapped buffer back");
+        }
+        drop(mapping);
+        if memory.upgrade().is_some() {
+            return TestResult::Fail("the memory of a freed buffer outlived its mapping");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", mmap_frames_blocks_reqbufs);
+    kernel_test_in!("drivers/video/v4l2", mapped_buffer_outlives_its_pool);
+
+    /// Issue one ioctl through an open file.
+    fn file_ioctl(file: &dyn FileOps, m: &Mock, cmd: u32) -> u64 {
+        run(file.ioctl_user(cmd, ARG, m)).expect("no EFAULT in tests")
+    }
+
+    static STOPS: AtomicUsize = AtomicUsize::new(0);
+
+    fn start_hook(
+        _node: usize,
+        _format: crate::v4l2_ioctl::PixFormat,
+    ) -> crate::v4l2_ioctl::StreamHookFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The camera answers [`stop_hook`].
+    static MAY_STOP: AtomicBool = AtomicBool::new(true);
+
+    fn stop_hook(_node: usize) -> crate::v4l2_ioctl::StreamHookFuture {
+        Box::pin(async {
+            while !MAY_STOP.load(Ordering::Acquire) {
+                narf_scheduler::yield_now().await;
+            }
+            STOPS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// Run the executor until the task that `release` leaves is done.
+    fn released(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> bool {
+        let deadline = narf_time::Deadline::after_ms(10_000);
+        while dev.lock().releasing {
+            if deadline.expired() {
+                return false;
+            }
+            let _ = narf_scheduler::poll_one_round();
+        }
+        true
+    }
+
+    /// The buffer queue belongs to the open that asked for the buffers, and
+    /// the last close of that open, mappings included, stops the stream and
+    /// frees them.
+    fn last_close_frees_the_pool() -> TestResult {
+        let queue = [
+            ioc(DIR_WR, 15, 88), // QBUF
+            ioc(DIR_WR, 16, 64), // EXPBUF
+            ioc(DIR_WR, 17, 88), // DQBUF
+            ioc(DIR_W, 18, 4),   // STREAMON
+            ioc(DIR_W, 19, 4),   // STREAMOFF
+        ];
+        let dev = fresh("c");
+        STOPS.store(0, Ordering::Relaxed);
+        let index = dev.lock().index;
+        set_stream_ops(
+            index,
+            crate::v4l2_ioctl::StreamOps {
+                start: start_hook,
+                stop: stop_hook,
+            },
+        );
+        let node = VideoFile::new(dev.clone());
+        let open = || node.open_instance_checked(true).ok().flatten();
+        let (Some(first), Some(second)) = (open(), open()) else {
+            return TestResult::Fail("open");
+        };
+        let m = Mock::new(true);
+        let reqbufs = |file: &dyn FileOps, count: u32| {
+            m.put_u32(0, count);
+            m.put_u32(4, 1);
+            m.put_u32(8, 1);
+            file_ioctl(file, &m, ioc(DIR_WR, 8, 20))
+        };
+        if reqbufs(&*first, 1) != 0 {
+            return TestResult::Fail("REQBUFS");
+        }
+        for cmd in queue {
+            m.put_u32(0, 1);
+            m.put_u32(4, 1);
+            if file_ioctl(&*second, &m, cmd) != eno(16) {
+                return TestResult::Fail("the queue of another open should be EBUSY");
+            }
+        }
+        if reqbufs(&*second, 1) != eno(16) {
+            return TestResult::Fail("REQBUFS on the queue of another open should be EBUSY");
+        }
+        if run(second.read(0, &mut [0u8; 1])) != Err(FsError::Busy) {
+            return TestResult::Fail("read from the queue of another open should be EBUSY");
+        }
+        m.put_u32(0, 0);
+        m.put_u32(4, 1);
+        if file_ioctl(&*second, &m, ioc(DIR_WR, 9, 88)) != 0 {
+            return TestResult::Fail("anybody may query a buffer");
+        }
+        m.put_u32(0, 1);
+        if file_ioctl(&*first, &m, ioc(DIR_W, 18, 4)) != 0 {
+            return TestResult::Fail("STREAMON");
+        }
+        if reqbufs(&*first, 0) != eno(16) {
+            return TestResult::Fail("REQBUFS while streaming should be EBUSY");
+        }
+
+        let Ok(mapping) = first.mmap_backing(0, 4096) else {
+            return TestResult::Fail("mmap");
+        };
+        let page = dev.lock().buffers[0].frames[0];
+        // SAFETY: the page is the buffer's, which the mapping keeps.
+        unsafe { *page.start_address().kernel_mut_ptr::<u8>() = 0xA5 };
+        let memory = Arc::downgrade(dev.lock().buffers[0].own.as_ref().unwrap());
+        drop(second);
+        drop(first);
+        if dev.lock().buffers.len() != 1 || !dev.lock().streaming {
+            return TestResult::Fail("a mapping should keep its open file");
+        }
+        dev.lock().push_frame(vec![1]);
+        let Some(third) = open() else {
+            return TestResult::Fail("open");
+        };
+        // The camera takes its time. The end of the mapping does not wait for
+        // it; the next user does.
+        MAY_STOP.store(false, Ordering::Release);
+        drop(mapping);
+        let stopping = {
+            let g = dev.lock();
+            g.releasing && !g.streaming && g.buffers.is_empty()
+        };
+        let mut byte = [0u8; 1];
+        let waits = third
+            .read(0, &mut byte)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending();
+        MAY_STOP.store(true, Ordering::Release);
+        if !released(&dev) {
+            return TestResult::Fail("the stream was never stopped");
+        }
+        if !stopping || !waits {
+            return TestResult::Fail("the queue should be busy until the camera has stopped");
+        }
+        {
+            let g = dev.lock();
+            if !g.buffers.is_empty() || g.streaming || g.has_frame() || g.owner.is_some() {
+                return TestResult::Fail("the last close should free the queue");
+            }
+        }
+        if memory.upgrade().is_some() || STOPS.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("the last close should free the memory and stop the camera");
+        }
+
+        if reqbufs(&*third, 1) != 0 {
+            return TestResult::Fail("REQBUFS after the last close");
+        }
+        let clean = dev.lock().buffers[0].frames.iter().all(|frame| {
+            // SAFETY: the pool owns the page while the device lock is held.
+            unsafe { *frame.start_address().kernel_ptr::<u8>() == 0 }
+        });
+        if !clean {
+            return TestResult::Fail("a new buffer should be zeroed");
+        }
+        if reqbufs(&*third, 0) != 0 || dev.lock().owner.is_some() {
+            return TestResult::Fail("REQBUFS 0 should give the queue up");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", last_close_frees_the_pool);
 
     fn s_ctrl_clamps_and_queryctrl() -> TestResult {
         let dev = fresh("c");
@@ -2091,7 +2329,7 @@ pub mod v4l2_tests {
     kernel_test_in!("drivers/video/v4l2", selection_reports_full_frame);
 
     /// EXPBUF exports a dma-buf fd that mmaps the same physical frame as the
-    /// capture buffer, and blocks a subsequent REQBUFS reuse (EBUSY).
+    /// capture buffer, and keeps it when REQBUFS frees the pool.
     fn expbuf_exports_dmabuf() -> TestResult {
         let dev = fresh("c");
         let m = Mock::new(true);
@@ -2121,12 +2359,20 @@ pub mod v4l2_tests {
             Ok(frames) if frames.first() == Some(&want) => {}
             _ => return TestResult::Fail("dma-buf should alias the buffer's frame"),
         }
-        // REQBUFS reuse is now blocked (frames still referenced).
-        m.put_u32(0, 2);
+        let memory = Arc::downgrade(dev.lock().buffers[0].own.as_ref().unwrap());
+        m.put_u32(0, 0);
         m.put_u32(4, 1);
         m.put_u32(8, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != eno(16) {
-            return TestResult::Fail("REQBUFS after EXPBUF should be EBUSY");
+        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || !dev.lock().buffers.is_empty() {
+            return TestResult::Fail("REQBUFS 0 after EXPBUF should free the pool");
+        }
+        if memory.upgrade().is_none() {
+            return TestResult::Fail("the dma-buf should keep its memory");
+        }
+        drop(dmabuf);
+        m.installed.lock().clear();
+        if memory.upgrade().is_some() {
+            return TestResult::Fail("the memory should go with the dma-buf");
         }
         TestResult::Pass
     }
@@ -2223,7 +2469,7 @@ pub mod v4l2_tests {
         if got.map(|f| f.start_address().raw()) != Some(want) {
             return TestResult::Fail("DMABUF QBUF should import the exporter's frame");
         }
-        if importer.lock().buffers[0].owns_frames {
+        if importer.lock().buffers[0].own.is_some() {
             return TestResult::Fail("imported frames must not be owned");
         }
         TestResult::Pass
@@ -2255,6 +2501,97 @@ pub mod v4l2_tests {
             Ok(vec![self.0.start_address().raw(); len / 4096])
         }
     }
+
+    /// A dma-buf of `bytes` bytes that only its exporter can write.
+    struct DeviceDmaBuf {
+        bytes: u64,
+        written: Arc<IrqSafeSpinLock<Vec<u8>>>,
+    }
+
+    struct DeviceMap(Arc<IrqSafeSpinLock<Vec<u8>>>);
+
+    impl narf_filesystem::dma_buf::DmaBufVmap for DeviceMap {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+            if offset != 0 {
+                return Err(FsError::InvalidData);
+            }
+            *self.0.lock() = data.to_vec();
+            Ok(())
+        }
+    }
+
+    impl FileOps for DeviceDmaBuf {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: self.bytes,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::Special,
+                    perms: 0o600,
+                },
+                mtime_cycles: 0,
+            }
+        }
+        fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
+            narf_filesystem::dma_buf::dma_buf_inode().attrs()
+        }
+        fn mmap_frames(&self, _offset: u64, _len: usize) -> Result<Vec<u64>, FsError> {
+            Err(FsError::Unsupported)
+        }
+        fn dma_buf_vmap<'a>(
+            &'a self,
+        ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
+            Some(Box::pin(async {
+                let map = DeviceMap(self.written.clone());
+                Ok(Arc::new(map) as Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>)
+            }))
+        }
+    }
+
+    /// A frame reaches a dma-buf in device memory through its exporter.
+    fn dmabuf_in_device_memory_is_written_by_its_exporter() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let written = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let file = |bytes| DeviceDmaBuf {
+            bytes,
+            written: written.clone(),
+        };
+        let needed = (640u64 * 480 * 2).div_ceil(4096) * 4096;
+        m.installed.lock().push(Arc::new(file(needed - 1)));
+        m.installed.lock().push(Arc::new(file(needed)));
+        if queue_dmabuf(&dev, &m, 0) != eno(22) {
+            return TestResult::Fail("QBUF of a dma-buf that is too short should be EINVAL");
+        }
+        if queue_dmabuf(&dev, &m, 1) != 0 {
+            return TestResult::Fail("QBUF of a dma-buf in device memory should succeed");
+        }
+        m.put_u32(0, 1);
+        ioctl(&dev, &m, ioc(DIR_W, 18, 4)); // STREAMON
+        dev.lock().deliver_frame(vec![0x5A; 100]);
+        if *written.lock() != [0x5A; 100] {
+            return TestResult::Fail("the frame did not reach the exporter");
+        }
+        for off in 0..22 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(4, 1);
+        m.put_u32(60, 4);
+        if ioctl(&dev, &m, ioc(DIR_WR, 17, 88)) != 0 || m.get_u32(8) != 100 {
+            return TestResult::Fail("DQBUF of the written buffer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/video/v4l2",
+        dmabuf_in_device_memory_is_written_by_its_exporter
+    );
 
     /// Give `dev` one DMABUF buffer and queue descriptor `fd` on it.
     fn queue_dmabuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, fd: i32) -> u64 {

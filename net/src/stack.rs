@@ -330,6 +330,18 @@ impl AdminHandle {
         Ok(())
     }
 
+    /// Set the primary IPv4 binding and its connected route under RTNL.
+    pub fn set_primary_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
+        let _rtnl = crate::rtnl::rtnl_lock();
+        self.check_live()?;
+        if prefix_len > 32 {
+            return Err(AdminError::InvalidPrefix);
+        }
+        let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
+        crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
+        Ok(())
+    }
+
     pub fn del_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
         self.check_live()?;
         if prefix_len > 32 {

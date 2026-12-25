@@ -659,6 +659,34 @@ fn interrupt_injected_when_the_window_opens() {
     assert!(vcpu.pending.is_empty());
 }
 
+/// The host asks for the CPU right before the entry: the guest is
+/// not entered, the run ends as after a host interrupt, and what
+/// was queued for the guest goes in at the next one.
+#[test]
+fn no_entry_while_the_host_wants_the_cpu() {
+    let reg = registry();
+    let mut b = backend(&NO_PHYS_ACCESS);
+    let mut vmcs = SoftVmcs::new();
+    let mut vcpu = vcpu_with(&flat32());
+    vcpu.regs.words[17] = 0x202;
+    vcpu.pending.push(PendingIrq::Vector(0x30));
+    let mut entries = 0;
+    for (wanted, exit) in [(true, Exit::Intr), (true, Exit::Intr), (false, Exit::Hlt)] {
+        vcpu.host_wants_cpu = if wanted { || true } else { || false };
+        let ended = b
+            .run_fixture(&mut vmcs, &mut vcpu, &reg, &mut |guest, vmcs| {
+                entries += 1;
+                assert_eq!(guest.pending_event().map(|e| e.vector()), Some(0x30));
+                vmcs.write(field::VM_EXIT_REASON, u64::from(HLT));
+                vmcs.write(field::VM_EXIT_INSTRUCTION_LENGTH, 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ended, exit);
+        assert_eq!(entries, usize::from(!wanted));
+    }
+}
+
 /// The vector of `KVM_INTERRUPT` goes in before an NMI, and any
 /// other after it.
 #[test]

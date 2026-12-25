@@ -52,6 +52,9 @@ macro_rules! pmu_write {
 }
 
 pmu_read!(read_id_aa64dfr0_el1, "id_aa64dfr0_el1");
+// PMMIR_EL1, from PMUv3p4 on.
+pmu_read!(read_pmmir_el1, "S3_0_C9_C14_6");
+pmu_read!(read_pmuserenr_el0, "pmuserenr_el0");
 pmu_read!(read_pmcr_el0, "pmcr_el0");
 pmu_read!(read_pmccntr_el0, "pmccntr_el0");
 pmu_read!(read_pmccfiltr_el0, "pmccfiltr_el0");
@@ -73,6 +76,8 @@ pmu_write!(write_pmcntenclr_el0, "pmcntenclr_el0");
 pmu_write!(write_pmintenset_el1, "pmintenset_el1");
 pmu_write!(write_pmintenclr_el1, "pmintenclr_el1");
 pmu_write!(write_pmovsclr_el0, "pmovsclr_el0");
+pmu_write!(write_pmovsset_el0, "pmovsset_el0");
+pmu_write!(write_pmuserenr_el0, "pmuserenr_el0");
 
 /// Write `VBAR_EL1` — the EL1 exception vector table base address.
 /// Takes effect immediately; subsequent exceptions dispatch through
@@ -478,27 +483,6 @@ pub unsafe fn write_ttbr1_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Invalidate entire TLB for EL1.
-///
-/// # Safety
-/// Issues a privileged `TLBI VMALLE1`; the caller must execute at EL1.
-/// Stale translations may be used until this completes, so callers must
-/// sequence it correctly with page-table edits.
-#[inline]
-pub unsafe fn tlb_flush_all() {
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TLBI VMALLE1 is legal at EL1.
-    unsafe {
-        asm!(
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            options(nostack, preserves_flags)
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Invalidate TLB by virtual address for EL1.
 ///
 /// # Safety
@@ -538,6 +522,27 @@ pub unsafe fn isb() {
 //
 // `TLBI ASIDE1IS` operand layout: bits[63:48] = ASID, rest reserved.
 // `TLBI VAE1IS` operand layout: bits[63:48] = ASID, bits[43:0] = VA[55:12].
+
+/// Invalidate every EL1&0 TLB entry of every ASID across all CPUs in the
+/// inner-shareable domain (Linux `flush_tlb_all`).
+///
+/// # Safety
+/// EL1. Callers must sequence it after the page-table edits it covers.
+#[inline]
+pub unsafe fn tlbi_all_inner_shareable() {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: TLBI VMALLE1IS is legal at EL1.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Invalidate every TLB entry tagged with `asid` across all CPUs in
 /// the inner-shareable domain.

@@ -88,22 +88,62 @@ pub fn klog::syslog_clear();
 pub fn klog::text_since(seq: u64) -> Vec<u8>; pub fn klog::snapshot() -> Vec<u8>;
 pub struct klog::Export { pub text: Vec<u8>, pub next_seq: u64, pub lost: u64 }
 pub fn klog::export_since(seq: u64, max_bytes: usize, wait: bool) -> Option<Export>;
-// Linux panic_notifier_list: run by panic_sink before the persist hook, and
-// by the fatal CPU exception handlers, once the report is out.
-pub type PanicNotifier = fn();
+// The panic path (§3.2). A fatal CPU exception's handler calls
+// begin_fatal_report, prints, and ends in fatal_exception.
+pub fn begin_fatal_report();
+pub fn fatal_exception(message: fmt::Arguments, exit_code: u32) -> !;
+pub fn panicking() -> bool;                       // some CPU panics
+pub fn panicking_here() -> bool;                  // this one does
+pub fn may_not_wait() -> bool;                    // this CPU is dying: only try locks
+pub type PanicStopHook = fn() -> (CpuMask, CpuMask); // (targeted, stopped)
+pub fn set_panic_stop_hook(hook: PanicStopHook);
+pub type PanicNotifier = fn();                    // Linux panic_notifier_list
 pub fn register_panic_notifier(notifier: PanicNotifier) -> bool;
-pub fn run_panic_notifiers();
-// Persistent-log sink: run last by panic_sink (Some(report)) and by
-// narf_power::system::{reboot, power_off} (None).
-pub type PersistHook = fn(Option<&[u8]>);
+// Persistent-log sink that drives a disk by itself: the last saver of a panic,
+// and run by narf_power::system::{reboot, power_off}.
+pub enum PersistFlush<'a> { Panic(&'a str), Transition }
+pub type PersistHook = fn(PersistFlush<'_>);
 pub fn set_persist_hook(hook: PersistHook);
-pub fn run_persist_hook(msg: Option<&[u8]>);
+pub fn run_persist_hook(why: PersistFlush<'_>);
+// panic=, oops=panic, panic_print=, panic_sys_info=, panic_console_replay and
+// their sysctls
+pub struct PanicParams { pub timeout: Option<i32>, pub on_oops: Option<i32>,
+    pub print: Option<u64>, pub print_deprecated: bool,
+    pub console_replay: Option<bool>, pub sys_info: Option<u64> }
+pub fn PanicParams::parse<'a>(words: impl Iterator<Item = &'a str>) -> PanicParams;
+pub fn panic_setup<'a>(words: impl Iterator<Item = &'a str>);
+pub fn panic_timeout() -> i32; pub fn set_panic_timeout(seconds: i32);
+pub fn panic_on_oops() -> i32; pub fn set_panic_on_oops(on: i32);
+pub fn panic_print() -> u64; pub fn set_panic_print(mask: u64);
+pub fn note_panic_print_deprecated();
+pub fn panic_console_replay() -> bool; pub fn set_panic_console_replay(on: bool);
+pub fn default_sys_info() -> u64; pub fn set_default_sys_info(mask: u64);
+pub fn parse_sys_info(names: &str) -> u64;        // sys_info_parse_param
+pub struct SysInfoNames(pub u64);                 // Display: "tasks,mem"
+pub enum PanicRestart { Never, Now, After(u32) }
+pub fn panic_restart(timeout: i32) -> PanicRestart;
+pub type PanicRestartHook = fn(delay_secs: u32);
+pub fn set_panic_restart_hook(hook: PanicRestartHook); // owned by narf-power
+// `console::kmsg_dump`, Linux include/linux/kmsg_dump.h
+pub enum kmsg_dump::KmsgDumpReason { Panic = 1, Oops, Emergency, Shutdown }
+pub struct kmsg_dump::KmsgDumper {
+    pub dump: fn(KmsgDumpReason), pub max_reason: Option<KmsgDumpReason> }
+pub fn kmsg_dump::kmsg_dump_register(dumper: &'static KmsgDumper) -> bool;
+pub fn kmsg_dump::kmsg_dump_unregister(dumper: &'static KmsgDumper) -> bool;
+pub fn kmsg_dump::kmsg_dump(reason: KmsgDumpReason);
+pub fn kmsg_dump::always_kmsg_dump() -> bool;     // printk.always_kmsg_dump
+pub fn kmsg_dump::set_always_kmsg_dump(always: bool);
+pub struct klog::KmsgDumpIter { pub cur_seq: u64, pub next_seq: u64 }
+pub fn klog::kmsg_dump_rewind() -> KmsgDumpIter;
+pub fn klog::kmsg_dump_get_buffer(iter: &mut KmsgDumpIter, buf: &mut [u8]) -> Option<usize>;
 pub fn klog::set_clock(f: fn() -> u64);           // record timestamps (ns)
 pub fn klog::memparse(s: &str) -> u64;
 pub fn klog::log_buf_len_value(arg: &str, current: usize) -> Option<usize>;
 pub fn klog::log_buf_len_setup(arg: &str);        // `log_buf_len=`
 pub fn klog::setup_log_buf();                     // once the heap is live
 pub fn klog::set_console_loglevel(level: u32);
+pub fn klog::console_no_auto_verbose() -> bool;   // printk.console_no_auto_verbose
+pub fn klog::set_console_no_auto_verbose(on: bool);
 // Framebuffer console text grid (cols, rows) → the console tty's winsize.
 pub fn set_text_grid(cols: u32, rows: u32);          // 0 clears
 pub fn text_grid() -> Option<(u16, u16)>;
@@ -122,6 +162,17 @@ pub type VtPrepareHook = fn(u32);
 pub type VtWriteHook = fn(u32, &[u8]);
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook);
 pub fn prepare_vt(vt: u32);
+pub struct VtText { cols, rows, cursor, chars }
+pub struct VtTextOps { size, read, write, set_cursor, free }  // framebuffer console's
+pub fn set_vt_text_ops(ops: &'static VtTextOps);
+pub fn vt_text(vt: u32) -> Option<VtText>;        // /dev/vcs*
+pub fn vt_text_size() -> Option<(u32, u32)>;      // columns, rows
+pub fn vt_text_generation(vt: u32) -> u32;        // changes; 0: the foreground VT
+pub static VT_TEXT_WAIT: WaitQueue;               // pollers of /dev/vcs*
+pub fn flush_vt_text_wakeups();                   // from an executor pump
+pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]);
+pub fn set_vt_cursor(vt: u32, col: u32, row: u32);
+pub fn free_vt(vt: u32);                          // VT_DISALLOCATE
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
@@ -130,7 +181,7 @@ Legacy unlevelled `Writer` calls have `DEFAULT_MESSAGE_LOGLEVEL` priority.
 The `quiet` boot token selects that threshold, suppressing routine boot and
 runtime chatter; `debug` selects level 10, and `loglevel=N` selects an explicit
 1..15 threshold in command-line order. Panic and fatal-trap sinks bypass this
-filter and remain visible. The panic sink bypasses the store. `trap_sink`
+filter and remain visible, and both are in the store (§3.2). `trap_sink`
 and `TrapWriter` also record their text, so `dmesg`, `/dev/kmsg` and
 persistent-log exports can retain CPU samples, watchdog reports and fatal
 diagnostics without a serial connection. Trap text never waits for a store
@@ -149,8 +200,10 @@ own write), when the system is panicking (`panic_sink` marks it before
 stopping the other CPUs, which may hold it), or when the holder finished no
 chunk for 20 ms; after such an expiry later trap text only tries the lock
 until a writer takes it again, so a stuck holder costs one wait. The panic
-report itself is written directly, never waiting. The framebuffer hook is
-not used for trap text. This path never allocates, and keeps the ordinary record/continuation
+report itself is written directly, never waiting. The framebuffer hook gets
+trap text only between `begin_fatal_report` and the end, each message after the
+UART had it. This path never
+allocates, and keeps the ordinary record/continuation
 format; trap-context text has its own continuation caller id per CPU (Linux
 `printk_caller_id`), so it never extends a task's half-written line.
 
@@ -184,23 +237,7 @@ rings once the heap is live and migrates every record with its sequence number.
 records from `seq` as `"[%5lu.%06lu] <text>\n"`, chunked by `max_bytes`
 (always at least one record), and returns the next cursor and the number of
 records already evicted. `wait == false` only tries the store lock, for the
-panic path. The persist hook runs after the UART and framebuffer sinks, so a
-stalled flush can never hide the panic report; the slot is taken before the
-call so a panic inside the hook cannot recurse into it.
-
-`register_panic_notifier` is for devices that tell a hypervisor the guest
-died (pvpanic). A notifier runs on the dying CPU after the report reached the
-UART and the framebuffer; the hypervisor may stop the machine there, so the
-persist hook, which can stall, comes after it, as `kmsg_dump` does in Linux's
-`panic()`. Each notifier is taken out of its slot before it runs, takes no
-lock it would have to wait for, and allocates nothing. The table holds 8.
-
-`set_panic_stop_hook(fn() -> (u64, u64))` installs the panic-time
-`smp_send_stop` (x86_64: `narf_interrupts::x86_64::panic_stop`, installed with
-the BSP's LAPIC). `panic_sink` runs it first, before any output: every other
-online CPU is NMI'd into a permanent halt (bounded 1 s wait), so no CPU keeps
-issuing filesystem or disk I/O after a panic. CPUs that do not acknowledge
-are reported on the UART.
+panic path.
 
 `set_text_grid` is how the console tty learns the framebuffer console's size,
 Linux's `vc_cols`/`vc_rows` reaching `tty_do_resize` through `vc_do_resize`.
@@ -271,9 +308,87 @@ If step 3 is not performed, the first post-MMU `write_str` or
 `panic_sink` faults on the unmapped physical address, and the kernel
 goes silent at the worst possible moment.
 
+### 3.2 The panic path
+
+A Rust panic (`panic_sink`) and a fatal CPU exception (`fatal_exception`) end
+the same way, in the order of Linux's `vpanic`. The first CPU to come in owns
+the panic (`narf_lib::panic_cpu`, `lib/` §3.16). Another CPU that panics
+meanwhile halts (`panic_smp_self_stop`). The owner masks its interrupts, raises
+the console's loglevel to 15 (`console_verbose`, unless it is 0 or
+`printk.console_no_auto_verbose` is set; a fatal exception does so before its
+own report), stops the other CPUs through the stop hook (bounded at 1 s; x86_64
+by NMI, aarch64 by SGI), writes the report into a static buffer of 4 KiB, and
+takes these steps:
+
+1. the report to the UART;
+2. the report to the framebuffer;
+3. after an exception, `kmsg_dump(Oops)` (`oops_exit`);
+4. the report into the log store, at level 0;
+5. the panic notifiers, for devices that tell a hypervisor (pvpanic), each
+   once: the hypervisor may stop the machine here;
+6. what `panic_print` asks for (`sys_info`);
+7. `kmsg_dump(Panic)`;
+8. with `panic_console_replay`, the whole log once more on the UART and the
+   framebuffer;
+9. the persist hook, which drives a disk by polling and may stall;
+10. after an exception, the hypervisor's exit device with the handler's code;
+11. the restart that `panic=` asks for;
+12. `---[ end Kernel panic - not syncing: <message> ]---`, and a halt.
+
+Each step is counted before it runs. A fault or a panic inside a step comes
+back in on the same CPU, prints one line that names the step, and goes on with
+the next step. So a broken saver costs its own output and no other. A step that
+spins on a lock of a stopped CPU is given up in the same way.
+
+`panic_print` (`panic_print=`, `kernel.panic_print`, or by name
+`panic_sys_info=`, `kernel.panic_sys_info`) has Linux's bits. When it is 0,
+`kernel.kernel_sys_info` counts. `mem` prints the free memory of each node, and
+bit 5 is `panic_console_replay`. LINUX-GAP: the other bits are kept and shown,
+and the panic says that it has no report for them. The lists of tasks, timers
+and locks take locks that a stopped CPU may hold, and there is no backtrace of
+all CPUs outside the stall watchdog.
+
+After `kernel.panic` (`panic=N`) seconds the machine restarts: N < 0 is at
+once, 0 is never and the default. `Rebooting in N seconds..` is printed first.
+The restart itself is `narf_power::reboot`'s. `kernel.panic_on_oops` and
+`oops=panic` are kept and shown and change nothing.
+
+LINUX-GAP: a fatal exception in the kernel is always a panic. Linux ends the
+task and goes on unless `panic_on_oops` is set. NARF cannot undo what the
+stopped code did, and it may hold any lock. So there is no `pause_on_oops`,
+which keeps a second oops from scrolling the first one off the screen.
+
+LINUX-GAP: NARF has no `WARN()` and no taint flags, so there is no
+`panic_on_warn`, `kernel.warn_limit` or `panic_on_taint`. There is no crash
+kernel, so `panic_force_cpu` and `crash_kexec_post_notifiers` do not exist.
+
+LINUX-GAP: after the last line Linux enables interrupts, and a restart by SysRq
+still works. Here the CPU halts with interrupts masked. NARF's SysRq has the
+task list only, and a task runs it.
+
+The log store has a lock, where Linux's ring is lockless. The panicking CPU
+only tries it. When it is taken and every other CPU has stopped, the holder
+can never run again, and the panicking CPU uses the store without the lock. It
+does not while the store's rings are being replaced (`setup_log_buf`). When a
+CPU did not stop and holds the lock, the store is left alone, and the persist
+hook gets the report itself (`PersistFlush::Panic(report)`, otherwise empty).
+
+`kmsg_dump` calls every registered dumper whose `max_reason` covers the reason.
+The default is up to `Oops`, or everything with `printk.always_kmsg_dump`. A
+dumper reads the log with `kmsg_dump_rewind` and `kmsg_dump_get_buffer`, which
+fills a buffer with whole records, the newest block first. Besides the panic
+path, `narf_power` dumps `Shutdown` after the devices are shut down, and
+`Emergency` before a restart without a shutdown.
+
 ## 4. Invariants & safety properties
 
-- `panic_sink` is signal-safe: no allocation, no locks held across call sites.
+- The panic path (`panic_sink`, `fatal_exception`) allocates nothing, waits for
+  no lock, and never returns. The persist hook alone goes through code that
+  allocates and locks. It runs after every other saver, allocates from memory
+  that its installer set aside (`memory/` panic reserve), and is given up when a
+  lock stays held. No lock is held from one step to the next.
+- Only the CPU that owns the panic, and only once every other online CPU has
+  stopped, uses the log store without its lock.
 - Physical console output is serialised per `write_str` call (coarse lock).
   A log record never mixes CPUs: a fragment from another CPU commits the
   pending line and starts its own record (Linux `caller_id`), and the

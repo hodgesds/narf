@@ -188,6 +188,34 @@ async fn suspend_async_entry(
     .await
 }
 
+/// The kernel threads a system sleep stops before the tasks are frozen and
+/// starts again after they are thawed: Linux's PM notifiers on
+/// `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` / `PM_RESTORE_PREPARE` and,
+/// when this drops, on the matching `PM_POST_*`. The one subscriber is the hwrng
+/// feeder (`hwrng_pm_notifier`, drivers/char/hw_random/core.c).
+pub(crate) struct SleepNotifiers;
+
+impl SleepNotifiers {
+    pub(crate) async fn prepare() -> Self {
+        // Before the first await: a caller dropped in it gets the undo.
+        let notified = Self;
+        narf_crypto::hwrng::pm_suspend_prepare().await;
+        notified
+    }
+
+    /// [`Self::prepare`] for `software_resume`, an initcall.
+    pub(crate) fn prepare_sync() -> Self {
+        narf_crypto::hwrng::pm_suspend_prepare_sync();
+        Self
+    }
+}
+
+impl Drop for SleepNotifiers {
+    fn drop(&mut self) {
+        narf_crypto::hwrng::pm_post_suspend();
+    }
+}
+
 /// `suspend_prepare` to `suspend_finish` around `enter`, the part that takes the
 /// devices and the platform down: freeze the tasks, prepare the firmware that
 /// needs interrupts, and undo both. The caller has claimed the transition, and
@@ -200,6 +228,9 @@ pub(crate) async fn suspend_frozen(
     enter: impl FnOnce() -> Result<(), SuspendError>,
 ) -> Result<(), SuspendError> {
     use crate::suspend_stats::{self, SuspendStep};
+    // `pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND)`;
+    // the end follows the thaw on every way out, as in `suspend_finish`.
+    let _notified = SleepNotifiers::prepare().await;
     // A failed freeze has thawed what it froze.
     if crate::freezer::freeze_processes().await.is_err() {
         suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
@@ -795,11 +826,32 @@ pub(crate) fn install_real_mode_wake_stub(
     Ok(())
 }
 
+/// The IOAPIC entries [`enter_s3_prepared`] saved (`ioapic_suspend`).
+#[cfg(target_arch = "x86_64")]
+static S3_IOAPIC: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_acpi::ioapic::SavedEntry>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// `ioapic_resume`: the sleep lost the redirection tables; write back what
+/// [`enter_s3_prepared`] saved. Runs in the wake continuation, on the only
+/// CPU, with interrupts off.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn restore_ioapic() {
+    let saved = core::mem::take(&mut *S3_IOAPIC.lock());
+    // SAFETY: the IOAPICs this kernel saved, interrupts off.
+    unsafe { narf_acpi::ioapic::restore_all(&saved) };
+}
+
 /// Called only after the outer orchestrator successfully quiesced all drivers.
 #[cfg(target_arch = "x86_64")]
 fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     let slp = s3_slp_typ().ok_or(SuspendError::NotImplemented)?;
+    // `ioapic_suspend`, before the vectors below are masked: 8 IOAPICs of up
+    // to 256 pins.
+    let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
+    // SAFETY: the IOAPICs this kernel mapped are live.
+    unsafe { narf_acpi::ioapic::save_all(&mut ioapic) };
+    *S3_IOAPIC.lock() = ioapic;
     // Snapshot CPU state.
     // SAFETY: caller is on the boot CPU with interrupts gated as
     // part of the suspend phase machinery.

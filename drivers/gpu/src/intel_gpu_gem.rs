@@ -1357,6 +1357,11 @@ impl GemObject {
         if !snapshot.is_current() || snapshot.has_fences(dma_resv_usage_rw(true)) {
             return Err(FsError::WouldBlock);
         }
+        self.store(offset, bytes)
+    }
+
+    /// Store `bytes`, which lie inside the object, where the object lies now.
+    fn store(&self, offset: u64, bytes: &[u8]) -> Result<(), FsError> {
         let _guard = self.cpu.lock();
         let pool = self.vram_pool();
         let _bar = match &pool {
@@ -1379,27 +1384,32 @@ impl GemObject {
             .wc
             .as_ref()
             .map_or(backing.frames.as_slice(), |wc| wc.frames());
-        for (i, byte) in bytes.iter().enumerate() {
-            let at = offset + i as u64;
-            if let Some(base) = vram_virt {
-                // SAFETY: range checked; the allocation's WC alias is live.
-                unsafe { core::ptr::write_volatile((base + at) as *mut u8, *byte) };
-                continue;
-            }
-            if self.is_userptr() {
-                let pin = &self.pins[(at / PAGE) as usize];
-                let base = pin.phys().kernel_mut_ptr::<u8>();
-                // SAFETY: userptr pages remain pinned and mapped into kernel direct map; volatile write tolerates concurrent mappings.
-                unsafe { core::ptr::write_volatile(base.add((at % PAGE) as usize), *byte) };
-                continue;
-            }
-            let base = frames
-                .get((at / PAGE) as usize)
-                .ok_or(FsError::BadAddress)?
-                .start_address()
-                .kernel_mut_ptr::<u8>();
-            // SAFETY: same owned, range-checked pages as read().
-            unsafe { core::ptr::write_volatile(base.add((at % PAGE) as usize), *byte) };
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = offset + done as u64;
+            let left = bytes.len() - done;
+            // Where `at` lies, and how many bytes from there lie together.
+            let (to, run) = if let Some(base) = vram_virt {
+                ((base + at) as *mut u8, left)
+            } else {
+                let page = (at / PAGE) as usize;
+                let phys = if self.is_userptr() {
+                    self.pins[page].phys()
+                } else {
+                    frames.get(page).ok_or(FsError::BadAddress)?.start_address()
+                };
+                let within = (at % PAGE) as usize;
+                // SAFETY: `within` is less than the page's size.
+                let to = unsafe { phys.kernel_mut_ptr::<u8>().add(within) };
+                (to, left.min(PAGE as usize - within))
+            };
+            // SAFETY: the range was checked. The allocation's WC alias is live,
+            // userptr pages remain pinned, and the frames are the object's
+            // own; all are mapped by the kernel. `run` ends in the same page,
+            // or allocation. The raw copy forms no reference to memory that
+            // others may have mapped.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), to, run) };
+            done += run;
         }
         if self.is_wc() || backing.vram.is_some() {
             // Write-combining stores are weakly ordered: drain them before a
@@ -2108,12 +2118,14 @@ impl GemState {
 
     /// `i915_gem_userptr_ioctl`: allocate a GEM buffer object over user-provided
     /// memory addresses. The range must be page-aligned and within user virtual
-    /// address limits.
+    /// address limits. READ_ONLY is ENODEV without `has_read_only`: the GPU
+    /// could not be kept from writing the pages. UNSYNCHRONIZED always is.
     pub fn userptr(
         &self,
         user_ptr: u64,
         user_size: u64,
         flags: u32,
+        has_read_only: bool,
         user: &dyn IoctlContext,
     ) -> Result<u32, FsError> {
         use crate::intel_gpu_uapi as abi;
@@ -2131,25 +2143,29 @@ impl GemState {
         if !userptr_range_ok(user_ptr, user_size) {
             return Err(FsError::BadAddress);
         }
+        // A mapping that the kernel does not follow is not offered.
+        if flags & abi::I915_USERPTR_UNSYNCHRONIZED != 0 {
+            return Err(FsError::NoDevice);
+        }
+        let read_only = flags & abi::I915_USERPTR_READ_ONLY != 0;
+        if read_only && !has_read_only {
+            return Err(FsError::NoDevice);
+        }
         let handles = self.handles.lock();
         if !self.capacity(&handles, user_size) {
             return Err(FsError::OutOfMemory);
         }
         drop(handles);
 
-        let read_only = flags & abi::I915_USERPTR_READ_ONLY != 0;
         let pages = user_size / PAGE;
 
-        let notifier = if flags & abi::I915_USERPTR_UNSYNCHRONIZED == 0 {
-            user.mmu_interval_notifier(
+        let notifier = user
+            .mmu_interval_notifier(
                 user_ptr,
                 user_size,
                 Arc::new(crate::intel_gpu_xe_vm::UserptrNotifier),
             )
-            .ok()
-        } else {
-            None
-        };
+            .ok();
 
         // Pinning a page that a fork still shares copies it, and that moves
         // the notifier's sequence itself. The next round finds the copy.

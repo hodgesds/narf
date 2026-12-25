@@ -99,6 +99,10 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted only on
+/// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
+pub fn irq_safe_locks_held() -> Option<u32>;
+
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
 pub struct RwLock<T>(…);                   // async; prefer RCU where applicable
 pub struct SeqLock<T: Copy>(…);            // T: Copy is load-bearing — see §4
@@ -264,6 +268,17 @@ Linux's `kzalloc` for a type: the value is zeroed where it will live.
 that copy is elided changes with inlining, so a type of several KiB whose
 initial value is all zeroes comes from `zeroed_box`. Panics on a zero-sized
 type.
+
+### 3.6.3 Literals of a zstd frame (`zstd`)
+
+```rust
+pub fn literals_fit(frame: &[u8], window: u64) -> bool;
+```
+
+Whether every compressed block of the frame keeps its literals to the smaller
+of `window` and 128 KiB (RFC 8878 `Block_Maximum_Size`,
+`ZSTD_decodeLiteralsBlock`). Btrfs and UBIFS ask before they decode, as the
+decoder does not look at the literals.
 
 ### 3.7 Durable readiness
 
@@ -667,6 +682,60 @@ mix of words from two writers' updates, as with Linux's cpumask bitops.
 Scans over per-CPU state stop at `cpu_id_bound()`, not `MAX_CPUS`.
 Per-CPU state that is large per CPU is allocated at boot or on first use
 for `cpu_id_bound()` CPUs rather than declared as a `[T; MAX_CPUS]` static.
+
+### 3.16 The panicking CPU (`panic_cpu`)
+
+Linux's `panic_cpu` (`kernel/panic.c`). `console/` runs the panic path; the
+crates below it ask here.
+
+```rust
+pub fn try_start() -> bool;        // panic_try_start
+pub fn in_progress() -> bool;      // panic_in_progress
+pub fn on_this_cpu() -> bool;      // panic_on_this_cpu
+pub fn on_other_cpu() -> bool;     // panic_on_other_cpu
+pub fn begin_stop();               // masked lock spins on other CPUs stop
+pub fn self_stop() -> !;           // panic_smp_self_stop
+pub fn self_stopped() -> CpuMask;
+pub fn set_lost_lock_hook(hook: fn());
+```
+
+- After `begin_stop`, a CPU that spins on an `IrqSafeSpinLock` or an
+  `IrqSafeTicketSpinLock`, or in another wait that runs the lock spin hook,
+  parks there. With interrupts masked it cannot take the interrupt that stops
+  the others. The check is one load in every 256 spins.
+- A lock the panicking CPU finds held for 2^22 spins belongs to a stopped CPU
+  or to the code that the panic interrupted. Then the lost-lock hook runs, and
+  `console/` gives up the step that wants the lock. Linux has no such bound:
+  its panic path deadlocks there.
+
+### 3.17 Perf sampling limits (`perf_limits`)
+
+```rust
+pub const HZ: u64;                        // the timer's, 1000
+pub const TICK_NSEC: u64;
+pub static LIMITS: Limits;
+impl Limits {
+    pub fn max_sample_rate(&self) -> i32;          // boots 100_000
+    pub fn cpu_time_max_percent(&self) -> i32;     // boots 25
+    pub fn max_samples_per_tick(&self) -> u64;
+    pub fn set_max_sample_rate(&self, rate: i32) -> Result<(), InvalidLimit>;
+    pub fn set_cpu_time_max_percent(&self, percent: i32) -> Result<bool, InvalidLimit>;
+    pub fn take_report(&self) -> Option<TookTooLong>;
+}
+pub fn sample_event_took(cpu: usize, sample_len_ns: u64) -> bool; // NMI-safe
+```
+
+What `kernel/events/core.c` keeps behind `kernel.perf_event_max_sample_rate`
+and `kernel.perf_cpu_time_max_percent` (`filesystem/` serves the files,
+`userspace/` samples). `max_samples_per_tick` is the rate over `HZ`, rounded up.
+`sample_event_took` keeps a decaying average of the last 128 overflow interrupts
+of each CPU. When it is over `10^9 / rate * percent / 100` ns, that allowed
+length becomes the average and a quarter, and the rate what fits the CPU share
+with it, at least one sample a tick; `take_report` has it printed later. The
+percentages 0 and 100 switch this off, and the rate then takes no write. One
+write of either value is served at a time, and an average that was over an
+allowed length which a write has replaced meanwhile changes nothing. What the
+interrupt uses is atomic.
 
 ## 4. Invariants & safety properties
 

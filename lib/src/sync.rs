@@ -17,6 +17,8 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 // ──────────────────────────────────────────────────────────────────
@@ -109,6 +111,8 @@ fn run_lock_spin_hook() {
     // because the protocol is arch-neutral and must be drained on aarch64
     // too, which installs no hook. One relaxed load when nothing is pending.
     crate::smp::service_pending_barriers();
+    // Nor can it take the interrupt that stops it when another CPU panics.
+    crate::panic_cpu::poll_stop();
     let h = LOCK_SPIN_HOOK.load(Ordering::Acquire);
     if h != 0 {
         // SAFETY: only `set_lock_spin_hook` ever writes this cell, always with
@@ -356,6 +360,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
                         marked = true;
                     }
                     run_lock_spin_hook();
+                    crate::panic_cpu::check_lost_lock(spins);
                 }
             }
         }
@@ -375,6 +380,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         IrqSafeSpinLockGuard {
             lock: &self.inner,
             saved,
+            held: HeldLock::take(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -404,6 +410,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             Some(IrqSafeSpinLockGuard {
                 lock: &self.inner,
                 saved,
+                held: HeldLock::take(),
                 _not_send: core::marker::PhantomData,
             })
         } else {
@@ -431,6 +438,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
 pub struct IrqSafeSpinLockGuard<'a, T: ?Sized> {
     lock: &'a SpinLock<T>,
     saved: IrqSavedState,
+    held: HeldLock,
     /// `*const ()` is `!Send`; the marker propagates that to the
     /// guard so any future capturing the guard becomes `!Send`.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -464,6 +472,7 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        self.held.release();
         // SAFETY: pairs with `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment
@@ -471,6 +480,61 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
             irq_restore(self.saved);
         }
     }
+}
+
+/// How many locks that disable IRQs each CPU holds. Counted on aarch64 alone: a
+/// system call runs there with IRQs off from its entry on, so that the flag does
+/// not tell a caller that holds a lock from one that may sleep.
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+static IRQ_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
+    [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// A cache line of its own, since every lock of its CPU writes it.
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[repr(align(64))]
+struct HeldCount(AtomicU32);
+
+/// A guard's part in the count of its CPU. It keeps the CPU's id, so that taking
+/// the lock and letting it go count on the same one.
+struct HeldLock {
+    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    cpu: usize,
+}
+
+impl HeldLock {
+    /// Call it with IRQs off and the lock taken.
+    #[inline(always)]
+    fn take() -> Self {
+        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        {
+            let cpu = crate::percpu::current_cpu();
+            IRQ_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
+            Self { cpu }
+        }
+        #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+        Self {}
+    }
+
+    /// Call it with IRQs still off.
+    #[inline(always)]
+    fn release(&self) {
+        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        IRQ_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU holds,
+/// or `None` where that is not counted, because there IRQs are off whenever one
+/// is held and on in a system call. Ask with IRQs off.
+#[inline]
+pub fn irq_safe_locks_held() -> Option<u32> {
+    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    {
+        let cpu = crate::percpu::current_cpu();
+        Some(IRQ_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
+    }
+    #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+    None
 }
 
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
@@ -853,6 +917,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
                     marked = true;
                 }
                 run_lock_spin_hook();
+                crate::panic_cpu::check_lost_lock(spins);
             }
         }
         // Only clear the per-CPU contended marker — and pay the `current_cpu()`
@@ -870,6 +935,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
         IrqSafeTicketSpinLockGuard {
             lock: &self.inner,
             saved,
+            held: HeldLock::take(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -889,6 +955,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
             Some(IrqSafeTicketSpinLockGuard {
                 lock: &self.inner,
                 saved,
+                held: HeldLock::take(),
                 _not_send: core::marker::PhantomData,
             })
         } else {
@@ -908,6 +975,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
 pub struct IrqSafeTicketSpinLockGuard<'a, T: ?Sized> {
     lock: &'a TicketSpinLock<T>,
     saved: IrqSavedState,
+    held: HeldLock,
     /// `*const ()` is `!Send`; the marker propagates that to the
     /// guard so any future capturing the guard becomes `!Send`.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -941,6 +1009,7 @@ impl<T: ?Sized> Drop for IrqSafeTicketSpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.release_ticket();
+        self.held.release();
         // SAFETY: pairs with the `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment

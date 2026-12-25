@@ -72,6 +72,11 @@ fn fatal_signal_pending(task: u64) -> bool {
 static ABANDONED: narf_lib::sync::IrqSafeSpinLock<alloc::collections::BTreeMap<u64, usize>> =
     narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 
+/// How many operations [`ABANDONED`] counts, changed under its lock, so that a
+/// waiter does not take the lock when there are none. A KVM vCPU asks before
+/// each guest entry.
+static ABANDONED_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Which killed task each scheduler task is finishing an operation for:
 /// `scheduler task → killed task`, set while that scheduler task polls an
 /// [`Abandoned`] operation.
@@ -156,7 +161,9 @@ pub(crate) fn hook_owner() -> u64 {
 /// The `pending` hook of [`narf_filesystem::killable`]: a fatal signal is
 /// pending, or the task's operations were abandoned when it was killed.
 pub(crate) fn hook_pending(task: u64) -> bool {
-    fatal_signal_pending(task) || ABANDONED.lock().contains_key(&task)
+    fatal_signal_pending(task)
+        || (ABANDONED_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+            && ABANDONED.lock().contains_key(&task))
 }
 
 /// A killed task's operation, finishing in the scheduler. While it is
@@ -169,7 +176,10 @@ struct Abandoned {
 
 impl Abandoned {
     fn new(task: u64, op: Detached) -> Self {
-        *ABANDONED.lock().entry(task).or_insert(0) += 1;
+        let mut abandoned = ABANDONED.lock();
+        *abandoned.entry(task).or_insert(0) += 1;
+        ABANDONED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+        drop(abandoned);
         Self { task, op }
     }
 }
@@ -196,6 +206,7 @@ impl Drop for Abandoned {
         let mut abandoned = ABANDONED.lock();
         if let Some(count) = abandoned.get_mut(&self.task) {
             *count -= 1;
+            ABANDONED_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
             if *count == 0 {
                 abandoned.remove(&self.task);
             }
@@ -524,6 +535,15 @@ impl WriteSync {
     /// to the filesystem is synchronous, metadata included.
     pub(crate) fn with_sb_flags(self, sb_flags: u64) -> Self {
         if sb_flags & narf_filesystem::sb_flags::SYNCHRONOUS != 0 {
+            Self::Full
+        } else {
+            self
+        }
+    }
+
+    /// The other half of `IS_SYNC(inode)`: `chattr +S` (`S_SYNC`).
+    pub(crate) fn with_inode_flags(self, iflags: u32) -> Self {
+        if iflags & narf_filesystem::FS_SYNC_FL != 0 {
             Self::Full
         } else {
             self

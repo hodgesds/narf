@@ -125,6 +125,65 @@ kernel_test_in!(
     smoke_hrtimer_many_timers_one_base_fire_once_in_order
 );
 
+/// `hrtimer_active` through the life of a timer that restarts itself: active
+/// from the start on, in the callback too, where it is not queued, and between
+/// two expiries. Not any more after the last one, or after a cancel.
+fn smoke_hrtimer_is_active_while_it_restarts() -> TestResult {
+    #[repr(C)]
+    struct Watched {
+        timer: HrTimer,
+        fired: AtomicUsize,
+        inactive: AtomicUsize,
+    }
+    fn watch(t: &HrTimer) -> HrtimerRestart {
+        // SAFETY: only `Watched` timers use this callback; `timer` is the first
+        // field of the repr(C) struct.
+        let w = unsafe { &*(t as *const HrTimer as *const Watched) };
+        if t.is_queued() || !t.callback_running() || !t.is_active() {
+            w.inactive.fetch_add(1, Ordering::AcqRel);
+        }
+        if w.fired.fetch_add(1, Ordering::AcqRel) + 1 == 3 {
+            return HrtimerRestart::NoRestart;
+        }
+        t.forward(crate::monotonic_ns(), 100_000);
+        HrtimerRestart::Restart
+    }
+    for mode in [HrtimerMode::ABS_HARD, HrtimerMode::ABS_SOFT] {
+        let w = Box::new(Watched {
+            timer: HrTimer::new(watch, ClockId::Monotonic, mode),
+            fired: AtomicUsize::new(0),
+            inactive: AtomicUsize::new(0),
+        });
+        let unused = !w.timer.is_active();
+        let at = crate::monotonic_ns() + 1_000;
+        // SAFETY: the Box stays put; cancelled below.
+        unsafe { hrtimer_start_range_ns(&w.timer, at, 0, HrtimerMode::ABS) };
+        // Read before the count, which the last callback raises first.
+        let mut gap = false;
+        let done = expire_until(|| {
+            let active = w.timer.is_active();
+            let fired = w.fired.load(Ordering::Acquire);
+            gap |= !active && fired < 3;
+            fired == 3 && !w.timer.is_active()
+        });
+        hrtimer_cancel(&w.timer);
+        let inactive = w.inactive.load(Ordering::Acquire);
+        let far = crate::monotonic_ns() + 3_600_000_000_000;
+        // SAFETY: as above.
+        unsafe { hrtimer_start_range_ns(&w.timer, far, 0, HrtimerMode::ABS) };
+        let queued = w.timer.is_active();
+        let cancelled = hrtimer_cancel(&w.timer) && !w.timer.is_active();
+        if !unused || !done || !queued || !cancelled {
+            return TestResult::Fail("a timer is active only while it is in use");
+        }
+        if gap || inactive != 0 {
+            return TestResult::Fail("a restarting timer looked inactive");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/hrtimer", smoke_hrtimer_is_active_while_it_restarts);
+
 /// Cancel unlinks a pending timer (it never fires), restart moves the
 /// expiry, and cancel of a fired timer is a no-op.
 fn smoke_hrtimer_cancel_and_restart() -> TestResult {
@@ -386,6 +445,44 @@ fn smoke_timekeeping_suspend_injects_boottime() -> TestResult {
 }
 kernel_test_in!("time/hrtimer", smoke_timekeeping_suspend_injects_boottime);
 
+/// A panic while timekeeping is suspended: the clock goes on from where it
+/// stopped, on the panicking CPU only, so its waits end.
+fn smoke_panic_thaws_the_suspended_clock() -> TestResult {
+    narf_lib::sync::without_interrupts(|| {
+        let before = crate::suspended_cycles();
+        crate::timekeeping_suspend();
+        let frozen = crate::now_cycles();
+        // No CPU has this id.
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::MAX_CPUS));
+        let still = crate::now_cycles() == frozen;
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::current_cpu()));
+        let first = crate::now_cycles();
+        let deadline = crate::Deadline::after_us(10);
+        // Bounded by the counter itself, should the clock stand still.
+        let start = crate::raw_cycles();
+        let bound = crate::ns_to_cycles(1_000_000_000);
+        while !deadline.expired() && crate::raw_cycles().wrapping_sub(start) < bound {
+            core::hint::spin_loop();
+        }
+        let expired = deadline.expired();
+        narf_lib::panic_cpu::__test_set_panic_cpu(None);
+        // Drop the time asleep, as if the clock had never stopped.
+        let resumed = crate::timekeeping_resume();
+        crate::SUSPENDED_CYCLES.store(before, Ordering::Release);
+        if !still {
+            return TestResult::Fail("another CPU's panic moved the suspended clock");
+        }
+        if first < frozen || first - frozen > bound {
+            return TestResult::Fail("the clock did not go on from where it stopped");
+        }
+        if !expired || resumed != 0 {
+            return TestResult::Fail("a wait of the panicking CPU never ends");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("time/hrtimer", smoke_panic_thaws_the_suspended_clock);
+
 /// `alarm_bases[]` by another name: [`hrtimer::next_alarm`] finds the first
 /// alarm timer of a clock on any of its bases, soft or hard, and only while it
 /// is queued. No earlier timer that is not an alarm counts, and
@@ -501,3 +598,139 @@ fn smoke_hrtimer_set_clock_changes_the_base() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("time/hrtimer", smoke_hrtimer_set_clock_changes_the_base);
+
+/// The retry rule and the delay of `hrtimer_interrupt` / `hrtimer_rearm`.
+fn smoke_hrtimer_hang_rule_matches_linux() -> TestResult {
+    use crate::hrtimer::{expiry_step, hang_rearm, ExpiryStep};
+    // "if (expires_next < now)": an event due right now is programmed.
+    for runs in 1..=4 {
+        if expiry_step(100, 100, runs) != ExpiryStep::Done
+            || expiry_step(crate::hrtimer::KTIME_MAX, 100, runs) != ExpiryStep::Done
+        {
+            return TestResult::Fail("an event that is not past was not programmed");
+        }
+    }
+    // "if (++retries < 3) goto retry": the queues run three times.
+    if expiry_step(99, 100, 1) != ExpiryStep::Retry
+        || expiry_step(99, 100, 2) != ExpiryStep::Retry
+        || expiry_step(99, 100, 3) != ExpiryStep::Hang
+    {
+        return TestResult::Fail("the queues did not run exactly three times");
+    }
+    // min(100 * NSEC_PER_MSEC, max_hang_time).
+    if hang_rearm(1_000, 250) != 1_250
+        || hang_rearm(1_000, 100_000_000) != 100_001_000
+        || hang_rearm(1_000, u32::MAX) != 100_001_000
+    {
+        return TestResult::Fail("wrong delay after a hang");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/hrtimer", smoke_hrtimer_hang_rule_matches_linux);
+
+static OVERRUN_FIRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Restarts itself for a moment that is over when it returns.
+fn overrun_fn(t: &HrTimer) -> HrtimerRestart {
+    OVERRUN_FIRED.fetch_add(1, Ordering::AcqRel);
+    let now = crate::monotonic_ns();
+    t.forward(now, 1);
+    while crate::monotonic_ns() < now + 20_000 {
+        core::hint::spin_loop();
+    }
+    HrtimerRestart::Restart
+}
+
+/// Expire this CPU's timers until it is out of the delay after a hang, which
+/// 100 ms bound. The tests that follow look at its next event too.
+fn wait_out_hang(cpu: usize) -> bool {
+    let end = crate::monotonic_ns() + 2_000_000_000;
+    while hrtimer::__test_hang_detected(cpu) {
+        if crate::monotonic_ns() > end {
+            return false;
+        }
+        hrtimer::hrtimer_run_softirq();
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Callbacks that always run past the next expiry end the interrupt after the
+/// third run, and leave the clockevent a delay which a new, earlier timer does
+/// not cut short (`hrtimer_interrupt`, `__hrtimer_reprogram`). Once it is over
+/// the new timer fires.
+fn smoke_hrtimer_interrupt_backs_off_after_a_hang() -> TestResult {
+    let overrun = Box::new(HrTimer::new(
+        overrun_fn,
+        ClockId::Monotonic,
+        HrtimerMode::ABS_HARD,
+    ));
+    let other = counted(HrtimerMode::ABS_HARD);
+    let cpu = me();
+    if !wait_out_hang(cpu) {
+        return TestResult::Fail("the delay after an earlier hang did not end");
+    }
+    OVERRUN_FIRED.store(0, Ordering::Release);
+    let check = || -> Result<(), &'static str> {
+        // What is due already has its turn first.
+        hrtimer::hrtimer_interrupt();
+        if hrtimer::__test_hang_detected(cpu) {
+            // A hang of this machine's own, whose delay this test cannot use.
+            return Ok(());
+        }
+        // SAFETY: the Box keeps the timer in place; cancelled below.
+        unsafe { hrtimer_start_range_ns(&overrun, 1, 0, HrtimerMode::ABS) };
+        if hrtimer::next_event_ns_of(cpu) != Some(1) {
+            return Err("a timer that is due was not the next event");
+        }
+        let before = hrtimer::cpu_base_stats(cpu).ok_or("no stats for this CPU")?;
+        let started = crate::monotonic_ns();
+        hrtimer::hrtimer_interrupt();
+        let after = hrtimer::cpu_base_stats(cpu).ok_or("no stats for this CPU")?;
+        if OVERRUN_FIRED.load(Ordering::Acquire) != 3 {
+            return Err("the interrupt did not run the queues three times");
+        }
+        if after.nr_events != before.nr_events.wrapping_add(1)
+            || after.nr_retries != before.nr_retries.wrapping_add(2)
+            || after.nr_hangs != before.nr_hangs.wrapping_add(1)
+            || after.max_hang_time < 60_000
+        {
+            return Err("the interrupt's counters are wrong");
+        }
+        let delay = u64::from(after.max_hang_time).min(100_000_000);
+        let event = hrtimer::next_event_ns_of(cpu).ok_or("no event after a hang")?;
+        if event < started + delay || after.expires_next >= event {
+            return Err("the clockevent was not left the delay after a hang");
+        }
+        // An earlier timer waits for the end of the delay.
+        // SAFETY: the Box keeps the timer in place; cancelled below.
+        unsafe { hrtimer_start_range_ns(&other.timer, 2, 0, HrtimerMode::ABS) };
+        if hrtimer::next_event_ns_of(cpu) != Some(event) {
+            return Err("a new timer cut the delay after a hang short");
+        }
+        Ok(())
+    };
+    let outcome = narf_lib::sync::without_interrupts(|| {
+        let outcome = check();
+        // Before interrupts are back: it would overrun the next one too.
+        hrtimer_cancel(&overrun);
+        outcome
+    });
+    let waiting = other.timer.is_queued();
+    let settled = wait_out_hang(cpu);
+    hrtimer_cancel(&other.timer);
+    if let Err(why) = outcome {
+        return TestResult::Fail(why);
+    }
+    if !settled {
+        return TestResult::Fail("the delay after a hang did not end");
+    }
+    if waiting && other.fired.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a timer started in the delay did not fire at its end");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "time/hrtimer",
+    smoke_hrtimer_interrupt_backs_off_after_a_hang
+);

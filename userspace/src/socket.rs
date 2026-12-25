@@ -26,6 +26,7 @@
 //! everything below shares the SocketFile/FdEntry plumbing.
 
 use crate::errno;
+use crate::perf_event::KernelCharge;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -40,12 +41,17 @@ use narf_lib::sync::IrqSafeSpinLock;
 pub(crate) mod af_alg;
 mod alt;
 pub(crate) mod can;
+#[cfg(all(feature = "kernel-test", feature = "cgroup"))]
+mod cgroup_tests;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+#[cfg(feature = "kernel-test")]
+mod lock_order_tests;
+mod netlink_groups;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -573,12 +579,12 @@ pub const SIOCINQ: u32 = 0x541B;
 
 /// `ioctl(fd, SIOCOUTQ, &int)` — bytes still queued in the socket's SEND
 /// buffer (unsent). Shares its value with `TIOCOUTQ` (0x5411). A send on an
-/// AF_UNIX socket puts the bytes straight into the receiver's queue. They are
-/// charged to the sender there, but not reported here as Linux does
-/// (`unix_outq_len`): the answer is always 0. dbus-broker's
+/// AF_UNIX socket puts the bytes straight into the receiver's queue, where they
+/// are charged to the sender: that charge is the answer
+/// (`SocketFile::unix_outq_len`), 0 once everything was received. dbus-broker's
 /// `socket_dispatch_write` issues SIOCOUTQ after every write and treats a failure
 /// (ENOTTY) as a FATAL error (the broker exit(1)s, dbus.service restarts, and
-/// the whole system bus splits), so it MUST be recognised all the same.
+/// the whole system bus splits), so it MUST be recognised.
 pub const SIOCOUTQ: u32 = 0x5411;
 
 /// `ioctl(fd, SIOCATMARK, &int)` — 1 when the read position is at
@@ -719,18 +725,22 @@ pub const MSG_TRUNC: u32 = 0x20;
 /// broken-pipe send would otherwise raise to the caller.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_MORE: u32 = 0x8000;
-/// `net.unix.max_dgram_qlen` default: a datagram socket's
-/// `sk_max_ack_backlog`. Linux `unix_recvq_full` is
-/// `sk_receive_queue` length > backlog, so 513 datagrams queue and
-/// the next send blocks / answers -EAGAIN (#4095 item 1).
-const UNIX_MAX_DGRAM_QLEN: usize = 512;
-
-/// Linux `unix_recvq_full` for a datagram inbox of `len` packets.
-const fn unix_recvq_full(len: usize) -> bool {
-    len > UNIX_MAX_DGRAM_QLEN
-}
-
 impl SocketFile {
+    /// Whether an AF_UNIX datagram of `sender` has to wait while `queued` of
+    /// them are here (`unix_recvq_full`, #4095 item 1). Those of a socket that
+    /// this one is connected to, its `peer`, do not (`unix_dgram_sendmsg`), nor
+    /// its own; what `sender` may have on its way still limits them.
+    fn unix_recvq_full(
+        &self,
+        queued: usize,
+        peer: Option<&(UnixAddr, Weak<Self>)>,
+        sender: &Self,
+    ) -> bool {
+        queued > self.dgram_backlog as usize
+            && !core::ptr::eq(self, sender)
+            && !peer.is_some_and(|(_, peer)| core::ptr::eq(peer.as_ptr(), sender))
+    }
+
     /// UDP cork gate (`udp_sendmsg` corking, #4093): when
     /// `UDP_CORK` is set or the send carries `MSG_MORE`, payload
     /// accumulates and the send reports success without emitting;
@@ -1327,6 +1337,7 @@ pub struct SocketFile {
     /// unix_dgram_connect marks both endpoints established, even when only
     /// one of them has an outgoing peer. A self-connect needs no second lock.
     unix_dgram_established: AtomicBool,
+    /// Taken before [`Self::options`], never with it held.
     state: IrqSafeSpinLock<SocketState>,
     /// Per-socket option storage. Setsockopt writes here; getsockopt
     /// reads. Values that affect packet shape (TCP_NODELAY,
@@ -1484,6 +1495,8 @@ pub struct SocketFile {
     /// sent and nobody received yet, and the cell that a send without room
     /// waits on. `POLL_OUT` is that cell's, not `dgram_readiness`'s.
     send_room: Option<Arc<send_room::SendRoom>>,
+    /// `sk_max_ack_backlog` of an AF_UNIX datagram socket.
+    dgram_backlog: u32,
     /// Durable per-fd readiness cell for a listener's pending accept queue.
     /// POLL_IN when a connection is pending (accept won't block). A `connect`
     /// that enqueues a pending server end sets it; an `accept` that drains to
@@ -1519,6 +1532,9 @@ pub struct SocketFile {
     /// Full Linux multicast group-number membership. `sockaddr_nl.nl_groups`
     /// mirrors groups 1..=32; SOL_NETLINK can address higher group numbers.
     netlink_memberships: IrqSafeSpinLock<BTreeSet<u32>>,
+    /// `nlk->ngroups`: the highest group the socket can be a member of
+    /// ([`Self::netlink_realloc_groups`]); 0 before it asks for one.
+    netlink_ngroups: AtomicU32,
     netlink_peer_portid: AtomicU32,
     /// `sk->sk_state == NETLINK_CONNECTED`: only the peer may send to it.
     netlink_connected: AtomicBool,
@@ -1721,6 +1737,19 @@ pub struct SockOptions {
 }
 
 impl SockOptions {
+    /// Those of a new socket (`sock_init_data`, `tcp_init_sock`,
+    /// `mptcp_init_sock`).
+    fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
+        let tcp =
+            matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
+        let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
+        Self {
+            sndbuf,
+            rcvbuf,
+            ..Self::default()
+        }
+    }
+
     fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
         use narf_net::raw_sock::SkFilter;
         match self.bpf_filter.as_ref() {
@@ -2259,6 +2288,36 @@ pub(crate) fn copy_ethtool_request(
     Ok(request)
 }
 
+/// Linux v6.12 net/ipv4/devinet.c, `inet_abc_len`: the initial prefix
+/// before ifconfig supplies an explicit mask. Multicast has no such prefix.
+fn ifreq_default_prefix(addr: [u8; 4]) -> Result<u8, FsError> {
+    match addr {
+        [0, ..] | [255, 255, 255, 255] => Ok(0),
+        [1..=127, ..] => Ok(8),
+        [128..=191, ..] => Ok(16),
+        [192..=223, ..] => Ok(24),
+        [224..=239, ..] => Err(FsError::InvalidPath),
+        _ => Ok(32),
+    }
+}
+
+/// The first binding supplies the transmit address. A boot-time address
+/// (in particular the initial lo) can exist only in the device snapshot.
+fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> {
+    if dev.ipv4 == [0; 4] {
+        return Err(FsError::NoData);
+    }
+    if dev.net_ns_id != 0 && dev.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+        return narf_net::iface::namespace_loopback(dev.net_ns_id)
+            .and_then(|lo| lo.ipv4.first().map(|&(_, prefix)| prefix))
+            .ok_or(FsError::NoData);
+    }
+    match narf_net::ifaddr::iface_primary_addr(&dev.name) {
+        Some(binding) if binding.addr.0 == dev.ipv4 => Ok(binding.prefix_len),
+        _ => ifreq_default_prefix(dev.ipv4),
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -2347,6 +2406,41 @@ struct NetlinkUserPacket {
     group_mask: u32,
 }
 
+/// The options that a TCB takes as a number, as `options` stores them.
+fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
+    [
+        (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
+        (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
+        (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
+        (
+            narf_net::tcp_stack::TCP_KEEPINTVL,
+            opts.tcp_keepintvl as i32,
+        ),
+        (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
+        (
+            narf_net::tcp_stack::TCP_USER_TIMEOUT,
+            opts.tcp_user_timeout as i32,
+        ),
+        (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
+        (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
+        (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
+        (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
+        (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
+        (
+            narf_net::tcp_stack::TCP_DEFER_ACCEPT,
+            opts.tcp_defer_accept as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
+            opts.tcp_thin_linear_timeouts as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
+            opts.tcp_notsent_lowat as i32,
+        ),
+    ]
+}
+
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
@@ -2377,38 +2471,7 @@ impl SocketFile {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
-        let int_opts = [
-            (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
-            (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
-            (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
-            (
-                narf_net::tcp_stack::TCP_KEEPINTVL,
-                opts.tcp_keepintvl as i32,
-            ),
-            (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
-            (
-                narf_net::tcp_stack::TCP_USER_TIMEOUT,
-                opts.tcp_user_timeout as i32,
-            ),
-            (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
-            (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
-            (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
-            (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
-            (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
-            (
-                narf_net::tcp_stack::TCP_DEFER_ACCEPT,
-                opts.tcp_defer_accept as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
-                opts.tcp_thin_linear_timeouts as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
-                opts.tcp_notsent_lowat as i32,
-            ),
-        ];
-        for (name, value) in int_opts {
+        for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
         }
         let _ = narf_net::tcp_stack::setsockopt_str(
@@ -2427,10 +2490,34 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+        narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
         narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
+    }
+
+    /// Give the TCB of this connection or listener, if there is one, what
+    /// `options` says now. A `setsockopt` calls this once it has stored the
+    /// value. `state` stays locked meanwhile, as it does in
+    /// [`Self::inet_connect_begun`]: a connect that begins now has copied the
+    /// value itself, or its TCB is found here. Of two calls, the later value
+    /// is the one that stays. `give` must send nothing.
+    fn update_tcb(&self, give: impl FnOnce(u32, &SockOptions)) {
+        let state = self.state.lock();
+        if let SocketState::InetWired { tcb_id: id, .. }
+        | SocketState::Inet6Wired { tcb_id: id, .. }
+        | SocketState::InetListener {
+            listen_id: Some(id),
+            ..
+        }
+        | SocketState::Inet6Listener {
+            listen_id: Some(id),
+            ..
+        } = &*state
+        {
+            give(*id, &self.options.lock());
+        }
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -2486,10 +2573,10 @@ impl SocketFile {
                 && matches!(protocol, IPPROTO_SCTP | IPPROTO_DCCP | IPPROTO_MPTCP))
         {
             let alt_kind = if domain == AF_VSOCK {
-                if kind == SOCK_DGRAM {
-                    narf_net::alt_proto::AltKind::VsockDgram
-                } else {
-                    narf_net::alt_proto::AltKind::VsockStream
+                match kind {
+                    SOCK_DGRAM => narf_net::alt_proto::AltKind::VsockDgram,
+                    SOCK_SEQPACKET => narf_net::alt_proto::AltKind::VsockSeqpacket,
+                    _ => narf_net::alt_proto::AltKind::VsockStream,
                 }
             } else if protocol == IPPROTO_SCTP {
                 narf_net::alt_proto::AltKind::Sctp
@@ -2651,6 +2738,8 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
+        let options = SockOptions::of_new_socket(domain, kind, protocol);
+        let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
             kind,
@@ -2662,7 +2751,10 @@ impl SocketFile {
             unix_pending_accept: AtomicBool::new(pending_accept),
             unix_dgram_established: AtomicBool::new(false),
             state: IrqSafeSpinLock::new(state),
-            options: IrqSafeSpinLock::new(SockOptions::default()),
+            options: IrqSafeSpinLock::new(options),
+            // `unix_create1`.
+            dgram_backlog: narf_filesystem::procfs::sys_net::UNIX_MAX_DGRAM_QLEN
+                .load(Ordering::Relaxed),
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
@@ -2712,7 +2804,7 @@ impl SocketFile {
             // sendable.
             dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
             send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
-                .then(|| Arc::new(send_room::SendRoom::new(UNIX_DEFAULT_SNDBUF))),
+                .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
             listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
             #[cfg(feature = "unix-latency-trace")]
             listen_owner_tid: AtomicU64::new(0),
@@ -2723,6 +2815,7 @@ impl SocketFile {
             native_source: IrqSafeSpinLock::new(narf_net::native_emission::ProviderLifetime::new()),
             netlink_groups: AtomicU32::new(0),
             netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
+            netlink_ngroups: AtomicU32::new(0),
             netlink_peer_portid: AtomicU32::new(0),
             netlink_connected: AtomicBool::new(false),
             netlink_peer_groups: AtomicU32::new(0),
@@ -2753,6 +2846,10 @@ impl SocketFile {
             psock: sockmap::PsockSlot::new(),
         });
         if let Some(id) = socket.alt_id() {
+            // An accepted endpoint has the sizes of its listener.
+            if alt_id.is_none() {
+                socket.set_alt_buffers(id);
+            }
             alt::register_alt_socket(id, &socket);
         }
         if proc_sockets::tracked(domain, kind) && !pending_accept {
@@ -2769,20 +2866,12 @@ impl SocketFile {
             // when a peer opens a socket-claimable channel or stages
             // data on one (issue #814).
             narf_filesystem::bluetooth::install_bt_channel_sink(Self::wake_bt_channel_event);
-            // `sock_init_data` and `rfcomm_sock_alloc`.
-            let (sndbuf, rcvbuf) = if protocol == BTPROTO_RFCOMM {
-                let both = narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER;
-                (both, both)
-            } else {
-                (
-                    narf_filesystem::procfs::sys_net::wmem_default(),
-                    narf_filesystem::procfs::sys_net::rmem_default(),
-                )
-            };
-            {
+            // `rfcomm_sock_alloc`.
+            if protocol == BTPROTO_RFCOMM {
+                let both = narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER as u32;
                 let mut options = socket.options.lock();
-                options.sndbuf = sndbuf as u32;
-                options.rcvbuf = rcvbuf as u32;
+                options.sndbuf = both;
+                options.rcvbuf = both;
             }
             BLUETOOTH_SOCKETS.lock().push(Arc::downgrade(&socket));
         }
@@ -3158,14 +3247,21 @@ impl SocketFile {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
-        if groups != 0 && !self.netlink_groups_allowed(true) {
-            return SocketOpResult::Err(SockError::PermDenied);
+        if groups != 0 {
+            if !self.netlink_groups_allowed(false) {
+                return SocketOpResult::Err(SockError::PermDenied);
+            }
+            self.netlink_realloc_groups();
         }
         // `netlink_bind`: an already-bound socket may bind again only to its
         // own portid (updating its groups); any other nl_pid is EINVAL.
         let current = self.netlink_portid.load(Ordering::Acquire);
         if current != 0 && requested != current {
             return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // `nlk->netlink_bind`: what the protocol itself asks for a group.
+        if groups != 0 && !self.netlink_groups_allowed(true) {
+            return SocketOpResult::Err(SockError::PermDenied);
         }
         if requested == 0 {
             self.ensure_netlink_portid();
@@ -3542,21 +3638,6 @@ impl SocketFile {
             .remove(&crate::handlers::current_task_id());
         (self.domain == AF_NETLINK && self.netlink_pktinfo.load(Ordering::Acquire))
             .then(|| group.unwrap_or(0))
-    }
-
-    /// Byte length of the `NETLINK_LIST_MEMBERSHIPS` bitmap this socket would
-    /// report: `ceil(highest_group / 32)` u32 words, expressed in bytes. Zero
-    /// when the socket has joined no multicast groups. Linux answers a
-    /// `getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, NULL, &len)` probe
-    /// with exactly this value so callers can size their buffer; sd-netlink's
-    /// `netlink_socket_get_multicast_groups()` issues that probe on every
-    /// `sd_netlink_open()` (loopback-setup, udev, rtnetlink).
-    pub fn netlink_list_memberships_len(&self) -> usize {
-        self.netlink_memberships
-            .lock()
-            .last()
-            .map(|group| (*group as usize).div_ceil(32) * 4)
-            .unwrap_or(0)
     }
 
     fn connect_netlink(&self, addr: &SockAddr) -> SocketOpResult {
@@ -4432,13 +4513,7 @@ impl SocketFile {
                 let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
                 crate::handlers::clear_tcb_owner(id);
             }
-            Reg::Alt(id) => {
-                let peer = narf_net::alt_proto::alt_peer_id(id);
-                narf_net::alt_proto::alt_close(id);
-                if let Some(peer) = peer {
-                    alt::wake_alt_socket(peer);
-                }
-            }
+            Reg::Alt(id) => alt::close_alt_endpoint(id),
             Reg::None => {}
         }
         // #1995: retiring the listener's state is what closes the
@@ -4452,9 +4527,8 @@ impl SocketFile {
         // `dispatch_inet6_stream` Connect arms — whichever takes the
         // lock first wins, and a connect that enqueued first raced a
         // live listener. The registry locks are released before this
-        // lock is taken, so the LISTENERS→state order the connect
-        // paths use is preserved and no new lock order is introduced.
-        // The pending queue drops with the listener `Arc` once the
+        // lock is taken, because `state` comes before them. The
+        // pending queue drops with the listener `Arc` once the
         // racing connect's clone is released. Idempotent: a second
         // release re-runs the self-guarded unpublish above (it cannot
         // evict a new listener that rebound the address since — the
@@ -4485,11 +4559,9 @@ impl SocketFile {
         // the enqueue-time state check in `dispatch_unix_stream`
         // Connect — whichever takes the lock first wins, and a connect
         // that enqueued first raced a live listener. The registry locks
-        // are released before this lock is taken, so the
-        // LISTENERS→state order the connect path uses is preserved and
-        // no new lock order is introduced. The pending queue drops with
-        // the old state. Idempotent: a second release finds the dead
-        // state (the `Reg::None` path above) and skips this.
+        // are released before this lock is taken. The pending queue
+        // drops with the old state. Idempotent: a second release finds
+        // the dead state (the `Reg::None` path above) and skips this.
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
             // What was not accepted is closed after the lock is released.
@@ -4644,6 +4716,14 @@ pub(crate) fn inet_port_denied(port: u16) -> bool {
     port != 0
         && port < INET_PROT_SOCK
         && !crate::handlers::task_capable(crate::handlers::current_task_id(), CAP_NET_BIND_SERVICE)
+}
+
+/// The `int` of an option value; a shorter one is EINVAL.
+fn read_u32(value: &[u8]) -> Result<u32, SockError> {
+    value
+        .first_chunk()
+        .map(|int| u32::from_ne_bytes(*int))
+        .ok_or(SockError::InvalidArg)
 }
 
 /// `do_ip_setsockopt`'s int decode: a full int when `optlen >= 4`, else the
@@ -4852,7 +4932,7 @@ impl FileOps for SocketFile {
 
     /// `ioctl(fd, SIOCINQ, &int)` — number of bytes immediately readable
     /// (see `inq_bytes` for the per-state count) — and `SIOCOUTQ` (0x5411),
-    /// the send-queue byte count, always 0 without a kernel TCB.
+    /// the send-queue byte count (`unix_outq_len` without a kernel TCB).
     /// Anything else is an unknown request → `ENOTTY` (Linux `sock_ioctl`
     /// default). An empty queue reports 0 with success (never ENOENT), which
     /// is what systemd PID 1 expects when it sizes a read of its
@@ -4999,25 +5079,36 @@ impl FileOps for SocketFile {
         const SIOCGIFFLAGS: u32 = 0x8913;
         const SIOCSIFFLAGS: u32 = 0x8914;
         const SIOCGIFADDR: u32 = 0x8915;
+        const SIOCSIFADDR: u32 = 0x8916;
         const SIOCGIFNETMASK: u32 = 0x891b;
+        const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
+        const SIOCGIFTXQLEN: u32 = 0x8942;
         if matches!(
             cmd,
             SIOCGIFNAME
                 | SIOCGIFFLAGS
                 | SIOCSIFFLAGS
                 | SIOCGIFADDR
+                | SIOCSIFADDR
                 | SIOCGIFNETMASK
+                | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
+                | SIOCGIFTXQLEN
         ) {
+            // AF_INET6 SIOCSIFADDR takes a different, shorter in6_ifreq.
+            let set_ipv4 = matches!(cmd, SIOCSIFADDR | SIOCSIFNETMASK);
+            if set_ipv4 && self.domain == AF_INET6 {
+                return Err(FsError::Unsupported);
+            }
             let mut ifreq = [0u8; 40];
             // SAFETY: Linux's 64-bit `struct ifreq` is 40 bytes. The common
             // name field is input and the selected union member is output.
@@ -5058,7 +5149,13 @@ impl FileOps for SocketFile {
             // namespace. Linux checks the capability before it looks the
             // device up, so a refused caller gets -EPERM even for a name
             // that does not exist.
-            let delegated = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR) {
+            let rtnl = matches!(
+                cmd,
+                SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
+            )
+            .then(narf_net::rtnl::rtnl_lock);
+            let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
+            {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
                     admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
@@ -5069,6 +5166,9 @@ impl FileOps for SocketFile {
             } else {
                 None
             };
+            if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
+                return Err(FsError::InvalidPath);
+            }
             let iface =
                 narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
             match cmd {
@@ -5099,20 +5199,69 @@ impl FileOps for SocketFile {
                     }
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
+                SIOCSIFADDR | SIOCSIFNETMASK => {
+                    // Linux devinet_ioctl: sin_addr is in network byte order.
+                    // Validate the entire replacement before changing the FIB.
+                    let value = ifreq[20..24].try_into().unwrap();
+                    let (addr, prefix) = if cmd == SIOCSIFADDR {
+                        if value == iface.ipv4 {
+                            return Ok(0);
+                        }
+                        (value, ifreq_default_prefix(value)?)
+                    } else {
+                        let current = ifreq_prefix(&iface)?;
+                        let mask = u32::from_be_bytes(value);
+                        let prefix = mask.leading_ones() as u8;
+                        if narf_net::ifaddr::prefix_to_mask(prefix) != mask {
+                            return Err(FsError::InvalidPath);
+                        }
+                        if prefix == current {
+                            return Ok(0);
+                        }
+                        (iface.ipv4, prefix)
+                    };
+                    if self.net_ns_id() != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+                        use narf_net::iface::LoopbackChange;
+                        let change = if addr == [0; 4] {
+                            LoopbackChange::DelIpv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            LoopbackChange::SetPrimaryIpv4(addr, prefix)
+                        };
+                        narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
+                            .ok_or(FsError::NoDevice)?;
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        admin
+                            .authorize_interface(&name, self.net_ns_id())
+                            .map_err(map_admin_ioctl_error)?;
+                        if addr == [0; 4] {
+                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            admin.set_primary_ipv4(addr, prefix)
+                        }
+                        .map_err(map_admin_ioctl_error)?;
+                    }
+                    return Ok(0);
+                }
                 SIOCGIFADDR | SIOCGIFNETMASK => {
+                    let prefix = ifreq_prefix(&iface)?;
                     ifreq[16..40].fill(0);
                     ifreq[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
                     let addr = if cmd == SIOCGIFADDR {
                         iface.ipv4
-                    } else if name == "lo" {
-                        [255, 0, 0, 0]
                     } else {
-                        [255, 255, 255, 0]
+                        narf_net::ifaddr::prefix_to_mask(prefix).to_be_bytes()
                     };
                     ifreq[20..24].copy_from_slice(&addr);
                 }
                 SIOCGIFMTU => {
                     ifreq[16..20].copy_from_slice(&(iface.mtu as i32).to_ne_bytes());
+                }
+                SIOCGIFTXQLEN => {
+                    // BusyBox ip reads ifr_qlen separately from its link dump.
+                    ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
                     const ARPHRD_ETHER: u16 = 1;
@@ -5191,6 +5340,7 @@ impl FileOps for SocketFile {
                 }
                 _ => unreachable!(),
             }
+            drop(rtnl);
             // SAFETY: the same validated fixed-size ifreq is copied back.
             if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                 return Err(FsError::InvalidData);
@@ -5198,8 +5348,8 @@ impl FileOps for SocketFile {
             return Ok(0);
         }
         // SIOCINQ = bytes immediately readable; SIOCOUTQ = bytes still queued
-        // in the send buffer (always 0 without a TCB: what waits at an AF_UNIX
-        // receiver is not reported). Any other request is unknown → ENOTTY
+        // in the send buffer, which without a TCB are what waits at an AF_UNIX
+        // receiver. Any other request is unknown → ENOTTY
         // (Linux `sock_ioctl` default). SIOCOUTQ MUST be answered: dbus-broker
         // treats an ENOTTY from it as fatal and tears the whole system bus down.
         // A kernel-TCP socket answers from its TCB (Linux `tcp_ioctl`):
@@ -5240,7 +5390,7 @@ impl FileOps for SocketFile {
                 }
             }
             (SIOCINQ, None) => self.inq_bytes() as i32,
-            (SIOCOUTQ, None) => 0,
+            (SIOCOUTQ, None) => self.unix_outq_len() as i32,
             // SIOCATMARK: at the urgent mark when an urgent byte is
             // held and no normal bytes precede it. Wired TCBs carry
             // no urgent pointer yet, so they answer 0 honestly.
@@ -5601,7 +5751,7 @@ impl SocketFile {
             SocketState::Key { sock } => Arm::Key(sock.clone()),
             SocketState::Can { sock } => Arm::Can(sock.clone()),
             SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
-            SocketState::AltProto { id } => Arm::Alt(alt::alt_poll_bits_for(*id, self.kind)),
+            SocketState::AltProto { id } => Arm::Alt(*id),
             _ => Arm::Legacy,
         };
         match arm {
@@ -5857,15 +6007,12 @@ impl SocketFile {
                 }
                 Some(ready)
             }
-            Arm::Alt(mask) => {
-                let both = narf_filesystem::POLL_IN
-                    | narf_filesystem::POLL_OUT
-                    | narf_filesystem::POLL_HUP
-                    | crate::epoll::EPOLLRDHUP;
-                let interested = interest & both;
+            Arm::Alt(id) => {
+                let interested = interest & alt::LEVELS;
+                self.publish_alt_level(id);
                 let armed = arm_one(&self.dgram_readiness, interested);
-                self.dgram_readiness.set(mask & both, both & !mask);
-                let ready = armed | (self.dgram_readiness.mask() & interested);
+                // The level again, now that a change wakes whoever was armed.
+                let ready = armed | (self.publish_alt_level(id) & interested);
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
                         self.dgram_readiness.disarm(id);
@@ -6124,8 +6271,9 @@ impl SocketFile {
                 SocketState::UnixDgram {
                     inbox,
                     send_waiters,
+                    peer: connected,
                     ..
-                } if unix_recvq_full(inbox.len()) => {
+                } if peer.unix_recvq_full(inbox.len(), connected.as_ref(), self) => {
                     if let Some(room) = self.send_room.as_ref() {
                         send_waiters.add(room);
                         room.close_for_peer();
@@ -6168,7 +6316,7 @@ impl SocketFile {
             SocketState::Fresh | SocketState::UnixBound { .. } => self.unconnected_poll_bits(),
             // AF_VSOCK / SCTP / DCCP / MPTCP endpoint: the registry
             // snapshot's level (`socket/alt.rs`).
-            SocketState::AltProto { id } => alt::alt_poll_bits_for(*id, self.kind),
+            SocketState::AltProto { id } => alt::alt_poll_bits(*id, self.kind) & !alt::SEND_SHUT,
             // A listener whose last descriptor closed is never ready:
             // its queue is gone and no fd can accept from it (#1103).
             SocketState::UnixListenerClosed => 0,
@@ -6196,7 +6344,9 @@ impl SocketFile {
                 // hung-up client fd — epoll kept returning it ready, but with
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
-                let rx_closed = rx.is_closed();
+                // A FIN behind bytes that a sockmap verdict still has to judge
+                // or deliver is not here yet.
+                let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
                 // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
                 // readable at any count so the reader sees the close.
@@ -6238,7 +6388,8 @@ impl SocketFile {
                 // unread data) is EPOLLERR. `tcp_poll`: a non-empty
                 // error queue (timestamps) is EPOLLERR.
                 if (self.domain == AF_UNIX && tx.reset_pending())
-                    || (self.domain != AF_UNIX && self.has_inet_err())
+                    || (self.domain != AF_UNIX
+                        && (self.has_inet_err() || self.pending_error.lock().is_some()))
                 {
                     bits |= narf_filesystem::POLL_ERR;
                 }
@@ -6545,6 +6696,15 @@ impl SocketFile {
                     if staged {
                         bits |= narf_filesystem::POLL_IN;
                     }
+                    // `BT_SK_SUSPEND`: the link is being secured.
+                    if narf_filesystem::bluetooth::bt_sends_wait(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                        ch.dlci,
+                    ) {
+                        bits &= !narf_filesystem::POLL_OUT;
+                    }
                     bits
                 } else if let Some(c) = connect {
                     let ready = if self.protocol == BTPROTO_RFCOMM {
@@ -6566,6 +6726,20 @@ impl SocketFile {
                 }
             }
         }
+    }
+
+    /// `unix_outq_len`: what an AF_UNIX socket sent and nobody received or
+    /// discarded, as charged to it (`sk_wmem_alloc`). 0 for other sockets.
+    fn unix_outq_len(&self) -> usize {
+        if self.domain != AF_UNIX {
+            return 0;
+        }
+        let named = self.send_room.as_ref().map_or(0, |room| room.charged());
+        let tx = match &*self.state.lock() {
+            SocketState::UnixConnected { tx, .. } => tx.clone(),
+            _ => return named,
+        };
+        named + tx.charged()
     }
 
     /// Bytes immediately readable — the value the `SIOCINQ`/`FIONREAD` ioctl
@@ -7767,10 +7941,11 @@ impl SocketFile {
     /// `BT_SECURITY` (`struct bt_security { u8 level; u8 key_size; }`),
     /// `L2CAP_LM` and `RFCOMM_LM` in `l2cap_sock_setsockopt` and
     /// `rfcomm_sock_setsockopt`. The level holds for the channels the
-    /// socket opens or accepts from here on. A connected L2CAP socket can
-    /// ask for what its link gives already, and for no more: the link is
-    /// not authenticated again under a channel in use, and a program must
-    /// not go on believing that it was.
+    /// socket opens or accepts from here on, and for the one an L2CAP
+    /// socket has. `BT_SECURITY` on a connected L2CAP socket has the link
+    /// secured again where it gives less, and the socket's sends wait
+    /// until it is. While the socket is connecting it is EINVAL, though
+    /// the level is kept.
     fn bt_set_security(&self, level: u32, value: &[u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         let rfcomm = self.protocol == BTPROTO_RFCOMM;
@@ -7817,27 +7992,34 @@ impl SocketFile {
             sec_level,
             listen,
             channel,
+            connect,
             ..
         } = &mut *state
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
         };
-        if let Some(ch) = channel.filter(|_| !rfcomm && wanted > *sec_level) {
-            let given =
-                bt::bt_link_state(ch.dev, ch.handle).is_some_and(|link| link.sec_level >= wanted);
-            if !given {
-                return SocketOpResult::Err(SockError::NotSupported);
-            }
-        }
         *sec_level = wanted;
         if let Some(l) = listen {
             bt::bt_update_listener(l.dev, l.listener(rfcomm, wanted));
+        }
+        if rfcomm {
+            return SocketOpResult::Ok(0);
+        }
+        let ask = level == SOL_BLUETOOTH;
+        let (connected, connecting) = (*channel, connect.is_some());
+        // Securing a link talks to its controller, which may sleep.
+        drop(state);
+        if let Some(ch) = connected {
+            bt::bt_secure_channel(ch.dev, ch.handle, ch.local_cid, wanted, ask);
+        } else if connecting && ask {
+            return SocketOpResult::Err(SockError::InvalidArg);
         }
         SocketOpResult::Ok(0)
     }
 
     /// The reading half of [`Self::bt_set_security`]. A connected L2CAP
-    /// socket reports the level and key length its link has.
+    /// socket reports the level its channel has, which is what it asked for
+    /// last or what the link was given since, and the link's key length.
     fn bt_get_security(&self, level: u32, buf: &mut [u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         if level == SOL_BLUETOOTH && !self.bt_type_has_security() {
@@ -7853,7 +8035,7 @@ impl SocketFile {
         let (value, len) = if level == SOL_BLUETOOTH {
             let link = channel
                 .filter(|_| self.protocol == BTPROTO_L2CAP)
-                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle));
+                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle, ch.local_cid));
             let (level, key_size) = link.map_or((*sec_level, 0), |l| (l.sec_level, l.key_size));
             ([level, key_size, 0, 0], 2)
         } else {
@@ -9699,12 +9881,6 @@ impl SocketFile {
                 Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
-        let read_u32 = |slot: &[u8]| -> Result<u32, SockError> {
-            if slot.len() < 4 {
-                return Err(SockError::InvalidArg);
-            }
-            Ok(u32::from_ne_bytes([slot[0], slot[1], slot[2], slot[3]]))
-        };
         // Linux `do_sock_setsockopt`: a non-SOL_SOCKET level on a family whose
         // proto_ops has no `setsockopt` (AF_UNIX) is -EOPNOTSUPP.
         if self.domain == AF_UNIX && level != SOL_SOCKET {
@@ -9743,6 +9919,10 @@ impl SocketFile {
         if let Some(r) = self.sockopt_set_ext(level, name, value) {
             return r;
         }
+        // Only `netlink_setsockopt` knows this level (`ip_setsockopt`: -ENOPROTOOPT).
+        if level == SOL_NETLINK && self.domain != AF_NETLINK {
+            return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
         if level == SOL_NETLINK {
             // `netlink_setsockopt` reads the int only when
             // `optlen >= sizeof(int)`; a shorter value is treated as 0.
@@ -9750,11 +9930,16 @@ impl SocketFile {
             let flag = value != 0;
             match name {
                 NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
-                    if !self.netlink_groups_allowed(name == NETLINK_ADD_MEMBERSHIP) {
+                    if !self.netlink_groups_allowed(false) {
                         return SocketOpResult::Err(SockError::PermDenied);
                     }
-                    if value == 0 {
+                    // "if (!val || val - 1 >= nlk->ngroups) return -EINVAL;"
+                    if value == 0 || value > self.netlink_realloc_groups() {
                         return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    // `nlk->netlink_bind`: what the protocol itself asks.
+                    if name == NETLINK_ADD_MEMBERSHIP && !self.netlink_groups_allowed(true) {
+                        return SocketOpResult::Err(SockError::PermDenied);
                     }
                     if name == NETLINK_ADD_MEMBERSHIP {
                         self.netlink_memberships.lock().insert(value);
@@ -9783,37 +9968,24 @@ impl SocketFile {
             }
             return SocketOpResult::Ok(0);
         }
+        let result = self.store_sockopt(level, name, value);
+        if !matches!(result, SocketOpResult::Ok(_)) {
+            return result;
+        }
         // Kernel TCB pushdown: when the socket is bound to a real
         // narf_net::tcp_stack TCB, forward TCP-layer options through
         // the kernel API so the negotiation actually takes effect on
-        // the wire. Options we don't recognise here fall through and
-        // are stored in `self.options` for round-trip purposes.
+        // the wire. This comes after the value is stored: see
+        // `update_tcb`.
         if level == IPPROTO_TCP {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
+            self.update_tcb(|id, opts| {
                 if name == TCP_CONGESTION {
-                    if let Ok(s) = core::str::from_utf8(value) {
-                        let name = s.trim_end_matches('\0');
-                        let _ = narf_net::tcp_stack::setsockopt_str(
-                            id,
-                            narf_net::tcp_stack::TCP_CONGESTION,
-                            name,
-                        );
-                    }
+                    let _ = narf_net::tcp_stack::setsockopt_str(
+                        id,
+                        narf_net::tcp_stack::TCP_CONGESTION,
+                        &opts.tcp_congestion,
+                    );
                 } else {
-                    let raw = match read_u32(value) {
-                        Ok(v) => v as i32,
-                        Err(_) => 0,
-                    };
                     let kid: Option<i32> = match name {
                         TCP_NODELAY => Some(narf_net::tcp_stack::TCP_NODELAY),
                         TCP_KEEPIDLE => Some(narf_net::tcp_stack::TCP_KEEPIDLE),
@@ -9834,34 +10006,33 @@ impl SocketFile {
                         _ => None,
                     };
                     if let Some(opt) = kid {
-                        let _ = narf_net::tcp_stack::setsockopt_int(id, opt, raw);
+                        let stored = tcb_int_options(opts)
+                            .into_iter()
+                            .find_map(|(o, v)| (o == opt).then_some(v));
+                        // One that `options` does not keep goes as it came.
+                        let value = stored.or_else(|| read_u32(value).ok().map(|v| v as i32));
+                        if let Some(value) = value {
+                            let _ = narf_net::tcp_stack::setsockopt_int(id, opt, value);
+                        }
                     }
                 }
-            }
+            });
         }
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
-                let raw = match read_u32(value) {
-                    Ok(v) => v as i32,
-                    Err(_) => 0,
-                };
+            self.update_tcb(|id, opts| {
                 let _ = narf_net::tcp_stack::setsockopt_int(
                     id,
                     narf_net::tcp_stack::TCP_KEEPALIVE,
-                    raw,
+                    i32::from(opts.keepalive),
                 );
-            }
+            });
         }
+        result
+    }
+
+    /// Check an option of the levels that [`Self::handle_setsockopt`] leaves,
+    /// and store it in `options`.
+    fn store_sockopt(&self, level: u32, name: u32, value: &[u8]) -> SocketOpResult {
         if level == SOL_SOCKET && name == SO_ATTACH_FILTER {
             // Linux `copy_bpf_fprog_from_user` requires the native 16-byte
             // sock_fprog exactly: u16 len, six bytes padding, u64 filter.
@@ -9924,29 +10095,12 @@ impl SocketFile {
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
-        // `do_ipv6_setsockopt(IPV6_V6ONLY)` rejects a short integer and any
-        // socket that already owns a local port (`inet->inet_num`). Check
-        // before taking `options`: datagram bind lookup takes state before
-        // options, so reversing that order here would deadlock concurrent
-        // bind/setsockopt calls.
         if level == IPPROTO_IPV6 && name == IPV6_V6ONLY && self.domain == AF_INET6 {
-            if value.len() < 4 {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            let bound = match &*self.state.lock() {
-                SocketState::Inet6Dgram { local_port, .. } => *local_port != 0,
-                SocketState::Inet6Listener { port, .. } => *port != 0,
-                _ => false,
+            return match read_u32(value) {
+                Ok(v) => self.set_ipv6_v6only(v != 0),
+                Err(e) => SocketOpResult::Err(e),
             };
-            if bound {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
         }
-        // The connection `IP_TOS` re-prioritises, looked up before taking
-        // `options` (state before options, as above).
-        let tos_tcb = (level == IPPROTO_IP && name == IP_TOS)
-            .then(|| self.kernel_tcb_id())
-            .flatten();
         let mut opts = self.options.lock();
         match (level, name) {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
@@ -10154,8 +10308,12 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => match read_u32(value) {
                 Ok(0) => {
+                    // `state` before `options`, and held until the value is
+                    // stored.
+                    drop(opts);
+                    let state = self.state.lock();
                     let is_close = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener {
                                 listening: false,
@@ -10169,7 +10327,7 @@ impl SocketFile {
                     if !is_close {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_window_clamp = 0;
+                        self.options.lock().tcp_window_clamp = 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10232,8 +10390,10 @@ impl SocketFile {
             },
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => match read_u32(value) {
                 Ok(v) if v <= 1 => {
+                    drop(opts);
+                    let state = self.state.lock();
                     let valid_state = matches!(
-                        &*self.state.lock(),
+                        &*state,
                         SocketState::Fresh
                             | SocketState::InetListener { .. }
                             | SocketState::Inet6Listener { .. }
@@ -10241,7 +10401,7 @@ impl SocketFile {
                     if !valid_state {
                         SocketOpResult::Err(SockError::InvalidArg)
                     } else {
-                        opts.tcp_fastopen_no_cookie = v != 0;
+                        self.options.lock().tcp_fastopen_no_cookie = v != 0;
                         SocketOpResult::Ok(0)
                     }
                 }
@@ -10315,13 +10475,14 @@ impl SocketFile {
                     // `__ip_sock_set_tos`: a changed TOS also sets
                     // `sk->sk_priority = rt_tos2priority(tos)`.
                     if opts.ip_tos != tos {
+                        opts.ip_tos = tos;
                         opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
-                        if let Some(id) = tos_tcb {
+                        drop(opts);
+                        self.update_tcb(|id, opts| {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
                             let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
-                        }
+                        });
                     }
-                    opts.ip_tos = tos;
                     SocketOpResult::Ok(0)
                 }
                 None => {
@@ -10347,13 +10508,6 @@ impl SocketFile {
                     _ => SocketOpResult::Err(SockError::InvalidArg),
                 }
             }
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => match read_u32(value) {
-                Ok(v) => {
-                    opts.ipv6_v6only = v != 0;
-                    SocketOpResult::Ok(0)
-                }
-                Err(e) => SocketOpResult::Err(e),
-            },
             // Linux's protocol option handlers return ENOPROTOOPT from their
             // default arm. Never claim an unknown feature was enabled: doing
             // so is especially dangerous for transport/security offloads.
@@ -10454,6 +10608,10 @@ impl SocketFile {
         {
             return SocketOpResult::Err(SockError::NoProtoOpt);
         }
+        // Only `netlink_getsockopt` knows this level.
+        if level == SOL_NETLINK && self.domain != AF_NETLINK {
+            return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
         if level == SOL_SOCKET && name == SO_ERROR {
             // Linux `sk_getsockopt`: `-sock_error(sk)`, else the soft error,
             // each cleared once read. A kernel-TCP socket's errors live on its
@@ -10532,6 +10690,8 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 let bytes = name.as_bytes();
+                // `sock_getbindtodevice`: a name in an array of IFNAMSIZ.
+                let bytes = &bytes[..bytes.len().min(IFNAMSIZ - 1)];
                 buf[..bytes.len()].copy_from_slice(bytes);
                 buf[bytes.len()] = 0;
                 SocketOpResult::OptValue { n: bytes.len() + 1 }
@@ -10591,6 +10751,9 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
             (IPPROTO_TCP, TCP_INFO) => {
+                // Nothing here comes from `options`, which `state` is not
+                // taken under.
+                drop(opts);
                 // Linux UAPI `struct tcp_info`; retain the current full size so
                 // newer callers can probe it, while unknown metrics stay zero.
                 let mut info = [0u8; 288];
@@ -10674,8 +10837,10 @@ impl SocketFile {
             // `do_ip_getsockopt` IP_MTU: no cached route (unconnected) →
             // ENOTCONN.
             (IPPROTO_IP, IP_MTU) => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::InetConnected { .. }
                         | SocketState::InetWired { .. }
                         | SocketState::Inet6Wired { .. }
@@ -10685,15 +10850,18 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_ip(buf, opts.ip_mtu)
+                let mtu = self.options.lock().ip_mtu;
+                write_ip(buf, mtu)
             }
             (IPPROTO_IP, IP_MULTICAST_TTL) => write_ip(buf, opts.ip_multicast_ttl),
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => {
                 write_bool(buf, opts.ipv6_v6only)
             }
             (IPPROTO_IPV6, IPV6_MTU) if self.domain == AF_INET6 => {
+                drop(opts);
+                let state = self.state.lock();
                 let connected = matches!(
-                    &*self.state.lock(),
+                    &*state,
                     SocketState::Inet6Connected { .. }
                         | SocketState::Inet6Wired { .. }
                         | SocketState::Inet6Dgram { peer: Some(_), .. }
@@ -10702,7 +10870,8 @@ impl SocketFile {
                 if !connected {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
-                write_u32(buf, opts.ipv6_mtu)
+                let mtu = self.options.lock().ipv6_mtu;
+                write_u32(buf, mtu)
             }
             (SOL_NETLINK, NETLINK_PKTINFO) => {
                 write_bool(buf, self.netlink_pktinfo.load(Ordering::Acquire))
@@ -10729,13 +10898,9 @@ impl SocketFile {
                 // holds. `OptValue { n }` therefore carries the required
                 // length, not the bytes written; the syscall handler copies
                 // `min(n, in_len)` bytes back and writes `n` into optlen.
+                let required = self.netlink_list_memberships_len();
+                let fill = core::cmp::min(buf.len() / 4 * 4, required);
                 let memberships = self.netlink_memberships.lock();
-                let words = memberships
-                    .last()
-                    .map(|group| (*group as usize).div_ceil(32))
-                    .unwrap_or(0);
-                let required = words * 4;
-                let fill = core::cmp::min(buf.len() / 4, words) * 4;
                 buf[..fill].fill(0);
                 for group in memberships.iter().copied() {
                     let word = (group as usize - 1) / 32;
@@ -12638,6 +12803,9 @@ impl SocketFile {
                         // still send. `close()` on the ring also latched
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12665,6 +12833,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12743,14 +12913,18 @@ impl SocketFile {
     /// is SS_CONNECTING with its TCB, and this connect returns EINPROGRESS (a
     /// blocking caller then waits). A socket that stopped being connectable
     /// meanwhile keeps its state; the new TCB is aborted and it is EISCONN.
+    ///
+    /// `state` is locked before the options are copied and until the TCB can be
+    /// found by it, so an option that is set meanwhile is not lost (see
+    /// [`Self::update_tcb`]).
     fn inet_connect_begun(&self, tcb_id: u32, wired: SocketState) -> SocketOpResult {
-        self.apply_tcp_options_to_tcb(tcb_id);
         let mut state = self.state.lock();
         if !Self::inet_stream_connectable(&state) {
             drop(state);
             let _ = narf_net::tcp_stack::close_linger(tcb_id, true);
             return SocketOpResult::Err(SockError::AlreadyConnected);
         }
+        self.apply_tcp_options_to_tcb(tcb_id);
         *state = wired;
         self.inet_connecting.store(true, Ordering::Release);
         drop(state);
@@ -12853,14 +13027,19 @@ impl SocketFile {
     /// established association or stop listening, keeping any bound port.
     fn inet_stream_disconnect(self: &Arc<Self>) {
         self.inet_connecting.store(false, Ordering::Release);
+        // `tcp_set_state(sk, TCP_CLOSE)` unhashes, a listener too.
+        self.psock_unhash();
         let mut state = self.state.lock();
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
                 tx.close();
                 rx.close();
+                let (rx, tx) = (rx.clone(), tx.clone());
                 *state = SocketState::Fresh;
                 drop(state);
+                // The peer gets the RST.
+                Self::psock_loopback_fin(&rx, &tx, true);
                 // The socket is unbound again, so its port goes back.
                 self.inet_tcp_release_port();
                 self.inet6_release_port();
@@ -13424,6 +13603,10 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::NoBufs);
                 }
                 payload.extend_from_slice(buf);
+                let truesize = send_room::dgram_truesize(buf.len());
+                let Some(memory) = KernelCharge::current(truesize as u64) else {
+                    return SocketOpResult::Err(SockError::NoBufs);
+                };
                 let mut path_key = None;
                 let dest_sock = match &dest_addr {
                     // `unix_peer_get`: without an address nothing is looked up,
@@ -13530,10 +13713,11 @@ impl SocketFile {
                 if let SocketState::UnixDgram {
                     inbox,
                     send_waiters,
+                    peer,
                     ..
                 } = &mut *ds
                 {
-                    if unix_recvq_full(inbox.len()) {
+                    if dest_sock.unix_recvq_full(inbox.len(), peer.as_ref(), self) {
                         if let Some(room) = self.send_room.as_ref() {
                             send_waiters.add(room);
                         }
@@ -13543,7 +13727,7 @@ impl SocketFile {
                 // The last thing that can fail, so that a charge is always for
                 // a message that is on its way.
                 let wmem = match self.send_room.as_ref() {
-                    Some(room) => match room.charge(send_room::dgram_truesize(buf.len())) {
+                    Some(room) => match room.charge(truesize, memory) {
                         Some(charge) => Some(charge),
                         None => return no_room(),
                     },
@@ -13668,7 +13852,7 @@ impl SocketFile {
                             self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
                         }
                         // `unix_dgram_recvmsg` wakes `u->peer_wait`.
-                        if !unix_recvq_full(inbox.len()) {
+                        if inbox.len() <= self.dgram_backlog as usize {
                             send_waiters.wake();
                         }
                         // Stash this record's ancillary data against the
@@ -14170,6 +14354,9 @@ impl SocketFile {
                         // AF_INET arm): RDHUP for the peer, no HUP until
                         // both directions are closed.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -14191,6 +14378,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -14356,7 +14545,11 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
-            return Err(SockError::Pipe);
+            // `sk_stream_error`: a pending `sk_err` instead, if there is one.
+            let error = (self.domain != AF_UNIX)
+                .then(|| self.take_pending_error())
+                .flatten();
+            return Err(error.unwrap_or(SockError::Pipe));
         }
         let automatic_cred = (self.domain == AF_UNIX
             && (self.passcred() || tx.captures_credentials()))
@@ -14464,6 +14657,10 @@ impl SocketFile {
         {
             let id = *tcb_id;
             drop(state);
+            // A socket in a sockmap (`tcp_bpf_recvmsg`).
+            if let Some(r) = self.psock_tcp_recv(id, buf, flags) {
+                return r.map(|n| (n, None));
+            }
             // Ok(0) is EOF (peer FIN, or a shut-down / torn-down socket);
             // EAGAIN only when the connection is live with nothing queued.
             // Previously every empty read was EAGAIN, so a reader never saw
@@ -14557,8 +14754,16 @@ impl SocketFile {
             && tx.take_reset()
         {
             Err(SockError::Stack(errno::ECONNRESET as i32))
-        } else if n == 0 && !buf.is_empty() && !rx.is_closed() {
-            Err(SockError::WouldBlock)
+        } else if n == 0
+            && !buf.is_empty()
+            // The end of the stream comes after what the socket's psock still
+            // has for this reader, and after what it put in the ring since.
+            && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
+        {
+            // `tcp_recvmsg_locked`: a pending `sk_err` (a redirect out of this
+            // socket that broke) instead of waiting.
+            let error = inet.then(|| self.take_pending_error()).flatten();
+            Err(error.unwrap_or(SockError::WouldBlock))
         } else {
             Ok((n, None))
         }
@@ -14773,16 +14978,9 @@ impl SocketFile {
 
 const RING_CAP: usize = 64 * 1024;
 
-/// Linux's default `sk_sndbuf` (`net.core.wmem_default`), which a fresh
-/// AF_UNIX socket starts with.
+/// What a ring takes for the `sk_sndbuf` of its sender until the first send
+/// says it: Linux's default (`net.core.wmem_default`).
 const UNIX_DEFAULT_SNDBUF: usize = 212_992;
-
-/// Largest transfer that takes the synchronous handoff on the AF_UNIX
-/// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
-/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
-/// ordinary wake so the running endpoint can batch.
-const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
 
 /// A blocked reader or writer of a stream waits on its ring's cell with the
 /// task's own wait entry (Linux: `DEFINE_WAIT` on `sk_sleep(sk)`), and the
@@ -14884,11 +15082,7 @@ impl Drop for SocketFile {
         // (idempotent with `unregister` on the close path); the
         // peer sees EOF and is woken to observe it.
         if let Some(id) = self.alt_id() {
-            let peer = narf_net::alt_proto::alt_peer_id(id);
-            narf_net::alt_proto::alt_close(id);
-            if let Some(peer) = peer {
-                alt::wake_alt_socket(peer);
-            }
+            alt::close_alt_endpoint(id);
         }
         // Reports for frames still in flight would reach a socket nobody
         // reads.
@@ -14965,11 +15159,15 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let (linger_on, linger_sec) = {
+            // `inet_release`: "If the close is due to the process exiting, we
+            // never linger". Nor may a destructor wait at all: it runs
+            // wherever the last reference goes. close(2) waited in
+            // `unregister`.
+            let abort = {
                 let opts = self.options.lock();
-                (opts.linger_on, opts.linger_sec)
+                opts.linger_on && opts.linger_sec == 0
             };
-            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
+            let _ = narf_net::tcp_stack::close_linger(id, abort);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:
@@ -14982,6 +15180,10 @@ impl Drop for SocketFile {
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
+        if let Some((rx, tx)) = self.loopback_rings() {
+            // `tcp_close`: a FIN, or an RST when received data was unread.
+            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+        }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
             // unread data leaves its peer ECONNRESET in `sk_err`. The peer's
@@ -15073,6 +15275,9 @@ struct RingSample {
     shutdown: u8,
     reset: bool,
     urgent: bool,
+    /// The ring is closed, but the reader's sockmap psock still has bytes
+    /// from before that ([`sockmap::RingPsock::eof_held`]).
+    eof_held: bool,
 }
 
 struct RingInner {
@@ -15085,6 +15290,8 @@ struct RingInner {
     /// Sum of the charges of [`Self::packets`] ([`send_room::dgram_truesize`]),
     /// the sender's `sk_wmem_alloc` as [`Self::stream_wmem`] is for a stream.
     packet_wmem: usize,
+    /// Charged for the memory of the units and records of an AF_UNIX pair.
+    memory: send_room::MemoryStock,
     /// Ancillary batch attached to each receiving task's most recent read.
     /// A shared socket may have concurrent readers; a socket-global slot lets
     /// the second dequeue overwrite the first record before recvmsg builds its
@@ -15153,6 +15360,11 @@ struct StreamCredMarker {
 }
 
 impl RingInner {
+    /// The sender's `sk_wmem_alloc`: of the units of a stream or of records.
+    fn charged(&self) -> usize {
+        self.stream_wmem + self.packet_wmem
+    }
+
     /// Writable: `unix_writable` — `sk_wmem_alloc << 2 <= sk_sndbuf` — while
     /// AF_UNIX stream units or packet records are in flight; otherwise the byte
     /// cap that bounds loopback-INET streams.
@@ -15174,8 +15386,9 @@ impl RingInner {
         self.buf = VecDeque::new();
         self.stream_read_seq = self.stream_write_seq;
         self.stream_cred_markers.clear();
-        self.release_consumed_units();
         self.packet_wmem = 0;
+        self.release_consumed_units();
+        self.memory = send_room::MemoryStock::default();
         let mut rights: Vec<_> = controls.into_iter().map(|control| control.fds).collect();
         rights.extend(packets.into_iter().map(|packet| packet.fds));
         rights
@@ -15192,6 +15405,8 @@ impl RingInner {
             self.stream_wmem = self.stream_wmem.saturating_sub(unit.charge);
             self.stream_units.pop_front();
         }
+        let queued = self.charged();
+        self.memory.trim(queued);
     }
 
     /// Cap a receive of `n` bytes from `start` at the end of the first send
@@ -15225,6 +15440,7 @@ impl RingBuf {
                 buf: VecDeque::new(),
                 packets: VecDeque::new(),
                 packet_wmem: 0,
+                memory: send_room::MemoryStock::default(),
                 delivered_ancillary: BTreeMap::new(),
                 stream_read_seq: 0,
                 stream_write_seq: 0,
@@ -15314,14 +15530,16 @@ impl RingBuf {
     /// This is the job the per-ring readable/writable edge tokens used to
     /// do.
     ///
-    /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
-    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
-    /// to a sender that is about to block, or to an idle CPU of the sender's
-    /// cache, and is placed like any other wakee when neither fits. Bulk
-    /// transfers keep the ordinary wake so the running endpoint can batch.
-    /// Closed rings always wake all and never take the urgent route.
-    fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
+    /// The selected exclusive waiter is woken synchronously, for every size and
+    /// after the cell's lock (`narf_scheduler::SyncWakes`): Linux
+    /// `sock_def_readable` and `unix_write_space` call
+    /// `wake_up_interruptible_sync_poll` whatever was transferred. Such a wake
+    /// does not ask to preempt the task that is still sending, so a bulk sender
+    /// can batch. Its waiter comes to a waker that is about to block, or goes to
+    /// an idle CPU of the waker's cache, and is placed like any other wakee when
+    /// neither fits. Closed rings wake all, as `sk_state_change` does, and under
+    /// the cell's lock.
+    fn publish_sampled(&self, event: u32, sample: RingSample) {
         let RingSample {
             seq,
             data,
@@ -15329,9 +15547,10 @@ impl RingBuf {
             shutdown,
             reset,
             urgent: urgent_pending,
+            eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
-        let readable = data || closed;
+        let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
@@ -15352,10 +15571,10 @@ impl RingBuf {
         if writable {
             add |= POLL_OUT | POLL_WRNORM;
         }
-        if closed {
+        if closed && !eof_held {
             add |= crate::epoll::EPOLLRDHUP;
         }
-        if shutdown & Self::HUNG_UP != 0 {
+        if shutdown & Self::HUNG_UP != 0 && !eof_held {
             add |= POLL_HUP;
         }
         if reset {
@@ -15378,11 +15597,7 @@ impl RingBuf {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
             self.readiness.publish_sample_wake_all(seq, add, clear);
-        } else if urgent {
-            // Linux `sock_def_readable` / `unix_write_space`:
-            // `wake_up_interruptible_sync_poll`. The selected sleeper is
-            // handed to the scheduler as a synchronous wake, which does not
-            // ask to preempt the task that is still sending.
+        } else {
             let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
@@ -15393,8 +15608,6 @@ impl RingBuf {
             );
             // The cell's lock is gone: wake what was selected.
             drop(wakes);
-        } else {
-            self.readiness.publish_sample(seq, add, clear, event);
         }
     }
 
@@ -15405,11 +15618,13 @@ impl RingBuf {
     /// that still saw the ring open has the smaller number.
     fn sample(&self, g: &mut RingInner) -> RingSample {
         g.sample_seq += 1;
+        let shutdown = self.shutdown.load(Ordering::Acquire);
         RingSample {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
-            space: g.has_space(),
-            shutdown: self.shutdown.load(Ordering::Acquire),
+            space: self.psock.has_space().unwrap_or_else(|| g.has_space()),
+            eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
+            shutdown,
             reset: self.reset.load(Ordering::Acquire),
             urgent: g.urgent_byte.is_some(),
         }
@@ -15422,7 +15637,7 @@ impl RingBuf {
             g.urgent_byte = Some(byte);
             self.sample(&mut g)
         };
-        self.publish_sampled(narf_filesystem::POLL_PRI, sample, true);
+        self.publish_sampled(narf_filesystem::POLL_PRI, sample);
     }
 
     /// Whether an urgent byte waits for `recv(MSG_OOB)`.
@@ -15443,7 +15658,7 @@ impl RingBuf {
             (byte, sample)
         };
         if byte.is_some() && !peek {
-            self.publish_sampled(0, sample, false);
+            self.publish_sampled(0, sample);
         }
         byte
     }
@@ -15457,7 +15672,7 @@ impl RingBuf {
             let mut g = self.inner.lock();
             self.sample(&mut g)
         };
-        self.publish_sampled(event, sample, false);
+        self.publish_sampled(event, sample);
     }
 
     /// The durable readiness cell shared by both endpoints of this ring. The
@@ -15471,13 +15686,19 @@ impl RingBuf {
     /// Wake the next exclusive waiter for `bit` when that level is still up.
     /// No edge is published and no observer is notified: this only passes on
     /// work a woken waiter left behind (see `SocketFile::unix_stream_relay`).
+    /// The wake is synchronous and after the cell's lock, like the one it
+    /// passes on ([`Self::publish_sampled`]).
     fn relay(&self, bit: u32) {
         if bit == 0 || !self.readiness.has_waiters() {
             return;
         }
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _ = self
             .readiness
-            .set_event_with_continuation(0, 0, 0, bit, |_, waker| waker.wake_by_ref());
+            .set_event_with_continuation(0, 0, 0, bit, |task_id, waker| {
+                wakes.add(task_id, waker);
+            });
+        drop(wakes);
     }
 
     #[inline]
@@ -15536,11 +15757,7 @@ impl RingBuf {
         // publish_sampled only fires with no waiter armed, so no EPOLLET
         // reader can be waiting for that edge.
         if n != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(n)
     }
@@ -15583,6 +15800,28 @@ impl RingBuf {
             }
             let unit = (src.len() - sent).min(unit_max);
             let first = sent == 0;
+            let charge = unix_skb_truesize(unit);
+            let queued = g.charged() + charge;
+            if let Some(need) = g.memory.need(queued) {
+                drop(g);
+                let memory = need.charge();
+                g = self.inner.lock();
+                let error = match memory {
+                    None => SockError::NoBufs,
+                    Some(_) if self.is_closed() => SockError::Pipe,
+                    Some(memory) => {
+                        if g.memory.add(memory) {
+                            // Look again at what may have changed meanwhile.
+                            continue;
+                        }
+                        SockError::NoBufs
+                    }
+                };
+                if first {
+                    return Err(error);
+                }
+                break;
+            }
             let reserved = g.buf.try_reserve(unit).is_ok()
                 && g.stream_units.try_reserve(1).is_ok()
                 && (!first
@@ -15617,7 +15856,6 @@ impl RingBuf {
                     g.stream_tail_cred = cred;
                 }
             }
-            let charge = unix_skb_truesize(unit);
             g.stream_units.push_back(StreamUnit { end, charge });
             g.stream_wmem = g.stream_wmem.saturating_add(charge);
             sent += unit;
@@ -15628,11 +15866,7 @@ impl RingBuf {
         // write so an EPOLLET reader re-fires on bytes appended before it
         // drained.
         if sent != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                sent <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(sent)
     }
@@ -15664,8 +15898,24 @@ impl RingBuf {
         if src.len() > g.sndbuf.saturating_sub(32) {
             return Err(SockError::MsgSize);
         }
-        if g.packet_wmem >= g.sndbuf {
-            return Err(SockError::WouldBlock);
+        let charge = send_room::dgram_truesize(src.len());
+        loop {
+            if g.packet_wmem >= g.sndbuf {
+                return Err(SockError::WouldBlock);
+            }
+            let queued = g.charged() + charge;
+            let Some(need) = g.memory.need(queued) else {
+                break;
+            };
+            drop(g);
+            let memory = need.charge().ok_or(SockError::NoBufs)?;
+            g = self.inner.lock();
+            if self.is_closed() {
+                return Err(SockError::Pipe);
+            }
+            if !g.memory.add(memory) {
+                return Err(SockError::NoBufs);
+            }
         }
         g.packets.try_reserve(1).map_err(|_| SockError::NoMemory)?;
         let mut data = Vec::new();
@@ -15673,14 +15923,10 @@ impl RingBuf {
             .map_err(|_| SockError::NoMemory)?;
         data.extend_from_slice(src);
         g.packets.push_back(PacketRecord { data, fds, cred });
-        g.packet_wmem += send_room::dgram_truesize(src.len());
+        g.packet_wmem += charge;
         let sample = self.sample(&mut g);
         drop(g);
-        self.publish_sampled(
-            narf_filesystem::POLL_IN,
-            sample,
-            src.len() <= UNIX_URGENT_HANDOFF_MAX,
-        );
+        self.publish_sampled(narf_filesystem::POLL_IN, sample);
         Ok(src.len())
     }
 
@@ -15759,11 +16005,7 @@ impl RingBuf {
         if n != 0 {
             // Draining bytes can clear POLL_IN (ring now empty) and set POLL_OUT
             // (space freed); republish so a writer parked on this ring wakes.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         n
     }
@@ -15840,6 +16082,8 @@ impl RingBuf {
             g.packet_wmem = g
                 .packet_wmem
                 .saturating_sub(send_room::dgram_truesize(full));
+            let queued = g.charged();
+            g.memory.trim(queued);
             (packet.cred, packet.fds.detach())
         };
         if cred.is_some() || !fds.is_empty() {
@@ -15851,11 +16095,7 @@ impl RingBuf {
             drop(g);
             // A record was consumed: POLL_IN may fall (queue now empty) and
             // POLL_OUT may rise; republish for a writer parked on this ring.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                copied <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         Some((copied, full))
     }
@@ -15929,7 +16169,14 @@ impl RingBuf {
     }
 
     fn has_space(&self) -> bool {
-        self.inner.lock().has_space()
+        self.psock
+            .has_space()
+            .unwrap_or_else(|| self.inner.lock().has_space())
+    }
+
+    /// What is queued, as charged to the sending endpoint.
+    fn charged(&self) -> usize {
+        self.inner.lock().charged()
     }
 
     /// Record the sending endpoint's `sk_sndbuf`, which bounds how much it
@@ -16872,8 +17119,8 @@ kernel_test_in!(
 );
 
 /// #4095 item 1: the datagram receive queue is bounded by
-/// `net.unix.max_dgram_qlen` (512): `unix_recvq_full` is queue
-/// length > backlog, so 513 datagrams queue, the next send is
+/// `net.unix.max_dgram_qlen`: `unix_recvq_full` is queue
+/// length > backlog, so one more than that queue, the next send is
 /// WouldBlock (blocking parks, nonblocking -EAGAIN), a connected
 /// sender polls not-writable while full, and one receive reopens it.
 fn smoke_unix_dgram_recvq_bound() -> TestResult {
@@ -16906,7 +17153,7 @@ fn smoke_unix_dgram_recvq_bound() -> TestResult {
     ) {
         return TestResult::Fail("failed to raise the sender's SO_SNDBUF");
     }
-    for i in 0..=UNIX_MAX_DGRAM_QLEN {
+    for i in 0..=receiver.dgram_backlog {
         if !matches!(
             sender.dispatch_op(SocketOp::Send {
                 buf: b"x",
@@ -16951,7 +17198,7 @@ fn smoke_unix_dgram_recvq_bound() -> TestResult {
     if room.cell().mask() & narf_filesystem::POLL_OUT == 0 {
         return TestResult::Fail("the receive did not wake the waiting sender");
     }
-    // 512 queued is not full (full is > backlog): writable again,
+    // The backlog queued is not full (full is > backlog): writable again,
     // and one more datagram fits.
     if sender.poll_readiness() & narf_filesystem::POLL_OUT == 0 {
         return TestResult::Fail("sender did not poll writable after drain");
@@ -17143,7 +17390,7 @@ kernel_test_in!(
 /// `SIOCOUTQ` (0x5411) MUST be recognised and succeed. dbus-broker issues it
 /// after every socket write; an ENOTTY there is FATAL — the broker exit(1)s,
 /// dbus.service restarts, the system bus splits, and the desktop never comes
-/// up. AF_UNIX reports 0. A real `&mut i32` backs the `copy_to_user` the ioctl performs.
+/// up. With nothing sent it is 0. A real `&mut i32` backs the `copy_to_user` the ioctl performs.
 fn smoke_socket_ioctl_siocoutq_is_zero() -> TestResult {
     // `SocketFile::ioctl` exercises the real uaccess path. The destination is
     // a kernel-test stack slot standing in for a user `int`, so opt this test
@@ -18480,7 +18727,8 @@ kernel_test_in!(
 /// holds only the wait-queue lock. A send must wake its reader with neither
 /// the sender's state lock nor the ring's own lock held. The sleeping reader is
 /// woken after the wait-queue lock as well, with interrupts enabled, so that
-/// the scheduler looks for an idle CPU for it.
+/// the scheduler looks for an idle CPU for it. The size does not matter: this
+/// used to end at 4096 bytes.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18540,11 +18788,11 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     {
         return TestResult::Fail("empty ring was readable");
     }
-    let sent = sender.unix_sendmsg(b"x", Vec::new(), None);
+    let sent = sender.unix_sendmsg(&[b'x'; 5000], Vec::new(), None);
     // The observer's registration holds the probe, and the probe the socket.
     tx.readiness().disarm(0x5c6e_3002);
     node.finish();
-    if !matches!(sent, Ok(1)) {
+    if !matches!(sent, Ok(5000)) {
         return TestResult::Fail("stream send failed");
     }
     if probe.held.load(Ordering::Relaxed) != 0 {
@@ -19181,7 +19429,7 @@ kernel_test_in!(
 
 fn smoke_netlink_lists_high_membership_groups() -> TestResult {
     let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
-    for group in [2u32, 65] {
+    for group in [2u32, 33] {
         if !matches!(
             sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group.to_ne_bytes()),
             SocketOpResult::Ok(0)
@@ -19189,15 +19437,16 @@ fn smoke_netlink_lists_high_membership_groups() -> TestResult {
             return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected a valid group");
         }
     }
-    let mut bitmap = [0u8; 12];
+    let mut bitmap = [0u8; 8];
+    let len = sock.netlink_list_memberships_len();
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut bitmap),
-        SocketOpResult::OptValue { n: 12 }
+        SocketOpResult::OptValue { n } if n == len && n >= 8
     ) {
         return TestResult::Fail("NETLINK_LIST_MEMBERSHIPS returned the wrong size");
     }
     if u32::from_ne_bytes(bitmap[0..4].try_into().unwrap_or([0; 4])) != 0b10
-        || u32::from_ne_bytes(bitmap[8..12].try_into().unwrap_or([0; 4])) != 1
+        || u32::from_ne_bytes(bitmap[4..8].try_into().unwrap_or([0; 4])) != 1
     {
         return TestResult::Fail("NETLINK_LIST_MEMBERSHIPS returned the wrong bitmap");
     }
@@ -19277,25 +19526,26 @@ fn smoke_netlink_list_memberships_reports_required_length() -> TestResult {
         return TestResult::Fail("empty membership set did not report zero length");
     }
     if !matches!(
-        sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &65u32.to_ne_bytes()),
+        sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &33u32.to_ne_bytes()),
         SocketOpResult::Ok(0)
     ) {
-        return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected group 65");
+        return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected group 33");
     }
-    // group 65 needs 3 u32 words = 12 bytes. An empty query still reports 12.
+    // The RTNLGRP_MAX groups need two u32 words = 8 bytes, and an empty query
+    // reports them.
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut empty),
-        SocketOpResult::OptValue { n: 12 }
-    ) || sock.netlink_list_memberships_len() != 12
+        SocketOpResult::OptValue { n: 8 }
+    ) || sock.netlink_list_memberships_len() != 8
     {
-        return TestResult::Fail("length query did not report the required 12 bytes");
+        return TestResult::Fail("length query did not report the required 8 bytes");
     }
-    // A short 4-byte buffer still reports the full 12-byte requirement and only
-    // fills the word it can hold (word 0, which has no bits for group 65).
+    // A short 4-byte buffer still reports the full 8-byte requirement and only
+    // fills the word it can hold (word 0, which has no bits for group 33).
     let mut short = [0xFFu8; 4];
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut short),
-        SocketOpResult::OptValue { n: 12 }
+        SocketOpResult::OptValue { n: 8 }
     ) {
         return TestResult::Fail("short buffer did not report the full required length");
     }
@@ -19307,6 +19557,60 @@ fn smoke_netlink_list_memberships_reports_required_length() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_netlink_list_memberships_reports_required_length
+);
+
+/// `netlink_setsockopt`: a group above those of the protocol is `EINVAL`, to join
+/// and to leave, and joins nothing.
+fn smoke_netlink_groups_end_with_the_protocol() -> TestResult {
+    for (protocol, last) in [
+        (NETLINK_ROUTE, 39),
+        (NETLINK_USERSOCK, 32),
+        (NETLINK_KOBJECT_UEVENT, 32),
+        (NETLINK_SOCK_DIAG, 32),
+        (
+            NETLINK_GENERIC,
+            narf_net::netlink_generic::multicast_groups(),
+        ),
+    ] {
+        let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
+        let ask =
+            |option, group: u32| sock.handle_setsockopt(SOL_NETLINK, option, &group.to_ne_bytes());
+        for option in [NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP] {
+            for group in [0, last + 1, 1000, u32::MAX] {
+                if !matches!(
+                    ask(option, group),
+                    SocketOpResult::Err(SockError::InvalidArg)
+                ) {
+                    return TestResult::Fail("a group that the protocol has not is not EINVAL");
+                }
+            }
+        }
+        if !sock.netlink_memberships.lock().is_empty() {
+            return TestResult::Fail("a refused group was joined");
+        }
+        if !matches!(ask(NETLINK_ADD_MEMBERSHIP, last), SocketOpResult::Ok(0))
+            || !sock.netlink_memberships.lock().contains(&last)
+        {
+            return TestResult::Fail("the last group of a protocol was refused");
+        }
+    }
+    let packet = SocketFile::with_protocol(AF_PACKET, SOCK_DGRAM, 0);
+    let udp = SocketFile::with_protocol(AF_INET, SOCK_DGRAM, 0);
+    let mut out = [0u8; 4];
+    if !matches!(
+        udp.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &1u32.to_ne_bytes()),
+        SocketOpResult::Err(SockError::NoProtoOpt)
+    ) || !matches!(
+        packet.handle_getsockopt(SOL_NETLINK, NETLINK_PKTINFO, &mut out),
+        SocketOpResult::Err(SockError::NoProtoOpt)
+    ) {
+        return TestResult::Fail("a socket that is not netlink took a SOL_NETLINK option");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_netlink_groups_end_with_the_protocol
 );
 
 fn smoke_netlink_pktinfo_tracks_received_multicast_group() -> TestResult {

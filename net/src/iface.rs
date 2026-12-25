@@ -10,6 +10,7 @@
 //! Stage-1: single global iface keyed by name. Multi-NIC routing
 //! lands when a real consumer needs it.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -26,11 +27,14 @@ pub(crate) mod admin;
 mod boot_names;
 #[path = "iface_monitor.rs"]
 mod monitor;
+#[path = "iface_names.rs"]
+mod names;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
+pub use names::{dev_valid_name, ifname_attr, keep_name, KeptName, IFNAMSIZ};
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
 /// `meta` carries the per-frame transmit offloads the stack is requesting
@@ -116,6 +120,22 @@ pub struct DeviceConfig {
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+    /// Whether [`Self::configure`] changes other devices, which needs
+    /// `rtnl_lock`. The MTU and address setters then take it before the
+    /// transaction starts. A receive mode is configured without it, from the
+    /// receive path or with a lock held, so `configure` must not wait for it
+    /// (see [`crate::rx_mode`]). One that changes while the device is being
+    /// configured is kept and passed on later.
+    fn configures_under_rtnl(&self) -> bool {
+        false
+    }
+    /// The address the device has after a successful [`Self::configure`]:
+    /// the requested one, except where `ndo_set_mac_address` reports success
+    /// and leaves `dev_addr` alone (`bond_set_mac_address` with
+    /// `fail_over_mac`).
+    fn committed_mac(&self, requested: [u8; 6]) -> [u8; 6] {
+        requested
+    }
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         None
     }
@@ -377,6 +397,8 @@ pub struct NetIfaceEntry {
     /// `NETDEV_PCPU_STAT_TSTATS`: `dev_sw_netstats_{rx,tx}_add`), so the
     /// core's per-frame accounting skips it ([`set_sw_netstats`]).
     pub(crate) sw_netstats: bool,
+    /// User space asked for the device and gave its name ([`Claim::User`]).
+    requested: bool,
 }
 
 impl NetIfaceEntry {
@@ -600,7 +622,7 @@ pub const ETH_P_8021AD: u16 = 0x88a8;
 
 /// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
 /// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
-fn vlan_filter_active(active: u64, proto: u16) -> bool {
+pub(crate) fn vlan_filter_active(active: u64, proto: u16) -> bool {
     match proto {
         ETH_P_8021Q => active & (1 << 9) != 0,
         ETH_P_8021AD => active & (1 << 47) != 0,
@@ -953,22 +975,31 @@ pub fn stable_ifindex(name: &str) -> u32 {
         .or_insert(candidate)
 }
 
-/// Names handed out by [`reserve_name`] that are not registered yet. They
-/// count as taken for [`alloc_name`].
-static RESERVED: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+/// A name that is kept for the registration of a driver.
+#[derive(Debug)]
+struct Reserved {
+    name: String,
+    /// User space gave the name to a device it asked the driver for
+    /// ([`keep_name`]).
+    requested: bool,
+}
+
+/// Names handed out by [`reserve_name`] and [`keep_name`] that are not
+/// registered yet. They count as taken for [`alloc_name`].
+static RESERVED: IrqSafeSpinLock<Vec<Reserved>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Linux `dev_alloc_name`: a name containing `%d` takes the lowest number not
 /// already used by a registered or reserved device; any other name is used
 /// as-is.
 fn alloc_name(
     ifaces: &[NetIfaceEntry],
-    reserved: &[String],
+    reserved: &[Reserved],
     pattern: &str,
     mac: Option<[u8; 6]>,
 ) -> String {
     boot_names::allocate(narf_boot::args(), pattern, mac, |candidate| {
         ifaces.iter().any(|entry| entry.name == candidate)
-            || reserved.iter().any(|name| name == candidate)
+            || reserved.iter().any(|held| held.name == candidate)
     })
 }
 
@@ -986,7 +1017,10 @@ fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
     let g = IFACES.lock();
     let mut reserved = RESERVED.lock();
     let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, mac);
-    reserved.push(name.clone());
+    reserved.push(Reserved {
+        name: name.clone(),
+        requested: false,
+    });
     alloc::boxed::Box::leak(name.into_boxed_str())
 }
 
@@ -1023,8 +1057,11 @@ pub fn retire_for_rebind(name: &str) -> bool {
     }
     {
         let mut reserved = RESERVED.lock();
-        if !reserved.iter().any(|held| held == name) {
-            reserved.push(String::from(name));
+        if !reserved.iter().any(|held| held.name == name) {
+            reserved.push(Reserved {
+                name: String::from(name),
+                requested: false,
+            });
         }
     }
     let mut retired = RETIRED.lock();
@@ -1050,7 +1087,7 @@ pub fn rebind_name(name: &str) -> Option<&'static str> {
         .as_deref()
         .is_some_and(|entries| entries.iter().any(|entry| entry.name == name));
     let retired = RETIRED.lock().iter().any(|entry| entry.name == name);
-    let reserved = RESERVED.lock().iter().any(|held| held == name);
+    let reserved = RESERVED.lock().iter().any(|held| held.name == name);
     drop(g);
     (!registered && retired && reserved)
         .then(|| &*alloc::boxed::Box::leak(String::from(name).into_boxed_str()))
@@ -1338,40 +1375,33 @@ pub fn register_loopback_iface() {
 /// driver's probe path.
 /// Returns the registered name: `name` itself, or for an `eth%d`-style
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
-/// the returned name afterwards.
+/// the returned name afterwards. A driver that registers a name again takes over
+/// its earlier entry; where user space has a device of that name, it gets the
+/// next free `eth%d` one.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_infallible(register_inner(name, mac, send, None, None, 0))
-}
-
-/// -ENFILE for a `%d` pattern whose next name does not fit in `IFNAMSIZ`
-/// (`__dev_alloc_name`). User space makes its devices under the RTNL, so the
-/// registration that follows gets this very name. Not part of
-/// [`register_inner`], which is on the kernel's deepest call path.
-#[inline(never)]
-fn check_pattern_fits(pattern: &str, mac: [u8; 6]) -> Result<(), i32> {
-    const ENFILE: i32 = 23;
-    const IFNAMSIZ: usize = 16;
-    if !pattern.contains("%d") {
-        return Ok(());
-    }
-    let g = IFACES.lock();
-    let reserved = RESERVED.lock();
-    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, Some(mac));
-    if name.len() >= IFNAMSIZ {
-        return Err(ENFILE);
-    }
-    Ok(())
+    register_infallible(register_inner(
+        name,
+        mac,
+        send,
+        None,
+        None,
+        0,
+        Claim::Driver,
+    ))
 }
 
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
 /// the next free index, another one that index (`dev_index_reserve`:
 /// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
 /// `NETDEV_REGISTER` notifier's errno unregisters the new device again
-/// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
-/// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
+/// (`unregister_netdevice_queue`) and is returned. The name is one that a
+/// device may have (-EINVAL, -ENFILE) and no device has yet (-EEXIST,
+/// `dev_get_valid_name`): only a driver that uses [`register`] takes over the
+/// entry of its earlier registration.
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
-    check_pattern_fits(name, mac)?;
-    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+    names::check_new(name)?;
+    let claim = Claim::User { kept: false };
+    register_inner(name, mac, send, None, None, ifindex, claim).map_err(|(_, e)| e)
 }
 
 /// The name a registration gave, also when a `NETDEV_REGISTER` notifier
@@ -1402,6 +1432,7 @@ pub fn register_with_driver(
         None,
         Some((driver, driver_version, bus_info)),
         0,
+        Claim::Driver,
     ))
 }
 
@@ -1421,7 +1452,32 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
         Some((cookie, send)),
         None,
         0,
+        Claim::Driver,
     ))
+}
+
+/// [`register_with_context`] for a device that user space asked the driver for
+/// under the name `name` (`cfg80211_register_netdevice`). The rules and the
+/// errors are those of [`try_register`]. The caller keeps the name with
+/// [`keep_name`] while the driver prepares the device.
+#[inline(never)]
+pub fn register_requested(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+) -> Result<String, i32> {
+    names::check_new(name)?;
+    register_inner(
+        name,
+        mac,
+        context_send_placeholder,
+        Some((cookie, send)),
+        None,
+        0,
+        Claim::User { kept: true },
+    )
+    .map_err(|(_, e)| e)
 }
 
 /// [`register_with_context`] with [`try_register`]'s requested ifindex and
@@ -1433,7 +1489,7 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32> {
-    check_pattern_fits(name, mac)?;
+    names::check_new(name)?;
     register_inner(
         name,
         mac,
@@ -1441,6 +1497,7 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
+        Claim::User { kept: false },
     )
     .map_err(|(_, e)| e)
 }
@@ -1473,8 +1530,21 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
+/// Who registers a device, which decides about its name.
+#[derive(Clone, Copy, Debug)]
+enum Claim {
+    /// A driver, for its hardware. It takes over the entry of its earlier
+    /// registration, and never one that user space asked for: where user space
+    /// has the name, the device gets the next free one.
+    Driver,
+    /// User space asked for a new device, and no other one has the name. With
+    /// `kept`, a driver makes the device, and its name may be in
+    /// [`crate::registry`] and with [`keep_name`] already.
+    User { kept: bool },
+}
+
 /// `register_netdevice`. `Err` carries the name with the errno of a
-/// refused registration (`ifindex` taken: no device was made; a
+/// refused registration (name or `ifindex` taken: no device was made; a
 /// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
@@ -1483,34 +1553,44 @@ fn register_inner(
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
     requested_ifindex: u32,
+    claim: Claim,
 ) -> Result<String, (String, i32)> {
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
-    let enumerated_name = name.contains("%d");
+    let mut enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
     // control-only proof before that representation becomes observable.
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
+    let mut name = alloc_name(v, &RESERVED.lock(), name, Some(mac));
+    match claim {
+        Claim::User { kept } => {
+            if let Err(e) = names::check_free(v, &typed, &name, kept) {
+                return Err((name, e));
+            }
+        }
+        Claim::Driver => {
+            if names::user_has(v, &name) {
+                name = alloc_name(v, &RESERVED.lock(), "eth%d", Some(mac));
+                enumerated_name = true;
+            }
+        }
+    }
     // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
     // anything is allocated. A re-registration of a name keeps its own.
     if requested_ifindex != 0 {
         if requested_ifindex > i32::MAX as u32 {
-            return Err((String::from(name), EINVAL));
+            return Err((name, EINVAL));
         }
-        if ifindex_in_use(v, requested_ifindex, name) {
-            return Err((String::from(name), EBUSY));
+        if ifindex_in_use(v, requested_ifindex, &name) {
+            return Err((name, EBUSY));
         }
     }
-    let name = {
-        let mut reserved = RESERVED.lock();
-        let name = alloc_name(v, &reserved, name, Some(mac));
-        // Registering a reserved name consumes the reservation.
-        reserved.retain(|held| *held != name);
-        name
-    };
+    // Registering a reserved name consumes the reservation.
+    RESERVED.lock().retain(|held| held.name != name);
     let retired_control = typed
         .iter_mut()
         .find(|entry| entry.name == name && entry.control_namespace.is_some())
@@ -1689,6 +1769,7 @@ fn register_inner(
         tx_backpressure: None,
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
         sw_netstats: false,
+        requested: matches!(claim, Claim::User { .. }),
     });
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
@@ -1743,17 +1824,19 @@ pub(crate) fn forget_configuration(name: &str) {
     crate::ipv6::route::remove_interface(name);
     crate::ipv6::ndp::remove_interface(name);
     crate::ipv6_stack::remove_interface(name);
+    // `inetdev_destroy`: the `conf` values go with the device.
+    narf_lib::sysctl::ipv4::forget_device_conf(name);
 }
 
-/// Remove a registered interface by name. Any snapshots copied before this
-/// call retain only the permanent in-tree dispatch trampoline; their cookie
-/// resolves fail-closed once the owning device context is removed.
-pub fn unregister(name: &str) -> bool {
+/// Take the device `name` off the interface list (`unlist_netdevice`) and end
+/// its native packet paths. Returns the device as it was, on the heap. Like the
+/// other parts of [`unregister`], it is out of line for the depth of that
+/// function's stack.
+#[inline(never)]
+fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
-    let Some(entries) = g.as_mut() else {
-        return false;
-    };
+    let entries = g.as_mut()?;
     let native: Vec<_> = entries
         .iter_mut()
         .filter(|entry| entry.name == name)
@@ -1762,46 +1845,63 @@ pub fn unregister(name: &str) -> bool {
     let old = entries
         .iter()
         .find(|entry| entry.name == name)
-        .map(snapshot);
-    let before = entries.len();
+        .map(|entry| Box::new(snapshot(entry)));
     entries.retain(|entry| entry.name != name);
-    let removed = entries.len() != before;
     drop(g);
-    if let Some(old) = old.as_ref() {
+    if let Some(old) = old.as_deref() {
         monitor::invalidate(old);
     }
     drop(_capture);
     for retirement in native {
         retirement.notify();
     }
-    if removed {
-        // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
-        // state of the device's RX queues goes with it.
-        if let Some(old) = old.as_ref() {
-            crate::rps::remove_device(old.ifindex);
-            crate::xps::netdev_xps_release(old.ifindex);
-            crate::macsec::netdev_unregister(old);
-        }
-        forget_configuration(name);
-        crate::arp_cache::remove_interface(name);
-        crate::tcp_stack::neigh_del_timers_on(name);
-        net_sysfs_notify(NetSysfsEvent::Removed(name));
-        // `unregister_netdevice_many_notify`: an up device is closed
-        // first (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
-        // NETDEV_UNREGISTER.
-        if let Some(dev) = old.as_ref() {
-            use crate::netdev_notifier as nn;
-            if dev.link_up {
-                nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
-                nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
-            }
-            nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
-            // The notifiers unlinked the device's upper / lower devices
-            // (Linux WARNs on any left); drop whatever remains.
-            crate::netdev_adj::netdev_unregistered(dev.ifindex);
-        }
+    old
+}
+
+/// The RPS and XPS state of a gone device's queues.
+#[inline(never)]
+fn forget_queues(ifindex: u32) {
+    crate::rps::remove_device(ifindex);
+    crate::xps::netdev_xps_release(ifindex);
+}
+
+/// `unregister_netdevice_many_notify`: an up device is closed first
+/// (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+/// NETDEV_UNREGISTER.
+#[inline(never)]
+fn notify_unregister(dev: &NetIfaceSnapshot) {
+    use crate::netdev_notifier as nn;
+    if dev.link_up {
+        nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+        nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
     }
-    removed
+    nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+    // The notifiers unlinked the device's upper / lower devices
+    // (Linux WARNs on any left); drop whatever remains.
+    crate::netdev_adj::netdev_unregistered(dev.ifindex);
+}
+
+/// Remove a registered interface by name. Any snapshots copied before this
+/// call retain only the permanent in-tree dispatch trampoline; their cookie
+/// resolves fail-closed once the owning device context is removed.
+///
+/// On the kernel's deepest call path: the work is in functions of its own,
+/// whose stack is given back before the next one runs.
+#[inline(never)]
+pub fn unregister(name: &str) -> bool {
+    let Some(old) = unlist(name) else {
+        return false;
+    };
+    // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
+    // state of the device's RX queues goes with it.
+    forget_queues(old.ifindex);
+    crate::macsec::netdev_unregister(&old);
+    forget_configuration(name);
+    crate::arp_cache::remove_interface(name);
+    crate::tcp_stack::neigh_del_timers_on(name);
+    net_sysfs_notify(NetSysfsEvent::Removed(name));
+    notify_unregister(&old);
+    true
 }
 
 /// Number of registered interfaces.
@@ -2132,7 +2232,7 @@ fn record_rx_frame(name: &str, frame: &[u8]) {
     });
 }
 
-fn record_rx_nohandler(name: &str) {
+pub(crate) fn record_rx_nohandler(name: &str) {
     with_stats_mut(name, |stats| {
         stats.rx_nohandler = stats.rx_nohandler.saturating_add(1);
     });
@@ -2409,6 +2509,10 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if dev.net_ns_id == net_ns_id {
         return Ok(());
     }
+    // "The interface netns is immutable".
+    if crate::bonding::netns_immutable(name) {
+        return Err(EINVAL);
+    }
     // "If device is running close it first."
     if dev.link_up {
         let _ = admin::apply_name(name, admin::Change::Link(false));
@@ -2417,7 +2521,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_device(
+    let _ = configure_rx_mode(
         |e| e.name == name,
         |e| {
             e.hw_addrs.clear();
@@ -2598,6 +2702,8 @@ pub enum LoopbackChange {
     Link(bool),
     /// `__inet_insert_ifa` of `(address, prefix length)`.
     AddIpv4([u8; 4], u8),
+    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
     /// `dev_set_mtu`.
@@ -2624,6 +2730,19 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
                 changed
             }
             LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len),
+            LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
+                let new = (addr, prefix_len);
+                if lo.ipv4.first() == Some(&new) {
+                    return Some(false);
+                }
+                if !lo.ipv4.is_empty() {
+                    lo.ipv4.remove(0);
+                }
+                lo.ipv4.retain(|a| *a != new);
+                lo.ipv4.insert(0, new);
+                lo.entry.ipv4 = addr;
+                true
+            }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| *a == (addr, prefix_len));
                 if let Some(at) = at {
@@ -2747,6 +2866,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         tx_pools: None,
         tx_headroom: 0,
         sw_netstats: false,
+        requested: false,
     }
 }
 
@@ -2963,6 +3083,22 @@ impl NetIfaceSnapshot {
         (txq.is_active() && txq.qdisc_kind() == crate::txq::QdiscKind::Fq).then_some(txq)
     }
 
+    /// `qdisc_bstats_update` on queue `q`'s qdisc for a segment TCP offered
+    /// to the driver itself: Linux sends it through `__dev_xmit_skb`, whose
+    /// bypass counts it. `noqueue` and `noop` count nothing.
+    fn qdisc_count_direct(
+        driver: &dyn crate::txq::TxBackpressure,
+        q: u16,
+        (pkt_len, pkt_segs): (u32, u32),
+    ) {
+        use crate::txq::QdiscKind::{Noop, Noqueue};
+        if let Some(txq) = driver.tx_queue(q) {
+            if txq.is_active() && !matches!(txq.qdisc_kind(), Noop | Noqueue) {
+                txq.bstats_update(pkt_len, pkt_segs);
+            }
+        }
+    }
+
     /// Offer an owned frame to queue `q` of a backpressure-aware driver.
     /// Taps see it first, as in `dev_hard_start_xmit`; a frame refused as
     /// busy is offered again later and is tapped again, as Linux's requeue
@@ -2987,10 +3123,13 @@ impl NetIfaceSnapshot {
         if let Some(txq) = self.fq_pacing_queue(driver, q) {
             crate::sock_tstamp::tstamp_sched(&frame);
             let len = frame.len() as usize;
+            let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(frame.payload(), &meta);
             let skb = crate::txq::QdiscSkb {
                 protocol: crate::raw_sock::tx_protocol(frame.payload()),
                 frame,
                 meta,
+                pkt_len,
+                pkt_segs,
                 priority: info.priority,
                 edt_ns: info.edt_ns,
                 origin: None,
@@ -3016,8 +3155,10 @@ impl NetIfaceSnapshot {
         );
         crate::sock_tstamp::tstamp_sched(&frame);
         let tstamp = frame.tx_tstamp().cloned();
+        let counts = crate::txq::qdisc_pkt_len_segs(frame.payload(), &meta);
         let result = driver.try_xmit(q, frame, meta);
         if result != Err(crate::txq::TxRefusal::Busy) {
+            Self::qdisc_count_direct(driver, q, counts);
             record_tx_result_dev(self, len, result.is_ok());
         }
         if let (Ok(()), Some(tstamp)) = (result, tstamp) {
@@ -3051,10 +3192,13 @@ impl NetIfaceSnapshot {
                 owned.set_tx_charge(charge);
             }
             crate::sock_tstamp::tstamp_sched(&owned);
+            let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(frame, &meta);
             let skb = crate::txq::QdiscSkb {
                 protocol: crate::raw_sock::tx_protocol(owned.payload()),
                 frame: owned,
                 meta,
+                pkt_len,
+                pkt_segs,
                 priority: info.priority,
                 edt_ns: info.edt_ns,
                 origin: None,
@@ -3074,6 +3218,8 @@ impl NetIfaceSnapshot {
         crate::raw_sock::dev_queue_xmit_nit(self, frame, crate::raw_sock::tx_protocol(frame), None);
         let result = driver.try_xmit_copy(q, frame, meta, charge);
         if result != Err(crate::txq::TxRefusal::Busy) {
+            let counts = crate::txq::qdisc_pkt_len_segs(frame, &meta);
+            Self::qdisc_count_direct(driver, q, counts);
             record_tx_result_dev(self, frame.len(), result.is_ok());
         }
         result
@@ -3602,9 +3748,13 @@ impl NetIfaceSnapshot {
         if kind == crate::txq::QdiscKind::Noqueue {
             return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin);
         }
+        // `qdisc_pkt_len_segs_init`.
+        let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(skb.bytes(), &meta);
         let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
             frame,
             meta,
+            pkt_len,
+            pkt_segs,
             priority: info.priority,
             edt_ns: info.edt_ns,
             protocol,
@@ -3613,16 +3763,13 @@ impl NetIfaceSnapshot {
         // `__dev_xmit_skb`: an empty qdisc this sender can run takes the
         // frame straight to the driver (`TCQ_F_CAN_BYPASS` →
         // `sch_direct_xmit`), inside the run. `pfifo_fast` is
-        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
-        // empty queue when its limit is at least one (`__fifo_init`).
+        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); the `sch_fifo` kinds
+        // bypass on an empty queue when their limit admits one frame
+        // (`__fifo_init`).
         let can_bypass = match kind {
-            crate::txq::QdiscKind::Pfifo | crate::txq::QdiscKind::PfifoHeadDrop => {
-                txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0
-            }
-            // `bfifo` gets no `TCQ_F_CAN_BYPASS` (`__fifo_init` sets it
-            // only for the packet-limited kinds): a bypassed frame would
-            // escape the byte limit.
-            crate::txq::QdiscKind::Bfifo => false,
+            crate::txq::QdiscKind::Pfifo
+            | crate::txq::QdiscKind::PfifoHeadDrop
+            | crate::txq::QdiscKind::Bfifo => txq.fifo_can_bypass() && txq.qdisc_len() == 0,
             // `fq_codel` has no `TCQ_F_CAN_BYPASS`: every frame is
             // classified into a flow and timestamped at enqueue.
             // `fq` likewise: a bypassed frame would escape its EDT.
@@ -3641,7 +3788,7 @@ impl NetIfaceSnapshot {
             // `qdisc_bstats_cpu_update`, then `sch_direct_xmit`: a stopped
             // queue takes nothing and the frame is requeued
             // (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
-            txq.bstats_update(len as u32);
+            txq.bstats_update(pkt_len, pkt_segs);
             if txq.xmit_stopped() {
                 txq.qdisc_maybe_clear_missed();
                 let rc = match self.qdisc_frame(skb, q) {
@@ -3866,6 +4013,8 @@ impl NetIfaceSnapshot {
         let crate::txq::QdiscSkb {
             frame,
             meta,
+            pkt_len,
+            pkt_segs,
             priority,
             edt_ns,
             protocol,
@@ -3887,6 +4036,8 @@ impl NetIfaceSnapshot {
                 crate::txq::QdiscXmit::Busy(Some(crate::txq::QdiscSkb {
                     frame,
                     meta,
+                    pkt_len,
+                    pkt_segs,
                     priority,
                     edt_ns,
                     protocol,
@@ -4181,9 +4332,49 @@ pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
         .map(|c| c.ops.clone())
 }
 
+/// The lock an MTU or address change of `name` is made under
+/// ([`DeviceControl::configures_under_rtnl`]).
+fn setter_rtnl(name: &str) -> Option<crate::rtnl::RtnlGuard> {
+    device_control(name)
+        .filter(|ops| ops.configures_under_rtnl())
+        .map(|_| crate::rtnl::rtnl_lock())
+}
+
+/// `__dev_set_rx_mode` of device `ifindex` with the mode it has:
+/// [`DeviceControl::configure`] passes on what it could not before.
+pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
+    configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
+}
+
+/// Change a device's MTU, address or queue length through its
+/// [`DeviceControl`], if it has one: `change` works on a copy of the entry,
+/// the driver is given the result, and what `change` changed is committed.
+/// The rest of the entry may have changed meanwhile and stays.
 fn configure_device(
     select: impl Fn(&NetIfaceEntry) -> bool,
-    change: impl FnOnce(&mut NetIfaceEntry) -> Result<(), i32>,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, false)
+}
+
+/// Change a device's receive mode (promiscuity, allmulti, address lists) as
+/// [`configure_device`] does. `change` is applied to the entry again at the
+/// commit, on top of what others did to the mode meanwhile. A device that is
+/// configured under rtnl does not refuse the change while it is busy, which
+/// may be for long (it waits for rtnl or its lower devices): the entry takes
+/// it, and [`crate::rx_mode`] tells the device.
+fn configure_rx_mode(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, true)
+}
+
+/// [`configure_device`], or with `rx_mode` [`configure_rx_mode`].
+fn configure(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+    rx_mode: bool,
 ) -> Result<(), i32> {
     const ENODEV: i32 = 19;
     const EBUSY: i32 = 16;
@@ -4212,7 +4403,20 @@ fn configure_device(
     // callback. A reentrant or concurrent mutation returns EBUSY.
     let _busy = if let Some(c) = &control {
         if c.busy.swap(true, core::sync::atomic::Ordering::Acquire) {
-            return Err(EBUSY);
+            if !rx_mode || !c.ops.configures_under_rtnl() {
+                return Err(EBUSY);
+            }
+            let ifindex = {
+                let mut g = IFACES.lock();
+                let e = g
+                    .as_mut()
+                    .and_then(|v| v.iter_mut().find(|e| select(e)))
+                    .ok_or(ENODEV)?;
+                change(e)?;
+                e.ifindex
+            };
+            crate::rx_mode::defer(ifindex, 1);
+            return Ok(());
         }
         Some(ControlGuard(c.clone()))
     } else {
@@ -4233,7 +4437,10 @@ fn configure_device(
     {
         return Err(ENODEV);
     }
+    let (mac, mtu, tx_queue_len) = (proposed.mac, proposed.mtu, proposed.tx_queue_len);
+    let addr_assign_type = proposed.addr_assign_type;
     change(&mut proposed)?;
+    let new_mac = proposed.mac != mac;
     if let Some(c) = &control {
         c.ops.configure(&DeviceConfig {
             mac: proposed.mac,
@@ -4242,6 +4449,7 @@ fn configure_device(
             all_multicast: proposed.allmulti != 0,
             addresses: proposed.hw_addrs.clone(),
         })?;
+        proposed.mac = c.ops.committed_mac(proposed.mac);
     }
     let mut g = IFACES.lock();
     let entry = g
@@ -4256,12 +4464,23 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    entry.mac = proposed.mac;
-    entry.mtu = proposed.mtu;
-    entry.addr_assign_type = proposed.addr_assign_type;
-    entry.promiscuity = proposed.promiscuity;
-    entry.allmulti = proposed.allmulti;
-    entry.hw_addrs = proposed.hw_addrs;
+    if rx_mode {
+        return change(entry);
+    }
+    if new_mac && entry.mac != proposed.mac {
+        entry.mac = proposed.mac;
+        // What was admitted for the old address is over (`native_identity`).
+        entry.ownership_epoch = proposed.ownership_epoch;
+    }
+    if proposed.mtu != mtu {
+        entry.mtu = proposed.mtu;
+    }
+    if proposed.addr_assign_type != addr_assign_type {
+        entry.addr_assign_type = proposed.addr_assign_type;
+    }
+    if proposed.tx_queue_len != tx_queue_len {
+        entry.tx_queue_len = proposed.tx_queue_len;
+    }
     Ok(())
 }
 
@@ -4270,7 +4489,7 @@ fn configure_device(
 /// Drivers with a DeviceControl hook apply hardware filters before the
 /// reference count and IFF_PROMISC metadata change.
 pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.promiscuity.wrapping_add_signed(inc);
@@ -4287,7 +4506,7 @@ pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(),
 /// `dev_set_allmulti(dev, inc)`; see [`dev_set_promiscuity`] for the
 /// receive-mode hardware transaction.
 pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.allmulti.wrapping_add_signed(inc);
@@ -4307,7 +4526,7 @@ pub fn dev_hw_addr_add(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             match e
@@ -4334,7 +4553,7 @@ pub fn dev_hw_addr_del(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let Some(pos) = e
@@ -4729,6 +4948,7 @@ pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
 /// notifies again (with the refused MTU as the old one) and is returned.
 pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
     use crate::netdev_notifier as nn;
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if dev.mtu == mtu {
         return Ok(());
@@ -4802,6 +5022,7 @@ pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Resu
 /// `DeviceControl`, else the registry) only for a different address;
 /// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
 pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if !checked {
         netif_pre_changeaddr(&dev, mac)?;
@@ -4919,6 +5140,28 @@ pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_rou
     }
 }
 
+/// Keep the source used by transmit in sync with the address table. The
+/// gateway belongs to route configuration and is independent of this change.
+pub(crate) fn set_primary_ipv4(dev: &NetIfaceSnapshot, addr: [u8; 4], prefix_len: u8) {
+    use crate::ipv4::Ipv4Addr;
+    crate::ifaddr::replace_primary(
+        dev.net_ns_id,
+        &dev.name,
+        Ipv4Addr(dev.ipv4),
+        crate::ifaddr::IfaceAddr {
+            addr: Ipv4Addr(addr),
+            prefix_len,
+        },
+    );
+    if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
+        ifaces
+            .iter_mut()
+            .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
+    }) {
+        entry.ipv4 = addr;
+    }
+}
+
 /// Remove an IPv4 address from the named interface. Removing the address
 /// the stack sends from moves it to the next remaining address, or leaves
 /// the device with none.
@@ -4953,17 +5196,28 @@ pub fn get_addrs(iface_name: &str) -> alloc::vec::Vec<(crate::ipv4::Ipv4Addr, u8
 /// This is the `inet_addr_type_table() == RTN_LOCAL` test that `__inet_bind`
 /// (`net/ipv4/af_inet.c:494`) and the loopback-delivery decision need.
 pub fn is_local_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
-    if ip[0] == 127 {
+    ip[0] == 127 || is_configured_addr_in(net_ns_id, ip)
+}
+
+/// `inet_lookup_ifaddr_rcu`: `ip` is configured on an interface of
+/// `net_ns_id`. Of 127.0.0.0/8 that is only what `lo` has been given.
+pub(crate) fn is_configured_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
+    // Asked of the source of every received packet: nothing is copied unless
+    // the address is somebody's.
+    let on_loopback = NAMESPACE_LOOPBACKS
+        .lock()
+        .get(&net_ns_id)
+        .is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip));
+    if on_loopback {
         return true;
     }
-    if namespace_loopback(net_ns_id).is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip)) {
-        return true;
-    }
-    snapshot_all_in(net_ns_id).iter().any(|i| {
-        i.ipv4 == ip
-            || crate::ifaddr::iface_addrs(&i.name)
-                .iter()
-                .any(|a| a.addr.0 == ip)
+    let holders = crate::ifaddr::holders(crate::ipv4::Ipv4Addr(ip));
+    let g = IFACES.lock();
+    g.as_ref().is_some_and(|ifaces| {
+        ifaces
+            .iter()
+            .filter(|e| e.net_ns_id == net_ns_id)
+            .any(|e| e.ipv4 == ip || holders.contains(&e.name))
     })
 }
 
@@ -5042,6 +5296,9 @@ pub enum RxHandlerResult {
     /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
     /// or with the `start..end` window of it the handler left there.
     Pass(Option<(usize, usize)>),
+    /// `RX_HANDLER_EXACT`: only packet sockets bound to the device get the
+    /// frame, not its stack nor the sockets of every device.
+    Exact,
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the
@@ -5949,8 +6206,14 @@ mod device_control_tests {
             return TestResult::Fail("reentrant control transaction was not rejected");
         }
         let mac = [2, 0, 0, 0, 0, 2];
+        let epoch = || lookup(&name).unwrap().ownership_epoch;
+        let before = epoch();
         if !set_mac(&name, mac) || model.observed.lock().as_ref().unwrap().mac != mac {
             return TestResult::Fail("MAC change bypassed driver");
+        }
+        let after = epoch();
+        if after == before || !set_mtu(&name, 1500) || epoch() != after {
+            return TestResult::Fail("the ownership epoch does not follow the address");
         }
         let index = lookup(&name).unwrap().ifindex;
         if dev_set_promiscuity(0, index, 1).is_err()
@@ -5984,4 +6247,114 @@ mod device_control_tests {
         "net/iface",
         smoke_iface_device_control_commit_reject_and_reentrancy
     );
+
+    /// A device whose address changes while it is being configured.
+    #[derive(Debug)]
+    struct MovingAddress(String);
+    impl DeviceControl for MovingAddress {
+        fn configure(&self, _: &DeviceConfig) -> Result<(), i32> {
+            with_features(&self.0, |e| e.mac = [2, 0, 0, 0, 0, 0x33])
+        }
+    }
+
+    /// A transaction commits what it changed: an address that something else
+    /// set meanwhile stays, and so does a queue length it set itself.
+    fn smoke_iface_device_control_commits_its_own_change() -> TestResult {
+        let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+        set_device_control(&name, Arc::new(MovingAddress(name.clone())));
+        let index = ifindex_of(&name).unwrap_or(0);
+        let set = dev_set_promiscuity(0, index, 1);
+        let len = change_tx_queue_len(&name, 77);
+        let dev = lookup(&name);
+        unregister(&name);
+        if set.is_err() || len.is_err() {
+            return TestResult::Fail("the device refused a change");
+        }
+        let Some(dev) = dev else {
+            return TestResult::Fail("the device is gone");
+        };
+        if !dev.promisc || dev.tx_queue_len != 77 {
+            return TestResult::Fail("a change was not committed");
+        }
+        if dev.mac != [2, 0, 0, 0, 0, 0x33] {
+            return TestResult::Fail("a transaction put an old address back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/iface",
+        smoke_iface_device_control_commits_its_own_change
+    );
+
+    const FIRST: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x51];
+    const SECOND: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x52];
+
+    /// A device configured under rtnl whose receive mode changes while it is
+    /// being configured: the first call adds [`SECOND`].
+    #[derive(Debug)]
+    struct JoinsMeanwhile {
+        ifindex: u32,
+        joined: IrqSafeSpinLock<Option<Result<(), i32>>>,
+        /// The addresses of the last call.
+        seen: IrqSafeSpinLock<Vec<[u8; 6]>>,
+    }
+    impl DeviceControl for JoinsMeanwhile {
+        fn configures_under_rtnl(&self) -> bool {
+            true
+        }
+        fn configure(&self, config: &DeviceConfig) -> Result<(), i32> {
+            *self.seen.lock() = config.addresses.iter().map(|a| a.addr).collect();
+            let first = self.joined.lock().is_none();
+            if first {
+                let joined = dev_hw_addr_add(0, self.ifindex, SECOND, false);
+                *self.joined.lock() = Some(joined);
+            }
+            Ok(())
+        }
+    }
+
+    /// A receive mode that changes while the device is being configured is
+    /// not refused and not lost, neither to a change of the mode that commits
+    /// after it nor to one of the MTU, and the device is told.
+    fn smoke_iface_rx_mode_changes_while_configured() -> TestResult {
+        let run = |mtu: bool| {
+            let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+            let ifindex = ifindex_of(&name).unwrap_or(0);
+            let model = Arc::new(JoinsMeanwhile {
+                ifindex,
+                joined: IrqSafeSpinLock::new(None),
+                seen: IrqSafeSpinLock::new(Vec::new()),
+            });
+            set_device_control(&name, model.clone());
+            let set = if mtu {
+                try_set_mtu(&name, 1400)
+            } else {
+                dev_hw_addr_add(0, ifindex, FIRST, false)
+            };
+            let told = crate::rx_mode::__run_for_test();
+            let list = dev_hw_addrs(0, ifindex);
+            let now_mtu = lookup(&name).map(|d| d.mtu);
+            unregister(&name);
+            if set.is_err() || *model.joined.lock() != Some(Ok(())) {
+                return Err("a change was refused");
+            }
+            if mtu && now_mtu != Some(1400) {
+                return Err("the MTU was not committed");
+            }
+            let has = |addr: [u8; 6]| list.iter().any(|a| a.addr == addr && a.refcount == 1);
+            if !has(SECOND) || has(FIRST) == mtu {
+                return Err("an address was lost");
+            }
+            let seen = model.seen.lock();
+            if !told || !seen.contains(&SECOND) || seen.contains(&FIRST) == mtu {
+                return Err("the device was not told of an address");
+            }
+            Ok(())
+        };
+        match run(false).and_then(|()| run(true)) {
+            Ok(()) => TestResult::Pass,
+            Err(what) => TestResult::Fail(what),
+        }
+    }
+    kernel_test_in!("net/iface", smoke_iface_rx_mode_changes_while_configured);
 }

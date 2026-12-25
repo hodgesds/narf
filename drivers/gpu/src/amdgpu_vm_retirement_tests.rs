@@ -21,6 +21,8 @@ struct Engine {
     completed: AtomicU32,
     failed: AtomicBool,
     expired: AtomicBool,
+    /// The failed jobs never reached the hardware.
+    never_ran: AtomicBool,
 }
 impl crate::amdgpu_cs::Submitter for Engine {
     fn submit<'a>(
@@ -37,6 +39,9 @@ impl crate::amdgpu_cs::Submitter for Engine {
     }
     fn retired(&self, ticket: u64) -> bool {
         self.completed.load(Ordering::Acquire) & (1 << (ticket >> 32)) != 0
+    }
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.never_ran.load(Ordering::Acquire)
     }
     fn error(&self, _: u64) -> Option<FsError> {
         self.failed
@@ -208,6 +213,44 @@ kernel_test_in!(
     va_edits_preserve_tables_on_error_timeout_and_missing_engine
 );
 
+/// Jobs that failed before they reached the hardware do not keep a space's
+/// translations: an edit goes through at once, on both paths.
+fn va_edits_pass_jobs_that_never_ran() -> TestResult {
+    const CARD: u32 = 0xfeed_0469;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    engine.failed.store(true, Ordering::Release);
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    for parked in [false, true] {
+        engine.never_ran.store(false, Ordering::Release);
+        let (vm, gem, handle) = mapped(CARD);
+        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+        let address = req.as_ptr() as usize;
+        assert_eq!(
+            dispatch(CMD, address, &vm, &gem, None),
+            Err(FsError::TimedOut)
+        );
+        engine.never_ran.store(true, Ordering::Release);
+        if parked {
+            let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
+            assert_eq!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Some(Ok(0)))
+            );
+        } else {
+            assert_eq!(dispatch(CMD, address, &vm, &gem, None), Ok(0));
+        }
+        assert!(vm.lookup(strip_hole(VA)).is_none());
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_pass_jobs_that_never_ran
+);
+
 fn disjoint_map_keeps_running_jobs_and_snapshots_before_admission() -> TestResult {
     const CARD: u32 = 0xfeed_0462;
     let _registered = Registered(CARD);
@@ -377,4 +420,135 @@ fn va_input_fence_validation_rejects_missing_dependencies() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
     va_input_fence_validation_rejects_missing_dependencies
+);
+
+/// CLEAR and REPLACE remove the records of a range in steps, however many it
+/// has: each step takes a bounded number, the steps end, both ends are cut
+/// exactly and a mapping outside the range keeps its record.
+fn va_records_of_a_range_are_removed_in_steps() -> TestResult {
+    const PAGE: u64 = GPU_PAGE_SIZE;
+    const BASE: u64 = 0x1_0000_0000;
+    const COUNT: usize = 2 * RECORDS_PER_HOLD + 10;
+    let vm = VmState::new();
+    let record = |va: u64, pages: u64| Mapping {
+        va,
+        size: pages * PAGE,
+        gem_handle: 0,
+        offset: 0,
+        vm_flags: uapi::AMDGPU_VM_PAGE_PRT,
+    };
+    // Two-page records next to each other, and one further on.
+    let end = BASE + 2 * COUNT as u64 * PAGE;
+    for index in 0..COUNT as u64 {
+        vm.insert(record(BASE + 2 * index * PAGE, 2), None, false)
+            .unwrap();
+    }
+    vm.insert(record(end + PAGE, 1), None, false).unwrap();
+    // All but the first page of the first record and the last of the last.
+    let (va, size) = (BASE + PAGE, end - BASE - 2 * PAGE);
+    drop(VmInner::clear_range(
+        vm.mappings.lock().as_mut().unwrap(),
+        va,
+        size,
+    ));
+    if vm.mapping_count() != COUNT + 1 - RECORDS_PER_HOLD + 1 {
+        return TestResult::Fail("one step removes a bounded number of records");
+    }
+    vm.clear(va, size);
+    if vm.mapping_count() != 3
+        || vm.lookup(BASE) != Some(record(BASE, 1))
+        || vm.lookup(va).is_some()
+        || vm.lookup(end - PAGE).map(|m| (m.va, m.size, m.offset)) != Some((end - PAGE, PAGE, PAGE))
+        || vm.lookup(end + PAGE) != Some(record(end + PAGE, 1))
+    {
+        return TestResult::Fail("the range was not removed exactly");
+    }
+    let whole = record(BASE, 2 * COUNT as u64);
+    vm.insert(whole, None, true).unwrap();
+    if vm.mapping_count() != 2 || vm.lookup(end - PAGE) != Some(whole) {
+        return TestResult::Fail("REPLACE takes the place of what the range held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_records_of_a_range_are_removed_in_steps
+);
+
+/// `amdgpu_vm_verify_parameters` for the range operations: whole GPU pages
+/// only, at least one, for a buffer mapping and for a PRT range. A refused
+/// request leaves the records and the entries as they were, so records and
+/// entries keep naming the same pages.
+fn va_range_operations_take_whole_pages_only() -> TestResult {
+    const PAGE: u64 = GPU_PAGE_SIZE;
+    const BASE: u64 = 0x1_0000_0000;
+    let vm = VmState::new();
+    let gem = crate::amdgpu_gem::GemState::new();
+    let mut create = [0u8; 32];
+    create[..8].copy_from_slice(&(2 * PAGE).to_le_bytes());
+    create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    crate::amdgpu_gem::dispatch(
+        0xc020_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE),
+        create.as_mut_ptr() as usize,
+        &gem,
+    )
+    .unwrap();
+    let handle = u32::from_le_bytes(create[..4].try_into().unwrap());
+    let va_op = |operation: u32, handle: u32, flags: u32, va: u64, offset: u64, size: u64| {
+        let mut req = request(operation, handle, flags, va);
+        req[24..32].copy_from_slice(&offset.to_le_bytes());
+        req[32..40].copy_from_slice(&size.to_le_bytes());
+        dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None)
+    };
+    let valid = |va: u64| vm.leaf_entry(va).is_some_and(|pte| pte & PTE_VALID != 0);
+
+    va_op(uapi::AMDGPU_VA_OP_MAP, handle, 0x0e, BASE, 0, 2 * PAGE).unwrap();
+    let entries = [vm.leaf_entry(BASE), vm.leaf_entry(BASE + PAGE)];
+    let record = vm.lookup(BASE);
+    let sequence = vm.tlb_seq();
+    for (operation, flags) in [
+        (uapi::AMDGPU_VA_OP_CLEAR, 0),
+        (uapi::AMDGPU_VA_OP_REPLACE, 0x0e),
+        (uapi::AMDGPU_VA_OP_REPLACE, uapi::AMDGPU_VM_PAGE_PRT),
+    ] {
+        for (va, size) in [
+            (BASE + PAGE / 2, 2 * PAGE - PAGE / 2),
+            (BASE + PAGE / 2, PAGE),
+            (BASE, PAGE / 2),
+            (BASE, PAGE + PAGE / 2),
+            (BASE, PAGE - 1),
+            (BASE, 0),
+        ] {
+            if va_op(operation, handle, flags, va, 0, size) != Err(FsError::InvalidData) {
+                return TestResult::Fail("a range that is not whole pages must be EINVAL");
+            }
+            if vm.mapping_count() != 1
+                || vm.lookup(BASE) != record
+                || [vm.leaf_entry(BASE), vm.leaf_entry(BASE + PAGE)] != entries
+                || vm.tlb_seq() != sequence
+            {
+                return TestResult::Fail("a refused range changed the address space");
+            }
+        }
+    }
+
+    // Whole pages keep working: one page goes, the other keeps its record,
+    // its entry and its offset; then both are gone, entries included.
+    va_op(uapi::AMDGPU_VA_OP_CLEAR, 0, 0, BASE, 0, PAGE).unwrap();
+    match vm.lookup(BASE + PAGE) {
+        Some(m) if (m.va, m.size, m.offset) == (BASE + PAGE, PAGE, PAGE) => {}
+        _ => return TestResult::Fail("CLEAR of one page must keep the other"),
+    }
+    if valid(BASE) || !valid(BASE + PAGE) {
+        return TestResult::Fail("CLEAR of one page must clear that page's entry alone");
+    }
+    va_op(uapi::AMDGPU_VA_OP_CLEAR, 0, 0, BASE, 0, 2 * PAGE).unwrap();
+    if vm.mapping_count() != 0 || valid(BASE) || valid(BASE + PAGE) {
+        return TestResult::Fail("CLEAR of the whole range must leave no entry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_range_operations_take_whole_pages_only
 );
