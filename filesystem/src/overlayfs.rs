@@ -25,8 +25,8 @@ use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
-    AclType, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
+    AclType, DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -305,7 +305,7 @@ impl OverlayMount {
     async fn make_file(&self, dir: &dyn DirOps, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
         let file = match self.access.ids() {
             Some((uid, gid)) => dir.create_with_attrs(name, 0o600, uid, gid).await?,
-            None => return dir.create(name).await,
+            None => return dir.create_with_attrs(name, 0o600, 0, 0).await,
         };
         self.claim(dir, name, file).await
     }
@@ -910,9 +910,12 @@ async fn set_dir_times(dir: &dyn DirOps, times: Option<LayerTimes>) -> Result<()
     }
 }
 
-/// What an overlay shows of the times of an inode that `attrs` describes.
+/// What an overlay shows of the times and flags of an inode that `attrs`
+/// describes. LINUX-GAP: only the flags of a file that is in the upper layer
+/// can be changed (`ovl_fileattr_set`), and a copy there starts without them
+/// (`ovl_copy_fileattr`).
 /// LINUX-GAP: `st_dev` and `st_nlink` are not the overlay's own yet.
-fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
+fn shown_attrs(attrs: InodeAttrs) -> InodeAttrs {
     InodeAttrs {
         atime_ns: attrs.atime_ns,
         ctime_ns: attrs.ctime_ns,
@@ -920,6 +923,8 @@ fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
         has_times: attrs.has_times,
         // Not shown while it is not `tracked`, but an overlay on this one asks.
         nlink: attrs.nlink,
+        flags: attrs.flags,
+        statx_flags: attrs.statx_flags,
         ..InodeAttrs::default()
     }
 }
@@ -944,6 +949,9 @@ pub struct OverlayFs {
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
     pinned: Vec<Arc<dyn FsInstance>>,
+    /// The superblocks that the layers are on (`clone_private_mount`): an
+    /// unmount of one goes ahead, and the overlay has it until its own.
+    layer_mounts: IrqSafeSpinLock<Vec<Arc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -991,6 +999,7 @@ impl OverlayFs {
             mount,
             root_upper,
             pinned: Vec::new(),
+            layer_mounts: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
@@ -1047,9 +1056,20 @@ impl OverlayFs {
         self.pinned.push(instance);
         self
     }
+
+    /// Keep the superblocks of the layers active for as long as this overlay.
+    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+        self.layer_mounts = IrqSafeSpinLock::new(layers);
+        self
+    }
 }
 
 impl FsInstance for OverlayFs {
+    /// `ovl_put_super` -> `ovl_free_fs`.
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        core::mem::take(&mut *self.layer_mounts.lock())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(OverlayDir {
             upper: Arc::clone(&self.root_upper),
@@ -2350,13 +2370,30 @@ impl DirOps for OverlayDir {
         }
     }
 
+    // `ovl_update_time`: of the upper directory. A lower one stays as it is.
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        let upper = self.upper_dir();
+        upper.is_some_and(|dir| dir.dir_atime_needs_update(relatime))
+    }
+
+    fn update_dir_atime(&self) {
+        if let Some(upper) = self.upper_dir() {
+            upper.update_dir_atime();
+        }
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.top_dir()
-            .map_or_else(InodeAttrs::default, |dir| shown_times(dir.inode_attrs()))
+            .map_or_else(InodeAttrs::default, |dir| shown_attrs(dir.inode_attrs()))
     }
 
     fn dir_mtime_ns(&self) -> WallNs {
         self.top_dir().map_or(0, |dir| dir.dir_mtime_ns())
+    }
+
+    /// `ovl_copyflags` from the real inode.
+    fn dir_inode_flags(&self) -> u32 {
+        self.top_dir().map_or(0, |dir| dir.dir_inode_flags())
     }
 
     fn set_dir_times_async<'a>(
@@ -2665,11 +2702,11 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let upper = self.upper.ensure().await?;
             self.mount.access.modify(upper.as_ref()).await?;
-            upper.tmpfile(mode).await
+            upper.tmpfile(mode, uid, gid).await
         })
     }
 
@@ -3011,7 +3048,9 @@ impl OverlayFile {
         self.mount.access.modify(upper.as_ref()).await?;
         let stat = self.lower.stat();
         if stat.mode.file_type == FileType::File && upper.supports_tmpfile() {
-            let file = upper.tmpfile(u32::from(stat.mode.perms)).await?;
+            let (uid, gid) = self.mount.access.ids().unwrap_or((0, 0));
+            let perms = u32::from(stat.mode.perms);
+            let file = upper.tmpfile(perms, uid, gid).await?;
             // Its `i_nlink` is 0, and it has no name to come.
             file.forbid_first_link();
             self.fill(file.as_ref(), owners).await?;
@@ -3066,7 +3105,6 @@ impl OverlayFile {
     /// `owners`, which are the lower one's as they were checked.
     async fn fill(&self, upper: &dyn FileOps, owners: (u32, u32)) -> Result<(), FsError> {
         let stat = self.lower.stat();
-        // Reading the data may move atime.
         let times = file_times(self.lower.as_ref());
         if stat.mode.file_type == FileType::File {
             Self::copy_regular_data(self.lower.as_ref(), upper, stat.size).await?;
@@ -3143,10 +3181,11 @@ impl FileOps for OverlayFile {
 
     /// `ovl_fileattr_set`. LINUX-GAP: for a file that is not copied up yet
     /// there is no copy-up here, as it can wait.
-    fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
-        self.copied_up()
-            .ok_or(FsError::Unsupported)?
-            .set_inode_flags(flags)
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.copied_up().ok_or(FsError::Unsupported)?;
+            upper.fileattr_set(attr).await
+        })
     }
 
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
@@ -3185,6 +3224,18 @@ impl FileOps for OverlayFile {
         }
     }
 
+    // `ovl_file_accessed`: of the upper file. A lower one stays as it is.
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        let upper = self.metacopy.clone().or_else(|| self.copied_up());
+        upper.is_some_and(|file| file.atime_needs_update(relatime))
+    }
+
+    fn update_atime(&self) {
+        if let Some(upper) = self.metacopy.clone().or_else(|| self.copied_up()) {
+            upper.update_atime();
+        }
+    }
+
     /// The upper file of a metacopy, which stays the inode when it gets its
     /// data, or the copy. LINUX-GAP: a lower file's are not passed on.
     fn inode_attrs(&self) -> InodeAttrs {
@@ -3192,7 +3243,7 @@ impl FileOps for OverlayFile {
             Some(upper) => upper.inode_attrs(),
             None => match self.copied_up() {
                 Some(upper) => upper.inode_attrs(),
-                None => shown_times(self.lower.inode_attrs()),
+                None => shown_attrs(self.lower.inode_attrs()),
             },
         }
     }
@@ -3441,6 +3492,10 @@ impl FileOps for OverlayFile {
 
     fn is_shmem(&self) -> bool {
         self.active().is_shmem()
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.active().with_shared_policy(f)
     }
 
     fn supports_mmap_fault(&self) -> bool {

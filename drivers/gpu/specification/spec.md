@@ -282,6 +282,10 @@ fixed-mode KMS card when no native display driver registered one.
     `close_dumb_handle` drops the handle's own; a second close is EINVAL and
     drops nothing. The device file's last close drops the handles left
     (`release_file_dumb_handles`, as drm_gem_release).
+  - The kernel copies such a buffer to the screen: SETCRTC, PAGE_FLIP,
+    DIRTYFB and an atomic commit take a reference (`DumbPin`) in the lock
+    section that reads its address and drop it after the copy, as the atomic
+    state holds the framebuffer until `commit_tail` is done.
   - CREATE_DUMB, MAP_DUMB and DESTROY_DUMB on a render node are EACCES.
     CREATE_DUMB refuses a pitch or size past 32 bits (EINVAL).
   - A mapping's frames and its reference are taken in one hold of the card's
@@ -1775,9 +1779,11 @@ finish on their retained pins instead of being waited for in the callback;
 only the binder's own address space re-collects (another process's EXEC is
 ENOSYS, where Linux uses the binder's mm); an address + length overflow is
 EFAULT rather than -EOVERFLOW. i915 GEM_USERPTR registers the same notifier
-unless `I915_USERPTR_UNSYNCHRONIZED`. LINUX-GAP: amdgpu GEM_USERPTR does not
+(`I915_USERPTR_UNSYNCHRONIZED` is ENODEV). LINUX-GAP: amdgpu GEM_USERPTR does not
 yet use the notifier.
-An i915 READ_ONLY userptr shares the open's handle table on a native Xe card:
+An i915 READ_ONLY userptr is ENODEV on graphics 11 and 12, whose GPU writes
+through a read-only entry (`GtPlatform::has_read_only_ptes`); elsewhere it
+shares the open's handle table on a native Xe card:
 MAP of its handle needs DRM_XE_VM_BIND_FLAG_READONLY (else EINVAL), and no
 batch builder (`ResidentBatch::from_vm`, `fault_map`, `ExecRequest`) writes a
 writable page-table entry for a read-only object.
@@ -4974,9 +4980,8 @@ storage is retained by each GEM object before publication; frozen commits
 perform only atomic counter updates, with no new locks, allocation or callbacks.
 NUM_VRAM_CPU_PAGE_FAULTS is zero: this backend maps resident
 BAR/GTT pages and refuses CPU access to invisible VRAM, without a TTM fault
-migration callback. VRAM_LOST_COUNTER is a u32 reporting the native family's
-completed full GPU recoveries, the same events reported as VRAM loss to
-contexts. Existing heap-usage and per-open GPUVM_FAULT queries remain available.
+migration callback. VRAM_LOST_COUNTER is a u32 of `amdgpu_ctx::vram_losses()`
+for every family, the same events reported as VRAM loss to contexts. Existing heap-usage and per-open GPUVM_FAULT queries remain available.
 
 `amdgpu_rdna2::metadata::vram(table, module)` bounds atomfirmware
 VRAM_INFO 2.3/2.4/2.5/2.6 variable-length modules. Platform preparation reads
@@ -5035,9 +5040,9 @@ preserve data, source placement and accounting. Logical identity
 (`Arc<GemObject>`) is separate from an address lease (`Arc<GemPlacement>`).
 Legacy CPU mappings retain both through `GemMapping` (revocable GEM/PRIME
 mmap uses the `CpuMap` token described below); GPU VA records retain both,
-including split and deferred records. Deferred CPU user-fence writes retain
-a `GemMapping` until the write completes. Acquiring a placement lease and
-claiming exclusive backing for a move use the same per-object lock; object
+including split and deferred records. A job whose ring writes a user fence
+retains a `GemMapping` until no hardware can write for it. Acquiring a
+placement lease and claiming exclusive backing for a move use the same per-object lock; object
 handles, PRIME exports and BO lists do not pin placement by themselves.
 `VmState::for_card` registers weak shared VM state for coordinated rebinding;
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
@@ -5078,7 +5083,7 @@ reset must retain its guard forever. Cancellation removes both mutex and
 loss waiters. Temporary suspend retains exclusion without marking loss;
 successful resume releases it normally. Internal reset code may retain the
 infallible guard API; close and release do not require new placement admission.
-Unregistered VM mappings, deferred CPU user-fence writes and legacy raw
+Unregistered VM mappings, the user fences of jobs and legacy raw
 address leases (`GemMapping`, `mmap_lifetime`) still pin backing. GEM and
 PRIME `mmap_backing` instead return a revocable `CpuMap` token
 (`amdgpu_gem::cpu_mapping`), requesting `MemoryType::WriteCombining` for
@@ -11403,6 +11408,7 @@ the existing bounds (256 objects, 4096 properties) and guarded copies every
 nested array. Target resolution and commit use that same snapshot; no
 request header, property array, connector id or cursor handle is reread
 after migration. TEST_ONLY neither acquires placement admission nor migrates.
+Setting a CRTC's OUT_FENCE_PTR stores its -1 before admission is taken.
 SETCRTC/PAGE_FLIP/SETPLANE prepare only their named enabled framebuffer;
 atomic and plane-property requests prepare each touched plane's final
 enabled framebuffer after inheriting its current FB_ID/CRTC_ID. Disables
@@ -12749,7 +12755,9 @@ VMID0 context is reprogrammed (contexts 1–15 must be off). It then applies
 `setup_vmid_config` to contexts 1–15 (`CONTEXT1_CNTL` 0x555407: depth 3, block
 size 9, no retry, all default-page faults; table range 0..`max_pfn`-1) with
 their base on the empty root, and invalidates VMID0. `gart()` returns
-`GartInfo { start, size, table }` only after success.
+`GartInfo { start, size, table }` only after success. The GART's last 510
+pages belong to `amdgpu_gart` (`Gmc::gart_window()`); `bind_gtt` never takes
+them.
 
 `bind_gtt(DmaBuffer, writable).await -> Gtt` maps one pinned contiguous system
 buffer (page aligned, below the 44-bit DMA mask) after the boot pages with
@@ -13638,9 +13646,10 @@ recovers the GPU.
 
 `amdgpu_vcn_navi22_cs::{media_ring, ring_id, completed, rings, register,
 unregister, forget_owner, submit, dec_ib_messages, check_dec_msg,
-parse_jpeg_ib, Sessions}` carry the CS side: `AMDGPU_HW_IP_VCN_DEC/ENC/JPEG`
+parse_jpeg_ib, check_jpeg_ib, Sessions}` carry the CS side: `AMDGPU_HW_IP_VCN_DEC/ENC/JPEG`
 ring 0 of instance 0 map to ticket ring ids 4/5/7 (`FIRST_ID + index`);
-jobs with a user fence are refused (`no_user_fence`); decode IBs (at most
+jobs with a user fence are refused in the CS ioctl (`no_user_fence`, EINVAL);
+decode IBs (at most
 `DEC_IB_MAX_DWORDS`) are scanned for messages as
 `vcn_v3_0_ring_patch_cs_in_place` and each checked as `vcn_v3_0_dec_msg`
 (8-byte alignment, 4 dwords, header and create buffers inside the mapping,
@@ -13650,8 +13659,11 @@ sessions follow `amdgpu_uvd_cs_msg`'s handle rules per client (create: free
 handle or EINVAL/ENOSPC, `MAX_SESSIONS` 40; decode/destroy: own handle or
 EINVAL/ENOENT), all or nothing per job and rolled back when the job never
 reaches the ring, and forgotten when the client's `VmState` drops; JPEG IBs
-pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy; encode IBs are not
-parsed.
+pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy and, stricter than Linux,
+name none but the decoder's registers (`check_jpeg_ib` refuses GPCOM, the
+address configuration, the encoder, JRBC ring and IB, VMIDs, LMI addresses,
+interrupt and clock control). They are read when the job is put on the ring,
+so a refusal is the job's EINVAL, not the ioctl's; encode IBs are not parsed.
 
 ### Navi 22 client submission and render ABI
 
@@ -13765,8 +13777,18 @@ the VA ioctl waits for all previously submitted jobs in that VM to retire,
 following `amdgpu_vm_clear_freed`'s same-VM dependencies and
 `amdgpu_vm_cpu_prepare`'s CPU update wait. Card placement admission covers
 sampling those jobs through the edit, excluding new submission publication.
-Waits have a five-second deadline; cancellation, timeout, device loss or an
-error without hardware retirement leaves the mappings and PTEs intact.
+The wait has no deadline, and how the jobs end does not matter, as in
+`amdgpu_sync_wait`: a job that failed is waited for until its hardware has
+stopped, by itself or through a reset (`amdgpu_cs::wait_gone`). The edit does
+not hold the card's admission while it waits. It keeps new submissions of its
+own address space out (`VmInner::hold_submissions`, Linux's reservation of the
+VM root); those of other spaces go on. A request that is refused for its
+address, flags, handle or range is refused before the wait.
+While a reset runs, the wait outlasts an engine that is gone or lost. It ends
+with `NoDevice` once the card is lost, without an engine and a reset, or after
+ten seconds of an engine that reports its device lost and gets no reset. A signal or the freezer ends the wait, and that of
+a submission kept out, with `Restart`: the ioctl runs again or is `EINTR`.
+Neither, nor cancellation, changes the mappings or PTEs.
 The synchronous entry returns `Busy` for pending work, including input
 syncobj fences. Input-fence waits occur before card placement admission,
 matching `amdgpu_gem_add_input_fence` before Linux's buffer reservations;
@@ -13823,8 +13845,7 @@ tickets there. Late publication racing an error
 still returns its ticket so generic CS attaches resource retention.
 
 Generic paths it uses (shared with Navi48): the `FENCE` chunk
-(`Submission::user_fence`, written with the job's ticket when `retire` frees
-it), `GEM_METADATA`, PRIME export/import of amdgpu GEM objects
+(`Submission::user_fence`, written by the job's ring), `GEM_METADATA`, PRIME export/import of amdgpu GEM objects
 (`AmdgpuDmaBufFile`, `GemState::import`), CPU-mapped GEM lifetime
 (`GemState::mapping_object`) and implicit sync on `BO_HANDLES`-listed
 buffers, whose fence contexts are the Navi 22 ticket ring indices.
@@ -15212,6 +15233,10 @@ paths; only the tables differ.
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
   offsets and entries; only the covered range's entries are cleared.
+  Clearing follows the page tables that exist, one leaf table to a hold of
+  the locks, and every entry it clears, a PRT range's too, advances the TLB
+  sequence. A range that needs more tables than a space may hold by itself is
+  ENOMEM before anything changes, for REPLACE too.
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
@@ -15243,7 +15268,9 @@ paths; only the tables differ.
   entities without recorded submissions.
   `AMDGPU_GEM_WAIT_IDLE` waits for the buffer's reservation fences, and for
   the open's last jobs (`VmState::last_jobs`) only on a `VM_ALWAYS_VALID`
-  buffer (Linux's shared root reservation); unknown handles ENOENT.
+  buffer (Linux's shared root reservation); unknown handles ENOENT. It does so
+  with or without a submitter, and a job that ended with an error counts as
+  ended.
   `dispatch_async(card, cmd, arg, &CsOpen { vm, gem, ctx, syncobjs,
   bo_lists, files })` also answers `AMDGPU_WAIT_FENCES` (all/any, count 0
   EINVAL, all stops at the first timeout, any reports `first_signaled`,
@@ -15280,6 +15307,10 @@ paths; only the tables differ.
   gets no fence, as in Linux. The `WAIT_FOR_SUBMIT` timeline wait is the
   only dependency wait left in the ioctl (5 s cap); kernel fences stay in
   the ioctl too (5 s cap), as residency, not submission dependencies.
+  Nobody stores to user memory under the placement gate, since the store may
+  have to wait for its page: `AMDGPU_CS` and `GEM_CREATE` let go of it before
+  they report their handle. A wait under the gate (`wait_kernel` with `holds_gate`,
+  `amdgpu_vm::relocate`) ends with `Canceled` once a reset needs the gate.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
   `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown
@@ -15289,7 +15320,10 @@ paths; only the tables differ.
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`
   (`dma_fence_chain`, with `find_seqno` / `query_point` and walk-time
   collection); `FenceArray` and the `to_drm_leaves` / `from_drm_leaves`
-  adapters bridge to sync_file leaves. `syncobj_ioctl::dispatch(nr, arg,
+  adapters bridge to sync_file leaves. A timeline point holds a plain fence
+  or a flat array, merged as `dma_fence_unwrap_merge` does (pending fences,
+  the latest of each context), and an exported or imported list names each
+  fence once. `syncobj_ioctl::dispatch(nr, arg,
   table, timeline, ctx)` (user opens; array waits park through
   `IoctlContext::restart_after`) and `dispatch_sync` (kernel callers, no fd
   ioctls, 15 s cap) serve CREATE, DESTROY, HANDLE_TO_FD / FD_TO_HANDLE
@@ -15313,11 +15347,38 @@ space keeps its last ticket per ring (`VmState::last_jobs`); a
 deferred free waits for all of them, and GEM_WAIT_IDLE for each.
 Dependencies must name a ring the engine serves and a handle of that ring.
 A `FENCE` chunk (`Submission::user_fence`: handle, offset) names a
-one-page GEM buffer of the open with the 8 bytes at `offset` inside it
-(EINVAL otherwise, as amdgpu_cs_p1_user_fence); the job's handle is stored
-there by the CPU when a fence interrupt or read finds the job gone, on every
-engine that takes the chunk (`GemMapping` retains
-the exact placement through `defer_until`), never replacing a newer handle of the same ring.
+one-page GEM buffer of the open with the 8 bytes at `offset` inside it, no
+userptr (EINVAL otherwise, as amdgpu_cs_p1_user_fence) and aligned to 8 bytes
+(EINVAL). The job's ring writes the 64-bit handle there after the IBs and
+before the job's own fence, so nothing is written once the job's end is seen.
+A job that never ran leaves the old value. VCN and JPEG rings take no user
+fence (EINVAL). `Submission::fence_buffer` holds the exact placement, through
+`defer_until`, until `Submitter::gone`.
+
+`amdgpu_gart` gives the address, which is one of VMID 0's and never a
+client's. A buffer in VRAM is written at its frame-buffer address
+(`amdgpu_bo_gpu_offset`), so also where the CPU does not reach. A buffer in
+system memory gets an entry in the card's window, 510 entries of VMID 0's page
+table that no client VMID's tables hold: `Gmc::gart_window()` is what the 2 MiB
+flat table of Navi48 and GFX11 leaves free, and the end of the GART on RDNA2.
+`attach` hands a card its window each time the queues start, with every entry
+cleared, and `detach` takes it back when they are withdrawn. `writes`, called
+for each job as it is put on its ring, returns the frame's `RingWrites`:
+
+- The entry is `page | gart_pte_flags` and stays with its page for later jobs.
+  It is cleared when the page is freed. When all are taken, the one unused for
+  longest is given away, never one that a job on the hardware uses. A job for
+  which none is left waits for one on Navi48, up to its emission deadline, and
+  then ends with an error.
+- The rings flush VMID 0. A job that uses an entry which changed since the last
+  proven flush, or that finds freed pages waiting, first invalidates VMID 0
+  through its ring's engine and then writes the number of changes the flush
+  covers to a page of the driver's. Only that value proves a flush, never a
+  fence, which a reset can force.
+- A page that had an entry goes back to its allocator only after a flush that
+  came after the entry was cleared, across a restart of the queues too.
+- Only the GFX hub is flushed, so no engine of the MMHUB may ever be given an
+  address of the window.
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
 context's `amdgpu_ctx::Health` and the job's scheduler-side dependencies,
@@ -15721,7 +15782,8 @@ through `amdgpu_sdma_navi48::Sdma::submit(Job)`, after both SDMA proofs
 (busy before). Its frame follows sdma_v7_0's ring functions in 256-dword
 slots of the 1024-dword ring: when flushing, a memory POLL_REGMEM pipeline
 sync and the GFX hub flush on invalidation engine 11 (REGISTER_WRITE /
-POLL_REGMEM); the LUT write; an unconditional SDMA0 HDP_FLUSH POLL_REGMEM
+POLL_REGMEM, with a read of the request before the wait for its
+acknowledgement); the LUT write; an unconditional SDMA0 HDP_FLUSH POLL_REGMEM
 (DONE then REQ byte addresses, bit 10, equal, retry 0xfff and interval 10);
 INDIRECT packets NOP-aligned to end on 8
 dwords, IBs 32-byte aligned with no CSA; and an uncached FENCE (no TRAP;
@@ -16529,7 +16591,8 @@ an ordered HDP flush before the doorbell. A dropped VRAM allocation is
 quarantined until a proven complete reset permits reclamation. Existing
 coherent-memory users retain their explicit GPU-mapping responsibility;
 this path opens no identity host-memory aperture. Preparing empty client
-GPUVM roots does not create a kernel GART.
+GPUVM roots does not create a kernel GART. The client queues later map user
+fences through the free entries of VMID 0's flat table (`amdgpu_gart`).
 
 The opted-in native graphics path excludes the independent telemetry
 producer from its SMU mailbox. Before replacement modifies inherited DMCUB
@@ -16619,8 +16682,15 @@ capability on each publication/poll. The hardware read-pointer slot is
 separate from command status. Phoenix SMU messages likewise use cooperative
 elapsed-time waits. Cancellation/timeout leaves command storage spent until
 reset, preventing a late completion from satisfying a new command. Reset
-teardown quarantines the TMR until all engine consumers have proven reset;
-PSP ring destruction alone cannot authorize its memory reuse.
+teardown destroys the TMR before the PSP ring (`psp_suspend`) and keeps its
+memory: the TMR of the restarted session takes the same region, as Linux keeps
+`tmr_bo`, so a mode 2 reset of Phoenix or Raphael costs no TMR. That needs
+`Loader::confirm_reset` after the reset (or the power-off of S3) succeeded.
+Without it the RLC and CP may still run from the region, and a session that is
+started takes other memory. PSP ring destruction alone does not authorize any
+other use of that memory. What a
+Phoenix reset does keep is the replaced owner's rings, descriptors and IH ring,
+well below 1 MiB.
 
 These source and fixture contracts do not establish silicon qualification
 for another APU or discrete GPU. Native AMD rendering and writable-root
@@ -16637,8 +16707,12 @@ pointer write. Overflow-clear follows the Linux 0→1→0 command sequence while
 readback verifies stable fields, including when command bits self-clear. Each
 enabled ring receives the sequence at enable and on overflow recovery.
 Phoenix and Strix Point use only ring0, following Linux's APU gate, and do not
-program the ring1 client redirect table. HDP posting
-read failures propagate instead of being ignored. Published ring storage stays
+program the ring1 client redirect table. Every ring0 overflow is recovered as
+`ih_v6_0_get_wptr` does, however often it repeats: `drain()` resumes behind the
+write pointer, sets `Batch::lost` and prints a rate limited line. Ring1
+overflow, an invalid pointer or a lost enable bit fail the ring, and
+`Rings::disable()` also accepts a failed ring, so that a reset can follow. HDP
+posting read failures propagate instead of being ignored. Published ring storage stays
 quarantined on error, revocation or cancellation, and real generated IV/fence
 proofs remain required before graphics admission.
 
@@ -16708,7 +16782,8 @@ Only then does it register the bound PCI identity's amdgpu DRM card and the
 common GFX11 submitter. The platform publishes that late card's PCI sysfs
 ancestry, primary/render devnum links and replayable udev ADD events after
 INFO/KMS preparation; a missing PCI projection withdraws the queues. `ACCEL_WORKING` requires that published identity,
-installed preamble and a live nonterminal engine. Failure does not advertise
+installed preamble and an engine that is live, or that a reset is about to
+replace. Failure does not advertise
 acceleration or return the transferred queue backing to the allocator.
 
 The exact layout gate is GC11.0.1, NBIF7.7.0/7.7.1, OSSSYS6.0.0/6.0.1,
@@ -16727,15 +16802,100 @@ and client emissions all use this same rule. This consumer index grants
 ring space only; observed job fences remain the only retirement receipts.
 A backend capacity refusal always yields before retrying, including before
 the first client job exists or when the throttle fence already signalled.
-The original ten-second admission deadline bounds every such retry; failure
-records the owned queue state and returns Busy without publishing a job.
+The original ten-second admission deadline bounds every such retry while no
+job runs on either ring; failure records the owned queue state and returns Busy
+without publishing a job. Behind a running job the hang watcher is the bound,
+as in Linux, so a queued job of another context outlives a queue reset.
 No secondary GFX, SDMA or media client queue is published by this owner.
 
 `RingBackend::withdraw()` closes physical admission; it does not supply a
 retirement receipt. Every native lifetime uses a distinct ticket epoch.
-Unregister, faults, cancellation and the 10-second hang watcher wake API
-waiters with errors while unconfirmed hardware resources remain retained.
-Only observed writebacks retire client jobs. Late init gates GFX with or
+Unregister, cancellation and the hang watcher wake API waiters with errors
+while unconfirmed hardware resources remain retained. The watcher acts on a
+ring whose oldest job is pending for 2 seconds, Linux's default. `ring_fault(ring)`
+(`drm_sched_fault`) makes it act on that job at once, and on nothing if the
+ring runs no job.
+
+The watcher first resets the hung job's queue alone (`reset_ring`,
+`amdgpu_ring_reset`), as Linux does on GC 11.0.1 and 11.0.4
+(`AMDGPU_RESET_TYPE_PER_QUEUE`). It holds the ring's admission permit, so no
+job is written meanwhile, and keeps GFX out of GFXOFF.
+`PhoenixColdBoot::reset_client_ring(ring, vmid)` runs the steps of
+`amdgpu_phoenix_ring_reset`:
+
+- graphics (`gfx_v11_0_reset_kgq`): one MES RESET with `reset_legacy_gfx`. MES
+  resets the queue and runs it again with its ring where it was.
+- compute (`gfx_v11_0_reset_kcq`): MES suspends all gangs (scheduler 0x63 and
+  later), and detects the hung queues if it refuses. In RLC safe mode the
+  driver dequeues the HQD by MMIO, for 100 ms at most, and resets the MEC pipe
+  if the queue stays active. MES then unmaps the queue, gets it back with its
+  first MQD and an empty ring, and resumes the gangs.
+
+Both end with the scratch-register ring test. A MES command waits 2100 ms at
+most. The submitter keeps the frames of unfinished jobs (`RingState::emitted`)
+and then does what `amdgpu_ring_set_fence_errors_and_reemit` does: the hung job
+gets `TimedOut`, the other jobs of its context on that ring `Canceled`, and all
+frames are emitted again in order with their fences, those of the hung context
+with NOPs from the HDP flush up to the fence. Jobs of other contexts so run
+again and end without an error. If the same job hangs once more, nothing is
+repeated: both writebacks get the last sequence (`force_completion`) and all
+jobs on the ring end with an error. The reset counts in `amdgpu_ctx::recoveries()`
+(`gpu_reset_counter`), so every context is told RESET without VRAMLOST, and each
+VMID is flushed and mapped again with its next job (`VmidManager::gpu_reset`).
+The console gets Linux's lines: `ring gfx_0.0.0 timeout`, `Starting gfx_0.0.0
+ring reset`, `Ring gfx_0.0.0 reset succeeded` or `failed`.
+
+What differs from Linux: MES gets no further command after one that it did not
+answer, since that answer could still arrive. The list of hung queues is not
+read, because the one compute queue is the only one there. The four logical
+compute rings share it, so a hang on one of them cancels its context's jobs on
+all four.
+LINUX-GAP: no `wedged` uevent, no device coredump and no process name in the
+timeout line.
+
+A queue reset that fails, or whose repeated frames find no room within 100 ms,
+is followed by a reset of the whole GPU. `request_reset()` asks for that with no
+job to blame. For both the watcher withdraws the queues and runs
+`amdgpu_platform::recover()`, at most three times per boot, the budget Navi22
+and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
+after the budget or after a failed reset the queues stay withdrawn, one line
+says so, and the display goes on. The hung job's
+context gets `TimedOut`, unless the job finished during the queue reset, and
+every other unfinished job `Canceled`
+(`withdraw_for_reset`). The rebuilt owner adopts the client VRAM heap of the
+one it replaces: the carve-out survives a mode 2 reset, and client buffers and
+page tables stay in it.
+
+Only observed writebacks retire client jobs, and a mode 2 reset: the ledger of
+the queues built after it (`Jobs::after_reset`) answers that every job of an
+older epoch is retired, so address spaces that outlive a reset can be edited
+and give their memory back. A context that had no unfinished job outlives the
+reset too: `amdgpu_ctx::vram_losses()` (`vram_lost_counter`) does not move, so
+`QUERY_STATE2` reports RESET without VRAMLOST and later jobs run. That VRAM
+survived is checked, as in `amdgpu_device_check_vram_lost`: 64 bytes that
+nothing writes (the start of the replaced owner's clear-state buffer) are read
+before the reset and compared after it. If they changed, `vram_losses()` moves
+and every context starts again. `recover()`
+holds the card's placement admission throughout. A CS or a GEM_VA
+made during the reset waits for its end (`Submitter::resetting`,
+`amdgpu_cs::lock_serving`) and goes to the new queues. So does a KMS commit
+that has to move a buffer into VRAM. A commit whose buffers are there takes
+their pins without the admission and does not wait. The display shows it after
+the reset. A CS whose job was
+queued is not made again, even if its answer could not be stored. SIGKILL ends every such
+wait with `Interrupted`, also one for the gate alone (`lock_placement_live`).
+Everything that needs no queue goes on during the reset, as in Linux. The ended
+submitter stays registered, INFO answers from its record (identity, rings,
+`ACCEL_WORKING`, heap usage, timestamps), and `GEM_WAIT_IDLE` waits for the
+fences of the buffer's reservation. The record, the submitter and the client
+heap are withdrawn only when a reset ends without new queues.
+`amdgpu_ctx::InReset` is held from before the jobs are given up until the reset
+is over, and by the recoveries of the other GPUs: `QUERY_STATE2` then reports
+`RESET_IN_PROGRESS` (`amdgpu_in_reset`). A ring reset does not.
+LINUX-GAP: jobs still queued in software when the ring hangs are canceled with
+those on the ring. Linux runs them after the reset.
+
+Late init gates GFX with or
 without clients (`gate_graphics_phoenix`, `gfx_v11_0_set_powergating_state`
 GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
 `amdgpu_gfx_off_ctrl` count). As in Linux a job takes no GFXOFF reference:
@@ -16752,8 +16912,12 @@ resamples real fence slots even after a recovered overflow. This is a polling
 service, not an IRQ-delivery proof. Client context fault masks preserve the
 existing geometry/default-page policy. GC/VMC source0 faults read the proper
 hub status, perform GC's dummy read, acknowledge only status bit0 and cache
-the PASID/address/status/hub. A nonzero VM fault or GC CP source183–185
-withdraws all client queues. EOP181 is only a wake hint. Released PASIDs
+the PASID/address/status/hub. As in `gmc_v11_0_process_interrupt` a VM fault is
+recorded and printed (ten lines in five seconds at most) and every queue goes
+on. A GC CP fault, source183–185, is a `ring_fault` of the client ring that its
+ME, pipe and queue name (`gfx_v11_0_handle_priv_fault`). An interrupt ring that
+failed asks for a reset. Only a device that stopped answering or lost its
+authority ends the service for good. EOP181 is only a wake hint. Released PASIDs
 remain quarantined until subsequent complete IH drains. Service generations
 are closed before reset so stale tasks cannot drain a replacement owner.
 
@@ -16792,14 +16956,36 @@ at most eight times per boot, after releasing the card lock. Successful
 framebuffer creation and frame presentation do not run those diagnostics.
 Native page flips use the card's pinned VRAM BO
 directly, after implicit producer WRITE fences succeed outside the display
-lock. There is no CPU scanout copy. The pending pin is retained before any
-address write; the shown pin retires only after EARLIEST_INUSE and flip-pending
-prove the new surface latched. Timeout, revoked authority and cancelled
-futures retain both. Failed owners remain quarantined across reset. Mailbox
-requests carry the validated generation and cannot cross recovery. Reset
-first closes admission and tries to restore the excluded original GOP
-surface; only a confirmed restoration releases scanout pins. Vblank time is
-the polling observation time, not a hardware interrupt timestamp.
+lock. A fence that ends with an error ends the wait too, and after five
+seconds the frame is shown anyway, as `amdgpu_dm_commit_planes` does. Commits
+do not depend on the graphics queues. There is no CPU scanout copy. The new
+pin is retained before any address write. A pin retires only when
+EARLIEST_INUSE names a surface programmed later, or the newest one with
+flip-pending clear. Revoked authority and cancelled futures retain every pin.
+
+The mailbox holds the newest surface and, apart from it, the wanted power
+state, so a frame never replaces a request to turn the display on or off. A
+commit programs its address, then unblanks, then waits for the flip, in the
+order of `dc_commit_state`. A flip that has not latched after 100 ms stays in
+flight: its flip-complete event waits for the latch, for a later flip that
+latches, or for the 10 seconds of `drm_atomic_helper_wait_for_flip_done`,
+after which it is logged and the event sent. The next commit is programmed as
+usual. A blank whose requests do not retire is logged and leaves the pipe
+blank (`hubp2_set_blank_regs`). While the display is off a commit's event is
+sent at once, and its surface is shown when the display is turned on. Only a
+device that stopped answering or lost its authority stops the display.
+
+A reset first pauses the display (`quiesce`) and restores the excluded original
+GOP surface; only a confirmed restoration releases scanout pins. A commit
+already accepted waits in the mailbox. After the reset the owner that `publish`
+installs, or the paused one (`resume`) if none was published, applies the last
+committed surface and power state. Commits are numbered: of the programmed
+surface, the one the worker still waited for and those committed meanwhile,
+only the newest is shown, and its event covers the others. A frame that the
+worker holds when the display is stopped ends there, with its event. The
+replaced owner stays quarantined with the pins it could not release. The card
+keeps its KMS state, with its clients' framebuffers. Vblank time is the polling
+observation time, not a hardware interrupt timestamp.
 
 These are native Rust implementation and register-model contracts. Phoenix
 silicon firmware startup, Mesa rendering/fences, visible compositor output
@@ -17992,7 +18178,7 @@ card in place. Late PCI/DRM publication refuses unplugged cards.
 
 - **GEM address leases:** logical object references alone never authorize
   retention of raw backing addresses. CPU mappings, GPU PTEs (including
-  removed entries awaiting jobs), and deferred CPU user-fence writes retain
+  removed entries awaiting jobs), and the rings' user-fence writes retain
   the exact backing lease until their last access. A coordinated GPU move
   excludes new jobs/VA edits, waits all affected VM jobs, copies into private
   backing, rewrites the existing PTEs and replaces their backing leases before
@@ -18001,7 +18187,7 @@ card in place. Late PCI/DRM publication refuses unplugged cards.
   when committing. Asynchronous invisible-VRAM copying retains old GPU leases
   and keeps the destination private until then. Before starting it, an address
   lease census permits only registered idle GPU mappings and the coordinator:
-  a deferred CPU writer or unregistered lease refuses the copy before staging
+  a job's user fence or an unregistered lease refuses the copy before staging
   can read its source. Kernel DMA owns both source
   and destination until actual completion, independently of waiter lifetime;
   cancelled move fences block subsequent user jobs, including jobs that omit

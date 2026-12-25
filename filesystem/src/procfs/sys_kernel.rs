@@ -20,7 +20,7 @@
 //! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
 //! `boot_id` one generated at first read and then fixed for the boot
 //! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
-//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! `csprng` pool (`csprng::fill`) and always answer, also while
 //! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
@@ -99,7 +99,7 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
 /// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
 fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    crate::csprng::random_id_bytes(&mut bytes);
+    crate::csprng::fill(&mut bytes);
     fmt_uuid(bytes)
 }
 
@@ -630,6 +630,18 @@ fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
     }
 }
 
+fn read_sched_cfs_bandwidth_slice_us() -> String {
+    format!("{}\n", narf_scheduler::tunables::cfs_bandwidth_slice_us())
+}
+fn write_sched_cfs_bandwidth_slice_us(v: &str) -> Result<(), FsError> {
+    let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
+    if narf_scheduler::tunables::set_cfs_bandwidth_slice_us(n) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
 //
 // The first field is LIVE: `syslog(2)`'s SYSLOG_ACTION_CONSOLE_{OFF,ON,LEVEL}
@@ -852,8 +864,10 @@ fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     set_perf_event_paranoid(n)
 }
 
-/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=` on the kernel
-/// command line, once at boot. A value the file refuses changes nothing.
+/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=`,
+/// `sysctl.kernel.perf_event_max_sample_rate=` and
+/// `sysctl.kernel.perf_cpu_time_max_percent=` on the kernel command line, once
+/// at boot. A value the file refuses changes nothing.
 fn apply_boot_args() {
     static APPLIED: AtomicBool = AtomicBool::new(false);
     if APPLIED.swap(true, Ordering::AcqRel) {
@@ -862,6 +876,24 @@ fn apply_boot_args() {
     if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_paranoid") {
         let _ = write_perf_event_paranoid(value.trim());
     }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_max_sample_rate") {
+        let _ = write_perf_event_max_sample_rate(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_cpu_time_max_percent") {
+        let _ = write_perf_cpu_time_max_percent(value.trim());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_perf_user_access() -> String {
+    format!("{}\n", u32::from(narf_arch::aarch64::pmu::user_access()))
+}
+/// `armv8pmu_proc_user_access_handler` over `proc_dointvec_minmax`, 0 or 1.
+#[cfg(target_arch = "aarch64")]
+fn write_perf_user_access(v: &str) -> Result<(), FsError> {
+    let enabled = parse_dointvec_minmax(v, 0, 1)? != 0;
+    narf_arch::aarch64::pmu::set_user_access(enabled);
+    Ok(())
 }
 
 fn read_perf_event_mlock_kb() -> String {
@@ -871,6 +903,37 @@ fn read_perf_event_mlock_kb() -> String {
 fn write_perf_event_mlock_kb(v: &str) -> Result<(), FsError> {
     let kb = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
     set_perf_event_mlock_kb(kb as i32);
+    Ok(())
+}
+
+/// `perf_event_max_sample_rate_handler` (`kernel/events/core.c`). The rate
+/// also falls by itself when the samples take too long
+/// ([`narf_lib::perf_limits::sample_event_took`]).
+fn read_perf_event_max_sample_rate() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.max_sample_rate())
+}
+/// A `proc_dointvec_minmax` from 1 (`SYSCTL_ONE`), refused with `EINVAL` while
+/// `kernel.perf_cpu_time_max_percent` is 0 or 100.
+fn write_perf_event_max_sample_rate(v: &str) -> Result<(), FsError> {
+    let rate = parse_dointvec_minmax(v, 1, i64::from(i32::MAX))?;
+    narf_lib::perf_limits::LIMITS
+        .set_max_sample_rate(rate as i32)
+        .map_err(|_| FsError::InvalidData)
+}
+
+fn read_perf_cpu_time_max_percent() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.cpu_time_max_percent())
+}
+/// `perf_cpu_time_max_percent_handler`: a `proc_dointvec_minmax` from 0 to 100,
+/// either of which switches the throttle off, with Linux's warning.
+fn write_perf_cpu_time_max_percent(v: &str) -> Result<(), FsError> {
+    let percent = parse_dointvec_minmax(v, 0, 100)?;
+    let throttle = narf_lib::perf_limits::LIMITS
+        .set_cpu_time_max_percent(percent as i32)
+        .map_err(|_| FsError::InvalidData)?;
+    if !throttle {
+        narf_console::klog!("perf: Dynamic interrupt throttling disabled, can hang your system!");
+    }
     Ok(())
 }
 
@@ -1211,6 +1274,12 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "kernel/sched_cfs_bandwidth_slice_us",
+        read: read_sched_cfs_bandwidth_slice_us,
+        write: Some(write_sched_cfs_bandwidth_slice_us),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "kernel/printk",
         read: read_printk,
         write: None,
@@ -1304,6 +1373,29 @@ pub fn register_all() {
         write: Some(write_perf_event_max_contexts_per_stack),
         perms: 0o644,
     });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_sample_rate",
+        read: read_perf_event_max_sample_rate,
+        write: Some(write_perf_event_max_sample_rate),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_cpu_time_max_percent",
+        read: read_perf_cpu_time_max_percent,
+        write: Some(write_perf_cpu_time_max_percent),
+        perms: 0o644,
+    });
+    // drivers/perf/arm_pmuv3.c `armv8_pmu_sysctl_table`, registered with the
+    // first PMU.
+    #[cfg(target_arch = "aarch64")]
+    if narf_arch::aarch64::pmu::pmus().next().is_some() {
+        register_sysctl(SysctlEntry {
+            path: "kernel/perf_user_access",
+            read: read_perf_user_access,
+            write: Some(write_perf_user_access),
+            perms: 0o644,
+        });
+    }
     register_sysctl(SysctlEntry {
         path: "kernel/modprobe",
         read: read_modprobe,
@@ -1725,6 +1817,45 @@ kernel_test_in!(
     smoke_kernel_perf_event_paranoid_validation
 );
 
+/// perf_user_access is there with an Arm PMU, boots at 0 and takes 0 and 1
+/// only.
+#[cfg(target_arch = "aarch64")]
+fn smoke_kernel_perf_user_access() -> TestResult {
+    use narf_arch::aarch64::pmu;
+    register_all();
+    let Some(file) = lookup_sys("kernel/perf_user_access") else {
+        return if pmu::pmus().next().is_some() {
+            TestResult::Fail("no perf_user_access although there is a PMU")
+        } else {
+            TestResult::Skip("no PMUv3")
+        };
+    };
+    let before = pmu::user_access();
+    let boot = read_sys("kernel/perf_user_access");
+    let on = file.write(b"1\n").is_ok() && pmu::user_access();
+    let shown = read_sys("kernel/perf_user_access");
+    let refused = matches!(file.write(b"2\n"), Err(FsError::InvalidData))
+        && matches!(file.write(b"-1\n"), Err(FsError::InvalidData))
+        && pmu::user_access();
+    let off = file.write(b"0\n").is_ok() && !pmu::user_access();
+    pmu::set_user_access(before);
+    if file.perms() != 0o644 || before || boot.as_deref() != Some("0\n") {
+        return TestResult::Fail("perf_user_access does not boot as a 0644 file that reads 0");
+    }
+    if !on || shown.as_deref() != Some("1\n") || !off {
+        return TestResult::Fail("perf_user_access does not take 1 and 0");
+    }
+    if !refused {
+        return TestResult::Fail("perf_user_access takes other numbers than 0 and 1");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_user_access
+);
+
 /// perf_event_mlock_kb boots at Linux's 512 + PAGE_SIZE / 1024, is a 0644
 /// `proc_dointvec` (any int, negative included, round-trips; text that is not
 /// an int is EINVAL and changes nothing).
@@ -1765,6 +1896,66 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// perf_event_max_sample_rate and perf_cpu_time_max_percent are 0644 files
+/// with Linux's bounds, and a share of 0 or 100 makes the rate read-only.
+fn smoke_kernel_perf_sampling_limits() -> TestResult {
+    use narf_lib::perf_limits::LIMITS;
+    register_all();
+    let (rate_before, percent_before) = (LIMITS.max_sample_rate(), LIMITS.cpu_time_max_percent());
+    let verdict = (|| {
+        let rate = lookup_sys("kernel/perf_event_max_sample_rate")
+            .ok_or("perf_event_max_sample_rate not found")?;
+        let percent = lookup_sys("kernel/perf_cpu_time_max_percent")
+            .ok_or("perf_cpu_time_max_percent not found")?;
+        if rate.perms() != 0o644
+            || percent.perms() != 0o644
+            || !rate.writable()
+            || !percent.writable()
+        {
+            return Err("the perf sampling limits are not writable 0644 files");
+        }
+        if percent.write(b"25\n").is_err() || rate.write(b"50000\n").is_err() {
+            return Err("a perf sampling limit refused a valid value");
+        }
+        if read_sys("kernel/perf_event_max_sample_rate").as_deref() != Some("50000\n")
+            || read_sys("kernel/perf_cpu_time_max_percent").as_deref() != Some("25\n")
+        {
+            return Err("a perf sampling limit does not read back");
+        }
+        let refused = |file: &dyn super::ProcFile, text: &[u8]| {
+            matches!(file.write(text), Err(FsError::InvalidData))
+        };
+        if !refused(&*rate, b"0\n")
+            || !refused(&*rate, b"-1\n")
+            || !refused(&*rate, b"2147483648\n")
+            || !refused(&*percent, b"101\n")
+            || !refused(&*percent, b"-1\n")
+        {
+            return Err("a perf sampling limit took a value out of its range");
+        }
+        for off in [b"0\n".as_slice(), b"100\n".as_slice()] {
+            if percent.write(off).is_err() || !refused(&*rate, b"60000\n") {
+                return Err("the sample rate could be written with the throttle off");
+            }
+        }
+        if LIMITS.max_sample_rate() != 50_000 {
+            return Err("a refused write changed the sample rate");
+        }
+        Ok(())
+    })();
+    let _ = LIMITS.set_cpu_time_max_percent(narf_lib::perf_limits::DEFAULT_CPU_TIME_MAX_PERCENT);
+    let _ = LIMITS.set_max_sample_rate(rate_before);
+    let _ = LIMITS.set_cpu_time_max_percent(percent_before);
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_sampling_limits
 );
 
 /// The call-chain limits boot at 127 and 8, take 0 to 640 Ki and 0 to 1000,
@@ -2082,6 +2273,32 @@ fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_rt_period_us_default
+);
+
+/// `sched_cfs_bandwidth_slice_us`: 5000 unless set, and at least 1.
+fn smoke_kernel_sched_cfs_bandwidth_slice_us() -> TestResult {
+    use narf_scheduler::tunables;
+
+    let restore = tunables::set_cfs_bandwidth_slice_us;
+    register_all();
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    let default = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let refused = write_sched_cfs_bandwidth_slice_us("0").is_err();
+    let set = write_sched_cfs_bandwidth_slice_us("2500").is_ok();
+    let after = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    if default.as_deref() != Some("5000\n")
+        || !refused
+        || !set
+        || after.as_deref() != Some("2500\n")
+    {
+        return TestResult::Fail("kernel/sched_cfs_bandwidth_slice_us mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_cfs_bandwidth_slice_us
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

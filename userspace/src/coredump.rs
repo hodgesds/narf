@@ -961,10 +961,15 @@ pub(crate) enum CoreTarget {
 
 /// What `coredump_parse` substitutes into a core file name.
 pub(crate) struct CoreNameArgs<'a> {
-    /// Thread-group id (`%p`, `%P`).
+    /// Thread-group id in the initial PID namespace (`%P`, `task_tgid_nr`).
     pub(crate) tgid: u64,
-    /// The dumping thread's id (`%i`, `%I`).
+    /// In the PID namespace of the process (`%p`, `task_tgid_vnr`).
+    pub(crate) own_tgid: u64,
+    /// The dumping thread's id in the initial PID namespace (`%I`,
+    /// `task_pid_nr`).
     pub(crate) tid: u64,
+    /// In its own (`%i`, `task_pid_vnr`).
+    pub(crate) own_tid: u64,
     /// Real uid and gid (`%u`, `%g`).
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -982,14 +987,29 @@ pub(crate) struct CoreNameArgs<'a> {
     pub(crate) cpu: u32,
 }
 
-/// `cn_esc_printf`: a substituted string must not add path components.
+/// `cn_esc_printf`: a substituted string must not add path components, nor be
+/// one that a lookup does not take as a name: `.`, `..` or nothing at all.
 fn push_escaped(name: &mut String, text: &str) {
-    name.extend(text.chars().map(|c| if c == '/' { '!' } else { c }));
+    match text {
+        "" | "." => name.push('!'),
+        ".." => name.push_str("!."),
+        _ => name.extend(text.chars().map(|c| if c == '/' { '!' } else { c })),
+    }
+}
+
+/// `cn_print_exe_file`: the path of the executable, or with `name_only` its
+/// file name.
+fn push_exe(name: &mut String, args: &CoreNameArgs<'_>, name_only: bool) {
+    match args.exe {
+        Some(exe) if name_only => push_escaped(name, exe.rsplit('/').next().unwrap_or(exe)),
+        Some(exe) => push_escaped(name, exe),
+        None => push_escaped(name, &alloc::format!("{} (path unknown)", args.comm)),
+    }
 }
 
 /// Expand one `%`-template token (one argv element, or a whole file name).
 /// Returns the expansion and whether a `%p` was used (the file path appends
-/// `.<tgid>` when `core_uses_pid` is set and no `%p` appeared; a pipe never
+/// the `%p` id when `core_uses_pid` is set and no `%p` appeared; a pipe never
 /// does). `pipe` selects the pipe-mode `%F`: in pipe mode it substitutes
 /// `COREDUMP_PIDFD_NUMBER` (3) and sets `pidfd`, in file mode it means
 /// nothing and is dropped — in both modes an unknown specifier and a lone
@@ -1020,10 +1040,11 @@ fn expand_core_token(
             }
             'p' => {
                 pid_in_token = true;
-                write!(name, "{}", args.tgid)
+                write!(name, "{}", args.own_tgid)
             }
             'P' => write!(name, "{}", args.tgid),
-            'i' | 'I' => write!(name, "{}", args.tid),
+            'i' => write!(name, "{}", args.own_tid),
+            'I' => write!(name, "{}", args.tid),
             'u' => write!(name, "{}", args.uid),
             'g' => write!(name, "{}", args.gid),
             'd' => write!(name, "{}", args.dumpable),
@@ -1037,26 +1058,8 @@ fn expand_core_token(
                 push_escaped(&mut name, args.comm);
                 Ok(())
             }
-            // `cn_print_exe_file(cn, true)`: the executable's file name.
-            'f' => {
-                match args.exe {
-                    Some(exe) => name.push_str(exe.rsplit('/').next().unwrap_or(exe)),
-                    None => {
-                        push_escaped(&mut name, args.comm);
-                        name.push_str(" (path unknown)");
-                    }
-                }
-                Ok(())
-            }
-            // `cn_print_exe_file(cn, false)`: its whole path, escaped.
-            'E' => {
-                match args.exe {
-                    Some(exe) => push_escaped(&mut name, exe),
-                    None => {
-                        push_escaped(&mut name, args.comm);
-                        name.push_str(" (path unknown)");
-                    }
-                }
+            'f' | 'E' => {
+                push_exe(&mut name, args, specifier == 'f');
                 Ok(())
             }
             'c' => write!(name, "{}", args.limit),
@@ -1086,9 +1089,9 @@ fn expand_core_token(
 /// `|` is an empty argv, which is a parse failure at spawn time. A pattern
 /// starting with `@` is a socket. Anything else is a file name template:
 /// `%%` is a percent sign, an unknown specifier and a lone trailing `%`
-/// are dropped, `%e`/`%h`/`%E` have every `/` replaced by `!`, and with
-/// `core_uses_pid` set a name whose pattern had no `%p` gets `.<tgid>`
-/// appended.
+/// are dropped, `%e`/`%h`/`%f`/`%E` are escaped ([`push_escaped`]), and with
+/// `core_uses_pid` set a name whose pattern had no `%p` gets a `.` and what
+/// `%p` stands for appended.
 pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>) -> CoreTarget {
     use core::fmt::Write;
     match pattern.as_bytes().first() {
@@ -1109,7 +1112,7 @@ pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>
     let mut pidfd = false;
     let (mut name, pid_in_pattern) = expand_core_token(pattern, args, false, &mut pidfd);
     if uses_pid && !pid_in_pattern {
-        let _ = write!(name, ".{}", args.tgid);
+        let _ = write!(name, ".{}", args.own_tgid);
     }
     CoreTarget::File(name)
 }
@@ -1166,12 +1169,15 @@ fn dump_create(
     None
 }
 
+/// `vfs_coredump`. Whether there is a core now, for the wait status
+/// (`coredump_finish`): one was begun, though it may have been cut off, and
+/// SIGKILL did not end it.
 pub fn write_coredump(
     task: u64,
     signum: u32,
     state: &UserState,
     fp: Option<&crate::syscall::UserFpBytes>,
-) {
+) -> bool {
     // Fatal path only: publish the cause before any optional dump-file I/O
     // can fail or stall. This also covers RLIMIT_CORE=0. Do not put this
     // diagnostic on the normal trap/syscall path.
@@ -1205,7 +1211,7 @@ pub fn write_coredump(
             narf_console::Writer,
             "coredump: pid={pid} not dumpable (PR_SET_DUMPABLE/set-uid); skipping core dump"
         );
-        return;
+        return false;
     }
     // `kernel.core_pattern` decides where the dump goes. This used to write
     // `<cwd>/core` whatever the pattern said, so on a system whose pattern is
@@ -1219,7 +1225,10 @@ pub fn write_coredump(
         narf_filesystem::procfs::sys_kernel::core_uses_pid(),
         &CoreNameArgs {
             tgid: pid,
-            tid: crate::handlers::linux_tid_for_task(task),
+            own_tgid: crate::handlers::report_pid_to(task, pid),
+            // A thread that has no id of its own leads the group.
+            tid: crate::handlers::task_to_linux_tid_raw(task).unwrap_or(pid),
+            own_tid: crate::handlers::linux_tid_for_task(task),
             uid: identity.uid,
             gid: identity.gid,
             dumpable: 1,
@@ -1234,10 +1243,10 @@ pub fn write_coredump(
     );
     match target {
         CoreTarget::File(name) => {
-            dump_to_file(task, signum, state, fp, pid, identity, limit, &name);
+            dump_to_file(task, signum, state, fp, pid, identity, limit, &name)
         }
         CoreTarget::Pipe { argv, needs_pidfd } => {
-            dump_to_pipe(task, signum, state, fp, pid, argv, needs_pidfd);
+            dump_to_pipe(task, signum, state, fp, pid, argv, needs_pidfd)
         }
         CoreTarget::Socket => {
             // `coredump_sock` connects to a coredump server. NARF cannot
@@ -1251,12 +1260,13 @@ pub fn write_coredump(
                     "coredump: pid={pid} core_pattern names a socket, which this kernel cannot serve; skipping core dump"
                 );
             }
+            false
         }
     }
 }
 
 /// The file arm of `write_coredump`: create the core file, then stream the
-/// ELF image into it.
+/// ELF image into it. Whether it was begun, as in [`write_coredump`].
 #[allow(clippy::too_many_arguments)]
 fn dump_to_file(
     task: u64,
@@ -1267,7 +1277,7 @@ fn dump_to_file(
     identity: crate::handlers::CoredumpIdentity,
     limit: u64,
     name: &str,
-) {
+) -> bool {
     use core::fmt::Write;
     // `fs/coredump.c`: `cprm.limit = rlimit(RLIMIT_CORE)`, then
     // `if (cprm->limit < binfmt->min_coredump) return false;` — and
@@ -1294,14 +1304,14 @@ fn dump_to_file(
                 "coredump: pid={pid} RLIMIT_CORE={limit} below minimum {ELF_MIN_COREDUMP} or empty core name; skipping core dump"
             );
         }
-        return;
+        return false;
     }
     if dump_interrupted(task) {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} dump interrupted before file creation; skipping core dump"
         );
-        return;
+        return false;
     }
 
     // Resolve address space
@@ -1312,51 +1322,30 @@ fn dump_to_file(
                 narf_console::Writer,
                 "coredump: pid={pid} no live address space for crashing task; skipping core dump"
             );
-            return;
+            return false;
         }
     };
     let regions = as_ref.regions_snapshot();
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
-    let mut path = resolve_from_pin(task, name);
+    let path = resolve_from_pin(task, name);
 
-    // Open/Create core file. Fallback (#2402): if the
-    // cwd-relative parent cannot resolve on the live
-    // rootfs (the hardware failure mode), retry at the
-    // filesystem root with the same leaf name rather than
-    // writing nothing.
-    let (parent, leaf) = match resolve_parent_dir_async(&path) {
-        Some(x) => x,
-        None => {
-            let leaf_name = String::from(path.rsplit('/').next().unwrap_or(name));
-            let mut fallback = String::from("/");
-            fallback.push_str(&leaf_name);
-            match resolve_parent_dir_async(&fallback) {
-                Some(x) => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "coredump: pid={pid} parent {path} unresolvable; falling back to {fallback}"
-                    );
-                    path = fallback;
-                    x
-                }
-                None => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
-                    );
-                    return;
-                }
-            }
-        }
+    // `coredump_file`: the name is looked up as the crashing task would, and
+    // where that fails there is no core. No other place is tried.
+    let Some((parent, leaf)) = resolve_parent_dir_async(&path) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
+        );
+        return false;
     };
     if dump_interrupted(task) {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} dump interrupted after parent resolution; skipping core dump"
         );
-        return;
+        return false;
     }
 
     // `may_lookup`, which comes ahead of any lookup in the directory.
@@ -1365,14 +1354,14 @@ fn dump_to_file(
             narf_console::Writer,
             "coredump: pid={pid} may not create core file in target directory; skipping core dump"
         );
-        return;
+        return false;
     }
     if crate::handlers::mnt_want_write(&path).is_err() {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} {path} is on a read-only mount; skipping core dump"
         );
-        return;
+        return false;
     }
 
     // `filename_unlinkat` and `filp_open(O_CREAT | O_EXCL, 0600)` run with
@@ -1384,17 +1373,17 @@ fn dump_to_file(
             narf_console::Writer,
             "coredump: pid={pid} cannot tell whether there is a core file; skipping core dump"
         );
-        return;
+        return false;
     };
-    if let Some((victim_uid, victim_gid, _)) = old_core {
-        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err()
+    if let Some(victim) = old_core {
+        if crate::handlers::may_delete_in(&*parent, victim, task).is_err()
             || crate::landlock::path_remove(task, &path, &*parent, false).is_err()
         {
             let _ = writeln!(
                 narf_console::Writer,
                 "coredump: pid={pid} may not replace existing core file; skipping core dump"
             );
-            return;
+            return false;
         }
         // Clear an old core dump file.
         dump_unlink(&parent, &leaf);
@@ -1403,7 +1392,7 @@ fn dump_to_file(
                 narf_console::Writer,
                 "coredump: pid={pid} dump interrupted after unlinking old core; skipping core dump"
             );
-            return;
+            return false;
         }
     }
     // A Landlock domain of the crashing task has to allow both making the file
@@ -1417,14 +1406,14 @@ fn dump_to_file(
             narf_console::Writer,
             "coredump: pid={pid} may not create core file in target directory; skipping core dump"
         );
-        return;
+        return false;
     }
     let Some(file) = dump_create(&parent, &leaf, identity.fsuid, identity.fsgid) else {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} core file creation failed; skipping core dump"
         );
-        return;
+        return false;
     };
 
     let sink = DumpSink::File(file);
@@ -1454,6 +1443,7 @@ fn dump_to_file(
             );
         }
     }
+    !dump_interrupted(task)
 }
 
 /// The pipe arm of `write_coredump` (Linux `coredump_pipe`): spawn the
@@ -1468,12 +1458,12 @@ fn dump_to_pipe(
     pid: u64,
     argv: Vec<String>,
     needs_pidfd: bool,
-) {
+) -> bool {
     use core::fmt::Write;
     // `coredump_pipe`: `cprm.limit == 1` is the recursion guard — a helper
     // that crashes while dumping is skipped instead of recursing.
     if crate::handlers::coredump_limit(task) == 1 {
-        return;
+        return false;
     }
     // A bare `|` names no program: there is nothing to run.
     if argv.is_empty() {
@@ -1481,7 +1471,7 @@ fn dump_to_pipe(
             narf_console::Writer,
             "coredump: pid={pid} core_pattern names a helper but gives no program; skipping core dump"
         );
-        return;
+        return false;
     }
     // `core_pipe_limit` caps concurrent pipe dumps (default 0 = unlimited).
     // The guard's drop decrements the count on every exit path.
@@ -1490,14 +1480,14 @@ fn dump_to_pipe(
             narf_console::Writer,
             "coredump: pid={pid} core_pipe_limit reached; skipping core dump"
         );
-        return;
+        return false;
     };
     if dump_interrupted(task) {
         let _ = writeln!(
             narf_console::Writer,
             "coredump: pid={pid} pipe dump interrupted before helper spawn; skipping core dump"
         );
-        return;
+        return false;
     }
 
     let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
@@ -1507,7 +1497,7 @@ fn dump_to_pipe(
                 narf_console::Writer,
                 "coredump: pid={pid} no live address space for pipe dump; skipping core dump"
             );
-            return;
+            return false;
         }
     };
     let regions = as_ref.regions_snapshot();
@@ -1530,7 +1520,7 @@ fn dump_to_pipe(
                 narf_console::Writer,
                 "coredump: pid={pid} core helper could not be started (errno {errno}); skipping core dump"
             );
-            return;
+            return false;
         }
     }
     let sink = DumpSink::Pipe(wr.clone());
@@ -1573,6 +1563,7 @@ fn dump_to_pipe(
         wr.shutdown_write();
         let _ = poll_blocking(PipeReaderClosed::new(task, &wr));
     }
+    !dump_interrupted(task)
 }
 
 /// Build the ELF header + notes + segments for the crashing task and stream

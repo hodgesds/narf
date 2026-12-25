@@ -105,11 +105,8 @@ fn prepare_anonymous_population(
         return;
     }
     for (index, slot) in phys.iter_mut().enumerate() {
-        let va = base.saturating_add((index as u64) << 12);
-        publish_mempolicy_for_fault(va);
-        let allocated = narf_memory::alloc_frame_policied(narf_memory::frame::local_node());
-        clear_mempolicy_for_fault();
-        let Ok(frame) = allocated else {
+        let position = (base >> 12).wrapping_add(index as u64);
+        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position, false) else {
             break;
         };
         let frame_phys = frame.start_address();
@@ -123,16 +120,20 @@ fn prepare_anonymous_population(
     }
 }
 
-/// Populate the fallback backing for a file mapping one page at a time.
+/// Populate the fallback backing for a file mapping one page at a time, in
+/// frames that `new_frame` gives for a page's index in the file.
 ///
 /// The returned physical addresses remain owned by the caller until they are
-/// either published into a VMA or the shared-file cache. Allocation failure
-/// releases every page already prepared by this attempt.
+/// either published into a VMA or the shared-file cache. When the nodes of the
+/// memory policy are full, it waits for room there, as Linux reclaims for each
+/// page. A failure after that releases every page already prepared by this
+/// attempt.
 pub(crate) fn load_file_mapping_pages(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     offset: u64,
     len_bytes: usize,
     pages: usize,
+    new_frame: impl Fn(u64) -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
 ) -> Result<alloc::vec::Vec<narf_memory::PhysAddr>, ()> {
     let mut frames = alloc::vec::Vec::new();
     if frames.try_reserve_exact(pages).is_err() {
@@ -140,7 +141,8 @@ pub(crate) fn load_file_mapping_pages(
     }
     let epoch = crate::mapped_file::read_epoch();
     for i in 0..pages {
-        let frame = match narf_memory::alloc_frame() {
+        let position = (offset >> 12).wrapping_add(i as u64);
+        let frame = match narf_memory::reclaim::alloc_waiting(|| new_frame(position)) {
             Ok(frame) => frame.start_address(),
             Err(_) => {
                 for frame in frames {
@@ -180,26 +182,35 @@ pub(crate) fn load_file_mapping_pages(
     Ok(frames)
 }
 
-/// Load one faulted file page into a fresh private frame.
+/// Load one faulted file page into a fresh private frame that `new_frame` gives,
+/// from the node that the page's memory policy names.
 ///
 /// Unlike the historical eager mmap fallback, a demand fault must not turn an
 /// I/O error into a readable zero page. Bytes after the current EOF within the
 /// final page remain zero, while an offset wholly beyond EOF or a failed read
 /// rejects the fault and returns the frame to the allocator.
 ///
-/// The error says why, for `vmf_error`: `OutOfMemory` when no frame could be
-/// had (the fault waits for reclaim and retries), anything else — past EOF, a
-/// failed read — is SIGBUS.
+/// The error is what the fault makes of it (`vmf_error`): `NoMemory` when no
+/// frame could be had, with the reclaim cycle that the refused allocation asked
+/// for (the fault waits for it and retries), and SIGBUS for anything else, past
+/// EOF or a failed read.
 pub(crate) fn load_file_demand_page(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     offset: u64,
-) -> Result<narf_memory::PhysAddr, narf_filesystem::FsError> {
+    new_frame: impl FnOnce() -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
+) -> Result<narf_memory::PhysAddr, narf_memory::FileFaultError> {
+    use narf_memory::FileFaultError;
     let file_size = ops.stat().size;
     if offset >= file_size {
-        return Err(narf_filesystem::FsError::BadAddress);
+        return Err(FileFaultError::Bus);
     }
-    let frame = narf_memory::alloc_frame()
-        .map_err(|_| narf_filesystem::FsError::OutOfMemory)?
+    let frame = new_frame()
+        .map_err(|error| match error {
+            narf_memory::FrameAllocError::ReservePressure(ticket) => {
+                FileFaultError::NoMemory(Some(ticket))
+            }
+            _ => FileFaultError::NoMemory(None),
+        })?
         .start_address();
     // SAFETY: `frame` is a fresh exclusively-owned direct-mapped frame.
     unsafe {
@@ -224,10 +235,8 @@ pub(crate) fn load_file_demand_page(
             crate::mapped_file::overlay_dirty(ops, offset, page, epoch);
             Ok(filled)
         }
-        Ok(Some(Err(error))) => Err(error),
-        Ok(None) | Err(crate::killable_wait::Killed) => {
-            Err(narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
-        }
+        Ok(Some(Err(error))) => Err(crate::mapped_file::fault_error(ops, error)),
+        Ok(None) | Err(crate::killable_wait::Killed) => Err(FileFaultError::Bus),
     }
 }
 
@@ -279,6 +288,8 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
+    // What the mapping replaces is closed with none of these locks held.
+    let _closing = crate::mapped_file::CloseRetired(id);
     let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {
@@ -720,6 +731,14 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 return;
             }
         }
+        // "Make sure we don't allow writing to an append-only file.."
+        if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
+            && access_mode != crate::fd::O_RDONLY
+            && ops.inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+        {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         if access_mode != crate::fd::O_RDONLY && access_mode != crate::fd::O_RDWR {
             ctx.set_return(errno_ret(EACCES));
             return;
@@ -792,6 +811,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // the shared-page cache and `truncate_file_mappings`' identity match
     // all name the one file this mapping will ever fault from. Files
     // that are not switchable wrappers return their own reference.
+    let opened_ops = file.as_ref().map(|(ops, _)| Arc::clone(ops));
     let file = file.map(|(ops, status_flags)| {
         let pinned = ops.mmap_pinned_file(Arc::clone(&ops));
         (pinned, status_flags)
@@ -809,6 +829,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let description = file.as_ref().and_then(|_| {
         fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten()
     });
+    // Every `->mmap` of a file in the page cache ends in `file_accessed`.
+    let accessed = || {
+        if let (Some(description), Some(ops)) = (&description, &opened_ops) {
+            description.accessed(&**ops);
+        }
+    };
     // Held until the mapping has it.
     let writer = (description.as_ref()).and_then(|description| description.write_count());
     let provenance = file.as_ref().map(|(ops, _)| {
@@ -955,11 +981,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             perms
         };
         let task = current_task_id();
-        let stored = resolve_policy(task, base);
+        // A new VMA has no policy of its own, whatever was mapped here before.
+        let stored = task_policy(task);
         let allowed = narf_scheduler::task_mems_allowed(task);
         let mut policy = narf_memory::Mempolicy {
             mode: stored.mode & !MPOL_MODE_FLAGS,
-            nodemask: mpol_effective_nodemask(stored, allowed),
+            nodemask: mpol_effective_nodemask(stored, online_mems_allowed(task)),
             allowed,
             home_node: stored.home_node,
             interleave_index: 0,
@@ -979,13 +1006,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
-        for _ in 0..count {
-            if matches!(
-                policy.mode,
-                narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-            ) {
-                policy.interleave_index = task_interleave_index(task, true);
-            }
+        // `huge_node` → `get_vma_policy`: an interleaved page's node goes by
+        // its index in the mapping (`vm_pgoff` and the offset, in huge
+        // pages), not by what the task mapped before.
+        for index in 0..count as u64 {
+            policy.interleave_index = (offset / page_size).wrapping_add(index);
             policies.push(policy);
         }
         let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
@@ -1037,6 +1062,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         as_ref.map_huge_region_locked_limited(
                             HugeRegion {
                                 base: VirtAddr::new(base),
+                                index: offset / page_size,
                                 len,
                                 perms,
                                 size,
@@ -1365,6 +1391,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
+                accessed();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1395,6 +1422,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // the mapping: a clean page is mapped read-only and its
                 // first store is reported.
                 crate::mapped_file::track_shared_writes();
+                let writable = if perms.may(RegionPerms::WRITE) {
+                    match ops.mmap_map_writable() {
+                        Ok(writable) => writable,
+                        Err(error) => {
+                            ctx.set_return(errno_ret(copy_fs_errno(error)));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
@@ -1426,7 +1464,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     len,
                                     file_offset: offset,
                                     ops: Arc::clone(ops),
-                                    lifetime: None,
+                                    lifetime: writable.clone(),
                                     writeback_phys: None,
                                     futex_identity,
                                     private_copy: false,
@@ -1476,6 +1514,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // still reach them.
                 // Registration was committed atomically with VMA publication
                 // by `publish_current_mapping` above.
+                accessed();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1627,7 +1666,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 shared_publication = Some(publication);
                 frames
             } else {
-                match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
+                // Pages of the file's cache: the task's policy.
+                let cache = |_: u64| narf_memory::alloc_cache_frame();
+                match load_file_mapping_pages(&ops, offset, len_bytes, pages, cache) {
                     Ok(frames) => frames,
                     Err(()) => {
                         ctx.set_return(errno_ret(ENOMEM));
@@ -1657,7 +1698,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
+            let private = |index: u64| {
+                let (own, position) = crate::mapped_file::file_page_policy(&ops, index);
+                narf_memory::alloc_new_mapping_frame(own, position, true)
+            };
+            match load_file_mapping_pages(&ops, offset, len_bytes, pages, private) {
                 Ok(frames) => frames,
                 Err(()) => {
                     ctx.set_return(errno_ret(ENOMEM));
@@ -2003,11 +2048,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // through the unchanged single-page path, which keeps its fatal
         // semantics — a past-EOF page still SIGBUSes on first touch
         // instead of being published as a zero page.
+        // Population is best-effort, as Linux specifies for
+        // MAP_LOCKED/MCL_FUTURE.
         crate::mapped_file::account_populated(true, || {
-            // SAFETY: the successful mapping owns a live user root. Population
-            // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
-            // a racing unmap or file fault refusal simply leaves the page lazy.
-            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) }
+            crate::mapped_file::populate_quietly(&as_ref, base, len)
         });
     }
     if let Some(publication) = shared_publication.take() {
@@ -2024,6 +2068,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // page-aligned range remains registered.
         let _ = unsafe { as_ref.materialize_range(VirtAddr::new(base), len) };
     }
+    accessed();
     crate::perf_event::on_mmap(
         current_task_id(),
         if anonymous { -1 } else { fd },
@@ -2128,7 +2173,7 @@ mod tests {
 
     fn smoke_file_demand_io_error_fails_closed() -> TestResult {
         let file: Arc<dyn FileOps> = Arc::new(ReadErrorFile);
-        if load_file_demand_page(&file, 0).is_ok() {
+        if load_file_demand_page(&file, 0, narf_memory::alloc_cache_frame).is_ok() {
             return TestResult::Fail("file demand I/O error became readable backing");
         }
         TestResult::Pass

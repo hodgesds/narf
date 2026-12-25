@@ -492,6 +492,7 @@ fn register_submitter(
     watches: [crate::amdgpu_ring_watch::RingWatch; RINGS],
 ) {
     if let (Some(card), Some(fence)) = (boot::ColdBoot::drm_card(), boot.client_fence_reader()) {
+        crate::amdgpu_gart::attach(card, boot.gart_window());
         let submitter = Arc::new(Submitter {
             card,
             generation: *READ_GENERATION.lock(),
@@ -583,6 +584,7 @@ pub async unsafe fn recover() -> Result<boot::Report, boot::Error> {
 async unsafe fn recover_placed(
     placement: crate::amdgpu_gem::PlacementGuard,
 ) -> Result<boot::Report, boot::Error> {
+    let _in_reset = crate::amdgpu_ctx::InReset::begin();
     let (_gc, mut owner) = gc_owner().await.map_err(|_| boot::Error::DeviceGone)?;
     // SAFETY: forwarded caller contract.
     let quiesced = unsafe { quiesce(&mut owner, boot::ColdBoot::prepare_reset, placement) }.await?;
@@ -1208,6 +1210,7 @@ async unsafe fn quiesce(
     if let Some(card) = boot::ColdBoot::drm_card() {
         crate::amdgpu_cs::unregister_submitter(card);
         boot::withdraw_heap(card);
+        crate::amdgpu_gart::detach(card);
     }
     let old_clearer = ResetClearer {
         clearer: CLEARER.lock().take(),
@@ -2017,7 +2020,7 @@ impl Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
@@ -2100,7 +2103,7 @@ impl Submitter {
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
         let entity = (request.owner, submission.ctx_id);
         loop {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
@@ -2163,6 +2166,24 @@ impl Submitter {
             job.flush = grant.needs_flush;
             job.map_pasid = grant.map_pasid;
             job.ctx_switch = *self.contexts[ring as usize].lock() != entity;
+            // The media rings write no user fence and nothing in the window.
+            let writes = if ring <= SDMA_RING {
+                let buffer = submission.fence_buffer.as_ref();
+                match crate::amdgpu_gart::writes(self.card, buffer, ticket) {
+                    // Running jobs use every entry: wait, as for a VMID.
+                    Err(FsError::OutOfMemory) if narf_time::monotonic_ns() < deadline => {
+                        drop(owner);
+                        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
+                            .await;
+                        continue;
+                    }
+                    writes => writes?,
+                }
+            } else {
+                Default::default()
+            };
+            job.user_fence = writes.user_fence;
+            job.gart_flush = writes.flush;
             if let Some(Some(slot)) = slot {
                 // SAFETY: OWNER; the slot's previous job completed and
                 // the slot is recorded for this job once it publishes.
@@ -2204,6 +2225,9 @@ impl Submitter {
             }
             self.vmids_for(ring).lock().commit(request, grant, ticket);
             *self.contexts[ring as usize].lock() = entity;
+            if writes.flush.is_some() {
+                crate::amdgpu_gart::settle_after(self.card, ticket);
+            }
             let _ = self.progress();
             return Ok(());
         }
@@ -2211,8 +2235,7 @@ impl Submitter {
 }
 
 /// `amdgpu_fence_process` from the interrupt worker: the holds of a finished
-/// job go, and its user fence is stored, at the interrupt and not when a
-/// client next asks.
+/// job go at the interrupt and not when a client next asks.
 pub(crate) fn fence_interrupt() {
     let submitter = SUBMITTER.lock().clone();
     if let Some(submitter) = submitter {

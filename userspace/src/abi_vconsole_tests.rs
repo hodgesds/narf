@@ -50,8 +50,9 @@ fn smoke_abi_vconsole_keyboard_pos() -> TestResult {
         }
         let fd = open_tty1().ok_or("open /dev/tty1 failed")?;
         let finish = |r: Result<(), &'static str>| {
-            let _ = ioctl(fd, KDSKBMODE, K_UNICODE as u64);
             let _ = call(Syscall::Close.raw(), a0(fd));
+            // The key map, the strings and the accents are every VT's.
+            narf_filesystem::vt::__reset_for_test();
             r
         };
         let mut mode = -1i32;
@@ -135,8 +136,9 @@ fn smoke_abi_vconsole_keyboard_neg() -> TestResult {
         }
         let fd = open_tty1().ok_or("open /dev/tty1 failed")?;
         let finish = |r: Result<(), &'static str>| {
-            let _ = ioctl(fd, KDSKBMODE, K_UNICODE as u64);
             let _ = call(Syscall::Close.raw(), a0(fd));
+            // The key map, the strings and the accents are every VT's.
+            narf_filesystem::vt::__reset_for_test();
             r
         };
         if ioctl(fd, KDSKBMODE, 7) != Some(EINVAL) {
@@ -181,3 +183,145 @@ fn smoke_abi_vconsole_keyboard_neg() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_vconsole_keyboard_neg);
+
+/// The ioctls about the screen, the lamps and the state of the console, and the
+/// switch to a VT whose mode is set along.
+fn smoke_abi_vconsole_screen_and_state() -> TestResult {
+    const VT_GETHIFONTMASK: u64 = 0x560D;
+    const VT_SETACTIVATE: u64 = 0x560F;
+    const VT_GETCONSIZECSRPOS: u64 = 0x8008_5610;
+    const TIOCLINUX: u64 = 0x541C;
+    const KDGETLED: u64 = 0x4B31;
+    const KDSETLED: u64 = 0x4B32;
+    const KDMKTONE: u64 = 0x4B30;
+    const KDGKBLED: u64 = 0x4B64;
+    const KDSKBLED: u64 = 0x4B65;
+    with_setup(|| {
+        narf_filesystem::vt::__reset_for_test();
+        let fd = open_tty1().ok_or("open /dev/tty1 failed")?;
+        let finish = |r: Result<(), &'static str>| {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            narf_filesystem::vt::__reset_for_test();
+            r
+        };
+        // Rows and columns, and the cursor in the same order.
+        let mut screen = [0xFFFFu16; 4];
+        if ioctl(fd, VT_GETCONSIZECSRPOS, screen.as_mut_ptr() as u64) != Some(0)
+            || screen[2] >= screen[0]
+            || screen[3] >= screen[1]
+        {
+            return finish(Err("VT_GETCONSIZECSRPOS is not about the screen of the VT"));
+        }
+        let mut mask = 0xFFFFu16;
+        if ioctl(fd, VT_GETHIFONTMASK, &mut mask as *mut u16 as u64) != Some(0) || mask != 0 {
+            return finish(Err(
+                "VT_GETHIFONTMASK of a font of 256 characters must be 0",
+            ));
+        }
+        if ioctl(fd, KDMKTONE, 0) != Some(0) {
+            return finish(Err("KDMKTONE failed"));
+        }
+        // The lock flags, and the lamps: KDSETLED shows others until it is given
+        // more than the three bits.
+        let read = |cmd: u64| {
+            let mut byte = 0xFFu8;
+            (ioctl(fd, cmd, &mut byte as *mut u8 as u64) == Some(0)).then_some(byte)
+        };
+        if ioctl(fd, KDSKBLED, 0x24) != Some(0)
+            || ioctl(fd, KDSKBLED, 0x80) != Some(EINVAL)
+            || read(KDGKBLED) != Some(0x24)
+            || read(KDGETLED) != Some(4)
+        {
+            return finish(Err("KDSKBLED did not set the lock flags"));
+        }
+        if ioctl(fd, KDSETLED, 1) != Some(0)
+            || read(KDGETLED) != Some(1)
+            || read(KDGKBLED) != Some(0x24)
+            || ioctl(fd, KDSETLED, 0xFF) != Some(0)
+            || read(KDGETLED) != Some(4)
+        {
+            return finish(Err("KDSETLED does not decide what the lamps show"));
+        }
+        let state = |code: u8| {
+            let mut byte = code;
+            let answer = ioctl(fd, TIOCLINUX, &mut byte as *mut u8 as u64);
+            (answer, byte)
+        };
+        // TIOCL_GETSHIFTSTATE, TIOCL_GETFGCONSOLE, and none.
+        if state(6) != (Some(0), 0) || state(12).0 != Some(0) || state(99).0 != Some(EINVAL) {
+            return finish(Err("TIOCLINUX does not answer for the console"));
+        }
+        // TIOCL_SCROLLCONSOLE: a number of lines at offset 4.
+        let mut scroll = [13u8, 0, 0, 0, 1, 0, 0, 0];
+        if ioctl(fd, TIOCLINUX, scroll.as_mut_ptr() as u64) != Some(0) {
+            return finish(Err("TIOCL_SCROLLCONSOLE failed"));
+        }
+        // struct vt_setactivate: VT 3, a mode that is none, and a relsig.
+        let mut set = [0u8; 12];
+        set[0] = 3;
+        set[4] = 9;
+        set[6] = 10;
+        if ioctl(fd, VT_SETACTIVATE, set.as_mut_ptr() as u64) != Some(0)
+            || state(12).0 != Some(2)
+            || narf_filesystem::vt::get_mode(3).relsig != 10
+        {
+            return finish(Err(
+                "VT_SETACTIVATE did not switch to the VT, or not set it up",
+            ));
+        }
+        set[0] = 64;
+        if ioctl(fd, VT_SETACTIVATE, set.as_mut_ptr() as u64) != Some(ENXIO) {
+            return finish(Err("VT_SETACTIVATE to VT 64 must be ENXIO"));
+        }
+        finish(Ok(()))
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_vconsole_screen_and_state);
+
+/// `KDGETKEYCODE` and `KDSETKEYCODE` ask the keyboards for a scancode, and
+/// `KDKBDREP` sets how a held key repeats on all of them.
+fn smoke_abi_vconsole_keyboard_devices() -> TestResult {
+    use narf_input::evdev::{DeviceCaps, Keymap, ROUTER};
+    const KDGETKEYCODE: u64 = 0x4B4C;
+    const KDSETKEYCODE: u64 = 0x4B4D;
+    const KDKBDREP: u64 = 0x4B52;
+    /// No keyboard has it.
+    const SCANCODE: u32 = 0x1234_5678;
+    with_setup(|| {
+        let fd = open_tty1().ok_or("open /dev/tty1 failed")?;
+        let mut keymap = Keymap::new();
+        keymap.push(SCANCODE, 30);
+        let mut caps = DeviceCaps::new();
+        caps.add_key(30);
+        caps.set_keymap(keymap);
+        caps.add_rep();
+        let (id, node) = ROUTER.register_device(caps);
+        let ask = |cmd: u64, pair: [u32; 2]| {
+            let mut pair = pair;
+            let answer = ioctl(fd, cmd, pair.as_mut_ptr() as u64);
+            (answer, pair[1])
+        };
+        let first = ask(KDGETKEYCODE, [SCANCODE, 0]);
+        let set = ask(KDSETKEYCODE, [SCANCODE, 48]).0;
+        let second = ask(KDGETKEYCODE, [SCANCODE, 0]);
+        let unknown = ask(KDGETKEYCODE, [SCANCODE + 1, 0]).0;
+        let slower = ask(KDKBDREP, [500, 50]);
+        let same = ask(KDKBDREP, [0, 0]);
+        let rep = node.rep();
+        // As at boot again, for the keyboards of the machine.
+        let _ = ask(KDKBDREP, [250, 33]);
+        ROUTER.unregister_device(id);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if first != (Some(0), 30) || set != Some(0) || second != (Some(0), 48) {
+            return Err("KDSETKEYCODE did not change what KDGETKEYCODE says");
+        }
+        if unknown != Some(EINVAL) {
+            return Err("a scancode that no keyboard has must be EINVAL");
+        }
+        if slower != (Some(0), 50) || same != (Some(0), 50) || rep != [500, 50] {
+            return Err("KDKBDREP did not set the repeat rate, or not say it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_vconsole_keyboard_devices);

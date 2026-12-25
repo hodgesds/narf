@@ -5,8 +5,9 @@
 //! `membarrier(2)` — `kernel/sched/membarrier.c`.
 //!
 //! The expedited commands are a RENDEZVOUS: the call returns only once
-//! every CPU that could be running a thread of the caller's address space
-//! has executed a full memory barrier. That is the entire product. A
+//! every CPU that runs a thread of the caller's address space (or, for the
+//! global one, of an address space that registered for it) has executed a
+//! full memory barrier. That is the entire product. A
 //! handler that validates the command and returns 0 without interrupting
 //! anyone implements the signature and none of the contract — which is what
 //! this one used to do, on the since-falsified premise of "the cooperative
@@ -85,33 +86,21 @@ const UNSUPPORTED: i32 = CMD_PRIVATE_EXPEDITED_SYNC_CORE
 /// `MEMBARRIER_CMD_BITMASK` for this configuration.
 const SUPPORTED: i32 = ALL_CMDS & !UNSUPPORTED;
 
-/// CPUs to interrupt for an expedited barrier.
+/// Run the rendezvous over the CPUs that run a task whose address space
+/// `selects` picks, with Linux's `num_online_cpus() == 1` early-out.
 ///
-/// Linux narrows this to the CPUs whose `rq->curr->mm` is the caller's mm
-/// (private) or whose runqueue carries `MEMBARRIER_STATE_GLOBAL_EXPEDITED`
-/// (global). NARF over-approximates to every online CPU. That direction of
-/// error is the safe one — a CPU interrupted without a pending request
-/// finds an empty bitmap and returns, whereas MISSING a CPU that runs one
-/// of the caller's threads silently breaks the guarantee. The cost is
-/// bounded by the early-outs below, which Linux has too and which discard
-/// the single-threaded and uniprocessor cases before any IPI.
-fn expedited_targets() -> narf_lib::cpumask::CpuMask {
-    narf_lib::smp::online_bitmap()
-}
-
-/// Run the rendezvous over [`expedited_targets`], with Linux's
-/// `num_online_cpus() == 1` early-out.
-///
-/// This is the whole of `membarrier_global_expedited` and, once the
-/// registration gate has passed, of `membarrier_private_expedited` too. The
-/// two differ in Linux only in which peers they select — a distinction NARF
-/// does not draw, because it over-approximates both to every online CPU
-/// (see [`expedited_targets`]).
-fn barrier_all() -> i64 {
+/// The others are left alone: they are idle, or run the kernel's own tasks or
+/// programs that the caller has nothing to do with
+/// ([`narf_scheduler::cpus_running_user`] says why that is enough).
+fn barrier_on(selects: impl FnMut(&narf_memory::AddressSpace) -> bool) -> i64 {
     if narf_lib::smp::online_count() <= 1 {
         return 0;
     }
-    if narf_lib::smp::remote_barrier(&expedited_targets()) {
+    // "Matches memory barriers after rq->curr modification in scheduler": what
+    // the caller did is visible before the look at who runs, and at who has
+    // registered.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if narf_lib::smp::remote_barrier(&narf_scheduler::cpus_running_user(selects)) {
         0
     } else {
         // Reported available at entry but unavailable now: a CPU came online
@@ -138,7 +127,7 @@ fn private_expedited(as_ref: &alloc::sync::Arc<narf_memory::AddressSpace>) -> i6
     if !as_ref.is_vm_shared() {
         return 0;
     }
-    barrier_all()
+    barrier_on(|mm| core::ptr::eq(mm, alloc::sync::Arc::as_ptr(as_ref)))
 }
 
 /// Linux `membarrier_register_private_expedited` /
@@ -246,9 +235,12 @@ pub(crate) fn sys_membarrier(ctx: &mut dyn TrapContext) {
         // after eight rounds rather than deadlock, so it cannot be the
         // basis of a guarantee. The rendezvous is stronger and bounded, and
         // GLOBAL needs no registration, which is the property that actually
-        // distinguishes it from GLOBAL_EXPEDITED.
-        CMD_GLOBAL => barrier_all(),
-        CMD_GLOBAL_EXPEDITED => barrier_all(),
+        // distinguishes it from GLOBAL_EXPEDITED: it reaches every CPU that
+        // runs a program.
+        CMD_GLOBAL => barrier_on(|_| true),
+        CMD_GLOBAL_EXPEDITED => {
+            barrier_on(|mm| mm.membarrier_state() & ST_GLOBAL_EXPEDITED != 0)
+        }
         CMD_REGISTER_GLOBAL_EXPEDITED => match mm() {
             Some(as_ref) => register(&as_ref, ST_GLOBAL_EXPEDITED, ST_GLOBAL_EXPEDITED_READY),
             None => -ENOMEM,

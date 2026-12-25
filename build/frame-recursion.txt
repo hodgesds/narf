@@ -5,16 +5,21 @@
 # listed only when at least one monomorphization truly calls itself;
 # generic instantiations calling each other do not count. Arch-scoped
 # entries recurse only on that arch. This list may only shrink: remove
-# an entry when its group no longer recurses (the gate fails until you
-# do). Census with NARF_FRAME_BUDGET_REPORT=1 on a kernel-test build.
+# an entry when the source has no such recursion any more. The gate
+# notes a listed group without a self-call, but one build does not prove
+# it: of functions that call each other, any one can be the one that
+# calls itself, as the inliner decides. Census with
+# NARF_FRAME_BUDGET_REPORT=1 on a kernel-test build.
 # Census: kernel-test images at 662b5dbd, both arches (#4035).
 <$u5b$A$u5d$ as core::slice::cmp::SlicePartialEq<B>>::equal # nested slice comparison; depth is slice nesting in the element type
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::clone::Clone>::clone::clone_subtree # B-tree structure recursion; depth is tree height, O(log n) in entry count
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is tree height, O(log n) in entry count
+<alloc::collections::btree::map::IntoIter<K,V,A> as core::ops::drop::Drop>::drop # B-tree structure recursion; depth is the nesting depth of the contained type
 <alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 <core::pin::Pin<P> as core::future::future::Future>::poll # pinned future combinator nesting fixed by the future type; depth is compile-time combinator depth
 <narf_aml::NameValue as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_aml::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
+<narf_aml::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
@@ -25,13 +30,13 @@ x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunn
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
 blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree height, O(log n) in input length
-x86_64 core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
+core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
 core::ptr::drop_in_place<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::ht::Request>> # drop glue for nested owned values; depth is the nesting depth of the contained type
-x86_64 core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
+core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
-aarch64 core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::cbor::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
-aarch64 core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::fixture_token::FVal>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::cbor::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::fixture_token::FVal>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_drivers_qcom_soc::fixtures::Node>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_modules::kabi_pci_firmware_abi::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
@@ -48,8 +53,12 @@ core::str::iter::SplitInternal<P>::next_back # skips empty trailing split segmen
 narf_aml::eval::objects::Object::name_snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::eval::objects::Object::snapshot_at # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::eval::objects::Object::snapshot_with_named_references_at # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::eval::strict::Context::stored # AML term/object nesting from firmware tables; depth is capped at DEPTH
+narf_aml::eval::strict::Context::stored_inner # AML term/object nesting from firmware tables; depth is capped at DEPTH
 narf_aml::load::skip_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_aml::oregion::write_field # AML term/object nesting from firmware tables; depth is the table's term nesting
+narf_aml::parse_term_list # AML term/object nesting from firmware tables; depth is capped at MAX_NAMESPACE_DEPTH (16)
+narf_aml::parse_term_list_inner # AML term/object nesting from firmware tables; depth is capped at MAX_NAMESPACE_DEPTH (16)
 narf_aml::skip_predicate_term_arg # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_crypto::api::generic_of # crypto template instantiation nesting; depth is the registered template chain length
 narf_ctap2::cbor::Reader::item # CBOR nesting, hard-capped by MAX_DEPTH=16 in the decoder
@@ -83,7 +92,6 @@ narf_modules::kabi_platform::decode_aml_node # AML term/object nesting from firm
 narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
-narf_net::skmsg::drain # sockmap redirect drain, hard-capped by MAX_REDIRECT_DEPTH
 narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU
@@ -94,4 +102,3 @@ narf_userspace::keyring::ring::Walk::descend # keyring search; depth is capped a
 narf_wifi_fixtures::ap_rsn::SaeAp::step # SAE fixture state-machine step re-entry; depth is the fixture exchange round count
 narf_wireless::association::JoinPlan::cancel # join-plan tree cancellation; depth is plan nesting
 serde_json::value::de::visit_array # serde_json value nesting under its default recursion limit
-x86_64 native-ring core::ptr::drop_in_place<alloc::vec::Vec<narf_ctap2::cbor::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type (x86_64 native-ring instantiation only, ci 50850961030)

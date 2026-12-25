@@ -107,6 +107,13 @@ impl Drop for InterruptAccountGuard {
     }
 }
 
+/// Whether `cpu`, the calling CPU, is in the accounted part of a hard interrupt.
+pub(crate) fn in_hard_irq(cpu: usize) -> bool {
+    HARDIRQ_DEPTH
+        .get(cpu)
+        .is_some_and(|depth| depth.load(Ordering::Relaxed) != 0)
+}
+
 pub fn hardirq_cycles(cpu: crate::CpuId) -> u64 {
     HARDIRQ_CYCLES
         .get(cpu.0 as usize)

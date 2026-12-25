@@ -9,10 +9,13 @@
 
 use crate::abi_test_support::*;
 
+const BPF_MAP_CREATE: u64 = 0;
 const BPF_PROG_LOAD: u64 = 5;
 const BPF_PROG_ATTACH: u64 = 8;
 const BPF_PROG_DETACH: u64 = 9;
 const BPF_PROG_QUERY: u64 = 16;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
 const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_CGROUP_DEVICE: u32 = 6;
@@ -378,4 +381,126 @@ fn smoke_abi_bpf_cgroup_device_attach_rules() -> TestResult {
 kernel_test_in!(
     "syscall_abi/bpf_cgroup",
     smoke_abi_bpf_cgroup_device_attach_rules
+);
+
+fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
+    let fd = open_rel(path, crate::fd::O_WRONLY as u64)
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening a cgroup file for writing failed")?;
+    let written = call(
+        Syscall::Write.raw(),
+        a2(fd as u64, text.as_ptr() as u64, text.len() as u64),
+    );
+    close(fd);
+    if written != Some(text.len() as i64) {
+        return Err("writing a cgroup file failed");
+    }
+    Ok(())
+}
+
+fn read_number(path: &[u8]) -> Result<u64, &'static str> {
+    let fd = open_rel(path, crate::fd::O_RDONLY as u64)
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening a cgroup file failed")?;
+    let mut buf = [0u8; 32];
+    let read = call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+    );
+    close(fd);
+    let len = read.filter(|len| *len > 0).ok_or("reading failed")? as usize;
+    core::str::from_utf8(&buf[..len])
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or("a cgroup file did not hold a number")
+}
+
+fn create_map(map_type: u32, key: u32, value: u32, entries: u32) -> Option<i64> {
+    let mut attr = [0u8; ATTR_LEN];
+    put_u32(&mut attr, 0, map_type);
+    put_u32(&mut attr, 4, key);
+    put_u32(&mut attr, 8, value);
+    put_u32(&mut attr, 12, entries);
+    bpf(BPF_MAP_CREATE, &mut attr)
+}
+
+/// `make` by the test task, as the memory controller sees it.
+fn made_charged(make: &dyn Fn() -> Option<i64>) -> i64 {
+    narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+    let fd = make();
+    narf_memory::install_cgroup_pid_provider(|| None);
+    fd.unwrap_or(i64::MIN)
+}
+
+/// A map or a program is charged to the memory cgroup of the task that makes it
+/// for as long as it exists: `memory.max` refuses one with ENOMEM, and the bytes
+/// go back to that cgroup whoever closes the last descriptor.
+fn smoke_abi_bpf_memory_is_charged_to_its_maker() -> TestResult {
+    const CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
+    const PATH: &[u8] = b"/sys/fs/cgroup/t_bpfmem\0";
+    const CURRENT: &[u8] = b"/sys/fs/cgroup/t_bpfmem/memory.current\0";
+    const MAX: &[u8] = b"/sys/fs/cgroup/t_bpfmem/memory.max\0";
+
+    let mut built_in = true;
+    let result = with_setup(|| {
+        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        let cg = cgroup_dir(PATH)?;
+        close(cg);
+        if write_file(CONTROL, b"+memory").is_err() {
+            built_in = false;
+            let _ = call_rmdir(PATH.as_ptr() as u64);
+            return Ok(());
+        }
+        let outcome = (|| {
+            narf_filesystem::cgroupfs::attach_by_path("/t_bpfmem", FAKE_TASK)
+                .map_err(|_| "moving the test task into the cgroup failed")?;
+            let before = read_number(CURRENT)?;
+            // An array of 512 u64 values, a ring of one page beside its two
+            // control pages, and a program, which is charged in whole pages.
+            let array = || create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 512);
+            let ring = || create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096);
+            let program = || load(BPF_PROG_TYPE_CGROUP_DEVICE, &ret_imm(1));
+            let makers: [(&dyn Fn() -> Option<i64>, u64); 3] =
+                [(&array, 4096), (&ring, 3 * 4096), (&program, 4096)];
+            for (make, bytes) in makers {
+                let fd = made_charged(make);
+                if fd < 0 {
+                    return Err("a map or program was not made below memory.max");
+                }
+                let held = read_number(CURRENT);
+                // No task of the cgroup closes it.
+                close(fd);
+                if held? < before + bytes {
+                    return Err("a map or program was not charged to its maker's cgroup");
+                }
+                if read_number(CURRENT)? != before {
+                    return Err("a closed map or program did not return its charge");
+                }
+                write_file(MAX, b"0")?;
+                let refused = made_charged(make);
+                write_file(MAX, b"max")?;
+                if refused != ENOMEM {
+                    return Err("a map or program past memory.max was not ENOMEM");
+                }
+                if read_number(CURRENT)? != before {
+                    return Err("a refused map or program left a charge behind");
+                }
+            }
+            Ok(())
+        })();
+        narf_scheduler::install_memory_pid_provider();
+        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        let _ = write_file(CONTROL, b"-memory");
+        let _ = call_rmdir(PATH.as_ptr() as u64);
+        outcome
+    });
+    if built_in {
+        result
+    } else {
+        TestResult::Skip("the memory controller is not built in")
+    }
+}
+kernel_test_in!(
+    "syscall_abi/bpf_cgroup",
+    smoke_abi_bpf_memory_is_charged_to_its_maker
 );

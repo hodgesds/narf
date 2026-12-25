@@ -106,6 +106,14 @@ pub struct Task {
     /// with a compare-exchange from `PARENT_PID_UNMIRRORED` so a
     /// concurrent reparent can never lose to a stale fill.
     parent_pid: AtomicU64,
+    /// The id of the cgroup this thread is in, 0 until it has a place in the
+    /// hierarchy: `cgroup_id(task_css_check(task, perf_event_cgrp_id)->cgroup)`.
+    ///
+    /// Linux reads it through `task->cgroups`. The membership tables here have
+    /// locks, and perf's overflow handler, which may be an NMI, takes none, so
+    /// every move leaves a copy in the task ([`refresh_cgroup_id`]).
+    #[cfg(feature = "cgroup")]
+    cgroup_id: AtomicU64,
     /// [`TASK_RUNNING`] | [`TASK_ZOMBIE`].
     pub state: AtomicU32,
     /// The PI futexes it owns and the one it waits for.
@@ -176,6 +184,9 @@ pub struct Task {
     /// thread group is terminating. Consulted so a sibling that races
     /// the group exit reports the group's status.
     pub group_exiting: core::sync::atomic::AtomicBool,
+    /// `task->perf_event_ctxp` is `TASK_TOMBSTONE`: the task is past
+    /// `perf_event_exit_task` and no perf event can be opened on it.
+    pub(crate) perf_exited: AtomicBool,
 
     /// An exec or exit of the whole group, shared by its threads.
     pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
@@ -295,6 +306,8 @@ impl Task {
             process_group_id: AtomicU64::new(tid),
             process_group_pid: AtomicU64::new(pid),
             parent_pid: AtomicU64::new(PARENT_PID_UNMIRRORED),
+            #[cfg(feature = "cgroup")]
+            cgroup_id: AtomicU64::new(0),
             state: AtomicU32::new(TASK_RUNNING),
             futex_pi: crate::futex_pi::TaskPi::new(),
             network_admin: IrqSafeSpinLock::new(None),
@@ -320,6 +333,7 @@ impl Task {
             rlimit_override: IrqSafeSpinLock::new(None),
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
+            perf_exited: AtomicBool::new(false),
             group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),
@@ -708,6 +722,54 @@ fn cached_identity(task: &Task) -> (u64, u32, u32) {
         ids as u32,
         (ids >> 32) as u32,
     )
+}
+
+/// Copy the id of the cgroup that the thread `tid` is in to its [`Task`]. Every
+/// change of a thread's place calls this after it: a move, and the
+/// registration of a new thread, whichever of its place and its ids comes last.
+/// Returns whether the thread had another place before.
+///
+/// Two moves may race here. Each reads the tables again after its store, so the
+/// last store is of what the tables say.
+#[cfg(feature = "cgroup")]
+pub(crate) fn refresh_cgroup_id(tid: u64) -> bool {
+    let Some(task) = task_get(tid) else {
+        return false;
+    };
+    let pid = task.pid.load(Ordering::Acquire);
+    let linux_tid = crate::handlers::task_to_linux_tid_raw(tid).unwrap_or(pid);
+    let find = || narf_filesystem::cgroupfs::placed_cgroup_id(pid, linux_tid).unwrap_or(0);
+    let mut id = find();
+    let before = task.cgroup_id.swap(id, Ordering::AcqRel);
+    loop {
+        let now = find();
+        if now == id {
+            return before != 0 && before != id;
+        }
+        id = now;
+        task.cgroup_id.store(id, Ordering::Release);
+    }
+}
+
+/// The cgroup id of `tid` ([`Task::cgroup_id`]) while it is what this CPU
+/// executes. `None` for a kernel task, and between two tasks. Takes no lock and
+/// may run in an NMI.
+#[cfg(feature = "cgroup")]
+pub(crate) fn running_cgroup_id(tid: u64) -> Option<u64> {
+    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)`, and the
+    // future of the task that this CPU executes retains that Arc.
+    let task = unsafe { &*ptr };
+    (task.tid == tid).then(|| task.cgroup_id.load(Ordering::Acquire))
+}
+
+/// [`Task::cgroup_id`] of a task that need not run.
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+pub(crate) fn cgroup_id_for_test(tid: u64) -> Option<u64> {
+    task_get(tid).map(|task| task.cgroup_id.load(Ordering::Acquire))
 }
 
 /// Inspect the mirror without requiring a live scheduler stack context.  The
@@ -1298,7 +1360,8 @@ pub fn dbg_park_census(tag: &str) {
                 // back "FileOps". `stat().file_type`
                 // is the real discriminator: Socket vs Fifo vs Special is
                 // exactly the distinction a starved poller turns on.
-                // `rdy` = the fd's CURRENT poll_readiness (POLL_* bits). This
+                // `rdy` = the level the fd's wait queue publishes (POLL_* bits,
+                // 0 for a file that publishes none). This
                 // is the smoking-gun discriminator for a parked poller: a task
                 // parked in ppoll on an fd whose `rdy` shows the bit it asked
                 // for (e.g. an eventfd `rdy=0x1` while events wants POLLIN) is
@@ -1318,13 +1381,9 @@ pub fn dbg_park_census(tag: &str) {
                                 narf_filesystem::FileType::Dir => "dir",
                                 narf_filesystem::FileType::Symlink => "lnk",
                             };
-                            // The cell's level where there is one: a
-                            // provider's poll may consume (perf's
-                            // `rb->poll`) or sleep (its `mmap_mutex`).
-                            let ready = e
-                                .ops
-                                .readiness()
-                                .map_or_else(|| e.ops.poll_readiness(), |cell| cell.mask());
+                            // The published level only: a provider's poll
+                            // may consume what it reports, or sleep.
+                            let ready = e.ops.readiness().map_or(0, |cell| cell.mask());
                             (k, ready)
                         })
                     })
@@ -1644,8 +1703,8 @@ pub fn check_hung_kernel_tasks(now_ns: u64, timeout_ns: u64, warnings: &AtomicU6
 /// Parked tasks whose epoll set already reports a ready descriptor —
 /// `(tid, pid, epfd)` for each.
 ///
-/// A task in this list has been told, by the very readiness scan its own
-/// `epoll_wait` would run, that it has work; it is nonetheless asleep. That
+/// A task in this list has a registration on its set's ready list, which its
+/// own `epoll_wait` would deliver; it is nonetheless asleep. That
 /// is a stranded wakeup, and it is the one thing that distinguishes a
 /// genuinely idle system from a wedged one: both have zero runnable tasks
 /// and a flat forward-progress counter.
@@ -1667,7 +1726,7 @@ pub fn dbg_stranded_wakes() -> alloc::vec::Vec<(u64, u64, u32)> {
             continue;
         }
         let epfd = (encoded - 1) as u32;
-        if crate::epoll::epoll_fd_has_ready(t.tid, epfd) {
+        if crate::epoll::epoll_fd_has_listed(t.tid, epfd) {
             out.push((t.tid, t.pid.load(Ordering::Relaxed), epfd));
         }
     }
@@ -1753,28 +1812,19 @@ pub fn dbg_stranded_poll_waiters() -> alloc::vec::Vec<StrandedPollWaiter> {
             // unambiguously "empty" rather than "fd 0".
             let fd = ((packed & 0xFFFF_FFFF) as u32).wrapping_sub(1) as i32;
             let want = (packed >> 32) as u32;
-            // Ask the SAME question `poll_scan` asks, term for term:
-            //   * `poll_readiness_at` with the fd's CURRENT offset, ops
-            //     cloned out of the lock before polling (nested-epoll
-            //     re-entrancy, see `poll_scan`). The offset-less
-            //     `poll_readiness()` is a different oracle: `/dev/kmsg`
-            //     overrides only `poll_readiness_at` (readable iff
-            //     `offset < live_len`), so the trait default (`IN|OUT`)
-            //     made every fully drained kmsg reader parked in ppoll
-            //     report here as permanently POLLIN-stranded while
-            //     `poll_scan` correctly re-parked it.
-            //   * mask = `events | ERR|HUP|NVAL` — poll returns those
-            //     unrequested, so a HUP-only-ready fd is a strand too.
-            //   * closed fd → POLLNVAL: `poll_scan` returns immediately
-            //     on it, so a task still parked on one is stranded.
+            // This runs from the timer interrupt, so it reads the level that
+            // the file's own wait queue publishes and asks the file nothing:
+            // a provider's `poll` may consume what it reports or sleep on a
+            // mutex. A file with no published level is not judged. The mask
+            // is `poll_scan`'s: `events | ERR|HUP|NVAL`, and a descriptor
+            // closed since is POLLNVAL, which `poll_scan` returns at once.
+            // No file reference is taken, so none is dropped here.
             let always = crate::poll::POLL_ERR | crate::poll::POLL_HUP | crate::poll::POLL_NVAL;
-            let ready = crate::fd::with_table(t.tid, |tbl| {
-                let entry = tbl.get(fd as u32)?;
-                Some((entry.ops.clone(), tbl.offset(fd as u32)?))
+            let ready = crate::fd::try_with_table(t.tid, |tbl| match tbl.get(fd as u32) {
+                Some(entry) => entry.ops.readiness().map_or(0, |cell| cell.mask()),
+                None => crate::poll::POLL_NVAL,
             })
-            .flatten()
-            .map(|(ops, offset)| ops.poll_readiness_at(offset))
-            .unwrap_or(crate::poll::POLL_NVAL);
+            .unwrap_or(0);
             if ready & (want | always) != 0 {
                 candidate = true;
                 ready_fds.push((fd, ready & (want | always)));
@@ -1935,6 +1985,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
         owner.cpu_timers.close();
         owner.io_group.leave(&owner.io_accounting);
         owner.cred.release();
+        crate::task_events::freed(&owner.cputime);
     }
     // Every retained-target transaction takes this task's binding gate before
     // revalidating TASKS. Unregistration therefore needs no shared process

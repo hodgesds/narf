@@ -310,6 +310,10 @@ pub struct VerifiedProgram {
     /// from [`Self::bare_access_sites`] so the JIT does not lower one as a bare
     /// dereference of the wrapper.
     pub typed_load_sites: Vec<TypedLoadSite>,
+    /// The bytes of the context between the first and the last that a direct
+    /// load reads (Linux `prog->aux->max_ctx_offset` is the end); empty when
+    /// none does.
+    pub ctx_reads: core::ops::Range<u32>,
     /// Subprogram boundaries and stack usage.
     pub subprogs: Vec<SubprogInfo>,
     /// Whether the program touches an arena, and so needs the arena base

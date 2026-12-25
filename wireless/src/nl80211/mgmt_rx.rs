@@ -318,6 +318,25 @@ pub(super) fn cancel_wait(
     Ok(Vec::new())
 }
 
+/// `nl80211_tx_mgmt` and [`station_tx_check`] for a station whose driver sends
+/// FRAME through [`crate::WirelessNetIface::mgmt_tx`]. `wait` is
+/// NL80211_ATTR_DURATION.
+pub(super) fn station_request_check(
+    iface: &dyn crate::WirelessNetIface,
+    request: &crate::MgmtTxRequest,
+    wait: Option<u32>,
+) -> Result<(), i32> {
+    let offchannel = iface.supports_offchannel_mgmt_tx();
+    // NL80211_MIN_REMAIN_ON_CHANNEL_TIME.
+    let waits = 10..=iface.max_remain_on_channel_duration_ms();
+    if wait.is_some_and(|ms| !offchannel || !waits.contains(&ms))
+        || request.offchannel_ok && (!offchannel || request.frequency_mhz == 0)
+    {
+        return Err(EINVAL);
+    }
+    station_tx_check(&request.frame, iface.mac(), iface.connected_bssid())
+}
+
 /// The station (`NL80211_IFTYPE_STATION`) half of `cfg80211_mlme_mgmt_tx`:
 /// at least a header and a category, a management frame without +HTC, a
 /// non-Public Action frame only to the connected AP, and the interface's

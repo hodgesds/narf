@@ -49,7 +49,6 @@ pub mod linux_compat;
 
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
-pub mod branch_filter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
@@ -66,6 +65,7 @@ pub mod errno;
 mod exec_lock;
 pub mod fd;
 mod file_caps;
+mod fork_signals;
 mod futex_pi;
 pub mod futex_policy;
 mod group_exec;
@@ -125,6 +125,7 @@ pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
+mod task_events;
 pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;
@@ -169,6 +170,7 @@ mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
+mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
@@ -178,6 +180,7 @@ mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_alt_proto_tests;
 mod abi_async_tests;
+mod abi_atime_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 #[cfg(feature = "cgroup")]
@@ -185,6 +188,8 @@ mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
 mod abi_btrfs_subvol_tests;
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+mod abi_cgroup_cpuset_tests;
 #[cfg(feature = "cgroup")]
 mod abi_cgroup_permission_tests;
 mod abi_close_tests;
@@ -242,6 +247,8 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_new_inode_tests;
+mod abi_nft_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
@@ -323,13 +330,16 @@ pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
 /// The last user of an address space is gone, or is about to be: its mappings no
-/// longer keep a file open for writing.
-pub fn release_mapped_file_writers(address_space_id: u64) {
+/// longer keep a file open for writing. Whether that user must also unmap it
+/// before it goes on (`mapped_file::closes_promptly`).
+pub fn release_mapped_file_writers(address_space_id: u64) -> bool {
     mapped_file::release_writers(address_space_id);
+    mapped_file::closes_promptly(address_space_id)
 }
 
 /// Retire file-backed VMA ownership after memory has invalidated the last
-/// translations belonging to an address space.
+/// translations belonging to an address space. May run twice for one: when its
+/// last user has gone, and with its last reference.
 pub fn drop_mapped_file_address_space(address_space_id: u64) {
     mapped_file::drop_address_space(address_space_id);
     // `mseal` seals are keyed by the same identity. An entry that outlived
@@ -385,13 +395,13 @@ pub use handlers::{
     default_sync_signal_delivery, delegate_stack_admin_to_generic_socket,
     delegate_stack_admin_to_route_socket, exit_landing, hostname_init, init_per_task_state,
     install_address_space_for_task_lookup, install_address_space_lookup,
-    install_all_address_spaces_lookup, install_core_syscalls, install_signal_delivery_hook,
-    install_sync_signal_hook, install_task_id_lookup, nice_init, pgid_init, prctl_init,
-    publish_mempolicy_for_fault, release_external_shared_frame, restore_address_space_lookup,
-    retain_external_shared_frame, rlimit_init, sched_param_init, set_exit_landing, sid_init,
-    sigaction_init, sigaction_lookup, signal_delivery_hook, signal_init, signal_mask_for_delivery,
-    signal_mask_of, signal_pending_of, sync_signal_hook, umask_init, vector_to_signum,
-    SyncFaultInfo, SYNC_HW_BREAKPOINT,
+    install_all_address_spaces_lookup, install_core_syscalls, install_mempolicy_hooks,
+    install_signal_delivery_hook, install_sync_signal_hook, install_task_id_lookup, nice_init,
+    pgid_init, prctl_init, publish_mempolicy_for_fault, release_external_shared_frame,
+    restore_address_space_lookup, retain_external_shared_frame, rlimit_init, sched_param_init,
+    set_exit_landing, sid_init, sigaction_init, sigaction_lookup, signal_delivery_hook,
+    signal_init, signal_mask_for_delivery, signal_mask_of, signal_pending_of, sync_signal_hook,
+    umask_init, vector_to_signum, SyncFaultInfo, SYNC_HW_BREAKPOINT,
 };
 pub use loader::{
     apply_relocations, load_elf_bytes, load_elf_into_at, load_into, EntryPoint, LoadBytesError,
@@ -534,6 +544,7 @@ pub fn release_pid(pid: ProcessId) {
     // state, and a row left behind hands the next occupant of this pid a
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
+    handlers::cad_pid_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

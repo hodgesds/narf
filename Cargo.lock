@@ -1450,7 +1450,10 @@ dependencies = [
 name = "narf-drivers-fingerprint"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
  "narf-console",
+ "narf-drivers-i2c",
+ "narf-drivers-spi",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
@@ -1493,7 +1496,7 @@ dependencies = [
  "narf-memory",
  "narf-scheduler",
  "narf-time",
- "ruzstd 0.8.3",
+ "ruzstd",
  "sha2",
 ]
 
@@ -1661,7 +1664,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-time",
- "ruzstd 0.8.3",
+ "ruzstd",
 ]
 
 [[package]]
@@ -2689,6 +2692,7 @@ dependencies = [
  "narf-aml",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-driver-runtime",
  "narf-drivers",
@@ -2698,6 +2702,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3885,7 +3890,7 @@ dependencies = [
 name = "narf-firmware-lookup"
 version = "7.0.0"
 dependencies = [
- "ruzstd 0.9.1",
+ "ruzstd",
 ]
 
 [[package]]
@@ -5065,12 +5070,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ruzstd"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "ruzstd"

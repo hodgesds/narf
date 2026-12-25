@@ -33,11 +33,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::devfs_vt::{
-    vt_keyboard_ioctl, KDFONTOP, KDGKBDIACR, KDGKBDIACRUC, KDGKBENT, KDGKBMETA, KDGKBSENT,
-    KDGKBTYPE, KDSKBDIACR, KDSKBDIACRUC, KDSKBENT, KDSKBMETA, KDSKBSENT,
-};
-
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
 };
@@ -280,11 +275,11 @@ impl FileOps for DevNull {
 /// `FsError::WouldBlock` (`EAGAIN`) instead of serving predictable
 /// bytes — Linux's not-ready signal for an unseeded pool.
 ///
-/// Write = discard (matching `/dev/null` semantics for the write path).
-/// A write-to-stir-the-pool extension is deferred (Linux ref:
-/// `drivers/char/random.c::write_pool`).
+/// What is written is mixed into the pool's input without credit
+/// (`write_pool_user`): the next reseed takes it in, but it never makes an
+/// unseeded pool ready.
 ///
-/// Linux ref: `drivers/char/random.c::extract_crng`.
+/// Linux ref: `drivers/char/random.c::random_fops`.
 struct DevRandom;
 
 impl FileOps for DevRandom {
@@ -299,36 +294,47 @@ impl FileOps for DevRandom {
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        crate::csprng::add_uncredited(buf);
         let len = buf.len();
         Box::pin(async move { Ok(len) })
     }
 
-    /// RNG-pool management ioctls. The pool state reported here is
-    /// real (#1026): `RNDGETENTCNT` returns the csprng pool's
-    /// `entropy_avail_bits()` — a full 4096-bit pool once seeded, 0
-    /// while unseeded — so callers that gate on an entropy threshold
-    /// see the same truth reads and getrandom(2) enforce. There is
-    /// still no entropy pool to fill or drain from userspace, so the
-    /// mutating ioctls are accepted no-ops. `systemd-random-seed`
-    /// credits saved seed bytes via `RNDADDENTROPY` on shutdown/boot;
-    /// answering 0 (instead of the default `ENOTTY`) lets that unit
-    /// complete cleanly.
-    ///
-    /// Linux ref: `drivers/char/random.c::random_ioctl`.
+    /// The pool's ioctls (`random_ioctl`), with Linux's checks and errors.
+    /// `RNDGETENTCNT` returns `entropy_avail_bits()`: a full 4096-bit pool once
+    /// seeded, 0 before (#1026), the same truth that reads and getrandom(2)
+    /// enforce. The bytes of `RNDADDENTROPY` are mixed in, but no credit that
+    /// userspace gives counts: only a hardware source seeds the pool.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        // _IOC(dir, 'R', nr, size) — the RNG ioctls all use type 'R'
-        // (0x52). Match on the type+nr and ignore dir/size so a 32- vs
-        // 64-bit caller (RNDADDENTROPY size differs) hits the same arm.
-        const RND_TYPE: u32 = 0x52;
-        let ioc_type = (cmd >> 8) & 0xFF;
-        let nr = cmd & 0xFF;
-        if ioc_type != RND_TYPE {
-            return Err(FsError::Unsupported);
-        }
-        match nr {
-            // RNDGETENTCNT — bits of entropy available, from the
-            // pool's real state (4096 once seeded, 0 while unseeded).
-            0x00 => {
+        const RNDGETENTCNT: u32 = 0x8004_5200;
+        const RNDADDTOENTCNT: u32 = 0x4004_5201;
+        const RNDADDENTROPY: u32 = 0x4008_5203;
+        const RNDZAPENTCNT: u32 = 0x5204;
+        const RNDCLEARPOOL: u32 = 0x5206;
+        const RNDRESEEDCRNG: u32 = 0x5207;
+        const CAP_SYS_ADMIN: u32 = 21;
+        let admin = || {
+            if crate::caller_capable(CAP_SYS_ADMIN) {
+                Ok(())
+            } else {
+                Err(FsError::OperationNotPermitted)
+            }
+        };
+        let int_at = |at: usize| -> Result<i32, FsError> {
+            let mut raw = [0u8; 4];
+            // SAFETY: an ioctl runs in the caller's context with no lock held;
+            // the copy checks the range and survives a fault.
+            unsafe { crate::uaccess::copy_in(at, &mut raw)? };
+            Ok(i32::from_ne_bytes(raw))
+        };
+        // The credit, which must not be negative.
+        let credit = || -> Result<(), FsError> {
+            match int_at(arg)? {
+                0.. => Ok(()),
+                _ => Err(FsError::InvalidData),
+            }
+        };
+        match cmd {
+            RNDGETENTCNT => {
                 // SAFETY: `arg` is the caller's `int*`; write_user_i32
                 // range-checks it and survives a fault on it.
                 unsafe {
@@ -337,14 +343,40 @@ impl FileOps for DevRandom {
                         crate::csprng::entropy_avail_bits() as i32,
                     )?
                 };
-                Ok(0)
             }
-            // RNDADDTOENTCNT (0x01), RNDADDENTROPY (0x03),
-            // RNDZAPENTCNT (0x04), RNDCLEARPOOL (0x06),
-            // RNDRESEEDCRNG (0x07) — accepted no-ops.
-            0x01 | 0x03 | 0x04 | 0x06 | 0x07 => Ok(0),
-            _ => Err(FsError::Unsupported),
+            RNDADDTOENTCNT => {
+                admin()?;
+                credit()?;
+            }
+            RNDADDENTROPY => {
+                admin()?;
+                credit()?;
+                let len = int_at(arg.wrapping_add(4))?;
+                let len = usize::try_from(len).map_err(|_| FsError::BadAddress)?;
+                let from = arg.wrapping_add(8);
+                let signals = crate::killable::SignalWatch::new();
+                let mut piece = zeroize::Zeroizing::new([0u8; 256]);
+                for done in (0..len).step_by(piece.len()) {
+                    // `write_pool_user` looks once a page, and what it leaves
+                    // out makes the call fail.
+                    if done != 0 && done % 4096 == 0 && signals.interrupted() {
+                        return Err(FsError::BadAddress);
+                    }
+                    let count = (len - done).min(piece.len());
+                    let piece = &mut piece[..count];
+                    // SAFETY: as in `int_at`.
+                    unsafe { crate::uaccess::copy_in(from.wrapping_add(done), piece)? };
+                    crate::csprng::add_uncredited(piece);
+                }
+            }
+            RNDZAPENTCNT | RNDCLEARPOOL => admin()?,
+            RNDRESEEDCRNG => {
+                admin()?;
+                crate::csprng::reseed().map_err(|_| FsError::NoData)?;
+            }
+            _ => return Err(FsError::InvalidData),
         }
+        Ok(0)
     }
 
     fn stat(&self) -> Stat {
@@ -1370,6 +1402,18 @@ pub fn install_console_signal_hook(hook: fn(u8) -> bool) {
     crate::console_tty::install_signal_hook(hook);
 }
 
+impl DevConsole {
+    /// `tty_hung_up_p` for this open file. A file of `/dev/console` is never
+    /// hung up (`cons_filp`).
+    fn hung_up(&self) -> bool {
+        !matches!(self.kind, ConsoleNodeKind::Console)
+            && self
+                .opened
+                .as_ref()
+                .is_some_and(crate::console_tty::OpenTty::hung_up)
+    }
+}
+
 impl FileOps for DevConsole {
     /// `tty_lookup_driver`: `/dev/tty0`, and `/dev/console` when that is a VT,
     /// name the VT in the foreground at the time of the open, and the open
@@ -1385,21 +1429,24 @@ impl FileOps for DevConsole {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         // The line discipline of the file's own tty, with its termios and its
         // input. Every other open file of that tty, fd 0/1/2's `ConsoleFile`
-        // among them, reads the same stream.
-        let got = self.port().read(buf);
+        // among them, reads the same stream. A file that is hung up has no
+        // more input (`hung_up_tty_read`).
+        let got = match &self.opened {
+            Some(opened) if !matches!(self.kind, ConsoleNodeKind::Console) => opened.read(buf),
+            _ => self.port().read(buf),
+        };
         Box::pin(async move { got.ok_or(FsError::WouldBlock) })
     }
 
-    /// `poll(2)` readiness: writable always, readable only when a read would
-    /// return without blocking. The `FileOps` default (always readable) sent
-    /// plymouthd's event loop into a blocking read of `/dev/tty1` that never
-    /// returned, wedging every console writer behind it.
+    /// `poll(2)` readiness: writable unless the output is stopped, readable only
+    /// when a read would return without blocking. The `FileOps` default (always
+    /// readable) sent plymouthd's event loop into a blocking read of `/dev/tty1`
+    /// that never returned, wedging every console writer behind it.
     fn poll_readiness(&self) -> u32 {
-        let mut mask = crate::POLL_OUT;
-        if self.port().poll_readable() {
-            mask |= crate::POLL_IN;
+        if self.hung_up() {
+            return crate::devfs_pty::HUNG_UP_MASK;
         }
-        mask
+        self.port().poll_mask()
     }
 
     /// `n_tty_poll`: queue on the port's input wait queue, then recompute.
@@ -1437,15 +1484,16 @@ impl FileOps for DevConsole {
     /// returning a spurious 0 (EOF). Mirrors fd-0 `ConsoleFile`; true
     /// when the line discipline has no completed input buffered.
     fn block_on_input(&self) -> bool {
-        self.port().block_on_input()
+        !self.hung_up() && self.port().block_on_input()
     }
 
     /// Job control: a console node is its port's tty — same tty id,
     /// foreground pgrp, and TOSTOP as every other front-end of that port
     /// (fd 0 when the port is `/dev/console`), so a background process
-    /// reading it is sent SIGTTIN just like one reading fd 0.
+    /// reading it is sent SIGTTIN just like one reading fd 0. A hung-up file
+    /// is no terminal to job control any more.
     fn tty_id(&self) -> Option<u32> {
-        Some(self.port().tty_id())
+        (!self.hung_up()).then(|| self.port().tty_id())
     }
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.port().fg_pgrp())
@@ -1457,8 +1505,23 @@ impl FileOps for DevConsole {
     fn tty_tostop(&self) -> bool {
         self.port().tostop()
     }
+    fn tty_hung_up(&self) -> bool {
+        self.hung_up()
+    }
+    fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
+        self.port().write_lock()
+    }
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        matches!(self.kind, ConsoleNodeKind::Console)
+            .then(crate::console_tty::redirect)
+            .flatten()
+    }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        if self.hung_up() {
+            // `hung_up_tty_write`.
+            return Box::pin(async { Err(FsError::Io(narf_block::BlockError::IOError)) });
+        }
         // `redirected_tty_write`: while a TIOCCONS redirect is set, writes
         // to `/dev/console` (not the VTs or `/dev/tty`) go to that tty.
         if matches!(self.kind, ConsoleNodeKind::Console) {
@@ -1466,25 +1529,16 @@ impl FileOps for DevConsole {
                 return Box::pin(async move { target.write(0, buf).await });
             }
         }
+        if self.port().output_stopped() && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        }
         // The tty write path, same as `sys_write` to fd 1/2: OPOST runs in
         // the node's port, and the bytes reach its device (the UART for
         // `ttyS0`, the framebuffer console for the VT) verbatim afterwards.
         // Using `write_str` (the printk path) instead would skip `c_oflag`,
         // hardcode a CR the line discipline had not asked for, and copy VT
         // output to the serial line.
-        let n = buf.len();
-        if core::str::from_utf8(buf).is_ok() {
-            self.port().write_user(buf);
-        } else {
-            // Slow path: emit bytes one-by-one as `?` substitutes
-            // for invalid UTF-8 — matches the standard library's
-            // handling and keeps the byte count truthful. Still the tty
-            // write path, so still through OPOST.
-            for &b in buf {
-                let sub = if b.is_ascii() { b } else { b'?' };
-                self.port().write_user(core::slice::from_ref(&sub));
-            }
-        }
+        let n = self.port().write_user(buf);
         Box::pin(async move { Ok(n) })
     }
 
@@ -1565,29 +1619,23 @@ impl FileOps for DevConsole {
         arg: u64,
         _context: &'a dyn crate::IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move {
-            // VT_WAITACTIVE sleeps on the VT layer's wake. The wait is
-            // available through the console aliases (/dev/console, /dev/tty)
-            // whichever port backs the console, and through VT ttys: the
-            // switch it waits for is a logical VT-layer event, not UART
-            // state. A UART's own tty (/dev/ttyS<n>) keeps the sync
-            // fallback below, which answers -ENOTTY (#2137).
-            if cmd == crate::devfs_pty::VT_WAITACTIVE
-                && (matches!(
-                    self.kind,
-                    ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
-                ) || self.port().kind() != crate::console_tty::PortKind::Serial)
-            {
-                if !crate::console_tty::vt_perm(self.port()) {
-                    return Err(crate::FsError::OperationNotPermitted);
-                }
-                let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
-                crate::vt::wait_active(target).await?;
-                Ok(0)
-            } else {
-                self.ioctl(cmd, arg as usize)
+        // VT_WAITACTIVE and VT_WAITEVENT sleep on the VT layer's wake. The wait is
+        // available through the console aliases (/dev/console, /dev/tty)
+        // whichever port backs the console, and through VT ttys: the
+        // switch it waits for is a logical VT-layer event, not UART
+        // state. A UART's own tty (/dev/ttyS<n>) keeps the sync
+        // fallback below, which answers -ENOTTY (#2137).
+        if (matches!(
+            self.kind,
+            ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
+        ) || self.port().kind() != crate::console_tty::PortKind::Serial)
+            && !self.hung_up()
+        {
+            if let Some(wait) = crate::console_tty::wait_ioctl(self.port(), cmd, arg) {
+                return wait;
             }
-        })
+        }
+        Box::pin(async move { self.ioctl(cmd, arg as usize) })
     }
 
     /// Terminal ioctls so `/dev/console` looks like a real tty: a
@@ -1604,8 +1652,12 @@ impl FileOps for DevConsole {
             KDGETMODE, KDGKBMODE, KDSETMODE, KDSIGACCEPT, KDSKBMODE, TCFLSH, TCGETS, TCGETS2,
             TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC, TIOCGPGRP,
             TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ, VT_ACTIVATE,
-            VT_GETMODE, VT_GETSTATE, VT_OPENQRY, VT_RELDISP, VT_SETMODE, VT_WAITACTIVE,
+            VT_DISALLOCATE, VT_GETMODE, VT_GETSTATE, VT_LOCKSWITCH, VT_OPENQRY, VT_RELDISP,
+            VT_SETMODE, VT_UNLOCKSWITCH, VT_WAITACTIVE,
         };
+        if self.hung_up() {
+            return Err(crate::devfs_pty::hung_up_tty_ioctl(cmd));
+        }
         // Termios + winsize + foreground pgrp are owned by the node's
         // `console_tty` port, so a TCSETS / tcsetpgrp on /dev/console is
         // visible to fd 0 (and to /dev/ttyS0 or /dev/tty1, whichever the
@@ -1637,11 +1689,14 @@ impl FileOps for DevConsole {
                 && matches!(
                     cmd,
                     VT_ACTIVATE
+                        | VT_DISALLOCATE
                         | VT_GETMODE
                         | VT_GETSTATE
+                        | VT_LOCKSWITCH
                         | VT_OPENQRY
                         | VT_RELDISP
                         | VT_SETMODE
+                        | VT_UNLOCKSWITCH
                         | VT_WAITACTIVE
                 )))
         {
@@ -1765,14 +1820,7 @@ impl FileOps for DevConsole {
                 }
                 Ok(0)
             }
-            TCXONC => {
-                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
-                // TCION(3); anything else is -EINVAL.
-                if arg > 3 {
-                    return Err(FsError::InvalidData);
-                }
-                Ok(0)
-            }
+            TCXONC => self.port().flow_control(arg),
             KDGETMODE => {
                 // `vc->vc_mode`.
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.
@@ -1794,14 +1842,12 @@ impl FileOps for DevConsole {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 crate::vt::set_kbd_mode(this_vt, arg as u32)
-                    .map(|()| 0)
-                    .map_err(|()| crate::FsError::InvalidData)
+                    .map_err(|()| crate::FsError::InvalidData)?;
+                // `tty_ldisc_flush`.
+                self.port().flush_input();
+                Ok(0)
             }
             KDSIGACCEPT => crate::console_tty::kdsigaccept(self.port(), arg),
-            KDGKBTYPE | KDGKBMETA | KDSKBMETA | KDGKBENT | KDSKBENT | KDGKBSENT | KDSKBSENT
-            | KDGKBDIACR | KDGKBDIACRUC | KDSKBDIACR | KDSKBDIACRUC | KDFONTOP => {
-                vt_keyboard_ioctl(self.port(), this_vt, cmd, arg)
-            }
             KDSETMODE => {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
@@ -1836,10 +1882,13 @@ impl FileOps for DevConsole {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
                 crate::vt::activate(target)
                     .map(|()| 0)
-                    .map_err(|()| crate::FsError::InvalidData)
+                    .map_err(|()| crate::FsError::NoDeviceAddress)
+            }
+            VT_LOCKSWITCH | VT_UNLOCKSWITCH => {
+                crate::vt::lock_switch(cmd == VT_LOCKSWITCH).map(|()| 0)
             }
             VT_WAITACTIVE => {
                 if !crate::console_tty::vt_perm(self.port()) {
@@ -1848,13 +1897,14 @@ impl FileOps for DevConsole {
                 // The async ioctl_user path waits on a durable wake. Direct
                 // sync callers may only succeed when the target is active.
                 if !(1..=crate::vt::MAX_VT as usize).contains(&arg) {
-                    Err(crate::FsError::InvalidData)
+                    Err(crate::FsError::NoDeviceAddress)
                 } else if crate::vt::active_vt() as usize == arg {
                     Ok(0)
                 } else {
                     Err(crate::FsError::WouldBlock)
                 }
             }
+            VT_DISALLOCATE => crate::vt::disallocate(arg).map(|()| 0),
             VT_GETMODE => {
                 let m = crate::vt::get_mode(this_vt);
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
@@ -1888,7 +1938,7 @@ impl FileOps for DevConsole {
                     .map(|()| 0)
                     .map_err(|()| crate::FsError::InvalidData)
             }
-            _ => Err(crate::FsError::Unsupported),
+            _ => crate::console_tty::keyboard_ioctl(self.port(), cmd, arg),
         }
     }
 }
@@ -2399,7 +2449,7 @@ impl DirOps for DevDir {
             return Some(Arc::new(crate::devfs_rtc::DevRtcSecondary { id }));
         }
         if let Some((kind, vt)) = crate::devfs_vt::parse_vcs(name) {
-            return Some(Arc::new(crate::devfs_vt::DevVcs { kind, vt }));
+            return Some(Arc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
         }
         providers::lookup(name)
             .or_else(|| crate::devfs_loop::lookup_loop_file(name))
@@ -3070,6 +3120,71 @@ fn smoke_dev_ttys0_is_the_uart_tty() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_ttys0_is_the_uart_tty);
 
+/// `__tty_hangup` of a VT: the files that are open on it are hung up, but not
+/// `/dev/console`; the termios is the default one and nothing typed is left. A
+/// file that is opened afterwards works, and another VT's never notice.
+fn smoke_console_hangup_ends_the_open_files() -> TestResult {
+    use crate::console_tty::{
+        __test_reset_cooked, __test_reset_raw, __test_swap_config, parse_console_config, vt_port,
+    };
+    use crate::devfs_pty::{HUNG_UP_MASK, TCGETS, TIOCSPGRP};
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_raw();
+    let saved = __test_swap_config(Some(parse_console_config("console=tty2")));
+    let open = |name: &str| DevDir.lookup(name).and_then(|node| node.open_instance());
+    let files = ["tty2", "console", "tty3"].map(open);
+    let _ = crate::vt::activate(2);
+    let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+        code: KeyCode::A,
+        pressed: true,
+        modifiers: Modifiers::EMPTY,
+    }));
+    let raw = vt_port(2).termios();
+    vt_port(2).hang_up();
+    let new = open("tty2");
+    let _ = __test_swap_config(saved);
+    let result = (|| {
+        let [Some(old), Some(console), Some(other)] = files else {
+            return Err("/dev/tty2, /dev/console or /dev/tty3 did not open");
+        };
+        let new = new.ok_or("/dev/tty2 did not open after the hangup")?;
+        let mut byte = [0u8; 1];
+        let mut termios = [0u8; 64];
+        let tcgets =
+            |file: &dyn FileOps, buf: &mut [u8; 64]| file.ioctl(TCGETS, buf.as_mut_ptr() as usize);
+        let eio = FsError::Io(narf_block::BlockError::IOError);
+        if narf_scheduler::block_on_spin(old.read(0, &mut byte)) != Ok(0)
+            || narf_scheduler::block_on_spin(old.write(0, b"x")) != Err(eio)
+            || tcgets(&*old, &mut termios) != Err(eio)
+            || old.ioctl(TIOCSPGRP, 0) != Err(FsError::Unsupported)
+            || old.poll_readiness() != HUNG_UP_MASK
+            || old.tty_id().is_some()
+            || old.block_on_input()
+        {
+            return Err("a file of the VT was still in use after the hangup");
+        }
+        for file in [&new, &console, &other] {
+            if tcgets(&**file, &mut termios) != Ok(0) || file.tty_id().is_none() {
+                return Err("the hangup reached a file that it is not for");
+            }
+        }
+        if new.poll_readiness() != crate::POLL_OUT || vt_port(2).termios() == raw {
+            return Err("the hangup left input or the termios behind");
+        }
+        Ok(())
+    })();
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("filesystem/devfs", smoke_console_hangup_ends_the_open_files);
+
 /// `/dev/tty0`, and `/dev/console` under `console=tty0`, open the VT in the
 /// foreground, and the open file stays on that VT when another comes to the
 /// foreground (`tty_lookup_driver`). `/dev/tty<n>` is VT n's throughout.
@@ -3604,36 +3719,57 @@ fn smoke_dev_dir_iter_contains_symlinks() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_dir_iter_contains_symlinks);
 
-/// Smoke: the RNG-pool credit ioctls on /dev/urandom succeed (0)
-/// instead of the default `ENOTTY`, so `systemd-random-seed`'s
-/// `RNDADDENTROPY` completes cleanly. The arg-free arms are exercised
-/// here (RNDGETENTCNT needs a live user pointer, covered at boot).
-fn smoke_dev_random_rnd_ioctls_ok() -> TestResult {
+/// The ioctls that change the pool are for CAP_SYS_ADMIN, take their arguments
+/// from the caller, and answer EINVAL to every other number (`random_ioctl`).
+fn smoke_dev_random_ioctls_follow_random_ioctl() -> TestResult {
+    const RNDADDTOENTCNT: u32 = 0x4004_5201;
+    const RNDADDENTROPY: u32 = 0x4008_5203;
+    const RNDZAPENTCNT: u32 = 0x5204;
+    const RNDCLEARPOOL: u32 = 0x5206;
+    const RNDRESEEDCRNG: u32 = 0x5207;
     let dev = DevRandom;
-    // RNDADDTOENTCNT (_IOW('R', 0x01, int)) = 0x40045201.
-    if dev.ioctl(0x4004_5201, 0) != Ok(0) {
-        return TestResult::Fail("RNDADDTOENTCNT should be an accepted no-op (0)");
+    let hook = crate::__test_swap_caller_capable_hook(Some(|_| false));
+    let refused = [
+        RNDADDTOENTCNT,
+        RNDADDENTROPY,
+        RNDZAPENTCNT,
+        RNDCLEARPOOL,
+        RNDRESEEDCRNG,
+    ]
+    .iter()
+    .all(|&cmd| dev.ioctl(cmd, 0) == Err(FsError::OperationNotPermitted));
+    crate::__test_swap_caller_capable_hook(Some(|cap| cap == 21));
+    let bare = [
+        dev.ioctl(RNDZAPENTCNT, 0),
+        dev.ioctl(RNDCLEARPOOL, 0),
+        dev.ioctl(RNDRESEEDCRNG, 0),
+        dev.ioctl(RNDADDENTROPY, 0),
+        dev.ioctl(RNDADDTOENTCNT, 0),
+    ];
+    crate::__test_swap_caller_capable_hook(hook);
+    if !refused {
+        return TestResult::Fail("a pool ioctl did not ask for CAP_SYS_ADMIN");
     }
-    // RNDADDENTROPY (_IOW('R', 0x03, ...)) = 0x40085203 — the one
-    // systemd-random-seed issues to credit the saved seed.
-    if dev.ioctl(0x4008_5203, 0) != Ok(0) {
-        return TestResult::Fail("RNDADDENTROPY should be an accepted no-op (0)");
+    let reseeded = if crate::csprng::is_seeded() {
+        Ok(0)
+    } else {
+        Err(FsError::NoData)
+    };
+    let fault = Err(FsError::BadAddress);
+    if bare != [Ok(0), Ok(0), reseeded, fault, fault] {
+        return TestResult::Fail("the pool ioctls do not answer as random_ioctl does");
     }
-    // RNDRESEEDCRNG (_IO('R', 0x07)) = 0x5207.
-    if dev.ioctl(0x0000_5207, 0) != Ok(0) {
-        return TestResult::Fail("RNDRESEEDCRNG should be an accepted no-op (0)");
-    }
-    // A non-'R' ioctl still falls through to Unsupported (→ ENOTTY).
-    if dev.ioctl(0x0000_1234, 0) != Err(FsError::Unsupported) {
-        return TestResult::Fail("non-RNG ioctl should stay Unsupported");
-    }
-    // An unknown 'R' nr is also Unsupported.
-    if dev.ioctl(0x0000_5299, 0) != Err(FsError::Unsupported) {
-        return TestResult::Fail("unknown RNG ioctl nr should stay Unsupported");
+    if dev.ioctl(0x5401, 0) != Err(FsError::InvalidData)
+        || dev.ioctl(0x5299, 0) != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("an unknown ioctl number is not EINVAL");
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/devfs", smoke_dev_random_rnd_ioctls_ok);
+kernel_test_in!(
+    "filesystem/devfs",
+    smoke_dev_random_ioctls_follow_random_ioctl
+);
 
 /// A non-empty read at the current end of `/dev/kmsg` is temporary
 /// emptiness, not EOF. `sys_read` turns this result into `EAGAIN` for an

@@ -144,6 +144,7 @@ pub(crate) fn prepare(object: &GemObject) -> Option<narf_filesystem::FsFuture<'s
         card,
         fences,
         narf_time::monotonic_ns(),
+        false,
     )))
 }
 
@@ -369,7 +370,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
         .as_ref()
         .is_some_and(|lease| Arc::ptr_eq(lease, &source));
     // Expected leases: object storage, `source`, and the backing's own. Any
-    // other (deferred user fence, legacy raw mapping) pins this generation.
+    // other (a job's user fence, legacy raw mapping) pins this generation.
     if backing.pending.load(Ordering::Acquire) != 0
         || source.hidden_address().is_some()
         || !leased
@@ -473,6 +474,7 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
         backing: Backing::Vram {
             _held: Arc::new(held),
         },
+        gart: crate::amdgpu_gart::Entry::default(),
     })
 }
 
@@ -506,7 +508,7 @@ fn commit(
         let bytes = src_len.min(dst_len);
         // SAFETY: the VM hook revoked and globally invalidated every CPU alias;
         // card admission excludes GPU jobs and the exact lease census excludes
-        // deferred CPU writers. Destination refs are private to this move.
+        // a ring's user-fence write. Destination refs are private to this move.
         unsafe {
             core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes as usize);
         }

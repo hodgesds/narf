@@ -54,11 +54,11 @@ use super::sb_state::ErrorSite;
 use super::{metadata_csum, Ext2Volume, Reserve};
 
 /// `EXT_INIT_MAX_LEN`.
-const EXT_INIT_MAX_LEN: u16 = 32768;
+pub(super) const EXT_INIT_MAX_LEN: u16 = 32768;
 /// `EXT_UNWRITTEN_MAX_LEN`.
 const EXT_UNWRITTEN_MAX_LEN: u16 = EXT_INIT_MAX_LEN - 1;
 /// Root node capacity inside `i_block` (60 bytes - 12-byte header).
-const ROOT_MAX: u16 = ROOT_MAX_ENTRIES;
+pub(super) const ROOT_MAX: u16 = ROOT_MAX_ENTRIES;
 /// `EXT4_MAX_EXTENT_DEPTH`.
 const MAX_DEPTH: u16 = MAX_EXTENT_DEPTH;
 
@@ -75,7 +75,7 @@ pub(super) fn root_bytes(inode: &Inode) -> Vec<u8> {
     out
 }
 
-fn store_root(inode: &mut Inode, bytes: &[u8]) {
+pub(super) fn store_root(inode: &mut Inode, bytes: &[u8]) {
     for (i, slot) in inode.block.iter_mut().enumerate() {
         *slot = u32::from_le_bytes([
             bytes[i * 4],
@@ -219,7 +219,7 @@ fn first_key(node: &[u8]) -> u32 {
 
 /// A leaf node of `len` bytes holding `entries`, the rest zeroed (the tail
 /// checksum is written with the block).
-fn leaf_node(len: usize, max: u16, entries: &[ExtentLeaf]) -> Vec<u8> {
+pub(super) fn leaf_node(len: usize, max: u16, entries: &[ExtentLeaf]) -> Vec<u8> {
     let mut out = vec![0u8; len];
     write_header(&mut out, entries.len() as u16, max, 0);
     for (i, e) in entries.iter().enumerate() {
@@ -229,7 +229,7 @@ fn leaf_node(len: usize, max: u16, entries: &[ExtentLeaf]) -> Vec<u8> {
 }
 
 /// An index node of `len` bytes at `depth` holding `entries`.
-fn index_node(len: usize, max: u16, depth: u16, entries: &[ExtentIndex]) -> Vec<u8> {
+pub(super) fn index_node(len: usize, max: u16, depth: u16, entries: &[ExtentIndex]) -> Vec<u8> {
     let mut out = vec![0u8; len];
     write_header(&mut out, entries.len() as u16, max, depth);
     for (i, idx) in entries.iter().enumerate() {
@@ -287,7 +287,7 @@ struct PathNode {
 
 impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Leaf entries per non-root extent block (`ext4_ext_space_block`).
-    fn extent_block_max(&self) -> u16 {
+    pub(super) fn extent_block_max(&self) -> u16 {
         ((self.block_size() - 12) / 12) as u16
     }
 
@@ -306,7 +306,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Write a non-root extent node with its `ext4_extent_tail` checksum.
-    async fn write_extent_node(
+    pub(super) async fn write_extent_node(
         &self,
         inode_no: u32,
         inode: &Inode,
@@ -326,7 +326,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Allocate a block at or after `goal` in `goal`'s group, falling back
     /// to the first free block anywhere (`ext4_ext_find_goal` + allocator).
-    async fn alloc_block_near(&self, goal: u64, reserve: Reserve) -> Result<u64, FsError> {
+    pub(super) async fn alloc_block_near(
+        &self,
+        goal: u64,
+        reserve: Reserve,
+    ) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
         self.alloc_block_locked(Some(goal), reserve).await
     }
@@ -508,7 +512,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Free blocks nothing on disk refers to yet (the rollback before a
     /// commit write). A failure leaves the block allocated: a leak e2fsck
     /// reclaims, never a double use.
-    async fn discard_blocks(&self, blocks: &[u64]) {
+    pub(super) async fn discard_blocks(&self, blocks: &[u64]) {
         for &block in blocks {
             let _ = self.free_block(block).await;
         }
@@ -591,7 +595,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         entries: Vec<ExtentLeaf>,
         fresh: Option<u64>,
     ) -> Result<(), FsError> {
-        let _change = self.map_change(inode_no);
+        let _change = self.map_change(inode_no).await;
         let spb = (self.block_size() / 512) as u32;
         let fresh_count = u32::from(fresh.is_some());
         let fresh_blocks: Vec<u64> = fresh.into_iter().collect();
@@ -793,7 +797,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .saturating_add(u64::from((blocks.len() as u32 + fresh_count) * spb));
         let commit_block = path[at].block;
         // Entries leave the old nodes.
-        let _move = self.map_move(inode_no);
+        let _move = self.map_move(inode_no).await;
         let result = async {
             self.write_path_node(inode_no, inode, &mut path[at]).await?;
             if at == 0 {
@@ -1131,7 +1135,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !fit {
             return Err(FsError::InvalidData);
         }
-        let _change = self.map_move(inode_no);
+        let _change = self.map_move(inode_no).await;
         self.extent_shift_node(inode_no, *inode, (&mut root, hdr), from, delta, LOGICAL_END)
             .await?;
         store_root(inode, &root);
@@ -1192,6 +1196,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             Ok(())
         })
+    }
+
+    /// The extents of a tree that is no more than its root, `None` for any
+    /// other.
+    pub(super) async fn root_extents(
+        &self,
+        inode_no: u32,
+        inode: &Inode,
+    ) -> Result<Option<Vec<ExtentLeaf>>, FsError> {
+        let (root, hdr) = self.extent_root(inode_no, inode).await?;
+        if !hdr.is_leaf() {
+            return Ok(None);
+        }
+        decode_leaves(&root, &hdr).map(Some)
     }
 
     /// The last extent that starts below logical `stop`: its first block and

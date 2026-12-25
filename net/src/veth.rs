@@ -34,7 +34,6 @@ use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK, RTM_NEWLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EEXIST: i32 = 17;
 const EADDRNOTAVAIL: i32 = 99;
 
 /// `VETH_INFO_PEER` (include/uapi/linux/veth.h).
@@ -82,16 +81,6 @@ fn valid_ether_addr(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
 }
 
-pub(crate) fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 fn random_mac(id: u64) -> [u8; 6] {
     let mut mac = [0u8; 6];
     if narf_crypto::try_fill_random_bytes(&mut mac).is_err() {
@@ -107,7 +96,7 @@ fn random_mac(id: u64) -> [u8; 6] {
 /// What `VETH_INFO_PEER` asks of the peer.
 #[derive(Debug)]
 struct PeerReq<'a> {
-    name: Option<String>,
+    name: Option<&'a str>,
     address: Option<[u8; 6]>,
     mtu: Option<u32>,
     ifindex: u32,
@@ -136,17 +125,9 @@ fn parse_peer(data: Option<&[u8]>) -> Result<Option<PeerReq<'_>>, i32> {
     if ifindex > i32::MAX as u32 {
         return Err(EINVAL);
     }
-    let name = match link_ops::find(attrs, IFLA_IFNAME) {
-        Some(raw) => {
-            let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
-            let name = core::str::from_utf8(raw).map_err(|_| EINVAL)?;
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            Some(String::from(name))
-        }
-        None => None,
-    };
+    let name = link_ops::find(attrs, IFLA_IFNAME)
+        .map(iface::ifname_attr)
+        .transpose()?;
     let address = link_ops::find(attrs, IFLA_ADDRESS);
     check_address(address)?;
     Ok(Some(PeerReq {
@@ -188,12 +169,10 @@ fn register_end(
     mtu: Option<u32>,
     net_ns_id: u64,
 ) -> Result<String, i32> {
-    let name = iface::try_register_with_context(pattern, mac, id, veth_xmit_ctx, ifindex)?;
+    let name =
+        iface::try_register_with_context(net_ns_id, pattern, mac, id, veth_xmit_ctx, ifindex)?;
     iface::set_send_info(&name, id, veth_hard_start_xmit);
-    let configured = mtu
-        .map_or(Ok(()), |mtu| iface::try_set_mtu(&name, mtu))
-        .and_then(|()| iface::dev_change_net_namespace(&name, net_ns_id));
-    if let Err(e) = configured {
+    if let Err(e) = mtu.map_or(Ok(()), |mtu| iface::try_set_mtu(&name, mtu)) {
         iface::unregister(&name);
         return Err(e);
     }
@@ -226,32 +205,16 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         up: false,
         attrs: &[],
     });
-    let peer_pattern = peer.name.unwrap_or_else(|| String::from("veth%d"));
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        None => String::from("veth%d"),
-    };
-    if pattern == peer_pattern && !pattern.contains('%') {
-        return Err(EEXIST);
-    }
-    for pat in [&pattern, &peer_pattern] {
-        if !pat.contains('%') && iface::lookup(pat).is_some() {
-            return Err(EEXIST);
-        }
-    }
+    let peer_pattern = peer.name.unwrap_or("veth%d");
+    let pattern = req.ifname.unwrap_or("veth%d");
     let id_a = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let id_b = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac_a = req.address.unwrap_or_else(|| random_mac(id_a));
     let mac_b = peer.address.unwrap_or_else(|| random_mac(id_b));
     // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
     let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
-    let name_b = register_end(&peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
-    let name_a = match register_end(&pattern, mac_a, id_a, req.ifindex, req.mtu, req.net_ns_id) {
+    let name_b = register_end(peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
+    let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
             iface::unregister(&name_b);

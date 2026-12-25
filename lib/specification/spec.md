@@ -99,6 +99,10 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted only on
+/// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
+pub fn irq_safe_locks_held() -> Option<u32>;
+
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
 pub struct RwLock<T>(…);                   // async; prefer RCU where applicable
 pub struct SeqLock<T: Copy>(…);            // T: Copy is load-bearing — see §4
@@ -265,6 +269,17 @@ that copy is elided changes with inlining, so a type of several KiB whose
 initial value is all zeroes comes from `zeroed_box`. Panics on a zero-sized
 type.
 
+### 3.6.3 Literals of a zstd frame (`zstd`)
+
+```rust
+pub fn literals_fit(frame: &[u8], window: u64) -> bool;
+```
+
+Whether every compressed block of the frame keeps its literals to the smaller
+of `window` and 128 KiB (RFC 8878 `Block_Maximum_Size`,
+`ZSTD_decodeLiteralsBlock`). Btrfs and UBIFS ask before they decode, as the
+decoder does not look at the literals.
+
 ### 3.7 Durable readiness
 
 ```rust
@@ -407,6 +422,12 @@ then invokes wakers after unlocking, outside hard-IRQ context. A callback may
 enqueue another waker; its new presence publication survives for the next pass.
 The scheduler drains at executor and completed own-stack user-return boundaries.
 
+`raise_work(Work)` asks the CPU for one of a few fixed jobs instead of a wake,
+like Linux's `irq_work`. It is a single atomic operation and may be called with
+any lock held and from an NMI. `drain_and_wake` does the raised jobs of its CPU,
+and `has_pending_local` counts them, so a CPU does not halt before they are
+done. `take_work` hands a raised job to a caller that does it itself.
+
 ### 3.9 Clockevent delta conversion (`clockevent_scale`)
 
 ```rust
@@ -459,6 +480,10 @@ pub fn faults() -> (u64, u64);                      // /proc/vmstat pgfault, pgm
 resolved it. It counts for the CPU, for the calling task through the hook, and
 for perf if `task` is not 0. A fault is major if its page had to be read, or if
 it waited for another task to read it.
+
+`perf::with_event_address(addr, body)` gives what `body` notes with
+`perf::note_sw_event` an address, which the hook of that function finds in
+`perf::event_address()` (0 without one). `body` runs with interrupts masked.
 
 Vector mapping: `TIMER` = timer-wheel expiry, `HRTIMER` = soft hrtimer expiry,
 `NET_RX` = a `WorkKind::SoftIrq` task poll, `SCHED` = a policy-requested
@@ -692,6 +717,81 @@ pub fn set_lost_lock_hook(hook: fn());
   or to the code that the panic interrupted. Then the lost-lock hook runs, and
   `console/` gives up the step that wants the lock. Linux has no such bound:
   its panic path deadlocks there.
+
+### 3.17 Perf sampling limits (`perf_limits`)
+
+```rust
+pub const HZ: u64;                        // the timer's, 1000
+pub const TICK_NSEC: u64;
+pub static LIMITS: Limits;
+impl Limits {
+    pub fn max_sample_rate(&self) -> i32;          // boots 100_000
+    pub fn cpu_time_max_percent(&self) -> i32;     // boots 25
+    pub fn max_samples_per_tick(&self) -> u64;
+    pub fn set_max_sample_rate(&self, rate: i32) -> Result<(), InvalidLimit>;
+    pub fn set_cpu_time_max_percent(&self, percent: i32) -> Result<bool, InvalidLimit>;
+    pub fn take_report(&self) -> Option<TookTooLong>;
+}
+pub fn sample_event_took(cpu: usize, sample_len_ns: u64) -> bool; // NMI-safe
+```
+
+What `kernel/events/core.c` keeps behind `kernel.perf_event_max_sample_rate`
+and `kernel.perf_cpu_time_max_percent` (`filesystem/` serves the files,
+`userspace/` samples). `max_samples_per_tick` is the rate over `HZ`, rounded up.
+`sample_event_took` keeps a decaying average of the last 128 overflow interrupts
+of each CPU. When it is over `10^9 / rate * percent / 100` ns, that allowed
+length becomes the average and a quarter, and the rate what fits the CPU share
+with it, at least one sample a tick; `take_report` has it printed later. The
+percentages 0 and 100 switch this off, and the rate then takes no write. One
+write of either value is served at a time, and an average that was over an
+allowed length which a write has replaced meanwhile changes nothing. What the
+interrupt uses is atomic.
+
+### 3.18 Performance monitoring units (`perf_pmu`)
+
+```rust
+pub fn register(description: PmuDescription) -> Arc<Pmu>;
+pub fn find(type_id: u32) -> Option<Arc<Pmu>>;
+pub fn all() -> Vec<Arc<Pmu>>;
+pub static CORE_MUX_INTERVAL: MuxInterval;     // of `cpu` or `cpu_core`
+pub static ATOM_MUX_INTERVAL: MuxInterval;     // of `cpu_atom`
+```
+
+The registry of the PMUs besides the CPUs' own (`perf_pmu_register`). A PMU
+registers for good, with its name, the attributes of its `format`, `events` and
+`caps` directories, the kind of context its events live in (`task_ctx_nr`), what
+the open refuses for it, and, if several CPUs share it, the CPUs that count for
+the others. It gets the lowest type from `PERF_TYPE_MAX` on that no other PMU
+has, 8 being that of `cpu_atom`. One that registers a second time keeps its type.
+`filesystem/` publishes the directories, `userspace/` runs the events.
+`MuxInterval` is `perf_event_mux_interval_ms`: 1 ms at first, any `i32` from 1
+on.
+
+### 3.19 Static tracepoints (`tracepoint`)
+
+`tracepoint` holds the events that the kernel reports to a tracer, with Linux's
+names, fields and print formats (`include/trace/events/*.h`):
+
+- A function per event (`sched_switch`, `irq_handler_entry`, …) and
+  `syscalls::{enter, exit}` for the system calls. While nobody uses an event its
+  function is one relaxed load and a branch (`enabled`).
+- `Record` lays a record out as C does: eight common bytes, the fields at their
+  natural alignment, `__data_loc` strings behind them, and the size rounded so
+  that it is a multiple of 8 together with the `u32` before it in a perf sample.
+- `format::{describe, find}` give an event's id, field table and the text of its
+  `format` file from the same tables that `Record` follows. Ids fit Linux's
+  `u16`; a system call's two events have fixed ids by its number.
+- `filter::Filter` compiles and tests Linux's filter language for one event.
+- `set_consumer` installs the one consumer of records (perf). `use_event`
+  counts the users of an event.
+
+A site may run with any lock held, with interrupts masked, or in the slow path
+of a lock. The consumer therefore takes no lock that it would have to wait for,
+allocates nothing, wakes nobody and ignores events that it causes itself. What
+has to be done after an emission is raised as a `deferred_wake::Work`.
+
+`SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
+their slow paths as `lock:contention_begin` and `lock:contention_end`.
 
 ## 4. Invariants & safety properties
 

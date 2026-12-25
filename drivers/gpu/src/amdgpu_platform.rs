@@ -1470,10 +1470,25 @@ async fn media_boot(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot, loader:
     }
 }
 /// Completed mode 2 recoveries since boot (`amdgpu_ctx::recoveries` adds
-/// them, so contexts from before a reset see their jobs cancelled).
+/// them, so contexts from before a reset are told of it).
 static RECOVERIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(crate) fn recoveries() -> u64 {
     RECOVERIES.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Those after which clients start again as if VRAM were lost
+/// (`amdgpu_ctx::vram_losses` adds them): Raphael's, and Phoenix's if the
+/// carve-out changed. It survives a mode 2 reset, and Phoenix's clients go on.
+static VRAM_LOSSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) fn vram_losses() -> u64 {
+    VRAM_LOSSES.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Count a completed Phoenix reset, of the GPU or of one queue
+/// (`gpu_reset_counter`), and whether it lost VRAM (`amdgpu_inc_vram_lost`).
+pub(crate) fn count_phoenix_recovery(vram_lost: bool) {
+    if vram_lost {
+        VRAM_LOSSES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+    RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
 }
 /// Linux's `amdgpu_gpu_recovery`: -1 (the default) recovers an APU like
 /// Raphael; `amdgpu.gpu_recovery=0` turns it off.
@@ -1519,11 +1534,27 @@ pub(crate) enum RecoveryError {
 /// left as far as it got.
 pub(crate) async fn recover() -> Result<(), RecoveryError> {
     use core::fmt::Write as _;
+    let _in_reset = crate::amdgpu_ctx::InReset::begin();
+    // Phoenix's clients live through the reset. Their jobs, address space
+    // edits and commits wait for its end. Placement before the display owner,
+    // in the clients' order.
+    let _placement = match crate::amdgpu_phoenix_client::drm_card() {
+        Some(card) => Some(
+            crate::amdgpu_gem::lock_placement_live(card)
+                .await
+                .map_err(|_| RecoveryError::Busy)?,
+        ),
+        None => None,
+    };
     let mut guard = DISPLAY.lock().await;
     let display = guard.as_mut().ok_or(RecoveryError::Busy)?;
     let device = crate::amdgpu::pci_device().ok_or(RecoveryError::Busy)?;
     if display.graphics_phoenix.is_some() {
-        return recover_phoenix(display).await;
+        let result = recover_phoenix(display).await;
+        // The rebuilt owner runs the display already. Without one, the owner
+        // that restored the console takes it back.
+        crate::amdgpu_phoenix_kms::resume();
+        return result;
     }
     if !display
         .graphics
@@ -1571,6 +1602,7 @@ pub(crate) async fn recover() -> Result<(), RecoveryError> {
     unsafe { old.mode2_reset(&device) }
         .await
         .map_err(RecoveryError::Reset)?;
+    loader.confirm_reset();
     // 4. Re-initialization.
     loader
         .boot(Default::default())
@@ -1662,6 +1694,7 @@ async fn rebuild_graphics(
     alloc::boxed::Box::pin(media_boot(new, loader)).await;
     if reset {
         RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        VRAM_LOSSES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
     serve_clients(new);
     gate_graphics(new).await;
@@ -1680,7 +1713,9 @@ async fn rebuild_graphics(
 /// [`recover`] but rebuild-only: the Phoenix coordinator has no `rearm`
 /// (the rings' host write pointers live in contexts with no reset API), so
 /// the spent coordinator is always retired, quarantined, and a new one built.
-/// Closes the IH service, KMS, INFO and client admission before resetting.
+/// Closes the IH service, KMS and client admission before resetting. INFO keeps
+/// answering from its record, and the client VRAM heap stays, as the caller
+/// holds the gate that allocations need. Both go only if no new queues serve.
 /// Rebuild retains the spent owner and publishes a fresh queue epoch.
 /// Unlike Raphael's reset, the Phoenix PMFW message needs no device.
 async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
@@ -1698,12 +1733,31 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     if let Some(old) = display.graphics_phoenix.as_ref() {
         old.withdraw_clients();
     }
-    if let Some(card) = crate::amdgpu_phoenix_client::drm_card() {
+    let card = crate::amdgpu_phoenix_client::drm_card();
+    let ended = card.and_then(crate::amdgpu_cs::submitter);
+    if let Some(card) = card {
+        crate::amdgpu_gfx11_submit::Navi31Submitter::withdraw_for_reset(card);
+        crate::amdgpu_vm::unregister_table_heap(card);
+        crate::amdgpu_gart::detach(card);
+    }
+    let result = reset_phoenix(display).await;
+    let replaced = |card| {
+        crate::amdgpu_cs::submitter(card).is_some_and(|new| {
+            !ended
+                .as_ref()
+                .is_some_and(|old| alloc::sync::Arc::ptr_eq(&new, old))
+        })
+    };
+    if let Some(card) = card.filter(|&card| !replaced(card)) {
         crate::amdgpu_info_phoenix::withdraw(card);
         crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
         crate::amdgpu_gem::unregister_vram_heap(card);
-        crate::amdgpu_vm::unregister_table_heap(card);
     }
+    result
+}
+/// The reset of [`recover_phoenix`], with every client withdrawn.
+async fn reset_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
+    use core::fmt::Write as _;
     // 1. Quiesce.
     crate::amdgpu_navi22_tdr::stop();
     let Display {
@@ -1737,12 +1791,13 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     unsafe { loader.stop_for_reset() }
         .await
         .map_err(RecoveryError::Psp)?;
-    // SAFETY: quiesced above, TMR quarantined; everything is rebuilt below.
+    // SAFETY: quiesced above, TMR released; everything is rebuilt below.
     // soc21's Phoenix mode-2 path uses PMFW directly; the Navi/Raphael
     // PCI-config/scratch3 wrapper does not apply to this APU.
     old.mode2_reset()
         .await
         .map_err(RecoveryError::ResetPhoenix)?;
+    loader.confirm_reset();
     // 4. Re-initialization.
     loader
         .boot(Default::default())
@@ -1792,7 +1847,9 @@ async fn rebuild_graphics_phoenix(
     let Some(mes_start) = loader.mes_start_addrs() else {
         return Err(RecoveryError::NoGraphics);
     };
-    if let Some(old) = graphics.take() {
+    let mut heap = None;
+    if let Some(mut old) = graphics.take() {
+        heap = old.take_client_heap();
         retired.push(*old);
     }
     let hardware = loader
@@ -1803,8 +1860,20 @@ async fn rebuild_graphics_phoenix(
         .as_mut()
         .filter(|g| g.queues_verified())
         .ok_or(RecoveryError::Graphics)?;
+    if let Some(heap) = heap {
+        new.adopt_client_heap(heap);
+    }
     alloc::boxed::Box::pin(media_boot_phoenix(new)).await;
-    RECOVERIES.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    let vram_lost = retired
+        .last()
+        .is_some_and(crate::amdgpu_phoenix_boot::PhoenixColdBoot::vram_lost);
+    if vram_lost {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: VRAM is lost due to GPU reset!"
+        );
+    }
+    count_phoenix_recovery(vram_lost);
     serve_clients_phoenix(new, loader.phoenix_versions()).await;
     gate_graphics_phoenix(new).await;
     let _ = writeln!(
@@ -2228,6 +2297,7 @@ async fn resume_graphics() {
             unsafe { old.mode2_reset(&device) }
                 .await
                 .map_err(RecoveryError::Reset)?;
+            loader.confirm_reset();
             loader
                 .boot(Default::default())
                 .await
@@ -2442,7 +2512,7 @@ async fn serve_clients_phoenix(
                 crate::amdgpu_info_phoenix::withdraw(card);
                 crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
                 crate::amdgpu_phoenix_client::stop_service();
-                crate::amdgpu_phoenix_kms::quiesce().await;
+                crate::amdgpu_phoenix_kms::withdraw().await;
                 let _ = writeln!(
                     narf_console::Writer,
                     "amdgpu: phoenix DRM PCI/sysfs publication failed; queues withdrawn"
@@ -3495,10 +3565,14 @@ pub(crate) fn suspend() -> bool {
             };
             // SAFETY: quiesced at prepare and the TMR released just above;
             // the resume rebuilds every engine.
-            narf_scheduler::block_on_spin(alloc::boxed::Box::pin(unsafe {
+            let done = narf_scheduler::block_on_spin(alloc::boxed::Box::pin(unsafe {
                 graphics.mode2_reset(&device)
             }))
-            .is_ok()
+            .is_ok();
+            if done {
+                loader.confirm_reset();
+            }
+            done
         };
         let (next, proceed) = after_psp_stop(*graphics_pm, stopped, reset);
         *graphics_pm = next;
@@ -3567,6 +3641,10 @@ pub(crate) fn resume() -> bool {
             return false;
         }
     } else if narf_scheduler::block_on_spin(async {
+        if *graphics_pm == GraphicsPm::Stopped {
+            // S3 powered off every engine that ran from the TMR.
+            loader.confirm_reset();
+        }
         loader.boot(Default::default()).await?;
         loader.enable_notifications().await
     })

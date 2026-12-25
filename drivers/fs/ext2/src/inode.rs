@@ -77,6 +77,7 @@ const I_ATIME_EXTRA_OFF: usize = 140;
 /// Linux `struct ext4_inode`, kernel ext4 inode-layout docs).
 const I_CRTIME_OFF: usize = 144;
 const I_CRTIME_EXTRA_OFF: usize = 148;
+const I_PROJID_OFF: usize = 156;
 
 /// Whether a large inode's `i_extra_isize` covers the 4-byte field at
 /// `off` (Linux `EXT4_FITS_IN_INODE`).
@@ -148,6 +149,10 @@ pub struct InodeTime {
 }
 
 impl InodeTime {
+    pub(crate) fn wall_ns(self) -> WallNs {
+        narf_filesystem::wall_ns(self.secs, self.nanos)
+    }
+
     /// `timestamp_truncate` to the limits `ext4_fill_super` gives a volume
     /// with inodes of `inode_size` bytes: only larger ones than the first 128
     /// have the `*_extra` words, with the nanoseconds and the two seconds bits
@@ -250,6 +255,9 @@ pub struct Inode {
     pub crtime: u32,
     /// `i_crtime_extra` (offset 148), like the other `*_extra` words.
     pub crtime_extra: Option<TimeExtra>,
+    /// `i_projid` (offset 156), which means something with the `project`
+    /// feature; 0 when the inode has no room for it. Decoded, never encoded.
+    pub projid: u32,
     /// Whether the slot carries any extended attribute: an `i_file_acl`
     /// block, or the in-inode `EXT4_XATTR_MAGIC`. Decoded, never encoded —
     /// a hint that lets a lookup skip the xattr read for the (common)
@@ -329,6 +337,7 @@ impl Inode {
             mtime_extra: read_time_extra(buf, I_MTIME_EXTRA_OFF, mtime),
             crtime,
             crtime_extra: read_time_extra(buf, I_CRTIME_EXTRA_OFF, crtime),
+            projid: read_time_extra(buf, I_PROJID_OFF, 0).map_or(0, |word| word.extra),
             has_xattrs: file_acl != 0 || ibody,
         })
     }
@@ -519,6 +528,7 @@ impl Inode {
             mtime_extra: None,
             crtime: 0,
             crtime_extra: None,
+            projid: 0,
             has_xattrs: false,
         }
     }
@@ -556,6 +566,7 @@ impl Inode {
             mtime_extra: None,
             crtime: 0,
             crtime_extra: None,
+            projid: 0,
             has_xattrs: false,
         }
     }
@@ -585,6 +596,7 @@ impl Inode {
             mtime_extra: None,
             crtime: 0,
             crtime_extra: None,
+            projid: 0,
             has_xattrs: false,
         }
     }
@@ -613,6 +625,7 @@ impl Inode {
             mtime_extra: None,
             crtime: 0,
             crtime_extra: None,
+            projid: 0,
             has_xattrs: false,
             ino: 0,
         }
@@ -649,7 +662,7 @@ impl Inode {
     /// inode each time: a write in the tick of the last one leaves the times.
     pub fn update_times_for_write(&mut self, now: InodeTime) {
         let tick = |ns: WallNs| ns.div_euclid(narf_time::TICK_NSEC.into());
-        let now_ns = narf_filesystem::wall_ns(now.secs, now.nanos);
+        let now_ns = now.wall_ns();
         if tick(self.mtime_ns()) != tick(now_ns) || tick(self.ctime_ns()) != tick(now_ns) {
             self.touch_ctime_mtime(now);
         }

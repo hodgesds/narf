@@ -17,9 +17,12 @@
 //! entity. Context priority is currently recorded and reported.
 //!
 //! `QUERY_STATE` / `QUERY_STATE2` report a GPU recovery completed since the
-//! context was created (`amdgpu_navi22_recovery::recoveries`): QUERY_STATE
-//! answers `UNKNOWN_RESET` once per reset, QUERY_STATE2 sets `RESET` and
-//! `VRAMLOST` (the recovery is a mode1 reset).
+//! context was created ([`recoveries`]): QUERY_STATE answers `UNKNOWN_RESET`
+//! once per reset, QUERY_STATE2 sets `RESET`. A mode 1 reset loses VRAM
+//! ([`vram_losses`]): QUERY_STATE2 adds `VRAMLOST` and the context runs no
+//! more jobs. Phoenix's mode 2 reset keeps VRAM, and a context that had no
+//! unfinished job goes on, as in Linux.
+//! LINUX-GAP: Raphael's mode 2 reset counts as a loss.
 //!
 //! A context's [`Health`] records whether one of its jobs hung on a ring (it
 //! is guilty) or was abandoned behind another's hang. Linux reads that from
@@ -27,12 +30,15 @@
 //! a context fails with the error, QUERY_STATE answers `UNKNOWN_RESET` once
 //! (Linux's ring reset bumps `gpu_reset_counter`), and QUERY_STATE2 reports
 //! RESET, plus GUILTY for a hang of its own. A ring reset loses no VRAM.
-//! LINUX-GAP: Linux's counter also moves for other contexts' ring resets;
-//! here only a context's own hang and full recoveries are reported.
+//! Phoenix counts its ring resets like recoveries, as Linux does, so every
+//! context sees RESET.
+//! LINUX-GAP: the other owners do not. There a context with no job on the ring
+//! that hung sees no RESET.
 //!
-//! LINUX-GAP: no hang count, no `RESET_IN_PROGRESS`, and no RAS CE/UE
-//! counters; a ring reset does not count as a device recovery, so a context
-//! with no job on the ring that hung sees no RESET.
+//! While a reset of the whole GPU runs ([`InReset`]), QUERY_STATE2 adds
+//! `RESET_IN_PROGRESS`, so that a client can wait before it starts again.
+//!
+//! LINUX-GAP: no hang count, and no RAS CE/UE counters.
 //!
 //! LINUX-GAP: `SET_STABLE_PSTATE` validates and records, but does not reach the
 //! SMU. Pinning the shader clock is what `AMDGPU_CTX_STABLE_PSTATE_PEAK` asks
@@ -64,7 +70,7 @@ pub struct Context {
     /// `AMDGPU_CTX_STABLE_PSTATE_*` as last set.
     pub stable_pstate: u32,
     /// GPU recoveries completed when the context was created
-    /// (`ctx->reset_counter` / `vram_lost_counter`).
+    /// (`ctx->reset_counter`).
     pub reset_epoch: u64,
     /// Recoveries already reported by `QUERY_STATE` (`reset_counter_query`).
     pub reset_queried: u64,
@@ -74,7 +80,8 @@ pub struct Context {
     pub hang_reported: bool,
 }
 
-/// GPU recoveries completed since boot (Navi22 and Navi48 owners).
+/// GPU recoveries completed since boot (`gpu_reset_counter`), with Phoenix's
+/// ring resets.
 /// LINUX-GAP: this historical counter is global, not per DRM card.
 pub fn recoveries() -> u64 {
     crate::amdgpu_navi22_recovery::recoveries()
@@ -82,12 +89,42 @@ pub fn recoveries() -> u64 {
         .wrapping_add(crate::amdgpu_platform::recoveries())
 }
 
+/// The recoveries among [`recoveries`] after which clients start again
+/// (`vram_lost_counter`).
+pub fn vram_losses() -> u64 {
+    crate::amdgpu_navi22_recovery::recoveries()
+        .wrapping_add(crate::amdgpu_navi48_platform::recoveries())
+        .wrapping_add(crate::amdgpu_platform::vram_losses())
+}
+
+static RESETS_RUNNING: AtomicU32 = AtomicU32::new(0);
+/// `reset_domain->in_gpu_reset`: held from before the first job is given up
+/// until the GPU is back or lost. A ring reset does not take it.
+/// LINUX-GAP: like [`recoveries`] this is global, not per DRM card.
+pub(crate) struct InReset(());
+impl InReset {
+    pub(crate) fn begin() -> Self {
+        RESETS_RUNNING.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+impl Drop for InReset {
+    fn drop(&mut self) {
+        RESETS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+/// `amdgpu_in_reset`.
+pub(crate) fn in_reset() -> bool {
+    RESETS_RUNNING.load(Ordering::Acquire) != 0
+}
+
 /// What became of a context's jobs: the engine records a hang here, and
 /// the context's later submissions and queries read it.
 #[derive(Debug)]
 pub struct Health {
     status: AtomicU8,
-    epoch: u64,
+    /// [`vram_losses`] when the context was created.
+    vram_losses: u64,
     timeline_base: u64,
     lanes: crate::amdgpu_cs::LaneTails,
 }
@@ -105,7 +142,7 @@ impl Default for Health {
             .expect("exhausted AMD fence contexts");
         Self {
             status: AtomicU8::new(HEALTHY),
-            epoch: recoveries(),
+            vram_losses: vram_losses(),
             timeline_base: ((base & !0x7fff_ffff) << 1) | (1 << 31) | (base & 0x7fff_ffff),
             lanes: Default::default(),
         }
@@ -123,10 +160,11 @@ impl Health {
     pub(crate) fn lanes(&self) -> &crate::amdgpu_cs::LaneTails {
         &self.lanes
     }
-    /// Reset generation at context creation, checked again under the GPU
-    /// owner lock so a submission waiting through reset cannot use lost VRAM.
-    pub(crate) fn reset_epoch(&self) -> u64 {
-        self.epoch
+    /// Whether a reset lost VRAM since the context was created
+    /// (`amdgpu_vm_generation`). Checked again under the GPU owner lock so a
+    /// submission waiting through reset cannot use lost VRAM.
+    pub(crate) fn lost_vram(&self) -> bool {
+        self.vram_losses != vram_losses()
     }
     /// A job of this context hung (`-ETIME`): it is guilty.
     pub fn mark_guilty(&self) {
@@ -373,21 +411,26 @@ pub fn dispatch(cmd: u32, arg: usize, state: &CtxState, is_master: bool) -> Resu
             // The context must exist: amdgpu_ctx_query2 returns -EINVAL for
             // an unknown id rather than a zeroed answer that reads healthy.
             let ctx = state.get(ctx_id).ok_or(FsError::InvalidData)?;
-            let error = state.health(ctx_id).and_then(|h| h.error());
-            // amdgpu_ctx_query2: a recovery since creation reset the GPU and,
-            // being a mode1 reset, lost VRAM; a hang of the context's own
-            // job on a ring reset that ring, and made it guilty.
+            let health = state.health(ctx_id);
+            let error = health.as_ref().and_then(|h| h.error());
+            // amdgpu_ctx_query2: a recovery since creation reset the GPU, and
+            // may have lost VRAM; a hang of the context's own job on a ring
+            // reset that ring, and made it guilty.
             let mut f = 0u64;
             if ctx.reset_epoch != recoveries() {
-                f |= u64::from(
-                    uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET | uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST,
-                );
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET);
+            }
+            if health.is_some_and(|h| h.lost_vram()) {
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST);
             }
             if error.is_some() {
                 f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET);
             }
             if error == Some(FsError::TimedOut) {
                 f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_GUILTY);
+            }
+            if in_reset() {
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET_IN_PROGRESS);
             }
             out[0..8].copy_from_slice(&f.to_le_bytes());
         }

@@ -61,12 +61,14 @@ use core::cell::UnsafeCell;
 use core::panic::Location;
 use core::ptr;
 use core::sync::atomic::{
-    fence, AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    fence, AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
+    AtomicUsize, Ordering,
 };
 use core::task::Waker;
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tracepoint::{self, Tp};
 
 use crate::timerqueue::{TimerQueueHead, TimerQueueNode};
 
@@ -169,8 +171,9 @@ pub struct HrTimer {
     cpu: AtomicU32,
     /// `STATE_*`, written under the base lock.
     state: AtomicU8,
-    /// Callback in progress (`cpu_base->running == timer`).
-    running: AtomicBool,
+    /// Counts the starts and ends of the callback: odd while it is in progress
+    /// (`cpu_base->running == timer`). Written under the base lock.
+    run_seq: AtomicU32,
 }
 
 // SAFETY: the `UnsafeCell` fields are touched only under the lock of the CPU
@@ -185,7 +188,7 @@ impl core::fmt::Debug for HrTimer {
         f.debug_struct("HrTimer")
             .field("cpu", &self.cpu.load(Ordering::Relaxed))
             .field("state", &self.state.load(Ordering::Relaxed))
-            .field("running", &self.running.load(Ordering::Relaxed))
+            .field("running", &self.callback_running())
             .finish_non_exhaustive()
     }
 }
@@ -204,13 +207,18 @@ impl HrTimer {
             base_index: AtomicU8::new(clock as u8 + if soft { HRTIMER_BASE_SOFT as u8 } else { 0 }),
             cpu: AtomicU32::new(CPU_UNBOUND),
             state: AtomicU8::new(STATE_INACTIVE),
-            running: AtomicBool::new(false),
+            run_seq: AtomicU32::new(0),
         }
     }
 
     #[inline]
     fn node_ptr(&self) -> *mut TimerQueueNode {
         self.node.get()
+    }
+
+    /// What the timer's events call it.
+    fn address(&self) -> usize {
+        ptr::from_ref(self) as usize
     }
 
     /// `container_of(node, struct hrtimer, node)`.
@@ -279,12 +287,24 @@ impl HrTimer {
 
     /// `hrtimer_callback_running`.
     pub fn callback_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.run_seq.load(Ordering::Acquire) & 1 != 0
     }
 
-    /// `hrtimer_active`: queued or its callback is running.
+    /// `hrtimer_active`: queued or its callback is running. A timer whose
+    /// callback queues it again is active all the time: it is unlinked after
+    /// the callback started, and the callback ends after it is queued. So an
+    /// unlinked timer is inactive only if no callback started or ended
+    /// meanwhile; Linux compares the sequence count of the base for that.
     pub fn is_active(&self) -> bool {
-        self.is_queued() || self.callback_running()
+        loop {
+            let seq = self.run_seq.load(Ordering::Acquire);
+            if seq & 1 != 0 || self.is_queued() {
+                return true;
+            }
+            if self.run_seq.load(Ordering::Acquire) == seq {
+                return false;
+            }
+        }
     }
 
     /// `hrtimer_set_expires_range_ns`. Only while not queued (from the
@@ -323,11 +343,16 @@ impl HrTimer {
 struct CpuBaseInner {
     clock_base: [TimerQueueHead; HRTIMER_MAX_CLOCK_BASES],
     active_bases: u16,
-    /// Programmed next event, monotonic ns (`cpu_base->expires_next`).
+    /// The earliest expiry, monotonic ns (`cpu_base->expires_next`). The
+    /// clockevent is programmed for it, except after a hang: see
+    /// [`HrTimerCpuBase::next_event`].
     expires_next: Ktime,
     /// Earliest soft expiry, monotonic ns (`softirq_expires_next`).
     softirq_expires_next: Ktime,
     in_hrtirq: bool,
+    /// The last expiry pass gave up on callbacks that outran the clock. Until
+    /// the next one the clockevent stays at the delay that pass left.
+    hang_detected: bool,
     softirq_activated: bool,
     nr_queued: usize,
 }
@@ -336,7 +361,9 @@ struct CpuBaseInner {
 pub struct HrTimerCpuBase {
     cpu: u32,
     inner: IrqSafeSpinLock<CpuBaseInner>,
-    /// Lock-free copy of `expires_next` for the idle path and diagnostics.
+    /// What this CPU's clockevent has to fire for, monotonic ns: a lock-free
+    /// copy of `expires_next`, or the end of the delay after a hang
+    /// (`hrtimer_rearm`). Expiry does not run before it.
     next_event: AtomicU64,
     /// Lock-free copy of `nr_queued`.
     queued: AtomicUsize,
@@ -344,13 +371,17 @@ pub struct HrTimerCpuBase {
     softirq_raised: AtomicBool,
     /// A remote enqueue asked this CPU to re-program (consumed by the IPI).
     retrigger: AtomicBool,
-    /// Callbacks run from this base (diagnostic).
-    nr_events: AtomicU64,
-    /// `cpu_base->nr_retries`: interrupts that re-ran the queues because
+    /// Callbacks run from this base.
+    callbacks: AtomicU64,
+    /// `cpu_base->nr_events`: timer interrupts ([`hrtimer_interrupt`]).
+    nr_events: AtomicU32,
+    /// `cpu_base->nr_retries`: times the queues were run again because
     /// callbacks ran past the next event.
-    nr_retries: AtomicU64,
-    /// `cpu_base->nr_hangs`: interrupts that gave up retrying.
-    nr_hangs: AtomicU64,
+    nr_retries: AtomicU16,
+    /// `cpu_base->nr_hangs`: passes that gave up retrying.
+    nr_hangs: AtomicU16,
+    /// `cpu_base->max_hang_time`: the longest such pass, in ns.
+    max_hang_time: AtomicU32,
 }
 
 impl core::fmt::Debug for HrTimerCpuBase {
@@ -378,6 +409,7 @@ impl HrTimerCpuBase {
                 expires_next: KTIME_MAX,
                 softirq_expires_next: KTIME_MAX,
                 in_hrtirq: false,
+                hang_detected: false,
                 softirq_activated: false,
                 nr_queued: 0,
             }),
@@ -385,10 +417,25 @@ impl HrTimerCpuBase {
             queued: AtomicUsize::new(0),
             softirq_raised: AtomicBool::new(false),
             retrigger: AtomicBool::new(false),
-            nr_events: AtomicU64::new(0),
-            nr_retries: AtomicU64::new(0),
-            nr_hangs: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            nr_events: AtomicU32::new(0),
+            nr_retries: AtomicU16::new(0),
+            nr_hangs: AtomicU16::new(0),
+            max_hang_time: AtomicU32::new(0),
         }
+    }
+
+    /// `__hrtimer_reprogram`: `expires` is the earliest event now. After a
+    /// hang the clockevent keeps its delay, so that the system makes progress
+    /// and no later event is programmed over it. Returns whether the
+    /// clockevent is to be programmed for `expires`.
+    fn set_expires_next(&self, inner: &mut CpuBaseInner, expires: Ktime) -> bool {
+        inner.expires_next = expires;
+        if inner.hang_detected {
+            return false;
+        }
+        self.next_event.store(expires, Ordering::Release);
+        true
     }
 }
 
@@ -651,19 +698,24 @@ fn next_event_bases(inner: &CpuBaseInner, mask: u16) -> Ktime {
     next
 }
 
-/// `hrtimer_update_next_event`: soft events count unless the softirq is
-/// already pending (it re-programs when it finishes).
-fn update_next_event(base: &HrTimerCpuBase, inner: &mut CpuBaseInner) -> Ktime {
+/// `hrtimer_update_next_event`: the earliest event. Soft events count unless
+/// the softirq is already pending (it re-programs when it finishes).
+fn update_next_event(inner: &mut CpuBaseInner) -> Ktime {
     let soft = if inner.softirq_activated {
         KTIME_MAX
     } else {
         next_event_bases(inner, HRTIMER_ACTIVE_SOFT)
     };
     inner.softirq_expires_next = soft;
-    let next = next_event_bases(inner, HRTIMER_ACTIVE_HARD).min(soft);
-    inner.expires_next = next;
-    base.next_event.store(next, Ordering::Release);
-    next
+    next_event_bases(inner, HRTIMER_ACTIVE_HARD).min(soft)
+}
+
+/// `hrtimer_force_reprogram`: evaluate every clock base again. Returns the
+/// event the clockevent has to fire for.
+fn force_reprogram(base: &HrTimerCpuBase, inner: &mut CpuBaseInner) -> Ktime {
+    let next = update_next_event(inner);
+    base.set_expires_next(inner, next);
+    base.next_event.load(Ordering::Acquire)
 }
 
 /// Link `timer` into `inner`'s clock base. Returns true when it is the new
@@ -684,6 +736,22 @@ unsafe fn enqueue_hrtimer(
     // SAFETY: caller contract.
     let leftmost = unsafe { inner.clock_base[idx].add(timer.node_ptr()) };
     leftmost && sub_offset(timer.expires(), base_offset(idx)) < inner.expires_next
+}
+
+/// `trace_hrtimer_start` of `enqueue_hrtimer`: `timer`, whose expiry is set, is
+/// about to be queued.
+#[inline]
+fn trace_start(timer: &HrTimer, mode: HrtimerMode, was_armed: bool) {
+    if tracepoint::enabled(Tp::HrtimerStart) {
+        tracepoint::hrtimer_start(
+            timer.address(),
+            timer.function as usize,
+            timer.expires(),
+            timer.softexpires(),
+            u32::from(mode.0),
+            was_armed,
+        );
+    }
 }
 
 /// Unlink a queued `timer` (`__remove_hrtimer`).
@@ -742,8 +810,9 @@ fn reprogram_after_enqueue(
     if expires >= inner.expires_next {
         return None;
     }
-    inner.expires_next = expires;
-    base.next_event.store(expires, Ordering::Release);
+    if !base.set_expires_next(inner, expires) {
+        return None;
+    }
     if base.cpu as usize == this_cpu() {
         tick_program_event(expires);
         None
@@ -804,9 +873,10 @@ unsafe fn start_on(
             None => this_cpu_base(),
         };
         let locked = lock_hrtimer_base(timer);
+        let mut was_armed = false;
         let (old, mut g) = match locked {
             Locked::Base(b, mut g) => {
-                remove_hrtimer(b, &mut g, timer);
+                was_armed = remove_hrtimer(b, &mut g, timer);
                 (Some(b), Some(g))
             }
             Locked::Unbound => (None, None),
@@ -818,6 +888,9 @@ unsafe fn start_on(
             tim
         };
         timer.set_expires_range(soft, delta_ns);
+        // enqueue_hrtimer. With a base locked, if the timer had one: the tracer
+        // starts no timer.
+        trace_start(timer, mode, was_armed);
 
         // switch_hrtimer_base: a running callback keeps the timer where it is.
         let keep = old.is_some_and(|b| timer.callback_running() || ptr::eq(b, want));
@@ -879,7 +952,11 @@ pub fn hrtimer_try_to_cancel(timer: &HrTimer) -> i32 {
             // A cancel never makes an event earlier; the programmed one may
             // fire spuriously and re-program (Linux skips reprogram too
             // unless the timer was the local first event).
-            i32::from(remove_hrtimer(b, &mut g, timer))
+            let queued = remove_hrtimer(b, &mut g, timer);
+            if queued {
+                tracepoint::hrtimer_cancel(timer.address());
+            }
+            i32::from(queued)
         }
     })
 }
@@ -932,68 +1009,147 @@ fn run_queues(base: &'static HrTimerCpuBase, mut g: Guard, now: Ktime, mask: u16
 
 /// `__run_hrtimer`: unlink, run the callback unlocked, re-queue on restart.
 fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now: Ktime) -> Guard {
-    timer.running.store(true, Ordering::Release);
+    timer.run_seq.fetch_add(1, Ordering::AcqRel);
     remove_hrtimer(base, &mut g, timer);
-    base.nr_events.fetch_add(1, Ordering::Relaxed);
+    base.callbacks.fetch_add(1, Ordering::Relaxed);
     drop(g);
-    let _ = now;
+    let address = timer.address();
+    if tracepoint::enabled(Tp::HrtimerExpireEntry) {
+        let index = timer.base_index.load(Ordering::Relaxed) as usize;
+        let basenow = add_offset(now, base_offset(index));
+        tracepoint::hrtimer_expire_entry(address, basenow, timer.function as usize);
+    }
     let restart = (timer.function)(timer);
+    tracepoint::hrtimer_expire_exit(address);
     let mut g = base.inner.lock();
     if restart == HrtimerRestart::Restart && timer.state.load(Ordering::Relaxed) == STATE_INACTIVE {
+        trace_start(timer, HrtimerMode::ABS, false);
         // SAFETY: the restarting callback's owner keeps the timer alive.
         unsafe { enqueue_hrtimer(base, &mut g, timer) };
     }
     // Last touch of `timer`: after this a waiting `hrtimer_cancel` may free it.
-    timer.running.store(false, Ordering::Release);
+    timer.run_seq.fetch_add(1, Ordering::AcqRel);
     g
 }
 
-/// Expire hard timers of `base` and flag due soft ones. Returns the next
-/// event (monotonic ns).
+/// Times one expiry pass runs the queues before it gives up on callbacks that
+/// outrun the clock ("We give it 3 attempts to avoid overreacting on some
+/// spurious event").
+const MAX_EXPIRY_RUNS: u32 = 3;
+/// The longest delay after such a pass.
+const MAX_HANG_DELAY_NS: u64 = 100_000_000;
+
+/// What an expiry pass does after it ran the queues for the `runs`th time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExpiryStep {
+    /// The next event is still ahead: program it.
+    Done,
+    /// It is due already: run the queues again.
+    Retry,
+    /// Due again after the last run.
+    Hang,
+}
+
+/// The retry rule of `hrtimer_interrupt`: "if (expires_next < now) { if
+/// (++retries < 3) goto retry; ... hang_detected = true; }".
+pub(crate) const fn expiry_step(expires_next: Ktime, now: Ktime, runs: u32) -> ExpiryStep {
+    if expires_next >= now {
+        ExpiryStep::Done
+    } else if runs < MAX_EXPIRY_RUNS {
+        ExpiryStep::Retry
+    } else {
+        ExpiryStep::Hang
+    }
+}
+
+/// When the clockevent fires after a hang (`hrtimer_rearm`): "Give the system
+/// a chance to do something else than looping on hrtimer interrupts."
+pub(crate) const fn hang_rearm(now: Ktime, max_hang_time: u32) -> Ktime {
+    let delay = if (max_hang_time as u64) < MAX_HANG_DELAY_NS {
+        max_hang_time as u64
+    } else {
+        MAX_HANG_DELAY_NS
+    };
+    now.saturating_add(delay)
+}
+
+/// Raise `HRTIMER_SOFTIRQ` when a soft timer is due.
+fn raise_due_softirq(base: &HrTimerCpuBase, inner: &mut CpuBaseInner, now: Ktime) {
+    if !inner.softirq_activated && now >= inner.softirq_expires_next {
+        inner.softirq_expires_next = KTIME_MAX;
+        inner.softirq_activated = true;
+        base.softirq_raised.store(true, Ordering::Release);
+    }
+}
+
+/// Expire hard timers of `base` and flag due soft ones (the body of
+/// `hrtimer_interrupt`, with `hrtimer_rearm`). Returns the event the
+/// clockevent has to fire for (monotonic ns): the next expiry, or the end of a
+/// delay when the callbacks ran past the next expiry every time.
 fn expire_hard(base: &'static HrTimerCpuBase) -> Ktime {
     let mut g = base.inner.lock();
     g.in_hrtirq = true;
-    let mut retries = 0;
-    let next = loop {
-        let now = crate::monotonic_ns();
-        if !g.softirq_activated && now >= g.softirq_expires_next {
-            g.softirq_expires_next = KTIME_MAX;
-            g.softirq_activated = true;
-            base.softirq_raised.store(true, Ordering::Release);
-        }
+    let entry_time = crate::monotonic_ns();
+    let mut now = entry_time;
+    let mut runs = 0;
+    loop {
+        raise_due_softirq(base, &mut g, now);
         g = run_queues(base, g, now, HRTIMER_ACTIVE_HARD);
-        let next = update_next_event(base, &mut g);
-        // Linux retries a few times when callbacks ran past the next event.
-        if next > crate::monotonic_ns() {
-            break next;
+        runs += 1;
+        now = crate::monotonic_ns();
+        let next = update_next_event(&mut g);
+        g.expires_next = next;
+        match expiry_step(next, now, runs) {
+            ExpiryStep::Done => {
+                g.hang_detected = false;
+                break;
+            }
+            ExpiryStep::Retry => {
+                base.nr_retries.fetch_add(1, Ordering::Relaxed);
+            }
+            ExpiryStep::Hang => {
+                let spent = u32::try_from(now.saturating_sub(entry_time)).unwrap_or(u32::MAX);
+                base.max_hang_time.fetch_max(spent, Ordering::Relaxed);
+                base.nr_hangs.fetch_add(1, Ordering::Relaxed);
+                g.hang_detected = true;
+                break;
+            }
         }
-        if retries >= 3 {
-            base.nr_hangs.fetch_add(1, Ordering::Relaxed);
-            break next;
-        }
-        retries += 1;
-        base.nr_retries.fetch_add(1, Ordering::Relaxed);
+    }
+    let event = if g.hang_detected {
+        hang_rearm(
+            crate::monotonic_ns(),
+            base.max_hang_time.load(Ordering::Relaxed),
+        )
+    } else {
+        g.expires_next
     };
+    base.next_event.store(event, Ordering::Release);
     g.in_hrtirq = false;
-    next
+    event
 }
 
 /// `hrtimer_interrupt`: the local timer interrupt. Expires this CPU's hard
 /// timers, raises the soft expiry if due, and returns the next event in
 /// clockevent cycles (`u64::MAX` when none) for the caller to program.
+///
+/// The interrupt also carries the periodic tick and the scheduler's deadlines.
+/// One that comes before the event this base waits for runs no queue, so the
+/// delay after a hang holds for them too.
 pub fn hrtimer_interrupt() -> u64 {
     // `run_local_timers`: raise the timer softirq when a wheel base is due.
     crate::timer::timer_tick();
     let Some(base) = cpu_base(this_cpu()) else {
         return ns_to_deadline_cycles(crate::timer::next_timer_event_ns_local());
     };
-    let next = if base.next_event.load(Ordering::Acquire) > crate::monotonic_ns()
-        && !base.retrigger.swap(false, Ordering::AcqRel)
-    {
-        base.next_event.load(Ordering::Acquire)
-    } else {
-        expire_hard(base)
-    };
+    base.nr_events.fetch_add(1, Ordering::Relaxed);
+    if base.retrigger.load(Ordering::Relaxed) && base.retrigger.swap(false, Ordering::AcqRel) {
+        force_reprogram(base, &mut base.inner.lock());
+    }
+    let mut next = base.next_event.load(Ordering::Acquire);
+    if next <= crate::monotonic_ns() {
+        next = expire_hard(base);
+    }
     // The clockevent also carries the timer wheel's next expiry.
     ns_to_deadline_cycles(next.min(crate::timer::next_timer_event_ns_local()))
 }
@@ -1016,10 +1172,20 @@ pub fn hrtimer_run_queues() {
     let Some(base) = cpu_base(this_cpu()) else {
         return;
     };
-    if base.next_event.load(Ordering::Acquire) > crate::monotonic_ns() {
+    let now = crate::monotonic_ns();
+    if base.next_event.load(Ordering::Acquire) > now {
         return;
     }
-    let next = expire_hard(base);
+    // One run per tick, as Linux does it without high resolution: what is due
+    // again by now waits for the next tick.
+    let mut g = base.inner.lock();
+    g.in_hrtirq = true;
+    raise_due_softirq(base, &mut g, now);
+    g = run_queues(base, g, now, HRTIMER_ACTIVE_HARD);
+    g.hang_detected = false;
+    let next = force_reprogram(base, &mut g);
+    g.in_hrtirq = false;
+    drop(g);
     tick_program_event(next);
 }
 
@@ -1035,7 +1201,7 @@ pub fn hrtimer_run_softirq() -> u64 {
     let Some(base) = cpu_base(this_cpu()) else {
         return 0;
     };
-    let before = base.nr_events.load(Ordering::Relaxed);
+    let before = base.callbacks.load(Ordering::Relaxed);
     // `TIMER_SOFTIRQ`: the timer wheel expires in the same context.
     let wheel = crate::timer::run_timer_softirq();
     let now = crate::monotonic_ns();
@@ -1052,14 +1218,21 @@ pub fn hrtimer_run_softirq() -> u64 {
                 g.softirq_activated = false;
                 g = run_queues(base, g, now, HRTIMER_ACTIVE_SOFT);
             }
-            drop(g);
-            let next = expire_hard(base);
+            // `hrtimer_update_softirq_timer`: the queue changed, so program
+            // the next event. Hard timers have their turn only when that is
+            // due, so the delay after a hang holds here too.
+            let next = if base.next_event.load(Ordering::Acquire) <= now {
+                drop(g);
+                expire_hard(base)
+            } else {
+                force_reprogram(base, &mut g)
+            };
             tick_program_event(next);
             next
         });
         let _ = next;
     }
-    base.nr_events.load(Ordering::Relaxed) - before + wheel
+    base.callbacks.load(Ordering::Relaxed) - before + wheel
 }
 
 /// Expire every CPU's due hard timers from this CPU (tick broadcast for a
@@ -1095,9 +1268,7 @@ pub fn retrigger_next_event() {
         return;
     }
     let next = narf_lib::sync::without_interrupts(|| {
-        let mut g = base.inner.lock();
-        let next = update_next_event(base, &mut g);
-        drop(g);
+        let next = force_reprogram(base, &mut base.inner.lock());
         let next = next.min(crate::timer::next_timer_event_ns_local());
         tick_program_event(next);
         next
@@ -1208,12 +1379,14 @@ pub struct TimerSnapshot {
 /// Per-CPU base counters `/proc/timer_list` prints after the clock bases.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuBaseStats {
-    /// Programmed next event, monotonic ns (`KTIME_MAX`: none).
+    /// The earliest expiry, monotonic ns (`KTIME_MAX`: none).
     pub expires_next: Ktime,
-    /// `nr_events`: callbacks run.
-    pub nr_events: u64,
-    pub nr_retries: u64,
-    pub nr_hangs: u64,
+    /// Timer interrupts.
+    pub nr_events: u32,
+    pub nr_retries: u16,
+    pub nr_hangs: u16,
+    /// In ns.
+    pub max_hang_time: u32,
     /// Timers queued over all clock bases.
     pub nr_queued: usize,
 }
@@ -1224,14 +1397,27 @@ pub fn clock_base_offset(index: usize) -> i64 {
     base_offset(index)
 }
 
+/// The address of clock base `index` of `cpu`, as `print_base` prints it; 0
+/// when there is none.
+pub fn clock_base_addr(cpu: usize, index: usize) -> usize {
+    let Some(base) = cpu_base(cpu) else {
+        return 0;
+    };
+    let g = base.inner.lock();
+    g.clock_base
+        .get(index)
+        .map_or(0, |head| ptr::from_ref(head) as usize)
+}
+
 /// The counters of `cpu`'s base, if it was prepared.
 pub fn cpu_base_stats(cpu: usize) -> Option<CpuBaseStats> {
     let b = cpu_base(cpu)?;
     Some(CpuBaseStats {
-        expires_next: b.next_event.load(Ordering::Acquire),
+        expires_next: b.inner.lock().expires_next,
         nr_events: b.nr_events.load(Ordering::Relaxed),
         nr_retries: b.nr_retries.load(Ordering::Relaxed),
         nr_hangs: b.nr_hangs.load(Ordering::Relaxed),
+        max_hang_time: b.max_hang_time.load(Ordering::Relaxed),
         nr_queued: b.queued.load(Ordering::Relaxed),
     })
 }
@@ -1348,7 +1534,10 @@ pub fn hrtimers_cpu_dying(dying: usize) -> usize {
                 }
             }
             if found.is_null() {
-                let _ = update_next_event(old, &mut og);
+                // `hrtimers_cpu_starting`: "Clear out any left over state from a
+                // CPU down operation".
+                og.hang_detected = false;
+                force_reprogram(old, &mut og);
                 return None;
             }
             // SAFETY: linked ⇒ live (start contract).
@@ -1358,6 +1547,7 @@ pub fn hrtimers_cpu_dying(dying: usize) -> usize {
             drop(og);
             let mut ng = new.inner.lock();
             timer.cpu.store(new.cpu, Ordering::Release);
+            trace_start(timer, HrtimerMode::ABS, true);
             // SAFETY: still owned by its starter, which keeps it in place.
             let first = unsafe { enqueue_hrtimer(new, &mut ng, timer) };
             let k = if first {
@@ -1605,9 +1795,10 @@ impl Drop for SleepHandle {
     }
 }
 
+/// Whether `cpu` is in the delay after an expiry pass that gave up (test-only).
 #[doc(hidden)]
-pub fn __test_events_on(cpu: usize) -> u64 {
-    cpu_base(cpu).map_or(0, |b| b.nr_events.load(Ordering::Relaxed))
+pub fn __test_hang_detected(cpu: usize) -> bool {
+    cpu_base(cpu).is_some_and(|b| b.inner.lock().hang_detected)
 }
 
 /// Validate every clock base of `cpu` (test-only).

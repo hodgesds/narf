@@ -100,6 +100,7 @@ use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::rtnl::rtnl_lock;
 use crate::rx_core::{RxSkb, VLAN_HLEN, VLAN_VID_MASK};
+use crate::rx_mode::{defer_busy, retry_busy};
 
 /// `enum vlan_flags` (include/uapi/linux/if_vlan.h).
 pub const VLAN_FLAG_REORDER_HDR: u32 = 0x1;
@@ -132,6 +133,7 @@ pub const VLAN_DRIVER_VERSION: &str = "1.8";
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
+const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const ERANGE: i32 = 34;
 const EOPNOTSUPP: i32 = 95;
@@ -157,16 +159,108 @@ struct Vlan {
     /// `real_dev_addr`: the real device's address the last time it was
     /// synced (`vlan_sync_address`).
     real_dev_addr: [u8; 6],
-    /// The receive-mode state last pushed to the real device while up.
-    synced: RxMode,
+    /// What it asks of the real device's receive mode.
+    rx: Arc<VlanRxMode>,
 }
 
-/// The receive mode a VLAN device forwards to its real device.
+/// A receive mode as a VLAN device passes it on: one promiscuity and one
+/// allmulti reference and one reference per address.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
+    /// `(address, unicast)`.
     addrs: Vec<([u8; 6], bool)>,
+}
+
+#[derive(Debug, Default)]
+struct VlanRxState {
+    /// The VLAN device's own receive mode.
+    want: RxMode,
+    /// What the real device was given of it.
+    have: RxMode,
+    /// The device is open: `vlan_dev_set_rx_mode` passes the address lists on,
+    /// `vlan_dev_stop` takes them back.
+    open: bool,
+    /// `vlan_dev_priv->uninit`: nothing is passed on any more.
+    uninit: bool,
+    /// A pass over `have` is on its way.
+    syncing: bool,
+}
+
+/// The references of a VLAN device on its real device's receive mode. It
+/// outlives the entry in [`VLANS`], so that all of them are given back.
+#[derive(Debug)]
+struct VlanRxMode(IrqSafeSpinLock<VlanRxState>);
+
+impl VlanRxMode {
+    fn new() -> Self {
+        Self(IrqSafeSpinLock::new(VlanRxState::default()))
+    }
+
+    /// `vlan_dev_change_rx_flags` and `vlan_dev_set_rx_mode` (`dev_mc_sync`,
+    /// `dev_uc_sync`): move the real device from what it has to what is wanted
+    /// now. Promiscuity and allmulti are passed on whether the VLAN device is
+    /// up or not, the address lists only while it is. It does not wait: with
+    /// -EBUSY it is to be called again.
+    fn sync(&self, real_ifindex: u32) -> Result<(), i32> {
+        let (mut have, want) = {
+            let mut s = self.0.lock();
+            if s.syncing {
+                return Err(EBUSY);
+            }
+            let mut want = s.want.clone();
+            if !s.open {
+                want.addrs.clear();
+            }
+            if s.have == want {
+                return Ok(());
+            }
+            s.syncing = true;
+            (s.have.clone(), want)
+        };
+        let result = push_rx_mode(real_ifindex, &mut have, &want);
+        let mut s = self.0.lock();
+        s.have = have;
+        s.syncing = false;
+        result
+    }
+
+    /// `vlan_dev_uninit`, after `vlan_dev_stop`: the real device gets
+    /// everything back. Nobody is left to do it later, so a real device in the
+    /// middle of another change is waited for.
+    fn uninit(&self, real_ifindex: u32) {
+        {
+            let mut s = self.0.lock();
+            s.uninit = true;
+            s.want = RxMode::default();
+        }
+        let _ = retry_busy(|| self.sync(real_ifindex));
+    }
+}
+
+/// Bring what the real device was given (`have`) to `want`. `have` follows
+/// every step that worked. -EBUSY when an address has to wait for another
+/// change of the real device.
+fn push_rx_mode(real_ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i32> {
+    let Some(real) = iface::lookup_ifindex(real_ifindex) else {
+        // The device is gone, and its receive mode with it.
+        *have = RxMode::default();
+        return Ok(());
+    };
+    let (ns, ifindex) = (real.net_ns_id, real.ifindex);
+    let inc = |on: bool| if on { 1 } else { -1 };
+    if have.allmulti != want.allmulti
+        && iface::dev_rx_mode_ref_now(ns, ifindex, true, inc(want.allmulti)).is_ok()
+    {
+        have.allmulti = want.allmulti;
+    }
+    if have.promisc != want.promisc
+        && iface::dev_rx_mode_ref_now(ns, ifindex, false, inc(want.promisc)).is_ok()
+    {
+        have.promisc = want.promisc;
+    }
+    crate::rx_mode::push_addrs(ns, ifindex, &mut have.addrs, &want.addrs)
 }
 
 static VLANS: IrqSafeSpinLock<Vec<Vlan>> = IrqSafeSpinLock::new(Vec::new());
@@ -316,17 +410,6 @@ fn vlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
     Ok(())
 }
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// `vlan_dev_set_ingress_priority`.
 fn set_ingress_priority(v: &mut Vlan, skb_prio: u32, vlan_prio: u32) {
     v.ingress_priority_map[(vlan_prio & 0x7) as usize] = skb_prio;
@@ -432,7 +515,8 @@ fn uninit_applicants(real_ifindex: u32) {
 /// `unregister_vlan_dev` for `v`, which already left the VLAN list:
 /// MVRP / GVRP leave, `netdev_upper_dev_unlink(real_dev, dev)`, the device
 /// goes (`unregister_netdevice_queue`), the applicants with the real
-/// device's last VLAN device, then the VID (`vlan_vid_del`). `gone_dev` /
+/// device's last VLAN device, then the VID (`vlan_vid_del`). What the device
+/// had on the real one's receive mode goes with it. `gone_dev` /
 /// `gone_real` are the last snapshots of the VLAN device / the real device
 /// when the registry already dropped it (`NETDEV_UNREGISTER`); a real
 /// device that is gone keeps no VID to release.
@@ -458,6 +542,13 @@ fn unregister_vlan_dev(
     }
     if gone_dev.is_none() {
         iface::unregister(&v.name);
+    }
+    if gone_real.is_none() {
+        if let (Some(real), Some(dev)) = (real.as_ref(), dev.as_ref()) {
+            // A device that went without `vlan_dev_stop`.
+            close_rx_mode(v, dev, real);
+        }
+        v.rx.uninit(v.real_ifindex);
     }
     if on_real(v.real_ifindex).is_empty() {
         uninit_applicants(v.real_ifindex);
@@ -510,22 +601,15 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         Some(mtu) if mtu > max_mtu => return Err(EINVAL),
         Some(mtu) => mtu,
     };
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        // `snprintf(ifname, IFNAMSIZ, "%s%%d", ops->kind)`.
-        None => String::from("vlan%d"),
-    };
+    // `snprintf(ifname, IFNAMSIZ, "%s%%d", ops->kind)`.
+    let pattern = req.ifname.unwrap_or("vlan%d");
     let name_user = req.ifname.is_some();
     register_vlan_device_common(
         &real,
+        req.dev_net(),
         proto,
         vid,
-        &pattern,
+        pattern,
         req.address,
         mtu,
         name_user,
@@ -537,10 +621,12 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
 /// `alloc_netdev` + `register_vlan_dev` (+ `vlan_dev_init`) for both
 /// creation paths: rtnetlink's `vlan_newlink` and the ioctl's
 /// `register_vlan_device`. `pattern` is the name or a `%d` pattern,
-/// `address` an `IFLA_ADDRESS` (else the real device's, stolen).
+/// `address` an `IFLA_ADDRESS` (else the real device's, stolen), `dev_net` the
+/// new device's network namespace.
 #[allow(clippy::too_many_arguments)]
 fn register_vlan_device_common(
     real: &NetIfaceSnapshot,
+    dev_net: u64,
     proto: u16,
     vid: u16,
     pattern: &str,
@@ -550,11 +636,6 @@ fn register_vlan_device_common(
     data: &VlanData,
     ifindex: u32,
 ) -> Result<String, i32> {
-    // `register_netdevice` → `dev_get_valid_name`: a name with no `%` that
-    // exists is -EEXIST.
-    if !pattern.contains('%') && iface::lookup(pattern).is_some() {
-        return Err(EEXIST);
-    }
     // NETDEV_REGISTER → `vlan_proc_add_dev` refuses the name "config".
     if pattern == "config" {
         return Err(EINVAL);
@@ -569,7 +650,7 @@ fn register_vlan_device_common(
         ingress_priority_map: [0; 8],
         egress: Vec::new(),
         real_dev_addr: real.mac,
-        synced: RxMode::default(),
+        rx: Arc::new(VlanRxMode::new()),
     };
     apply_changes(&mut v, data)?;
     ensure_notifier();
@@ -595,21 +676,12 @@ fn register_vlan_device_common(
         }
         let _ = iface::vlan_vid_del(&real.name, proto, vid);
     };
-    let name = iface::try_register_with_context(pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
-        .inspect_err(|_| undo())?;
+    let name =
+        iface::try_register_with_context(dev_net, pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
+            .inspect_err(|_| undo())?;
     // `ndo_start_xmit` with the skb's fields (`skb->priority` for the
     // egress map).
     iface::set_send_info(&name, v.id, vlan_dev_hard_start_xmit);
-    // `dev_net_set(new_dev, net)`: the real device's namespace (the
-    // request's, where it was looked up). NARF registers in the initial one,
-    // so the device moves before anything else knows it.
-    if real.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name, real.net_ns_id) {
-            iface::unregister(&name);
-            undo();
-            return Err(e);
-        }
-    }
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
     // `register_netdevice`; a failure unregisters the device
     // (`out_unregister_netdev`) and unwinds as above.
@@ -1224,7 +1296,7 @@ fn open(v: &Vlan) {
         return;
     };
     if dev.mac != real.mac {
-        let _ = iface::dev_hw_addr_add(real.net_ns_id, real.ifindex, dev.mac, true);
+        let _ = retry_busy(|| iface::dev_hw_addr_add(real.net_ns_id, real.ifindex, dev.mac, true));
     }
     set_real_dev_addr(&v.name, real.mac);
     if v.flags & VLAN_FLAG_GVRP != 0 {
@@ -1233,94 +1305,46 @@ fn open(v: &Vlan) {
     if v.flags & VLAN_FLAG_MVRP != 0 {
         mvrp_request_join(v);
     }
-    // `dev_open` → `dev_set_rx_mode` → `vlan_dev_set_rx_mode`: the address
-    // lists only. Promiscuity / allmulti set while down are not passed on
-    // (`vlan_dev_change_rx_flags` acts only while IFF_UP).
-    let mut mode = current_mode(&dev);
-    if let Some(v) = VLANS.lock().iter().find(|x| x.id == v.id) {
-        mode.promisc = v.synced.promisc;
-        mode.allmulti = v.synced.allmulti;
+    // `__dev_open` → `dev_set_rx_mode` → `vlan_dev_set_rx_mode`.
+    v.rx.0.lock().open = true;
+    if iface::netif_rx_mode_sync(dev.ifindex) == Err(EBUSY) {
+        defer_busy(dev.ifindex);
     }
-    sync_mode(&v.name, &real, mode);
     transfer_operstate(&v.name, &real);
 }
 
 /// `vlan_dev_stop`: the address lists come off the real device
 /// (`dev_mc_unsync` / `dev_uc_unsync`), so does an own address, and carrier
-/// goes off unless `BRIDGE_BINDING`.
+/// goes off unless `BRIDGE_BINDING`. Promiscuity and allmulti stay.
 fn stop(v: &Vlan) {
     let Some(real) = iface::lookup_ifindex(v.real_ifindex) else {
         return;
     };
-    // `dev_mc_unsync` / `dev_uc_unsync`; the promiscuity / allmulti
-    // references taken while up stay on the real device, as in Linux.
-    let mut mode = RxMode::default();
-    if let Some(v) = VLANS.lock().iter().find(|x| x.id == v.id) {
-        mode.promisc = v.synced.promisc;
-        mode.allmulti = v.synced.allmulti;
-    }
-    sync_mode(&v.name, &real, mode);
     if let Some(dev) = iface::lookup(&v.name) {
-        if dev.mac != real.mac {
-            let _ = iface::dev_hw_addr_del(real.net_ns_id, real.ifindex, dev.mac, true);
-        }
+        close_rx_mode(v, &dev, &real);
     }
     if v.flags & VLAN_FLAG_BRIDGE_BINDING == 0 {
         iface::set_link_metadata(&v.name, false, None, None);
     }
 }
 
+/// `vlan_dev_stop`'s part on the real device's address lists; nothing when the
+/// device is not open.
+fn close_rx_mode(v: &Vlan, dev: &NetIfaceSnapshot, real: &NetIfaceSnapshot) {
+    if !core::mem::take(&mut v.rx.0.lock().open) {
+        return;
+    }
+    if v.rx.sync(real.ifindex) == Err(EBUSY) {
+        defer_busy(dev.ifindex);
+    }
+    if dev.mac != real.mac {
+        let _ = retry_busy(|| iface::dev_hw_addr_del(real.net_ns_id, real.ifindex, dev.mac, true));
+    }
+}
+
 fn set_real_dev_addr(name: &str, mac: [u8; 6]) {
     if let Some(v) = VLANS.lock().iter_mut().find(|v| v.name == name) {
         v.real_dev_addr = mac;
-    }
-}
-
-/// The receive mode `dev` asks of its real device now.
-fn current_mode(dev: &NetIfaceSnapshot) -> RxMode {
-    RxMode {
-        promisc: dev.promisc,
-        allmulti: dev.allmulti,
-        addrs: iface::dev_hw_addrs(dev.net_ns_id, dev.ifindex)
-            .into_iter()
-            .map(|a| (a.addr, a.unicast))
-            .collect(),
-    }
-}
-
-/// `vlan_dev_change_rx_flags` + `vlan_dev_set_rx_mode` (`dev_uc_sync` /
-/// `dev_mc_sync`): move the real device from the state last pushed to
-/// `want`.
-fn sync_mode(name: &str, real: &NetIfaceSnapshot, want: RxMode) {
-    let had = {
-        let g = VLANS.lock();
-        match g.iter().find(|v| v.name == name) {
-            Some(v) => v.synced.clone(),
-            None => return,
-        }
-    };
-    if had == want {
-        return;
-    }
-    let (ns, ifindex) = (real.net_ns_id, real.ifindex);
-    if had.promisc != want.promisc {
-        let _ = iface::dev_set_promiscuity(ns, ifindex, if want.promisc { 1 } else { -1 });
-    }
-    if had.allmulti != want.allmulti {
-        let _ = iface::dev_set_allmulti(ns, ifindex, if want.allmulti { 1 } else { -1 });
-    }
-    for (addr, unicast) in &want.addrs {
-        if !had.addrs.contains(&(*addr, *unicast)) {
-            let _ = iface::dev_hw_addr_add(ns, ifindex, *addr, *unicast);
-        }
-    }
-    for (addr, unicast) in &had.addrs {
-        if !want.addrs.contains(&(*addr, *unicast)) {
-            let _ = iface::dev_hw_addr_del(ns, ifindex, *addr, *unicast);
-        }
-    }
-    if let Some(v) = VLANS.lock().iter_mut().find(|v| v.name == name) {
-        v.synced = want;
     }
 }
 
@@ -1336,10 +1360,9 @@ impl iface::DeviceControl for VlanControl {
         Some(self)
     }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
-        let Some((real_ifindex, _, _, _)) = vlan_dev_info(&self.name) else {
-            return Err(ENODEV);
-        };
-        let real = iface::lookup_ifindex(real_ifindex).ok_or(ENODEV)?;
+        let v = VLANS.lock().iter().find(|v| v.name == self.name).cloned();
+        let v = v.ok_or(ENODEV)?;
+        let real = iface::lookup_ifindex(v.real_ifindex).ok_or(ENODEV)?;
         let dev = iface::lookup(&self.name).ok_or(ENODEV)?;
         // `vlan_dev_change_mtu`.
         if config.mtu != dev.mtu && config.mtu > real.mtu {
@@ -1351,25 +1374,31 @@ impl iface::DeviceControl for VlanControl {
                 return Err(EADDRNOTAVAIL);
             }
             if dev.link_up {
+                let (ns, ifindex) = (real.net_ns_id, real.ifindex);
                 if config.mac != real.mac {
-                    iface::dev_hw_addr_add(real.net_ns_id, real.ifindex, config.mac, true)?;
+                    retry_busy(|| iface::dev_hw_addr_add(ns, ifindex, config.mac, true))?;
                 }
                 if dev.mac != real.mac {
-                    let _ = iface::dev_hw_addr_del(real.net_ns_id, real.ifindex, dev.mac, true);
+                    let _ = retry_busy(|| iface::dev_hw_addr_del(ns, ifindex, dev.mac, true));
                 }
             }
         }
-        if dev.link_up {
-            let want = RxMode {
+        {
+            let mut s = v.rx.0.lock();
+            if s.uninit {
+                return Ok(());
+            }
+            let addrs = config.addresses.iter().map(|a| (a.addr, a.unicast));
+            s.want = RxMode {
                 promisc: config.promiscuous,
                 allmulti: config.all_multicast,
-                addrs: config
-                    .addresses
-                    .iter()
-                    .map(|a| (a.addr, a.unicast))
-                    .collect(),
+                addrs: addrs.collect(),
             };
-            sync_mode(&self.name, &real, want);
+        }
+        // Linux's two operations return nothing: what a busy real device did
+        // not take is passed on later.
+        if v.rx.sync(v.real_ifindex) == Err(EBUSY) {
+            defer_busy(dev.ifindex);
         }
         Ok(())
     }
@@ -1716,6 +1745,8 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
     });
     register_vlan_device_common(
         real,
+        // `dev_net_set(new_dev, dev_net(real_dev))`.
+        real.net_ns_id,
         ETH_P_8021Q,
         vid,
         &name,

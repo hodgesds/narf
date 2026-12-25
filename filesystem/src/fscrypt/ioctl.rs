@@ -214,6 +214,8 @@ async fn set_policy(
     if !cx.inode_owner_or_capable(uid, gid) {
         return Err(FsError::PermissionDenied);
     }
+    // `mnt_want_write_file`: the mount, then the filesystem.
+    cx.want_write()?;
     if inode.read_only() {
         return Err(FsError::ReadOnly);
     }

@@ -182,8 +182,9 @@ pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
-pub mod tpm_slot_conversation;
 pub mod vendor_hwmon;
+/// The Virtual Machine Generation ID: whether this machine is a copy.
+pub mod vmgenid;
 pub mod watchdog_dt;
 /// Vendor WMI hotkey dispatch — Dell, HP, and Lenovo laptop Fn-key
 /// events delivered through ACPI WMI event GUIDs.
@@ -299,6 +300,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     pvpanic::register_initcalls();
+    vmgenid::register_initcalls();
     // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Device, "intel-pmc-core", || {
@@ -468,6 +470,13 @@ pub fn register_initcalls() {
     #[cfg(all(target_arch = "x86_64", not(feature = "acpi-input-module-only")))]
     narf_init::register(Stage::Subsys, "acpi-input", || {
         narf_drivers_platform_acpi_input::builtin::register();
+        InitResult::Ok
+    });
+    // acpi_update_all_gpes, once the drivers above handle what the GPE
+    // methods notify them of.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "acpi-gpes", || {
+        ec::enable_gpes();
         InitResult::Ok
     });
     // SBS smart battery (ACPI0002): discovery needs the probed

@@ -49,6 +49,7 @@ mod free_list;
 pub(crate) mod fscrypt;
 pub(crate) mod jbd;
 pub(crate) mod map_seq;
+mod migrate;
 pub(crate) mod orphan;
 pub mod sb_state;
 pub(crate) mod uninit;
@@ -407,6 +408,10 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Cleared by a remount read-write, or when a remount read-only
     /// fails and the mount thaws back to read-write.
     frozen: core::sync::atomic::AtomicBool,
+    /// Held while a read dirties an inode with its access time, which takes no
+    /// other lock of the volume, so that a freeze can wait for it
+    /// (`sb_start_write_trylock`). Before the state of the node.
+    access_times: IrqSafeSpinLock<()>,
     /// `errors=` in force (`mount_opts::ErrorsPolicy::code`): seeded from
     /// `s_errors` at mount, overridden by a mount/remount option, and
     /// consulted by `fs_error`. Stored like `read_only` so a remount can
@@ -1098,6 +1103,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             read_only: core::sync::atomic::AtomicBool::new(read_only),
             shut_down: core::sync::atomic::AtomicBool::new(false),
             frozen: core::sync::atomic::AtomicBool::new(false),
+            access_times: IrqSafeSpinLock::new(()),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
@@ -2002,6 +2008,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             inode.mode & 0xF000,
             0x1000 | 0x2000 | 0x4000 | 0x6000 | 0x8000 | 0xA000 | 0xC000
         ) {
+            return Err(FsError::Corrupted);
+        }
+        // "VFS does not allow setting these so must be corruption." Nor does
+        // a volume with the casefold feature mount.
+        if inode.is_symlink() && inode.check_removable().is_err()
+            || inode.flags & super::fileattr::CASEFOLD != 0
+        {
             return Err(FsError::Corrupted);
         }
         // `__ext4_iget` on a fast symlink outside orphan recovery: the
@@ -3624,7 +3637,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 };
                 let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
                 // Until the inode is written and the blocks are free.
-                let change = self.map_move(inode_no);
+                let change = self.map_move(inode_no).await;
                 let mut deferred = free_list::FreeList::default();
                 let freed = self
                     .extent_free_range(inode_no, inode, start32, until, &mut deferred)
@@ -3644,7 +3657,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
-            let change = self.map_move(inode_no);
+            let change = self.map_move(inode_no).await;
             let mut deferred = free_list::FreeList::default();
             let freed = self
                 .blockmap_free_range(inode, at, chunk_end, &mut deferred)
@@ -4082,13 +4095,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///
     /// Damage on the way is recorded in the superblock, so the map must not
     /// change meanwhile: the caller holds `inode_update_lock`, or reads a
-    /// directory, whose map only grows at its end. A page fill uses
+    /// directory, whose map only grows at its end, or moves as a whole to
+    /// another root (`volume/migrate.rs`). A page fill uses
     /// [`Self::map_block_unlocked`].
     pub async fn map_block(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
         match self.map_block_unlocked(inode, logical, false).await {
             Ok(physical) => Ok(physical),
+            // `dir_read` looks again at what was read of the old map.
+            Err(failed) if inode.is_dir() && self.map_has_moved(inode) => Err(failed.error),
             Err(failed) => Err(self.record_map_error(failed).await),
         }
+    }
+
+    /// Whether the live inode has not the map of the copy `inode`.
+    fn map_has_moved(&self, inode: &Inode) -> bool {
+        self.icache_get(inode.ino)
+            .and_then(|node| node.cached_inode())
+            .is_some_and(|live| live.block != inode.block)
     }
 
     /// [`Self::map_block`] for a caller that holds no lock: damage is only
@@ -4425,14 +4448,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         (x as u32).max(1)
     }
 
-    /// Stamp a freshly allocated inode the way `__ext4_new_inode`
-    /// does: `i_generation = s_next_generation++` and `i_crtime` set
+    /// Stamp an inode freshly allocated in the directory `parent` the way
+    /// `__ext4_new_inode` does: the flags that the directory hands down,
+    /// `i_generation = s_next_generation++` and `i_crtime` set
     /// to the creation time (the same `now` the caller stamps
     /// atime/ctime/mtime with;
     /// `i_crtime_extra` is written only where `i_extra_isize` covers
     /// it, by `Inode::encode_into`). Callers hold
     /// `inode_update_lock`, as every creation path does.
-    pub(crate) fn stamp_new_inode(&self, inode: &mut Inode, now: InodeTime) {
+    pub(crate) fn stamp_new_inode(&self, inode: &mut Inode, parent: &Inode, now: InodeTime) {
         use core::sync::atomic::Ordering;
         loop {
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -4443,6 +4467,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // Wrapped through 0, the unassigned value: skip it.
         }
         inode.set_crtime(now);
+        inode.inherit_flags(parent);
     }
 
     /// `ns` as an inode of this volume can store it (`timestamp_truncate`).
