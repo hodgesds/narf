@@ -63,6 +63,35 @@ impl Drop for NoPageWrites<'_> {
     }
 }
 
+/// The writeback of [`FuseHandle::last_use`]. An error stays there for whoever has
+/// the file open.
+///
+/// It is not `write_inode_now`, which has `I_SYNC` until the server has answered:
+/// the flusher and the sync of the superblock's shutdown wait for who has that, and
+/// neither may wait for a server.
+pub(super) async fn write_last(host: &Arc<WbInode>) {
+    let mut failed = Ok(());
+    loop {
+        let sent = writeback::filemap_fdatawrite_range(host, 0, u64::MAX).await;
+        let written = writeback::filemap_fdatawait_range(host, 0, u64::MAX).await;
+        // The pages are dirty still, and nobody else may have a file to send them
+        // through. It has waited for memory (`do_writepages`), and recorded that it
+        // gave up, which is not the end here.
+        let again = sent == Err(FsError::OutOfMemory);
+        if !again || written != sent {
+            failed = failed.and(written);
+        }
+        if !again {
+            break;
+        }
+    }
+    // The times, if they are kept here. The FUSE_RELEASE comes after them.
+    let _ = writeback::write_inode_now(host, false).await;
+    if let Err(error) = failed {
+        host.set_error(error);
+    }
+}
+
 /// The writes that the last use of a file left to a task of the kernel's
 /// ([`FuseHandle::last_use`]).
 #[derive(Default)]
@@ -73,19 +102,20 @@ pub(super) struct LastWrites {
     unmounted: bool,
 }
 
-/// One of them, with the file it goes through.
-pub(super) struct LastWrite(Arc<FuseHandle>);
+/// One of them. It ends with the answer to the FUSE_RELEASE of the file that it
+/// goes through (`FuseHandle::last`): some servers keep what they got no sooner.
+pub(super) struct LastWrite(Arc<FuseConnection>);
 
 impl LastWrite {
-    pub(super) fn new(handle: Arc<FuseHandle>) -> Self {
-        handle.inode.conn.last_writes.lock().going_on += 1;
-        Self(handle)
+    pub(super) fn new(conn: &Arc<FuseConnection>) -> Self {
+        conn.last_writes.lock().going_on += 1;
+        Self(Arc::clone(conn))
     }
 }
 
 impl Drop for LastWrite {
     fn drop(&mut self) {
-        let conn = &self.0.inode.conn;
+        let conn = &self.0;
         let ends = {
             let mut last = conn.last_writes.lock();
             last.going_on -= 1;
@@ -136,32 +166,52 @@ impl FuseInode {
         writers.iter().find_map(|writer| writer.upgrade())
     }
 
-    /// `fuse_flush_writepages`. Where there is no memory for the request the pages
-    /// are dirty again, as `folio_redirty_for_writepage` leaves them.
+    /// `fuse_flush_writepages`. Where there is no memory for one request the pages
+    /// go in smaller ones, down to one page, as Linux takes the memory for them.
+    /// Those that there is none for at all are dirty again and no progress
+    /// (`folio_redirty_for_writepage`), or the flusher would come back to them at
+    /// once.
     fn send_pages(
         &self,
         handle: &Arc<FuseHandle>,
-        folios: Vec<WritebackFolio>,
+        mut folios: Vec<WritebackFolio>,
+        wbc: &mut WritebackControl,
     ) -> Result<(), FsError> {
         let front = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseWriteIn>();
-        let mut message = Vec::new();
-        message
-            .try_reserve_exact(front + folios.len() * PAGE_SIZE)
-            .map_err(|_| FsError::OutOfMemory)?;
-        let write = PagesWrite {
-            handle: Arc::clone(handle),
-            folios,
-            message,
-        };
-        {
-            let mut writes = self.page_writes.lock();
-            if writes.held {
-                writes.queued.push(write);
-                return Ok(());
+        while !folios.is_empty() {
+            let mut message = Vec::new();
+            let mut rest = Vec::new();
+            let mut pages = folios.len();
+            while pages != 0
+                && (message
+                    .try_reserve_exact(front + pages * PAGE_SIZE)
+                    .is_err()
+                    || rest.try_reserve_exact(folios.len() - pages).is_err())
+            {
+                pages /= 2;
             }
-            writes.in_flight += 1;
+            if pages == 0 {
+                for folio in folios {
+                    folio.redirty(wbc);
+                }
+                return Err(FsError::OutOfMemory);
+            }
+            rest.extend(folios.drain(pages..));
+            let write = PagesWrite {
+                handle: Arc::clone(handle),
+                folios: core::mem::replace(&mut folios, rest),
+                message,
+            };
+            {
+                let mut writes = self.page_writes.lock();
+                if writes.held {
+                    writes.queued.push(write);
+                    continue;
+                }
+                writes.in_flight += 1;
+            }
+            self.submit_pages(write);
         }
-        self.submit_pages(write);
         Ok(())
     }
 
@@ -271,9 +321,17 @@ impl InodeWritebackOps for FuseInode {
             if wbc.sync_mode == WbSyncMode::None && self.conn.is_congested() {
                 return Ok(());
             }
-            // The pages of an inode that is not used any more go nowhere, and must
-            // not stay dirty for that.
-            let handle = self.writer().filter(|_| !self.is_bad());
+            // The pages of an inode that is not used any more go nowhere, nor do
+            // those of a dead connection. They must not stay dirty for that, and
+            // take no memory for a request.
+            let connected = self.conn.is_connected();
+            let handle = self.writer().filter(|_| connected && !self.is_bad());
+            let reason = if connected {
+                EIO
+            } else {
+                FsError::NotConnected
+            };
+            let mut given_up = Ok(());
             let most = usize::from(self.conn.max_pages());
             let most = most.min(self.conn.max_write() as usize / PAGE_SIZE).max(1);
             let mut iter = self.mapping().writeback_iter();
@@ -281,9 +339,10 @@ impl InodeWritebackOps for FuseInode {
             let mut folios: Vec<WritebackFolio> = Vec::new();
             while let Some(folio) = iter.next(wbc, &mut error).await {
                 let Some(handle) = &handle else {
-                    // Nobody has the file open to write to the server with.
-                    error = Err(EIO);
-                    folio.end(error);
+                    // Or nobody has the file open to write to the server with. The
+                    // walk goes on: the next fsync(2) gets the error in any case.
+                    given_up = Err(reason);
+                    folio.end(given_up);
                     self.conn.written_wait.wake(crate::POLL_IN);
                     continue;
                 };
@@ -291,16 +350,16 @@ impl InodeWritebackOps for FuseInode {
                     .first()
                     .map(|first| first.page() + folios.len() as u64);
                 if folios.len() == most || next.is_some_and(|next| next != folio.page()) {
-                    let sent = self.send_pages(handle, core::mem::take(&mut folios));
+                    let sent = self.send_pages(handle, core::mem::take(&mut folios), wbc);
                     error = error.and(sent);
                 }
                 folios.push(folio);
             }
             if let Some(handle) = handle.filter(|_| !folios.is_empty()) {
-                let sent = self.send_pages(&handle, folios);
+                let sent = self.send_pages(&handle, folios, wbc);
                 error = error.and(sent);
             }
-            error
+            error.and(given_up)
         })
     }
 
@@ -436,25 +495,31 @@ impl FuseHandle {
             }
             let folio = self.page(page, offset + PAGE).await?;
             // The answer may have ended before the page.
-            if folio.published() && offset < inode.size() {
-                return Ok(pages.mmap_frame(&folio, anchor));
+            let there = folio.published() && offset < inode.size();
+            let frame = || pages.mmap_cached_frame(&folio, anchor);
+            if let Some(phys) = there.then(frame).flatten() {
+                return Ok(phys);
             }
         }
     }
 
     /// `fuse_vma_close`, and what `fuse_release` leaves to it: the last use of
-    /// the file went, and what was stored through a mapping of it is still here.
+    /// the file went, and what was stored through a mapping of it is still here, or
+    /// on its way to the server, from where the end of the connection would take it
+    /// back.
     pub(super) fn last_use(self: Arc<Self>) {
-        let dirty = |host: &&Arc<WbInode>| host.state() & I_DIRTY != 0;
-        let Some(host) = self.inode.host().filter(dirty).cloned() else {
+        let owes =
+            |host: &&Arc<WbInode>| host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback();
+        let Some(host) = self.inode.host().filter(owes).cloned() else {
             return;
         };
-        if self.writable() && self.inode.conn.is_connected() {
-            let last = LastWrite::new(self);
+        let conn = &self.inode.conn;
+        if self.writable() && conn.is_connected() {
+            let old = self.last.lock().replace(LastWrite::new(conn));
+            drop(old);
             narf_scheduler::spawn(async move {
-                // It is recorded for whoever has the file open.
-                let _ = writeback::write_inode_now(&host, true).await;
-                drop(last);
+                write_last(&host).await;
+                drop(self);
             });
         }
     }

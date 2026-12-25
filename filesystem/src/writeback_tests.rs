@@ -1753,6 +1753,14 @@ fn smoke_writeback_mapped_page_outside_the_cache_takes_no_store() -> TestResult 
         if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
             return Err("a page outside the cache can be stored to");
         }
+        // Who faulted does not wait for the work item, which may have come first.
+        page_cache::unmap_left_pages();
+        if !wait_until(2_000_000_000, || UNMAPPED.load(Ordering::Acquire) >= 2) {
+            return Err("a page that a store found outside the cache stayed in the mapping");
+        }
+        if node.mapping.mmap_cached_frame(&folio, ANCHOR).is_some() {
+            return Err("a page outside the cache was mapped again");
+        }
         if node.wb.state() & I_DIRTY != 0 || node.mapping.mark_folio_dirty(&folio) {
             return Err("a page outside the cache made the inode dirty");
         }

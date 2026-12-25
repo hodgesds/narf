@@ -1544,7 +1544,7 @@ kernel_test_in!("filesystem", smoke_fs_fuse_store_outdates_a_read_on_its_way);
 
 /// `fuse_vma_close` and `fuse_conn_destroy`: while the data that the last use of a
 /// file left is on its way to the server, the end of the last superblock does not
-/// end the connection.
+/// end the connection, and the file is released before that.
 fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
     result((|| {
         let conn = Arc::new(FuseConnection::new());
@@ -1556,7 +1556,7 @@ fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
             .and_then(FuseFile::known_handle)
             .ok_or("no open file")?;
         drop(file);
-        let last = writeback::LastWrite::new(handle);
+        *handle.last.lock() = Some(writeback::LastWrite::new(&conn));
         fs.kill_sb();
         drop(fs);
         check(
@@ -1568,7 +1568,14 @@ fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
             poll_once(sync.as_mut()) == Poll::Ready(Err(FsError::NotConnected)),
             "the shutdown waits for the server",
         )?;
-        drop(last);
+        drop(sync);
+        drop(handle);
+        let (header, _) = next_message(&conn).ok_or("the file was not released")?;
+        check(
+            header.opcode == FuseOpcode::Release as u32 && conn.is_connected(),
+            "the connection ended before the server released the file",
+        )?;
+        reply(&conn, header.unique, 0, &[]).map_err(|_| "no answer")?;
         check(
             !conn.is_connected(),
             "the connection outlasted its last superblock",
@@ -1578,6 +1585,117 @@ fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
 kernel_test_in!(
     "filesystem",
     smoke_fs_fuse_connection_outlasts_the_last_data
+);
+
+/// `fuse_vma_close` waits also for pages that somebody else has sent: they are
+/// clean by then, and the end of the last superblock does not take them back.
+fn smoke_fs_fuse_last_use_counts_pages_on_their_way() -> TestResult {
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
+        let fs = FuseFs::new("fuse-sent", Arc::clone(&conn));
+        let node = fuse_node(&conn).ok_or("no inode")?;
+        node.store_page(0, 0, &[1; PAGE_SIZE], true)
+            .map_err(|_| "no page")?;
+        store_mapped(&node, 0, b"new")?;
+        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let mut flusher = Box::pin(crate::writeback::write_inode_now(&host, false));
+        check(
+            poll_once(flusher.as_mut()) == Poll::Ready(Ok(())),
+            "the flusher waited for the server",
+        )?;
+        drop(flusher);
+        check(
+            host.state() & crate::writeback::I_DIRTY == 0 && conn.has_request(),
+            "the page was not sent",
+        )?;
+        drop(file);
+        fs.kill_sb();
+        drop(fs);
+        check(
+            conn.is_connected(),
+            "the connection ended before the server had the page",
+        )?;
+        conn.disconnect();
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_last_use_counts_pages_on_their_way
+);
+
+/// `mapping_set_error`: what the server answers to the writeback of the last use is
+/// for whoever has the file open. An ENOMEM of its own is no reason to write again.
+fn smoke_fs_fuse_last_use_keeps_the_error() -> TestResult {
+    result((|| {
+        for (error, kept) in [(-5, EIO), (-12, FsError::OutOfMemory)] {
+            let conn = Arc::new(FuseConnection::new());
+            let _file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
+            let node = fuse_node(&conn).ok_or("no inode")?;
+            node.store_page(0, 0, &[1; PAGE_SIZE], true)
+                .map_err(|_| "no page")?;
+            store_mapped(&node, 0, b"new")?;
+            let host = Arc::clone(node.host().ok_or("no writeback state")?);
+            let mut last = Box::pin(writeback::write_last(&host));
+            check(
+                poll_once(last.as_mut()).is_pending(),
+                "the writeback did not wait for the server",
+            )?;
+            let (unique, ..) = next_write(&conn).ok_or("no FUSE_WRITE")?;
+            reply(&conn, unique, error, &[]).map_err(|_| "no answer")?;
+            check(
+                poll_once(last.as_mut()).is_ready() && !conn.has_request(),
+                "the page was written again",
+            )?;
+            check(host.check_errors() == Err(kept), "the error is gone")?;
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_last_use_keeps_the_error);
+
+/// `fuse_conn_destroy`: the shutdown of a superblock waits for no server, also while
+/// one takes its time over the last data of a file.
+fn smoke_fs_fuse_shutdown_does_not_wait_for_the_last_data() -> TestResult {
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let _file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
+        let fs = FuseFs::new("fuse-slow", Arc::clone(&conn));
+        let node = fuse_node(&conn).ok_or("no inode")?;
+        node.store_page(0, 0, &[1; PAGE_SIZE], true)
+            .map_err(|_| "no page")?;
+        store_mapped(&node, 0, b"new")?;
+        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let counted = writeback::LastWrite::new(&conn);
+        let mut last = Box::pin(writeback::write_last(&host));
+        check(
+            poll_once(last.as_mut()).is_pending(),
+            "the last data did not wait for the server",
+        )?;
+        fs.kill_sb();
+        let mut sync = Box::pin(conn.request_syncfs());
+        check(
+            poll_once(sync.as_mut()) == Poll::Ready(Err(FsError::NotConnected)),
+            "the shutdown waits for the server",
+        )?;
+        drop(sync);
+        let (unique, _, data) = next_write(&conn).ok_or("no FUSE_WRITE")?;
+        took(&conn, unique, data.len())?;
+        check(
+            poll_once(last.as_mut()).is_ready() && conn.is_connected(),
+            "the last data did not end with the answer",
+        )?;
+        drop(counted);
+        check(
+            !conn.is_connected(),
+            "the connection outlasted its last superblock",
+        )
+    })())
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_shutdown_does_not_wait_for_the_last_data
 );
 
 /// `process_init_reply`: a server that takes FUSE_WRITEBACK_CACHE has no

@@ -386,11 +386,15 @@ pub(crate) fn demand_page(
 /// for one reclaim cycle there, in place of the reclaim inside the allocation in
 /// Linux, and then takes the copy from any node. The trap suspends a guarded
 /// copy first, as for [`demand_page`].
+///
+/// A page of a shared file is stored to in place, unless the file does not have it
+/// any more: then it is out of the mapping afterwards, and the access that is made
+/// again finds the one that took its place.
 pub(crate) fn split_shared_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
 ) -> Result<(), AddressSpaceError> {
-    split_after_wait(
+    let split = split_after_wait(
         |waited| {
             // SAFETY: callers are the architecture's write-fault paths: the
             // direct map, the frame allocator and the share counts are up, and
@@ -402,7 +406,9 @@ pub(crate) fn split_shared_page(
                 let _ = park_until_reclaim(ticket);
             }
         },
-    )
+    );
+    narf_filesystem::page_cache::unmap_left_pages();
+    split
 }
 
 /// `split(false)`, and after one `wait` for the ticket it may give,

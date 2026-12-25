@@ -15,6 +15,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
+use super::open::caller_keeps_suidgid;
 use super::{
     errno_to_fs_error, FuseConnection, FuseHandle, FuseInode, FuseRequestContext, PAGE,
     STATX_CTIME, STATX_MODE, STATX_SIZE,
@@ -219,8 +220,10 @@ impl FuseHandle {
             inode.getattr(Some(self.fh)).await?;
         }
         let mode = inode.attr().mode;
+        // `setattr_should_drop_suidgid`.
         let drops = mode & 0o4000 != 0 || mode & 0o2010 == 0o2010;
-        Ok(!(drops && inode.conn.has(FuseInitFlag::HandleKillprivV2)))
+        let kills = inode.conn.has(FuseInitFlag::HandleKillprivV2);
+        Ok(!(drops && kills && !caller_keeps_suidgid()))
     }
 
     /// `generic_perform_write`.

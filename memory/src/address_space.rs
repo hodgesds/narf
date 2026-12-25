@@ -15797,6 +15797,12 @@ impl AddressSpace {
                     .get(page_idx)
                     .map(|phys| phys.raw())
                     .unwrap_or(0);
+                // Taken out of the mapping since the access: that is no refusal.
+                // It is made again, and faults the page in (`pte_same` in
+                // `wp_page_shared`).
+                if phys == 0 {
+                    return Ok(());
+                }
                 // Refused: `do_page_mkwrite`'s `VM_FAULT_SIGBUS`.
                 return if shared_page_write_notify(PhysAddr::new(phys)) {
                     Ok(())

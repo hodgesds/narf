@@ -8,9 +8,12 @@
 //! Modified 2026-12-25: a file that is closed queues its FUSE_RELEASE, and
 //! waits for the writes in progress end with a fatal signal.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use super::request::BackgroundEnd;
+use super::writeback::LastWrite;
 use super::{
     caller_provider, FuseBacking, FuseConnection, FuseInode, FuseRequestContext, EIO, STATX_MODSIZE,
 };
@@ -77,11 +80,14 @@ pub(super) struct FuseHandle {
     pub(super) truncated: bool,
     pub(super) backing: Option<Arc<FuseBacking>>,
     io: narf_lib::sync::IrqSafeSpinLock<IoMode>,
+    /// The last use left something to be written.
+    pub(super) last: narf_lib::sync::IrqSafeSpinLock<Option<LastWrite>>,
 }
 
 impl Drop for FuseHandle {
     /// `fuse_file_release`, whose request is nobody's.
     fn drop(&mut self) {
+        let last = self.last.lock().take();
         let mode = *self.io.lock();
         self.inode.io_release(mode);
         if self.unknown || !self.inode.conn.is_connected() {
@@ -93,12 +99,13 @@ impl Drop for FuseHandle {
             release_flags: 0,
             lock_owner: 0,
         });
+        let end = last.map(|last| -> BackgroundEnd { Box::new(move |_| drop(last)) });
         self.inode.conn.submit_background(
             FuseRequestContext::default(),
             FuseOpcode::Release,
             self.inode.nodeid,
             &[&body],
-            None,
+            end,
         );
     }
 }
@@ -201,6 +208,7 @@ impl FuseInode {
             truncated,
             backing: None,
             io: narf_lib::sync::IrqSafeSpinLock::new(IoMode::None),
+            last: narf_lib::sync::IrqSafeSpinLock::new(None),
         };
         if answer.is_some() {
             // A server that opens the file in a mode that does not go with those

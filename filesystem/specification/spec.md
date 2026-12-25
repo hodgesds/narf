@@ -3887,8 +3887,9 @@ Dropping an initialized `FuseFs` sends exactly one forced `FUSE_DESTROY`
 request with an empty body, retires registered passthrough backings, and
 does not retain an unobserved reply slot. Failed INIT and already-disconnected
 connections do not send DESTROY. The shutdown of the last superblock ends the
-connection without waiting for the server; only what the last use of a mapped file
-left to be written is brought to it first, or lost with the server.
+connection without waiting for the server; only what the last use of a file left to
+be written, or on its way, is brought to it first, with the release of that file, or
+lost with the server.
 
 Every `/dev/fuse` or direct `FuseFs` connection is represented at
 `/sys/fs/fuse/connections/<id>`. Its `waiting` attribute reports queued plus
@@ -4299,16 +4300,18 @@ reclaimed like any other). A daemon's notification about any other node is
   its page dirty, and the flusher, fsync(2), close(2) and whatever goes around the page
   cache bring such pages to the daemon: `FUSE_WRITE` with `FUSE_WRITE_CACHE`, as many
   successive pages as a request takes and no further than the file goes, in the
-  background and without a caller's ids (`fuse_writepages`). Pages for whose request there
-  is no memory stay dirty. The flusher leaves a
+  background and without a caller's ids (`fuse_writepages`). Where there
+  is no memory for such a request the pages go in smaller ones, and stay dirty if there is
+  none for one page. The flusher leaves a
   congested daemon alone, and sync(2) and syncfs(2) start the writes and do not wait for
   the daemon. An error is for the next fsync(2) or close(2) (`FileOps::flush`, which goes
   on after the first `ENOSYS` to `FUSE_FLUSH` while something is owed). `FUSE_FSYNC` comes
   after the data; its first `ENOSYS` is success from then on. A page that is dirty or on
   its way outlasts an invalidation; a new size waits for those on their way.
   `FileMapping::invalidate_range` and `truncate_range` take pages from user mappings too
-  (`page_cache::install_unmap_hook`). A page outside the cache takes no store through a
-  mapping: the access is made again once the page is unmapped, on the one the file has then.
+  (`page_cache::install_unmap_hook`). A page outside the cache is not put into a mapping
+  (`FileMapping::mmap_cached_frame`) and takes no store through one: the fault unmaps it
+  (`page_cache::unmap_left_pages`), and the access is made again on the one the file has then.
 - With `FUSE_WRITEBACK_CACHE` a write(2) ends in the page cache, but for one that takes
   the set-user-ID bit off with `FUSE_HANDLE_KILLPRIV_V2`; a page that is written in part
   is read first unless it is past the end. The size, `mtime` and `ctime` of a regular file
