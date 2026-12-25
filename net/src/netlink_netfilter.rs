@@ -113,6 +113,7 @@ const IPS_CONFIRMED: u32 = 1 << 3;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EPERM: i32 = 1;
+const ENOMEM: i32 = 12;
 const EEXIST: i32 = 17;
 const EBUSY: i32 = 16;
 const ENFILE: i32 = 23;
@@ -475,7 +476,7 @@ fn build_nft_get(filter: &Filter, kind: u16, flags: u16, seq: u32, request: &[u8
                         continue;
                     }
                     // One message, or as many as the elements need.
-                    let mut left = set.elements.iter().peekable();
+                    let mut left = set.elements.keys().peekable();
                     loop {
                         let mut body = alloc::vec![AF_INET, 0, 0, 0];
                         body[2..4].copy_from_slice(&(generation as u16).to_be_bytes());
@@ -523,6 +524,7 @@ fn mutation_error(error: RulesetError) -> i32 {
         RulesetError::NotFound => ENOENT,
         RulesetError::NotEmpty => EBUSY,
         RulesetError::Full => ENFILE,
+        RulesetError::NoMemory => ENOMEM,
     }
 }
 
@@ -795,6 +797,7 @@ fn new_set(ruleset: &mut Ruleset, table: &str, flags: u16, attrs: &[u8]) -> Resu
         size,
         elements: Default::default(),
         userdata,
+        _memory: Arc::default(),
     };
     ruleset
         .create_set(table, set)
@@ -3039,8 +3042,11 @@ mod tests {
                 key_len: 4,
                 flags: 0,
                 size: 0,
-                elements: (0..ELEMENTS as u128).collect(),
+                elements: (0..ELEMENTS as u128)
+                    .map(|key| (key, Arc::default()))
+                    .collect(),
                 userdata: Vec::new(),
+                _memory: Arc::default(),
             };
             namespace.filter.update(|ruleset| {
                 ruleset.create_table("t").unwrap();

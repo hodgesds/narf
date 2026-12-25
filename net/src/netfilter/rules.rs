@@ -11,7 +11,7 @@
 //! 5-tuple + iface + conntrack-state predicate matrix that covers
 //! the common filter/NAT use cases.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::conntrack::CtState;
 use super::{HookPoint, Tuple, Verdict};
+use crate::obj_memory::ObjMemory;
 
 /// Direction relative to the interface a packet is leaving or
 /// arriving on. Useful for the `iifname` / `oifname` distinction
@@ -159,6 +160,11 @@ pub struct Rule {
     pub counter: Arc<RuleCounter>,
     /// `NFTA_RULE_USERDATA`: kept for user space, which has its comments here.
     pub userdata: Vec<u8>,
+    /// Of the task that had it made (`nf_tables_newrule` allocates with
+    /// GFP_KERNEL_ACCOUNT, as does what makes a chain, a table, a set and an
+    /// element). A changed copy of a ruleset shares it with the original, and
+    /// the last of them that has the object gives it back.
+    pub(crate) _memory: Arc<ObjMemory>,
 }
 
 impl Rule {
@@ -170,7 +176,15 @@ impl Rule {
             handle: 0,
             counter: Arc::default(),
             userdata: Vec::new(),
+            _memory: Arc::default(),
         }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of::<RuleCounter>()
+            + size_of_val(&*self.exprs)
+            + self.userdata.len()
     }
 
     /// Whether the rule reads connection-tracking state, which is then
@@ -227,6 +241,14 @@ pub struct Chain {
     pub rules: Vec<Arc<Rule>>,
     /// `NFTA_CHAIN_USERDATA`.
     pub userdata: Vec<u8>,
+    /// See [`Rule::_memory`].
+    pub(crate) _memory: Arc<ObjMemory>,
+}
+
+impl Chain {
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len() + self.userdata.len()
+    }
 }
 
 /// One nft set: named element collection (`NFT_MSG_NEWSET`).
@@ -243,9 +265,21 @@ pub struct NftSet {
     pub flags: u32,
     /// `NFTA_SET_DESC_SIZE`: the most elements it takes, 0 for any number.
     pub size: u32,
-    pub elements: BTreeSet<u128>,
+    /// Each with its memory, see [`Rule::_memory`].
+    pub(crate) elements: BTreeMap<u128, Arc<ObjMemory>>,
     /// `NFTA_SET_USERDATA`.
     pub userdata: Vec<u8>,
+    /// Without the elements, see [`Rule::_memory`].
+    pub(crate) _memory: Arc<ObjMemory>,
+}
+
+impl NftSet {
+    /// What an element takes.
+    pub(super) const ELEMENT: usize = size_of::<(u128, Arc<ObjMemory>)>() + size_of::<ObjMemory>();
+
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len() + self.userdata.len()
+    }
 }
 
 /// A table — collection of chains and sets, in the spirit of nftables
@@ -257,6 +291,8 @@ pub struct Table {
     pub handle: u64,
     /// `NFTA_TABLE_USERDATA`.
     pub userdata: Vec<u8>,
+    /// Without what is in it, see [`Rule::_memory`].
+    pub(crate) _memory: Arc<ObjMemory>,
     /// `hgenerator`: the last handle given to a chain, rule or set here.
     last_handle: u64,
     /// By handle, which is the order they were made in.
@@ -274,6 +310,7 @@ impl Table {
             name,
             handle,
             userdata: Vec::new(),
+            _memory: Arc::default(),
             last_handle: 0,
             chains: BTreeMap::new(),
             sets: BTreeMap::new(),
@@ -281,6 +318,10 @@ impl Table {
             set_names: BTreeMap::new(),
             uses: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len() + self.userdata.len()
     }
 
     /// `nf_tables_alloc_handle`.

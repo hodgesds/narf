@@ -57,7 +57,8 @@ pub fn create_network_namespace(net_ns_id: u64) {
 
 /// The bytes that [`create_network_namespace`] takes, for its caller to charge
 /// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
-pub const NETWORK_NAMESPACE_MEMORY: usize = iface::NAMESPACE_MEMORY;
+pub const NETWORK_NAMESPACE_MEMORY: usize =
+    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
 
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.

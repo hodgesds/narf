@@ -388,13 +388,17 @@ fn as_member<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// The answer to one rtnetlink request in namespace `net` by the task in the
-/// test cgroup, which administers it: 0 or a negative errno.
+/// A netlink message with an acknowledgement.
 #[cfg(feature = "container")]
-fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
-    // NLM_F_REQUEST and NLM_F_ACK, and for what makes something, whose kinds
-    // are multiples of four, NLM_F_EXCL and NLM_F_CREATE.
-    let flags: u16 = if kind % 4 == 0 { 0x605 } else { 5 };
+fn netlink_message(
+    kind: u16,
+    makes: bool,
+    fixed: &[u8],
+    attrs: &[(u16, &[u8])],
+) -> alloc::vec::Vec<u8> {
+    // NLM_F_REQUEST and NLM_F_ACK, and for what makes something NLM_F_EXCL and
+    // NLM_F_CREATE.
+    let flags: u16 = if makes { 0x605 } else { 5 };
     let mut message = vec![0u8; 16];
     message[4..6].copy_from_slice(&kind.to_ne_bytes());
     message[6..8].copy_from_slice(&flags.to_ne_bytes());
@@ -407,17 +411,31 @@ fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
     }
     let len = message.len() as u32;
     message[..4].copy_from_slice(&len.to_ne_bytes());
-    let options = narf_net::netlink_route::ReplyOptions {
-        net_admin: true,
-        ..Default::default()
-    };
-    let replies = as_member(|| {
-        narf_net::netlink_route::build_replies_with_options_in(net, &message, None, options)
-    });
+    message
+}
+
+/// The errno in the last of `replies`, 0 or negative.
+#[cfg(feature = "container")]
+fn acknowledged(replies: Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, ()>) -> i32 {
     replies
         .ok()
         .and_then(|replies| <[u8; 4]>::try_from(replies.last()?.get(16..20)?).ok())
         .map_or(i32::MIN, i32::from_ne_bytes)
+}
+
+/// The answer to one rtnetlink request in namespace `net` by the task in the
+/// test cgroup, which administers it.
+#[cfg(feature = "container")]
+fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
+    // The kinds of what makes something are multiples of four.
+    let message = netlink_message(kind, kind % 4 == 0, fixed, attrs);
+    let options = narf_net::netlink_route::ReplyOptions {
+        net_admin: true,
+        ..Default::default()
+    };
+    acknowledged(as_member(|| {
+        narf_net::netlink_route::build_replies_with_options_in(net, &message, None, options)
+    }))
 }
 
 /// `make` in namespace `net` is charged, `unmake` gives it back, and `make` is
@@ -546,6 +564,77 @@ fn smoke_network_configuration_is_charged_to_its_makers_cgroup() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_network_configuration_is_charged_to_its_makers_cgroup
+);
+
+#[cfg(feature = "container")]
+fn nftables_objects() -> Result<(), &'static str> {
+    use crate::namespaces::NetNamespace;
+    use narf_net::netfilter::{NetfilterAdminHandle, NetfilterRights};
+    const ENOMEM: i32 = -12;
+    const TABLE: (u16, &[u8]) = (1, b"t\0");
+    // `nfgenmsg`: NFPROTO_IPV4, and in a batch's ends NFNL_SUBSYS_NFTABLES.
+    const FAMILY: [u8; 4] = [2, 0, 0, 0];
+    const SUBSYSTEM: [u8; 4] = [0, 0, 0, 10];
+    let before = current()?;
+    let namespace = NetNamespace::new_with_loopback();
+    let net = namespace.id();
+    let admin = NetfilterAdminHandle::mint(net, NetfilterRights::RULESET);
+    // A batch of one message.
+    let ask = |kind: u16, makes: bool, attrs: &[(u16, &[u8])]| {
+        let mut batch = netlink_message(0x10, false, &SUBSYSTEM, &[]);
+        batch.extend(netlink_message((10 << 8) | kind, makes, &FAMILY, attrs));
+        batch.extend(netlink_message(0x11, false, &SUBSYSTEM, &[]));
+        acknowledged(as_member(|| {
+            narf_net::netlink_netfilter::build_replies_authorized(net, &batch, Some(&admin))
+        }))
+    };
+    let add_table = || ask(0, true, &[TABLE]);
+    charged_while_kept(add_table, || ask(2, false, &[TABLE]), ENOMEM)?;
+    check(add_table() == 0, "no table")?;
+
+    let chain: [(u16, &[u8]); 2] = [TABLE, (3, b"c\0")];
+    let add_chain = || ask(3, true, &chain);
+    charged_while_kept(add_chain, || ask(5, false, &chain), ENOMEM)?;
+    check(add_chain() == 0, "no chain")?;
+
+    // Without expressions; without a handle a delete is for all of the chain.
+    let rule: [(u16, &[u8]); 2] = [TABLE, (2, b"c\0")];
+    let add_rule = || ask(6, true, &rule);
+    charged_while_kept(add_rule, || ask(8, false, &rule), ENOMEM)?;
+    check(add_rule() == 0, "no rule")?;
+
+    let name: (u16, &[u8]) = (2, b"s\0");
+    let set: [(u16, &[u8]); 3] = [TABLE, name, (5, &[0, 0, 0, 4])];
+    let add_set = || ask(9, true, &set);
+    charged_while_kept(add_set, || ask(11, false, &set[..2]), ENOMEM)?;
+    check(add_set() == 0, "no set")?;
+
+    // An element of a key of a value.
+    const ELEMENT: [u8; 16] = [16, 0, 1, 128, 12, 0, 1, 128, 8, 0, 1, 0, 9, 8, 7, 6];
+    let element: [(u16, &[u8]); 3] = [TABLE, name, (3, &ELEMENT)];
+    let add_element = || ask(12, true, &element);
+    charged_while_kept(add_element, || ask(14, false, &element), ENOMEM)?;
+    check(add_element() == 0, "no element")?;
+
+    let held = current()?;
+    drop(namespace);
+    check(
+        held > before && current()? == before,
+        "a ruleset is charged after its namespace ended",
+    )
+}
+
+/// `GFP_KERNEL_ACCOUNT` of nf_tables: a table, chain, rule, set and element is
+/// charged to the cgroup of the task that adds it for as long as it is in the
+/// ruleset, whatever else is changed, and refused with -ENOMEM without memory.
+#[cfg(feature = "container")]
+fn smoke_nftables_objects_are_charged_to_their_makers_cgroup() -> TestResult {
+    in_test_group(nftables_objects)
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_nftables_objects_are_charged_to_their_makers_cgroup
 );
 
 fn socket_objects() -> Result<(), &'static str> {

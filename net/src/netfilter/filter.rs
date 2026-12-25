@@ -37,6 +37,7 @@ use super::{
     NF_IP_PRI_CONNTRACK_DEFRAG, NF_IP_PRI_NAT_DST, NF_IP_PRI_NAT_SRC,
 };
 use crate::nft_expr::{self, Expr, RuleOutcome};
+use crate::obj_memory::ObjMemory;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RulesetError {
@@ -46,6 +47,15 @@ pub enum RulesetError {
     NotEmpty,
     /// The set holds as many elements as it was made for.
     Full,
+    /// The memory cgroup of the task has no room for the object.
+    NoMemory,
+}
+
+/// Memory for an object of `bytes`, charged to the cgroup of the current task.
+fn charged(bytes: usize) -> Result<Arc<ObjMemory>, RulesetError> {
+    ObjMemory::take(bytes, 0)
+        .map(Arc::new)
+        .map_err(|_| RulesetError::NoMemory)
 }
 
 /// Where a new rule goes in its chain (`nf_tables_newrule`).
@@ -244,8 +254,9 @@ impl Ruleset {
         if self.table(name).is_ok() {
             return Err(RulesetError::AlreadyExists);
         }
+        let mut table = Table::new(name.to_string(), self.last_table_handle + 1);
+        table._memory = charged(table.bytes())?;
         self.last_table_handle += 1;
-        let table = Table::new(name.to_string(), self.last_table_handle);
         Arc::make_mut(&mut self.tables).all.push(Arc::new(table));
         self.changed = true;
         Ok(())
@@ -310,10 +321,15 @@ impl Ruleset {
     ) -> Result<(), RulesetError> {
         let table = self.table_mut(table)?;
         match chain {
-            None => table.userdata = userdata,
+            None => {
+                table.userdata = userdata;
+                table._memory = charged(table.bytes())?;
+            }
             Some(chain) => {
                 let chain = table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?;
-                Arc::make_mut(chain).userdata = userdata;
+                let chain = Arc::make_mut(chain);
+                chain.userdata = userdata;
+                chain._memory = charged(chain.bytes())?;
             }
         }
         self.changed = true;
@@ -363,18 +379,18 @@ impl Ruleset {
         let table_handle = table.handle;
         let handle = table.new_handle();
         let name: Arc<str> = Arc::from(name);
-        table.chain_names.insert(name.clone(), handle);
-        table.chains.insert(
+        let mut chain = Chain {
+            name: name.clone(),
             handle,
-            Arc::new(Chain {
-                name,
-                handle,
-                base,
-                policy,
-                rules: Vec::new(),
-                userdata: Vec::new(),
-            }),
-        );
+            base,
+            policy,
+            rules: Vec::new(),
+            userdata: Vec::new(),
+            _memory: Arc::default(),
+        };
+        chain._memory = charged(chain.bytes())?;
+        table.chain_names.insert(name, handle);
+        table.chains.insert(handle, Arc::new(chain));
         if let Some(BaseHook { hook, priority }) = base {
             let chains = &mut Arc::make_mut(&mut self.tables).base[hook as usize];
             // `nf_hook_entries_grow`: in front of others of its priority.
@@ -501,6 +517,7 @@ impl Ruleset {
         rule.exprs = exprs;
         rule.userdata = userdata;
         rule.handle = handle;
+        rule._memory = charged(rule.bytes())?;
         let jumps = rule
             .exprs
             .iter()
@@ -556,6 +573,7 @@ impl Ruleset {
             return Err(RulesetError::AlreadyExists);
         }
         let table = self.table_mut(table)?;
+        set._memory = charged(set.bytes())?;
         let handle = table.new_handle();
         set.handle = handle;
         table.set_names.insert(set.name.clone(), handle);
@@ -618,7 +636,7 @@ impl Ruleset {
         let set = self.set_mut(table, set)?;
         let before = set.elements.len();
         for element in elements {
-            if set.elements.contains(element) {
+            if set.elements.contains_key(element) {
                 if exclusive {
                     return Err(RulesetError::AlreadyExists);
                 }
@@ -627,7 +645,7 @@ impl Ruleset {
             if set.size != 0 && set.elements.len() >= set.size as usize {
                 return Err(RulesetError::Full);
             }
-            set.elements.insert(*element);
+            set.elements.insert(*element, charged(NftSet::ELEMENT)?);
         }
         let added = set.elements.len() != before;
         self.changed |= added;
@@ -646,7 +664,7 @@ impl Ruleset {
         let set = self.set_mut(table, set)?;
         let mut removed = false;
         for element in elements {
-            if set.elements.remove(element) {
+            if set.elements.remove(element).is_some() {
                 removed = true;
             } else if !may_miss {
                 return Err(RulesetError::NotFound);
@@ -1197,7 +1215,7 @@ fn eval_base_chain(
         table
             .sets
             .get(&set)
-            .is_some_and(|set| set.elements.contains(&value))
+            .is_some_and(|set| set.elements.contains_key(&value))
     };
     // The rule to go on with in each chain a jump left.
     let mut stack: [(&Chain, usize); JUMP_STACK] = [(base, 0); JUMP_STACK];
