@@ -728,6 +728,8 @@ pub async fn register(
             alts: Vec::new(),
         }),
     });
+    // The decision is final before anyone can see the device.
+    crate::usb_authorization::confirm(&dev);
     DEVICES.lock().push(dev.clone());
     crate::usb_sysfs::publish_device(xhci, &dev);
     Some(dev)

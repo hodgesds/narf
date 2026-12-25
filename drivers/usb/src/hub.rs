@@ -304,6 +304,9 @@ pub struct PortWalk {
     pub powered: u64,
     /// Ports reporting `C_PORT_OVER_CURRENT`.
     pub over_current: u64,
+    /// Ports reporting `C_PORT_CONNECTION`, and those that are enabled.
+    pub reconnected: u64,
+    pub enabled: u64,
 }
 
 /// Port change bits (status word bits 16..) the walk acknowledges, with
@@ -1094,6 +1097,12 @@ impl UsbHub {
             walk.read |= bit;
             if s & power_bit != 0 {
                 walk.powered |= bit;
+            }
+            if s & (1 << 16) != 0 {
+                walk.reconnected |= bit;
+            }
+            if s & (1 << 1) != 0 {
+                walk.enabled |= bit;
             }
             // port_event: C_PORT_OVER_CURRENT counts an over-current event.
             if s & (1 << 19) != 0 {

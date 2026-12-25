@@ -215,7 +215,7 @@ const USBSTS_CNR: u32 = 1 << 11; // Controller Not Ready
 
 // PORTSC bits (§5.4.8).
 const PORTSC_CCS: u32 = 1 << 0; // Current Connect Status (RO)
-const PORTSC_PED: u32 = 1 << 1; // Port Enabled / Disabled (RW1C)
+pub(crate) const PORTSC_PED: u32 = 1 << 1; // Port Enabled / Disabled (RW1C)
 /// PORTSC.PLS — Port Link State, bits 5..8.
 const PORTSC_PLS_MASK: u32 = 0xF << 5;
 /// PORTSC.PP — Port Power, bit 9.
@@ -223,7 +223,7 @@ const PORTSC_PP: u32 = 1 << 9;
 /// PORTSC change bits at [17..23] are RW1C — preserve the RO/RW
 /// fields below them when writing back.
 const PORTSC_CHG_MASK: u32 = 0x00FE_0000;
-const PORTSC_CSC: u32 = 1 << 17; // Connect Status Change (RW1C)
+pub(crate) const PORTSC_CSC: u32 = 1 << 17; // Connect Status Change (RW1C)
 const PORTSC_PEC: u32 = 1 << 18; // Port Enable Change (RW1C)
 const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 

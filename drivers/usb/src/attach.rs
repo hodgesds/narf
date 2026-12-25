@@ -1107,6 +1107,33 @@ pub(crate) fn take_hub(controller: u8, slot_id: u8) -> Option<HubBinding> {
     Some(hubs.remove(at))
 }
 
+/// Whether the device in `slot` is still there after its port reported a
+/// connect change (`hub_port_connect_change`). A port that is not enabled
+/// has a device that nobody reset yet. On an enabled one the device is asked:
+/// a new one has no address and does not answer.
+pub(crate) async fn device_stayed(xhci_dev: &Xhci, slot: Option<u8>, enabled: bool) -> bool {
+    let Some(slot) = slot.filter(|_| enabled) else {
+        return false;
+    };
+    // Another transfer on endpoint 0 (usbfs) goes first.
+    let patience = narf_time::Deadline::after_ms(2_000);
+    loop {
+        match xhci_dev.get_device_descriptor(slot).await {
+            Ok(now) => {
+                return crate::usbdev::find(xhci_dev.id(), slot).is_none_or(|known| {
+                    crate::usb_authorization::same_descriptor(&known.descriptor, &now)
+                });
+            }
+            Err(xhci::XhciError::NotReady) if !patience.expired() => {
+                narf_time::sleep_ms(5).await;
+            }
+            // Still in use, so the device answers somebody.
+            Err(xhci::XhciError::NotReady) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Drop every binding on `controller` its supervisor owns, without touching the
 /// controller. Called when the controller recovery epoch changes
 /// (`Xhci::recover_controller` has already invalidated every
@@ -1218,14 +1245,14 @@ async fn dispatch_after_address(
 
     // usb_dev_authorized, decided before the device becomes visible so
     // its `authorized` never reads a stale answer.
-    let authorized = crate::usbdev::busnum_for(xhci_dev, root_port).is_none_or(|bus| {
-        crate::usb_authorization::admit(bus, (xhci_dev.id(), root_port, this_route))
+    let admitted = crate::usbdev::busnum_for(xhci_dev, root_port).is_none_or(|bus| {
+        crate::usb_authorization::admit(bus, (xhci_dev.id(), root_port, this_route), &descriptor)
     });
 
     // The device's registry record: bus/device numbers, devpath, every
     // configuration descriptor and the strings (usb_new_device). Class
     // binders below run against the live slot either way.
-    let _ = crate::usbdev::register(
+    let authorized = crate::usbdev::register(
         xhci_dev,
         slot_id,
         descriptor,
@@ -1237,7 +1264,8 @@ async fn dispatch_after_address(
             lanes,
         },
     )
-    .await;
+    .await
+    .map_or(admitted, |dev| crate::usb_authorization::confirm(&dev));
 
     if !authorized {
         // usb_generic_driver_probe: an unauthorized device stays

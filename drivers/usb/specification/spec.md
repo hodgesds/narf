@@ -1577,7 +1577,14 @@ also consult upstream Linux GPL sources.
     interfaces `authorized`; `/sys/bus/usb/drivers_probe` probes a named
     interface. `dispatch_after_address` decides before
     `usbdev::register`; an unauthorized device is registered but returns
-    `Unbound` with no configuration set and no class bound. The
+    `Unbound` with no configuration set and no class bound. A decision
+    ends with its device: when its port is seen empty, when it could not
+    be attached (an approval), and after a controller reset when the
+    device found there has other descriptors or another serial number
+    (`descriptors_changed`) or the port stays empty for 2 s
+    (`HUB_DEBOUNCE_TIMEOUT`). A device whose port reports a connect change
+    is detached unless the port is enabled and the device still answers with
+    its device descriptor (`hub_port_connect_change`). The
     supervisor applies written values in place (`run_pending`):
     `attach::unconfigure_in_place` (usbfs claims dropped, classes and hub
     subtree unbound, endpoints dropped, SET_CONFIGURATION 0; slot and

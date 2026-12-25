@@ -18,8 +18,10 @@
 //!   the device (`usb_set_configuration(udev, -1)`), 1 chooses and sets a
 //!   configuration and binds drivers again. The device keeps its slot,
 //!   address and device number; only its interfaces come and go, with
-//!   their remove / add uevents. A decision holds until the device is
-//!   unplugged.
+//!   their remove / add uevents. A decision belongs to its device: it ends
+//!   when the device is unplugged or could not be attached, and after a
+//!   controller reset it holds only for a device with the same descriptors
+//!   and serial number (hub.c `descriptors_changed`).
 //! - Each interface has `authorized`, initialized from the bus's
 //!   `interface_authorized_default` when its configuration is set. An
 //!   unauthorized interface binds no driver and usbfs cannot claim it
@@ -118,13 +120,45 @@ fn with_bus<R>(busnum: u8, f: impl FnOnce(&mut Bus) -> R) -> R {
 /// A device location: controller, xHCI root port, route string.
 type Loc = (u8, u8, Route);
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct Decision {
     loc: Loc,
     /// `udev->authorized`: changes as soon as it is written.
     authorized: bool,
     /// What the device's configuration and bindings reflect.
     applied: bool,
+    /// The device it was made for, once a controller reset has every device
+    /// enumerated again. Ports read empty and changed for a while after the
+    /// reset, so such a decision waits for the next device there, which
+    /// [`admit`] and [`confirm`] compare with this one.
+    was: Option<Arc<UsbDev>>,
+    /// Since when a root port (false) or a hub's port (true) has been seen
+    /// empty while `was` waits.
+    empty_since: Option<(bool, u64)>,
+}
+
+/// `HUB_DEBOUNCE_TIMEOUT`: a port that reads empty for longer after a
+/// controller reset has lost its device.
+const PORT_EMPTY_NS: u64 = 2_000_000_000;
+
+impl Decision {
+    /// Whether the decision outlives a look at its port, `by_hub` from a
+    /// hub's walk.
+    fn survives(&mut self, connected: bool, by_hub: bool) -> bool {
+        if self.was.is_none() {
+            return connected;
+        }
+        let now = narf_time::monotonic_ns();
+        let expired = self
+            .empty_since
+            .is_some_and(|(hub, at)| hub == by_hub && now.saturating_sub(at) > PORT_EMPTY_NS);
+        if connected {
+            self.empty_since = self.empty_since.filter(|(hub, _)| *hub != by_hub);
+        } else if self.empty_since.is_none_or(|(hub, _)| hub != by_hub) {
+            self.empty_since = Some((by_hub, now));
+        }
+        !expired
+    }
 }
 
 static DEVICES: IrqSafeSpinLock<Vec<Decision>> = IrqSafeSpinLock::new(Vec::new());
@@ -168,28 +202,136 @@ fn set_bus_policy(busnum: u8, policy: u32) {
     }
 }
 
-/// `usb_dev_authorized` for a device about to be configured at `loc` on
-/// bus `busnum`; records the answer [`authorized`] reports. A decision
-/// written for the location before (a device re-enumerated in its place)
-/// still holds.
-pub(crate) fn admit(busnum: u8, loc: Loc) -> bool {
+/// `usb_dev_authorized` for a new device on bus `busnum`.
+fn policy_admits(busnum: u8) -> bool {
+    match bus_policy(busnum) {
+        AUTHORIZE_ALL => true,
+        // LINUX-GAP: no port is known to be hard-wired.
+        AUTHORIZE_INTERNAL => false,
+        _ => false,
+    }
+}
+
+/// Whether two device descriptors are the same device's. `usbdev` sets the
+/// number of configurations (the last byte) of a device that claims none.
+pub(crate) fn same_descriptor(was: &[u8; 18], now: &[u8; 18]) -> bool {
+    was[..17] == now[..17] && (was[17] == now[17] || now[17] == 0)
+}
+
+/// `usb_dev_authorized` for a device with `descriptor` about to be
+/// registered at `loc` on bus `busnum`; records the answer [`authorized`]
+/// reports. A decision written for the location before (a device
+/// re-enumerated in its place) still holds, but not for another device
+/// found there after a controller reset. [`confirm`] looks at the rest of
+/// the descriptors.
+pub(crate) fn admit(busnum: u8, loc: Loc, descriptor: &[u8; 18]) -> bool {
+    let policy = policy_admits(busnum);
     let mut g = DEVICES.lock();
-    let authorized = match g.iter().find(|d| d.loc == loc) {
-        Some(d) => d.authorized,
-        None => match bus_policy(busnum) {
-            AUTHORIZE_ALL => true,
-            // LINUX-GAP: no port is known to be hard-wired.
-            AUTHORIZE_INTERNAL => false,
-            _ => false,
-        },
+    let old = g.iter().position(|d| d.loc == loc).map(|i| g.remove(i));
+    let kept = old.filter(|d| {
+        d.was
+            .as_ref()
+            .is_none_or(|was| same_descriptor(&was.descriptor, descriptor))
+    });
+    let (authorized, was) = match kept {
+        Some(d) => (d.authorized, d.was),
+        None => (policy, None),
     };
-    g.retain(|d| d.loc != loc);
     g.push(Decision {
         loc,
         authorized,
         applied: authorized,
+        was,
+        empty_since: None,
     });
     authorized
+}
+
+/// `descriptors_changed` for `dev`, registered after [`admit`]: whether it
+/// may be configured. A decision from before a controller reset ends here
+/// if the device's configurations, BOS or serial number are others.
+pub(crate) fn confirm(dev: &UsbDev) -> bool {
+    let policy = policy_admits(dev.busnum);
+    let loc = loc_of(dev);
+    let mut g = DEVICES.lock();
+    let Some(d) = g.iter_mut().find(|d| d.loc == loc) else {
+        return policy;
+    };
+    if let Some(was) = d.was.take() {
+        if was.configs != dev.configs || was.bos != dev.bos || was.serial != dev.serial {
+            d.authorized = policy;
+        }
+    }
+    d.applied = d.authorized;
+    d.authorized
+}
+
+/// `controller` was reset and its devices are about to be enumerated
+/// again: each decision goes on only for the device it was made for. Runs
+/// while [`crate::usbdev`] still knows them.
+pub(crate) fn controller_reset(controller: u8) {
+    let devices = crate::usbdev::all();
+    DEVICES.lock().retain_mut(|d| {
+        if d.loc.0 != controller {
+            return true;
+        }
+        if let Some(dev) = devices.iter().find(|dev| loc_of(dev) == d.loc) {
+            d.was = Some(dev.clone());
+        }
+        d.empty_since = None;
+        d.was.is_some()
+    });
+}
+
+/// The device at `loc` could not be attached. What comes there next is a
+/// new device to Linux, so an approval ends; a refusal stays until the
+/// port is seen empty. After a controller reset the device is tried again
+/// (`PORT_INIT_TRIES`), and compared when it answers.
+pub(crate) fn attach_failed(loc: Loc) {
+    DEVICES
+        .lock()
+        .retain(|d| d.loc != loc || !d.authorized || d.was.is_some());
+}
+
+/// `connected` are `controller`'s root ports with a device: the decisions
+/// for every other port end.
+pub(crate) fn root_ports_seen(controller: u8, connected: &[u8]) {
+    DEVICES.lock().retain_mut(|d| {
+        let there = connected.contains(&d.loc.1);
+        d.loc.0 != controller || d.survives(there, false)
+    });
+}
+
+/// A root port without an attached device reported a connect change
+/// (`C_PORT_CONNECTION`): what is there now is a new device.
+pub(crate) fn root_port_changed(controller: u8, root_port: u8) {
+    DEVICES
+        .lock()
+        .retain(|d| d.loc.0 != controller || d.loc.1 != root_port || d.was.is_some());
+}
+
+/// The hub at `(root_port, route)`, `tier` hubs below the root port, was
+/// walked: `connected` are those of its `ports` ports with a device. The
+/// decisions for its empty ports end.
+pub(crate) fn hub_ports_seen(
+    controller: u8,
+    (root_port, route, tier): (u8, Route, u32),
+    ports: u8,
+    connected: &[u8],
+) {
+    let child = |port: u8| crate::xhci::Topology::for_downstream(route, tier, port).route_string;
+    let present: Vec<Route> = connected.iter().map(|&p| child(p)).collect();
+    let empty: Vec<Route> = (1..=ports)
+        .map(child)
+        .filter(|r| !present.contains(r))
+        .collect();
+    DEVICES.lock().retain_mut(|d| {
+        let gone = empty.iter().any(|&port| under(d.loc.2, port));
+        d.loc.0 != controller
+            || d.loc.1 != root_port
+            || (!gone && !present.contains(&d.loc.2))
+            || d.survives(!gone, true)
+    });
 }
 
 /// The device at `loc`'s `authorized` (Linux changes `udev->authorized`
@@ -246,6 +388,8 @@ fn request(loc: Loc, value: bool) {
                     loc,
                     authorized: value,
                     applied: true,
+                    was: None,
+                    empty_since: None,
                 });
                 !value
             }
@@ -631,7 +775,7 @@ pub fn __reset_for_test() {
 
 #[doc(hidden)]
 pub fn __admit_for_test(busnum: u8, loc: (u8, u8, Route)) -> bool {
-    admit(busnum, loc)
+    admit(busnum, loc, &[0; 18])
 }
 
 /// The decisions on `controller` waiting for the supervisor, as
