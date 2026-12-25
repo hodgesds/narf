@@ -350,6 +350,14 @@ also consult upstream Linux GPL sources.
   wait). The sync backend bridges to the async xHCI control path
   with `block_on_spin` (the `btusb` precedent — the halting
   `block_on` would panic inside the supervisor's executor poll).
+  That backend serves the bind, the reset and system sleep. The
+  report pump never waits for the device: a report that needs
+  registers read back goes to the binding's worker (`hid::rmi_work`,
+  Linux `attn_fifo`: 16 reports, 1 s for each read attempt), which
+  uses awaited transfers and holds no spin lock while it waits. The
+  reset and system sleep wait for its read to end (Linux
+  `page_mutex`) before they take the pump away. What is queued when
+  the pad goes to sleep is dropped (`rmi_disable_irq`).
   The pump (`hid::rmi_elan::PumpState::emit_contacts`) issues a
   fresh monotonic tracking id per new contact (Linux
   `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849) and
