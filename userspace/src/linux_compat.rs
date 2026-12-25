@@ -464,6 +464,15 @@ impl FileOps for MemFdFile {
         self.file.inode_flags()
     }
 
+    /// A file of `secretmem` is only mapped, and that keeps no access time.
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        !self.is_secret() && self.file.atime_needs_update(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.file.update_atime();
+    }
+
     /// `shmem_fileattr_set`, which a file of `secretmem` does not have.
     fn fileattr_set<'a>(&'a self, attr: narf_filesystem::FileAttr) -> FsFuture<'a, ()> {
         if self.is_secret() {

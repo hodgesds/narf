@@ -284,15 +284,9 @@ impl USBDevice {
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
                 let setup = Self::setup(bm_request_type, b_request, w_value, w_index, out.len());
-                let token = c.submit(
-                    self.slot_id,
-                    self.generation,
-                    1,
-                    Some(setup),
-                    true,
-                    out.len(),
-                    &[],
-                )?;
+                let token = c
+                    .submit_control(self.slot_id, self.generation, setup, true, out.len(), &[])
+                    .await?;
                 c.wait_token(&token, Some(out), 5000).await
             }
         }
@@ -321,15 +315,16 @@ impl USBDevice {
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
                 let setup = Self::setup(bm_request_type, b_request, w_value, w_index, data.len());
-                let token = c.submit(
-                    self.slot_id,
-                    self.generation,
-                    1,
-                    Some(setup),
-                    false,
-                    data.len(),
-                    data,
-                )?;
+                let token = c
+                    .submit_control(
+                        self.slot_id,
+                        self.generation,
+                        setup,
+                        false,
+                        data.len(),
+                        data,
+                    )
+                    .await?;
                 c.wait_token(&token, None, 5000).await
             }
         }
@@ -389,7 +384,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -401,7 +396,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -468,7 +463,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -480,7 +475,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -552,7 +547,7 @@ impl USBDevice {
                 .await
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
-                let token = c.submit(
+                let token = c.post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -573,7 +568,7 @@ impl USBDevice {
                 .await
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => {
-                let token = c.submit(
+                let token = c.post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -682,7 +677,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(self.slot_id, self.generation, dci, None, true, length, &[])
+                .post(self.slot_id, self.generation, dci, None, true, length, &[])
                 .map(BulkToken::Legacy),
         }
     }
@@ -694,7 +689,7 @@ impl USBDevice {
                 .map(BulkToken::Xhci)
                 .map_err(UsbError::from_xhci),
             Backend::Legacy(c) => c
-                .submit(
+                .post(
                     self.slot_id,
                     self.generation,
                     dci,
@@ -837,6 +832,21 @@ pub fn find_by_port(controller: u8, port: u8) -> Option<USBDevice> {
     let c = crate::legacy::controller_by_id(controller)?;
     let slot_id = c.slot_for_port(port)?;
     let (port, speed) = c.device_info(slot_id)?;
+    Some(USBDevice::new_legacy(c, slot_id, port, speed))
+}
+
+/// The device addressed in `slot` of controller `controller` (unified id
+/// space).
+pub(crate) fn in_slot(
+    controller: u8,
+    slot_id: u8,
+    port: u8,
+    speed: PortSpeed,
+) -> Option<USBDevice> {
+    if let Some(c) = xhci::controller_by_id(controller) {
+        return Some(USBDevice::new(c, slot_id, port, speed));
+    }
+    let c = crate::legacy::controller_by_id(controller)?;
     Some(USBDevice::new_legacy(c, slot_id, port, speed))
 }
 

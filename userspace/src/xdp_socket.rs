@@ -311,6 +311,7 @@ fn try_remap_user_umem(
     let futex_identity = owner
         .as_ref()
         .map(|ops| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref()));
+    let _closing = crate::mapped_file::CloseRetired(as_ref.identity());
     let _quiesced = as_ref.quiesce_swap();
     as_ref
         .with_vma_transaction(|| {

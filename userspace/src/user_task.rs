@@ -707,6 +707,9 @@ pub struct UserTaskCtx {
     /// write the remaining time back (`poll_select_finish`), including a
     /// signal delivery that turns the parked call into -EINTR. Zero = none.
     pub ppoll_timeout_ptr: AtomicU64,
+    /// The `pollfd` array of a parked poll or ppoll, for the signal delivery
+    /// that ends the call as -EINTR: its `revents` go back as 0. Zero = none.
+    pub poll_fds_ptr: AtomicU64,
     /// True while a handler-driven futex wait (`futex_block`) has entries
     /// queued, so a teardown that never lets the handler unqueue them
     /// sweeps them instead (`futex_drop_task_waiters`).
@@ -1063,6 +1066,7 @@ impl UserTaskCtx {
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
+            &self.poll_fds_ptr,
         ] {
             field.store(0, Ordering::Release);
         }
@@ -1235,6 +1239,7 @@ impl UserTaskCtx {
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
+            poll_fds_ptr: AtomicU64::new(0),
             futex_block_active: AtomicBool::new(false),
             dbg_park_checks: AtomicU64::new(0),
             poll_wait_fds: [const { AtomicU64::new(0) }; POLL_WAIT_RECORD_MAX],
@@ -3121,6 +3126,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
@@ -4944,6 +4951,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();

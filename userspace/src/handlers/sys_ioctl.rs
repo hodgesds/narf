@@ -324,6 +324,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn euid(&self) -> Option<u32> {
         Some(read_uidgid(current_task_id()).euid)
     }
+    fn uid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).uid)
+    }
     fn in_egroup(&self, gid: u32) -> bool {
         let task = current_task_id();
         read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
@@ -347,18 +350,21 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-        self.file_opened(number).map(|(file, _)| file)
+        self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
         &self,
         number: i32,
-    ) -> Result<(Arc<dyn narf_filesystem::FileOps>, bool), narf_filesystem::FsError> {
+    ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
         // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
             let flags = t.status_flags(number as u32)?;
             let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0)
-                .then(|| (entry.ops.clone(), crate::fd::opened_for_writing(flags)))
+            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+                file: entry.ops.clone(),
+                writable: crate::fd::opened_for_writing(flags),
+                description: t.description(number as u32).map(|file| file as _),
+            })
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1346,8 +1352,13 @@ fn fuse_backing_open(
     if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
         return Err(EISDIR);
     }
-    let (readable, writable) = (backing.readable(), backing.writable());
-    conn.register_backing(backing.ops, readable, writable)
+    let readable = backing.readable();
+    let opened = narf_filesystem::OpenedFile {
+        writable: backing.writable(),
+        file: backing.ops,
+        description: Some(backing.description),
+    };
+    conn.register_backing(opened, readable)
         .map_err(|error| match error {
             FsError::Unsupported => EPERM,
             FsError::SymlinkLoop => ELOOP,
@@ -2969,6 +2980,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::StreamSuspended) => ctx.set_return(errno_ret(86)),
         Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(28)),
         Err(narf_filesystem::FsError::NoDeviceAddress) => ctx.set_return(errno_ret(6)),
+        // EMLINK, EADDRNOTAVAIL and EOPNOTSUPP: a device ioctl
+        // (`bond_do_ioctl`). EOPNOTSUPP is also VHOST_SET_FEATURES with a bit
+        // that was not offered and VHOST_SET_MEM_TABLE with padding set.
+        Err(narf_filesystem::FsError::TooManyLinks) => ctx.set_return(errno_ret(31)),
+        Err(narf_filesystem::FsError::AddressNotAvailable) => ctx.set_return(errno_ret(99)),
+        Err(narf_filesystem::FsError::OperationNotSupported) => {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+        }
         Err(narf_filesystem::FsError::TransferTimedOut) => ctx.set_return(errno_ret(110)),
         Err(narf_filesystem::FsError::OutOfRange) => ctx.set_return(errno_ret(34)),
         Err(narf_filesystem::FsError::NotATty) => ctx.set_return(errno_ret(ENOTTY)),
@@ -3001,13 +3020,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // arm it would fold into the blanket -EINVAL below.
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
-        }
-        // VHOST_SET_FEATURES with a bit that was not offered, and
-        // VHOST_SET_MEM_TABLE with padding set.
-        Err(narf_filesystem::FsError::OperationNotSupported)
-            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
-        {
-            ctx.set_return(errno_ret(EOPNOTSUPP));
         }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(

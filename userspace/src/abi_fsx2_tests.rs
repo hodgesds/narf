@@ -5445,6 +5445,42 @@ fn smoke_abi_fsx2_umount_open_file_is_busy() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_umount_open_file_is_busy);
 
+/// So is the fd that `open_tree` makes of a place without a copy.
+fn smoke_abi_fsx2_umount_open_tree_is_busy() -> TestResult {
+    with_setup(|| {
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        let root = b"/abi-umount-tree\0";
+        mount_tmpfs_at(root)?;
+        let umount = |flags| call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, flags));
+        let close = |fd: i64| call(Syscall::Close.raw(), a0(fd as u64)) == Some(0);
+        let result = (|| {
+            let Some(dir) = call_open(root.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
+                return Err("opening the mount failed");
+            };
+            let args = a2(dir as u64, c"".as_ptr() as u64, AT_EMPTY_PATH);
+            let tree = call(Syscall::OpenTree.raw(), args);
+            let closed = close(dir);
+            let Some(tree) = tree.filter(|fd| *fd >= 0 && closed) else {
+                return Err("open_tree of an open directory failed");
+            };
+            let held = umount(0);
+            if !close(tree) {
+                return Err("closing the fd failed");
+            }
+            if held != Some(EBUSY) {
+                return Err("umount2 with an open_tree fd on the mount: want -EBUSY");
+            }
+            if umount(0) != Some(0) {
+                return Err("umount2 should succeed once the fd is closed");
+            }
+            Ok(())
+        })();
+        let _ = umount(MNT_DETACH);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx2_umount_open_tree_is_busy);
+
 /// `user_path_at` follows a trailing symlink unless UMOUNT_NOFOLLOW, so
 /// `umount2` through a symlink unmounts what it points at, while the flag
 /// resolves the link itself — which is no mount point, hence -EINVAL.
