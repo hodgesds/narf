@@ -5,7 +5,11 @@
 
 //! Watching files, directories, mounts and filesystems for changes.
 //!
-//! What is watched is an object and never a path ([`object`]).
+//! A mark is on an object and never on a path ([`object`], [`mark`]). It belongs to
+//! a group, which has a queue of events for its reader ([`group`]).
 
+pub(crate) mod bits;
+pub(crate) mod group;
 pub(crate) mod hooks;
+pub(crate) mod mark;
 pub(crate) mod object;
