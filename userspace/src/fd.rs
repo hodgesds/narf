@@ -412,6 +412,11 @@ impl OpenFileDescription {
         self.name.lock().is_some()
     }
 
+    /// [`names::FileName::is_watched_for`] of the name this file has.
+    pub(crate) fn is_watched_for(&self, mask: u32) -> bool {
+        (self.name.lock().as_ref()).is_some_and(|name| name.is_watched_for(mask))
+    }
+
     /// `FMODE_NONOTIFY`: what is done by this file is told to nobody. So it is for
     /// an `O_PATH` file, and for one that a fanotify event handed out.
     #[allow(dead_code)] // for a later part

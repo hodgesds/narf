@@ -39,6 +39,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::ops::Bound;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_filesystem::{
     DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey, MountView, SuperActive,
@@ -46,7 +47,8 @@ use narf_filesystem::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::OpenFileDescription;
-use crate::fsnotify::object::{self, Inode};
+use crate::fsnotify::mark;
+use crate::fsnotify::object::{self, Inode, Object};
 
 /// The directory that a file without a name is, or was, in (`d_parent`).
 #[derive(Clone, Debug)]
@@ -132,7 +134,8 @@ pub(crate) struct FileName {
     /// It is a device, a FIFO or a socket (`d_is_special`).
     pub(crate) special: bool,
     /// The directory it is in (`dentry->d_parent->d_inode`), on the same
-    /// superblock, if that is known; it stays when the name is removed.
+    /// superblock. Known once somebody watches a directory ([`learn_parents`]);
+    /// it stays when the name is removed.
     pub(crate) directory: Option<InodeKey>,
     /// Its name there, where that is not the last component of `path`: the file
     /// is the root of a bind mount.
@@ -150,6 +153,22 @@ impl FileName {
         self.view.as_ref()?.superblock()
     }
 
+    /// Whether a mark on the file, its directory, its mount or its filesystem is
+    /// about one of the events in `mask`. Takes no lock for what has no mark
+    /// ([`mark::maybe_marked`]).
+    pub(crate) fn is_watched_for(&self, mask: u32) -> bool {
+        let superblock = self.object.superblock;
+        let directory = self.directory.map(|key| Inode { superblock, key });
+        let objects = [
+            Some(Object::Inode(self.object)),
+            directory.map(Object::Inode),
+            self.mount_id.map(Object::Mount),
+            Some(Object::Superblock(superblock)),
+        ];
+        let mut objects = objects.iter().flatten();
+        objects.any(|object| mark::mask_of(object) & mask != 0)
+    }
+
     /// `dentry->d_name`: the name in [`Self::directory`].
     pub(crate) fn own_name(&self) -> &str {
         match &self.bound_name {
@@ -165,6 +184,62 @@ fn split(path: &str) -> (&str, &str) {
         Some(("", name)) => ("/", name),
         Some((dir, name)) => (dir, name),
         None => ("/", path),
+    }
+}
+
+/// Set once a directory is watched for what happens to the files in it. Until
+/// then nobody asks which directory an open file is in.
+static PARENTS_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// `fsnotify_set_children_dentry_flags`: from now on every open file knows its
+/// directory. Those that are open already are asked for theirs. May sleep.
+pub(crate) fn learn_parents() {
+    if PARENTS_WANTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for shard in INDEX.iter() {
+        // Dropped outside the shard lock: see `any_on_mounts`.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for file in files {
+            learn_parent(&file);
+        }
+    }
+}
+
+/// Find the directory that `file` is in, unless it is known. A rename of the
+/// file meanwhile says it itself.
+fn learn_parent(file: &OpenFileDescription) {
+    let Some(name) = file.name() else {
+        return;
+    };
+    if name.directory.is_some() {
+        return;
+    }
+    let found = if name.deleted {
+        // It was told when it lost its name.
+        None
+    } else if name.mount_root {
+        let fs = name.view.as_ref().and_then(MountView::filesystem);
+        fs.and_then(|fs| bound_from(&*fs))
+            .map(|(dir, name)| (dir, Some(Arc::from(name))))
+    } else {
+        let (dir, _) = split(&name.path);
+        let dir = name.view.as_ref().and_then(|view| directory_on(view, dir));
+        dir.map(|dir| (object::directory_key(&*dir), None))
+    };
+    let Some((directory, bound_name)) = found else {
+        return;
+    };
+    let mut now = file.name.lock();
+    if let Some(now) = now.as_mut().filter(|now| now.directory.is_none()) {
+        now.directory = Some(directory);
+        now.bound_name = bound_name;
     }
 }
 
@@ -367,6 +442,9 @@ pub(crate) fn bind(
         unlist(&previous, Arc::as_ptr(file));
     }
     insert(path, Arc::downgrade(file));
+    if PARENTS_WANTED.load(Ordering::SeqCst) {
+        learn_parent(file);
+    }
 }
 
 /// `file`, which was just bound to its name, is an open of the inode `object`: what

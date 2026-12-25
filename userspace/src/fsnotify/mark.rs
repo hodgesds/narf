@@ -334,6 +334,10 @@ pub(crate) fn recalculate(object: &Object) {
 /// caller has made sure that it has no other mark on the object, and holds
 /// [`Group::changing`].
 pub(crate) fn attach(mark: &Arc<Mark>) {
+    super::hooks::listen();
+    if mark.mask() & bits::EVENT_ON_CHILD != 0 {
+        crate::fd::names::learn_parents();
+    }
     let previous = mark
         .group
         .marks
