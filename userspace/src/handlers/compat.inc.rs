@@ -2800,6 +2800,19 @@ pub(crate) struct InheritedAcls {
     pub default: Option<alloc::vec::Vec<u8>>,
 }
 
+impl InheritedAcls {
+    /// The mode to make the inode with: [`Self::mode`], or with an access ACL
+    /// still to be stored only the owner's half of it. The other half says what
+    /// the ACL's mask and others may, and not whom the ACL keeps out.
+    pub(crate) fn born_mode(&self) -> u16 {
+        if self.access.is_some() {
+            self.mode & 0o7700
+        } else {
+            self.mode
+        }
+    }
+}
+
 /// `fs/inode.c::inode_init_owner` — who a new inode belongs to, and
 /// whether a new directory is born setgid:
 ///
@@ -2913,8 +2926,10 @@ pub(crate) fn inherit_acls_from_parent(
 }
 
 /// The part of `ext4_init_acl` / `simple_acl_create` that stores the access ACL
-/// a new inode is born with. An inode that cannot be given it must not stay: its
-/// group bits are the ACL's mask, which is more than its group is to have.
+/// a new inode is born with, which completes the mode
+/// ([`InheritedAcls::born_mode`]). A file that cannot be given it must not stay.
+/// On a filesystem that has a default ACL but takes none for this kind of node,
+/// the node is its owner's alone.
 fn init_access_acl(
     node: &dyn narf_filesystem::FileOps,
     inherited: &InheritedAcls,
@@ -2923,8 +2938,40 @@ fn init_access_acl(
         return Ok(());
     };
     let name = narf_filesystem::AclType::Access.xattr_name();
-    poll_blocking(node.set_xattr(name, blob, 0))
-        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+    match poll_blocking(node.set_xattr(name, blob, 0)) {
+        Some(Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+        // Setting an ACL takes the set-group-ID bit from one who is not in the
+        // group (`posix_acl_update_mode`), being born with one does not.
+        Some(Ok(())) if node.stat().mode.perms != inherited.mode => {
+            poll_blocking(node.set_perms(inherited.mode))
+                .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+        }
+        stored => stored.unwrap_or(Err(narf_filesystem::FsError::Interrupted)),
+    }
+}
+
+/// [`init_access_acl`] for a directory, which also keeps the default ACL of its
+/// parent.
+pub(crate) fn init_dir_acls(
+    dir: &dyn narf_filesystem::DirOps,
+    inherited: &InheritedAcls,
+) -> Result<(), narf_filesystem::FsError> {
+    let set = |kind: narf_filesystem::AclType, blob: &[u8]| {
+        poll_blocking(dir.set_xattr(kind.xattr_name(), blob, 0))
+            .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+    };
+    if let Some(blob) = inherited.default.as_ref() {
+        set(narf_filesystem::AclType::Default, blob)?;
+    }
+    if let Some(blob) = inherited.access.as_ref() {
+        set(narf_filesystem::AclType::Access, blob)?;
+        // As for a file: the set-group-ID bit is inherited, whoever asks.
+        if dir.dir_mode() != inherited.mode {
+            return poll_blocking(dir.set_dir_mode_async(inherited.mode))
+                .unwrap_or(Err(narf_filesystem::FsError::Interrupted));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_dir_absolute(

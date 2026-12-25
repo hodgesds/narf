@@ -46,7 +46,7 @@ use narf_filesystem::writeback::{
 };
 use narf_filesystem::{
     DirEntry as VfsDirEntry, DirOps, FileFolio, FileMapping, FileOps, FileType, FsError, FsFuture,
-    FsIoctlReply, Mode, ReaddirEntry, Stat, WritebackFolio, DIR_POS_FIRST, PAGE_SIZE,
+    FsIoctlReply, Mode, NewDirAttrs, ReaddirEntry, Stat, WritebackFolio, DIR_POS_FIRST, PAGE_SIZE,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -2621,14 +2621,55 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         self.create_leaf(name, Inode::new_socket(perms), uid, gid)
     }
 
+    fn mknod<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    /// `ext4_mknod`. LINUX-GAP: FIFOs and sockets, no device nodes: opening one
+    /// here would lead to no device.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        _rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        let inode = match file_type {
+            FileType::Fifo => Inode::new_fifo(perms),
+            FileType::Socket => Inode::new_socket(perms),
+            _ => return Box::pin(async { Err(FsError::Unsupported) }),
+        };
+        self.create_leaf(name, inode, uid, gid)
+    }
+
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        let attrs = NewDirAttrs {
+            perms: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        self.mkdir_with_attrs(name, attrs)
+    }
+
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, true).await?;
             let node = self
                 .volume
-                .dir_create_directory_crypt(parent_ino, &disk, 0o755, ctx.as_deref())
+                .dir_create_directory_crypt(parent_ino, &disk, attrs, ctx.as_deref())
                 .await?;
             Ok(node as Arc<dyn DirOps>)
         })

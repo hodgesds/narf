@@ -2659,20 +2659,7 @@ fn open_impl_reserved(
                         return;
                     }
                 }
-                let served = dir.create_served(
-                    narf_filesystem::ServedCreate::Tmpfile {
-                        flags: served_open_flags(flags),
-                    },
-                    (create_mode & 0o7777) as u16,
-                );
-                let made = match served {
-                    // The server gives it its owner and its mode.
-                    Some(served) => poll_blocking(served)
-                        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
-                        .map_err(tmpfile_errno),
-                    None => make_tmpfile(&*dir, (create_mode & 0o7777) as u16),
-                };
-                let node = match made {
+                let node = match make_tmpfile(&*dir, flags, (create_mode & 0o7777) as u16) {
                     Ok(node) => node,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));
@@ -2980,32 +2967,12 @@ fn open_impl_reserved(
     let ops = match ops {
         Some(o) => o,
         None if (flags & O_CREAT) != 0 && mnt_len == 0 => {
-            // `may_o_create`: `security_path_mknod` comes before the
-            // permission check and before there is a file. The rights to the
-            // file itself are checked when it is opened, below.
-            let landlock_create = |parent: &dyn narf_filesystem::DirOps| {
-                let kind = narf_filesystem::FileType::File;
-                crate::landlock::path_make(task, path, parent, kind)
-            };
             // `lookup_open`: without write access to the mount
             // (`mnt_want_write` in `open_last_lookups`) a name that is not
             // there cannot be made, and that comes before `may_o_create`.
             let read_only = mnt_want_write(path).is_err();
-            // `open(O_CREAT)` -> `vfs_create` -> `shmem_create` ->
-            // `simple_acl_create`. A parent with a default ACL replaces the
-            // umask with it, so the mode cannot be computed until the
-            // parent is known — see `inherit_acls_from_parent`.
-            //
-            // The mode mask is `S_IALLUGO` (07777), not 0777:
-            // `vfs_create` passes the caller's set-user-ID and set-group-ID
-            // bits through. That is safe because the new file is owned by
-            // the CREATOR, so setuid-to-yourself confers nothing, and the
-            // dangerous half — a group-executable set-group-ID file in a
-            // setgid directory whose group the creator is not in — is what
-            // `mode_strip_sgid` removes. Masking the bits off instead
-            // meant `open(path, O_CREAT, 02755)` silently produced a
-            // non-setgid file and `mode_strip_sgid` had nothing to guard.
-            let mut inherited_access: Option<alloc::vec::Vec<u8>> = None;
+            // Checked against the parent this path has ALREADY resolved — a
+            // second walk here would put a whole path lookup on every O_CREAT.
             // Async parent resolution so O_CREAT works in subdirectories of
             // a disk-backed (ext2) rootfs, not just sync-resolvable mounts.
             let create_result = fast_create
@@ -3014,77 +2981,17 @@ fn open_impl_reserved(
                     FastCreateResolution::Missing { parent, leaf, .. } => Some((parent, leaf)),
                     FastCreateResolution::Existing { .. } => None,
                 })
+                .or_else(|| resolve_parent_dir_async(path))
                 .map(|(parent, leaf)| {
-                    // `path_openat` -> `open_last_lookups` -> `may_create`:
-                    // write+exec on the directory the new name lands in.
-                    // Without it any task could plant a file in any
-                    // directory. Checked against the parent this path has
-                    // ALREADY resolved — a second walk here would put a
-                    // whole path lookup on every O_CREAT.
-                    // `PermissionDenied` is the refusal the create-result
-                    // match below already maps to EACCES, which is the
-                    // errno `may_create` produces.
                     if read_only {
                         return Some(Err(narf_filesystem::FsError::ReadOnly));
                     }
-                    if landlock_create(&*parent).is_err() {
-                        return Some(Err(narf_filesystem::FsError::PermissionDenied));
-                    }
-                    if let Err(error) = may_open_create(&*parent, task) {
-                        return Some(Err(error));
-                    }
-                    let inherited =
-                        inherit_acls_from_parent(&*parent, (create_mode & 0o7777) as u16, false);
-                    inherited_access = inherited.access.clone();
-                    // `IS_DIRSYNC(dir)`: the new name commits before the
-                    // open returns.
-                    let made = create_opened(&*parent, &leaf, flags, create_mode, &inherited);
-                    match poll_blocking(made) {
-                        Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
-                        other => other,
-                    }
-                })
-                .or_else(|| {
-                    resolve_parent_dir_async(path).map(|(parent, leaf)| {
-                        if read_only {
-                            return Some(Err(narf_filesystem::FsError::ReadOnly));
-                        }
-                        if landlock_create(&*parent).is_err() {
-                            return Some(Err(narf_filesystem::FsError::PermissionDenied));
-                        }
-                        if let Err(error) = may_open_create(&*parent, task) {
-                            return Some(Err(error));
-                        }
-                        let inherited = inherit_acls_from_parent(
-                            &*parent,
-                            (create_mode & 0o7777) as u16,
-                            false,
-                        );
-                        inherited_access = inherited.access.clone();
-                        // `IS_DIRSYNC(dir)`: the new name commits before the
-                        // open returns.
-                        let made = create_opened(&*parent, &leaf, flags, create_mode, &inherited);
-                        match poll_blocking(made) {
-                            Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
-                            other => other,
-                        }
-                    })
+                    let mode = (create_mode & 0o7777) as u16;
+                    create_file_in(path, &*parent, &leaf, flags, mode, task)
                 });
             match create_result {
                 Some(Some(Ok(o))) => {
-                    {
-                        created = true;
-                    }
-                    // An inherited access ACL goes on before the fd is
-                    // published: a file briefly visible without the ACL it
-                    // should have been born with is a permission hole.
-                    if let Some(blob) = inherited_access.as_ref() {
-                        let _ = poll_blocking(o.set_xattr(
-                            narf_filesystem::AclType::Access.xattr_name(),
-                            blob,
-                            0,
-                        ));
-                    }
+                    created = true;
                     o
                 }
                 Some(Some(Err(narf_filesystem::FsError::NoSpace))) => {
@@ -3665,36 +3572,10 @@ fn open_impl_reserved(
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
 
-/// `lookup_open`: make the file `leaf` that an open with these flags did not
-/// find. A server makes and opens it in one, and gets the mode with the umask
-/// beside it (`fuse_create_open`); it is `inherited` from the caller and the
-/// parent elsewhere.
-fn create_opened<'a>(
-    parent: &'a dyn narf_filesystem::DirOps,
-    leaf: &'a str,
-    flags: u64,
-    mode: u32,
-    inherited: &InheritedAcls,
-) -> narf_filesystem::FsFuture<'a, Arc<dyn narf_filesystem::FileOps>> {
-    const O_EXCL: u32 = 0o200;
-    const O_TRUNC: u32 = 0o1000;
-    let mut flags = served_open_flags(flags);
-    if flags & O_EXCL != 0 {
-        flags &= !O_TRUNC;
-    }
-    let what = narf_filesystem::ServedCreate::Open { name: leaf, flags };
-    parent
-        .create_served(what, served_mode(mode, inherited))
-        .unwrap_or_else(|| {
-            parent.create_with_attrs(leaf, inherited.mode, inherited.uid, inherited.gid)
-        })
-}
-
 /// The mode of something new for a server: `S_IALLUGO` of what the caller asked
 /// for, less the set-group-ID bit if `inherited` has lost it
 /// (`mode_strip_sgid`).
-fn served_mode(mode: u32, inherited: &InheritedAcls) -> u16 {
-    let mode = (mode & 0o7777) as u16;
+fn served_mode(mode: u16, inherited: &InheritedAcls) -> u16 {
     if inherited.mode & 0o2000 == 0 {
         mode & !0o2000
     } else {
@@ -3710,6 +3591,19 @@ fn served_open_flags(flags: u64) -> u32 {
     #[cfg(not(target_arch = "aarch64"))]
     const O_LARGEFILE: u32 = 0o100000;
     (flags as u32 & !crate::fd::O_CLOEXEC) | O_LARGEFILE
+}
+
+/// [`served_open_flags`] for a file that the open makes (`fuse_create_open`: "if
+/// ((flags & O_EXCL)) flags &= ~O_TRUNC").
+fn served_create_flags(flags: u64) -> u32 {
+    const O_EXCL: u32 = 0o200;
+    const O_TRUNC: u32 = 0o1000;
+    let flags = served_open_flags(flags);
+    if flags & O_EXCL != 0 {
+        flags & !O_TRUNC
+    } else {
+        flags
+    }
 }
 
 /// `do_dentry_open`'s `->open` where that is more than taking a reference: a
@@ -4842,31 +4736,100 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
 }
 
+/// `lookup_open`'s creating half: `may_o_create`, `vfs_create`, on a parent
+/// that may be written to as far as its mount goes. `None` if the task was
+/// killed meanwhile.
+///
+/// The mode mask is `S_IALLUGO` (07777), not 0777: `vfs_create` passes the
+/// caller's set-user-ID and set-group-ID bits through. That is safe because the
+/// new file is owned by the CREATOR, so setuid-to-yourself confers nothing, and
+/// the dangerous half — a group-executable set-group-ID file in a setgid
+/// directory whose group the creator is not in — is what `mode_strip_sgid`
+/// removes. Masking the bits off instead meant `open(path, O_CREAT, 02755)`
+/// silently produced a non-setgid file and `mode_strip_sgid` had nothing to
+/// guard.
+///
+/// A server makes the file and opens it with `flags`, those of the open, in one,
+/// and gets `mode` with the umask beside it (`fuse_create_open`).
+#[inline(never)]
+fn create_file_in(
+    path: &str,
+    parent: &dyn narf_filesystem::DirOps,
+    leaf: &str,
+    flags: u64,
+    mode: u16,
+    task: u64,
+) -> Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>> {
+    // `security_path_mknod` comes before the permission check and before there
+    // is a file. The rights to the file itself are checked when it is opened.
+    let kind = narf_filesystem::FileType::File;
+    if crate::landlock::path_make(task, path, parent, kind).is_err() {
+        return Some(Err(narf_filesystem::FsError::PermissionDenied));
+    }
+    // Write and search permission on the directory the new name lands in.
+    if let Err(error) = may_open_create(parent, task) {
+        return Some(Err(error));
+    }
+    let inherited = inherit_acls_from_parent(parent, mode, false);
+    let served = parent.create_served(
+        narf_filesystem::ServedCreate::Open {
+            name: leaf,
+            flags: served_create_flags(flags),
+        },
+        served_mode(mode, &inherited),
+    );
+    let is_served = served.is_some();
+    let made = served.unwrap_or_else(|| {
+        parent.create_with_attrs(leaf, inherited.born_mode(), inherited.uid, inherited.gid)
+    });
+    let file = match poll_blocking(made)? {
+        Ok(file) => file,
+        Err(error) => return Some(Err(error)),
+    };
+    // A server has given it its owner and its mode.
+    if !is_served {
+        if let Err(error) = init_access_acl(&*file, &inherited) {
+            let _ = poll_blocking(parent.unlink(leaf));
+            return Some(Err(error));
+        }
+    }
+    // `IS_DIRSYNC(dir)`: the new name commits before the open returns.
+    Some(dirsync_parent(path, parent).map(|()| file))
+}
+
 /// `vfs_tmpfile`: `vfs_prepare_mode`, then `inode_init_owner` and
 /// `posix_acl_create`, as for a file with a name. The inode is born with the
 /// caller's mode and ids or not at all: Qt's QSaveFile/QTemporaryFile (KConfig's
 /// atomic config writer) `linkat()`s it into place and has to be able to read it
-/// there. `Err` is a positive errno.
+/// there. `flags` are those of the open: a server opens the file as it makes it
+/// (`fuse_tmpfile`). `Err` is a positive errno.
 #[inline(never)]
 fn make_tmpfile(
     dir: &dyn narf_filesystem::DirOps,
+    flags: u64,
     mode: u16,
 ) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
     let inherited = inherit_acls_from_parent(dir, mode, false);
-    poll_blocking(dir.tmpfile(u32::from(inherited.mode), inherited.uid, inherited.gid))
-        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
-        .and_then(|node| init_access_acl(&*node, &inherited).map(|()| node))
-        .map_err(tmpfile_errno)
-}
-
-/// The errno of a tmpfile that was not made.
-fn tmpfile_errno(error: narf_filesystem::FsError) -> i64 {
-    match error {
-        // The filesystem has no such operation after all, as a server that
-        // answers `ENOSYS` to FUSE_TMPFILE.
-        narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
-        error => copy_fs_errno(error),
-    }
+    let what = narf_filesystem::ServedCreate::Tmpfile {
+        flags: served_open_flags(flags),
+    };
+    let made = match dir.create_served(what, served_mode(mode, &inherited)) {
+        // The server gives it its owner and its mode.
+        Some(served) => poll_blocking(served),
+        None => poll_blocking(dir.tmpfile(
+            u32::from(inherited.born_mode()),
+            inherited.uid,
+            inherited.gid,
+        ))
+        .map(|made| made.and_then(|node| init_access_acl(&*node, &inherited).map(|()| node))),
+    };
+    made.unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+        .map_err(|error| match error {
+            // The filesystem has no such operation after all, as a server that
+            // answers `ENOSYS` to FUSE_TMPFILE.
+            narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
+            error => copy_fs_errno(error),
+        })
 }
 
 /// `fs/namei.c::may_mknod` — the node-type screen `do_mknodat` runs before
@@ -4912,8 +4875,10 @@ fn made_or_refused(
         Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
             Err(EEXIST)
         }
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(None),
+        Some(Err(narf_filesystem::FsError::Unsupported)) => Ok(None),
         Some(Err(error)) => Err(copy_fs_errno(error)),
+        // The task was killed.
+        None => Err(EINTR),
     }
 }
 
@@ -4930,6 +4895,7 @@ fn mknod_create(
     const S_IFCHR: u64 = 0o020000;
     const S_IFBLK: u64 = 0o060000;
     const S_IFIFO: u64 = 0o010000;
+    const S_IFSOCK: u64 = 0o140000;
     let leaf = alloc::string::String::from(leaf);
     // Already exists → -EEXIST, whatever is there (Linux mknod semantics).
     if let Some(Ok(_)) = poll_blocking(parent.lookup_async(&leaf)) {
@@ -4938,82 +4904,82 @@ fn mknod_create(
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
     // `inode_init_owner` and `posix_acl_create`, for every type: a setgid
-    // parent hands down its group.
+    // parent hands down its group. The node is born with both: systemd's
+    // `fifo_address_create()` rejects `/run/initctl` unless the FIFO is owned
+    // by the caller (`st_uid == getuid()`) AND has the exact `socket_mode`
+    // (`st_mode & 0777 == 0600`) it created it with.
     let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
+    let (perms, uid, gid) = (inherited.born_mode(), inherited.uid, inherited.gid);
     // `vfs_mknod` makes a regular file through `->create`, as open(2) does.
     let create = || {
-        let (perms, uid, gid) = (inherited.mode, inherited.uid, inherited.gid);
-        made_or_refused(poll_blocking(parent.create_with_attrs(&leaf, perms, uid, gid)))
+        made_or_refused(poll_blocking(
+            parent.create_with_attrs(&leaf, perms, uid, gid),
+        ))
     };
-    let file_type = match fmt {
-        S_IFBLK => narf_filesystem::FileType::Block,
-        S_IFCHR => narf_filesystem::FileType::Special,
-        S_IFIFO => narf_filesystem::FileType::Fifo,
-        _ => narf_filesystem::FileType::File,
+    let mknod = |file_type, dev| {
+        let made = parent.mknod_with_attrs(&leaf, file_type, dev, perms, uid, gid);
+        made_or_refused(poll_blocking(made))
     };
-    let served = parent.create_served(
-        narf_filesystem::ServedCreate::Node {
-            name: &leaf,
-            file_type,
-            rdev: dev,
+    let what = narf_filesystem::ServedCreate::Node {
+        name: &leaf,
+        file_type: match fmt {
+            S_IFCHR => narf_filesystem::FileType::Special,
+            S_IFBLK => narf_filesystem::FileType::Block,
+            S_IFIFO => narf_filesystem::FileType::Fifo,
+            S_IFSOCK => narf_filesystem::FileType::Socket,
+            _ => narf_filesystem::FileType::File,
         },
-        served_mode(mode as u32, &inherited),
-    );
-    let is_device_or_fifo =
-        served.is_none() && (fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO);
-    // The created node handle, so the requested mode can be persisted below.
-    let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if let Some(served) = served
-    {
-        made_or_refused(poll_blocking(served))
-    } else if fmt == S_IFCHR || fmt == S_IFBLK {
+        // `do_mknodat` passes `dev` on for a device only.
+        rdev: if fmt == S_IFCHR || fmt == S_IFBLK {
+            dev
+        } else {
+            0
+        },
+    };
+    let served = parent.create_served(what, served_mode((mode & 0o7777) as u16, &inherited));
+    let is_served = served.is_some();
+    let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = match fmt {
+        _ if is_served => made_or_refused(served.and_then(poll_blocking)),
         // A char/block device node (udev coldplug creating /dev/<name>). Route
         // to the directory's `mknod` so a devfs parent materialises a node that
         // stats as the right special device with st_rdev == dev. Filesystems
         // that don't support device nodes fall back to a plain file so the node
         // at least EXISTS (matching the old behaviour for the elogind sandbox
         // nodes). `dev` is the Linux dev_t as passed by userspace.
-        match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
+        S_IFCHR => match mknod(narf_filesystem::FileType::Special, dev) {
             Ok(None) => create(),
             made => made,
-        }
-    } else if fmt == S_IFIFO {
+        },
+        S_IFBLK => match mknod(narf_filesystem::FileType::Block, dev) {
+            Ok(None) => create(),
+            made => made,
+        },
         // A named pipe (musl `mkfifo` → `mknodat(S_IFIFO|mode, 0)`). Route to
         // the directory's `mknod` so a tmpfs parent (`/run`, `/tmp`) creates a
         // real FIFO inode whose later `open()` connects to a shared pipe
         // buffer keyed by the node identity — NOT a plain file. No device-node
         // fallback: a FIFO on a filesystem without FIFO support is a hard
         // failure, not a degraded regular file.
-        made_or_refused(poll_blocking(parent.mknod(
-            &leaf,
-            narf_filesystem::FileType::Fifo,
-            0,
-        )))
-    } else {
-        create()
+        S_IFIFO => mknod(narf_filesystem::FileType::Fifo, 0),
+        // A socket inode that nobody listens on.
+        S_IFSOCK => {
+            let made = parent.create_socket_with_attrs(&leaf, perms, uid, gid);
+            made_or_refused(poll_blocking(made))
+        }
+        _ => create(),
     };
     match node {
         Err(errno) => errno_ret(errno),
-        Ok(Some(n)) => {
-            // Linux mknod(2)/mkfifo(3): the new node is owned by the creating
-            // task's filesystem uid/gid and carries the permission bits from
-            // `mode` (the caller already folded in its umask). Persist both so
-            // a later stat reports them — systemd's `fifo_address_create()`
-            // rejects `/run/initctl` unless the FIFO is BOTH owned by the
-            // caller (`st_uid == getuid()`) AND has the exact `socket_mode`
-            // (`st_mode & 0777 == 0600`) it created it with; and the DAC open
-            // check needs the owner set so the non-root creator can reopen its
-            // own 0600 pipe.
-            // A regular file was born with both.
-            if is_device_or_fifo {
-                let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
-                let _ = poll_blocking(n.set_perms(inherited.mode));
-            }
-            if let Some(blob) = inherited.access.as_ref() {
-                let _ = poll_blocking(n.set_xattr(
-                    narf_filesystem::AclType::Access.xattr_name(),
-                    blob,
-                    0,
-                ));
+        Ok(Some(node)) => {
+            // A server has given it its owner and its mode.
+            let stored = if is_served {
+                Ok(())
+            } else {
+                init_access_acl(&*node, &inherited)
+            };
+            if let Err(error) = stored {
+                let _ = poll_blocking(parent.unlink(&leaf));
+                return errno_ret(copy_fs_errno(error));
             }
             // `IS_DIRSYNC(dir)`: the new name commits before returning.
             if dirsync_parent(path, parent).is_err() {
@@ -5021,12 +4987,12 @@ fn mknod_create(
             }
             SyscallReturn::ok(0)
         }
-        // The parent resolved and the type is one mknod can make, so a failure
-        // to create the node is the filesystem's own — `vfs_mknod` surfaces
-        // that rather than a blanket error. The sentinel reached userspace as
-        // EPERM, colliding with the one genuine EPERM this syscall has
-        // (S_IFDIR, screened above).
-        Ok(None) => errno_ret(EIO), // -EIO
+        // The filesystem has no such nodes: `vfs_mknod`'s EPERM without a
+        // `->mknod`, `vfs_create`'s EACCES without a `->create`.
+        Ok(None) => errno_ret(match fmt {
+            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => EPERM,
+            _ => EACCES,
+        }),
     }
 }
 
@@ -5116,16 +5082,20 @@ pub(crate) fn create_unix_socket_node(
         }
         let created = poll_blocking(parent.create_socket_with_attrs(
             &leaf,
-            inherited.mode,
+            inherited.born_mode(),
             inherited.uid,
             inherited.gid,
         ))
         .unwrap_or(Err(narf_filesystem::FsError::Interrupted));
+        let created = created.and_then(|file| match init_access_acl(&*file, &inherited) {
+            Ok(()) => Ok(file),
+            Err(error) => {
+                let _ = poll_blocking(parent.unlink(&leaf));
+                Err(error)
+            }
+        });
         match created {
             Ok(file) => {
-                if let Some(acl) = inherited.access {
-                    let _ = poll_blocking(file.set_xattr("system.posix_acl_access", &acl, 0));
-                }
                 // `IS_DIRSYNC(dir)`, best-effort.
                 let _ = dirsync_parent(path_ref, &*parent);
                 crate::mqueue::notify_create(path_ref, false);
