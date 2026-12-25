@@ -382,6 +382,7 @@ pub(crate) fn destroy(mark: &Arc<Mark>) -> bool {
     };
     detach(mark);
     drop(listed);
+    mark.group.freeing(mark);
     // The inode may go before whoever is just being told by the mark is done.
     let hold = mark.hold.lock().take();
     drop(hold);

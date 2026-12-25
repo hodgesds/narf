@@ -9,11 +9,13 @@
 //! A mark is on an object and never on a path ([`object`]). The filesystem calls
 //! say what they did through [`hooks`], and [`tell`] hands it to the marks of the
 //! inode, of the directory it is in, of the mount and of the filesystem, one group
-//! after the other ([`mark`], [`group`]).
+//! after the other ([`mark`], [`group`]). [`inotify`] turns it into what its
+//! readers get.
 
 pub(crate) mod bits;
 pub(crate) mod group;
 pub(crate) mod hooks;
+pub(crate) mod inotify;
 pub(crate) mod mark;
 pub(crate) mod object;
 
@@ -21,6 +23,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::fd::names::FileName;
+use group::Kind;
 use mark::{flags, Mark, Marks};
 use object::{Inode, Object};
 
@@ -163,6 +166,7 @@ pub(crate) fn tell(event: &Event<'_>) -> Result<(), i64> {
 /// `send_to_group`.
 fn tell_group(event: &Event<'_>, hit: &Hit<'_>) -> Result<(), i64> {
     let is_dir = event.mask & bits::ISDIR != 0;
+    let mut group = None;
     let (mut asked, mut ignored) = (0, 0);
     for (side, mark) in hit.iter() {
         if event.mask & bits::MODIFY != 0 && !mark.has(flags::IGNORED_SURV_MODIFY) {
@@ -170,9 +174,16 @@ fn tell_group(event: &Event<'_>, hit: &Hit<'_>) -> Result<(), i64> {
         }
         asked |= mark.mask();
         ignored |= mark.effective_ignore(is_dir, side == Side::Parent);
+        group = Some(&mark.group);
     }
-    // No kind of group is there yet that takes it.
-    let _ = event.mask & bits::ALL & asked & !ignored;
+    if event.mask & bits::ALL & asked & !ignored == 0 {
+        return Ok(());
+    }
+    let Some(group) = group else {
+        return Ok(());
+    };
+    let Kind::Inotify(instance) = &group.kind;
+    instance.handle(group, event, hit);
     Ok(())
 }
 

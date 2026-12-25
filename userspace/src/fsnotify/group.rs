@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::inotify;
 use super::mark::{self, Mark};
 use super::object::Object;
 
@@ -24,10 +25,16 @@ pub(crate) enum Priority {
     PreContent,
 }
 
+/// What kind of group it is, and what that kind keeps.
+pub(crate) enum Kind {
+    Inotify(inotify::Instance),
+}
+
 /// `struct fsnotify_group`.
 pub(crate) struct Group {
     id: u64,
     pub(crate) priority: Priority,
+    pub(crate) kind: Kind,
     /// `group->notification_waitq`: who polls or waits to read registers here and
     /// then looks at the queue. Everything that is queued wakes it.
     pub(crate) wait: WaitQueue,
@@ -38,11 +45,12 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    pub(crate) fn new(priority: Priority) -> Arc<Self> {
+    pub(crate) fn new(priority: Priority, kind: Kind) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             priority,
+            kind,
             wait: WaitQueue::new(),
             marks: IrqSafeSpinLock::new(BTreeMap::new()),
             changing: narf_lib::mutex::Mutex::new(()),
@@ -67,6 +75,14 @@ impl Group {
         self.marks.lock().values().cloned().collect()
     }
 
+    /// `ops->freeing_mark`: `mark` has just ended.
+    pub(crate) fn freeing(&self, mark: &Mark) {
+        let Kind::Inotify(instance) = &self.kind;
+        if instance.freeing(mark) {
+            self.wake();
+        }
+    }
+
     /// Something was queued.
     pub(crate) fn wake(&self) {
         self.wait.wake(narf_filesystem::POLL_IN);
@@ -74,6 +90,8 @@ impl Group {
 
     /// `fsnotify_destroy_group`: the last descriptor is closed.
     pub(crate) fn close(&self) {
+        let Kind::Inotify(instance) = &self.kind;
+        drop(instance.queue.close());
         for mark in self.all_marks() {
             mark::destroy(&mark);
         }
