@@ -136,7 +136,10 @@ allocates the grid with no lock held; they are the hooks for
 keeping every grid and touches no pixel; `repaint_installed` then paints what was
 written meanwhile. `set_reserved` fits every grid, and a newly
 installed console takes over those of the one it replaces, as many rows as fit,
-the newest up to the cursor first. `console::VT_TEXT_OPS` gives `/dev/vcs*` access to the grids. `repaint_all` paints every cell with the current
+the newest up to the cursor first. `console::VT_TEXT_OPS` gives `/dev/vcs*` access to the grids, and
+`VT_RESIZE` their size, which stays in the top left of the text region;
+`repaint_installed` clears the rest of that region, and nothing is painted while the VT
+is in graphics mode. `repaint_all` paints every cell with the current
 palette, clears a pending scroll repaint, and leaves the cursor where it was.
 
 `FbConsole::set_reserved(header_px, footer_px)` pins a header below the

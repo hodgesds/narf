@@ -18,11 +18,11 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
     let task = current_task_id();
     // fd isn't open → -EBADF (was the -1 sentinel musl maps to EPERM). An
     // O_PATH descriptor is "not open" to `fdget` as well.
-    let Some(ops) = copy_fd_endpoint(task, fd).map(|e| e.ops) else {
+    let Some(endpoint) = copy_fd_endpoint(task, fd) else {
         ctx.set_return(errno_ret(EBADF));
         return;
     };
-    match sync_file(&ops, data_only) {
+    match sync_file(&endpoint.ops, endpoint.description, data_only) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
@@ -32,6 +32,7 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
 /// `io_submit(2)` FSYNC and FDSYNC commands. The error is a positive errno.
 pub(super) fn sync_file(
     ops: &Arc<dyn narf_filesystem::FileOps>,
+    hold: crate::killable_wait::Hold,
     data_only: bool,
 ) -> Result<(), i64> {
     // `fs/sync.c::vfs_fsync_range` opens with
@@ -56,7 +57,7 @@ pub(super) fn sync_file(
     crate::mapped_file::flush_current_file(ops).map_err(copy_fs_errno)?;
     // A fatal signal ends the wait for the commit; the commit itself
     // finishes without this task (`killable_wait::fsync`).
-    let outcome = match crate::killable_wait::fsync(ops, data_only) {
+    let outcome = match crate::killable_wait::fsync(ops, Some(hold), data_only) {
         Ok(outcome) => outcome,
         Err(crate::killable_wait::Killed) => return Err(EINTR),
     };

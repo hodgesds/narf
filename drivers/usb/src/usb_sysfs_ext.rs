@@ -34,8 +34,10 @@ const HUB_CHAR_COMPOUND: u16 = 0x0004;
 // ── urbnum ──────────────────────────────────────────────────────────
 
 const SLOTS: usize = 256;
-static URBNUM: [AtomicU32; MAX_CONTROLLERS * SLOTS] =
-    [const { AtomicU32::new(0) }; MAX_CONTROLLERS * SLOTS];
+/// Controller ids: xHCI's, then those of EHCI, OHCI and UHCI.
+const CONTROLLER_IDS: usize = MAX_CONTROLLERS + crate::legacy::MAX_LEGACY_CONTROLLERS;
+static URBNUM: [AtomicU32; CONTROLLER_IDS * SLOTS] =
+    [const { AtomicU32::new(0) }; CONTROLLER_IDS * SLOTS];
 
 fn urb_counter(controller: u8, slot: u8) -> Option<&'static AtomicU32> {
     URBNUM.get(usize::from(controller) * SLOTS + usize::from(slot))
@@ -135,6 +137,9 @@ pub fn port_on_parent(dev: &UsbDev) -> u8 {
 
 fn parent_hub_descriptor(dev: &UsbDev) -> Option<crate::hub::HubDescriptor> {
     let parent = dev.parent_slot?;
+    if let Some(c) = crate::legacy::controller_by_id(dev.controller) {
+        return c.hub_descriptor(parent);
+    }
     crate::attach::HUBS
         .of(dev.controller)
         .lock()

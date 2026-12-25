@@ -103,7 +103,8 @@ static SHARED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> = IrqSafeSp
 type AddressSpaceDropHook = fn(u64);
 static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
     IrqSafeSpinLock::new(None);
-static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
+type AddressSpaceUnusedHook = fn(u64) -> bool;
+static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceUnusedHook>> =
     IrqSafeSpinLock::new(None);
 type AddressSpaceForkHook = fn(&AddressSpace, &AddressSpace) -> Result<(), AddressSpaceError>;
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
@@ -291,14 +292,16 @@ fn is_external_shared(perms: RegionPerms) -> bool {
 }
 
 /// Install the callback which retires ownership metadata kept above the
-/// memory crate when an address space reaches its last reference.
+/// memory crate when nothing is mapped in an address space any more: at the end
+/// of [`AddressSpace::exit_mmap`], and again at its last reference.
 pub fn install_address_space_drop_hook(hook: AddressSpaceDropHook) {
     *ADDRESS_SPACE_DROP_HOOK.lock() = Some(hook);
 }
 
 /// Install the callback which gives back what an address space holds on files for
-/// its users alone ([`AddressSpace::release_unused`]).
-pub fn install_address_space_unused_hook(hook: AddressSpaceDropHook) {
+/// its users alone ([`AddressSpace::release_unused`]). It says whether the
+/// address space must be torn down before its last user goes on.
+pub fn install_address_space_unused_hook(hook: AddressSpaceUnusedHook) {
     *ADDRESS_SPACE_UNUSED_HOOK.lock() = Some(hook);
 }
 
@@ -3787,8 +3790,9 @@ impl AddressSpace {
     /// The caller was the last user (`mm_users`), or is the only one and will not
     /// use this address space again: what its mappings hold for a user goes now, and
     /// not with the last reference. Does nothing while there are others. No lock may
-    /// be held.
-    pub fn release_unused(&self) {
+    /// be held. Returns whether the caller must run [`Self::exit_mmap`] itself, and
+    /// not leave it for later.
+    pub fn release_unused(&self) -> bool {
         let state = self
             .membarrier_task_state
             .load(core::sync::atomic::Ordering::Acquire);
@@ -3796,10 +3800,32 @@ impl AddressSpace {
             .address_space_id
             .load(core::sync::atomic::Ordering::Acquire);
         if state >> LIVE_USER_TASKS_SHIFT > 1 || id == 0 {
-            return;
+            return false;
         }
         // Not called under its lock, like the drop hook.
         let hook = *ADDRESS_SPACE_UNUSED_HOOK.lock();
+        hook.is_some_and(|hook| hook(id))
+    }
+
+    /// Run the drop hook: nothing is mapped here any more, so what the mappings
+    /// held can go (Linux `exit_mmap`'s `remove_vma`). No lock may be held, since a
+    /// file or a driver's buffer may go for good.
+    fn release_owners(&self) {
+        let id = self
+            .address_space_id
+            .load(core::sync::atomic::Ordering::Acquire);
+        if id == 0 {
+            return;
+        }
+        // Copy the hook out and drop the guard BEFORE calling it. As
+        // `if let Some(hook) = *ADDRESS_SPACE_DROP_HOOK.lock()` the guard
+        // lived through the call, so `mapped_file::drop_address_space` —
+        // which drops every file owner, i.e. arbitrary destructors — ran
+        // holding this GLOBAL IrqSafeSpinLock with IRQs masked. Once
+        // teardown moved into a stackful reclaim task, a destructor that
+        // cooperatively yielded parked with the lock held and every CPU
+        // tearing down another address space spun on it forever.
+        let hook = *ADDRESS_SPACE_DROP_HOOK.lock();
         if let Some(hook) = hook {
             hook(id);
         }
@@ -8459,6 +8485,12 @@ impl AddressSpace {
                     },
                 );
             }
+        }
+        // Passive holders keep this struct; what its mappings held must not
+        // stay with it. A region that is still here keeps its owner until Drop.
+        let empty = self.regions.lock().iter().next().is_none();
+        if empty && self.huge_regions.lock().is_empty() {
+            self.release_owners();
         }
         pages
     }
@@ -13444,6 +13476,29 @@ impl AddressSpace {
             .collect()
     }
 
+    /// The mappings of base pages that `[base, base+len)` touches, in address
+    /// order.
+    pub fn regions_metadata_intersecting(
+        &self,
+        base: VirtAddr,
+        len: u64,
+    ) -> alloc::vec::Vec<RegionMetadata> {
+        let lo = base.as_u64();
+        let Some(hi) = lo.checked_add(len) else {
+            return alloc::vec::Vec::new();
+        };
+        self.regions
+            .lock()
+            .overlapping(lo, hi)
+            .map(|r| RegionMetadata {
+                base: r.base,
+                len: r.len,
+                perms: r.perms,
+                kernel_page_kb: 4,
+            })
+            .collect()
+    }
+
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already
@@ -18116,24 +18171,9 @@ impl Drop for AddressSpace {
         // release above, but belong to the address space rather than to any
         // particular PID (CLONE_VM may give several processes the same mm).
         // Call with no VMA/shared-owner lock held so dropping a filesystem
-        // object cannot invert either transaction order.
-        let address_space_id = self
-            .address_space_id
-            .load(core::sync::atomic::Ordering::Acquire);
-        if address_space_id != 0 {
-            // Copy the hook out and drop the guard BEFORE calling it. As
-            // `if let Some(hook) = *ADDRESS_SPACE_DROP_HOOK.lock()` the guard
-            // lived through the call, so `mapped_file::drop_address_space` —
-            // which drops every file owner, i.e. arbitrary destructors — ran
-            // holding this GLOBAL IrqSafeSpinLock with IRQs masked. Once
-            // teardown moved into a stackful reclaim task, a destructor that
-            // cooperatively yielded parked with the lock held and every CPU
-            // tearing down another address space spun on it forever.
-            let hook = *ADDRESS_SPACE_DROP_HOOK.lock();
-            if let Some(hook) = hook {
-                hook(address_space_id);
-            }
-        }
+        // object cannot invert either transaction order. `exit_mmap` did this
+        // already for an address space whose last user it unmapped completely.
+        self.release_owners();
     }
 }
 

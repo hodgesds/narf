@@ -2,92 +2,86 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! RFC 6298 retransmit timer + RTT estimator.
+//! RTT estimator, retransmission timeout and the retransmit-queue record.
 //!
-//! ## RTT estimator (RFC 6298 §2)
+//! ## RTT estimator (`tcp_rtt_estimator`, `net/ipv4/tcp_input.c`)
 //!
-//! On the *first* RTT measurement R:
+//! `mdev` is the smoothed mean deviation times 4, so `4 * RTTVAR` of
+//! RFC 6298 is `mdev` itself. The first measurement R gives
+//!
 //! ```text
-//!   SRTT     ← R
-//!   RTTVAR   ← R / 2
-//!   RTO      ← SRTT + max(G, K * RTTVAR)        K = 4
+//!   SRTT ← R        mdev ← 2 * R        rttvar ← max(mdev, RTO_MIN)
 //! ```
 //!
-//! On each subsequent measurement R':
+//! and each later one R', with `e = R' - SRTT`:
+//!
 //! ```text
-//!   RTTVAR   ← (1 - beta) * RTTVAR + beta * |SRTT - R'|     beta = 1/4
-//!   SRTT     ← (1 - alpha) * SRTT + alpha * R'              alpha = 1/8
-//!   RTO      ← SRTT + max(G, K * RTTVAR)
+//!   SRTT ← SRTT + e / 8
+//!   mdev ← mdev + (|e| - mdev / 4)      an increase counts 1/8 when e < 0
 //! ```
 //!
-//! `G` is the clock granularity. We use 1 ms because both the
-//! kernel timer wheel and `narf_time::Deadline::after_ms` round
-//! to ms granularity at this layer.
+//! `rttvar` follows the largest `mdev` of the round trip upward at once and
+//! comes down a quarter of the way once per round trip; within a round trip
+//! that maximum starts at RTO_MIN. So
 //!
-//! ## RTO bounds (RFC 6298 §2.4, §2.5)
+//! ```text
+//!   RTO ← SRTT + rttvar      (`__tcp_set_rto`)
+//! ```
 //!
-//! - Minimum: 200 ms (RFC 6298 says ≥1 s, Linux uses 200 ms via
-//!   `TCP_RTO_MIN` and so do we to keep low-RTT links snappy).
-//! - Maximum: 60 s.
-//! - On retransmit, RTO doubles ("Karn back-off"); capped at the
-//!   60 s ceiling.
+//! is at least 200 ms *above* the round-trip time, not at least 200 ms: on
+//! a 300 ms path with no jitter it is 500 ms.
 //!
-//! ## Karn's algorithm (§3)
+//! ## Bounds
 //!
-//! Don't take RTT samples on retransmitted segments — an ambiguous
-//! ACK could be for either copy. `RttEstimator::sample` is only
-//! called from the "ACK arrived for a non-retransmitted segment"
-//! path in `tcp_stack`.
+//! The initial RTO is 1 s (`TCP_TIMEOUT_INIT`), 3 s if the SYN had to be
+//! resent and no sample was taken (`TCP_TIMEOUT_FALLBACK`, RFC 6298 §5.7).
+//! The most is `tcp_rto_max_ms`, 120 s.
 //!
-//! ## Retransmit give-up (§5 R2)
+//! ## Karn's algorithm (RFC 6298 §3)
 //!
-//! After 7 unsuccessful retransmits (`MAX_RETRANSMITS`), the
-//! connection is dropped with `DropCause::RetransmitGiveUp`. Linux
-//! defaults to 15 (`net.ipv4.tcp_retries2`); 7 keeps fast-fail
-//! semantics suitable for embedded workloads on a flaky link.
+//! An ACK of retransmitted data gives no sample from the transmit time; with
+//! timestamps the echoed one does (`tcp_ack_update_rtt`). The back-off stays
+//! until a sample is taken.
 //!
-//! Linux ref: `net/ipv4/tcp_input.c::tcp_rtt_estimator`,
-//! `net/ipv4/tcp_timer.c::tcp_retransmit_timer`,
-//! `include/net/tcp.h::TCP_RTO_MIN`/`TCP_RTO_MAX`.
+//! Giving up is not decided here: see `tcp::recovery` (`tcp_write_timeout`).
 
 #![allow(dead_code)]
 
-/// Minimum RTO. RFC 6298 says 1 s; we follow Linux's 200 ms.
+/// `TCP_RTO_MIN`: the floor of `rttvar`, and the first timeout of the
+/// back-off series that `tcp_retries1/2` stand for.
 pub const RTO_MIN_NS: u64 = 200_000_000;
-/// Maximum RTO. RFC 6298 §2.5 caps at "at least 60 seconds".
-pub const RTO_MAX_NS: u64 = 60_000_000_000;
-/// Initial RTO before the first measurement (RFC 6298 §2.1).
+/// `TCP_RTO_MAX`: the default and the largest `tcp_rto_max_ms`.
+pub const RTO_MAX_NS: u64 = 120_000_000_000;
+/// `TCP_TIMEOUT_INIT`: the RTO before the first measurement.
 pub const RTO_INITIAL_NS: u64 = 1_000_000_000;
-/// Clock granularity for the `G` term in RTO computation.
-pub const RTO_GRANULARITY_NS: u64 = 1_000_000;
-/// `K` multiplier on RTTVAR (RFC 6298 §2).
-pub const K: u64 = 4;
-/// `alpha = 1/8` — applied as bit-shift on the integer state.
-pub const ALPHA_SHIFT: u32 = 3;
-/// `beta = 1/4` — applied as bit-shift on the integer state.
-pub const BETA_SHIFT: u32 = 2;
-/// Stop retransmitting after this many failed attempts.
-pub const MAX_RETRANSMITS: u32 = 7;
+/// `TCP_TIMEOUT_FALLBACK`: the RTO after a SYN was resent and its round
+/// trip could not be measured.
+pub const RTO_FALLBACK_NS: u64 = 3_000_000_000;
 
-/// RFC 6298 RTT smoothing state.
-///
-/// We hold the smoothed RTT and the variation in *nanoseconds* —
-/// big enough headroom for an RTO clamped to 60 s and small enough
-/// to avoid 128-bit arithmetic for the EWMA update.
-///
-/// `valid` is false before the first sample lands; `current_rto()`
-/// returns the initial 1 s in that case (RFC 6298 §2.1).
+/// RTT smoothing state, in nanoseconds.
 #[derive(Copy, Clone, Debug)]
 pub struct RttEstimator {
+    /// Smoothed round-trip time.
     pub srtt_ns: u64,
+    /// Mean deviation times 4 (`tp->mdev_us`).
+    pub mdev_ns: u64,
+    /// Largest `mdev_ns` of the current round trip (`tp->mdev_max_us`).
+    pub mdev_max_ns: u64,
+    /// What the RTO adds to the round-trip time (`tp->rttvar_us`).
     pub rttvar_ns: u64,
-    /// Current RTO from the last update (cached so the timer-arm
-    /// path doesn't re-derive it). Includes the `*K * RTTVAR + G`
-    /// term and is already clamped to [`RTO_MIN_NS`, `RTO_MAX_NS`].
+    /// The sequence number whose ACK ends the current round trip
+    /// (`tp->rtt_seq`).
+    pub rtt_seq: u32,
+    /// The current RTO, backed off (`icsk_rto`).
     pub rto_ns: u64,
+    /// `icsk_rto_min`.
+    pub rto_min_ns: u64,
+    /// `icsk_rto_max` (`tcp_rto_max_ms`, `TCP_RTO_MAX_MS`).
+    pub rto_max_ns: u64,
     /// True iff `sample` has been called at least once.
     pub valid: bool,
-    /// Number of timeout backoffs since the last usable RTT sample.
+    /// Number of timeout backoffs since the last usable RTT sample
+    /// (`icsk_backoff`).
     pub backoff_count: u32,
     /// Minimum RTT sample seen (`RACK.min_RTT`, RFC 8985 §6.1; Linux
     /// `tcp_min_rtt`). 0 until the first sample. Linux windows this
@@ -107,86 +101,115 @@ impl RttEstimator {
     pub const fn new() -> Self {
         Self {
             srtt_ns: 0,
+            mdev_ns: 0,
+            mdev_max_ns: 0,
             rttvar_ns: 0,
+            rtt_seq: 0,
             rto_ns: RTO_INITIAL_NS,
+            rto_min_ns: RTO_MIN_NS,
+            rto_max_ns: RTO_MAX_NS,
             valid: false,
             backoff_count: 0,
             min_rtt_ns: 0,
         }
     }
 
-    /// Returns the RTO in nanoseconds, clamped to [`RTO_MIN_NS`,
-    /// `RTO_MAX_NS`]. Use this when arming the retransmit timer.
+    /// Returns the RTO in nanoseconds. Use this when arming the retransmit
+    /// timer.
     #[inline]
     pub fn current_rto(&self) -> u64 {
-        self.rto_ns.clamp(RTO_MIN_NS, RTO_MAX_NS)
+        self.rto_ns.min(self.rto_max_ns)
     }
 
-    /// Feed a new RTT measurement (`rtt_ns`). Updates SRTT, RTTVAR
-    /// and `rto_ns` per RFC 6298 §2. Resets the back-off counter
-    /// because a successful ACK arrived.
+    /// The RTO the estimate gives, without back-off (`__tcp_set_rto`,
+    /// `tcp_bound_rto`); the initial RTO before the first sample.
+    pub fn base_rto(&self) -> u64 {
+        let rto = match self.valid {
+            true => self.srtt_ns.saturating_add(self.rttvar_ns),
+            false => RTO_INITIAL_NS,
+        };
+        rto.min(self.rto_max_ns)
+    }
+
+    /// [`Self::sample_acked`] without sequence numbers: the round trip that
+    /// bounds `rttvar`'s decay never ends.
     pub fn sample(&mut self, rtt_ns: u64) {
+        self.sample_acked(rtt_ns, 0, 0);
+    }
+
+    /// Feed a new RTT measurement, taken from an ACK that moved SND.UNA to
+    /// `snd_una` while `snd_nxt` was the highest sequence number sent
+    /// (`tcp_rtt_estimator`, then `tcp_set_rto`). The back-off ends.
+    pub fn sample_acked(&mut self, rtt_ns: u64, snd_una: u32, snd_nxt: u32) {
+        // `min(mrtt_us, TCP_RTT_MAX_US)`, and `max(1U, srtt)`.
+        let rtt_ns = rtt_ns.clamp(1, RTO_MAX_NS);
         if self.min_rtt_ns == 0 || rtt_ns < self.min_rtt_ns {
             self.min_rtt_ns = rtt_ns;
         }
-        if !self.valid {
-            // RFC 6298 §2.2: first measurement.
-            self.srtt_ns = rtt_ns;
-            self.rttvar_ns = rtt_ns / 2;
-            self.valid = true;
+        if self.valid {
+            let shorter = rtt_ns < self.srtt_ns;
+            let err = rtt_ns.abs_diff(self.srtt_ns);
+            self.srtt_ns = match shorter {
+                true => (self.srtt_ns - err / 8).max(1),
+                false => self.srtt_ns + err / 8,
+            };
+            let gain = self.mdev_ns / 4;
+            if err <= gain {
+                self.mdev_ns -= gain - err;
+            } else if shorter {
+                // "Eifel blocks mdev updates when rtt decreases": an
+                // eighth of the growth here.
+                self.mdev_ns += (err - gain) / 8;
+            } else {
+                self.mdev_ns += err - gain;
+            }
+            if self.mdev_ns > self.mdev_max_ns {
+                self.mdev_max_ns = self.mdev_ns;
+                self.rttvar_ns = self.rttvar_ns.max(self.mdev_max_ns);
+            }
+            // `after(tp->snd_una, tp->rtt_seq)`: once per round trip.
+            if (snd_una.wrapping_sub(self.rtt_seq) as i32) > 0 {
+                if self.mdev_max_ns < self.rttvar_ns {
+                    self.rttvar_ns -= (self.rttvar_ns - self.mdev_max_ns) / 4;
+                }
+                self.rtt_seq = snd_nxt;
+                self.mdev_max_ns = self.rto_min_ns;
+            }
         } else {
-            // RFC 6298 §2.3: subsequent measurements.
-            // RTTVAR ← (1-β)·RTTVAR + β·|SRTT - R'|
-            let diff = self.srtt_ns.abs_diff(rtt_ns);
-            self.rttvar_ns = self.rttvar_ns - (self.rttvar_ns >> BETA_SHIFT) + (diff >> BETA_SHIFT);
-            // SRTT ← (1-α)·SRTT + α·R'
-            self.srtt_ns = self.srtt_ns - (self.srtt_ns >> ALPHA_SHIFT) + (rtt_ns >> ALPHA_SHIFT);
+            self.srtt_ns = rtt_ns;
+            self.mdev_ns = rtt_ns.saturating_mul(2);
+            self.rttvar_ns = self.mdev_ns.max(self.rto_min_ns);
+            self.mdev_max_ns = self.rttvar_ns;
+            self.rtt_seq = snd_nxt;
+            self.valid = true;
         }
-        // RTO ← SRTT + max(G, K·RTTVAR)
-        let var_term = core::cmp::max(RTO_GRANULARITY_NS, K * self.rttvar_ns);
-        self.rto_ns = (self.srtt_ns.saturating_add(var_term)).clamp(RTO_MIN_NS, RTO_MAX_NS);
+        self.rto_ns = self.base_rto();
         self.backoff_count = 0;
     }
 
-    /// RFC 6298 §5.5: on retransmit, double the RTO (with the
-    /// 60 s cap). Returns true if the caller may retry; false if
-    /// the back-off counter exceeded `MAX_RETRANSMITS`.
-    pub fn back_off(&mut self) -> bool {
-        self.back_off_with_limit(MAX_RETRANSMITS, false)
+    /// The handshake ended with a resent SYN and no sample
+    /// (`tcp_init_metrics`, RFC 6298 §5.7): start from 3 s.
+    pub fn syn_fallback(&mut self) {
+        if !self.valid {
+            self.rttvar_ns = RTO_FALLBACK_NS;
+            self.mdev_ns = RTO_FALLBACK_NS;
+            self.mdev_max_ns = RTO_FALLBACK_NS;
+            self.rto_ns = RTO_FALLBACK_NS.min(self.rto_max_ns);
+        }
     }
 
-    /// Per-socket retry limit and Linux thin-stream linear-timeout mode.
-    pub fn back_off_with_limit(&mut self, limit: u32, linear: bool) -> bool {
-        self.back_off_for_attempt(self.backoff_count.saturating_add(1), limit, linear)
-    }
-
-    /// An ACK of retransmitted data restores the connection's retry budget
-    /// even when Karn's rule prevents a new RTT sample and retains the backoff.
-    pub(super) fn back_off_for_attempt(&mut self, attempt: u32, limit: u32, linear: bool) -> bool {
+    /// `icsk_backoff++; icsk_rto = min(icsk_rto << 1, tcp_rto_max(sk))`
+    /// (`tcp_retransmit_timer`).
+    pub fn back_off(&mut self) {
         self.backoff_count = self.backoff_count.saturating_add(1);
-        if attempt > limit {
-            return false;
-        }
-        if !linear {
-            let doubled = self.rto_ns.saturating_mul(2);
-            self.rto_ns = doubled.clamp(RTO_MIN_NS, RTO_MAX_NS);
-        }
-        true
+        self.rto_ns = self.current_rto().saturating_mul(2).min(self.rto_max_ns);
     }
 
-    /// Take back the back-off `before` describes, as `(rto_ns,
-    /// backoff_count)` read just ahead of [`Self::back_off_with_limit`].
-    ///
-    /// Linux `tcp_retransmit_timer` leaves through `goto out` before
-    /// `icsk_backoff++` when the local device would not take the
-    /// retransmission: nothing was sent, so the peer was not given another
-    /// chance and the attempt must not count toward giving up. Does nothing
-    /// if the estimator moved since (an RTT sample reset it).
-    pub fn undo_back_off(&mut self, before: (u64, u32)) {
-        if self.backoff_count == before.1.saturating_add(1) {
-            self.rto_ns = before.0;
-            self.backoff_count = before.1;
-        }
+    /// The linear timeout of a thin stream: no back-off, and the RTO the
+    /// estimate gives (`tcp_retransmit_timer`).
+    pub fn restart_linear(&mut self) {
+        self.backoff_count = 0;
+        self.rto_ns = self.base_rto();
     }
 
     /// Reset to "as new" — for connection close / reopen.
@@ -199,21 +222,53 @@ impl RttEstimator {
 ///
 /// `seq` is the segment's sequence number, `len` is the payload
 /// length consumed in sequence space (FIN/SYN add their phantom
-/// byte), `sent_at_cycles` is the cycles count at original send
-/// for RTT measurement, and `retransmitted` flags whether Karn's
-/// algorithm forbids using this segment for an RTT sample.
+/// byte), `sent_at_cycles` is the cycles count at the last transmission
+/// (`tcp_skb_timestamp_us`: RTT measurement, RACK and the RTO's start; of the
+/// newest part where segments share the record), and `retransmitted` flags
+/// whether Karn's algorithm forbids using this segment for an RTT sample
+/// (`TCPCB_EVER_RETRANS`). `lost` and `resent` are Linux's marks: lost and not
+/// resent is what recovery still has to send.
 #[derive(Copy, Clone, Debug)]
 pub struct OutSeg {
     pub seq: u32,
     pub len: u32,
     pub sent_at_cycles: u64,
+    /// How long before `sent_at_cycles` the oldest part was sent; 0 for a
+    /// record of one transmission.
+    pub spread_cycles: u64,
     pub retransmitted: bool,
+    /// `TCPCB_LOST`: found lost by RACK, duplicate ACKs or a timeout.
+    pub lost: bool,
+    /// `TCPCB_SACKED_RETRANS`: resent by recovery, and that copy is not
+    /// known to be lost. A tail loss probe does not set it.
+    pub resent: bool,
+    /// `TCPCB_SACKED_ACKED`: the peer has it; it is neither lost nor resent.
+    pub sacked: bool,
     /// Flag bits at original send (used to rebuild the segment on
     /// retransmit — FIN/SYN need their bit reasserted).
     pub flags: u8,
+    /// `tx.delivered`: `tp->delivered` when the segment was sent.
+    pub delivered: u32,
+    /// `tcp_skb_seglen`: the data of the longest packet it last went out in. A
+    /// super-frame that the device cut counts as one packet.
+    pub seglen: u32,
 }
 
 impl OutSeg {
+    /// Recovery has yet to resend it (`tcp_xmit_retransmit_queue`).
+    #[inline]
+    pub fn needs_resend(&self) -> bool {
+        self.lost && !self.resent
+    }
+
+    /// It holds segments sent one after the other, so it says when each was
+    /// sent only within [`Self::spread_cycles`]: no round trip is measured
+    /// with it.
+    #[inline]
+    pub fn shared(&self) -> bool {
+        self.spread_cycles != 0
+    }
+
     /// End of the sequence-space range this segment covers
     /// (exclusive). The retransmit queue uses this to find
     /// segments that are now fully acked.
@@ -227,24 +282,30 @@ impl OutSeg {
 mod tests {
     use super::*;
 
+    const MS: u64 = 1_000_000;
+
+    /// `tcp_rtt_estimator`'s first measurement: mdev = 2R ("make sure
+    /// rto = 3*rtt"), and RTO = R + max(2R, 200 ms).
     fn first_sample_seeds_srtt_and_rttvar() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
-        e.sample(100_000_000); // 100 ms
+        e.sample(100 * MS);
         narf_kernel_test::kt_assert!(e.valid);
-        narf_kernel_test::kt_assert_eq!(e.srtt_ns, 100_000_000);
-        narf_kernel_test::kt_assert_eq!(e.rttvar_ns, 50_000_000);
-        // RTO = SRTT + 4*RTTVAR = 100ms + 200ms = 300ms.
-        narf_kernel_test::kt_assert_eq!(e.current_rto(), 300_000_000);
+        narf_kernel_test::kt_assert_eq!(e.srtt_ns, 100 * MS);
+        narf_kernel_test::kt_assert_eq!(e.mdev_ns, 200 * MS);
+        narf_kernel_test::kt_assert_eq!(e.rttvar_ns, 200 * MS);
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), 300 * MS);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", first_sample_seeds_srtt_and_rttvar);
 
     fn second_sample_smooths_srtt() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
-        e.sample(100_000_000);
-        e.sample(200_000_000);
-        // SRTT should move 1/8 of the way toward 200ms.
-        narf_kernel_test::kt_assert!(e.srtt_ns > 100_000_000 && e.srtt_ns < 200_000_000);
+        e.sample(100 * MS);
+        e.sample(200 * MS);
+        // SRTT moves 1/8 of the way; mdev grows by |e| - mdev/4.
+        narf_kernel_test::kt_assert_eq!(e.srtt_ns, 112_500_000);
+        narf_kernel_test::kt_assert_eq!(e.mdev_ns, 250 * MS);
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), 362_500_000);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", second_sample_smooths_srtt);
@@ -252,54 +313,109 @@ mod tests {
     fn min_rtt_tracks_smallest_sample() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
         narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 0);
-        e.sample(100_000_000);
-        e.sample(50_000_000);
-        e.sample(80_000_000);
-        narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 50_000_000);
+        e.sample(100 * MS);
+        e.sample(50 * MS);
+        e.sample(80 * MS);
+        narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 50 * MS);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", min_rtt_tracks_smallest_sample);
 
+    /// The 200 ms floor is on the deviation, not on the RTO: a steady
+    /// 300 ms path keeps 200 ms of slack. With the floor on the RTO alone it
+    /// was 300 ms plus nothing, and any late ACK caused a timeout.
+    fn steady_path_keeps_200ms_above_the_rtt() -> narf_kernel_test::TestResult {
+        let mut e = RttEstimator::new();
+        let mut una = 1_000u32;
+        for _ in 0..200 {
+            una += 1_000;
+            // Every ACK ends a round trip of one segment.
+            e.sample_acked(300 * MS, una, una + 500);
+        }
+        narf_kernel_test::kt_assert_eq!(e.srtt_ns, 300 * MS);
+        // rttvar came down from 600 ms and stops at the floor (the quarter
+        // steps round down to it within a few ns).
+        let slack = e.current_rto() - e.srtt_ns;
+        narf_kernel_test::kt_assert!((200 * MS..200 * MS + 8).contains(&slack));
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", steady_path_keeps_200ms_above_the_rtt);
+
+    /// `rttvar` comes down once per round trip, a quarter of the way.
+    fn rttvar_decays_once_per_round_trip() -> narf_kernel_test::TestResult {
+        let mut e = RttEstimator::new();
+        e.sample_acked(400 * MS, 100, 1_000);
+        narf_kernel_test::kt_assert_eq!(e.rttvar_ns, 800 * MS);
+        // Same round trip (SND.UNA up to 1000): unchanged.
+        e.sample_acked(400 * MS, 600, 2_000);
+        e.sample_acked(400 * MS, 1_000, 2_000);
+        narf_kernel_test::kt_assert_eq!(e.rttvar_ns, 800 * MS);
+        // The next one ends it; its maximum was still 800 ms, so the first
+        // decay is a round trip later.
+        e.sample_acked(400 * MS, 1_001, 2_000);
+        narf_kernel_test::kt_assert_eq!(e.rttvar_ns, 800 * MS);
+        narf_kernel_test::kt_assert_eq!(e.mdev_max_ns, 200 * MS);
+        e.sample_acked(400 * MS, 2_001, 3_000);
+        narf_kernel_test::kt_assert!(e.rttvar_ns < 800 * MS);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", rttvar_decays_once_per_round_trip);
+
+    /// A round trip that gets much shorter raises the deviation by an
+    /// eighth only.
+    fn shorter_rtt_raises_mdev_slowly() -> narf_kernel_test::TestResult {
+        let mut e = RttEstimator::new();
+        e.sample(800 * MS);
+        e.mdev_ns = 0;
+        e.sample(80 * MS);
+        narf_kernel_test::kt_assert_eq!(e.mdev_ns, 90 * MS);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", shorter_rtt_raises_mdev_slowly);
+
     fn rto_clamp_min_and_max() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
         e.sample(1); // tiny RTT
-        narf_kernel_test::kt_assert!(e.current_rto() >= RTO_MIN_NS);
-        // Many back-offs: should saturate at RTO_MAX_NS. `back_off()` stops
-        // doubling after MAX_RETRANSMITS (200 ms << 7 = 25.6 s), so the clamp
-        // is reached through an unlimited retry budget.
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), RTO_MIN_NS + 1);
         for _ in 0..20 {
-            narf_kernel_test::kt_assert!(e.back_off_with_limit(u32::MAX, false));
+            e.back_off();
         }
         narf_kernel_test::kt_assert_eq!(e.current_rto(), RTO_MAX_NS);
+        narf_kernel_test::kt_assert_eq!(e.backoff_count, 20);
+        // `TCP_RTO_MAX_MS` lowers the ceiling.
+        e.rto_max_ns = 1_000 * MS;
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), 1_000 * MS);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", rto_clamp_min_and_max);
 
-    fn back_off_gives_up_after_max_retransmits() -> narf_kernel_test::TestResult {
+    fn thin_linear_timeout_has_no_backoff() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
-        for i in 0..MAX_RETRANSMITS {
-            narf_kernel_test::kt_assert!(e.back_off(), "back_off {} should succeed", i);
-        }
-        // One more should return false.
-        narf_kernel_test::kt_assert!(!e.back_off());
+        e.sample(10 * MS);
+        let base = e.current_rto();
+        e.back_off();
+        e.back_off();
+        e.restart_linear();
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), base);
+        narf_kernel_test::kt_assert_eq!(e.backoff_count, 0);
         narf_kernel_test::TestResult::Pass
     }
-    narf_kernel_test::kernel_test_in!(
-        "net/tcp/retransmit",
-        back_off_gives_up_after_max_retransmits
-    );
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", thin_linear_timeout_has_no_backoff);
 
-    fn thin_linear_timeout_counts_without_exponential_backoff() -> narf_kernel_test::TestResult {
+    /// A SYN that was resent and gave no sample: 3 s (RFC 6298 §5.7).
+    fn resent_syn_without_sample_starts_from_3s() -> narf_kernel_test::TestResult {
         let mut e = RttEstimator::new();
-        let initial = e.current_rto();
-        narf_kernel_test::kt_assert!(e.back_off_with_limit(2, true));
-        narf_kernel_test::kt_assert_eq!(e.current_rto(), initial);
-        narf_kernel_test::kt_assert!(e.back_off_with_limit(2, true));
-        narf_kernel_test::kt_assert!(!e.back_off_with_limit(2, true));
+        e.back_off();
+        e.syn_fallback();
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), RTO_FALLBACK_NS);
+        let mut e = RttEstimator::new();
+        e.sample(10 * MS);
+        e.syn_fallback();
+        narf_kernel_test::kt_assert_eq!(e.current_rto(), 210 * MS);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!(
         "net/tcp/retransmit",
-        thin_linear_timeout_counts_without_exponential_backoff
+        resent_syn_without_sample_starts_from_3s
     );
 }
