@@ -68,7 +68,7 @@ pub fn char_device_inode(rdev: u64) -> u64 {
     device_inode(rdev, 1)
 }
 
-fn named_inode(name: &str, kind: u64) -> u64 {
+pub(crate) fn named_inode(name: &str, kind: u64) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ kind;
     for byte in name.bytes() {
         hash ^= u64::from(byte);
@@ -810,6 +810,7 @@ pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
     // udev manages `/dev/dri/by-path` itself; see `devfs/delegate.rs`.
     *DRI_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
+        inode: named_inode("dri", 3),
         overlay: &delegate::DRI_DYNAMIC,
     }));
 }
@@ -830,6 +831,7 @@ pub fn register_snd_dir(dir: Arc<dyn DirOps>) {
     // udev manages `/dev/snd/by-path` itself; see `devfs/delegate.rs`.
     *SND_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
+        inode: named_inode("snd", 3),
         overlay: &delegate::SND_DYNAMIC,
     }));
 }

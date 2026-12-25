@@ -529,10 +529,12 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     /// The slot of a directory entry can move with a rename, and another file
     /// can get it. The locator belongs to the file, whichever slot it is in.
     fn key(&self) -> narf_filesystem::InodeKey {
-        narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
             dev: 0,
-            space: (self.entry_locator.as_ref())
-                .map_or(0, |locator| Arc::as_ptr(locator) as usize as u64),
+            space: (self.entry_locator.as_ref()).map_or(0, |locator| {
+                InodeKey::stand_in([Arc::as_ptr(locator) as usize as u64, 0, 0])
+            }),
             ino: 1,
         }
     }

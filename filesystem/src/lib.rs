@@ -3595,6 +3595,26 @@ pub struct InodeKey {
     pub ino: u64,
 }
 
+impl InodeKey {
+    /// A number for something that the kernel alone knows an inode by, such as the
+    /// object it keeps for it. Programs see keys (file handles), so a key has this and
+    /// never the thing itself. It is the same until the next boot.
+    pub fn stand_in(words: [u64; 3]) -> u64 {
+        use fscrypt::kdf::{siphash24, SipKey};
+        static SECRET: narf_lib::sync::OnceLock<SipKey> = narf_lib::sync::OnceLock::new();
+        let secret = SECRET.get_or_init(|| {
+            let mut secret = [0u8; 16];
+            csprng::fill(&mut secret);
+            SipKey::from_bytes(&secret)
+        });
+        let mut bytes = [0u8; 24];
+        for (to, word) in bytes.chunks_exact_mut(8).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        siphash24(secret, &bytes)
+    }
+}
+
 /// Who says what a directory's mode allows a caller that the filesystem admits
 /// ([`DirOps::admits_caller`]). Only FUSE leaves the default (`fuse_permission`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

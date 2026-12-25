@@ -1158,7 +1158,10 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   `space` is a btrfs subvolume, or what tells a file from an earlier one with
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
-  cannot name its inodes. Landlock rules are kept by this key.
+  cannot name its inodes. Landlock rules are kept by this key. Programs see it
+  in file handles, so what the kernel alone knows an inode by, as the address of
+  an object, is in a key as `InodeKey::stand_in` makes of it, a keyed hash that
+  is another after each boot.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
   (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).

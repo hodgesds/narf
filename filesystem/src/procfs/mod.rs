@@ -189,9 +189,10 @@ pub(crate) fn pid_entry_ino(pid: u64, name: &str) -> u64 {
 /// The key of the inode `ino` in the directory of the process or thread `task`:
 /// a later one with the same number has other inodes.
 fn process_inode_key(task: u64, ino: u64) -> crate::InodeKey {
+    let instance = task_ops::ops().map_or(0, |ops| ops.instance(task));
     crate::InodeKey {
         dev: 0,
-        space: task_ops::ops().map_or(0, |ops| ops.instance(task)),
+        space: crate::InodeKey::stand_in([instance, 0, 0]),
         ino,
     }
 }

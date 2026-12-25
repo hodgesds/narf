@@ -265,9 +265,12 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
     }
 
     fn key(&self) -> narf_filesystem::InodeKey {
-        narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
             dev: 0,
-            space: (self.file_id.as_ref()).map_or(0, |id| Arc::as_ptr(id) as usize as u64),
+            space: (self.file_id.as_ref()).map_or(0, |id| {
+                InodeKey::stand_in([Arc::as_ptr(id) as usize as u64, 0, 0])
+            }),
             ino: 1,
         }
     }

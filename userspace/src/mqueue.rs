@@ -918,7 +918,6 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
     })
     .flatten();
     if let Some((ops, description)) = opened {
-        let is_dir = matches!(ops.stat().mode.file_type, narf_filesystem::FileType::Dir);
         // Sample the root bit with its mount id, then retain it on the open
         // description. Looking up the pathname again during statx would
         // describe a later overmount instead of this descriptor's f_path.
@@ -931,7 +930,7 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
         description.hold_mount(active);
         description.opened_by(task);
         let at = names::OpenedOn::of(task, mount_id);
-        names::bind(&description, path, at, mount_root, is_dir, ops.inode_key());
+        names::bind(&description, &ops, path, at, mount_root);
     }
 }
 
@@ -966,7 +965,7 @@ pub(crate) fn register_fd_tmpfile(
         description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
         description.opened_by(task);
         let at = names::OpenedOn::of(task, mount_id);
-        names::bind_unlinked(&description, path, at, parent);
+        names::bind_unlinked(&description, &ops, path, at, parent);
     }
 }
 

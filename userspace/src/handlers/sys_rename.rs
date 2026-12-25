@@ -460,7 +460,10 @@ fn rename_impl(
                 crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
                 crate::mqueue::notify_moved(new_path, old_path, new_is_dir);
                 // `d_exchange`: open files under either name follow it.
-                crate::fd::names::exchanged(&open_file_name(old_path), &open_file_name(new_path));
+                crate::fd::names::exchanged(
+                    (&open_file_name(old_path), &old_side.parent),
+                    (&open_file_name(new_path), &new_side.parent),
+                );
                 0
             }
             // A filesystem that cannot exchange answers EINVAL, as Linux's

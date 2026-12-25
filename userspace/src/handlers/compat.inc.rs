@@ -4176,6 +4176,14 @@ struct DirFdFile {
     dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
 }
 
+/// The directory `dir` as an open file of it.
+#[allow(dead_code)] // for a later part
+pub(crate) fn directory_file(
+    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+) -> alloc::sync::Arc<dyn narf_filesystem::FileOps> {
+    alloc::sync::Arc::new(DirFdFile { dir })
+}
+
 impl narf_filesystem::FileOps for DirFdFile {
     fn admits_caller(&self) -> bool {
         self.dir.admits_caller()
@@ -6143,7 +6151,7 @@ fn read_file_image(
     let name = description.name();
     // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file, on the
     // mount it was opened through.
-    let opened = crate::fd::open_without_descriptor(&ops, run);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_PATH);
     crate::fd::names::bind_again(&opened, description);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
@@ -11687,11 +11695,11 @@ fn opened_executable(
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;
     let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));
-    let opened = crate::fd::open_without_descriptor(&ops, run);
+    let opened = crate::fd::open_without_descriptor(&ops, run, crate::fd::O_PATH);
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);
-    names::bind(&opened, path, on, mount_root, false, ops.inode_key());
+    names::bind(&opened, &ops, path, on, mount_root);
     crate::proc_identity::ExecutableFile {
         ops,
         mount_id,

@@ -25,13 +25,14 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub mod locks;
+#[allow(dead_code)] // some of it is for a later part
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
@@ -142,6 +143,8 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// [`Self::is_unnotified`].
+    unnotified: AtomicBool,
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
     /// program runs from: until the last use of the description is gone. Before
     /// the superblock, as it holds the inode.
@@ -277,12 +280,13 @@ pub(crate) type Description = Arc<OpenFileDescription>;
 pub(crate) fn open_without_descriptor(
     ops: &Arc<dyn FileOps>,
     run: Option<Arc<WriteCount>>,
+    status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
         ops: Arc::clone(ops),
         offset: 0,
         flags: 0,
-        status_flags: O_PATH,
+        status_flags,
     };
     FdTable::description_with(&entry, 0, run)
 }
@@ -400,6 +404,25 @@ impl OpenFileDescription {
         if let Some(previous) = previous.filter(|previous| *previous != file) {
             locks::remove_description(previous, self.lock_owner());
         }
+    }
+
+    /// Whether it was opened by path.
+    #[allow(dead_code)] // for a later part
+    pub(crate) fn has_name(&self) -> bool {
+        self.name.lock().is_some()
+    }
+
+    /// `FMODE_NONOTIFY`: what is done by this file is told to nobody. So it is for
+    /// an `O_PATH` file, and for one that a fanotify event handed out.
+    #[allow(dead_code)] // for a later part
+    pub(crate) fn is_unnotified(&self) -> bool {
+        self.unnotified.load(Ordering::Relaxed) || self.status_flags() & O_PATH != 0
+    }
+
+    /// Whether it is to be one ([`Self::is_unnotified`]): for good, before anybody
+    /// else has it, or for as long as its open is not done.
+    pub(crate) fn set_unnotified(&self, unnotified: bool) {
+        self.unnotified.store(unnotified, Ordering::Relaxed);
     }
 
     /// Hold `active`, the superblock of the mount this file was opened
@@ -981,12 +1004,14 @@ impl FdTable {
         entry: FdEntry,
         landlock_denied: u32,
         writer: Option<Arc<WriteCount>>,
+        unnotified: bool,
     ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
         let description = Self::description_with(&entry, landlock_denied, writer);
+        description.set_unnotified(unnotified);
         self.set_with_description(fd, entry, description);
         true
     }
@@ -1048,6 +1073,7 @@ impl FdTable {
             fasync_waiter_id: next_fasync_waiter_id(),
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
+            unnotified: AtomicBool::new(false),
             mount: IrqSafeSpinLock::new(None),
             landlock_denied,
             signal_domain: IrqSafeSpinLock::new(None),
@@ -1421,11 +1447,10 @@ fn fresh_table() -> FdTable {
         if let Some(description) = t.description(fd) {
             names::bind(
                 &description,
+                &console,
                 String::from("/dev/console"),
                 names::OpenedOn::default(),
                 false,
-                false,
-                console.inode_key(),
             );
         }
     }
@@ -1562,6 +1587,7 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    unnotified: bool,
     kept: Option<Arc<KeptFile>>,
 }
 
@@ -1586,6 +1612,13 @@ impl FdReservation {
         self.landlock_denied = rights;
     }
 
+    /// The file to be installed is one that nobody is told of
+    /// ([`OpenFileDescription::is_unnotified`]).
+    #[allow(dead_code)] // for a later part
+    pub(crate) fn set_unnotified(&mut self) {
+        self.unnotified = true;
+    }
+
     /// The reserved descriptor number, for ioctls that copy it out to the
     /// caller before `fd_install` (Linux `sync_file_ioctl_merge`,
     /// `dma_buf_export_sync_file`).
@@ -1601,7 +1634,14 @@ impl FdReservation {
             return None;
         }
         let installed = with_table(self.task_id, |table| {
-            table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
+            let writer = self.writer.take();
+            table.install_reserved(
+                self.fd,
+                entry,
+                self.landlock_denied,
+                writer,
+                self.unnotified,
+            )
         })
         .unwrap_or(false);
         if installed {
@@ -1631,6 +1671,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        unnotified: false,
         kept: None,
     })
 }
