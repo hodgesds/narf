@@ -2114,11 +2114,13 @@ connection that socket owned).
 
 `NETLINK_SOCK_DIAG` accepts Linux `SOCK_DIAG_BY_FAMILY` /
 `inet_diag_req_v2` dumps for IPv4 and IPv6 TCP and UDP. It filters by the requested
-Linux socket-state mask and emits `inet_diag_msg` records from
-namespace-scoped transport snapshots, followed by
-`NLMSG_DONE`. Aligned requests may be batched, their sequences remain
+Linux socket-state mask and emits `inet_diag_msg` records from the
+transport tables of the namespace, a few at a time as they are read, followed by
+`NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
+request; `UserSockets::udp` gives it the sockets of programs behind a
+`UserUdpPlace`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
-successful query. Messages without `NLM_F_REQUEST` return `EINVAL`.
+successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a

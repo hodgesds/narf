@@ -74,6 +74,7 @@ pub(crate) mod proc_sockets;
 mod sockopt;
 pub(crate) mod tcp_port;
 mod tstamp;
+mod udp_diag;
 mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
@@ -9653,6 +9654,7 @@ impl SocketFile {
     }
 
     fn dispatch_netlink_sock_diag(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        use narf_net::netlink_dump::NoSocket;
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
@@ -9661,47 +9663,10 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                let udp4: Vec<_> = udp_snapshot_in(self.net_ns_id())
-                    .into_iter()
-                    .map(|socket| {
-                        // inet_diag_sockid carries IPv4 in the first word.
-                        let widen = |addr: [u8; 4]| {
-                            let mut out = [0; 16];
-                            out[..4].copy_from_slice(&addr);
-                            out
-                        };
-                        narf_net::netlink_diag::UdpDiagRecord {
-                            state: socket.state_code,
-                            local_addr: widen(socket.local_addr),
-                            local_port: socket.local_port,
-                            remote_addr: widen(socket.remote_addr),
-                            remote_port: socket.remote_port,
-                            tx_queue: socket.tx_queue,
-                            rx_queue: socket.rx_queue,
-                            uid: socket.uid,
-                            inode: socket.inode,
-                        }
-                    })
-                    .collect();
-                let udp6: Vec<_> = udp6_snapshot_in(self.net_ns_id())
-                    .into_iter()
-                    .map(|socket| narf_net::netlink_diag::UdpDiagRecord {
-                        state: socket.state_code,
-                        local_addr: socket.local_addr,
-                        local_port: socket.local_port,
-                        remote_addr: socket.remote_addr,
-                        remote_port: socket.remote_port,
-                        tx_queue: socket.tx_queue,
-                        rx_queue: socket.rx_queue,
-                        uid: socket.uid,
-                        inode: socket.inode,
-                    })
-                    .collect();
                 // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
                 let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
-                    udp4: &udp4,
-                    udp6: &udp6,
+                    udp: udp_diag::sockets_from,
                     tcp_identity: crate::handlers::tcb_socket,
                     tcp_ulp_info: if net_admin {
                         ktls::diag_ulp_info
@@ -9711,12 +9676,9 @@ impl SocketFile {
                 };
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
                     let mut replies = answer.unwrap_or_else(|| {
-                        narf_net::netlink_diag::build_replies_in_with(
-                            self.net_ns_id(),
-                            request,
-                            &user,
-                        )
-                        .unwrap_or_default()
+                        narf_net::netlink_diag::answer(self.net_ns_id(), request, user)
+                            .map(|answer| answer.into_messages(false, &NoSocket))
+                            .unwrap_or_default()
                     });
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
                     if let Err(error) = self.queue_netlink_replies(request, replies) {

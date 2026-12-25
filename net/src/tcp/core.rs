@@ -46,6 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
+use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
@@ -2730,30 +2731,84 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {
     let mut out = Vec::new();
-    for shard in TCB_TABLE.iter() {
-        let table = shard.lock();
-        let Some(table) = table.as_ref() else {
-            continue;
-        };
-        for (&id, tcb) in table.iter() {
-            let tcb = tcb.lock();
-            if tcb.net_ns_id != net_ns_id || !tcb.is_ipv6 {
-                continue;
-            }
-            out.push(Tcb6Snapshot {
-                id,
-                local_addr: tcb.local_addr6,
-                local_port: tcb.local_port,
-                remote_addr: tcb.remote_addr6,
-                remote_port: tcb.remote_port,
-                state_code: tcp_state_code(tcb.state),
-                tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
-                rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
-                retrnsmt: tcb.rto_count,
-            });
+    let mut place = TcbPlace::default();
+    while let Some(connections) = connections_from(net_ns_id, true, place) {
+        for (at, connection) in connections {
+            place = at;
+            out.extend(connection);
         }
     }
     out
+}
+
+/// A place in the table of connections and listeners, for a listing that is made
+/// in pieces: behind the one with the id `last` of `shard`. The default is before
+/// the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcbPlace {
+    shard: usize,
+    last: u32,
+}
+
+/// The next few entries behind `place`, each with the place behind it, and `None`
+/// when there are no more. One that is not of the namespace or of the family is
+/// there without what it is. An IPv4 address is in the first word of the field, as
+/// in `inet_diag_sockid`.
+pub fn connections_from(
+    net_ns_id: u64,
+    ipv6: bool,
+    place: TcbPlace,
+) -> Option<Vec<(TcbPlace, Option<Tcb6Snapshot>)>> {
+    /// So many are taken with the lock over the shard held.
+    const TAKEN: usize = 32;
+    let mut from = place;
+    let taken = loop {
+        let table = TCB_TABLE.get(from.shard)?.lock();
+        let behind: (Bound<u32>, Bound<u32>) = (Bound::Excluded(from.last), Bound::Unbounded);
+        let entries = table.iter().flat_map(|table| table.range(behind));
+        let taken: Vec<_> = entries
+            .take(TAKEN)
+            .map(|(id, tcb)| (*id, tcb.clone()))
+            .collect();
+        if !taken.is_empty() {
+            break taken;
+        }
+        from = TcbPlace {
+            shard: from.shard + 1,
+            last: 0,
+        };
+    };
+    let widen = |addr: [u8; 4]| {
+        let mut wide = [0; 16];
+        wide[..4].copy_from_slice(&addr);
+        wide
+    };
+    let of = |(id, tcb): (u32, Arc<IrqSafeSpinLock<Tcb>>)| {
+        let tcb = tcb.lock();
+        let (local_addr, remote_addr) = if ipv6 {
+            (tcb.local_addr6, tcb.remote_addr6)
+        } else {
+            (widen(tcb.local_addr), widen(tcb.remote_addr))
+        };
+        let wanted = tcb.net_ns_id == net_ns_id && tcb.is_ipv6 == ipv6;
+        let connection = wanted.then(|| Tcb6Snapshot {
+            id,
+            local_addr,
+            local_port: tcb.local_port,
+            remote_addr,
+            remote_port: tcb.remote_port,
+            state_code: tcp_state_code(tcb.state),
+            tx_queue: tcb.send_buf.len().min(u32::MAX as usize) as u32,
+            rx_queue: (tcb.recv_buf.limit as u32).saturating_sub(tcb.recv_buf.free_window()),
+            retrnsmt: tcb.rto_count,
+        });
+        let at = TcbPlace {
+            shard: from.shard,
+            last: id,
+        };
+        (at, connection)
+    };
+    Some(taken.into_iter().map(of).collect())
 }
 
 /// Map the in-tree `TcpState` enum onto Linux's tcp_state numbering
