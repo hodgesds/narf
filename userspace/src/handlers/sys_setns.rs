@@ -115,7 +115,10 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
             // can fail.
             if let crate::namespaces::HeldNs::Time(ns) = &held {
                 ctx.set_return(match crate::time_ns::join(caller, ns) {
-                    Ok(()) => SyscallReturn::ok(0),
+                    Ok(()) => {
+                        crate::perf_event::on_namespaces(caller);
+                        SyscallReturn::ok(0)
+                    }
                     Err(errno) => errno_ret(errno),
                 });
                 return;
@@ -149,6 +152,7 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
                 let active = || Some(Arc::clone(&root.active));
                 set_fs_root(caller, root.path.clone(), active(), pin());
                 set_fs_pwd(caller, alloc::string::String::from("/"), active(), pin());
+                crate::perf_event::on_namespaces(caller);
                 ctx.set_return(SyscallReturn::ok(0));
                 return;
             }
@@ -157,6 +161,7 @@ pub(crate) fn sys_setns(ctx: &mut dyn TrapContext) {
             // that namespace. The re-entry EINVAL above keeps that from being
             // a way to regain dropped capabilities.
             if crate::namespaces::install_held_ns(caller, outer, &held, nstype) {
+                crate::perf_event::on_namespaces(caller);
                 ctx.set_return(SyscallReturn::ok(0));
             } else {
                 // The fd names a namespace, but not one of the type the

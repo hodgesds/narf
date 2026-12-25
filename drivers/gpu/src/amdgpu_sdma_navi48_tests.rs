@@ -777,10 +777,16 @@ fn sdma_navi48_client_job_frame_matches_linux() -> TestResult {
         14,
         (gc + 0x1690 + 6) << 2,
         1,
-        // Engine 11's request, then its ACK for VMID 3.
+        // Engine 11's request, a read of it, then its ACK for VMID 3.
         14,
         (gc + 0x1647 + 11) << 2,
         1 << 3 | 0x1f << 19,
+        8 | 3 << 28,
+        (gc + 0x1647 + 11) << 2,
+        0,
+        0,
+        0,
+        0x0fff_000a,
         8 | 3 << 28,
         (gc + 0x1659 + 11) << 2,
         0,
@@ -802,10 +808,10 @@ fn sdma_navi48_client_job_frame_matches_linux() -> TestResult {
         0x0fff_000a,
     ];
     want.extend(hdp);
-    // 30 dwords so far: four NOPs end the first INDIRECT at 40.
-    want.extend([0; 4]);
+    // 36 dwords so far: six NOPs end the first INDIRECT at 48.
+    want.extend([0; 6]);
     want.extend([4 | 3 << 16, 0x0000_1000, 2, 64, 0, 0]);
-    // The second starts at 40: two NOPs, ending it at 48.
+    // The second starts at 48: two NOPs, ending it at 56.
     want.extend([0; 2]);
     want.extend([4 | 3 << 16, 0x0000_2020, 2, 8, 0, 0]);
     want.extend([0x30005, 0x0000_5040, 8, 7]);
@@ -855,13 +861,14 @@ kernel_test_in!(
     sdma_navi48_client_job_frame_matches_linux
 );
 
-/// The ring writes the user fence as two SDMA_OP_WRITE packets after the
-/// job fence, high dword first: a client polling the slot sees the ticket
-/// only once the IBs ran, and never a newer low half under an older high
-/// half. With no user fence the frame carries no such write at all. (The
+/// The ring writes the user fence as sdma_v7_0_ring_emit_fence does, one
+/// FENCE packet for each half and the low one first, after the IBs and before
+/// the job fence: nothing more is written once the job's end is seen. With no
+/// user fence the frame carries no such write at all. A flush of VMID 0 and
+/// its report open the frame. (The
 /// Fake executes WRITE packets for kernel jobs; it cannot execute a client
 /// job's INDIRECT packets, so this stays a frame check.)
-fn sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence() -> TestResult {
+fn sdma_navi48_client_job_writes_the_user_fence_before_the_job_fence() -> TestResult {
     use crate::amdgpu_gfx12_queue::Job;
     let gc = (GC / 4) as u32;
     let oss = (OSS / 4) as u32;
@@ -877,19 +884,16 @@ fn sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence() -> TestRes
         return TestResult::Fail("frame refused");
     };
     let job_fence = [0x30005, 0x0000_5040, 8, 7];
-    let high = [2, 0x0000_1004, 0xc, 0, 2];
-    let low = [2, 0x0000_1000, 0xc, 0, 7];
+    let low = [0x30005, 0x0000_1000, 0xc, 7];
+    let high = [0x30005, 0x0000_1004, 0xc, 2];
     let Some(at_job) = words.windows(4).position(|w| w == job_fence) else {
         return TestResult::Fail("no SDMA fence in the frame");
     };
-    let Some(at_high) = words.windows(5).position(|w| w == high) else {
-        return TestResult::Fail("no SDMA write for the user fence's high dword");
+    let Some(at_low) = words.windows(4).position(|w| w == low) else {
+        return TestResult::Fail("no SDMA fence for the user fence's low dword");
     };
-    let Some(at_low) = words.windows(5).position(|w| w == low) else {
-        return TestResult::Fail("no SDMA write for the user fence's low dword");
-    };
-    if at_high < at_job || at_low <= at_high {
-        return TestResult::Fail("the user fence was not written after the job fence, high first");
+    if words[at_low + 4..at_low + 8] != high || at_job != at_low + 8 {
+        return TestResult::Fail("the user fence was not written before the job fence, low first");
     }
     let plain = job_words(
         &Job {
@@ -903,14 +907,55 @@ fn sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence() -> TestRes
         7,
     )
     .unwrap();
-    if plain.windows(5).any(|w| w == high || w == low) {
+    if plain.windows(4).any(|w| w == high || w == low) {
         return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    let flushed = job_words(
+        &Job {
+            gart_flush: Some((0xc_0000_2000, 5)),
+            ..job
+        },
+        gc,
+        oss,
+        nbio,
+        fence,
+        7,
+    )
+    .unwrap();
+    // Engine 11's request for VMID 0 alone, the read of it that resets the
+    // ACK, the wait for the ACK, then the report.
+    let (req, ack) = ((gc + 0x1647 + 11) << 2, (gc + 0x1659 + 11) << 2);
+    let flush = [
+        [14, req, 1 | 0x1f << 19].as_slice(),
+        &[8 | 3 << 28, req, 0, 0, 0, 0x0fff_000a],
+        &[8 | 3 << 28, ack, 0, 1, 1, 0x0fff_000a],
+        &[0x30005, 0x2000, 0xc, 5, 0x30005, 0x2004, 0xc, 0],
+    ]
+    .concat();
+    if flushed[..flush.len()] != flush[..] {
+        return TestResult::Fail("the flush of VMID 0 and its report must open the frame");
+    }
+    // The largest job: every IB, everything a frame can carry.
+    let largest = Job {
+        mem_sync: true,
+        user_fence: job.user_fence,
+        gart_flush: Some((0xc_0000_2000, 5)),
+        ..Job::new(
+            3,
+            0x42,
+            0x1_0000_8001,
+            &[(0x2_0000_1000, 64); crate::amdgpu_gfx12_queue::MAX_JOB_IBS],
+        )
+        .unwrap()
+    };
+    if job_words(&largest, gc, oss, nbio, fence, 7).is_err() {
+        return TestResult::Fail("the largest job must fit its slot");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu_sdma_navi48",
-    sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence
+    sdma_navi48_client_job_writes_the_user_fence_before_the_job_fence
 );
 
 /// Client jobs fill 256-dword slots after the proofs' 48 dwords (the first

@@ -3397,9 +3397,11 @@ impl Drop for Routed {
 
 /// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
 /// on its way makes the connection send it again in segments that fit; one
-/// that quotes another sequence number changes nothing.
+/// that quotes another sequence number changes nothing. The loss is no sign of
+/// congestion (`tcp_simple_retransmit`).
 fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
     use crate::tcp::core::{self as tcp, ConnectStatus};
+    use crate::tcp::recovery::CaState;
     let hosts = Routed::new("v6e2e-pmtu-tcp");
     let Ok(id) = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()) else {
         return TestResult::Fail("setup: connect failed");
@@ -3473,6 +3475,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         if !segments(&drain_v6()).is_empty() || ipv6_stack::path_mtus_held_in(0) != 0 {
             return Err("a message that is not to be believed set the path MTU");
         }
+        let window = tcp::__with_tcb(id, |t| t.cong.cwnd / t.cong.mss).unwrap_or(0);
         hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
         let again = segments(&drain_v6());
         if again != [(first, 1240), (first.wrapping_add(1240), 760)] {
@@ -3480,6 +3483,24 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         }
         if ipv6_stack::path_mtu_to(0, &hosts.remote).map(|(mtu, _)| mtu) != Some(1300) {
             return Err("the path MTU is not known to the next connection");
+        }
+        let after = tcp::__with_tcb(id, |t| {
+            (
+                t.loss.ca_state,
+                t.rto_count,
+                t.loss.undo_marker,
+                t.cong.cwnd / t.cong.mss,
+                t.snd_nxt.wrapping_sub(first),
+            )
+        });
+        if window == 0 || after != Some((CaState::Loss, 0, None, window, 2000)) {
+            return Err("want the Loss state with the window as it was and no timeout");
+        }
+        // What was resent in a size that is too large again is lost again.
+        hosts.too_big(1280, &sent[0][ETH_HDR_LEN..]);
+        let again = segments(&drain_v6());
+        if again != [(first, 1220), (first.wrapping_add(1220), 780)] {
+            return Err("a second Packet Too Big did not resend what is too large");
         }
         Ok(())
     })();
@@ -3708,3 +3729,226 @@ fn smoke_v6_mc_hw_addr_registration() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_mc_hw_addr_registration);
+
+/// `ipv6_rcv`, `ip6_input`, `__ip6_local_out`: what netfilter drops on its way
+/// in is not answered, and an answer that it drops does not leave.
+fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
+    use crate::netfilter::filter;
+    use crate::netlink_nft_tests::drop_all;
+
+    const IFACE: &str = "v6e2e-nf";
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x43];
+    const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x98];
+    const PEER_IP: [u8; 16] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x98];
+    const NFPROTO_INET: u8 = 1;
+    const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    reset_v6(IFACE, MAC);
+    crate::netfilter::__reset_all_for_test();
+    filter::init_all_default_hooks();
+    let ll = addrs::link_local_from_mac(MAC);
+    slaac::link_local(IFACE, MAC, 0);
+    slaac::dad_passed(IFACE, &ll);
+    seed_peer(IFACE, PEER_IP, PEER_MAC);
+    let body = crate::ipv6::icmp6_sock::build_echo_request(0xBEEF, 8, b"narf-v6");
+    let request = build_icmpv6_frame(PEER_MAC, MAC, PEER_IP, ll, &body);
+    // Frames sent in answer to an Echo Request, and what becomes of a
+    // datagram that the host sends to itself.
+    let answers = || {
+        let _ = drain_v6();
+        ipv6_stack::rx_frame(IFACE, &request[ETH_HDR_LEN..]);
+        let local = ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x");
+        (drain_v6().len(), local)
+    };
+    let refused = Err(ipv6_stack::Udp6SendError::NotPermitted);
+    // Hooks 0, 1, 3 and 4: prerouting, input, output and postrouting.
+    let expected = [
+        (None, (1, Ok(true))),
+        (Some(0), (0, Ok(false))),
+        (Some(1), (0, Ok(false))),
+        (Some(2), (1, Ok(true))),
+        (Some(3), (0, refused)),
+        (Some(4), (0, refused)),
+    ];
+    let mut wrong = false;
+    for (hook, seen) in expected {
+        filter::__reset_for_test();
+        if let Some(hook) = hook {
+            wrong |= !drop_all(0, NFPROTO_INET, hook);
+        }
+        wrong |= answers() != seen;
+    }
+    // A message that the output chain drops does not wait for a neighbour, and
+    // the neighbour is not asked for (`__ip6_local_out` comes first).
+    let mut cold = PEER_IP;
+    cold[15] = 0x97;
+    let ask = || {
+        let waiting = ipv6_stack::__pending_icmp6_test_count(0);
+        let sent = ipv6_stack::send_icmp6(IFACE, ll, cold, &body, 64);
+        (sent, ipv6_stack::__pending_icmp6_test_count(0) - waiting)
+    };
+    filter::__reset_for_test();
+    wrong |= !drop_all(0, NFPROTO_INET, 3);
+    wrong |= ask() != (Err(ipv6_stack::Icmp6SendError::NotPermitted), 0);
+    filter::__reset_for_test();
+    wrong |= ask() != (Err(ipv6_stack::Icmp6SendError::NeighborPending), 1);
+    crate::netfilter::__reset_all_for_test();
+    iface::unregister(IFACE);
+    if wrong {
+        return TestResult::Fail("an IPv6 packet passed a chain that drops it, or none");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_netfilter_hooks_see_every_packet);
+
+/// `ip6_forward`, `ip6_output`: a packet that waits for its neighbour has met
+/// the hooks, whole, before it is cut into fragments, and meets none when the
+/// neighbour answers. One that they drop does not wait.
+fn smoke_v6_waiting_packets_meet_the_hooks_once() -> TestResult {
+    use crate::netfilter::{filter, nf_register_hook, HookPoint, PktCtx, Verdict};
+    use crate::netlink_nft_tests::drop_all;
+    use narf_lib::sysctl::ipv6::{set_device, Key};
+
+    /// Where a packet met a hook, its protocol and its length.
+    type Met = (HookPoint, u8, usize);
+    static MET: IrqSafeSpinLock<Vec<Met>> = IrqSafeSpinLock::new(Vec::new());
+    /// Takes down what the test sends, not neighbour discovery.
+    fn note(ctx: &mut PktCtx<'_>) -> Verdict {
+        let packet = ctx.packet();
+        let len = packet.len();
+        if let Some(&proto) = packet.get(6) {
+            if matches!(proto, NEXT_HEADER_TCP | NEXT_HEADER_UDP) || len > 1000 {
+                MET.lock().push((ctx.hook, proto, len));
+            }
+        }
+        Verdict::Accept
+    }
+    const NFPROTO_INET: u8 = 1;
+
+    let hosts = Routed::new("v6e2e-nfwait");
+    // What is down forwards nothing.
+    iface::set_link_state(hosts.iface, true);
+    crate::netfilter::__reset_all_for_test();
+    filter::init_all_default_hooks();
+    for point in [
+        HookPoint::Forward,
+        HookPoint::LocalOut,
+        HookPoint::PostRouting,
+    ] {
+        nf_register_hook(point, 1000, note);
+    }
+    // The packets for the router while its address is unknown: the hooks that
+    // they met, and what is on the wire once it has answered.
+    let waits = |send: &dyn Fn() -> bool| -> Option<(Vec<Met>, Vec<Vec<u8>>)> {
+        let on_the_wire = || -> Vec<Vec<u8>> {
+            drain_v6()
+                .iter()
+                .filter(|frame| {
+                    matches!(
+                        frame.get(ETH_HDR_LEN + 6),
+                        Some(&(NEXT_HEADER_FRAGMENT | NEXT_HEADER_TCP | NEXT_HEADER_UDP))
+                    )
+                })
+                .map(|frame| frame[ETH_HDR_LEN..].to_vec())
+                .collect()
+        };
+        ndp::neigh_remove(hosts.iface, &Routed::ROUTER);
+        let _ = drain_v6();
+        MET.lock().clear();
+        let waiting = send() && on_the_wire().is_empty();
+        seed_peer(hosts.iface, Routed::ROUTER, Routed::ROUTER_MAC);
+        let met = ::core::mem::take(&mut *MET.lock());
+        waiting.then(|| (met, on_the_wire()))
+    };
+    let echo = || {
+        ipv6_stack::send_echo_request(hosts.iface, hosts.remote, 0x77, 1, &[0x5a; 2000])
+            == Err(ipv6_stack::Icmp6SendError::NeighborPending)
+    };
+    let connect = || {
+        crate::tcp::core::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()).is_ok()
+    };
+    let mut from_the_link = hosts.local;
+    from_the_link[15] = 5;
+    let mut transit = Ipv6Header {
+        version: 6,
+        payload_length: 1200,
+        next_header: NEXT_HEADER_UDP,
+        hop_limit: 64,
+        src_ip: from_the_link,
+        dst_ip: hosts.remote,
+        ..Default::default()
+    }
+    .encode()
+    .to_vec();
+    transit.resize(IPV6_HDR_LEN + 1200, 0);
+    let forward = || crate::ip_forward::try_forward6(0, hosts.iface, &transit);
+
+    let result = (|| {
+        // No hook sees a packet of a namespace without a chain. These do not
+        // meet this one, which drops what comes in.
+        if !drop_all(0, NFPROTO_INET, 1) {
+            return Err("setup: a chain was refused");
+        }
+        let Some((met, packets)) = waits(&echo) else {
+            return Err("a large echo request did not wait for the router");
+        };
+        let whole = [
+            (HookPoint::LocalOut, NEXT_HEADER_ICMPV6, 2048),
+            (HookPoint::PostRouting, NEXT_HEADER_ICMPV6, 2048),
+        ];
+        if met != whole {
+            return Err("want each output hook to see the echo request once, and whole");
+        }
+        if packets.len() != 2 || packets.iter().any(|packet| packet.len() > 1500) {
+            return Err("want the echo request on the wire in two fragments");
+        }
+        let Some((met, packets)) = waits(&connect) else {
+            return Err("a SYN did not wait for the router");
+        };
+        let once = matches!(
+            met.as_slice(),
+            [
+                (HookPoint::LocalOut, NEXT_HEADER_TCP, _),
+                (HookPoint::PostRouting, NEXT_HEADER_TCP, _),
+            ]
+        );
+        if !once || packets.len() != 1 {
+            return Err("want each output hook to see the SYN once, and one SYN sent");
+        }
+        crate::tcp::core::__reset_for_test();
+        set_device(hosts.iface, Key::Forwarding, 1);
+        let Some((met, packets)) = waits(&forward) else {
+            return Err("a packet in transit did not wait for the next router");
+        };
+        let whole = [
+            (HookPoint::Forward, NEXT_HEADER_UDP, 1240),
+            (HookPoint::PostRouting, NEXT_HEADER_UDP, 1240),
+        ];
+        if met != whole {
+            return Err("want the forward and postrouting hooks to see the packet once");
+        }
+        if !matches!(packets.as_slice(), [packet] if packet.len() == 1240 && packet[7] == 63) {
+            return Err("want the packet forwarded with one hop less");
+        }
+        // Hooks 2 and 4: forward and postrouting.
+        for hook in [2, 4] {
+            filter::__reset_for_test();
+            if !drop_all(0, NFPROTO_INET, hook) {
+                return Err("setup: a chain was refused");
+            }
+            if waits(&forward).is_none_or(|(_, packets)| !packets.is_empty()) {
+                return Err("a packet that a chain drops was forwarded");
+            }
+        }
+        Ok(())
+    })();
+    iface::set_link_state(hosts.iface, false);
+    narf_lib::sysctl::ipv6::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    crate::tcp::core::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_waiting_packets_meet_the_hooks_once);

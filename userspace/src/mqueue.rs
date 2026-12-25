@@ -2301,6 +2301,8 @@ struct FanGroup {
     reports_fd: bool,
     /// The user who made the group (`fanotify_data.ucounts`).
     held: Holding,
+    /// `event_f_flags`, for the descriptors of its events.
+    file_flags: u32,
     /// `FAN_UNLIMITED_MARKS`: its marks are not counted.
     unlimited_marks: bool,
     /// Absolute path → mark (inode marks only).
@@ -2661,6 +2663,12 @@ pub(crate) fn fanotify_drain(group_id: u64, max: usize) -> Vec<FanEvent> {
     out
 }
 
+/// The flags to open the objects of a group's events with. LINUX-GAP: only
+/// `O_NOATIME` counts; they are open for reading whatever the group asked for.
+pub(crate) fn fanotify_file_flags(group_id: u64) -> u32 {
+    with_fanotify(|groups| groups.get(&group_id).map_or(0, |group| group.file_flags))
+}
+
 /// True once any fanotify group has been created — a cheap guard so
 /// sys_read skips the fd-table probe on the common (no-fanotify) path.
 pub(crate) fn fanotify_active() -> bool {
@@ -2758,6 +2766,7 @@ pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
             FanGroup {
                 reports_fd: flags & (FANOTIFY_FID_BITS | FAN_REPORT_MNT) == 0,
                 held,
+                file_flags: event_f_flags as u32,
                 unlimited_marks: flags & FAN_UNLIMITED_MARKS != 0,
                 marks: BTreeMap::new(),
                 events: VecDeque::new(),

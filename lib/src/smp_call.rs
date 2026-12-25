@@ -18,7 +18,8 @@
 //! mailbox.
 //!
 //! The function runs in interrupt context, possibly on top of a lock spin
-//! on the target: it must be short, must not take a lock, sleep or
+//! on the target: it must be short, must not wait for a lock that such code
+//! may hold (it may try one, and have the caller call again), sleep or
 //! allocate, and must not call back into this module. An MSR access or a
 //! counter read is the intended use.
 //!

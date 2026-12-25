@@ -952,10 +952,22 @@ pub fn set_user_perf_switch_hook(hook: fn(u64, bool)) {
     USER_PERF_SWITCH_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// Whether the task that each CPU last told the perf hook of leaving it was
+/// taken off it while it could have gone on.
+static PERF_SWITCH_PREEMPTED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// For the hook of [`set_user_perf_switch_hook`], when a task leaves the
+/// current CPU: whether it is still runnable (`task->on_rq`), taken off by a
+/// preemption.
+pub fn perf_switch_preempted() -> bool {
+    PERF_SWITCH_PREEMPTED[this_cpu()].load(Ordering::Relaxed)
+}
+
 #[inline]
-fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
+fn user_perf_switch(task: u64, running: bool, kernel_task: &KernelTask) {
     #[cfg(feature = "instruction-quantum")]
-    instruction_switch(_kernel_task, running);
+    instruction_switch(kernel_task, running);
     // The userspace perf registry owns this global fast gate and toggles it on
     // the same 0<->1 live-event transitions that make the switch hook useful.
     // Keep ordinary task switches to one predictable load/branch rather than
@@ -965,6 +977,10 @@ fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
     }
     let hook = USER_PERF_SWITCH_HOOK.load(Ordering::Acquire);
     if hook != 0 {
+        if !running {
+            let preempted = kernel_task.preempted.load(Ordering::Relaxed);
+            PERF_SWITCH_PREEMPTED[this_cpu()].store(preempted, Ordering::Relaxed);
+        }
         // SAFETY: only `set_user_perf_switch_hook` writes this slot.
         let hook: fn(u64, bool) = unsafe { core::mem::transmute(hook) };
         hook(task, running);
@@ -1763,6 +1779,29 @@ fn task_wake_cell(task: &KernelTask) -> Option<&crate::WakeCell> {
     Some(unsafe { &*ptr })
 }
 
+/// Whether `task` is about to stop on its way to user mode: see
+/// [`crate::WakeCell`]'s `at_user`.
+#[inline]
+fn stops_at_user(task: &KernelTask, stops: bool) {
+    if let Some(cell) = task_wake_cell(task) {
+        cell.at_user.store(stops, Ordering::Release);
+    }
+}
+
+/// The task of `cell` is about to be dispatched with nothing left of its
+/// `cpu.max`. It may own what others wait for, so it goes on inside the kernel, and
+/// comes back to the executor where it would return to user mode, whether or not a
+/// tick comes before (`task_throttle_setup_work`).
+#[cfg(feature = "cgroup")]
+pub(crate) fn stop_at_user(cell: &crate::WakeCell) {
+    let task = cell.stackful.load(Ordering::Acquire);
+    if !task.is_null() {
+        // SAFETY: the caller is the executor that holds the task's slot, which
+        // keeps the task alive.
+        unsafe { (*task).need_resched.store(true, Ordering::Release) };
+    }
+}
+
 /// `task` is about to switch out on its own stack: see
 /// [`crate::WakeCell::stamp_depart`]. Every switch-out that can be resumed
 /// calls this, after the wake that keeps a preempted task runnable.
@@ -2309,10 +2348,6 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     current_ref
         .domain_byte
         .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-    if preempted {
-        current_ref.preempted.store(false, Ordering::Release);
-        root_ref.preempted.store(true, Ordering::Release);
-    }
     if current_ref.completed.load(Ordering::Acquire) {
         // SAFETY: same owned target-cell reference established above.
         unsafe { (*target).flag.store(true, Ordering::Release) };
@@ -2334,6 +2369,11 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     // SAFETY: same owned target-cell reference established above.
     user_perf_switch(unsafe { (*target).task }, false, current_ref);
     user_perf_switch(root_cell.task, true, root_ref);
+    // Only now, since the first of the two looks at the target's flag.
+    if preempted {
+        current_ref.preempted.store(false, Ordering::Release);
+        root_ref.preempted.store(true, Ordering::Release);
+    }
     // Whether the next switch lands in the root itself or in its executor
     // continuation, the root's own accounting context is the one to resume.
     current_ref
@@ -2791,21 +2831,23 @@ fn this_cpu() -> usize {
 
 /// `set_task_cpu`: the task of `last_cpu` (`u32::MAX` before it first ran) comes
 /// to `cpu`, where only that CPU calls this. Writes nothing if it was there
-/// before.
+/// before. Returns whether it comes from another CPU.
 #[inline]
 pub(crate) fn note_cpu(
     last_cpu: &AtomicU32,
     cpu: u32,
     cputime: Option<&crate::cputime::TaskCputime>,
-) {
+) -> bool {
     let before = last_cpu.load(Ordering::Relaxed);
     if before == cpu {
-        return;
+        return false;
     }
     last_cpu.store(cpu, Ordering::Release);
-    if let Some(cputime) = cputime.filter(|_| before != u32::MAX) {
+    let migrated = before != u32::MAX;
+    if let Some(cputime) = cputime.filter(|_| migrated) {
         cputime.note_migration();
     }
+    migrated
 }
 
 /// Stamp the start of `task`'s slice on `cpu`. Single definition for every
@@ -2897,10 +2939,14 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
     // hrtick (Linux CONFIG_SCHED_HRTICK): (re)arm the per-task one-shot slice
     // timer so the task is preempted precisely at slice exhaustion instead of at
     // the next coarse periodic tick. Compiled out (and `cpu` unused) by default.
-    if let Some(control) = task.user_scheduling.as_ref() {
+    let migrated = if let Some(control) = task.user_scheduling.as_ref() {
         let cputime = task_wake_cell(task).and_then(|cell| cell.cputime.as_deref());
-        note_cpu(&control.last_cpu, cpu as u32, cputime);
-    }
+        note_cpu(&control.last_cpu, cpu as u32, cputime)
+    } else {
+        note_cpu(&task.last_cpu, cpu as u32, None)
+    };
+    // For the switch hook, which runs next.
+    narf_lib::perf::slice_starts(migrated);
     #[cfg(feature = "hrtick")]
     crate::hrtick::arm(cpu, slice_start, task.slice_cycles.load(Ordering::Acquire));
 }
@@ -3108,6 +3154,9 @@ pub struct KernelTask {
     /// The CPU's interrupt cycles when this slice started, so that the time
     /// interrupts took since then is not counted as the task's.
     slice_irq_start: AtomicU64,
+    /// The CPU a kernel task last ran on, `u32::MAX` before it first did. A user
+    /// task has it in `user_scheduling`.
+    last_cpu: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -3413,6 +3462,7 @@ impl KernelTask {
         let mut me = Box::new(KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
+            last_cpu: AtomicU32::new(u32::MAX),
             future: Box::pin(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
@@ -5123,6 +5173,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     }
     task.preempted.store(true, Ordering::Release);
     if from_user {
+        stops_at_user(task, true);
         user_fpu_save();
     }
     CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
@@ -5271,6 +5322,8 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
     unsafe {
         (*task_ptr).preempted.store(true, Ordering::Release);
     }
+    // SAFETY: same live task.
+    stops_at_user(unsafe { &*task_ptr }, true);
     // Save the user FPU before another task clobbers XMM/x87, and clear CURRENT
     // so a tick during the switch-out window can't re-preempt us.
     user_fpu_save();
@@ -5889,7 +5942,10 @@ pub unsafe fn maybe_resched_syscall_exit() {
         // own-stack park paths (own_stack_park / wait4) switch out the same way.
         // A user task's system call is not preempted (`no_preempt`), so `cpu`
         // and `p` are still right.
+        stops_at_user(&*p, true);
         yield_current_stackful_from(cpu, p, false, preempt_disable());
+        // The dispatch has cleared it, if there was one.
+        stops_at_user(&*p, false);
     }
 }
 
@@ -6001,7 +6057,7 @@ pub unsafe fn finish_user_return() {
 /// The part of [`finish_user_return`] for a task that enters user mode without
 /// returning to it: its first entry, and the entry into the program of an exec.
 /// A task that was evicted from its core since it was dispatched
-/// (`core_sched`) picks again first.
+/// (`core_sched`), or has used up its `cpu.max`, goes back to the executor first.
 ///
 /// Returns with interrupts masked, and the caller enters user mode without
 /// unmasking them: an eviction from here on interrupts user mode.
@@ -6015,12 +6071,13 @@ pub unsafe fn settle_core_before_user_entry() {
         // interrupt state.
         unsafe { narf_arch::disable_interrupts() };
         let cpu = this_cpu();
-        if !crate::core_sched::must_leave(cpu)
-            || !USE_OWN_STACK.load(Ordering::Acquire)
-            || CURRENT_STACKFUL_TASK.inner[cpu]
-                .load(Ordering::Acquire)
-                .is_null()
-        {
+        let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
+        if p.is_null() || !USE_OWN_STACK.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: the in-flight own-stack poll pins the current task.
+        let requested = unsafe { (*p).need_resched.load(Ordering::Acquire) };
+        if !requested && !crate::core_sched::must_leave(cpu) {
             return;
         }
         // SAFETY: on the task's own stack with no lock held, per the contract.
@@ -6064,10 +6121,23 @@ pub fn guest_entry_must_wait() -> bool {
 /// whom [`guest_entry_must_wait`] speaks (Linux `__schedule` clears
 /// `TIF_NEED_RESCHED`). What comes after this call counts again. The mark of an
 /// eviction stays: only the next pick clears it.
+///
+/// Between two turns of its guest the task holds nothing that others wait for, so
+/// `cpu.max` may keep it out as on the way to user mode
+/// (`xfer_to_guest_mode_handle_work` runs `throttle_cfs_rq_work` too). The next
+/// dispatch ends that.
 pub fn resched_requests_served() {
     let cpu = this_cpu();
     crate::clear_need_resched(cpu);
     let _ = crate::user_policy::take_request(cpu);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: the in-flight own-stack poll pins the current task.
+            stops_at_user(unsafe { &*p }, true);
+        }
+    }
 }
 
 /// Take in the wakes that this CPU has been told of since its executor last did,
@@ -13121,6 +13191,27 @@ pub mod tests {
     );
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("scheduler/stackful", smoke_syscall_exit_hint_is_one_shot);
+
+    /// A task that is dispatched with nothing left of its `cpu.max` has to stop
+    /// where it would return to user mode.
+    #[cfg(feature = "cgroup")]
+    fn smoke_spent_cpu_max_stops_at_user_mode() -> TestResult {
+        let cell = crate::new_wake_cell(crate::TaskId(24003), this_cpu() as u32, false);
+        // Before its first poll a cell has no task.
+        stop_at_user(&cell);
+        let task = KernelTask::new(core::future::pending::<()>());
+        task.bind_wake_cell(cell.clone());
+        let before = task.need_resched.load(Ordering::Acquire);
+        stop_at_user(&cell);
+        let asked = task.need_resched.load(Ordering::Acquire);
+        task.unbind_wake_cell();
+        if before || !asked {
+            return TestResult::Fail("a task with no time left was not asked to stop");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "cgroup")]
+    kernel_test_in!("scheduler/stackful", smoke_spent_cpu_max_stops_at_user_mode);
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "scheduler/stackful",

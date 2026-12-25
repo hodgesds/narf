@@ -516,6 +516,14 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         self.state.lock().times.mtime_ns
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.icb_lsn,
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }

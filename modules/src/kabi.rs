@@ -1693,7 +1693,7 @@ kernel_abi! {
     /// arg), mapped until the bind retires.
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_register(dev: u64, version: u32, caps: u32, callback: usize, out_generation: *mut u64) -> i32 {
-        if version != crate::kabi_gpu_abi::VERSION || callback == 0 || out_generation.is_null() {
+        if !(1..=crate::kabi_gpu_abi::VERSION).contains(&version) || callback == 0 || out_generation.is_null() {
             return -22;
         }
         match crate::kabi_gpu::register(crate::symbols::current_execution_id().0, dev, caps, callback) {
@@ -1731,7 +1731,7 @@ kernel_abi! {
             crate::symbols::current_execution_id().0,
             dev,
             generation,
-            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format },
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format, fb_dma: 0, fb_offset: 0 },
         )
     }
 
@@ -1742,6 +1742,40 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_scanout_unpublish(dev: u64, generation: u64) -> i32 {
         crate::kabi_gpu::scanout_unpublish(crate::symbols::current_execution_id().0, dev, generation)
+    }
+
+
+    /// Publish scanout geometry naming framebuffer memory (GPU ABI
+    /// v2, #3976): `fb_dma` is a generic DMA handle of this device
+    /// and `fb_offset` the framebuffer offset inside it. Publish
+    /// registers the framebuffer; console ownership follows
+    /// registration and unpublish/retire falls back to the boot fb.
+    ///
+    /// # Safety
+    /// The DMA handle must stay live and mapped until
+    /// unpublish/retire; the token/generation pair must be the
+    /// caller's own bind.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_gpu_scanout_publish_fb(dev: u64, generation: u64, width: u32, height: u32, stride: u32, format: u32, fb_dma: u64, fb_offset: u64) -> i32 {
+        crate::kabi_gpu::scanout_publish_fb(
+            crate::symbols::current_execution_id().0,
+            dev,
+            generation,
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format, fb_dma, fb_offset },
+        )
+    }
+
+    /// Record a command submission for this GPU bind (ABI v2):
+    /// `bytes` of ring work under monotonic sequence `seq`. The
+    /// DRM host records it generation-fenced; vendor command
+    /// buffers stay module-owned and are never parsed kernel-side.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_gpu_submit(dev: u64, generation: u64, bytes: u64, seq: u64) -> i32 {
+        crate::kabi_gpu::submit(crate::symbols::current_execution_id().0, dev, generation, bytes, seq)
     }
 
     /// Allocate a coherent DMA buffer the module's CPU code may dereference:
@@ -5483,6 +5517,7 @@ kernel_abi! {
                     core::mem::transmute::<usize, crate::module_fs::RemountFn>(remount)
                 }),
                 nodes: None,
+                mut_ops: None,
             }
         };
         let owner = crate::kabi_platform::calling_owner();
@@ -5556,6 +5591,119 @@ kernel_abi! {
                     read: core::mem::transmute::<usize, crate::module_fs::NodeReadFn>(read),
                     release: (release != 0).then(|| {
                         core::mem::transmute::<usize, crate::module_fs::NodeReleaseFn>(release)
+                    }),
+                }),
+                mut_ops: None,
+            }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::module_fs::register(owner, name, flags, ops)
+    }
+
+
+    /// Register a filesystem type with phase-2a node operations
+    /// plus the phase-2b mutation table (issue #3978): everything
+    /// [`narf_fs_register2`] takes, plus flat mutation callbacks
+    /// (`write`/`truncate`/`create`/`unlink`/`rename`/`symlink`/
+    /// `getattr`/`setattr`/`fsync`, contract in `module_fs.rs`;
+    /// `0` = absent). The set must be coherent — write requires
+    /// truncate, create requires unlink, rename requires
+    /// create+unlink — and a read-only-flagged type may not
+    /// register mutation ops; both are `-EINVAL` at registration.
+    /// A separate export so the phase-1/2a signature CRCs are
+    /// unchanged.
+    ///
+    /// # Safety
+    /// As `narf_fs_register2`; every non-zero callback must be a
+    /// valid `extern "C"` fn with the `module_fs.rs` signature.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
+    fn narf_fs_register3(
+        name: *const u8,
+        name_len: usize,
+        flags: u32,
+        mount: usize,
+        unmount: usize,
+        statfs: usize,
+        syncfs: usize,
+        remount: usize,
+        lookup: usize,
+        readdir: usize,
+        read: usize,
+        release: usize,
+        write: usize,
+        truncate: usize,
+        create: usize,
+        unlink: usize,
+        rename: usize,
+        symlink: usize,
+        getattr: usize,
+        setattr: usize,
+        fsync: usize,
+    ) -> i32 {
+        if name.is_null()
+            || name_len == 0
+            || mount == 0
+            || unmount == 0
+            || lookup == 0
+            || readdir == 0
+            || read == 0
+        {
+            return -22;
+        }
+        // SAFETY: as `narf_fs_register`.
+        let name = unsafe { core::slice::from_raw_parts(name, name_len) };
+        // SAFETY: each non-zero address has the documented C
+        // signature, and the type is unregistered (and its mounts
+        // drained) before the module's text is unmapped.
+        let ops = unsafe {
+            crate::module_fs::FsOps {
+                mount: core::mem::transmute::<usize, crate::module_fs::MountFn>(mount),
+                unmount: core::mem::transmute::<usize, crate::module_fs::UnmountFn>(unmount),
+                statfs: (statfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::StatfsFn>(statfs)
+                }),
+                syncfs: (syncfs != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::SyncfsFn>(syncfs)
+                }),
+                remount: (remount != 0).then(|| {
+                    core::mem::transmute::<usize, crate::module_fs::RemountFn>(remount)
+                }),
+                nodes: Some(crate::module_fs::NodeOps {
+                    lookup: core::mem::transmute::<usize, crate::module_fs::LookupFn>(lookup),
+                    readdir: core::mem::transmute::<usize, crate::module_fs::ReaddirFn>(readdir),
+                    read: core::mem::transmute::<usize, crate::module_fs::NodeReadFn>(read),
+                    release: (release != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeReleaseFn>(release)
+                    }),
+                }),
+                mut_ops: Some(crate::module_fs::MutOps {
+                    write: (write != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeWriteFn>(write)
+                    }),
+                    truncate: (truncate != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeTruncateFn>(truncate)
+                    }),
+                    create: (create != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeCreateFn>(create)
+                    }),
+                    unlink: (unlink != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeUnlinkFn>(unlink)
+                    }),
+                    rename: (rename != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeRenameFn>(rename)
+                    }),
+                    symlink: (symlink != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeSymlinkFn>(symlink)
+                    }),
+                    getattr: (getattr != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeGetattrFn>(getattr)
+                    }),
+                    setattr: (setattr != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeSetattrFn>(setattr)
+                    }),
+                    fsync: (fsync != 0).then(|| {
+                        core::mem::transmute::<usize, crate::module_fs::NodeFsyncFn>(fsync)
                     }),
                 }),
             }
@@ -6449,6 +6597,8 @@ fn smoke_kabi_gpu_exports_require_cap() -> TestResult {
         "narf_gpu_unregister",
         "narf_gpu_scanout_publish",
         "narf_gpu_scanout_unpublish",
+        "narf_gpu_scanout_publish_fb",
+        "narf_gpu_submit",
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(
@@ -7986,7 +8136,7 @@ fn smoke_kabi_fs_blk_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_fs_blk_validates_arguments);
 
-/// The nine filesystem exports resolve only with
+/// The ten filesystem exports resolve only with
 /// `FilesystemDriver` declared.
 fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     use narf_capabilities::CapKind;
@@ -7995,6 +8145,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     for name in [
         "narf_fs_register",
         "narf_fs_register2",
+        "narf_fs_register3",
         "narf_fs_unregister",
         "narf_fs_blk_open",
         "narf_fs_blk_read",
@@ -8020,6 +8171,7 @@ fn smoke_kabi_fs_exports_require_cap() -> TestResult {
     for name in [
         "narf_fs_register",
         "narf_fs_register2",
+        "narf_fs_register3",
         "narf_fs_unregister",
         "narf_fs_blk_open",
         "narf_fs_blk_read",
