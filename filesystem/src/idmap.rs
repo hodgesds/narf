@@ -1470,6 +1470,10 @@ struct IdmappedContext<'a> {
 }
 
 impl IoctlContext for IdmappedContext<'_> {
+    fn want_write(&self) -> Result<(), FsError> {
+        self.inner.want_write()
+    }
+
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         let (uid, gid) = self.map.owners_in((uid, gid));
         self.inner.inode_owner_or_capable(uid, gid)

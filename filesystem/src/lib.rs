@@ -1399,6 +1399,13 @@ pub trait IoctlContext: Sync {
     fn writable(&self) -> bool {
         false
     }
+    /// Linux `mnt_want_write_file`: whether the mount that the descriptor was
+    /// opened on takes changes (`ReadOnly`). It is known for the ioctls that
+    /// filesystems share (type `'f'`) and those of Btrfs; a context without a
+    /// mount refuses nothing.
+    fn want_write(&self) -> Result<(), FsError> {
+        Ok(())
+    }
     /// Linux `capable(cap)` for the calling task. Fail-closed default.
     fn capable(&self, _cap: u32) -> bool {
         false
