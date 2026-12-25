@@ -377,7 +377,8 @@ impl AddressSpace {
                 }
                 PageStep::BreakCow { prot_none } => {
                     // SAFETY: forwarded caller contract.
-                    if unsafe { self.cow_split_mode(VirtAddr::new(page), access.force) }.is_err() {
+                    if unsafe { self.cow_split_waiting(VirtAddr::new(page), access.force) }.is_err()
+                    {
                         return false;
                     }
                     // Point the owner's leaf at its new private copy (and

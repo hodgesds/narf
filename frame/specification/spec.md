@@ -346,7 +346,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   and reset, hits of the task's breakpoints are recorded in its virtual DR6, and
   the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
   nests on the #DB stack.
-- Anonymous user demand faults that hit the protected memory reserve may yield
+- User demand faults and copy-on-write faults that hit the protected memory
+  reserve may yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
   Each waiting fault links an entry from its own kernel stack into its NUMA
@@ -357,9 +358,12 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   unlinked before its stack is retired, and waits use the task-owned scheduler
   waker so CPU migration/hotplug do not invalidate a wait. Exact reclaim-cycle
   completion wakes matching waiters through a generation-ordered handshake. A
-  task retries only after such completion, for at most Linux's sixteen-cycle
-  reclaim bound; no stackful task fails without another park, and no path
-  busy-yields.
+  task retries only after such completion, until there is memory or a signal ends
+  the wait: any signal for an access from user mode, which is then made again
+  after the signal is delivered (Linux `pagefault_out_of_memory`), a fatal one
+  otherwise. Being out of memory is no SIGSEGV; no path busy-yields. Each entry
+  says which nodes its task could use, by which kswapd tells a shortage of a
+  bound node from one of the machine.
 - A kernel/current-EL fault inside guarded uaccess never enters that reclaim
   wait. The trap may make one non-parking demand-allocation attempt; reserve
   pressure falls through to the architecture probe fixup and becomes `EFAULT`.

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::dma_buf::{dma_resv_usage_rw, DmaBufObject, DmaResvFence, DmaResvUsage};
 use narf_filesystem::{FsError, IoctlContext, MmapBacking};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
-use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
+use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 
 const PAGE: u64 = 4096;
 const HANDLE_BASE: u32 = 0x4000_0000;
@@ -271,7 +271,7 @@ impl GemObject {
             return Err(err);
         }
         for _ in 0..size / PAGE {
-            let frame = match alloc_frame() {
+            let frame = match alloc_frame_above_min() {
                 Ok(frame) => frame,
                 Err(_) => {
                     for frame in frames.drain(..) {
