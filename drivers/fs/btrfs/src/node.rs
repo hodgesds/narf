@@ -1323,6 +1323,17 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
         self.inode().fs_flags()
     }
 
+    fn forbid_first_link(&self) {
+        self.anchor
+            .linkable
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// For [`DirOps::link_node`], which has to know its own files.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
     /// inode — a FIFO or device node living in this filesystem dispatches
     /// elsewhere on open and stays pollable. See `fs_inode_can_poll`.
@@ -2251,6 +2262,77 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 crate::write::link_node(&vol, self.ino, dest.ino, old_name, new_name).await
+            )
+        })
+    }
+
+    /// `linkat(2)` of an open file: `vfs_link`, then `btrfs_link`.
+    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            use core::sync::atomic::Ordering;
+            let source = node
+                .as_any()
+                .and_then(|any| any.downcast_ref::<BtrfsNode<B>>())
+                .ok_or(FsError::CrossDevice)?;
+            // Not to another filesystem, nor to another subvolume of this one.
+            let (own, theirs) = (self.volume()?, source.volume()?);
+            if !Arc::ptr_eq(own.core(), theirs.core())
+                || self.generation_key(&own).0 != source.generation_key(&theirs).0
+            {
+                return Err(FsError::CrossDevice);
+            }
+            if source.inode().is_dir() {
+                return Err(FsError::OperationNotPermitted);
+            }
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            let vol = self.write_volume()?;
+            namespace_locks!(vol, dir: self, children: []);
+            let _linked = crate::volume::killable(source.anchor.content_lock.lock()).await?;
+            autogrow!(
+                namespace,
+                vol,
+                async {
+                    let linkable = source.anchor.linkable.load(Ordering::Acquire);
+                    let _update = source.begin_inode_update();
+                    let linked =
+                        crate::write::link_inode(&vol, source.ino, self.ino, name, linkable)
+                            .await?;
+                    source.cache_inode(linked);
+                    source.anchor.linkable.store(false, Ordering::Release);
+                    Ok(())
+                }
+                .await
+            )
+        })
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        true
+    }
+
+    /// `btrfs_tmpfile`: a file under an orphan item, which the last close
+    /// evicts unless [`Self::link_node`] gave it a name.
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let vol = self.write_volume()?;
+            autogrow!(
+                namespace,
+                vol,
+                async {
+                    let perms = (mode & 0o7777) as u16;
+                    let (ino, inode) =
+                        crate::write::create_tmpfile(&vol, self.ino, perms, (uid, gid)).await?;
+                    let tree = vol.fs_tree_id();
+                    vol.bump_cache_generation(tree, ino);
+                    // Held before the orphan is noted: nothing evicts it now.
+                    let node = self.child_node(ino, inode);
+                    node.anchor
+                        .linkable
+                        .store(true, core::sync::atomic::Ordering::Release);
+                    vol.note_orphan(tree, ino);
+                    Ok(node as Arc<dyn FileOps>)
+                }
+                .await
             )
         })
     }

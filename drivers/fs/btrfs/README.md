@@ -79,7 +79,8 @@ real laptop's btrfs root looks like.
   (target stored inline), `mknod` /
   `create_socket` (char/block device — raw-kernel-`dev_t` `rdev` — FIFO, socket),
   and hard links (`link` / `link_to`, same- or cross-directory, appending to the
-  shared `INODE_REF` and bumping `nlink`), each a COW mini-transaction that keeps
+  shared `INODE_REF` and bumping `nlink`), and `O_TMPFILE` (an unnamed file under
+  an orphan item, which `linkat` gives its first name), each a COW mini-transaction that keeps
   the directory `i_size`, back-refs, extent tree and free-space tree consistent —
   Linux-interoperable and `btrfs check`-clean.
 - Hash-colliding directory names share packed `DIR_ITEM` buckets and are handled

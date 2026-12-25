@@ -347,6 +347,19 @@ and failed since mount.
 Read-only mounts do not recover orphans. Final-view Drop only makes previously
 accepted changes durable, leaving any unreaped orphan record for recovery.
 
+`O_TMPFILE` (`DirOps::tmpfile`, `write::create_tmpfile`, Linux
+`btrfs_tmpfile`) makes a regular file with `nlink=0` under an `ORPHAN_ITEM`, in
+one operation; its directory does not change. The last close or, after a
+crash, the next writable mount evicts it as any orphan. It takes over the
+compression and no-COW flags of the directory, as every inode made in one
+does (`btrfs_inherit_iflags`); a subvolume does not.
+`linkat` of the open file (`DirOps::link_node`, `write::link_inode`) adds its
+first name and removes the orphan item in one operation. An open file that has
+a name gets another the same way. A file opened with `O_EXCL`
+(`FileOps::forbid_first_link`) and one whose names are all gone are `ENOENT`, a
+file of another subvolume or filesystem `EXDEV`, a 65536th link `EMLINK`. An
+`fsync` of a file without a name writes nothing: no crash would bring it back.
+
 Deleting a subvolume (`write::destroy_subvolume`, Linux
 `btrfs_delete_subvolume`) is one transaction that does not look at its tree:
 the name and the root refs go, the subvolume leaves its entries of the uuid

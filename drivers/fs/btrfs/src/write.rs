@@ -7597,6 +7597,26 @@ fn inode_item(
     v
 }
 
+/// `btrfs_inherit_iflags`: the flags of an inode of `mode` that is made in a
+/// directory with the flags `dir`. A subvolume takes none over.
+fn inherited_flags(dir: u64, mode: u32) -> u64 {
+    const NODATACOW: u64 = 1 << 1;
+    const NOCOMPRESS: u64 = 1 << 3;
+    const COMPRESS: u64 = 1 << 11;
+    let mut flags = if dir & NOCOMPRESS != 0 {
+        NOCOMPRESS
+    } else {
+        dir & COMPRESS
+    };
+    if dir & NODATACOW != 0 {
+        flags |= NODATACOW;
+        if mode & 0o170_000 == 0o100_000 {
+            flags |= INODE_NODATASUM;
+        }
+    }
+    flags
+}
+
 /// Build a `btrfs_inode_ref` body: `{__le64 index; __le16 name_len; name}`.
 fn inode_ref(index: u64, name: &[u8]) -> Vec<u8> {
     let mut v = alloc::vec![0u8; 10 + name.len()];
@@ -8586,6 +8606,38 @@ pub async fn create_file<B: BlockDevice + 'static>(
     .await
 }
 
+/// `btrfs_tmpfile`: make an empty regular file that has no name, under an
+/// orphan item, so that a mount after a crash evicts it. `dir_ino` is the
+/// directory it was asked for in, which does not change. The caller holds a
+/// node of the inode before it notes the orphan
+/// ([`BtrfsVolume::note_orphan`]).
+pub(crate) async fn create_tmpfile<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    dir_ino: u64,
+    perms: u16,
+    (uid, gid): (u32, u32),
+) -> Result<(u64, InodeItem), FsError> {
+    ensure_private_subvol(vol).await?;
+    let (fs_root, _) = vol.fs_tree_root();
+    let dir = vol.load_inode_in(fs_root, dir_ino).await?;
+    // As for a file with a name: without a wall clock the directory's mtime
+    // stands in.
+    let (sec, nsec) = wall_now().unwrap_or((dir.mtime_sec, dir.mtime_nsec));
+    let ino = next_inode_number(vol, fs_root).await?;
+    let gen = batch_gen(vol).await?;
+    let mode = 0o100000 | u32::from(perms & 0o7777); // S_IFREG
+    let mut item = inode_item(gen, mode, 0, 0, 0, uid, gid, 0, sec, nsec);
+    item[INODE_ITEM_FLAGS..INODE_ITEM_FLAGS + 8]
+        .copy_from_slice(&inherited_flags(dir.flags, mode).to_le_bytes());
+    let inode = InodeItem::decode(&item)?;
+    let edits = [
+        Edit::Upsert(BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0), item),
+        Edit::Upsert(crate::orphans::key(ino), Vec::new()),
+    ];
+    commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
+    Ok((ino, inode))
+}
+
 /// Create an empty subdirectory `name` in directory `parent_ino` (default
 /// subvolume), born with `attrs`. Returns the new inode number and its [`InodeItem`]. btrfs
 /// directories carry `nlink == 1` (subdirectories are not counted), so the
@@ -8750,9 +8802,11 @@ async fn create_node<B: BlockDevice + 'static>(
     // An inline symlink's data lives in the item, so `nbytes` equals `size`;
     // empty files/dirs/device nodes own no bytes.
     let size = spec.inline.map(|d| d.len() as u64).unwrap_or(0);
-    let ii = inode_item(
+    let mut ii = inode_item(
         gen, spec.mode, size, size, 1, spec.uid, spec.gid, spec.rdev, ptime_sec, ptime_nsec,
     );
+    let flags = inherited_flags(le64(&pinode, INODE_ITEM_FLAGS)?, spec.mode);
+    ii[INODE_ITEM_FLAGS..INODE_ITEM_FLAGS + 8].copy_from_slice(&flags.to_le_bytes());
     let di = dir_item_body(new_ino, gen, spec.ftype, name_bytes);
     let di_bucket = append_dir_item(existing_dir_item.as_deref(), name, &di)?;
     let mut edits = alloc::vec![
@@ -8785,7 +8839,7 @@ async fn create_node<B: BlockDevice + 'static>(
         gid: spec.gid,
         nlink: 1,
         rdev: spec.rdev,
-        flags: 0,
+        flags,
         // `inode_item` stamps all four timespecs with the parent's mtime.
         atime_sec: ptime_sec,
         atime_nsec: ptime_nsec,
@@ -10157,9 +10211,8 @@ pub async fn link_node<B: BlockDevice + 'static>(
     new_name: &str,
 ) -> Result<(), FsError> {
     let old_bytes = old_name.as_bytes();
-    let new_bytes = new_name.as_bytes();
     for n in [old_name, new_name] {
-        if n.is_empty() || n.len() > 255 || n.contains('/') || n == "." || n == ".." {
+        if !is_linkable_name(n) {
             return Err(FsError::InvalidData);
         }
     }
@@ -10185,8 +10238,36 @@ pub async fn link_node<B: BlockDevice + 'static>(
         // `PermissionDenied` is EACCES on the generic link errno path.
         return Err(FsError::OperationNotPermitted);
     }
-    let child_ino = entry.location.objectid;
-    let child_ftype = entry.ftype;
+    link_inode(vol, entry.location.objectid, target_parent, new_name, false)
+        .await
+        .map(|_| ())
+}
+
+/// Whether a hard link may be called `name`.
+fn is_linkable_name(name: &str) -> bool {
+    !(name.is_empty() || name.len() > 255 || name.contains('/') || name == "." || name == "..")
+}
+
+/// `btrfs_link`: give inode `child_ino` of the mounted subvolume the name
+/// `new_name` in directory `target_parent`, and return its item as it is
+/// then. An inode without a name takes one only if it is `linkable`
+/// (`vfs_link`: `I_LINKABLE`), and is no orphan any more. The caller holds the
+/// inode's lock.
+pub(crate) async fn link_inode<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    child_ino: u64,
+    target_parent: u64,
+    new_name: &str,
+    linkable: bool,
+) -> Result<InodeItem, FsError> {
+    /// `BTRFS_LINK_MAX`.
+    const LINK_MAX: u32 = 65_535;
+    if !is_linkable_name(new_name) {
+        return Err(FsError::InvalidData);
+    }
+    let new_bytes = new_name.as_bytes();
+    ensure_private_subvol(vol).await?;
+    let (fs_root, _) = vol.fs_tree_root();
 
     // The destination name must be free; a different colliding name is retained.
     let new_di_key = BtrfsKey::new(
@@ -10218,6 +10299,13 @@ pub async fn link_node<B: BlockDevice + 'static>(
     .await?
     .ok_or(FsError::NotFound)?;
     let nlink = format::le32(&cinode, 40)?;
+    let mode = InodeItem::decode(&cinode)?.mode;
+    if nlink == 0 && !linkable {
+        return Err(FsError::NotFound);
+    }
+    if nlink >= LINK_MAX {
+        return Err(FsError::TooManyLinks);
+    }
     stamp_inode_update(&mut cinode, gen, false)?;
     cinode[40..44].copy_from_slice(&(nlink + 1).to_le_bytes());
 
@@ -10245,9 +10333,10 @@ pub async fn link_node<B: BlockDevice + 'static>(
     check_inode_ref_fits(vol, &ref_body)?;
 
     // Add the directory entries pointing at the linked inode.
-    let di = dir_item_body(child_ino, gen, child_ftype, new_bytes);
+    let di = dir_item_body(child_ino, gen, log_replay::dir_type(mode), new_bytes);
     let di_bucket = append_dir_item(target_bucket.as_deref(), new_name, &di)?;
-    let edits = alloc::vec![
+    let linked = InodeItem::decode(&cinode)?;
+    let mut edits = alloc::vec![
         Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Upsert(
             BtrfsKey::new(target_parent, format::INODE_ITEM_KEY, 0),
@@ -10260,9 +10349,20 @@ pub async fn link_node<B: BlockDevice + 'static>(
             di
         ),
     ];
+    // "if (inode->i_nlink == 1) btrfs_orphan_del(trans, inode)".
+    if nlink == 0 {
+        let orphan = crate::orphans::key(child_ino);
+        if btree::find_item(vol, fs_root, &orphan).await?.is_none() {
+            return Err(FsError::InvalidData);
+        }
+        edits.push(Edit::Delete(orphan));
+    }
 
     commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
-    Ok(())
+    if nlink == 0 {
+        vol.forget_orphan(vol.fs_tree_id(), child_ino);
+    }
+    Ok(linked)
 }
 
 /// Build an `XATTR_ITEM`'s `btrfs_dir_item` body: a zeroed location key, transid,

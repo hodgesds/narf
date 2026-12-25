@@ -55,6 +55,7 @@ mod snapshot_gen;
 mod snapshots;
 mod space;
 mod subvolumes;
+mod tmpfile;
 mod tree_check;
 mod tree_log;
 mod two_handles;

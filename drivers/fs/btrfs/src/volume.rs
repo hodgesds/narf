@@ -1374,6 +1374,7 @@ impl<B: BlockDevice> VolCore<B> {
             live_size: core::sync::atomic::AtomicU64::new(inode.size),
             update_seq: core::sync::atomic::AtomicU64::new(0),
             content_lock: Mutex::new(()),
+            linkable: core::sync::atomic::AtomicBool::new(false),
         });
         // Replaces at most a dead entry whose anchor's `Drop` has not run
         // yet; that `Drop` then finds this anchor in place and leaves both
@@ -1628,6 +1629,9 @@ pub(crate) struct MmapAnchor {
     /// run between its steps; this keeps every other content change of the
     /// same inode out until it is done.
     pub(crate) content_lock: Mutex<()>,
+    /// The inode never had a name and may get one (Linux `I_LINKABLE`): it was
+    /// made by `O_TMPFILE` without `O_EXCL`.
+    pub(crate) linkable: core::sync::atomic::AtomicBool,
 }
 
 impl MmapAnchor {
