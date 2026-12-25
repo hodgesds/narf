@@ -3926,6 +3926,14 @@ impl DirOps for MemDir {
         self.ino
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.superblock) as *const () as usize,
+            0,
+            self.ino,
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }

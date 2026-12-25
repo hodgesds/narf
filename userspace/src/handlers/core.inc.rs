@@ -14282,7 +14282,13 @@ fn transfer_iovecs_at(
             .with_sb_flags(endpoint.description.sb_flags())
             .with_inode_flags(endpoint.ops.inode_flags())
             .with_rwf(rwf);
-            match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
+            match crate::killable_wait::write(
+                &endpoint.ops,
+                Some(endpoint.description.clone()),
+                off,
+                &mut payload,
+                sync,
+            ) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => return Err(EINTR),
             }

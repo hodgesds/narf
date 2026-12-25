@@ -5330,7 +5330,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     let (ranges, files) = {
         let owners = owner_bucket.lock();
         let mut ranges: Vec<(Arc<dyn FileOps>, u64, u64)> = Vec::new();
-        let mut files: Vec<Arc<dyn FileOps>> = Vec::new();
+        let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
         for mapping in owners
             .iter()
             .filter(|mapping| mapping.base < end && base < mapping.base.saturating_add(mapping.len))
@@ -5344,8 +5344,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
             }
-            if !mapping.private_copy && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
-                files.push(Arc::clone(&mapping.ops));
+            if !mapping.private_copy
+                && !files
+                    .iter()
+                    .any(|(file, _)| Arc::ptr_eq(file, &mapping.ops))
+            {
+                files.push((Arc::clone(&mapping.ops), mapping.provenance.clone()));
             }
         }
         (ranges, files)
@@ -5356,12 +5360,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     // Direct page-cache mappings have no fallback frames to copy. Their
     // filesystem marks faulted folios dirty, so msync completes by driving
     // that inode's ordinary writeback path after all fallback copies.
-    for ops in files {
+    for (ops, provenance) in files {
         // A fatal signal ends the wait for the commit, which finishes
         // without the dying caller (`killable_wait::fsync`). `msync` reports
         // -EINTR for a flush a fatal signal cut short, here or between the
         // batches above.
-        match crate::killable_wait::fsync(&ops, false) {
+        match crate::killable_wait::fsync(&ops, provenance.map(|held| held as _), false) {
             Ok(Some(Ok(()))) => {}
             Ok(Some(Err(error))) => return Err(error),
             Ok(None) => return Err(FsError::Io(narf_block::BlockError::IOError)),

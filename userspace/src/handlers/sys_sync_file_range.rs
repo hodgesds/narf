@@ -70,7 +70,13 @@ pub(crate) fn sys_sync_file_range(ctx: &mut dyn TrapContext) {
     } else {
         endbyte - 1
     };
-    match crate::killable_wait::sync_file_range(&endpoint.ops, offset, last, flags as u32) {
+    match crate::killable_wait::sync_file_range(
+        &endpoint.ops,
+        endpoint.description,
+        offset,
+        last,
+        flags as u32,
+    ) {
         Ok(Some(Ok(()))) => ctx.set_return(SyscallReturn::ok(0)),
         Ok(Some(Err(error))) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         Ok(None) => ctx.set_return(errno_ret(EIO)),

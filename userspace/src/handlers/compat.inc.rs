@@ -22501,7 +22501,7 @@ mod aio {
             IOCB_CMD_PWRITEV => do_rw(ctx, tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                 let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
-                match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
+                match super::handler_sys_fsync::sync_file(&file.ops, file.description.clone(), data_only) {
                     Ok(()) => 0,
                     Err(errno) => -errno,
                 }

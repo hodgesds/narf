@@ -36,7 +36,7 @@ use narf_filesystem::propagation::{
     copied_mounts, CloneFor, MountPropagation, TreeEntry, TreeMount,
 };
 use narf_filesystem::{
-    mnt_flags, FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat,
+    mnt_flags, FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat, SuperActive,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -119,6 +119,8 @@ const PAGE_SIZE: usize = 4096;
 struct FsContext {
     fsname: String,
     created: Option<Arc<dyn FsInstance>>,
+    /// The active reference that `fc->root` is, until the context is closed.
+    active: Option<Arc<SuperActive>>,
     options: BTreeMap<String, Option<String>>,
     /// `fc->sb_flags` / `fc->sb_flags_mask`: what `vfs_parse_sb_flag` took
     /// out of the parameter stream (`ro`, `rw`, `sync`, ...). They never
@@ -224,6 +226,8 @@ struct MountObject {
     /// The root mount's; each descendant carries its own. A clone of a shared
     /// mount is a member of its peer group while still detached.
     propagation: MountPropagation,
+    /// The root mount's reference on its superblock ([`TreeMount::active`]).
+    active: Option<Arc<SuperActive>>,
 }
 
 // Detached lookup/clone reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
@@ -241,6 +245,7 @@ impl MountObject {
             flags: root.flags,
             devname: root.devname.as_deref().map(String::from),
             propagation: root.propagation,
+            active: root.active,
         })
     }
 
@@ -252,6 +257,7 @@ impl MountObject {
             flags: self.flags,
             devname: self.devname.as_deref().map(Arc::from),
             propagation: self.propagation,
+            active: self.active,
         };
         core::iter::once(root).chain(self.descendants).collect()
     }
@@ -376,13 +382,19 @@ impl MountObject {
         }
         let selected_path = alloc::format!("/{}", parts.join("/"));
         // `clone_mnt` of the mount the path is on.
-        let (flags, devname, propagation) = match base.covering(&selected_path) {
+        let (flags, devname, propagation, active) = match base.covering(&selected_path) {
             Some(mount) => (
                 mount.flags & !mnt_flags::LOCKED,
                 mount.devname.as_deref().map(String::from),
                 mount.propagation.clone(),
+                reference_of(&mount.active, &mount.fs),
             ),
-            None => (base.flags, base.devname.clone(), base.propagation.clone()),
+            None => (
+                base.flags,
+                base.devname.clone(),
+                base.propagation.clone(),
+                reference_of(&base.active, &base.fs),
+            ),
         };
         let refused = |mount: &MountPropagation| purpose != CloneFor::Walk && mount.is_unbindable();
         // `__do_loopback`: an unbindable mount is not cloned.
@@ -421,6 +433,9 @@ impl MountObject {
                 if let Some(relative) = mount.path.strip_prefix(selected) {
                     mount.path = String::from(relative);
                 }
+                if purpose != CloneFor::Walk {
+                    mount.active = reference_of(&mount.active, &mount.fs);
+                }
                 mount
             })
             .collect();
@@ -430,8 +445,23 @@ impl MountObject {
             flags,
             devname,
             propagation,
+            active,
         })
     }
+}
+
+/// The reference that a copy of a mount of `fs` takes on its superblock:
+/// `held`, or for a mount that was only walked through ([`CloneFor::Walk`]) and
+/// so holds none itself, that of whoever has the superblock active.
+fn reference_of(
+    held: &Option<Arc<SuperActive>>,
+    fs: &Arc<dyn FsInstance>,
+) -> Option<Arc<SuperActive>> {
+    held.clone().or_else(|| narf_filesystem::active_of(&**fs))
+}
+
+fn same_reference(a: &Option<Arc<SuperActive>>, b: &Option<Arc<SuperActive>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
 }
 
 static CONTEXTS: IrqSafeSpinLock<Option<BTreeMap<u64, FsContext>>> = IrqSafeSpinLock::new(None);
@@ -832,13 +862,30 @@ struct MountObjectFile {
     /// so the fd `fstat`s as that directory, not as an anonymous inode.
     /// Replaced when the mount gets an ID mapping, which shows in it.
     root: IrqSafeSpinLock<MountRoot>,
+    /// The mount's reference on its superblock, which the fd (`f_path.mnt`)
+    /// keeps when `move_mount` attaches the mount.
+    _active: Option<Arc<SuperActive>>,
+}
+
+/// The attached mounts that a [`MountObjectFile`] is open for, by the ids of
+/// those files: `move_mount` attached the mount, or `open_tree` opened the place
+/// without a copy. Such an fd keeps `umount(2)` from taking the mount.
+static ATTACHED: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Whether an fd that `fsmount` or `open_tree` made is still open for one of
+/// the attached mounts `ids`.
+pub(crate) fn any_fd_of_mounts(ids: &alloc::collections::BTreeSet<u64>) -> bool {
+    ATTACHED.lock().values().any(|id| ids.contains(id))
 }
 
 impl MountObjectFile {
+    /// The file of the detached mount `id`.
     fn new(id: u64, root: MountRoot) -> Self {
+        let active = with_mounts(|mounts| mounts.get(&id).and_then(|mount| mount.active.clone()));
         Self {
             id,
             root: IrqSafeSpinLock::new(root),
+            _active: active,
         }
     }
 
@@ -889,6 +936,7 @@ pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> 
 
 impl Drop for MountObjectFile {
     fn drop(&mut self) {
+        ATTACHED.lock().remove(&self.id);
         let mount = with_mounts(|mounts| mounts.remove(&self.id));
         // Attached mounts have already transferred their references to the
         // namespace; abandoned detached trees must release theirs here.
@@ -1356,6 +1404,7 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
             FsContext {
                 fsname,
                 created: None,
+                active: None,
                 options: BTreeMap::new(),
                 sb_flags: 0,
                 sb_mask: 0,
@@ -1552,6 +1601,13 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
                 })
                 .transpose();
+            let built = built.and_then(|fs| {
+                fs.map(|fs| {
+                    let active = narf_filesystem::activate_created(&fs, Some(&source))?;
+                    Ok((fs, active))
+                })
+                .transpose()
+            });
             let r = with_contexts(|m| {
                 let c = m.get_mut(&id)?;
                 c.phase = if matches!(built, Ok(Some(_))) {
@@ -1560,11 +1616,12 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     CtxPhase::Failed
                 };
                 match built {
-                    Ok(Some(fs)) => {
+                    Ok(Some((fs, active))) => {
                         if c.sb_mask != 0 {
                             narf_filesystem::sb_flags::update(&fs, c.sb_flags, c.sb_mask);
                         }
                         c.created = Some(fs);
+                        c.active = Some(active);
                         Some(Ok(true))
                     }
                     Ok(None) => Some(Ok(false)),
@@ -1789,9 +1846,9 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
             .cloned()
             .flatten()
             .unwrap_or_else(|| String::from("none"));
-        Some(Ok((fs, devname)))
+        Some(Ok((fs, devname, c.active.clone())))
     });
-    let (fs, devname) = match fs {
+    let (fs, devname, active) = match fs {
         Some(Ok(created)) => created,
         Some(Err(errno)) => {
             ctx.set_return(err(errno));
@@ -1813,6 +1870,7 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
                 flags: mount_flags,
                 devname: Some(devname),
                 propagation: MountPropagation::default(),
+                active,
             },
         )
     });
@@ -2015,7 +2073,11 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
         }
     }
     // The complete detached tree has been attached; consume it.
-    with_mounts(|m| m.remove(&mid));
+    let consumed = with_mounts(|m| m.remove(&mid));
+    drop(consumed);
+    if let Some(id) = current_mount_id_at(&target) {
+        ATTACHED.lock().insert(mid, id);
+    }
     ctx.set_return(ok(0));
 }
 
@@ -2081,11 +2143,17 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             };
             let root = MountRoot::of(&selected.fs);
             let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            // A place on the mount that the other fd is open for.
+            // LINUX-GAP: one on a mount below it is not known to hold that.
+            let on = (source_file.as_ref())
+                .filter(|_| !clone && same_reference(&selected.active, &base_mount.active))
+                .and_then(|(base, _file)| ATTACHED.lock().get(base).copied());
             with_mounts(|m| m.insert(mid, selected));
-            match install_fd(
-                Arc::new(MountObjectFile::new(mid, root)),
-                a.arg2 & OPEN_TREE_CLOEXEC != 0,
-            ) {
+            let file = Arc::new(MountObjectFile::new(mid, root));
+            if let Some(id) = on {
+                ATTACHED.lock().insert(mid, id);
+            }
+            match install_fd(file, a.arg2 & OPEN_TREE_CLOEXEC != 0) {
                 Some(n) => ctx.set_return(ok(n as u64)),
                 None => {
                     with_mounts(|mounts| mounts.remove(&mid));
@@ -2177,6 +2245,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             }
             let flags = crate::handlers::current_mount_flags_at(&path);
             current_fs_arc_at(&path).map(|fs| MountObject {
+                active: narf_filesystem::active_of(&*fs),
                 fs,
                 descendants: alloc::vec::Vec::new(),
                 flags: flags & !(mnt_flags::LOCKED | mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
@@ -2193,10 +2262,12 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
-    match install_fd(
-        Arc::new(MountObjectFile::new(mid, root)),
-        a.arg2 & OPEN_TREE_CLOEXEC != 0,
-    ) {
+    let file = Arc::new(MountObjectFile::new(mid, root));
+    // An `O_PATH` fd holds the mount it is on (`f_path.mnt`).
+    if let Some(id) = current_mount_id_at(&path).filter(|_| !clone) {
+        ATTACHED.lock().insert(mid, id);
+    }
+    match install_fd(file, a.arg2 & OPEN_TREE_CLOEXEC != 0) {
         Some(n) => ctx.set_return(ok(n as u64)),
         None => {
             with_mounts(|mounts| mounts.remove(&mid));
@@ -2327,6 +2398,7 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
             id,
             FsContext {
                 fsname,
+                active: narf_filesystem::active_of(&*fs),
                 created: Some(fs),
                 options: BTreeMap::new(),
                 sb_flags: 0,
