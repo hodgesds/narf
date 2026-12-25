@@ -4,7 +4,7 @@
 
 //! Retained VCN5 static-power idle, separate from destructive recovery.
 use super::*;
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) fn active_state(&self) -> State {
         if self.state == State::Idle {
             self.idle_state.unwrap_or(self.state)

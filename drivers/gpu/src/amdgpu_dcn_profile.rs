@@ -71,7 +71,8 @@ mod tests {
         dcn.num_bases = 4;
         dcn.base_addrs[..4].copy_from_slice(&[0, 0x1000, 0x4000, 0x9000]);
         gpu.ip_blocks.push(dcn);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: constructors only validate the inert maps, never access them.
         unsafe {
             if Otg::new(&gpu, cap, 5).is_err()
@@ -130,7 +131,8 @@ mod tests {
             dcn.num_bases = 4;
             dcn.base_addrs[..4].copy_from_slice(&[0, 0x1000, 0x4000, 0x9000]);
             gpu.ip_blocks.push(dcn);
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             for index in 0..=capacity {
                 // SAFETY: construction only validates inert mappings.
                 let accepted = unsafe {
@@ -187,7 +189,8 @@ mod tests {
         {
             return TestResult::Fail("DCN 3.1.5 resource caps are not dcn315_resource.c's");
         }
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: constructors only validate the inert maps, never access them.
         unsafe {
             for index in 0..=4 {
@@ -247,7 +250,8 @@ mod tests {
         {
             return TestResult::Fail("DCN 3.1.4 resource caps are not dcn314_resource.c's");
         }
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: constructors only validate the inert maps, never access them.
         unsafe {
             if Otg::new(&gpu, cap, 3).is_err() || Otg::new(&gpu, cap, 4).is_ok() {
@@ -296,7 +300,8 @@ mod tests {
         {
             return TestResult::Fail("DCN 3.1.2 resource caps are not dcn31_resource.c's");
         }
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: constructors only validate the inert maps, never access them.
         unsafe {
             for index in 0..=4 {
@@ -362,7 +367,8 @@ mod tests {
             {
                 return TestResult::Fail("DCN 3.2 resource caps are not dcn32_resource.c's");
             }
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             // SAFETY: constructors only validate the inert maps, never access them.
             unsafe {
                 if Otg::new(&gpu, cap, 3).is_err() || Otg::new(&gpu, cap, 4).is_ok() {
@@ -415,7 +421,8 @@ mod tests {
         {
             return TestResult::Fail("DCN 3.5 resource caps differ from Linux 4/5/5");
         }
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: constructors only validate the inert maps, never access them.
         unsafe {
             if Otg::new(&gpu, cap, 3).is_err() || Otg::new(&gpu, cap, 4).is_ok() {

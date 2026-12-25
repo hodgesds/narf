@@ -160,7 +160,10 @@ fn smoke_rtw88_operating_reset_refuses_partial_power_and_false_cold_states() -> 
             1 => io.bad_on = true,
             2 => io.stall = true,
             _ => {
-                io.authority = Some(narf_capabilities::Cap::bootstrap());
+                io.authority = Some(
+                    narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                );
                 io.revoke_after_off = true;
             }
         }

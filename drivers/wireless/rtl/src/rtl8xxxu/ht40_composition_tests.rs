@@ -110,8 +110,9 @@ fn qualification_binding() -> Result<(), &'static str> {
     factory.ht40_power[2] = 19;
     let geometry = Geometry::new(6, 2).map_err(|_| "EU v2 minus geometry")?;
     let domain = domain();
-    let legacy = Cap::bootstrap();
-    let cap = Cap::bootstrap();
+    let legacy =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let base = proof(factory, geometry, &domain, legacy)?;
     let executable = firmware.executable().ok_or("EU v2 executable")?;
     let bytes = artifact(&base, executable, geometry);
@@ -389,8 +390,10 @@ impl Rig {
         let (control, firmware) = initialized_registered_firmware();
         let factory = firmware.factory().ok_or("EU raw factory")?;
         let domain = domain();
-        let legacy = Cap::bootstrap();
-        let source = Cap::bootstrap();
+        let legacy =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+        let source =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let base = proof(factory, geometry, &domain, legacy)?;
         let executable = firmware.executable().ok_or("EU raw executable")?;
         let q = make_qualification(base.clone(), executable, factory, geometry, source)?;

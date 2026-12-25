@@ -47,6 +47,7 @@
 extern crate alloc;
 
 pub mod bound;
+mod creator;
 pub mod domain_alloc;
 pub mod gsc_proxy;
 pub mod hdcp_component;
@@ -368,7 +369,9 @@ impl DriverRegistry {
             }
         };
 
-        let handle: Cap<DriverHandle, Write> = Cap::<DriverHandle, Write>::bootstrap();
+        let handle: Cap<DriverHandle, Write> =
+            Cap::<DriverHandle, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         q.push(Registered {
             manifest,
             driver: Box::new(driver),
@@ -742,10 +745,11 @@ impl Driver for NoopDriver {
     }
 }
 
-/// Bootstrap the registration authority cap. TCB-only path — the
-/// kernel calls this exactly once at boot and hands the result to
-/// whatever subsystem actually loads drivers. Wave 3b adds a
-/// `Cap<Task, Create>`-gated form.
+/// Bootstrap the registration authority cap, minted through
+/// this crate's creator (#1538). TCB-only path — the kernel
+/// calls this exactly once at boot and hands the result to
+/// whatever subsystem actually loads drivers.
 pub fn bootstrap_authority() -> Cap<DriverHandle, Grant> {
-    Cap::<DriverHandle, Grant>::bootstrap()
+    Cap::<DriverHandle, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }

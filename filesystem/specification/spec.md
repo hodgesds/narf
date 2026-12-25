@@ -259,6 +259,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 - `register_fs_type(FileSystemType)` registers a contextual constructor.
 - `register_fstype(name, FsBuilder)` adapts the existing source/options
   callback; `register_block_fstype` also records the block-device requirement.
+- `check_disk_blocks(dev, most, complaint)` refuses (`InvalidData`, `EINVAL`)
+  a disk whose logical blocks are above the `most` bytes that a type takes,
+  with the line that Linux prints then on the console.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
 - `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
@@ -870,7 +873,17 @@ where files on it are still open.
 
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
-short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
+short count when a later chunk fails. A write of a part of a logical block
+reads the block first; the writes of one device that meet in a block take
+turns, whatever node they come through, so neither undoes the other.
+`FileOps::block_limits() -> Option<block_node::BlockLimits>` gives the logical
+block, `io_min` and the memory alignment of the disk behind a block node (`None`
+for any other file), and `block_node::limits_of(rdev)` the same for a device
+number. `BLKBSZGET` reports a block size of up to a page that the size of the
+device allows, or what `BLKBSZSET` set since the device was first opened.
+`block_node::BlockClaims` is what makes the writes take turns, for a
+filesystem that writes parts of blocks as well.
+`efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
 read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
 the same function before it writes or erases a record.
@@ -1714,6 +1727,10 @@ task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
 been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
 takes only a file that gives the device the same number of sectors.
+`LOOP_SET_BLOCK_SIZE` takes any logical block of the block layer (512 to 65536,
+0 for the default) while nothing has claimed the disk (`EBUSY`), and reads its
+partitions again; `LO_FLAGS_DIRECT_IO` needs blocks no smaller than those of the
+disk that backs the device.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -2103,8 +2120,9 @@ machine does not have is refused. It is pushed into the scheduler's per-task
 allowed-node table on attach and on a write at the task's level or above it.
 Both masks reach the leader and the other threads of a process alike, by their
 Linux ids (`install_process_task_resolver`). A new thread or process is placed
-before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
-masks of its cgroup before it first runs (`cpuset_fork`).
+before its ids are published, so `cgroupfs::post_fork(tid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`), and the `cpu` settings
+if `cgroup.subtree_control` was written or the task was moved during the fork.
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2154,8 +2172,14 @@ the limits of `simple_xattr`.
 `cgroup.subtree_control` validates a write atomically, applies repeated
 controller operations in input order (the last operation wins), enforces the
 no-internal-process rule, and refuses to withdraw a controller still delegated
-by a child. Cgroup-namespace paths are relative to the namespace root and use
-`..` components for visible sibling cgroups. The writable `cgroup.type`
+by a child. A controller that is turned on takes over the tasks that the
+children have (`ControllerState::on_enable`), and one that is turned off leaves
+them to the levels above, whose limits hold on (`on_disable`). One change of the
+hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
+and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
+do not wait for it.
+Cgroup-namespace paths are relative to the namespace root and use `..` components
+for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
@@ -3585,7 +3609,11 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
-  freeze such a folio's refcount).
+  freeze such a folio's refcount). `mapped_clean_pages(from, &mut pages)` names
+  clean pages that user mappings hold, as `MappedPage { anchor, offset, phys }`,
+  for the layer that owns the mappings to unmap when memory is short
+  (`try_to_unmap`); `is_mapped_page(phys)` tells whether that went well, and
+  `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the

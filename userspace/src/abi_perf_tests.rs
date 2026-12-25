@@ -2005,7 +2005,6 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
             ..software(PERF_COUNT_SW_CONTEXT_SWITCHES)
         })?;
         // The breakpoints of a task come and go with it.
-        #[cfg(target_arch = "x86_64")]
         let watch = open(PerfEventAttr {
             type_: narf_linux_perf_uapi::PERF_TYPE_BREAKPOINT,
             bp_type: narf_linux_perf_uapi::HW_BREAKPOINT_W,
@@ -2020,11 +2019,9 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
             crate::perf_event::on_task_switch(FAKE_TASK, true);
         });
         let after = (read(faults)?, read(switches)?);
-        for fd in [faults, switches] {
+        for fd in [faults, switches, watch] {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
-        #[cfg(target_arch = "x86_64")]
-        let _ = call(Syscall::Close.raw(), a0(watch as u64));
         if after.0 != before.0 + 1 || after.1 != before.1 + 1 {
             return Err("an event was passed over while the registry was locked");
         }

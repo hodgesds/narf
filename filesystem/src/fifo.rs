@@ -731,6 +731,25 @@ impl FileOps for FifoHandle {
         }
     }
 
+    fn attrs_due(&self, mask: u32, sync: crate::StatSync) -> bool {
+        let inode = self.inode_owner.as_ref();
+        inode.is_some_and(|inode| inode.attrs_due(mask, sync))
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.refresh_attrs(),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+
+    fn set_new_times<'a>(&'a self, times: crate::NewTimes) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.set_new_times(times),
+            None => Box::pin(async { Err(FsError::Unsupported) }),
+        }
+    }
+
     fn set_times_async<'a>(
         &'a self,
         atime_ns: Option<crate::WallNs>,

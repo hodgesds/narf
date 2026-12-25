@@ -517,6 +517,7 @@ async fn wait_ready(io: &mut impl Io, binding: Binding) -> Result<(), Error> {
 impl super::startup::Startup {
     /// Consume the only successful reset fence while retaining its exact
     /// exclusive function reservation. This does not accept BME-off or a board assertion.
+    #[inline(never)]
     pub(super) fn claim_reset(
         device: BusDevice,
         authority: Cap<BusDeviceCap, Write>,

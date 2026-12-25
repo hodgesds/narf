@@ -2049,7 +2049,7 @@ impl ColdBoot {
     pub async unsafe fn modeset_mst_displays(
         &mut self,
         port: usize,
-        fill: impl FnMut(u8, u32, &mut [u32]),
+        fill: impl FnMut(u8, u32, &mut [u32]) + Send,
         want: impl Fn(usize) -> Option<Timing> + Sync,
         crtcs: &[Option<u8>],
     ) -> Result<Configuration, ModesetError> {

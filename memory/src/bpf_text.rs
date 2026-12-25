@@ -1734,7 +1734,8 @@ fn smoke_bpf_text_seal_refuses_undeclared_image() -> TestResult {
     // `seal` refuses, but in a sealed pack the VA is executable from `alloc`, so
     // `write` is the check that must refuse. Both are the same invariant; only
     // one can be the *first* to enforce it.
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let Ok(a) = alloc(&cap, RET42.len(), 0) else {
         return TestResult::Fail("bpf_text::alloc failed");
     };
@@ -1759,7 +1760,8 @@ kernel_test_in!("memory", smoke_bpf_text_seal_refuses_undeclared_image);
 /// `write` laid formed instructions into executable memory with no extable
 /// coverage, and `seal` refusing afterwards could not un-publish them.
 fn smoke_bpf_text_write_into_sealed_pack_needs_extable() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // First allocation: register + seal, which seals the whole pack.
     let Ok(first) = alloc(&cap, RET42.len(), 0) else {
         return TestResult::Fail("first alloc failed");
@@ -1812,7 +1814,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_text_alloc_seal_execute() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, RET42.len(), 0) {
         Ok(a) => a,
         Err(e) => {
@@ -1884,7 +1887,8 @@ fn smoke_bpf_text_extable_recovers_probe_fault() -> TestResult {
     use crate::bpf_extable::{self, ExEntry, GpReg};
 
     let (code, fixup_off, dst) = PROBE_LOAD;
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, code.len(), 0) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("bpf_text::alloc failed"),
@@ -1962,7 +1966,8 @@ kernel_test_in!("memory", smoke_bpf_text_extable_recovers_probe_fault);
 fn smoke_bpf_text_unregistered_fault_is_not_recoverable() -> TestResult {
     use crate::bpf_extable;
 
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, 64, 0) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("bpf_text::alloc failed"),
@@ -1983,7 +1988,8 @@ kernel_test_in!(
 /// is trap-filled so a stale entry into it faults rather than running whatever
 /// the next allocation writes there.
 fn smoke_bpf_text_free_quarantines_then_reclaims() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Exercise the *fallback* path explicitly. `narf-bpf` installs a reclaim
     // hook at boot which routes `free` straight to RCU, so with it in place
     // the quarantine is never touched and this test would be asserting a code
@@ -2039,7 +2045,8 @@ kernel_test_in!("memory", smoke_bpf_text_free_quarantines_then_reclaims);
 /// A revoked capability must stop working immediately — invariant #5: holding
 /// a `Cap` proves *prior* grant; only the live check proves current validity.
 fn smoke_bpf_text_revoked_cap_cannot_allocate() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if alloc(&cap, 64, 0).map(free).is_err() {
         return TestResult::Fail("alloc failed with a live cap");
     }
@@ -2093,7 +2100,8 @@ fn drop_stub(a: TextAlloc) {
 /// of them still carries `WRITABLE` / `AP_RW_EL1`. Before this work it
 /// returned `true` on every boot.
 fn smoke_bpf_text_sealed_alias_is_unwritable() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2151,7 +2159,8 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
         return TestResult::Fail("CR0.WP is clear — read-only kernel mappings are advisory");
     }
 
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2231,7 +2240,8 @@ kernel_test_in!("memory", smoke_bpf_text_sealed_alias_write_faults);
 /// the spec insists they land together — and running *both* programs is what
 /// makes it a test of the poke path rather than of the return codes.
 fn smoke_bpf_text_second_alloc_in_sealed_pack_runs() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let first = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2303,7 +2313,8 @@ kernel_test_in!("memory", smoke_bpf_text_second_alloc_in_sealed_pack_runs);
 /// a frame released still carrying a read-only alias is a `#PF` in whichever
 /// unrelated subsystem draws it next, arbitrarily far from here.
 fn smoke_bpf_text_reclaim_restores_writable_alias() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Route `free` through the quarantine so this test controls when the pack
     // is actually released, exactly as the sibling reclaim smoke does.
     let saved = take_reclaim_hook();

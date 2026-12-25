@@ -1039,7 +1039,7 @@ impl Owner {
     pub(super) async fn prepare_power_using(
         &mut self,
         source: TxPowerSource,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::ManagementQueuePrepared
             || self.hardware.is_failed()
@@ -1161,7 +1161,7 @@ impl Owner {
 
     async fn prepare_power_inner(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<i16, &'static str> {
         // A prior successful scan grants no permanent country/channel right.
         if !self.power.prepared.as_ref().unwrap().source_current() {

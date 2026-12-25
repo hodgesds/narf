@@ -29,7 +29,9 @@ fn smoke_crypto_ed25519_verify() -> TestResult {
         0x8e, 0x7a, 0x10, 0x0b,
     ];
 
-    let cap: Cap<Key<Ed25519Verify>, Read> = Cap::<Key<Ed25519Verify>, Read>::bootstrap();
+    let cap: Cap<Key<Ed25519Verify>, Read> =
+        Cap::<Key<Ed25519Verify>, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if ed25519_verify(&cap, &public, b"", &sig).is_err() {
         return TestResult::Fail("ed25519 verify rejected RFC 8032 vector");
     }
@@ -55,7 +57,8 @@ fn smoke_crypto_chacha20_roundtrip() -> TestResult {
     let original: Vec<u8> = b"the quick brown fox jumps over the lazy dog".to_vec();
 
     let cap: Cap<Key<ChaCha20Poly1305Alg>, Grant> =
-        Cap::<Key<ChaCha20Poly1305Alg>, Grant>::bootstrap();
+        Cap::<Key<ChaCha20Poly1305Alg>, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
 
     let mut buf = original.clone();
     if chacha20_seal(&cap, &key, &nonce, &mut buf, aad).is_err() {
@@ -100,7 +103,9 @@ fn smoke_crypto_hkdf_test_vector() -> TestResult {
         0xc5, 0xbf, 0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18, 0x58, 0x65,
     ];
 
-    let cap: Cap<Key<Hkdf>, Read> = Cap::<Key<Hkdf>, Read>::bootstrap();
+    let cap: Cap<Key<Hkdf>, Read> =
+        Cap::<Key<Hkdf>, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let okm = match hkdf_expand(&cap, &salt, &ikm, &info, 42) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("hkdf_expand returned an error"),
@@ -136,7 +141,8 @@ fn smoke_crypto_aes_xts_nist_vector() -> TestResult {
         0x63, 0x00, 0xbb, 0x5a, 0x16, 0x3c, 0x10, 0xce, 0xd3, 0x66, 0x6b, 0x13, 0x57, 0xdb, 0x8b,
         0xd3, 0x9d,
     ];
-    let cap = Cap::<Key<AesXts256>, Grant>::bootstrap();
+    let cap = Cap::<Key<AesXts256>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut data = plaintext;
     if aes_xts_256_encrypt(&cap, &key, 187, &mut data).is_err() || data != expected {
         return TestResult::Fail("AES-256-XTS encryption mismatched NIST vector");
@@ -166,7 +172,8 @@ fn smoke_crypto_aes_xts_128_nist_vector() -> TestResult {
         0x74, 0x62, 0x35, 0x51, 0x21, 0x02, 0x16, 0xac, 0x92, 0x6b, 0x96, 0x50, 0xb6, 0xd3, 0xfa,
         0x52,
     ];
-    let cap = Cap::<Key<AesXts128>, Grant>::bootstrap();
+    let cap = Cap::<Key<AesXts128>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut data = plaintext;
     if aes_xts_128_encrypt(&cap, &key, 141, 16, &mut data).is_err() || data != expected {
         return TestResult::Fail("AES-128-XTS encryption mismatched NIST vector");
@@ -840,7 +847,8 @@ fn smoke_crypto_simd_preserves_xmm() -> TestResult {
     let mut key = [0u8; 64];
     simd_test_bytes(7, &mut key);
     let mut data = [0u8; 4096 + 48];
-    let cap = Cap::<Key<AesXts256>, Grant>::bootstrap();
+    let cap = Cap::<Key<AesXts256>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut derived = [0u8; 64];
     let mut crypt_ok = false;
     // The outer section keeps whatever this CPU had in the registers.
@@ -909,8 +917,10 @@ fn smoke_crypto_simd_matches_portable() -> TestResult {
     if !caps.aes && !caps.sha256 {
         return TestResult::Skip("CPU lacks AES-NI and SHA-NI");
     }
-    let cap128 = Cap::<Key<AesXts128>, Grant>::bootstrap();
-    let cap256 = Cap::<Key<AesXts256>, Grant>::bootstrap();
+    let cap128 = Cap::<Key<AesXts128>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let cap256 = Cap::<Key<AesXts256>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut k128 = [0u8; 32];
     let mut k256 = [0u8; 64];
     simd_test_bytes(128, &mut k128);

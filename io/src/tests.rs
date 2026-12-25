@@ -127,7 +127,9 @@ fn smoke_io_dma_cap_bootstrap() -> TestResult {
         return TestResult::Fail("DmaBuffer::KIND not DmaBuffer");
     }
 
-    let cap: Cap<DmaBuffer, Write> = Cap::<DmaBuffer, Write>::bootstrap();
+    let cap: Cap<DmaBuffer, Write> =
+        Cap::<DmaBuffer, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     if !cap.is_live() {
         return TestResult::Fail("fresh DmaBuffer cap not live");
     }

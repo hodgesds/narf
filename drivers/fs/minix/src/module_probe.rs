@@ -315,8 +315,9 @@ extern "C" fn mount(
     if rc != 0 {
         return fail(rc);
     }
-    if !lba_size.is_power_of_two() || !(512..=4096).contains(&lba_size) {
-        return fail(EIO);
+    // `sb_set_blocksize(s, BLOCK_SIZE)`: a disk's blocks may not be above it.
+    if !lba_size.is_power_of_two() || !(512..=1024).contains(&lba_size) {
+        return fail(EINVAL);
     }
     // The superblock sits at byte 1024 in every MINIX version.
     if capacity.saturating_mul(u64::from(lba_size)) < 1024 + 28 {

@@ -55,7 +55,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, PtrKind, TypeKey, TypeKind, ValidityDomain};
 use narf_lib::deferred_wake::{self, Work};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::{alloc_pages_on, free_pages, PhysFrame};
+use narf_memory::frame::alloc_pages_above_min;
+use narf_memory::{free_pages, PhysFrame};
 
 use crate::map::{BpfMapOps, MapAttr, MapError};
 use crate::types::BpfType;
@@ -146,8 +147,8 @@ impl RingBuf {
         // power of two and this is its exact buddy order.
         let data_order = (data_size / PAGE).trailing_zeros() as u8;
         // The two control pages are one order-1 (2-page) contiguous block.
-        let control = alloc_pages_on(0, 1).map_err(|_| MapError::NoMemory)?;
-        let data = match alloc_pages_on(0, data_order) {
+        let control = alloc_pages_above_min(1).map_err(|_| MapError::NoMemory)?;
+        let data = match alloc_pages_above_min(data_order) {
             Ok(f) => f,
             Err(_) => {
                 free_pages(control, 1);
@@ -170,6 +171,8 @@ impl RingBuf {
                 data_size as usize,
             );
         }
+        // For [`Self::output`], which cannot wait for the hook's own lock.
+        deferred_wake::set_work(Work::BpfRecords, wake_readers);
         Ok(Self {
             attr,
             data_size,
@@ -241,7 +244,9 @@ impl RingBuf {
         if need > self.data_size {
             return false;
         }
-        let _guard = self.producer_lock.lock();
+        let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+            return false;
+        };
         let used = self
             .producer()
             .load(Ordering::Relaxed)
@@ -271,7 +276,10 @@ impl RingBuf {
             return Err(RingBufError::RecordTooBig);
         }
         {
-            let _guard = self.producer_lock.lock();
+            // __bpf_ringbuf_reserve: a lock that an NMI cannot have is "no room".
+            let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+                return Err(RingBufError::Full);
+            };
             let ppos = self.producer().load(Ordering::Relaxed);
             let used = ppos.wrapping_sub(self.consumer().load(Ordering::Acquire));
             if need > self.data_size - used {
@@ -294,7 +302,6 @@ impl RingBuf {
         if narf_arch::interrupts_enabled() {
             wake_readers();
         } else {
-            deferred_wake::set_work(Work::BpfRecords, wake_readers);
             deferred_wake::raise_work(Work::BpfRecords);
         }
         Ok(())

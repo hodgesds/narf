@@ -825,7 +825,8 @@ impl Io for Model {
 pub(crate) fn hw(model: Model) -> Hw<Model> {
     Hw {
         io: model,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: layout(),
     }
 }
@@ -1378,7 +1379,8 @@ kernel_test_in!(
 fn cp_navi22_owner_constructors_reserve_without_io() -> TestResult {
     let gpu = navi22_gpu();
     let pool = pool(1 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: bookkeeping-only constructors; the descriptor's BAR5 and the
     // doorbell page are never dereferenced by these tests.
     let owners = unsafe {
@@ -1478,7 +1480,8 @@ fn rdna2_cp_layout_and_constructors_require_exact_asic_before_allocation() -> Te
                 return TestResult::Fail("shared CP widened native Navi22 startup");
             }
             let pool = pool(1 << 20);
-            let authority = Cap::bootstrap();
+            let authority = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             authority.revoke();
             // SAFETY: inert mappings; constructors perform no I/O and revoked
             // authority prevents the attempted golden programming from touching MMIO.

@@ -159,7 +159,7 @@ impl Owner {
 
     pub(super) async fn activate_link_using(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::TransmitPowerPrepared || self.hardware.is_failed() {
             return Err("MVM link activation requires completed inactive power preparation");
@@ -227,7 +227,7 @@ impl Owner {
         &mut self,
         local: [u8; 6],
         active: ActiveLinkStatus,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if let Some((version, query)) = self.mcc_request()? {
             let response = self.qualified_link_command(1, 0xc8, &query, policy).await?;
@@ -258,7 +258,7 @@ impl Owner {
         group: u8,
         id: u8,
         body: &[u8],
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<Vec<u8>, &'static str> {
         self.qualified_versioned_command(group, id, body, 0, policy)
             .await
@@ -272,7 +272,7 @@ impl Owner {
         id: u8,
         body: &[u8],
         version: u8,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<Vec<u8>, &'static str> {
         let power = self
             .power

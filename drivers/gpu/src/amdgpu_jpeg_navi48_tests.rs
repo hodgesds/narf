@@ -483,7 +483,8 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>, Irqs) {
     };
     let engine = Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,

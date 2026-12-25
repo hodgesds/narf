@@ -173,7 +173,8 @@ fn smoke_rtl8188ee_ht20_data_fallback_is_a_separate_revocable_grant() -> TestRes
     check(|| {
         for protected in [false, true] {
             let h = Harness::new_profile(protected, true);
-            let cap = narf_capabilities::Cap::bootstrap();
+            let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             *h.env.fallback.lock() = Some((cap, h.firmware.identity().unwrap(), true));
             ht_join(&h)?;
             if h.device.fallback_for_test() != Some(true) {

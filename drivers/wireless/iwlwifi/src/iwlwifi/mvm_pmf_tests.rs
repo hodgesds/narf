@@ -1039,14 +1039,14 @@ kernel_test_in!(
 
 fn smoke_gen2_pmf_new_akms_hold_igtk_receipt_and_revoke_before_port() -> TestResult {
     check(|| {
-        use core::cell::Cell;
+        use core::sync::atomic::{AtomicBool, Ordering};
         for akm in [6, 24] {
             let (mut f, mut ap) = prepared_akm(true, Fault::None, akm)?;
             ap.hold_igtk = true;
             f.firmware.inject(0xc1, 0, 0x8000, &ap.m1());
-            let current = Cell::new(true);
+            let current = AtomicBool::new(true);
             let policy_now = || {
-                if current.get() {
+                if current.load(Ordering::Relaxed) {
                     Ok(policy())
                 } else {
                     Err("test PMF authority revoked")
@@ -1074,7 +1074,7 @@ fn smoke_gen2_pmf_new_akms_hold_igtk_receipt_and_revoke_before_port() -> TestRes
             if ap.held_igtk.is_none() || ap.enabled || ap.events.last() != Some(&Kind::Igtk) {
                 return Err("IGTK wait did not retain disabled native peer");
             }
-            current.set(false);
+            current.store(false, Ordering::Relaxed);
             if !matches!(poll(op.as_mut()), Poll::Ready(Err(_))) {
                 return Err("PMF authority revocation did not stop held IGTK wait");
             }

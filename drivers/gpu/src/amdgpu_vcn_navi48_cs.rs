@@ -98,7 +98,7 @@ pub(super) fn job_words(
     Ok(slot.words)
 }
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) fn submit(&mut self, job: Job) -> Result<u32, Error> {
         if !matches!(
             self.state,

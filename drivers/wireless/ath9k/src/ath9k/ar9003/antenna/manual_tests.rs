@@ -71,7 +71,7 @@ type SourceFixture = (Arc<Grant>, Cap<FirmwareBlob, Read>, Cap<FirmwareBlob, Rea
 fn fixture_source() -> Result<SourceFixture, &'static str> {
     let (base, original) = base()?;
     let b = record(&base);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     Ok((
         Arc::new(
             Grant::decode(base, &b, Some([0x48; 32]), cap)
@@ -310,7 +310,7 @@ fn mci_source() -> Result<MciFixture, &'static str> {
     )
     .map_err(|_| "N65D completed-source binding")?;
     let b = record(&base);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let source =
         Grant::decode(base, &b, Some([0x65; 32]), cap).map_err(|_| "N65D distinct record")?;
     Ok((Arc::new(source), cap, link, facts))

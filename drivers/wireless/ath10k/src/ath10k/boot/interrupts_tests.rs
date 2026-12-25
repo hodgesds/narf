@@ -28,7 +28,8 @@ fn owner(words: &mut Vec<u32>, hardware: HwRev) -> PciBoot {
     };
     PciBoot {
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {

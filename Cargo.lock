@@ -1003,6 +1003,7 @@ dependencies = [
  "narf-crypto",
  "narf-filesystem",
  "narf-init",
+ "narf-interrupts",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",

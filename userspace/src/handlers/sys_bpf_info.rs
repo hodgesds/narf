@@ -51,6 +51,7 @@
 #[allow(unused_imports)]
 use super::*;
 
+use crate::perf_event::bpf_link::{self, PerfEventLink, PerfEventLinkFile};
 use narf_bpf::link::{LinkFile, LinkTarget};
 use narf_bpf::map::MapFile;
 use narf_bpf::prog::ProgFile;
@@ -175,6 +176,7 @@ const MI_ID: usize = 4;
 const MI_KEY_SIZE: usize = 8;
 const MI_VALUE_SIZE: usize = 12;
 const MI_MAX_ENTRIES: usize = 16;
+const MI_MAP_FLAGS: usize = 20;
 const MI_NAME: usize = 24;
 /// `sizeof(struct bpf_map_info)` through `map_extra`.
 ///
@@ -207,6 +209,22 @@ const LI_TRACING_TARGET_BTF_ID: usize = 24;
 const LINK_INFO_LEN: usize = 32;
 /// Raw-tracepoint info additionally includes its 64-bit cookie.
 const RAW_LINK_INFO_LEN: usize = 40;
+
+/// Perf event info, with the cookie of an event or a tracepoint.
+const PERF_LINK_INFO_LEN: usize = 48;
+
+// `perf_event.type`, and what follows for each.
+const LI_PERF_TYPE: usize = 16;
+const LI_PERF_EVENT_CONFIG: usize = 24;
+const LI_PERF_EVENT_TYPE: usize = 32;
+const LI_PERF_TP_NAME: usize = 24;
+const LI_PERF_TP_NAME_LEN: usize = 32;
+/// Of `perf_event.event` and `perf_event.tracepoint`.
+const LI_PERF_COOKIE: usize = 40;
+
+/// `enum bpf_perf_event_type` values NARF can produce.
+const BPF_PERF_EVENT_TRACEPOINT: u32 = 5;
+const BPF_PERF_EVENT_EVENT: u32 = 6;
 
 const LI_RAW_NAME: usize = 16;
 const LI_RAW_NAME_LEN: usize = 24;
@@ -366,6 +384,9 @@ pub(crate) fn bpf_obj_get_info_by_fd(attr_uptr: u64, size: usize) -> i64 {
     }
     if let Some(f) = any.downcast_ref::<narf_bpf::sockmap::SockmapLinkFile>() {
         return sockmap_link_info(attr_uptr, uinfo, user_len, &f.link());
+    }
+    if let Some(f) = any.downcast_ref::<PerfEventLinkFile>() {
+        return perf_link_info(attr_uptr, uinfo, user_len, f.link());
     }
     if let Some(f) = any.downcast_ref::<super::BtfFile>() {
         return btf_info(attr_uptr, uinfo, user_len, f);
@@ -547,12 +568,13 @@ fn map_info(
     put_u32(&mut out, MI_KEY_SIZE, a.key_size);
     put_u32(&mut out, MI_VALUE_SIZE, a.value_size);
     put_u32(&mut out, MI_MAX_ENTRIES, a.max_entries);
+    put_u32(&mut out, MI_MAP_FLAGS, map.flags());
     put_name(&mut out, MI_NAME, &map.name);
     // Deliberately zero:
     //
-    // LINUX-GAP: persistent `map_flags`. `BPF_F_RDONLY` / `BPF_F_WRONLY` are
-    // descriptor-local and Linux strips them from map info too. The two
-    // object flags NARF accepts (`BPF_F_NO_PREALLOC`, `BPF_F_ZERO_SEED`) change
+    // LINUX-GAP: `map_flags` holds only what the map does otherwise for them.
+    // `BPF_F_RDONLY` / `BPF_F_WRONLY` are descriptor-local and Linux strips them
+    // from map info too. `BPF_F_NO_PREALLOC` and `BPF_F_ZERO_SEED` change
     // nothing about the map that exists — see `sys_bpf.rs` — so echoing them
     // would describe behaviour NARF did not build. Zero describes the object.
     // LINUX-GAP: `ifindex`, `netns_dev`, `netns_ino` — no map offload.
@@ -582,6 +604,61 @@ fn sockmap_link_info(
     put_u32(&mut out, LI_UNION, link.map_id());
     put_u32(&mut out, LI_UNION + 4, link.attach_type());
     write_info(attr_uptr, uinfo, user_len, &out, LINK_INFO_LEN)
+}
+
+/// `bpf_copy_to_user`: `text` and its terminator, or as much of it as there is
+/// room for in `room` bytes, and then `ENOSPC`.
+fn copy_text(uptr: u64, room: usize, text: &str) -> Result<(), i64> {
+    let keep = text.len().min(room.saturating_sub(1));
+    let mut bytes = alloc::vec::Vec::from(&text.as_bytes()[..keep]);
+    bytes.push(0);
+    // SAFETY: the caller supplied this buffer and its size; `copy_to_user`
+    // validates the range, which is no longer than that.
+    unsafe { copy_to_user(uptr, &bytes) }.map_err(|e| -(e as i64))?;
+    if keep < text.len() {
+        return Err(-ENOSPC);
+    }
+    Ok(())
+}
+
+/// `bpf_perf_link_fill_link_info`: `bpf_perf_link_fill_perf_event` or
+/// `bpf_perf_link_fill_tracepoint`.
+fn perf_link_info(attr_uptr: u64, uinfo: u64, user_len: usize, link: &PerfEventLink) -> i64 {
+    let mut uin = [0u8; PERF_LINK_INFO_LEN];
+    if let Err(e) = read_user_info(uinfo, user_len, &mut uin) {
+        return e;
+    }
+    let mut out = [0u8; PERF_LINK_INFO_LEN];
+    put_u32(&mut out, LI_TYPE, bpf_link::BPF_LINK_TYPE_PERF_EVENT);
+    put_u32(&mut out, LI_ID, link.id());
+    put_u32(&mut out, LI_PROG_ID, link.prog().id);
+    match link.target() {
+        bpf_link::Target::Event { type_, config } => {
+            put_u32(&mut out, LI_PERF_TYPE, BPF_PERF_EVENT_EVENT);
+            put_u64(&mut out, LI_PERF_EVENT_CONFIG, config);
+            put_u32(&mut out, LI_PERF_EVENT_TYPE, type_);
+        }
+        bpf_link::Target::Tracepoint(name) => {
+            let name = name.unwrap_or_default();
+            let name_uptr = u64_at(&uin, LI_PERF_TP_NAME);
+            let room = u32_at(&uin, LI_PERF_TP_NAME_LEN);
+            // "if (!ulen ^ !uname) return -EINVAL;"
+            if (name_uptr != 0) != (room != 0) {
+                return -EINVAL;
+            }
+            put_u32(&mut out, LI_PERF_TYPE, BPF_PERF_EVENT_TRACEPOINT);
+            put_u64(&mut out, LI_PERF_TP_NAME, name_uptr);
+            put_u32(&mut out, LI_PERF_TP_NAME_LEN, name.len() as u32 + 1);
+            if name_uptr != 0 {
+                // An error leaves the caller's struct as it was.
+                if let Err(e) = copy_text(name_uptr, room as usize, &name) {
+                    return e;
+                }
+            }
+        }
+    }
+    put_u64(&mut out, LI_PERF_COOKIE, link.cookie());
+    write_info(attr_uptr, uinfo, user_len, &out, PERF_LINK_INFO_LEN)
 }
 
 fn link_info(
@@ -775,7 +852,10 @@ pub(crate) fn bpf_map_get_next_id(attr_uptr: u64, size: usize) -> i64 {
 
 pub(crate) fn bpf_link_get_next_id(attr_uptr: u64, size: usize) -> i64 {
     get_next_id(attr_uptr, size, |after| {
-        narf_bpf::idreg::links().next_id(after)
+        let link = narf_bpf::idreg::links().next_id(after);
+        let perf_link = bpf_link::links().next_id(after);
+        // One sequence of ids in two tables.
+        link.into_iter().chain(perf_link).min()
     })
 }
 
@@ -881,6 +961,9 @@ pub(crate) fn bpf_link_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     // For links that matters more than for any other object here — a strong
     // entry would hold the *attach* open for the rest of the boot, since
     // `BpfLink::drop` is the only thing that undoes one.
+    if let Some(link) = bpf_link::links().get(id) {
+        return install_fd(alloc::sync::Arc::new(PerfEventLinkFile::new(link)));
+    }
     let Some(link) = narf_bpf::idreg::links().get(id) else {
         return -ENOENT;
     };
