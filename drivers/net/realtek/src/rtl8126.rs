@@ -138,6 +138,8 @@ pub(crate) const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
 pub(crate) const TCR_IFG_STD: u32 = 0b11 << 24;
 
 // RCR bits (shared with rtl8125).
+/// "Accept all packets with destination address".
+pub(crate) const RCR_AAP: u32 = 1 << 0;
 pub(crate) const RCR_APM: u32 = 1 << 1;
 pub(crate) const RCR_AM: u32 = 1 << 2;
 pub(crate) const RCR_AB: u32 = 1 << 3;
@@ -919,6 +921,9 @@ impl Rtl8126Nic {
         //     vs RTL8125A's VER_61 path).
         // SAFETY: identity-mapped MMIO.
         unsafe {
+            // Every group, as rtl8125: `RCR_AM` goes by this hash.
+            mmio.write32(REG_MAR0 + 4, u32::MAX);
+            mmio.write32(REG_MAR0, u32::MAX);
             mmio.write32(
                 REG_RCR,
                 RX_FETCH_DFLT_8125
@@ -1514,10 +1519,26 @@ impl Rtl8126Nic {
         result
     }
 
+    /// `rtl_set_rx_mode` for `IFF_PROMISC`: accept frames for every address,
+    /// or only those for this station, multicast and broadcast.
+    fn set_promiscuous(&self, on: bool) {
+        // SAFETY: this controller owns BAR2; RCR is a 32-bit register of it.
+        unsafe {
+            let old = self.mmio.read32(REG_RCR);
+            let new = if on { old | RCR_AAP } else { old & !RCR_AAP };
+            if new != old {
+                self.mmio.write32(REG_RCR, new);
+            }
+        }
+    }
+
     fn reset_work(&self) -> Result<(), NicError> {
         // Linux `rtl_reset_work` -> `rtl8169_cleanup`: stop interrupts,
         // close RX, gate RXDV and drain the TX/RX FIFOs before the chip
         // reset, so the reset never lands on DMA still in flight.
+        // The reset drops promiscuous mode, which the stack set.
+        // SAFETY: this controller owns BAR2; RCR is a 32-bit register of it.
+        let accept_all = unsafe { self.mmio.read32(REG_RCR) } & RCR_AAP;
         // SAFETY: this controller owns BAR2; `recovering` gates the
         // datapath while the reset runs.
         unsafe {
@@ -1576,9 +1597,12 @@ impl Rtl8126Nic {
             self.mmio
                 .write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
             self.mmio.write16(REG_RMS, RX_BUF_LEN as u16);
+            self.mmio.write32(REG_MAR0 + 4, u32::MAX);
+            self.mmio.write32(REG_MAR0, u32::MAX);
             self.mmio.write32(
                 REG_RCR,
                 RX_FETCH_DFLT_8125
+                    | accept_all
                     | RCR_APM
                     | RCR_AM
                     | RCR_AB
@@ -2179,7 +2203,8 @@ const EINVAL: i32 = 22;
 /// `iface::DeviceControl` for the RTL8126 family: a proposed MTU
 /// change validates against the version range, programs the
 /// hardware switch, and republishes the offload advertisement
-/// so it always matches the programmed hardware. Any other
+/// so it always matches the programmed hardware. Promiscuous
+/// mode is programmed too. Any other
 /// metadata change passes through untouched (same MTU ⇒
 /// no-op Ok), and a rejected MTU leaves registry metadata
 /// unchanged (the `configure_device` contract: the hook runs
@@ -2195,6 +2220,7 @@ pub struct Rtl8126MtuControl {
 
 impl narf_net::iface::DeviceControl for Rtl8126MtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
+        self.controller.set_promiscuous(config.promiscuous);
         if config.mtu == *self.controller.mtu.lock() {
             return Ok(());
         }

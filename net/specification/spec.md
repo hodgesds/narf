@@ -1147,7 +1147,9 @@ hardware-address lists) with the registry lock released. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
-the device is told later (`rx_mode::defer`). Metadata commits only after the
+the device is told later (`rx_mode::defer`). A device whose control has no
+`unicast_filter` is asked to be promiscuous while it has another unicast
+address (`IFF_UNICAST_FLT`, `uc_promisc`). Metadata commits only after the
 driver accepts; a receive-mode change is then applied to what the registry has
 by that time, and a new address gives a new ownership epoch. Re-registration clears the old hook. Drivers without a hook
 retain registry-only behavior. `try_set_mtu`/`try_set_mac` preserve driver

@@ -1787,6 +1787,10 @@ impl narf_net::txq::TxBackpressure for AqNetIf {
 }
 
 impl narf_net::iface::DeviceControl for AqNetIf {
+    fn unicast_filter(&self) -> bool {
+        true
+    }
+
     /// `ndo_set_mac_address` + `ndo_change_mtu` + `ndo_set_rx_mode`.
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         let (mac, mtu) = {

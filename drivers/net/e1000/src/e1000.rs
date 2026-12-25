@@ -3469,16 +3469,51 @@ impl E1000 {
     /// UPE|MPE accept-all behavior; `false` returns to real
     /// filtering (exact-match RAL + MTA hash + broadcast).
     pub fn set_promiscuous(&self, enable: bool) {
+        self.accept_all(enable, enable);
+    }
+
+    /// Frames for every station (RCTL.UPE) and for every group (RCTL.MPE), or
+    /// only those that the filters let through. RCTL is written if it changes.
+    fn accept_all(&self, stations: bool, groups: bool) {
         // SAFETY: mapped MMIO; RCTL is a valid 32-bit register.
         unsafe {
-            let rctl = self.mmio.read32(REG_RCTL);
-            let rctl = if enable {
-                rctl | RCTL_UPE | RCTL_MPE
-            } else {
-                rctl & !(RCTL_UPE | RCTL_MPE)
-            };
-            self.mmio.write32(REG_RCTL, rctl);
+            let old = self.mmio.read32(REG_RCTL);
+            let mut rctl = old & !(RCTL_UPE | RCTL_MPE);
+            if stations {
+                rctl |= RCTL_UPE;
+            }
+            if groups {
+                rctl |= RCTL_MPE;
+            }
+            if rctl != old {
+                self.mmio.write32(REG_RCTL, rctl);
+            }
         }
+    }
+
+    /// Linux `e1000_set_rx_mode`: the groups of `config` go into the hash
+    /// filter. It has no slots for more station addresses here, so the stack
+    /// asks for promiscuous mode when there are some.
+    fn set_rx_mode(&self, config: &narf_net::iface::DeviceConfig) {
+        let mut wanted = MulticastFilter::new();
+        for group in config.addresses.iter().filter(|a| !a.unicast) {
+            wanted.add(&group.addr);
+        }
+        {
+            let mut filter = self.multicast_filter.lock();
+            for word in 0..MTA_WORDS {
+                if filter.word(word) != wanted.word(word) {
+                    // SAFETY: mapped MMIO; MTA spans 128 words from REG_MTA_BASE.
+                    unsafe {
+                        self.mmio
+                            .write32(REG_MTA_BASE + word as u64 * 4, wanted.word(word));
+                    }
+                }
+            }
+            *filter = wanted;
+        }
+        let groups = config.promiscuous || config.all_multicast;
+        self.accept_all(config.promiscuous, groups);
     }
 
     /// Zero-copy synchronous compatibility path. The caller retains the DMA
@@ -4461,9 +4496,9 @@ fn live_controller(index: usize) -> Option<Arc<E1000>> {
 }
 
 /// `DeviceControl` hook for the runtime MTU switch (issue #802).
-/// Mirrors r8169's `RtlMtuControl`: only the MTU is acted on —
-/// MAC/promiscuous/multicast changes pass through untouched (the
-/// same-MTU no-op keeps `try_set_mac` metadata-only, as before).
+/// Mirrors r8169's `RtlMtuControl`: the MTU and the receive mode are
+/// acted on; MAC changes pass through untouched (the same-MTU no-op
+/// keeps `try_set_mac` metadata-only, as before).
 #[derive(Debug)]
 pub struct E1000MtuControl {
     controller: Arc<E1000>,
@@ -4471,7 +4506,11 @@ pub struct E1000MtuControl {
 
 impl narf_net::iface::DeviceControl for E1000MtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        self.controller.set_mtu(config.mtu)
+        self.controller.set_mtu(config.mtu)?;
+        if !self.controller.detached.load(Ordering::Acquire) {
+            self.controller.set_rx_mode(config);
+        }
+        Ok(())
     }
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
@@ -7506,6 +7545,50 @@ mod tests {
         "drivers/net/e1000",
         smoke_recover_and_resume_keep_rx_config_fixture
     );
+
+    fn smoke_rx_mode_programs_groups_fixture() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_ref().expect("fixture device");
+        let group = [0x33, 0x33, 0xff, 0x12, 0x34, 0x56];
+        let hash = super::multicast_hash12(&group, 0);
+        // SAFETY: fixture-owned fake MMIO.
+        let read = |reg| unsafe { device.mmio.read32(reg) };
+        let mta = || read(super::REG_MTA_BASE + super::mta_word(hash) as u64 * 4);
+        let accepted = || read(super::REG_RCTL) & (super::RCTL_UPE | super::RCTL_MPE);
+        let mut config = narf_net::iface::DeviceConfig {
+            mac: device.mac,
+            mtu: 1500,
+            promiscuous: false,
+            all_multicast: false,
+            addresses: alloc::vec![narf_net::iface::HwAddr {
+                addr: group,
+                unicast: false,
+                refcount: 1,
+            }],
+        };
+        device.set_rx_mode(&config);
+        if mta() != super::mta_bit(hash) || accepted() != 0 {
+            return TestResult::Fail("e1000 did not program a group of the device");
+        }
+        config.all_multicast = true;
+        device.set_rx_mode(&config);
+        if accepted() != super::RCTL_MPE {
+            return TestResult::Fail("e1000 does not accept every group");
+        }
+        config.promiscuous = true;
+        device.set_rx_mode(&config);
+        if accepted() != super::RCTL_UPE | super::RCTL_MPE {
+            return TestResult::Fail("e1000 is not promiscuous");
+        }
+        (config.promiscuous, config.all_multicast) = (false, false);
+        config.addresses.clear();
+        device.set_rx_mode(&config);
+        if mta() != 0 || accepted() != 0 {
+            return TestResult::Fail("e1000 kept a group that the device left");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_rx_mode_programs_groups_fixture);
 
     fn smoke_e1000_pm_suspend_stops_dma() -> TestResult {
         // Bring-up state: DMA engines on, interrupts armed.

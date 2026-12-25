@@ -1222,6 +1222,9 @@ impl crate::iface::DeviceControl for MacsecControl {
     fn configures_under_rtnl(&self) -> bool {
         true
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn configure(&self, c: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
         if self.dev.dead.load(Ordering::Acquire) {
             return Err(ENODEV);

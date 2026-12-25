@@ -1301,6 +1301,9 @@ impl iface::DeviceControl for VlanControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let Some((real_uid, _, _, _)) = vlan_dev_info(&self.name) else {
             return Err(ENODEV);
