@@ -24,6 +24,10 @@ impl narf_filesystem::procfs::ProcFile for VlanDevFile {
     fn read(&self) -> Vec<u8> {
         narf_net::vlan::proc_dev_show(&self.name).into_bytes()
     }
+    /// The file is in the `proc_net` of the device's namespace.
+    fn net_ns_id(&self) -> Option<u64> {
+        narf_net::iface::net_ns_of(&self.name)
+    }
     /// `proc_create_single_data(name, S_IFREG | 0600, ...)`.
     fn perms(&self) -> u16 {
         0o600

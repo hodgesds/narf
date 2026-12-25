@@ -666,7 +666,19 @@ impl UinputControlFile {
             if ev.time == 0 || ev.time > now || now - ev.time > TIMESTAMP_WINDOW_NS {
                 ev.time = now;
             }
-            node.dispatch_change(ev);
+            // `kbd_event`: it types on the VT as any keyboard does.
+            let key = (ev.type_ == EventType::Key)
+                .then(|| node.console_key(ev.code))
+                .filter(|&key| key != narf_input::KeyCode::Unknown);
+            if node.dispatch_change(ev) {
+                match (key, ev.value) {
+                    (None, _) => {}
+                    (Some(key), 2) => narf_input::repeat_key(key),
+                    (Some(key), value) => {
+                        let _ = narf_input::push_key(key, value != 0);
+                    }
+                }
+            }
         }
         Ok(taken)
     }

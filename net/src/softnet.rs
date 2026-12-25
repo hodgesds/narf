@@ -180,7 +180,7 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
             }
         }
         Entry::Ipv6 => {
-            let _ = crate::ipv6_stack::rx_frame_csum(&dev.name, frame, false);
+            let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }
         Entry::Decapsulated { csum_unnecessary } => {
             crate::xfrm::input::rcv_decapsulated(dev, frame, csum_unnecessary);
@@ -428,7 +428,7 @@ mod kernel_smoke {
     /// past `XMIT_RECURSION_LIMIT`, and the next transmit starts from zero.
     fn smoke_xmit_recursion_limit() -> TestResult {
         let mac = [0x02, 0, 0, 0, 0x5f, 2];
-        let Ok(name) = iface::try_register_with_context(LOOP, mac, 0, transmit_again, 0) else {
+        let Ok(name) = iface::try_register_with_context(0, LOOP, mac, 0, transmit_again, 0) else {
             return TestResult::Fail("could not register the device");
         };
         iface::set_link_state(&name, true);
