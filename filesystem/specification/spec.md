@@ -2016,7 +2016,8 @@ transition rejects populated groups and domain-controller conflicts.
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
 thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 `CLONE_THREAD` the destination must share the source's threaded domain or the
-call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
+`EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
@@ -2035,9 +2036,10 @@ or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
 `mkdir` over `cgroup.max.depth` or `cgroup.max.descendants` of a cgroup above is
-`EAGAIN` (`cgroup_check_hierarchy_limits`). A
-refused move leaves the task charged where it was, whatever the limits there;
-moving a task that exits meanwhile is `ESRCH`.
+`EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
+fails leaves the task charged where it was. No controller refuses a move, as in
+Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
+meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2067,15 +2069,21 @@ files stay with its maker. The files of a controller that is enabled later are
 new ones, and belong to who enabled it (`css_populate_dir`). The files' inode
 numbers go with the cgroup.
 
-`can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
-and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and
-before creating anything, and fail with `EAGAIN` when it is false. It asks
+`can_fork(parent_pid, parent_tid) -> Option<Fork>` is Linux `cgroup_can_fork`:
+fork and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks
+and before creating anything, and fail with `EAGAIN` when it is `None`. It asks
 `ControllerState::can_fork()` of every active controller on every level of the
-creating thread's cgroup up to the root; the pids controller refuses when one
-more task would exceed `pids.max` and counts a `max` event there. The child is
-charged when it joins its cgroup, so concurrent forks may overshoot by at most
-their number. A `CLONE_INTO_CGROUP` child is decided by its target's
-controllers at placement instead.
+creating thread's cgroup up to the root. The pids controller counts the child
+there and then, and refuses when that exceeds `pids.max`; `fork_refused` counts
+the `max` event in `pids.events.local` of that level and in `pids.events` of it
+and those above. `Fork::join_process` and `Fork::join_thread` put the child into
+its creator's cgroup without counting it again, wherever that is by then.
+Dropping the `Fork` takes back what no child used (`cgroup_cancel_fork`).
+
+A write to `cgroup.kill` also reaches the children that are being made:
+`Fork::is_killed()`, asked once the child is in its cgroup, says whether one
+was made there or above since the fork began, and the child then gets the
+SIGKILL before it runs (`cgroup_post_fork`).
 
 Pressure Stall Information is optional. The `cgroup-psi` feature exposes
 `cgroup.pressure` plus `cpu.pressure`, `memory.pressure`, and `io.pressure`;

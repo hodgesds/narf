@@ -11313,6 +11313,33 @@ fn smoke_fatal_signal_pending_is_sigkill() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace", smoke_fatal_signal_pending_is_sigkill);
 
+/// What a killed task is making is killed with it, a process or a thread, and
+/// what any other task makes is not, whatever else is pending for it.
+#[cfg(feature = "kernel-test")]
+fn smoke_fork_of_a_killed_task_is_killed() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const PARENT: u64 = 0x5f_a7a2;
+    const CHILD: u64 = 0x5f_a7a3;
+    let mut result = TestResult::Pass;
+    for thread in [false, true] {
+        __test_signal_reset();
+        raise_signal_pending(PARENT, 10); // SIGUSR1
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if signal_pending_of(CHILD) != 0 {
+            result = TestResult::Fail("the child of a live task was killed");
+        }
+        raise_signal_pending(PARENT, 9); // SIGKILL
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if !task_fatal_signal_pending(CHILD) {
+            result = TestResult::Fail("the child of a killed task lives on");
+        }
+    }
+    __test_signal_reset();
+    result
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_fork_of_a_killed_task_is_killed);
+
 /// Test hook for the exact empty/non-empty task count that gates syscall-return
 /// signal delivery.
 #[doc(hidden)]

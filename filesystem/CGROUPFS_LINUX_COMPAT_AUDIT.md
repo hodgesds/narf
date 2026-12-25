@@ -50,7 +50,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Threaded transition | A populated/domain-controller cgroup cannot become threaded | The writable transition validates population and domain-only controllers and that the parent's threaded domain is valid and can anchor a threaded subtree. |
 | Thread mode | `cgroup.type` is derived (`domain`, `threaded`, `domain threaded`, `domain invalid`); `cgroup.threads` moves one thread within its threaded domain; threaded cgroups see only `cpu`, `cpuset`, `perf_event` and `pids` | Only "threaded" is stored and the other types follow from the tree, reverting when threaded children go away. `cgroup.threads` lists every thread including leaders and moves one thread (or just the leader), refusing cross-domain moves with `EOPNOTSUPP`. `cgroup.procs` moves every thread, lists a thread root's whole threaded subtree, and refuses reads on a threaded cgroup. Migrations run `cgroup_migrate_vet_dst`, subtree_control runs `cgroup_vet_subtree_control_enable`, and a fork starts in the forking thread's cgroup. |
 | Local statistics | Current Linux exposes `cgroup.stat.local` and `cpu.stat.local` | Both files are present at the correct levels; unsupported freezer/throttle duration counters report honest zeroes. |
-| PIDs | current, peak, max, hierarchical events, and local events | The complete file set is visible; limits veto placement and counters/peaks update across active ancestors. |
+| PIDs | current, peak, max, hierarchical events, and local events | The complete file set is visible; a fork is counted before the child is made and refused past a limit, moves never are, and counters, peaks and events update across active ancestors. |
 | Misc | current, peak, max, root capacity, events, and local events enumerate registered resources | The complete file set and root placement are present, including zero/max rows for registered resources. |
 | HugeTLB | Per-size `max`, `rsvd.max`, `current`, `rsvd.current`, `events`, `events.local`, and `numa_stat`, none on root; limits are hierarchical and a limit below usage is busy | `cgroup-hugetlb` exposes the 2MB (and 1GB when that pool exists) file set on non-root cgroups. `MAP_HUGETLB` mappings charge the mapping task's cgroup and every ancestor; a refused charge fails the mmap with `ENOMEM` and bumps `max` events. Freeing the huge page uncharges the cgroup that was charged. |
 | CPU parser | Weight/nice, quota/period, burst, and idle values obey Linux ranges | Writes validate complete input atomically; weight and nice reach scheduler priority, while quota remains reporting-only. |
@@ -101,9 +101,9 @@ conformance.
 
 ### Medium priority
 
-1. **Event hierarchy.** `pids.events.local` and `misc.events.local` exist, but
-   local versus descendant aggregation and kernfs poll notifications are not
-   fully distinguished. Misc resources also lack a charging provider, so
+1. **Event hierarchy.** `misc.events.local` exists, but local versus descendant
+   aggregation is not distinguished there, and neither it nor `pids.events`
+   gives kernfs poll notifications. Misc resources also lack a charging provider, so
    usage, peak, and event values remain zero.
 2. **Core statistics and lifecycle.** Subsystem/dying-subsystem rows,
    asynchronous dying-cgroup retention, and real frozen-duration accounting

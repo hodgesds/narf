@@ -131,7 +131,7 @@ Resource controllers are **additive sub-features**, each implying
 
 | sub-feature     | controller | enforcement |
 |-----------------|------------|-------------|
-| `cgroup-pids`   | pids       | **real** — `pids.max` vetoes attach |
+| `cgroup-pids`   | pids       | **real** — a fork past `pids.max` is `EAGAIN` |
 | `cgroup-misc`   | misc       | **real** — keyed scalar resources |
 | `cgroup-memory` | memory     | **real** `memory.max` (page-charge against the frame allocator; needs the task layer to install the pid-provider to attribute charges); `memory.high`/min/low accounting-only (no reclaim) |
 | `cgroup-cpu`    | cpu        | `cpu.weight`→scheduler priority (real under PriorityScheduler); `cpu.max` throttles the fair class at every level |
