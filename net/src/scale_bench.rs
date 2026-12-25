@@ -952,6 +952,8 @@ fn hairpin_up(tso_bytes: u32, gro: bool, mtu: usize, ring: usize) {
     iface::set_link_state(HAIRPIN_IFACE, true);
     iface::add_addr(HAIRPIN_IFACE, HAIRPIN_A, 24);
     iface::add_addr(HAIRPIN_IFACE, HAIRPIN_B, 24);
+    // Both ends are addresses of the host's own.
+    narf_lib::sysctl::ipv4::set_device_accept_local(HAIRPIN_IFACE, 1);
     iface::set_offloads(
         HAIRPIN_IFACE,
         crate::OffloadCapabilities {

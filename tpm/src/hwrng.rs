@@ -28,21 +28,18 @@
 //! (TPM 2.0 Part 3 §16.1) for at most [`MAX_RNG_DATA`] bytes, through
 //! [`crate::TpmDevice::get_random`].
 //!
-//! The read is synchronous and may run on the executor (the hwrng
-//! feeder is a task), where `block_on` is forbidden: it polls the
-//! command's future directly, ticking the sleep pumps between polls
-//! (`narf_crypto::hwrng::wait_until`), for at most [`TIMEOUT_MS`].
-//! The transports' futures are self-waking register polls, so they
-//! progress on every poll; a command that does not finish in time
-//! is dropped and the read fails with a device error.
+//! The reader — the hwrng feeder or a `/dev/hwrng` caller — sleeps
+//! while another command has the chip and while the chip works. The
+//! transport bounds each wait and cancels a command that takes too
+//! long, so a read is never dropped with its command still running.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::task::{Context, Poll, Waker};
 
-use narf_crypto::hwrng::{self as core_hwrng, HwRngError};
+use narf_crypto::hwrng::{self as core_hwrng, HwRngError, HwRngRead};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::TpmDevice;
@@ -50,9 +47,6 @@ use crate::TpmDevice;
 /// Most bytes one TPM2_GetRandom is asked for (Linux
 /// `TPM_MAX_RNG_DATA`).
 pub const MAX_RNG_DATA: usize = 128;
-/// Longest a read waits for the command (TPM 2.0 PTP's long
-/// command duration for GetRandom is 2 s; Linux waits that long).
-pub const TIMEOUT_MS: u64 = 2_000;
 
 /// One registered chip: its device and source number.
 struct Chip {
@@ -74,35 +68,30 @@ impl core::fmt::Debug for TpmRng {
 }
 
 impl core_hwrng::HwRng for TpmRng {
-    fn read(&self, buf: &mut [u8], _wait: bool) -> Result<usize, HwRngError> {
-        // Linux tpm_hwrng_read ignores `wait`: GetRandom always
-        // answers or fails.
-        let want = buf.len().min(MAX_RNG_DATA);
-        if want == 0 {
-            return Ok(0);
-        }
-        let mut fut = self.dev.get_random(want as u16);
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut out = None;
-        let done = core_hwrng::wait_until(
-            &mut || match fut.as_mut().poll(&mut cx) {
-                Poll::Ready(r) => {
-                    out = Some(r);
-                    true
-                }
-                Poll::Pending => false,
-            },
-            TIMEOUT_MS,
-        );
-        match out {
-            Some(Ok(mut bytes)) if done => {
-                let n = bytes.len().min(want);
-                buf[..n].copy_from_slice(&bytes[..n]);
-                bytes.fill(0);
-                Ok(n)
+    /// For a caller outside the hwrng core; the core sleeps in
+    /// [`Self::read_sleeping`].
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+        narf_scheduler::block_on_spin(core_hwrng::HwRng::read_sleeping(self, buf, wait))
+    }
+
+    fn read_sleeping<'a>(&'a self, buf: &'a mut [u8], _wait: bool) -> HwRngRead<'a> {
+        Box::pin(async move {
+            // Linux tpm_hwrng_read ignores `wait`: GetRandom always
+            // answers or fails.
+            let want = buf.len().min(MAX_RNG_DATA);
+            if want == 0 {
+                return Ok(0);
             }
-            _ => Err(HwRngError::Io),
-        }
+            let mut bytes = self
+                .dev
+                .get_random(want as u16)
+                .await
+                .map_err(|_| HwRngError::Io)?;
+            let n = bytes.len().min(want);
+            buf[..n].copy_from_slice(&bytes[..n]);
+            bytes.fill(0);
+            Ok(n)
+        })
     }
 }
 
@@ -165,9 +154,9 @@ pub fn name_of(dev: &Arc<dyn TpmDevice>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{TpmError, TpmInfo};
-    use alloc::boxed::Box;
     use async_trait::async_trait;
     use core::sync::atomic::{AtomicU32, Ordering};
+    use core::task::{Context, Poll};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// GetRandom answering after `pending` polls with a counting

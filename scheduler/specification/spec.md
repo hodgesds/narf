@@ -81,7 +81,9 @@ armed. Both empty and parked queues use the power governor with typed deadline
 hints and per-CPU residency feedback. Governor selection finishes before the
 final wake check; no policy lock spans sleep. Supported local clockevents stop
 the periodic tick when the governor permits it and restart it before either
-normal or nested task dispatch. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
+normal or nested task dispatch. A CPU that holds objects waiting for an RCU
+grace period (`rcu::needs_cpu`) keeps its tick, as Linux's
+`tick_nohz_next_event` does. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
 retains its historical public name but supplies scheduler clockevents, not
 an idle recovery timer.
 
@@ -226,6 +228,11 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
 /// lock is released, so it changes only with the cell, and before any
 /// switch hook that runs for the published address space.
 pub fn active_user_as_identity(cpu: usize) -> u64;
+/// The online CPUs that run a user task whose address space `selects` picks.
+/// Read under the lock of each cell, so the memory accesses of a task that is
+/// left out are ordered before or after those of the caller, who needs a
+/// barrier only on the CPUs returned (`membarrier(2)`).
+pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
@@ -2088,7 +2095,11 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   remains logically parked while Draining/Offline. A bounded acknowledgement
   timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
   migrates the queue without holding source and destination locks together
-  before publishing `Offline`.
+  before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
+  objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
+  The target sees to those objects before it acknowledges, and takes no RCU
+  lock from the acknowledgement on while it is `Draining`: the CPU that asked
+  may take the objects over, or stop the target at any instruction.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.

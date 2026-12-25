@@ -77,7 +77,7 @@ pub(super) struct Radio {
     coex: be_coex::Owner,
     channel_rfk: be_channel::Channel,
     tracking: Option<c_tssi::Tracking>,
-    thermal: thermal_be::ThermalStat,
+    thermal: thermal_be::TrackWork,
     rf: rf_access_be::Rf,
     operating: phy_operating_be::Operating,
     paths: be_path::Paths,
@@ -161,15 +161,44 @@ impl Radio {
     /// (`station.rs`): the caller supplies the current native
     /// `Port` and the clock; this owner holds the state. Returns
     /// the new protect level when a duty command was sent.
-    /// Remainder: no periodic caller drives this yet — the BE
-    /// station/track-work loop does not exist (station path not
-    /// production); the loop calls this when it lands.
+    /// Remainder: the BE station loop that polls `track_work`
+    /// with its clock/scanning state is #1867 station activation;
+    /// the periodic caller owner itself is `thermal_be::TrackWork`.
     pub(super) async fn thermal_track(
         &mut self,
         port: &mut Port<'_>,
         now_ms: u64,
     ) -> Result<Option<u8>, rfk::Error> {
-        self.thermal.tick(port, now_ms).await
+        self.track_work(port, now_ms, false).await
+    }
+    /// Queue the periodic thermal track work (Linux
+    /// `rtw89_core_start`): only a calibrated retained radio may
+    /// start it; any other state refuses and queues nothing.
+    pub(super) fn start_track_work(&mut self) -> Result<(), Error> {
+        if self.state != State::ClosedWlanCalibrated {
+            return Err(Error::State);
+        }
+        self.thermal.start();
+        Ok(())
+    }
+    /// Cancel the periodic thermal track work (Linux stop path).
+    pub(super) fn stop_track_work(&mut self) {
+        self.thermal.stop();
+    }
+    pub(super) fn track_work_queued(&self) -> bool {
+        self.thermal.queued()
+    }
+    /// One `rtw89_track_work` invocation for the retained radio:
+    /// skipped while scanning or before `start_track_work`,
+    /// otherwise the 2 s thermal half-period. The BE station
+    /// loop (#1867) supplies `now_ms`/`scanning` each poll.
+    pub(super) async fn track_work(
+        &mut self,
+        port: &mut Port<'_>,
+        now_ms: u64,
+        scanning: bool,
+    ) -> Result<Option<u8>, rfk::Error> {
+        self.thermal.run(port, now_ms, scanning).await
     }
     /// # Safety
     /// Same exclusive original function and original completed checked
@@ -213,8 +242,8 @@ impl Radio {
         // the 2 s thermal-stat/protect owner, thresholded by this
         // device's PCI thermal quirk (0xb4 for the Dell 0xa891
         // device, else 0 = protect off). The periodic caller drives
-        // `thermal_track`; this only installs the owner.
-        self.thermal = thermal_be::ThermalStat::new(be_qualification::thermal_threshold(device.id));
+        // `track_work`; this only installs the owner.
+        self.thermal = thermal_be::TrackWork::new(be_qualification::thermal_threshold(device.id));
         self.power_plan = Some(radio_power_be::Plan::from_assets(
             assets,
             factory.factory.rfe_type,

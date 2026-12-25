@@ -34,6 +34,9 @@ pub fn install_all_hooks() {
     narf_scheduler::install_process_task_resolver(narf_userspace::handlers::pid_to_task_raw);
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_task_tid_resolver(narf_userspace::handlers::task_to_linux_tid_raw);
+    // Page cache, tmpfs and copy-on-write pages follow the task's memory
+    // policy and `cpuset.mems`.
+    narf_userspace::install_mempolicy_hooks();
     install_console_signal_hook();
     install_proc_hooks();
     install_proc_ext_hooks();
@@ -377,7 +380,15 @@ fn install_net_stack() {
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
-    narf_net::ip_output::install_random_hook(narf_filesystem::csprng::fill);
+    narf_net::ip_output::install_random_hook(
+        narf_filesystem::csprng::fill,
+        narf_filesystem::csprng::is_seeded,
+        narf_filesystem::csprng::add_uncredited,
+    );
+    // `register_random_vmfork_notifier(&vm_notifier)` in `wg_device_init`.
+    narf_filesystem::csprng::register_vmfork_notifier(
+        narf_net::wireguard::device::expire_all_sessions,
+    );
 
     // Loopback. `register_loopback` had NO caller outside the tests, so a
     // real boot had no "lo" interface at all — and nothing assigned
@@ -590,6 +601,7 @@ fn install_procfs_net_hooks() {
     // Builtin virtio leaf drivers claim bound mmio devices.
     narf_drivers_virtio::register_builtin_leaf_drivers();
 
+    pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_hooks(
         tcp_adapter,
         udp_adapter,

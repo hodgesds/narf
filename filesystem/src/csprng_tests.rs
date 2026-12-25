@@ -711,12 +711,14 @@ fn csprng_native_contract() -> TestResult {
             if last_entropy_source().is_some() {
                 return TestResult::Fail("unseeded pool records an entropy source");
             }
-            // The infallible in-kernel fill must leave the buffer
-            // untouched rather than writing predictable bytes.
-            let mut sentinel = [0xCDu8; 16];
-            fill(&mut sentinel);
-            if sentinel != [0xCDu8; 16] {
-                return TestResult::Fail("fill() wrote bytes on an entropy-less machine");
+            // The infallible in-kernel fill answers, and says that the
+            // bytes are not from the pool.
+            let (mut one, mut two) = ([0u8; 16], [0u8; 16]);
+            if fill(&mut one) || fill(&mut two) {
+                return TestResult::Fail("fill() took an unseeded pool for a seeded one");
+            }
+            if one == two || one == [0u8; 16] {
+                return TestResult::Fail("fill() repeats itself without a seed");
             }
             TestResult::Pass
         }
@@ -724,7 +726,7 @@ fn csprng_native_contract() -> TestResult {
 }
 kernel_test_in!("filesystem/csprng", csprng_native_contract);
 
-/// `random_id_bytes` answers without a seed: every 32 bytes and every call
+/// `fill` answers without a seed: every 32 bytes and every call
 /// differ, and an answer that is no multiple of 32 is filled to its end.
 fn csprng_unseeded_answers_differ() -> TestResult {
     let (mut a, mut b) = ([0u8; 80], [0u8; 80]);
@@ -742,3 +744,158 @@ fn csprng_unseeded_answers_differ() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/csprng", csprng_unseeded_answers_differ);
+
+/// One request is the ChaCha20 stream of the pool's key from byte 32 on, whatever
+/// its length, and the 32 bytes before are the next key: the one it was made
+/// with is in the pool no more (`crng_fast_key_erasure`).
+fn csprng_every_request_replaces_the_key() -> TestResult {
+    let key = [0x42u8; 32];
+    let mut expected = [0u8; 192];
+    let mut whole = Stream::new(&key);
+    whole.fill(&mut expected);
+    if expected[..64] == expected[64..128] {
+        return TestResult::Fail("the stream repeats a block");
+    }
+    for len in [1usize, 31, 32, 33, 96, 160] {
+        let mut inner = CsprngInner::uninit();
+        inner.seed(&key);
+        let mut out = [0u8; 160];
+        inner.fill(&mut out[..len]);
+        if out[..len] != expected[32..32 + len] || out[len..].iter().any(|&b| b != 0) {
+            return TestResult::Fail("a request is not the stream of the pool's key");
+        }
+        if inner.key != expected[..32] || inner.bytes_since_reseed != len {
+            return TestResult::Fail("a request did not leave the next key behind");
+        }
+        let mut next = [0u8; 160];
+        inner.fill(&mut next[..len]);
+        if len >= 31 && next[..len] == out[..len] {
+            return TestResult::Fail("two requests are alike");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_every_request_replaces_the_key);
+
+/// Two pools in the same state part with the first input that one of them takes.
+fn csprng_copies_part_with_new_input() -> TestResult {
+    let (mut one, mut two) = (CsprngInner::uninit(), CsprngInner::uninit());
+    one.seed(&[0x17; 32]);
+    two.seed(&[0x17; 32]);
+    let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+    one.fill(&mut a);
+    two.fill(&mut b);
+    if a != b {
+        return TestResult::Fail("fixture: the pools were not alike");
+    }
+    one.mix(&[1; 32]);
+    one.fill(&mut a);
+    two.fill(&mut b);
+    if a == b {
+        return TestResult::Fail("new input did not change the output");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_copies_part_with_new_input);
+
+/// `crng_reseed_interval`: a second at first, then half the uptime, and a minute
+/// once the machine has been up for two.
+fn csprng_seed_gets_a_minute_old() -> TestResult {
+    const S: u64 = 1_000_000_000;
+    let expected = [
+        (0, S),
+        (S, S),
+        (10 * S, 5 * S),
+        (119 * S, 119 * S / 2),
+        (120 * S, 60 * S),
+        (1 << 50, 60 * S),
+    ];
+    if expected
+        .iter()
+        .any(|&(uptime, interval)| reseed_interval_ns(uptime) != interval)
+    {
+        return TestResult::Fail("the reseed interval is not Linux's");
+    }
+    let mut state = PoolState::uninit();
+    state.install(&[0x33; 32], SeedClass::SeedGrade);
+    state.seeded_at_ns = 1_000 * S;
+    if state.seed_is_old(1_060 * S - 1) || !state.seed_is_old(1_060 * S) {
+        return TestResult::Fail("a seed is not renewed after a minute");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_seed_gets_a_minute_old);
+
+/// A reseed on demand works on a seeded pool only, and leaves its class alone.
+fn csprng_reseed_on_demand() -> TestResult {
+    init_csprng();
+    let class = seed_class();
+    if reseed().is_ok() != class.is_some() || seed_class() != class {
+        return TestResult::Fail("reseed on demand disagrees with the state of the pool");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_reseed_on_demand);
+
+/// A copied machine's pool keeps its class when it is seeded again, and whoever
+/// asked to be told is told.
+fn csprng_seeds_a_copied_machine_again() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    fn tell() {
+        TOLD.fetch_add(1, Ordering::Relaxed);
+    }
+    TOLD.store(0, Ordering::Relaxed);
+    init_csprng();
+    let class = seed_class();
+    register_vmfork_notifier(tell);
+    add_vmfork_randomness(&[0x6e; 16]);
+    unregister_vmfork_notifier(tell);
+    if TOLD.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a notifier was not called once");
+    }
+    if seed_class() != class {
+        return TestResult::Fail("a machine's ID changed the class of its pool");
+    }
+    add_vmfork_randomness(&[0x6f; 16]);
+    if TOLD.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a notifier that was taken out was called");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_seeds_a_copied_machine_again);
+
+/// Going to sleep and waking up go into the pool's input, and neither changes
+/// the class of the pool.
+fn csprng_takes_in_a_sleep() -> TestResult {
+    init_csprng();
+    let class = seed_class();
+    for resumed in [false, true] {
+        let before = hwrng_input::digest();
+        let from = narf_console::klog::next_seq();
+        pm_notification(resumed);
+        let log = narf_console::klog::text_since(from);
+        let line = b"random: crng reseeded on system resumption\n";
+        if resumed && is_seeded() && !log.windows(line.len()).any(|w| w == line) {
+            return TestResult::Fail("the seed after a sleep is not in the kernel log");
+        }
+        if hwrng_input::digest() == before || seed_class() != class {
+            return TestResult::Fail(
+                "a sleep did not reach the pool's input, or changed its class",
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_takes_in_a_sleep);
+
+/// What is written to `/dev/random` goes into the input of the next seed.
+fn csprng_takes_in_what_is_written() -> TestResult {
+    let before = hwrng_input::digest();
+    add_uncredited(&[0x5a; 600]);
+    if hwrng_input::digest() == before {
+        return TestResult::Fail("written bytes did not reach the input");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_takes_in_what_is_written);

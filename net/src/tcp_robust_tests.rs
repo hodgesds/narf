@@ -3472,7 +3472,7 @@ fn txpool_neigh_send(frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()
 /// buffer must go back to its pool. It was dropped, freeing the buffer and
 /// shrinking the queue's pool by one per queued segment for good.
 fn smoke_txpool_unresolved_neighbour_returns_pool_buffer() -> TestResult {
-    let local = [10, 77, 0, 1];
+    let local = [10, 0, 127, 1];
     let peer = reset("txpool-neigh", local);
     let pool = Arc::new(narf_io::pool::DmaPool::new(
         2048,
@@ -3563,7 +3563,7 @@ fn sack_option(left: u32, right: u32) -> Vec<u8> {
 /// recovery. Deadlines are forced due; the state is the state
 /// `handle_ack`'s RACK advance produces.
 fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
-    let (id, _, _) = sack_conn("racktlp", [10, 79, 0, 1], 40_200);
+    let (id, _, _) = sack_conn("racktlp", [10, 0, 129, 1], 40_200);
     if send(id, &pattern(3000)) != Ok(3000) {
         return TestResult::Fail("the data was not sent");
     }
@@ -3607,7 +3607,7 @@ kernel_test_in!("net/tcp/robust", smoke_rack_timer_and_tlp_probe_retransmit);
 /// the probe the RTO runs. There is one probe per flight, not two
 /// (`tcp_send_loss_probe`: "At most one outstanding TLP").
 fn smoke_one_timer_probe_then_rto() -> TestResult {
-    let (id, _, _) = sack_conn("tlprto", [10, 79, 0, 1], 40_201);
+    let (id, _, _) = sack_conn("tlprto", [10, 0, 129, 1], 40_201);
     if send(id, &pattern(3000)) != Ok(3000) {
         return TestResult::Fail("the data was not sent");
     }

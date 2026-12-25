@@ -519,6 +519,89 @@ kernel_test_in!(
     smoke_cov_ipv4_loopback_addresses_only_on_lo
 );
 
+// A datagram from a device whose source is no other host's address is dropped:
+// one of this host's own, a group, the limited broadcast, and the unspecified
+// address except where DHCP and local groups have it. So is one to the
+// unspecified address, unless it comes from there too. `accept_local` admits the
+// host's own again, and `route_localnet` the loopback block.
+fn smoke_cov_ipv4_source_must_be_another_host_s() -> TestResult {
+    use crate::udp_sock::{udp_bind, udp_close, SocketAddrV4};
+    const IFACE: &str = "cov-lo2";
+    const SECOND: [u8; 4] = [10, 0, 79, 16];
+    const PORT: u16 = 30_212;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    crate::iface::add_addr(IFACE, SECOND, 24);
+    let Ok(sock) = udp_bind(SocketAddrV4::new([0; 4], PORT), Default::default()) else {
+        return TestResult::Fail("setup: UDP bind failed");
+    };
+    let delivered = |iface: &str, src: [u8; 4], dst: [u8; 4]| {
+        receive_on(iface, &udp_packet(src, dst, PORT));
+        udp_queued(&sock) == 1
+    };
+    let result = (|| {
+        for (src, dst) in [
+            (LO_LOCAL, LO_LOCAL),
+            (SECOND, LO_LOCAL),
+            (LO_LOCAL, [255; 4]),
+            (LO_LOCAL, [224, 0, 0, 251]),
+            ([224, 0, 0, 1], LO_LOCAL),
+            ([239, 1, 2, 3], LO_LOCAL),
+            ([255; 4], LO_LOCAL),
+            ([0; 4], LO_LOCAL),
+            ([0; 4], [239, 1, 2, 3]),
+            (LO_PEER, [0; 4]),
+        ] {
+            if delivered(IFACE, src, dst) || delivered("", src, dst) {
+                return TestResult::Fail("a datagram that no other host can have sent came in");
+            }
+        }
+        for (src, dst) in [
+            (LO_PEER, LO_LOCAL),
+            (LO_PEER, SECOND),
+            ([0; 4], [255; 4]),
+            ([0; 4], [224, 0, 0, 251]),
+            ([0; 4], [0; 4]),
+        ] {
+            if !delivered(IFACE, src, dst) {
+                return TestResult::Fail("an ordinary datagram was dropped for its source");
+            }
+        }
+        if !delivered("lo", LO_LOCAL, LO_LOCAL) {
+            return TestResult::Fail("a datagram the host sent itself on lo was dropped");
+        }
+        // `lo` has 127.0.0.1 only; the rest of the block is nobody's address.
+        const UNCONFIGURED: [u8; 4] = [127, 0, 0, 5];
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 1);
+        if !delivered(IFACE, UNCONFIGURED, LO_LOCAL) {
+            return TestResult::Fail("route_localnet alone does not admit a loopback source");
+        }
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 0);
+        narf_lib::sysctl::ipv4::set_device_accept_local(IFACE, 1);
+        if !delivered(IFACE, LO_LOCAL, LO_LOCAL) || delivered(IFACE, [224, 0, 0, 1], LO_LOCAL) {
+            return TestResult::Fail(
+                "accept_local does not admit exactly the host's own addresses",
+            );
+        }
+        if delivered(IFACE, LO_PEER, LOOPBACK) {
+            return TestResult::Fail("accept_local opened the loopback block");
+        }
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 1);
+        if !delivered(IFACE, LO_PEER, LOOPBACK) {
+            return TestResult::Fail("route_localnet does not admit the loopback block");
+        }
+        TestResult::Pass
+    })();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    udp_close(&sock);
+    crate::iface::unregister(IFACE);
+    cov_drain();
+    result
+}
+kernel_test_in!(
+    "net/coverage/ipv4",
+    smoke_cov_ipv4_source_must_be_another_host_s
+);
+
 // Another namespace's own `lo` carries its loopback traffic.
 fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
     use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4};

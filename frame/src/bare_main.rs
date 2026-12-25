@@ -403,9 +403,10 @@ async fn rcu_reclaim_kthread(worker: usize) {
         })
         .await;
 
-        // `run_offloaded_reclaim_for` clears this queue's coalescing bit before it
-        // takes the list. A concurrent publisher therefore invokes the hook
-        // again, leaving this worker's work bit set for the next loop.
+        // `run_offloaded_reclaim_for` runs for a few milliseconds at most. It
+        // invokes the hook again if callbacks are left, and so does a publisher
+        // that comes while it runs, which leaves this worker's work bit set for
+        // the next loop.
         let _ = narf_rcu::run_offloaded_reclaim_for(worker);
         // Under sustained publication the work bit can stay set indefinitely.
         // Finish this poll so the CPU can report a real QSBR boundary between
@@ -848,6 +849,7 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
         narf_graphics::console::prepare_vt,
         narf_graphics::console::write_vt,
     );
+    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4023,20 +4025,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     n_pcie,
                     n_mmio
                 );
-                if let Some(dtb) = info.dtb_phys {
-                    // SAFETY: the bus walker already validated this live,
-                    // identity-mapped firmware blob.
-                    if let Some(ppi) = unsafe { narf_bus::aarch64::discover_pmu_ppi(dtb) } {
-                        if narf_interrupts::aarch64::gic::configure_pmu_ppi(ppi).is_ok() {
-                            let _ = writeln!(
-                                console::Writer,
-                                "  pmu: firmware-routed PPI {} enabled",
-                                ppi
-                            );
-                        }
-                    }
-                }
-
                 // PCIe BAR self-allocator. NARF on QEMU virt boots
                 // via `-kernel` without firmware, so PCIe BARs come
                 // up unassigned (read as 0). Initialise the MMIO
@@ -4260,6 +4248,22 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     started,
                     narf_lib::smp::online_count()
                 );
+                // The PMUs, once each CPU type can be asked what it has.
+                // SAFETY: BSP, GIC up, `start_aps` has returned; the DTB was
+                // validated by boot/aarch64.
+                let _ = unsafe {
+                    narf_interrupts::aarch64::pmu_probe::probe(info.dtb_phys.map(|p| p.raw()))
+                };
+                for pmu in narf_arch::aarch64::pmu::pmus() {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  pmu: {} on CPUs {}, {} event counters{}",
+                        pmu.name,
+                        pmu.cpus.list(),
+                        pmu.caps.counters,
+                        if pmu.has_irq { "" } else { ", no interrupt" }
+                    );
+                }
                 // `boot.S` leaves a 2 GiB identity window in TTBR0 (Device at
                 // 0x0, Normal RAM at 0x4000_0000) that nothing replaces
                 // outside a user address space or a domain root, so
@@ -4749,6 +4753,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         narf_graphics::console::prepare_vt,
                         narf_graphics::console::write_vt,
                     );
+                    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5076,6 +5081,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     narf_graphics::console::prepare_vt,
                     narf_graphics::console::write_vt,
                 );
+                console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -7049,6 +7055,9 @@ fn boot_userspace_init() {
     sigaction_init();
     signal_init();
     narf_userspace::handlers::init_per_task_state();
+    // Alt+Fn, and ^C on a console, act when the key arrives.
+    let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
+    narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.

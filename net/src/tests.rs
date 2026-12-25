@@ -5621,11 +5621,7 @@ fn smoke_ct_udp_new_then_reply_established() -> TestResult {
 kernel_test_in!("net/netfilter", smoke_ct_udp_new_then_reply_established);
 
 fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
-    use crate::netfilter::{
-        __reset_all_for_test,
-        conntrack::{ct, UDP_DEFAULT_EXPIRY_NS},
-        Tuple,
-    };
+    use crate::netfilter::{__reset_all_for_test, conntrack::ct, Tuple};
     __reset_all_for_test();
     let t = Tuple {
         src_ip: [10, 0, 0, 5],
@@ -5639,7 +5635,7 @@ fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
         return TestResult::Fail("entry should exist");
     }
     // Reap with now > expiry: UDP default 30s.
-    let removed = ct().reap_expired(UDP_DEFAULT_EXPIRY_NS + 1);
+    let removed = ct().reap_expired(30 * 1_000_000_000 + 1);
     if removed != 1 {
         return TestResult::Fail("expected 1 entry reaped");
     }

@@ -146,16 +146,14 @@ impl<B: Backend> Session<B> {
             self.backend
                 .submit_p2p_management(&request.frame, vif, plan.rate)?;
             self.data_pending.push_back(self.backend.now_ns());
-            let terminal = self.wait(TIMEOUT_MS, Backend::management_complete).await?;
+            self.wait(TIMEOUT_MS, Backend::management_complete).await?;
             self.data_pending.pop_front();
+            // The TX status of a frame that nobody acknowledges is no error
+            // of the device.
             let ack = if header.multicast {
-                if terminal.status != 0 {
-                    return Err(Error::Rejected(terminal.status));
-                }
                 false
             } else {
-                self.wait(TIMEOUT_MS, Backend::poll_p2p_management_ack)
-                    .await?
+                self.wait_management_ack(B::poll_p2p_management_ack).await?
             };
             self.check_p2p_management_tx()?;
             // Restore original occupied home rows before its producer can

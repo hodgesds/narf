@@ -279,6 +279,8 @@ fn neigh_del_timer(name: &str, ip: [u8; 4]) {
 }
 
 /// Every resolution timer on `name` stops (the interface is going away).
+/// Out of line: `iface::unregister` is on a deep device teardown path.
+#[inline(never)]
 pub(crate) fn neigh_del_timers_on(name: &str) {
     let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
         let mut m = NEIGH_TIMERS.lock();
@@ -770,7 +772,7 @@ fn handle_arp_input(
     let Some(arp) = parse_arp(body) else { return };
     if !matches!(arp.op, ARP_OP_REQUEST | ARP_OP_REPLY)
         || arp.tpa[0] & 0xf0 == 0xe0
-        || arp.tpa[0] == 127
+        || (arp.tpa[0] == 127 && !narf_lib::sysctl::ipv4::route_localnet(iface_name.unwrap_or("")))
     {
         return;
     }
@@ -787,7 +789,10 @@ fn handle_arp_input(
     // Two ports on the same LAN can receive each other's ARP broadcasts.
     // With accept_local off, a request carrying our own source address
     // must not create a neighbour or elicit a reply. DAD uses a zero source.
-    if arp.op == ARP_OP_REQUEST && arp.spa != [0; 4] && iface::is_local_addr_in(net_ns_id, arp.spa)
+    if arp.op == ARP_OP_REQUEST
+        && arp.spa != [0; 4]
+        && iface::is_local_addr_in(net_ns_id, arp.spa)
+        && !narf_lib::sysctl::ipv4::accept_local(&dev.name)
     {
         return;
     }
@@ -897,7 +902,10 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         body,
     )
     .with_net_ns(net_ns_id);
-    if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
+    ctx.csum_unnecessary = csum.l4;
+    // A fragment may stay in PRE_ROUTING, to come out as a whole datagram with
+    // the last one.
+    if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
         return;
     }
     // ── Input routing decision ──
@@ -918,7 +926,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             // `ip_route_input_slow` → `martian_source` /
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
-            if crate::ip_local::is_loopback_martian(iface_in, ip.src_ip, ip.dst_ip) {
+            let (src, dst) = (ip.src_ip, ip.dst_ip);
+            if crate::ip_local::is_martian(net_ns_id, iface_in, src, dst, ip.protocol) {
                 return;
             }
             if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
@@ -928,7 +937,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
-                crate::ip_forward::try_forward_from(net_ns_id, iface_in, decided, csum.rx_queue);
+                crate::ip_forward::try_forward_from(
+                    net_ns_id,
+                    iface_in,
+                    decided,
+                    csum.rx_queue,
+                    ctx.frag_max_size,
+                );
                 return;
             }
         }
@@ -938,8 +953,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     //
     // `ip_local_deliver` calls `ip_defrag(..., IP_DEFRAG_LOCAL_DELIVER)` when
     // `ip_is_fragment()`, after the routing decision (so forwarded fragments
-    // above are never reassembled) and before NF LOCAL_IN, which sees the
-    // whole datagram. A non-fragment pays one branch on the frag_off word.
+    // above are not reassembled) and before NF LOCAL_IN, which sees the
+    // whole datagram. Where connections are tracked, PRE_ROUTING did it. A
+    // non-fragment pays one branch on the frag_off word.
     if crate::ip_fragment::is_fragment(ctx.packet()) {
         let Some(crate::ip_fragment::Reassembled {
             packet: mut whole,
@@ -972,7 +988,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum.l4);
+    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
