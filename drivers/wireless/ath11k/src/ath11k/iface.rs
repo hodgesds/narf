@@ -4849,10 +4849,11 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         }
     }
     narf_wireless::registry::register(dev.clone());
+    // Built in the heap: by value they would be on this frame, which is on the
+    // kernel's deepest call path.
     let d = dev.clone();
-    narf_scheduler::spawn(async move { d.run().await });
-    let d = dev.clone();
-    narf_scheduler::spawn(async move { d.tx_pump(tx_cons).await });
+    narf_scheduler::spawn(super::future_heap::build(move || d.run()));
+    narf_scheduler::spawn(super::future_heap::build(move || dev.tx_pump(tx_cons)));
     Ok(())
 }
 

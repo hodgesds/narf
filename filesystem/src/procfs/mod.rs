@@ -1837,28 +1837,31 @@ pub fn register_proc(path: &str, file: Arc<dyn ProcFile>) {
     insert_into(root, &components, file);
 }
 
-fn insert_into(map: &mut BTreeMap<String, ProcNode>, components: &[&str], file: Arc<dyn ProcFile>) {
-    match components {
-        [] => {}
-        [name] => {
-            map.insert(String::from(*name), ProcNode::File(file));
+fn insert_into(
+    mut map: &mut BTreeMap<String, ProcNode>,
+    components: &[&str],
+    file: Arc<dyn ProcFile>,
+) {
+    let Some((name, dirs)) = components.split_last() else {
+        return;
+    };
+    for dir in dirs {
+        let entry = map
+            .entry(String::from(*dir))
+            .or_insert_with(|| ProcNode::Dir(BTreeMap::new()));
+        // Hard cutover: if the slot was a file, replace it with
+        // a directory holding the new path. Loses the old file,
+        // matches Linux behaviour where a registration would
+        // simply fail with -EEXIST today.
+        if let ProcNode::File(_) = entry {
+            *entry = ProcNode::Dir(BTreeMap::new());
         }
-        [head, tail @ ..] => {
-            let entry = map
-                .entry(String::from(*head))
-                .or_insert_with(|| ProcNode::Dir(BTreeMap::new()));
-            // Hard cutover: if the slot was a file, replace it with
-            // a directory holding the new path. Loses the old file,
-            // matches Linux behaviour where a registration would
-            // simply fail with -EEXIST today.
-            if let ProcNode::File(_) = entry {
-                *entry = ProcNode::Dir(BTreeMap::new());
-            }
-            if let ProcNode::Dir(child_map) = entry {
-                insert_into(child_map, tail, file);
-            }
-        }
+        let ProcNode::Dir(child_map) = entry else {
+            return;
+        };
+        map = child_map;
     }
+    map.insert(String::from(*name), ProcNode::File(file));
 }
 
 /// A `proc_symlink` entry (fs/proc/generic.c): a fixed link target, which

@@ -115,11 +115,17 @@ struct Compressor {
 impl Compressor {
     fn new(record_size: usize) -> Option<Self> {
         let text = zeroed_buffer(record_size * 100 / COMPRESSED_PERCENT)?;
-        // `Box::default` builds the state, some of it 64 KiB large, in the
-        // heap.
-        let mut deflate = Box::<CompressorOxide>::default();
+        let mut deflate = Self::deflate_state();
         deflate.set_format_and_level(DataFormat::Raw, DEFLATE_LEVEL);
         Some(Self { deflate, text })
+    }
+
+    /// The state of a deflate stream. 64 KiB of it are one array, which the
+    /// compiler builds in the heap here; inlined into its callers it can end up
+    /// on their stack, which has no room for it.
+    #[inline(never)]
+    fn deflate_state() -> Box<CompressorOxide> {
+        Box::default()
     }
 
     /// `pstore_compress`: put the first `len` bytes of the text into `out` as
