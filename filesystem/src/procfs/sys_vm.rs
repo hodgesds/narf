@@ -38,7 +38,7 @@
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
-//!   - `panic_on_oom`     — checked by the OOM handler stub.
+//!   - `panic_on_oom`     — asked by the OOM killer before it picks a process.
 //!   - `nr_hugepages`, `nr_hugepages_mempolicy`, `nr_overcommit_hugepages`
 //!     — the default hstate's pool (`narf_memory::hugetlb`).
 //!
@@ -267,11 +267,9 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // overcommit_memory: 0=heuristic 1=always 2=never. WIRED to the reclaimer's
-    // OOM policy: `Never` (2) surfaces user pressure as ENOMEM;
-    // `Heuristic` (0, Linux/NARF default) and `Always` (1) let the OOM killer
-    // reclaim a hog. Linux ref:
-    // `mm/util.c` `overcommit_memory` handler.
+    // overcommit_memory: 0=heuristic 1=always 2=never. The OOM killer runs in
+    // every mode, as in Linux; mode 2 does not refuse a mapping yet
+    // (`__vm_enough_memory`). Linux ref: `mm/util.c` `overcommit_memory` handler.
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_memory",
         read: || read_val(narf_memory::reclaim::overcommit_mode() as u64),
@@ -386,13 +384,13 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // panic_on_oom: 0=disabled 1=enabled; default 0.
-    // Wired: OOM handler will check this value when it lands.
+    // panic_on_oom: 0=disabled 1=when the machine is out of memory, 2=at a
+    // memory cgroup's limit too; default 0.
     register_sysctl(SysctlEntry {
         path: "vm/panic_on_oom",
         read: || read_u64(&PANIC_ON_OOM),
         write: Some(|s| {
-            let v = parse_u64_max(s, 1)?;
+            let v = parse_u64_max(s, 2)?;
             PANIC_ON_OOM.store(v, Ordering::Relaxed);
             Ok(())
         }),
@@ -402,10 +400,10 @@ pub fn register_all() {
 
 // ── Public accessors for wired keys ─────────────────────────────
 
-/// Current `panic_on_oom` flag.
+/// `vm.panic_on_oom`: 0, 1 or 2.
 #[inline]
-pub fn panic_on_oom() -> bool {
-    PANIC_ON_OOM.load(Ordering::Relaxed) != 0
+pub fn panic_on_oom() -> u64 {
+    PANIC_ON_OOM.load(Ordering::Relaxed)
 }
 
 // ── Tests ────────────────────────────────────────────────────────

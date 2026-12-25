@@ -115,6 +115,9 @@ pub struct RequestContext<'a> {
     /// sender both hold CAP_NET_ADMIN over the user namespace that owns the
     /// socket's network namespace.
     pub net_admin: bool,
+    /// `netlink_capable(skb, CAP_SYS_ADMIN)`, for a family whose requests
+    /// need that instead.
+    pub init_sys_admin: bool,
     /// Set by the generic-netlink layer before a family handler runs: the
     /// sender passed the Linux permission check of the dispatched op's flags
     /// (always true for an op without `GENL_*ADMIN_PERM`). A handler that

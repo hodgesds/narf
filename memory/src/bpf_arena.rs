@@ -629,7 +629,7 @@ impl Arena {
                 phys,
             });
         }
-        let frame = crate::frame::alloc_frame().map_err(|_| ArenaError::NoFrame)?;
+        let frame = crate::frame::alloc_frame_above_min().map_err(|_| ArenaError::NoFrame)?;
         // Zero on populate: arena memory is program-visible and must not leak
         // whatever the previous owner of the frame left behind.
         // SAFETY: freshly-allocated frame, reachable through the kernel RAM
