@@ -72,15 +72,15 @@
 //!   its bounded-depth reason (arch-scoped where only one arch's
 //!   instantiations recurse), and `build/frame-worst-path.txt`
 //!   records the per-arch worst-path ceiling. An unlisted recursive
-//!   group or a worst path over its ceiling fails the build, as does one more than
-//!   [`CEILING_SLACK`] under it: growth is a regression to justify,
+//!   group or a worst path over its ceiling fails the build, as does
+//!   one more than [`CEILING_SLACK`] under it: growth is a regression to justify,
 //!   shrinkage lowers the ceiling in the same change, so neither
 //!   list can quietly grow. A listed group without a self-call is
 //!   only a note, because one image does not prove that the recursion
 //!   is gone: of functions that call each other, the inliner decides
-//!   which one calls itself, if any, and a call within one object to a
-//!   function that is local to it has no relocation to see it by. Ordinary changes to a function on the
-//!   path move it by 16 or 32 bytes, and two of them that each pass
+//!   which one calls itself, if any, and a call that a function local
+//!   to its object makes to itself has no relocation to see it by.
+//!   Ordinary changes to a function on the path move it by 16 or 32 bytes, and two of them that each pass
 //!   alone can miss an exact number once both are merged. A path
 //!   that little under gets a note, and growth back up to the
 //!   ceiling is not flagged. The ceiling is
@@ -799,8 +799,7 @@ fn record_verdict(file: &Path, arch: &str, failure: Option<&str>) -> Result<()> 
 ///
 /// With `enforce`, fails on an unlisted function over the budget, a
 /// listed function that now fits, an unlisted self-recursive group,
-/// and a worst path off its
-/// ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
+/// and a worst path off its ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
 /// entries or lower the ceiling; the lists only shrink. Without it the
 /// same findings print as a report. Either way an `alloca` symbol fails. Both arches enforce
 /// since the #4035 census; `enforce` remains for report-only runs. With
@@ -1010,10 +1009,10 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
         });
         match std::env::var_os(VERDICT_ENV).filter(|file| !file.is_empty()) {
             Some(file) => {
-                record_verdict(Path::new(&file), arch, failure.as_deref())?;
-                if let Some(failure) = failure {
+                if let Some(failure) = &failure {
                     println!("cargo narf: {failure}");
                 }
+                record_verdict(Path::new(&file), arch, failure.as_deref())?;
             }
             None => {
                 if let Some(failure) = failure {

@@ -122,9 +122,9 @@ impl Compressor {
     }
 
     /// The state of a deflate stream, or `None` without memory. 64 KiB of it
-    /// are one array. `Box::default` leaves it to the compiler whether that is
-    /// first built on the stack, which has no room for it; a write straight to
-    /// an allocation is built in place.
+    /// are one array, for which the stack has no room. `Box::default` was seen
+    /// to build it there first (ci 51677768021); written to an allocation made
+    /// here, it is built in place.
     #[inline(never)]
     fn deflate_state() -> Option<Box<CompressorOxide>> {
         let layout = Layout::new::<CompressorOxide>();
