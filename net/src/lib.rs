@@ -75,6 +75,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ip_fragment::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
+    alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);

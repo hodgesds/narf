@@ -2650,6 +2650,86 @@ fn smoke_ipv4_forward_fragments_when_df_clear() -> TestResult {
 }
 kernel_test_in!("net/e2e", smoke_ipv4_forward_fragments_when_df_clear);
 
+/// `nf_defrag_ipv4`: where connections are tracked, a datagram that arrives
+/// in fragments meets the rules as a whole, all of it by its ports. It leaves
+/// in fragments no larger than those it came in, with their DF.
+fn smoke_ipv4_forward_tracks_fragments_as_one_datagram() -> TestResult {
+    let result = forward_tracked_fragments();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    crate::ip_fragment::__reset_for_test();
+    result
+}
+kernel_test_in!(
+    "net/e2e",
+    smoke_ipv4_forward_tracks_fragments_as_one_datagram
+);
+
+fn forward_tracked_fragments() -> TestResult {
+    use crate::netfilter::conntrack::CtState;
+    use crate::netfilter::filter::{init_all_default_hooks, nf_table_add, nf_table_set_policy};
+    use crate::netfilter::rules::Match;
+    use crate::netfilter::Verdict;
+    const LARGEST: usize = 700;
+
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    make_router();
+    crate::ip_fragment::__reset_for_test();
+    init_all_default_hooks();
+    let to_port = |port: u16| Match {
+        dst_port: Some(port),
+        ..Match::any()
+    };
+    let established = Match {
+        ct_state: Some(CtState::Established),
+        ..Match::any()
+    };
+    nf_table_add("e2e", "forward", established, Verdict::Accept);
+    nf_table_add("e2e", "forward", to_port(17802), Verdict::Accept);
+    nf_table_set_policy("e2e", "forward", Verdict::Drop);
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+    narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv4::set_device_send_redirects(RT_IFACE, false);
+
+    for (port, passes) in [(17802, true), (17803, false)] {
+        drain_captured();
+        let payload = alloc::vec![0xABu8; 2000];
+        let mut frame = build_udp_frame(FWD_SRC_IP, RT_FOREIGN_IP, 40002, port, &payload);
+        let df = 0x4000u16;
+        frame[ETH_HDR_LEN + 6..ETH_HDR_LEN + 8].copy_from_slice(&df.to_be_bytes());
+        set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
+        let mut pieces = Vec::new();
+        let cut = crate::ip_output::ip_refragment(0, &frame, ETH_HDR_LEN, 1500, LARGEST, |piece| {
+            pieces.push(piece.to_vec());
+            Ok(())
+        });
+        if cut.is_err() || pieces.len() != 3 {
+            return TestResult::Fail("the datagram was not cut in three");
+        }
+        for piece in &mut pieces {
+            crate::tcp_stack::rx_handler(RT_IFACE, piece);
+        }
+        let out = captured_forwarded();
+        if !passes {
+            if !out.is_empty() {
+                return TestResult::Fail("a fragment passed that no rule accepts");
+            }
+            continue;
+        }
+        if out.len() != pieces.len() {
+            return TestResult::Fail("the datagram did not leave in as many fragments");
+        }
+        for (piece, sent) in pieces.iter().zip(&out) {
+            let piece = &piece[ETH_HDR_LEN..];
+            // Length, identification, DF, MF and offset, then what it carries.
+            if sent[2..8] != piece[2..8] || sent[IPV4_HDR_LEN..] != piece[IPV4_HDR_LEN..] {
+                return TestResult::Fail("a fragment left other than it came");
+            }
+        }
+    }
+    TestResult::Pass
+}
+
 // DF set → not split; the sender is told, and told the MTU.
 fn smoke_ipv4_forward_df_set_reports_frag_needed() -> TestResult {
     full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);

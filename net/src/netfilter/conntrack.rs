@@ -27,34 +27,16 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns};
 
 use super::{
     Address, HookPoint, L3Proto, L4Proto, PktCtx, Tuple, Verdict, NFPROTO_IPV4, NFPROTO_IPV6,
-    NF_IP_PRI_CONNTRACK,
+    NF_IP_PRI_CONNTRACK, NF_IP_PRI_CONNTRACK_DEFRAG,
 };
-
-/// `nf_conntrack_max`: the most flows one namespace tracks, IPv4 and IPv6
-/// together. The lower bound
-/// until [`set_max_from_ram`] ran.
-static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(1024);
+use crate::ip_fragment::{self, DefragUser};
 
 /// Entries one insertion looks at (`NF_CT_EVICTION_RANGE`).
 const SWEEP: usize = 8;
-
-/// Default expiry deadlines per protocol (nanoseconds).
-pub const UDP_DEFAULT_EXPIRY_NS: u64 = 30 * 1_000_000_000;
-/// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
-pub const UDP_STREAM_EXPIRY_NS: u64 = 120 * 1_000_000_000;
-pub const ICMP_DEFAULT_EXPIRY_NS: u64 = 30 * 1_000_000_000;
-pub const TCP_SYN_SENT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
-pub const TCP_SYN_RECV_EXPIRY_NS: u64 = 60 * 1_000_000_000;
-pub const TCP_ESTABLISHED_EXPIRY_NS: u64 = 5 * 24 * 3600 * 1_000_000_000;
-/// `TCP_CONNTRACK_UNACK`: a connection picked up in the middle of which only
-/// one side was seen.
-pub const TCP_UNACK_EXPIRY_NS: u64 = 5 * 60 * 1_000_000_000;
-pub const TCP_FIN_WAIT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
-pub const TCP_TIME_WAIT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
-pub const TCP_CLOSE_EXPIRY_NS: u64 = 10 * 1_000_000_000;
 
 /// Generic conntrack state. Mirrors `enum ip_conntrack_status` bits
 /// in Linux `include/uapi/linux/netfilter/nf_conntrack_common.h`.
@@ -98,7 +80,7 @@ const UDP_STREAM_AFTER_NS: u64 = 2 * 1_000_000_000;
 
 /// `nf_conntrack_init_start`: the default `nf_conntrack_max` of a machine
 /// with `ram_bytes` of memory.
-pub(super) fn max_for_ram(ram_bytes: u64) -> usize {
+pub(super) fn max_for_ram(ram_bytes: u64) -> u32 {
     const GIB: u64 = 1 << 30;
     if ram_bytes > 4 * GIB {
         262_144
@@ -106,13 +88,15 @@ pub(super) fn max_for_ram(ram_bytes: u64) -> usize {
         65_536
     } else {
         // 1/16384 of memory in 8-byte hash buckets, and an entry a bucket.
-        ((ram_bytes / 16384 / 8) as usize).max(1024)
+        ((ram_bytes / 16384 / 8) as u32).max(1024)
     }
 }
 
 /// Size the tables for `ram_bytes` of memory, at boot.
 pub fn set_max_from_ram(ram_bytes: u64) {
-    MAX_ENTRIES.store(max_for_ram(ram_bytes), Ordering::Relaxed);
+    let max = max_for_ram(ram_bytes);
+    sysctl::MAX.store(max, Ordering::Relaxed);
+    sysctl::BUCKETS.store(max, Ordering::Relaxed);
 }
 
 /// One tracked flow.
@@ -143,29 +127,21 @@ pub struct ConntrackEntry<A = [u8; 4]> {
 
 impl<A: Address> ConntrackEntry<A> {
     fn new(id: u64, original: Tuple<A>, now_ns: u64) -> Self {
-        let proto = L4Proto::from_u8(original.proto);
-        let (state, tcp_state, expiry) = match proto {
-            L4Proto::Tcp => (
-                CtState::New,
-                Some(TcpCtState::SynSent),
-                TCP_SYN_SENT_EXPIRY_NS,
-            ),
-            L4Proto::Udp => (CtState::New, None, UDP_DEFAULT_EXPIRY_NS),
-            L4Proto::Icmp => (CtState::New, None, ICMP_DEFAULT_EXPIRY_NS),
-            L4Proto::Other(_) => (CtState::New, None, UDP_DEFAULT_EXPIRY_NS),
-        };
-        Self {
+        let tcp = L4Proto::from_u8(original.proto) == L4Proto::Tcp;
+        let mut entry = Self {
             id,
             original,
             reply: original.invert(),
-            state,
-            tcp_state,
+            state: CtState::New,
+            tcp_state: tcp.then_some(TcpCtState::SynSent),
             seen_reply: false,
             assured: false,
             created_ns: now_ns,
             last_seen_ns: now_ns,
-            expires_at_ns: now_ns + expiry,
-        }
+            expires_at_ns: now_ns,
+        };
+        entry.refresh_expiry(now_ns);
+        entry
     }
 
     /// Rewrite `reply` after NAT has decided what the masqueraded
@@ -176,25 +152,30 @@ impl<A: Address> ConntrackEntry<A> {
 
     fn refresh_expiry(&mut self, now_ns: u64) {
         self.last_seen_ns = now_ns;
-        let exp = match L4Proto::from_u8(self.original.proto) {
-            L4Proto::Tcp => match self.tcp_state {
-                Some(TcpCtState::SynSent) => TCP_SYN_SENT_EXPIRY_NS,
-                Some(TcpCtState::SynRecv) => TCP_SYN_RECV_EXPIRY_NS,
-                Some(TcpCtState::Established) if !self.seen_reply => TCP_UNACK_EXPIRY_NS,
-                Some(TcpCtState::Established) => TCP_ESTABLISHED_EXPIRY_NS,
-                Some(TcpCtState::FinWait | TcpCtState::CloseWait | TcpCtState::LastAck) => {
-                    TCP_FIN_WAIT_EXPIRY_NS
-                }
-                Some(TcpCtState::TimeWait) => TCP_TIME_WAIT_EXPIRY_NS,
-                Some(TcpCtState::Close) => TCP_CLOSE_EXPIRY_NS,
-                None => TCP_ESTABLISHED_EXPIRY_NS,
+        let timeout = match (L4Proto::from_u8(self.original.proto), self.tcp_state) {
+            (L4Proto::Tcp, Some(state)) => match state {
+                TcpCtState::SynSent => &sysctl::TCP_SYN_SENT,
+                TcpCtState::SynRecv => &sysctl::TCP_SYN_RECV,
+                TcpCtState::Established => &sysctl::TCP_ESTABLISHED,
+                TcpCtState::FinWait => &sysctl::TCP_FIN_WAIT,
+                TcpCtState::CloseWait => &sysctl::TCP_CLOSE_WAIT,
+                TcpCtState::LastAck => &sysctl::TCP_LAST_ACK,
+                TcpCtState::TimeWait => &sysctl::TCP_TIME_WAIT,
+                TcpCtState::Close => &sysctl::TCP_CLOSE,
             },
-            L4Proto::Udp if self.assured => UDP_STREAM_EXPIRY_NS,
-            L4Proto::Udp => UDP_DEFAULT_EXPIRY_NS,
-            L4Proto::Icmp => ICMP_DEFAULT_EXPIRY_NS,
-            L4Proto::Other(_) => UDP_DEFAULT_EXPIRY_NS,
+            (L4Proto::Tcp, None) => &sysctl::TCP_ESTABLISHED,
+            (L4Proto::Udp, _) if self.assured => &sysctl::UDP_STREAM,
+            (L4Proto::Udp, _) => &sysctl::UDP,
+            (L4Proto::Icmp, _) => &sysctl::ICMP,
+            (L4Proto::Other(ICMPV6), _) => &sysctl::ICMPV6,
+            (L4Proto::Other(_), _) => &sysctl::GENERIC,
         };
-        self.expires_at_ns = now_ns + exp;
+        let mut idle = timeout_ns(timeout);
+        // A connection picked up in the middle.
+        if self.tcp_state == Some(TcpCtState::Established) && !self.seen_reply {
+            idle = idle.min(timeout_ns(&sysctl::TCP_UNACKNOWLEDGED));
+        }
+        self.expires_at_ns = now_ns + idle;
     }
 }
 
@@ -325,7 +306,7 @@ impl<A: Address> Conntrack<A> {
 
     fn max(&self) -> usize {
         match self.max_entries {
-            0 => MAX_ENTRIES.load(Ordering::Relaxed),
+            0 => sysctl::MAX.load(Ordering::Relaxed) as usize,
             max => max,
         }
     }
@@ -542,6 +523,15 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot> {
         .unwrap_or_default()
 }
 
+/// `nf_conntrack_count`: how many flows namespace `net_ns_id` tracks, IPv4 and
+/// IPv6 together.
+pub fn count_in(net_ns_id: u64) -> usize {
+    if net_ns_id == 0 {
+        return CT.len() + CT6.len();
+    }
+    super::namespace::lookup(net_ns_id).map_or(0, |ns| ns.conntrack.len() + ns.conntrack6.len())
+}
+
 /// [`snapshot_in`] of the flows of IPv6 packets.
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot<[u8; 16]>> {
     if net_ns_id == 0 {
@@ -674,6 +664,7 @@ fn snapshot_entry<A: Address>(e: &ConntrackEntry<A>, now: u64) -> ConntrackSnaps
         use_count: 1,
     }
 }
+
 /// Advance a TCP entry's sub-state based on inbound flags + direction.
 /// `is_reply` is true when the packet matches the reply tuple (or
 /// equivalently, originated from the responder).
@@ -726,29 +717,24 @@ fn next_tcp_state(cur: TcpCtState, flags: u8, is_reply: bool) -> TcpCtState {
         }
         TcpCtState::SynRecv => {
             // After SYN+ACK, the originator's ACK promotes to ESTABLISHED.
-            if !is_reply && ack && !syn {
+            if fin && !syn {
+                TcpCtState::FinWait
+            } else if !is_reply && ack && !syn {
                 TcpCtState::Established
             } else {
                 cur
             }
         }
-        TcpCtState::Established => {
-            if fin {
-                TcpCtState::FinWait
-            } else {
-                cur
-            }
-        }
-        TcpCtState::FinWait => {
-            if fin {
-                TcpCtState::TimeWait
-            } else {
-                cur
-            }
-        }
-        TcpCtState::TimeWait | TcpCtState::CloseWait | TcpCtState::LastAck | TcpCtState::Close => {
-            cur
-        }
+        TcpCtState::Established if fin && !syn => TcpCtState::FinWait,
+        TcpCtState::FinWait | TcpCtState::CloseWait if fin && !syn => TcpCtState::LastAck,
+        TcpCtState::FinWait if ack && !syn => TcpCtState::CloseWait,
+        TcpCtState::LastAck if ack && !fin && !syn => TcpCtState::TimeWait,
+        TcpCtState::Established
+        | TcpCtState::FinWait
+        | TcpCtState::CloseWait
+        | TcpCtState::LastAck
+        | TcpCtState::TimeWait
+        | TcpCtState::Close => cur,
     }
 }
 
@@ -770,7 +756,9 @@ fn begins_flow<A>(tuple: &Tuple<A>, flags: Option<u8>) -> bool {
             if flags & TCP_SYN != 0 {
                 flags & (TCP_ACK | TCP_RST) == 0
             } else {
-                flags & TCP_ACK != 0 && flags & (TCP_RST | TCP_FIN) == 0
+                sysctl::TCP_LOOSE.load(Ordering::Relaxed) != 0
+                    && flags & TCP_ACK != 0
+                    && flags & (TCP_RST | TCP_FIN) == 0
             }
         }),
         L4Proto::Icmp => matches!(tuple.src_port >> 8, 8 | 13 | 15 | 17),
@@ -990,6 +978,44 @@ fn if_used6(
     }
 }
 
+/// Whether anything in namespace `net_ns_id` needs the IPv4 flows tracked.
+pub(crate) fn in_use(net_ns_id: u64) -> bool {
+    if net_ns_id == 0 {
+        return super::filter::filter().uses_conntrack(NFPROTO_IPV4)
+            || super::nat::nat().has_rules();
+    }
+    super::namespace::lookup(net_ns_id)
+        .is_some_and(|ns| ns.filter.uses_conntrack(NFPROTO_IPV4) || ns.nat.has_rules())
+}
+
+/// PRE_ROUTING, `ipv4_conntrack_defrag`: a flow is known by its ports, which
+/// only the first fragment of a datagram has. So the fragments wait here for
+/// the last one, which goes on as the whole datagram.
+/// [`crate::icmp_sock::raw::send`] does the same for LOCAL_OUT, where nothing
+/// else sends fragments.
+fn defrag(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.l3_proto != L3Proto::Ipv4
+        || !ip_fragment::is_fragment(ctx.packet())
+        || !in_use(ctx.net_ns_id)
+    {
+        return Verdict::Accept;
+    }
+    let whole = ip_fragment::ip_defrag_user(
+        ctx.net_ns_id,
+        DefragUser::ConntrackIn,
+        ctx.iface_in,
+        ctx.packet(),
+        ctx.csum_unnecessary,
+    );
+    match whole {
+        Some(whole) => {
+            ctx.reassembled(whole);
+            Verdict::Accept
+        }
+        None => Verdict::Stolen,
+    }
+}
+
 /// Track a packet at once: [`conntrack_in`] and [`conntrack_confirm`] in
 /// one, whether or not a rule needs it.
 pub fn conntrack_hook(ctx: &mut PktCtx<'_>) -> Verdict {
@@ -1057,10 +1083,11 @@ fn confirm<A: Address>(
     track(table, other, ctx, true)
 }
 
-/// Register the conntrack hooks at PRE_ROUTING and LOCAL_OUT with
-/// [`NF_IP_PRI_CONNTRACK`], and at LOCAL_IN and POST_ROUTING last
-/// (`NF_IP_PRI_CONNTRACK_CONFIRM`).
+/// Register reassembly at PRE_ROUTING with [`NF_IP_PRI_CONNTRACK_DEFRAG`], the
+/// conntrack hooks at PRE_ROUTING and LOCAL_OUT with [`NF_IP_PRI_CONNTRACK`],
+/// and at LOCAL_IN and POST_ROUTING last (`NF_IP_PRI_CONNTRACK_CONFIRM`).
 pub fn register_default_hooks() {
+    super::nf_register_hook(HookPoint::PreRouting, NF_IP_PRI_CONNTRACK_DEFRAG, defrag);
     super::nf_register_hook(HookPoint::PreRouting, NF_IP_PRI_CONNTRACK, conntrack_in);
     super::nf_register_hook(HookPoint::LocalOut, NF_IP_PRI_CONNTRACK, conntrack_in);
     super::nf_register_hook(HookPoint::LocalIn, i32::MAX, conntrack_confirm);

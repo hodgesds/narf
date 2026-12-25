@@ -32,6 +32,7 @@ impl SocketFile {
                 tos: o.ip_tos as u8,
                 hdrincl: o.ext.ip_hdrincl,
                 pmtudisc: o.ext.ip_pmtudisc,
+                nodefrag: o.ext.ip_nodefrag,
             }
         };
         match raw::send(

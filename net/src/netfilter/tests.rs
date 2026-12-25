@@ -5,10 +5,12 @@
 //! Connection tracking and the filter, driven through the registered hooks.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_lib::sysctl::conntrack as sysctl;
 
-use super::conntrack::{self, Conntrack, CtState, TCP_SYN_SENT_EXPIRY_NS};
+use super::conntrack::{self, Conntrack, CtState, TcpCtState};
 use super::filter::{nf_table_add_in, nf_table_set_policy_in};
 use super::rules::Match;
 use super::{namespace, HookPoint, PktCtx, Tuple, Verdict};
@@ -156,7 +158,7 @@ fn ct_full_table_keeps_assured_flows() -> TestResult {
     if let Some(entry) = table.lookup(&ended) {
         conntrack::tcp_advance(&entry, RST, true, 4);
     }
-    let later = TCP_SYN_SENT_EXPIRY_NS;
+    let later = sysctl::timeout_ns(&sysctl::TCP_SYN_SENT);
     kt_assert!(table.insert_new(udp_tuple(1), later).is_some());
     kt_assert_eq!(table.len(), 4);
     kt_assert!(table.lookup(&ended).is_none());
@@ -170,7 +172,7 @@ fn ct_expired_flows_go_as_new_ones_come() -> TestResult {
     for n in 0..256 {
         let _ = table.insert_new(udp_tuple(n), 0);
     }
-    let later = conntrack::UDP_DEFAULT_EXPIRY_NS + 1;
+    let later = sysctl::timeout_ns(&sysctl::UDP) + 1;
     for n in 0..64 {
         let _ = table.insert_new(udp_tuple(1000 + n), later);
     }
@@ -226,6 +228,93 @@ fn ct_table_is_sized_by_ram() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netfilter/conntrack", ct_table_is_sized_by_ram);
+
+/// A sysctl with another value until dropped.
+struct Changed(&'static AtomicU32, u32);
+
+impl Changed {
+    fn to(key: &'static AtomicU32, value: u32) -> Self {
+        Self(key, key.swap(value, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Changed {
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::Relaxed);
+    }
+}
+
+/// `nf_conntrack_max`, the timeouts and `nf_conntrack_tcp_loose` are obeyed
+/// as they are written.
+fn ct_obeys_its_sysctls() -> TestResult {
+    const SECOND: u64 = 1_000_000_000;
+    let table = Conntrack::new(0);
+    let _udp = Changed::to(&sysctl::UDP, 5);
+    let _ = table.insert_new(udp_tuple(1), 0);
+    let _ = table.insert_new(udp_tuple(2), 4 * SECOND);
+    kt_assert_eq!(table.len(), 2);
+    let _ = table.insert_new(udp_tuple(3), 6 * SECOND);
+    kt_assert_eq!(table.len(), 2);
+    kt_assert!(table.lookup(&udp_tuple(1)).is_none());
+
+    let _max = Changed::to(&sysctl::MAX, 3);
+    for n in 4..20 {
+        let _ = table.insert_new(udp_tuple(n), 6 * SECOND);
+        kt_assert!(table.len() <= 3);
+    }
+
+    let ns = Ns::new(0x7566_7804);
+    ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
+    let ack = tcp((REMOTE, 1), (LOCAL, 80), ACK);
+    {
+        let _loose = Changed::to(&sysctl::TCP_LOOSE, 0);
+        kt_assert_eq!(ns.receive(&ack), Verdict::Drop);
+    }
+    kt_assert_eq!(conntrack::count_in(ns.0), 0);
+    kt_assert_eq!(ns.receive(&ack), Verdict::Accept);
+    kt_assert_eq!(conntrack::count_in(ns.0), 1);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_obeys_its_sysctls);
+
+/// `tcp_conntracks`: the states of a connection from its first packet to its
+/// last, each with the timeout of its own.
+fn ct_follows_a_connection_to_its_end() -> TestResult {
+    const FIN: u8 = 0x01;
+    let table = Conntrack::new(4);
+    let tuple = Tuple {
+        proto: 6,
+        ..udp_tuple(1)
+    };
+    let Some(entry) = table.insert_new(tuple, 0) else {
+        return TestResult::Fail("no entry");
+    };
+    for (flags, is_reply, state, timeout) in [
+        (SYN, false, TcpCtState::SynSent, &sysctl::TCP_SYN_SENT),
+        (SYN | ACK, true, TcpCtState::SynRecv, &sysctl::TCP_SYN_RECV),
+        (
+            ACK,
+            false,
+            TcpCtState::Established,
+            &sysctl::TCP_ESTABLISHED,
+        ),
+        (FIN | ACK, false, TcpCtState::FinWait, &sysctl::TCP_FIN_WAIT),
+        (ACK, true, TcpCtState::CloseWait, &sysctl::TCP_CLOSE_WAIT),
+        (FIN | ACK, true, TcpCtState::LastAck, &sysctl::TCP_LAST_ACK),
+        (ACK, false, TcpCtState::TimeWait, &sysctl::TCP_TIME_WAIT),
+        (RST, true, TcpCtState::Close, &sysctl::TCP_CLOSE),
+    ] {
+        conntrack::tcp_advance(&entry, flags, is_reply, 7);
+        let entry = entry.lock();
+        kt_assert_eq!(entry.tcp_state, Some(state));
+        kt_assert_eq!(entry.expires_at_ns, 7 + sysctl::timeout_ns(timeout));
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/conntrack",
+    ct_follows_a_connection_to_its_end
+);
 
 /// Flows are tracked when a rule reads their state, and then only those
 /// whose packets the filters let through.

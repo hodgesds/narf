@@ -591,8 +591,10 @@ map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
 calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
 in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
 queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
-descriptor (`-ENOBUFS`); `xsk_generic_rcv` for the stack's generic XDP. A
-zero-copy queue publishes its own UMEM buffer to its bound socket instead.
+descriptor (`-ENOBUFS`); `xsk_generic_rcv(id, net_ns_id, iface, queue, bytes)`
+for the stack's generic XDP, where `iface` is the device of that name in
+`net_ns_id`. A zero-copy queue publishes its own UMEM buffer to its bound socket
+instead.
 
 **Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
 for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
@@ -2026,20 +2028,26 @@ masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. For IPv6 a rule in a table of family `ip6` or `inet` has to
 read it. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP or ICMPv6 request, any other
-protocol. Multicast listener, neighbour and multicast router discovery have no
-flow and are `untracked` (`nf_conntrack_icmpv6_error`).
+or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP or ICMPv6 request,
+any other protocol. Multicast listener, neighbour and multicast router discovery
+have no flow and are `untracked` (`nf_conntrack_icmpv6_error`). Where IPv4 flows
+are tracked, received IPv4 fragments are reassembled first, at PRE_ROUTING
+priority -400 (`nf_defrag_ipv4`), and so are those a raw socket sends without
+`IP_NODEFRAG`: chains from there on see the datagram. The received fragments meet
+only chains of a lower priority one by one, a raw socket's none.
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error, or a Redirect from the link,
 to the sender of the packet of a known flow that it quotes
 (`nf_conntrack_inet_error`, `nf_conntrack_icmpv6_redirect`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, sized
-by RAM as in `nf_conntrack_init_start`; when it is full the longest-idle
-unassured entry of those eight makes room, then one of eight of the other
-version, and with none the packet is dropped (`early_drop`). Assured flows are
-never evicted. `/proc/net/nf_conntrack` lists them as `ct_seq_show` does.
+namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, at
+boot sized by RAM as in `nf_conntrack_init_start`; that and the timeouts of each
+protocol and TCP state (`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one
+for all namespaces. When it is full the longest-idle unassured entry of those
+eight makes room, then one of eight of the other version, and with none the
+packet is dropped (`early_drop`). Assured flows are never evicted.
+`/proc/net/nf_conntrack` lists them as `ct_seq_show` does.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
@@ -2265,9 +2273,13 @@ fragmented only after resolution, before device transmission.
 
 Received IPv4 fragments addressed to this host are reassembled by
 `ip_fragment::ip_defrag` at Linux's `ip_local_deliver` point: after the input
-routing decision (forwarded fragments are never reassembled) and before
-netfilter LOCAL_IN, which sees the whole datagram. Queues are keyed by
-(namespace, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
+routing decision and before netfilter LOCAL_IN, which sees the whole datagram.
+Fragments to forward are not reassembled, except where flows are tracked: there
+`ip_defrag_user` does it at PRE_ROUTING, and `ip_forward::try_forward_from` sends
+the datagram on in fragments no larger than the largest it came in
+(`Reassembled::frag_max_size`, `ip_output::ip_refragment`), with DF if that one
+had it; with DF that one has to fit the egress MTU. Queues are keyed by
+(namespace, user, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer

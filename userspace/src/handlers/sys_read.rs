@@ -9,6 +9,10 @@ pub(super) fn park_blocking_read(
     ctx: &mut dyn TrapContext,
     ops: &dyn narf_filesystem::FileOps,
 ) -> bool {
+    // Before the look at the file, which is not to be waited on once it is hung
+    // up: a hangup after that ends the park.
+    let tty_id = ops.tty_id().unwrap_or(0);
+    let hangups = narf_filesystem::console_tty::port_by_id(tty_id).map_or(0, |port| port.hangups());
     if ops.block_on_input() {
         if let (Some(uctx), Some(hook)) = (
             crate::user_task::current_user_task(),
@@ -22,10 +26,10 @@ pub(super) fn park_blocking_read(
             // SAFETY: live per-task context, exclusively held in syscall.
             unsafe {
                 let uc = &*uctx;
-                uc.console_read_tty.store(
-                    ops.tty_id().unwrap_or(0),
-                    core::sync::atomic::Ordering::Release,
-                );
+                uc.console_read_tty
+                    .store(tty_id, core::sync::atomic::Ordering::Release);
+                uc.console_read_hangups
+                    .store(hangups, core::sync::atomic::Ordering::Release);
                 uc.console_read_pending
                     .store(true, core::sync::atomic::Ordering::Release);
                 // The rewound read is restart-pending, so a signal that

@@ -11,12 +11,23 @@
 //! message queues (SCTP DATA, DCCP datagrams, vsock dgram), and
 //! shutdown/close teardown. Vsock CID 1 (local) and CID 2 (host,
 //! looped back when no hypervisor transport is present) deliver
-//! in-kernel; SCTP/DCCP endpoints keyed by (addr, port) deliver
-//! to local peers and refuse non-local peers with ENETUNREACH
-//! until a wire transport binds them (the SCTP chunk codec in
-//! `pkt_sctp` is the wire format). MPTCP connections carry one
-//! initial subflow plus MP_JOIN-added subflows sharing the data
-//! sequence space.
+//! in-kernel; SCTP/DCCP/MPTCP endpoints keyed by (network namespace,
+//! addr, port) deliver to local peers. The socket layer refuses a
+//! destination that is not local with ENETUNREACH until a wire
+//! transport binds them (the SCTP chunk codec in `pkt_sctp` is the
+//! wire format). MPTCP connections carry one initial subflow plus
+//! MP_JOIN-added subflows sharing the data sequence space.
+//!
+//! Operations that bind or look up a name take the namespace the name
+//! is in: for AF_VSOCK [`vsock_name_ns`], one set of names shared by every
+//! network namespace whose `ns_mode` is "global".
+//!
+//! What waits at a receiver is limited. A stream send queues what fits: for
+//! MPTCP the receiver's window and the sender's `SO_SNDBUF`, for AF_VSOCK the
+//! smaller of the two `SO_VM_SOCKETS_BUFFER_SIZE`. An SCTP or DCCP message is
+//! in the sender's `SO_SNDBUF` until the receiver's `SO_RCVBUF` has room for
+//! it, and a send is refused with EAGAIN while that buffer is full. VMCI
+//! datagrams, which are not reliable, are dropped at a full receiver instead.
 //!
 //! The syscall surface over this registry lives in
 //! `userspace/src/socket/alt.rs`: `socket(AF_VSOCK, …)`,
@@ -28,7 +39,7 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -38,24 +49,116 @@ use narf_lib::sync::IrqSafeSpinLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AltKind {
     VsockStream,
+    VsockSeqpacket,
     VsockDgram,
     Sctp,
     Dccp,
     Mptcp,
 }
 
+impl AltKind {
+    /// Any AF_VSOCK socket.
+    #[must_use]
+    pub fn is_vsock(self) -> bool {
+        matches!(
+            self,
+            Self::VsockStream | Self::VsockSeqpacket | Self::VsockDgram
+        )
+    }
+
+    /// Its data waits in `rx_stream`: a byte stream, or the messages of an
+    /// AF_VSOCK `SOCK_SEQPACKET` connection, which have the credit of a stream.
+    fn is_stream(self) -> bool {
+        matches!(self, Self::VsockStream | Self::VsockSeqpacket | Self::Mptcp)
+    }
+
+    /// The kind whose names this one shares (`vsock_bound_table` is for
+    /// streams and `SOCK_SEQPACKET` sockets).
+    fn name_kind(self) -> Self {
+        match self {
+            Self::VsockSeqpacket => Self::VsockStream,
+            kind => kind,
+        }
+    }
+}
+
+const EPERM: i32 = 1;
+const ENOMEM: i32 = 12;
+const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 const EADDRINUSE: i32 = 98;
+const EADDRNOTAVAIL: i32 = 99;
+const ECONNRESET: i32 = 104;
 const ECONNREFUSED: i32 = 111;
 const ENOTCONN: i32 = 107;
 const EAGAIN: i32 = 11;
-const ENETUNREACH: i32 = 101;
 const EISCONN: i32 = 106;
+const EPIPE: i32 = 32;
+const EMSGSIZE: i32 = 90;
+
+/// `SKB_TRUESIZE(0)`: what a queued message is charged besides its bytes.
+const SKB_OVERHEAD: usize = 576;
+/// `VMCI_MAX_DG_PAYLOAD_SIZE`: the largest AF_VSOCK datagram.
+const VMCI_MAX_DG_PAYLOAD_SIZE: usize = 17 * 4096 - 24;
+/// `sk_sndbuf` and `sk_rcvbuf` of a new socket (`sysctl_wmem_default`).
+const DEFAULT_BUFFER: usize = 212_992;
+/// The first and the number of the ports that a socket gets without asking.
+const FIRST_AUTO_PORT: u32 = 49_152;
+const AUTO_PORTS: u32 = 16_384;
+/// `VSOCK_DEFAULT_BUFFER_SIZE` (net/vmw_vsock/af_vsock.c).
+const VSOCK_DEFAULT_BUFFER_SIZE: u64 = 256 * 1024;
+
+/// The `SO_VM_SOCKETS_*` options of an AF_VSOCK stream socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VsockOptions {
+    pub buffer_size: u64,
+    pub buffer_min_size: u64,
+    pub buffer_max_size: u64,
+    pub connect_timeout_ns: u64,
+}
+
+impl Default for VsockOptions {
+    fn default() -> Self {
+        Self {
+            buffer_size: VSOCK_DEFAULT_BUFFER_SIZE,
+            buffer_min_size: 128,
+            buffer_max_size: VSOCK_DEFAULT_BUFFER_SIZE,
+            connect_timeout_ns: 2_000_000_000,
+        }
+    }
+}
+
+impl VsockOptions {
+    /// `vsock_update_buffer_size`: the size, within the minimum and maximum.
+    pub fn set_buffer_size(&mut self, size: u64) {
+        let size = size.min(self.buffer_max_size);
+        self.buffer_size = size.max(self.buffer_min_size);
+    }
+}
+
+/// A message that waits at its receiver.
+#[derive(Clone, Debug)]
+struct Message {
+    /// (addr, port) of the sender, so `recvfrom` can name it.
+    source: (u32, u32),
+    data: Vec<u8>,
+    /// The endpoint whose send buffer it is in, until the receive buffer has
+    /// room for it.
+    charged_to: Option<u32>,
+}
+
+impl Message {
+    fn truesize(&self) -> usize {
+        self.data.len() + SKB_OVERHEAD
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Endpoint {
     id: u32,
     kind: AltKind,
+    /// The network namespace (addr, port) is a name in ([`vsock_name_ns`]).
+    net_ns_id: u64,
     /// Vsock CID / IPv4 addr packed; 0 = any.
     addr: u32,
     port: u32,
@@ -68,11 +171,27 @@ struct Endpoint {
     peer: Option<u32>,
     /// Pending accepted endpoint ids (listener).
     pending: VecDeque<u32>,
-    /// Stream bytes / datagram messages received.
+    /// Stream bytes received.
     rx_stream: VecDeque<u8>,
-    /// (source addr, source port, message) per queued message, so
-    /// `recvfrom` can name the sender.
-    rx_msgs: VecDeque<(u32, u32, Vec<u8>)>,
+    /// The lengths of the messages in `rx_stream` (`VIRTIO_VSOCK_SEQ_EOM`), for
+    /// `SOCK_SEQPACKET`.
+    rx_lens: VecDeque<u32>,
+    /// Messages received, by their number. A message is in the receive buffer,
+    /// or still in the send buffer of its sender (`charged_to`).
+    rx_msgs: BTreeMap<u64, Message>,
+    /// The number of the next message.
+    next_msg: u64,
+    /// (receiver, number) of the messages in this endpoint's send buffer.
+    in_flight: BTreeSet<(u32, u64)>,
+    /// Bytes in the receive buffer (`sk_rmem_alloc`).
+    rmem: usize,
+    /// Bytes of this endpoint's messages in its send buffer
+    /// (`sk_wmem_alloc`), wherever they wait.
+    wmem: usize,
+    /// `SO_SNDBUF` and `SO_RCVBUF`.
+    sndbuf: usize,
+    rcvbuf: usize,
+    vsock: VsockOptions,
     shutdown_rd: bool,
     shutdown_wr: bool,
     /// MPTCP subflow count (initial + joins).
@@ -81,177 +200,417 @@ struct Endpoint {
     tag: u32,
 }
 
-static ENDPOINTS: IrqSafeSpinLock<Vec<Endpoint>> = IrqSafeSpinLock::new(Vec::new());
+impl Endpoint {
+    fn new(id: u32, kind: AltKind) -> Self {
+        Self {
+            id,
+            kind,
+            net_ns_id: 0,
+            addr: 0,
+            port: 0,
+            listening: false,
+            bound: false,
+            backlog: 0,
+            peer: None,
+            pending: VecDeque::new(),
+            rx_stream: VecDeque::new(),
+            rx_lens: VecDeque::new(),
+            rx_msgs: BTreeMap::new(),
+            next_msg: 0,
+            in_flight: BTreeSet::new(),
+            rmem: 0,
+            wmem: 0,
+            sndbuf: DEFAULT_BUFFER,
+            rcvbuf: DEFAULT_BUFFER,
+            vsock: VsockOptions::default(),
+            shutdown_rd: false,
+            shutdown_wr: false,
+            subflows: if kind == AltKind::Mptcp { 1 } else { 0 },
+            // A zero SCTP verification tag is only valid in INIT;
+            // keep the association tag nonzero.
+            tag: id.wrapping_mul(0x9e37_79b9) | 1,
+        }
+    }
+
+    /// The bytes that the receiver takes off the hands of its senders:
+    /// `sctp_association_init`'s `rwnd`, `tcp_win_from_space` at its default
+    /// scale.
+    fn window(&self) -> usize {
+        self.rcvbuf / 2
+    }
+
+    /// How many bytes of a stream from `self` may wait at `dest`.
+    fn stream_capacity(&self, dest: &Self) -> usize {
+        if self.kind == AltKind::Mptcp {
+            return dest.window().saturating_add(self.sndbuf);
+        }
+        // `virtio_transport_get_credit`. A buffer above the default counts as
+        // the default, because nobody is charged for what is in it.
+        let size = self.vsock.buffer_size.min(dest.vsock.buffer_size);
+        size.min(VSOCK_DEFAULT_BUFFER_SIZE) as usize
+    }
+
+    /// Whether this endpoint owns the name (`addr`, `port`) of `net_ns_id`,
+    /// a zero address on either side standing for every address.
+    fn is_bound_to(&self, kind: AltKind, net_ns_id: u64, addr: u32, port: u32) -> bool {
+        self.bound
+            && self.kind.name_kind() == kind.name_kind()
+            && self.net_ns_id == net_ns_id
+            && self.port == port
+            && (self.addr == addr || self.addr == 0 || addr == 0)
+    }
+
+    /// The sender of message `msg`, which was in its send buffer, is gone. The
+    /// receive buffer takes the message if it has room.
+    fn adopt(&mut self, msg: u64) {
+        if self.rmem >= self.rcvbuf {
+            self.rx_msgs.remove(&msg);
+        } else if let Some(message) = self.rx_msgs.get_mut(&msg) {
+            message.charged_to = None;
+            self.rmem += message.truesize();
+        }
+    }
+}
+
+/// The endpoints by their id.
+type Registry = BTreeMap<u32, Endpoint>;
+
+/// A port of (`net_ns_id`, `addr`) that nobody has: the first one from a place
+/// that depends on the endpoint.
+fn free_port(g: &Registry, kind: AltKind, id: u32, net_ns_id: u64, addr: u32) -> Option<u32> {
+    let taken: BTreeSet<u32> = g
+        .values()
+        .filter(|e| e.id != id && e.is_bound_to(kind, net_ns_id, addr, e.port))
+        .map(|e| e.port)
+        .collect();
+    (0..AUTO_PORTS)
+        .map(|step| FIRST_AUTO_PORT + id.wrapping_add(step) % AUTO_PORTS)
+        .find(|port| !taken.contains(port))
+}
+
+/// Give endpoint `id` a name if it has none, so that its peer can answer
+/// (`vsock_auto_bind`, `inet_autobind`).
+fn autobind(g: &mut Registry, id: u32, net_ns_id: u64) -> Result<(), i32> {
+    let me = g.get(&id).ok_or(EINVAL)?;
+    if me.port != 0 {
+        return Ok(());
+    }
+    let addr = match me.addr {
+        0 if me.kind.is_vsock() => 1, // VMADDR_CID_LOCAL
+        0 => 0x7f00_0001,
+        addr => addr,
+    };
+    let port = free_port(g, me.kind, id, net_ns_id, addr).ok_or(EADDRNOTAVAIL)?;
+    let me = g.get_mut(&id).ok_or(EINVAL)?;
+    me.net_ns_id = net_ns_id;
+    me.addr = addr;
+    me.port = port;
+    me.bound = true;
+    Ok(())
+}
+
+/// A copy of a message to queue, made before the registry is locked.
+fn message_to_queue(kind: AltKind, data: &[u8], sndbuf: usize) -> Result<Vec<u8>, i32> {
+    if data.len() > sndbuf || (kind == AltKind::VsockDgram && data.len() > VMCI_MAX_DG_PAYLOAD_SIZE)
+    {
+        return Err(EMSGSIZE);
+    }
+    let mut message = Vec::new();
+    message.try_reserve_exact(data.len()).map_err(|_| ENOMEM)?;
+    message.extend_from_slice(data);
+    Ok(message)
+}
+
+/// Queue `data` from endpoint `from` at endpoint `dest`, which exists.
+/// `EAGAIN` while the send buffer is full (`sctp_wait_for_sndbuf`); a VMCI
+/// datagram that finds the receive buffer full is dropped (`sk_receive_skb`).
+fn queue_message(g: &mut Registry, from: u32, dest: u32, data: Vec<u8>) -> Result<(), i32> {
+    let me = g.get(&from).ok_or(EINVAL)?;
+    let datagram = me.kind == AltKind::VsockDgram;
+    if !datagram && me.wmem >= me.sndbuf {
+        return Err(EAGAIN);
+    }
+    let message = Message {
+        source: (me.addr, me.port),
+        data,
+        charged_to: (!datagram).then_some(from),
+    };
+    let truesize = message.truesize();
+    let ep = g.get_mut(&dest).ok_or(ECONNREFUSED)?;
+    if datagram {
+        if ep.rmem >= ep.rcvbuf {
+            return Ok(());
+        }
+        ep.rmem += truesize;
+    }
+    let msg = ep.next_msg;
+    ep.next_msg += 1;
+    ep.rx_msgs.insert(msg, message);
+    if datagram {
+        return Ok(());
+    }
+    if let Some(me) = g.get_mut(&from) {
+        me.wmem += truesize;
+        me.in_flight.insert((dest, msg));
+    }
+    fill_receive_buffer(g, dest);
+    Ok(())
+}
+
+/// Take messages that wait at `dest` out of the send buffers they are in, in
+/// order and as far as the receive buffer has room. Returns their senders,
+/// which have room again.
+fn fill_receive_buffer(g: &mut Registry, dest: u32) -> Vec<u32> {
+    let Some(ep) = g.get_mut(&dest) else {
+        return Vec::new();
+    };
+    let window = ep.window();
+    let mut taken = Vec::new();
+    for (msg, message) in &mut ep.rx_msgs {
+        if ep.rmem >= window {
+            break;
+        }
+        let truesize = message.truesize();
+        if let Some(sender) = message.charged_to.take() {
+            ep.rmem += truesize;
+            taken.push((sender, *msg, truesize));
+        }
+    }
+    uncharge(g, dest, &taken)
+}
+
+/// Take messages of `dest`, given as (sender, number, bytes), out of the send
+/// buffers they were in. Returns the senders that are still there.
+fn uncharge(g: &mut Registry, dest: u32, taken: &[(u32, u64, usize)]) -> Vec<u32> {
+    let mut senders = BTreeSet::new();
+    for (sender, msg, bytes) in taken {
+        if let Some(ep) = g.get_mut(sender) {
+            ep.wmem = ep.wmem.saturating_sub(*bytes);
+            ep.in_flight.remove(&(dest, *msg));
+            senders.insert(*sender);
+        }
+    }
+    senders.into_iter().collect()
+}
+
+/// Whether a send of `ep` has room now, which `POLL_OUT` shows.
+fn has_room(g: &Registry, ep: &Endpoint) -> bool {
+    match ep.kind {
+        AltKind::VsockDgram => true,
+        AltKind::Sctp | AltKind::Dccp => ep.wmem < ep.sndbuf,
+        AltKind::VsockStream | AltKind::VsockSeqpacket | AltKind::Mptcp => ep
+            .peer
+            .and_then(|peer| g.get(&peer))
+            // One that takes no more, or is gone, fails a send at once.
+            .filter(|dest| !dest.shutdown_rd)
+            .is_none_or(|dest| dest.rx_stream.len() < ep.stream_capacity(dest)),
+    }
+}
+
+/// Whether the AF_VSOCK sockets of a network namespace share their addresses
+/// with those of other ones (`enum vsock_net_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VsockNetMode {
+    Global,
+    Local,
+}
+
+/// `net.vsock.ns_mode` and `child_ns_mode` of a network namespace.
+#[derive(Clone, Copy, Debug)]
+struct VsockNet {
+    mode: VsockNetMode,
+    child_mode: VsockNetMode,
+    /// `child_ns_mode` can be set once.
+    child_mode_locked: bool,
+}
+
+const GLOBAL_VSOCK_NET: VsockNet = VsockNet {
+    mode: VsockNetMode::Global,
+    child_mode: VsockNetMode::Global,
+    child_mode_locked: false,
+};
+
+/// The namespaces that differ from [`GLOBAL_VSOCK_NET`].
+static VSOCK_NETS: IrqSafeSpinLock<BTreeMap<u64, VsockNet>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+fn vsock_net(net_ns_id: u64) -> VsockNet {
+    let nets = VSOCK_NETS.lock();
+    nets.get(&net_ns_id).copied().unwrap_or(GLOBAL_VSOCK_NET)
+}
+
+/// `vsock_net_init`: namespace `net_ns_id`, made by a task of `parent`, has the
+/// `child_ns_mode` of that one.
+pub fn vsock_net_init(parent: u64, net_ns_id: u64) {
+    let mode = vsock_net(parent).child_mode;
+    if mode == VsockNetMode::Local {
+        let net = VsockNet {
+            mode,
+            child_mode: mode,
+            child_mode_locked: false,
+        };
+        VSOCK_NETS.lock().insert(net_ns_id, net);
+    }
+}
+
+/// Forget a network namespace that goes away.
+pub(crate) fn remove_namespace(net_ns_id: u64) {
+    VSOCK_NETS.lock().remove(&net_ns_id);
+}
+
+/// `net.vsock.ns_mode` and `child_ns_mode` of `net_ns_id`.
+pub fn vsock_net_modes(net_ns_id: u64) -> (VsockNetMode, VsockNetMode) {
+    let net = vsock_net(net_ns_id);
+    (net.mode, net.child_mode)
+}
+
+/// `vsock_net_child_mode_string`: a "local" namespace makes no "global" ones
+/// (`EPERM`), and the mode is set once (`EBUSY`).
+pub fn set_vsock_child_mode(net_ns_id: u64, mode: VsockNetMode) -> Result<(), i32> {
+    let mut nets = VSOCK_NETS.lock();
+    let net = nets.entry(net_ns_id).or_insert(GLOBAL_VSOCK_NET);
+    if net.mode == VsockNetMode::Local && mode == VsockNetMode::Global {
+        return Err(EPERM);
+    }
+    if net.child_mode_locked && net.child_mode != mode {
+        return Err(EBUSY);
+    }
+    net.child_mode = mode;
+    net.child_mode_locked = true;
+    Ok(())
+}
+
+/// The namespace that the AF_VSOCK names of a socket in `net_ns_id` are in
+/// (`vsock_net_check_mode`): its own if that is "local", else the one that all
+/// "global" ones share.
+pub fn vsock_name_ns(net_ns_id: u64) -> u64 {
+    match vsock_net(net_ns_id).mode {
+        VsockNetMode::Local => net_ns_id,
+        VsockNetMode::Global => 0,
+    }
+}
+
+static ENDPOINTS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(BTreeMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Create an endpoint (`socket(AF_VSOCK/IPPROTO_SCTP/...)`).
 pub fn alt_create(kind: AltKind) -> u32 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    ENDPOINTS.lock().push(Endpoint {
-        id,
-        kind,
-        addr: 0,
-        port: 0,
-        listening: false,
-        bound: false,
-        backlog: 0,
-        peer: None,
-        pending: VecDeque::new(),
-        rx_stream: VecDeque::new(),
-        rx_msgs: VecDeque::new(),
-        shutdown_rd: false,
-        shutdown_wr: false,
-        subflows: if kind == AltKind::Mptcp { 1 } else { 0 },
-        // A zero SCTP verification tag is only valid in INIT;
-        // keep the association tag nonzero.
-        tag: id.wrapping_mul(0x9e37_79b9) | 1,
-    });
+    ENDPOINTS.lock().insert(id, Endpoint::new(id, kind));
     id
 }
 
-/// Bind to (addr, port); port 0 picks an ephemeral port.
-pub fn alt_bind(id: u32, addr: u32, port: u32) -> Result<u32, i32> {
+/// Bind to (addr, port) of `net_ns_id`; port 0 picks an ephemeral port.
+pub fn alt_bind(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<u32, i32> {
     let mut g = ENDPOINTS.lock();
-    let (kind, already) = g
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| (e.kind, e.bound || e.peer.is_some()))
-        .ok_or(EINVAL)?;
+    let ep = g.get(&id).ok_or(EINVAL)?;
+    let (kind, already) = (ep.kind, ep.bound || ep.peer.is_some());
     // A second bind (or a bind of a connected/accepted endpoint) is
     // -EINVAL (`vsock_bind` / `__inet_bind` on a bound socket).
     if already {
         return Err(EINVAL);
     }
     let port = if port == 0 {
-        49152 + (id % 16384)
+        free_port(&g, kind, id, net_ns_id, addr).ok_or(if kind.is_vsock() {
+            EADDRNOTAVAIL // `__vsock_bind_connectible`
+        } else {
+            EADDRINUSE
+        })?
     } else {
         port
     };
-    if g.iter().any(|e| {
-        e.id != id
-            && e.bound
-            && e.kind == kind
-            && e.port == port
-            && (e.addr == addr || e.addr == 0 || addr == 0)
-    }) {
+    if g.values()
+        .any(|e| e.id != id && e.is_bound_to(kind, net_ns_id, addr, port))
+    {
         return Err(EADDRINUSE);
     }
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
+    ep.net_ns_id = net_ns_id;
     ep.addr = addr;
     ep.port = port;
     ep.bound = true;
     Ok(port)
 }
 
-/// Listen with backlog.
+/// Listen with `backlog`, one more than which may wait (`sk_acceptq_is_full`).
 pub fn alt_listen(id: u32, backlog: usize) -> Result<(), i32> {
     let mut g = ENDPOINTS.lock();
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
     if ep.port == 0 {
         return Err(EINVAL);
     }
     ep.listening = true;
-    ep.backlog = backlog.max(1);
+    ep.backlog = backlog;
     Ok(())
 }
 
-/// Connect to a local listener / bound dgram endpoint. Creates
-/// the accepted peer endpoint for stream kinds.
-pub fn alt_connect(id: u32, addr: u32, port: u32) -> Result<(), i32> {
+/// Connect to a listener / bound dgram endpoint of `net_ns_id`; the
+/// caller made sure that `addr` is a local address there. Creates the
+/// accepted peer endpoint for stream kinds.
+pub fn alt_connect(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<(), i32> {
     let mut g = ENDPOINTS.lock();
-    let kind = g.iter().find(|e| e.id == id).ok_or(EINVAL)?.kind;
-    if g.iter()
-        .find(|e| e.id == id)
-        .is_some_and(|e| e.peer.is_some())
-    {
+    let me = g.get(&id).ok_or(EINVAL)?;
+    let kind = me.kind;
+    if me.peer.is_some() {
         return Err(EISCONN);
     }
     // Vsock host CID loops back to local listeners.
-    let want_addr = if matches!(kind, AltKind::VsockStream | AltKind::VsockDgram)
-        && (addr == 2 || addr == 0xffff_ffff)
-    {
+    let want_addr = if kind.is_vsock() && (addr == 2 || addr == 0xffff_ffff) {
         1
     } else {
         addr
     };
     let listener = g
-        .iter()
+        .values()
         .find(|e| {
             e.id != id
-                && e.kind == kind
-                && e.bound
-                && e.port == port
-                && (e.addr == want_addr || e.addr == 0 || want_addr == 0)
+                && e.is_bound_to(kind, net_ns_id, want_addr, port)
                 && (e.listening || kind == AltKind::VsockDgram)
         })
-        .map(|e| e.id);
-    let Some(listener_id) = listener else {
-        return Err(if addr == 0 || want_addr == 1 {
-            ECONNREFUSED
-        } else {
-            ENETUNREACH
-        });
-    };
+        .ok_or(ECONNREFUSED)?;
+    let listener_id = listener.id;
     if kind == AltKind::VsockDgram {
         // Datagram connect just records the peer. DCCP, though its
         // data is datagrams, is connection-oriented and queues an
         // accepted endpoint below like the stream kinds.
-        if let Some(ep) = g.iter_mut().find(|e| e.id == id) {
+        autobind(&mut g, id, net_ns_id)?;
+        if let Some(ep) = g.get_mut(&id) {
             ep.peer = Some(listener_id);
-            if ep.port == 0 {
-                ep.port = 49152 + (id % 16384);
-                ep.bound = true;
-                if ep.addr == 0 {
-                    ep.addr = 1; // VMADDR_CID_LOCAL
-                }
-            }
         }
         return Ok(());
     }
-    // Stream: create the accepted endpoint.
+    // `virtio_transport_recv_pkt`: a stream does not connect to a
+    // SOCK_SEQPACKET listener.
+    if listener.kind != kind {
+        return Err(ECONNRESET);
+    }
+    if listener.pending.len() > listener.backlog {
+        return Err(match kind {
+            // `virtio_transport_reset_no_sock`.
+            AltKind::VsockStream | AltKind::VsockSeqpacket => ECONNRESET,
+            // `sctp_sf_do_5_1D_ce` answers with an ABORT.
+            AltKind::Sctp => ECONNREFUSED,
+            _ => EAGAIN,
+        });
+    }
+    // Stream: create the accepted endpoint. It has the buffers of the listener
+    // (`sctp_copy_sock`, `__vsock_create`).
     let accepted_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (laddr, lport) = g
-        .iter()
-        .find(|e| e.id == listener_id)
-        .map_or((0, 0), |e| (e.addr, e.port));
-    if g.iter()
-        .find(|e| e.id == listener_id)
-        .is_some_and(|e| e.pending.len() >= e.backlog)
-    {
-        return Err(EAGAIN);
-    }
-    g.push(Endpoint {
-        id: accepted_id,
-        kind,
-        addr: laddr,
-        port: lport,
-        listening: false,
-        bound: false,
-        backlog: 0,
+    let accepted = Endpoint {
+        net_ns_id,
+        addr: listener.addr,
+        port: listener.port,
         peer: Some(id),
-        pending: VecDeque::new(),
-        rx_stream: VecDeque::new(),
-        rx_msgs: VecDeque::new(),
-        shutdown_rd: false,
-        shutdown_wr: false,
-        subflows: if kind == AltKind::Mptcp { 1 } else { 0 },
-        tag: accepted_id.wrapping_mul(0x9e37_79b9) | 1,
-    });
-    if let Some(ep) = g.iter_mut().find(|e| e.id == id) {
+        sndbuf: listener.sndbuf,
+        rcvbuf: listener.rcvbuf,
+        vsock: listener.vsock,
+        ..Endpoint::new(accepted_id, kind)
+    };
+    autobind(&mut g, id, net_ns_id)?;
+    g.insert(accepted_id, accepted);
+    if let Some(ep) = g.get_mut(&id) {
         ep.peer = Some(accepted_id);
-        if ep.port == 0 {
-            ep.port = 49152 + (id % 16384);
-            ep.bound = true;
-            if ep.addr == 0 {
-                ep.addr = if matches!(kind, AltKind::VsockStream | AltKind::VsockDgram) {
-                    1 // VMADDR_CID_LOCAL
-                } else {
-                    0x7f00_0001
-                };
-            }
-        }
     }
-    if let Some(ep) = g.iter_mut().find(|e| e.id == listener_id) {
+    if let Some(ep) = g.get_mut(&listener_id) {
         ep.pending.push_back(accepted_id);
     }
     Ok(())
@@ -260,128 +619,176 @@ pub fn alt_connect(id: u32, addr: u32, port: u32) -> Result<(), i32> {
 /// Accept a pending connection; EAGAIN when none.
 pub fn alt_accept(id: u32) -> Result<u32, i32> {
     let mut g = ENDPOINTS.lock();
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
     ep.pending.pop_front().ok_or(EAGAIN)
 }
 
-/// Send stream bytes / one message to the connected peer.
+/// Send stream bytes / one message to the connected peer. Returns how much
+/// was queued, less than all of `data` when a stream has no more room; EAGAIN
+/// when it has none.
 pub fn alt_send(id: u32, data: &[u8]) -> Result<usize, i32> {
+    let (kind, sndbuf) = kind_and_sndbuf(id).ok_or(EINVAL)?;
+    let message = if kind.is_stream() {
+        None
+    } else {
+        Some(message_to_queue(kind, data, sndbuf)?)
+    };
     let mut g = ENDPOINTS.lock();
-    let (kind, peer, tag) = g
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| (e.kind, e.peer, e.tag))
-        .ok_or(EINVAL)?;
+    let me = g.get(&id).ok_or(EINVAL)?;
     // SCTP/DCCP data carries the association verification tag /
     // service code; a zero tag means no association was set up.
-    if matches!(kind, AltKind::Sctp | AltKind::Dccp) && tag == 0 {
+    if matches!(kind, AltKind::Sctp | AltKind::Dccp) && me.tag == 0 {
         return Err(ENOTCONN);
     }
-    if g.iter().find(|e| e.id == id).is_some_and(|e| e.shutdown_wr) {
-        return Err(32); // EPIPE
+    if me.shutdown_wr {
+        return Err(EPIPE);
     }
-    let peer = peer.ok_or(ENOTCONN)?;
-    let (src_addr, src_port) = g
-        .iter()
-        .find(|e| e.id == id)
-        .map_or((0, 0), |e| (e.addr, e.port));
-    let ep = g.iter_mut().find(|e| e.id == peer).ok_or(ECONNREFUSED)?;
-    if ep.shutdown_rd && matches!(kind, AltKind::VsockStream | AltKind::Mptcp) {
-        return Err(32); // EPIPE: peer shut its receive half
-    }
-    match kind {
-        AltKind::VsockStream | AltKind::Mptcp => ep.rx_stream.extend(data.iter().copied()),
-        AltKind::VsockDgram | AltKind::Sctp | AltKind::Dccp => {
-            ep.rx_msgs.push_back((src_addr, src_port, data.to_vec()))
+    let peer = me.peer.ok_or(ENOTCONN)?;
+    let Some(dest) = g.get(&peer) else {
+        // `vsock_connectible_sendmsg`, `mptcp_sendmsg`: the peer takes no more.
+        return Err(if kind.is_stream() {
+            EPIPE
+        } else {
+            ECONNREFUSED
+        });
+    };
+    let Some(message) = message else {
+        if dest.shutdown_rd {
+            return Err(EPIPE); // peer shut its receive half
         }
-    }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let capacity = me.stream_capacity(dest);
+        let room = capacity.saturating_sub(dest.rx_stream.len());
+        let whole = kind == AltKind::VsockSeqpacket;
+        if whole && data.len() > capacity {
+            return Err(EMSGSIZE); // `virtio_transport_seqpacket_enqueue`
+        }
+        if room == 0 {
+            return Err(EAGAIN);
+        }
+        // A message is not divided, so the last one may go over the limit.
+        let n = if whole {
+            data.len()
+        } else {
+            data.len().min(room)
+        };
+        if let Some(ep) = g.get_mut(&peer) {
+            ep.rx_stream.try_reserve(n).map_err(|_| ENOMEM)?;
+            if whole {
+                ep.rx_lens.push_back(n as u32);
+            }
+            ep.rx_stream.extend(&data[..n]);
+        }
+        return Ok(n);
+    };
+    queue_message(&mut g, id, peer, message)?;
     Ok(data.len())
 }
 
-/// Send a datagram to an explicit (addr, port) peer.
-pub fn alt_sendto(id: u32, addr: u32, port: u32, data: &[u8]) -> Result<usize, i32> {
+/// Send a datagram to the (addr, port) peer of `net_ns_id`, a local
+/// address there.
+pub fn alt_sendto(
+    id: u32,
+    net_ns_id: u64,
+    addr: u32,
+    port: u32,
+    data: &[u8],
+) -> Result<usize, i32> {
+    let (kind, sndbuf) = kind_and_sndbuf(id).ok_or(EINVAL)?;
+    let message = message_to_queue(kind, data, sndbuf)?;
     let mut g = ENDPOINTS.lock();
-    let kind = g.iter().find(|e| e.id == id).ok_or(EINVAL)?.kind;
-    let want_addr = if matches!(kind, AltKind::VsockDgram) && (addr == 2 || addr == 0xffff_ffff) {
+    let want_addr = if kind == AltKind::VsockDgram && (addr == 2 || addr == 0xffff_ffff) {
         1
     } else {
         addr
     };
     let peer = g
-        .iter()
-        .find(|e| {
-            e.id != id
-                && e.bound
-                && e.kind == kind
-                && e.port == port
-                && (e.addr == want_addr || e.addr == 0 || want_addr == 0)
-        })
+        .values()
+        .find(|e| e.id != id && e.is_bound_to(kind, net_ns_id, want_addr, port))
         .map(|e| e.id)
         .ok_or(ECONNREFUSED)?;
-    // Autobind the sender (`vsock_dgram_sendmsg` / `udp_sendmsg`
-    // assign an ephemeral port) so the receiver can reply.
-    let (src_addr, src_port) = {
-        let me = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
-        if me.port == 0 {
-            me.port = 49152 + (id % 16384);
-            me.bound = true;
-            if me.addr == 0 {
-                me.addr = if kind == AltKind::VsockDgram {
-                    1 // VMADDR_CID_LOCAL
-                } else {
-                    0x7f00_0001
-                };
-            }
-        }
-        (me.addr, me.port)
-    };
-    let ep = g.iter_mut().find(|e| e.id == peer).ok_or(ECONNREFUSED)?;
-    ep.rx_msgs.push_back((src_addr, src_port, data.to_vec()));
+    // So that the receiver can reply (`vsock_dgram_sendmsg`, `inet_autobind`).
+    autobind(&mut g, id, net_ns_id)?;
+    queue_message(&mut g, id, peer, message)?;
     Ok(data.len())
+}
+
+/// What one receive got.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Received {
+    pub copied: usize,
+    /// The length of the message, more than `copied` when it was cut.
+    pub full_len: usize,
+    /// (addr, port) of the sender of a message.
+    pub source: (u32, u32),
+    /// The endpoints whose sends have room again.
+    pub senders: Vec<u32>,
 }
 
 /// Receive stream bytes / one message, reporting the full message
 /// length (for `MSG_TRUNC`) and the source (addr, port) a datagram
 /// arrived from. `peek` leaves the data queued (`MSG_PEEK`).
 /// EAGAIN when empty, 0 on peer shutdown with nothing queued.
-pub fn alt_recv_from(id: u32, buf: &mut [u8], peek: bool) -> Result<(usize, usize, u32, u32), i32> {
+pub fn alt_recv_from(id: u32, buf: &mut [u8], peek: bool) -> Result<Received, i32> {
     let mut g = ENDPOINTS.lock();
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
     match ep.kind {
-        AltKind::VsockStream | AltKind::Mptcp => {
+        AltKind::VsockStream | AltKind::VsockSeqpacket | AltKind::Mptcp => {
             if ep.rx_stream.is_empty() {
                 return if ep.shutdown_rd || ep.peer.is_none() {
-                    Ok((0, 0, 0, 0))
+                    Ok(Received::default())
                 } else {
                     Err(EAGAIN)
                 };
             }
-            let n = buf.len().min(ep.rx_stream.len());
-            if peek {
-                for (slot, byte) in buf.iter_mut().take(n).zip(ep.rx_stream.iter()) {
-                    *slot = *byte;
-                }
-            } else {
-                for slot in buf.iter_mut().take(n) {
-                    *slot = ep.rx_stream.pop_front().unwrap();
-                }
+            // A receive ends with the message, whose rest is dropped.
+            let message = ep.rx_lens.front().map(|len| *len as usize);
+            let n = buf.len().min(message.unwrap_or(ep.rx_stream.len()));
+            let (front, back) = ep.rx_stream.as_slices();
+            let in_front = n.min(front.len());
+            buf[..in_front].copy_from_slice(&front[..in_front]);
+            buf[in_front..n].copy_from_slice(&back[..n - in_front]);
+            if !peek {
+                ep.rx_stream.drain(..message.unwrap_or(n));
+                ep.rx_lens.pop_front();
             }
-            Ok((n, n, 0, 0))
+            Ok(Received {
+                copied: n,
+                full_len: message.unwrap_or(n),
+                senders: ep.peer.filter(|_| !peek).into_iter().collect(),
+                ..Received::default()
+            })
         }
         _ => {
-            let Some((src_addr, src_port, msg)) = ep.rx_msgs.front().cloned() else {
+            let Some((&msg, message)) = ep.rx_msgs.first_key_value() else {
                 return if ep.shutdown_rd {
-                    Ok((0, 0, 0, 0))
+                    Ok(Received::default())
                 } else {
                     Err(EAGAIN)
                 };
             };
+            let (full_len, truesize) = (message.data.len(), message.truesize());
+            let charged_to = message.charged_to;
+            let n = buf.len().min(full_len);
+            buf[..n].copy_from_slice(&message.data[..n]);
+            let mut received = Received {
+                copied: n,
+                full_len,
+                source: message.source,
+                senders: Vec::new(),
+            };
             if !peek {
-                ep.rx_msgs.pop_front();
+                ep.rx_msgs.remove(&msg);
+                if let Some(sender) = charged_to {
+                    received.senders = uncharge(&mut g, id, &[(sender, msg, truesize)]);
+                } else {
+                    ep.rmem = ep.rmem.saturating_sub(truesize);
+                }
+                received.senders.extend(fill_receive_buffer(&mut g, id));
             }
-            let n = buf.len().min(msg.len());
-            buf[..n].copy_from_slice(&msg[..n]);
-            Ok((n, msg.len(), src_addr, src_port))
+            Ok(received)
         }
     }
 }
@@ -389,13 +796,13 @@ pub fn alt_recv_from(id: u32, buf: &mut [u8], peek: bool) -> Result<(usize, usiz
 /// Receive stream bytes / one message; EAGAIN when empty, 0 on
 /// peer shutdown with nothing queued.
 pub fn alt_recv(id: u32, buf: &mut [u8]) -> Result<usize, i32> {
-    alt_recv_from(id, buf, false).map(|(n, _, _, _)| n)
+    alt_recv_from(id, buf, false).map(|received| received.copied)
 }
 
 /// Dissolve a datagram association (`connect(AF_UNSPEC)`).
 pub fn alt_disconnect(id: u32) -> Result<(), i32> {
     let mut g = ENDPOINTS.lock();
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
     ep.peer = None;
     Ok(())
 }
@@ -403,70 +810,83 @@ pub fn alt_disconnect(id: u32) -> Result<(), i32> {
 /// Shutdown read/write halves; peer sees EOF after draining.
 pub fn alt_shutdown(id: u32, how: u32) -> Result<(), i32> {
     let mut g = ENDPOINTS.lock();
-    let peer = g.iter().find(|e| e.id == id).and_then(|e| e.peer);
-    if let Some(ep) = g.iter_mut().find(|e| e.id == id) {
-        if how == 0 || how == 2 {
-            ep.shutdown_rd = true;
-        }
-        if how == 1 || how == 2 {
-            ep.shutdown_wr = true;
-        }
-    } else {
-        return Err(EINVAL);
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
+    if how == 0 || how == 2 {
+        ep.shutdown_rd = true;
     }
-    if (how == 1 || how == 2) && peer.is_some() {
-        if let Some(ep) = g.iter_mut().find(|e| e.id == peer.unwrap()) {
-            ep.shutdown_rd = true;
+    if how == 1 || how == 2 {
+        ep.shutdown_wr = true;
+    }
+    // A datagram socket has others that send to it.
+    if (how == 1 || how == 2) && ep.kind != AltKind::VsockDgram {
+        if let Some(peer) = ep.peer {
+            if let Some(ep) = g.get_mut(&peer) {
+                ep.shutdown_rd = true;
+            }
         }
     }
     Ok(())
 }
 
-/// Close and remove an endpoint; peer is disconnected.
-pub fn alt_close(id: u32) {
+/// Close and remove an endpoint; peer is disconnected. Returns the
+/// endpoints for which that is an event: the peer, and whoever sent to
+/// this endpoint or to a connection that it never accepted.
+pub fn alt_close(id: u32) -> Vec<u32> {
     let mut g = ENDPOINTS.lock();
-    let (peer, pending) = g
-        .iter()
-        .find(|e| e.id == id)
-        .map_or((None, Vec::new()), |e| {
-            (e.peer, e.pending.iter().copied().collect::<Vec<_>>())
-        });
-    // Unaccepted connections die with their listener; their clients
-    // see the same receive shutdown a closed peer gives.
-    let mut orphaned = Vec::new();
-    for accepted in &pending {
-        if let Some(p) = g.iter().find(|e| e.id == *accepted).and_then(|e| e.peer) {
-            orphaned.push(p);
+    let Some(mut closed) = g.remove(&id) else {
+        return Vec::new();
+    };
+    // Connections that were not accepted go with their listener.
+    let pending = core::mem::take(&mut closed.pending);
+    let mut gone = BTreeMap::from([(id, closed)]);
+    for accepted in pending {
+        if let Some(ep) = g.remove(&accepted) {
+            gone.insert(accepted, ep);
         }
     }
-    g.retain(|e| e.id != id && !pending.contains(&e.id));
-    for p in orphaned {
-        if let Some(ep) = g.iter_mut().find(|e| e.id == p) {
-            ep.shutdown_rd = true;
+    let mut told = BTreeSet::new();
+    for (id, ep) in &gone {
+        // Messages that nobody will receive leave the send buffers they are in.
+        let unread: Vec<_> = ep
+            .rx_msgs
+            .iter()
+            .filter_map(|(msg, m)| Some((m.charged_to?, *msg, m.truesize())))
+            .collect();
+        told.extend(uncharge(&mut g, *id, &unread));
+        // Those that others will receive leave this one. The peer of a
+        // connection gets all of them.
+        for (dest, msg) in &ep.in_flight {
+            if let Some(dest) = g.get_mut(dest).filter(|dest| dest.peer != Some(*id)) {
+                dest.adopt(*msg);
+            }
         }
     }
-    if let Some(peer) = peer {
-        if let Some(ep) = g.iter_mut().find(|e| e.id == peer) {
-            ep.shutdown_rd = true;
+    for ep in g.values_mut() {
+        if ep.peer.is_some_and(|peer| gone.contains_key(&peer)) {
+            // The peer sees the end of what it receives.
+            ep.shutdown_rd |= ep.kind != AltKind::VsockDgram;
+            told.insert(ep.id);
         }
     }
+    // What `gone` holds is freed without the lock.
+    drop(g);
+    told.into_iter().collect()
 }
 
 /// Readable for poll.
 pub fn alt_readable(id: u32) -> bool {
-    ENDPOINTS.lock().iter().any(|e| {
-        e.id == id
-            && (!e.rx_stream.is_empty()
-                || !e.rx_msgs.is_empty()
-                || !e.pending.is_empty()
-                || (e.shutdown_rd && e.peer.is_some()))
+    ENDPOINTS.lock().get(&id).is_some_and(|e| {
+        !e.rx_stream.is_empty()
+            || !e.rx_msgs.is_empty()
+            || !e.pending.is_empty()
+            || (e.shutdown_rd && e.peer.is_some())
     })
 }
 
 /// MPTCP: add a subflow (MP_JOIN) to a connection.
 pub fn mptcp_add_subflow(id: u32) -> Result<u32, i32> {
     let mut g = ENDPOINTS.lock();
-    let ep = g.iter_mut().find(|e| e.id == id).ok_or(EINVAL)?;
+    let ep = g.get_mut(&id).ok_or(EINVAL)?;
     if ep.kind != AltKind::Mptcp {
         return Err(EINVAL);
     }
@@ -474,19 +894,45 @@ pub fn mptcp_add_subflow(id: u32) -> Result<u32, i32> {
     Ok(ep.subflows)
 }
 
+fn kind_and_sndbuf(id: u32) -> Option<(AltKind, usize)> {
+    let g = ENDPOINTS.lock();
+    let ep = g.get(&id)?;
+    Some((ep.kind, ep.sndbuf))
+}
+
+/// `SO_SNDBUF` and `SO_RCVBUF` of the endpoint's socket. Returns the senders
+/// that have room again.
+pub fn alt_set_buffers(id: u32, sndbuf: usize, rcvbuf: usize) -> Vec<u32> {
+    let mut g = ENDPOINTS.lock();
+    if let Some(ep) = g.get_mut(&id) {
+        ep.sndbuf = sndbuf;
+        ep.rcvbuf = rcvbuf;
+    }
+    fill_receive_buffer(&mut g, id)
+}
+
+/// The `SO_VM_SOCKETS_*` options of an AF_VSOCK endpoint.
+pub fn vsock_options(id: u32) -> Option<VsockOptions> {
+    let g = ENDPOINTS.lock();
+    g.get(&id).map(|e| e.vsock)
+}
+
+/// Change the `SO_VM_SOCKETS_*` options of an AF_VSOCK endpoint.
+pub fn set_vsock_options(id: u32, change: impl FnOnce(&mut VsockOptions)) {
+    if let Some(ep) = ENDPOINTS.lock().get_mut(&id) {
+        change(&mut ep.vsock);
+    }
+}
+
 /// SCTP verification tag / DCCP service code of an endpoint
 /// (reported through association status queries).
 pub fn alt_tag(id: u32) -> Option<u32> {
-    ENDPOINTS.lock().iter().find(|e| e.id == id).map(|e| e.tag)
+    ENDPOINTS.lock().get(&id).map(|e| e.tag)
 }
 
 /// Local (addr, port) of an endpoint.
 pub fn alt_local(id: u32) -> Option<(u32, u32)> {
-    ENDPOINTS
-        .lock()
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| (e.addr, e.port))
+    ENDPOINTS.lock().get(&id).map(|e| (e.addr, e.port))
 }
 
 /// A snapshot of one endpoint for the socket layer's getname/poll
@@ -506,15 +952,16 @@ pub struct AltInfo {
     pub shutdown_wr: bool,
     /// Queued stream bytes / messages.
     pub queued: usize,
+    /// Whether a send does not wait for room.
+    pub has_room: bool,
 }
 
 /// Snapshot endpoint `id`, or `None` once it has been closed.
 pub fn alt_info(id: u32) -> Option<AltInfo> {
     let g = ENDPOINTS.lock();
-    let ep = g.iter().find(|e| e.id == id)?;
+    let ep = g.get(&id)?;
     let peer = ep.peer.and_then(|pid| {
-        g.iter()
-            .find(|e| e.id == pid)
+        g.get(&pid)
             .map(|p| (p.addr, p.port))
             // The peer endpoint is gone (closed): its name is no
             // longer known, but the association still reports EOF.
@@ -531,39 +978,29 @@ pub fn alt_info(id: u32) -> Option<AltInfo> {
         shutdown_rd: ep.shutdown_rd,
         shutdown_wr: ep.shutdown_wr,
         queued: ep.rx_stream.len() + ep.rx_msgs.len(),
+        has_room: has_room(&g, ep),
     })
 }
 
 /// The connected peer endpoint id of `id`, when associated.
 pub fn alt_peer_id(id: u32) -> Option<u32> {
-    ENDPOINTS
-        .lock()
-        .iter()
-        .find(|e| e.id == id)
-        .and_then(|e| e.peer)
+    ENDPOINTS.lock().get(&id).and_then(|e| e.peer)
 }
 
-/// The bound endpoint of `kind` owning (addr, port) — the listener
+/// The bound endpoint of `kind` owning (addr, port) of `net_ns_id` — the listener
 /// a connect just queued on, or the datagram peer a sendto just
 /// delivered to — so the socket layer can wake it. Vsock host/local
 /// CID spellings resolve as they do in connect/sendto.
-pub fn alt_lookup(kind: AltKind, addr: u32, port: u32) -> Option<u32> {
-    let want_addr = if matches!(kind, AltKind::VsockStream | AltKind::VsockDgram)
-        && (addr == 2 || addr == 0xffff_ffff)
-    {
+pub fn alt_lookup(kind: AltKind, net_ns_id: u64, addr: u32, port: u32) -> Option<u32> {
+    let want_addr = if kind.is_vsock() && (addr == 2 || addr == 0xffff_ffff) {
         1
     } else {
         addr
     };
     ENDPOINTS
         .lock()
-        .iter()
-        .find(|e| {
-            e.kind == kind
-                && e.bound
-                && e.port == port
-                && (e.addr == want_addr || e.addr == 0 || want_addr == 0)
-        })
+        .values()
+        .find(|e| e.is_bound_to(kind, net_ns_id, want_addr, port))
         .map(|e| e.id)
 }
 
@@ -575,11 +1012,11 @@ mod kernel_smoke {
     fn smoke_alt_proto() -> TestResult {
         // Vsock stream loopback.
         let listener = alt_create(AltKind::VsockStream);
-        if alt_bind(listener, 1, 5201).is_err() || alt_listen(listener, 4).is_err() {
+        if alt_bind(listener, 0, 1, 5201).is_err() || alt_listen(listener, 4).is_err() {
             return TestResult::Fail("vsock bind/listen");
         }
         let client = alt_create(AltKind::VsockStream);
-        if alt_connect(client, 2, 5201).is_err() {
+        if alt_connect(client, 0, 2, 5201).is_err() {
             return TestResult::Fail("vsock connect to host CID");
         }
         let Ok(server) = alt_accept(listener) else {
@@ -594,10 +1031,10 @@ mod kernel_smoke {
         }
         // SCTP message boundaries.
         let sctp_l = alt_create(AltKind::Sctp);
-        let _ = alt_bind(sctp_l, 0x7f00_0001, 5000);
+        let _ = alt_bind(sctp_l, 0, 0x7f00_0001, 5000);
         let _ = alt_listen(sctp_l, 4);
         let sctp_c = alt_create(AltKind::Sctp);
-        if alt_connect(sctp_c, 0x7f00_0001, 5000).is_err() {
+        if alt_connect(sctp_c, 0, 0x7f00_0001, 5000).is_err() {
             return TestResult::Fail("sctp connect");
         }
         let Ok(sctp_s) = alt_accept(sctp_l) else {
@@ -616,21 +1053,22 @@ mod kernel_smoke {
         // bind is EINVAL; connect(AF_UNSPEC) dissolves the peer.
         let dg_a = alt_create(AltKind::VsockDgram);
         let dg_b = alt_create(AltKind::VsockDgram);
-        if alt_bind(dg_b, 1, 5202).is_err() || alt_bind(dg_b, 1, 5203) != Err(EINVAL) {
+        if alt_bind(dg_b, 0, 1, 5202).is_err() || alt_bind(dg_b, 0, 1, 5203) != Err(EINVAL) {
             return TestResult::Fail("vsock dgram bind / double bind");
         }
-        if alt_sendto(dg_a, 2, 5202, b"dg!").is_err() {
+        if alt_sendto(dg_a, 0, 2, 5202, b"dg!").is_err() {
             return TestResult::Fail("vsock dgram sendto host CID");
         }
-        let (n, full, src_cid, src_port) = match alt_recv_from(dg_b, &mut buf, true) {
-            Ok(v) => v,
-            Err(_) => return TestResult::Fail("vsock dgram peek"),
+        let Ok(peeked) = alt_recv_from(dg_b, &mut buf, true) else {
+            return TestResult::Fail("vsock dgram peek");
         };
-        if (n, full) != (3, 3) || src_port == 0 || alt_recv(dg_b, &mut buf) != Ok(3) {
+        if (peeked.copied, peeked.full_len) != (3, 3)
+            || peeked.source.1 == 0
+            || alt_recv(dg_b, &mut buf) != Ok(3)
+        {
             return TestResult::Fail("vsock dgram peek/source");
         }
-        let _ = src_cid;
-        if alt_connect(dg_a, 1, 5202).is_err()
+        if alt_connect(dg_a, 0, 1, 5202).is_err()
             || alt_info(dg_a).and_then(|i| i.peer).is_none()
             || alt_disconnect(dg_a).is_err()
             || alt_info(dg_a).and_then(|i| i.peer).is_some()
@@ -642,4 +1080,92 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("net/alt-proto", smoke_alt_proto);
+
+    /// The messages of senders that closed fill the receive buffer and no more;
+    /// a connection keeps what its peer sent before it closed.
+    fn smoke_alt_messages_of_closed_senders() -> TestResult {
+        const PORT: u32 = 5211;
+        let message = [0x5au8; 1000];
+        let mut buf = [0u8; 1000];
+        let receiver = alt_create(AltKind::Sctp);
+        if alt_bind(receiver, 0, 0x7f00_0001, PORT).is_err() || alt_listen(receiver, 4).is_err() {
+            return TestResult::Fail("sctp bind/listen");
+        }
+        /// Send until one fails: how many went, and the errno.
+        fn fill(mut send: impl FnMut() -> Result<usize, i32>) -> (usize, i32) {
+            for sent in 0..10_000 {
+                if let Err(errno) = send() {
+                    return (sent, errno);
+                }
+            }
+            (10_000, 0)
+        }
+        for _ in 0..20 {
+            let sender = alt_create(AltKind::Sctp);
+            let (sent, errno) = fill(|| alt_sendto(sender, 0, 0x7f00_0001, PORT, &message));
+            alt_close(sender);
+            if sent == 0 || errno != EAGAIN {
+                return TestResult::Fail("a sender did not fill its buffer");
+            }
+        }
+        let mut waiting = 0;
+        while alt_recv(receiver, &mut buf) == Ok(1000) {
+            waiting += 1000 + SKB_OVERHEAD;
+        }
+        if waiting == 0 || waiting >= DEFAULT_BUFFER + 1000 + SKB_OVERHEAD {
+            return TestResult::Fail("closed senders are not limited by the receive buffer");
+        }
+
+        let client = alt_create(AltKind::Sctp);
+        if alt_connect(client, 0, 0x7f00_0001, PORT).is_err() {
+            return TestResult::Fail("sctp connect");
+        }
+        let Ok(server) = alt_accept(receiver) else {
+            return TestResult::Fail("sctp accept");
+        };
+        let (sent, _) = fill(|| alt_send(client, &message));
+        alt_close(client);
+        let mut received = 0;
+        while alt_recv(server, &mut buf) == Ok(1000) {
+            received += 1;
+        }
+        alt_close(server);
+        alt_close(receiver);
+        if received != sent {
+            return TestResult::Fail("a connection lost what its peer sent before it closed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/alt-proto", smoke_alt_messages_of_closed_senders);
+
+    /// A port that the program does not choose is one that nobody has, and a
+    /// listener takes one connection more than its backlog.
+    fn smoke_alt_automatic_port_and_backlog() -> TestResult {
+        let holder = alt_create(AltKind::VsockStream);
+        let other = alt_create(AltKind::VsockSeqpacket);
+        let first_choice = FIRST_AUTO_PORT + other % AUTO_PORTS;
+        if alt_bind(holder, 0, 1, first_choice).is_err() {
+            return TestResult::Fail("vsock bind");
+        }
+        let chosen = alt_bind(other, 0, 1, 0);
+        if chosen.is_err() || chosen == Ok(first_choice) {
+            return TestResult::Fail("an automatic port that another socket has");
+        }
+        let _ = alt_listen(holder, 0);
+        let clients = [(); 2].map(|()| alt_create(AltKind::VsockStream));
+        let first = alt_connect(clients[0], 0, 1, first_choice);
+        let second = alt_connect(clients[1], 0, 1, first_choice);
+        let kind = alt_connect(other, 0, 1, first_choice);
+        for id in [holder, other, clients[0], clients[1]] {
+            alt_close(id);
+        }
+        if first != Ok(()) || second != Err(ECONNRESET) {
+            return TestResult::Fail("a backlog of 0 does not take one connection");
+        }
+        if kind != Err(ECONNRESET) {
+            return TestResult::Fail("SOCK_SEQPACKET connected to a stream listener");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/alt-proto", smoke_alt_automatic_port_and_backlog);
 }
