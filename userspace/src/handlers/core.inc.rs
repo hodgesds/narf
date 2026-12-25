@@ -13071,6 +13071,19 @@ pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
     map.insert(child_id, inherited);
 }
 
+/// [`fork_address_space_mbind_ranges`] for a real fork: nor has the child a
+/// policy where the parent has a mapping under `MADV_DONTFORK`.
+pub(crate) fn fork_mbind_ranges(parent: &AddressSpace, child_id: u64) {
+    fork_address_space_mbind_ranges(parent.identity(), child_id);
+    if parent.identity() == child_id || !custom_mempolicy_possible() {
+        return;
+    }
+    let dont_fork = RegionPerms::DONT_FORK;
+    for (start, end) in crate::mapped_file::mappings_with(parent, dont_fork) {
+        drop_mbind_range(child_id, start, end - start);
+    }
+}
+
 /// Copy the parent's interleave cursor to a new child.
 ///
 /// `il_prev` is a plain `task_struct` field (`include/linux/sched.h:1355`)
@@ -16704,7 +16717,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // A child with its OWN mm carries copies of the parent's mbind range
         // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
         // the address space, and therefore the ranges, already.
-        fork_address_space_mbind_ranges(parent_as.identity(), child_as.identity());
+        fork_mbind_ranges(&parent_as, child_as.identity());
     }
 
     // CLONE_PIDFD: mint the shared exit-state BEFORE the child is spawned.
@@ -25621,7 +25634,10 @@ fn shm_fork_process(
         return;
     }
 
-    let absent = crate::mapped_file::dont_fork_ranges(child_key);
+    // A mapping the child did not get is not attached there.
+    let withheld: alloc::vec::Vec<_> =
+        crate::mapped_file::mappings_with(parent_as, RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM)
+            .collect();
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -25632,13 +25648,14 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .filter_map(|mut entry| {
-                        for &(start, len) in &absent {
-                            shm_clip_attachment_prepared(&mut entry, start, start + len);
-                        }
-                        (!entry.fragments.is_empty()).then_some((*base, entry))
-                    })
+                    .map(|entry| (*base, entry))
                     .collect::<alloc::vec::Vec<_>>()
+            })
+            .filter_map(|(base, mut entry)| {
+                for &(lo, hi) in &withheld {
+                    shm_punch_fragments(&mut entry.fragments, lo, hi);
+                }
+                (!entry.fragments.is_empty()).then_some((base, entry))
             })
             .collect();
         for (base, entry) in &inherited {
@@ -26372,6 +26389,25 @@ impl Drop for PreparedShmMremapAlias {
     }
 }
 
+/// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
+fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi: u64) {
+    let mut kept = alloc::vec::Vec::new();
+    for &(base, len) in fragments.iter() {
+        let end = base.saturating_add(len);
+        if end <= lo || base >= hi {
+            kept.push((base, len));
+            continue;
+        }
+        if base < lo {
+            kept.push((base, lo - base));
+        }
+        if end > hi {
+            kept.push((hi, end - hi));
+        }
+    }
+    *fragments = kept;
+}
+
 /// Account for mappings displaced by `SHM_REMAP`. Fully covered logical
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.
@@ -26390,21 +26426,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
                     surviving.push(attachment);
                     continue;
                 }
-                let mut kept = alloc::vec::Vec::new();
-                for &(base, len) in &attachment.fragments {
-                    let end = base.saturating_add(len);
-                    if end <= lo || base >= hi {
-                        kept.push((base, len));
-                        continue;
-                    }
-                    if base < lo {
-                        kept.push((base, lo - base));
-                    }
-                    if end > hi {
-                        kept.push((hi, end - hi));
-                    }
-                }
-                attachment.fragments = kept;
+                shm_punch_fragments(&mut attachment.fragments, lo, hi);
                 if attachment.fragments.is_empty() {
                     detached_ids.push((attachment.ipc_ns, attachment.shmid));
                 } else {
