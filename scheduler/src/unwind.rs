@@ -47,6 +47,25 @@ fn is_kernel_text(address: u64) -> bool {
         || address.wrapping_sub(bpf_text::bpf_text_base()) < bpf_text::BPF_TEXT_USABLE
 }
 
+/// Copy the kernel's code from `address` on into `buffer`, up to the end of the
+/// image's text, and return how much of it there is: 0 for an address that is
+/// not in there, whatever it is. Modules and compiled BPF programs count as not
+/// there, since they can be unmapped meanwhile. NMI-safe.
+pub fn read_kernel_text(address: u64, buffer: &mut [u8]) -> usize {
+    let (start, end) = crate::stackful::kernel_text_range();
+    if !(start..end).contains(&address) {
+        return 0;
+    }
+    let len = buffer.len().min((end - address) as usize);
+    // SAFETY: the image's text is mapped readable for as long as the kernel
+    // runs, and these bytes lie in it. Code patching may change them meanwhile;
+    // they are only copied.
+    unsafe {
+        core::ptr::copy_nonoverlapping(address as *const u8, buffer.as_mut_ptr(), len);
+    }
+    len
+}
+
 /// The parts of the stacks that the walk may still read.
 struct Stacks {
     /// `[low, high)`, `high` 0 for none.

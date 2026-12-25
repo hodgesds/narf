@@ -338,6 +338,11 @@ assumption (concurrent-poll, sigreturn, TSS-race, RCU were all disproven
 this way). The SMP repro is the oracle: deterministic regressions fail
 the *same* test every run; flaky/heisenbug fails *vary* run-to-run.
 
+## Following Linux
+
+Only diverge from Linux if it improves performance and maintains security.
+Both must hold; otherwise do what Linux does.
+
 ## Navigation & Tooling (For Agents)
 
 - **Use `semcode-mcp`** (`find_type`, `find_function`, `find_callers`) for precise, AST-aware lookups of Rust structs, enums, and call chains. It perfectly boundaries docstrings and definitions. *(Note: Requires `semcode` from `git@github.com:hodgesds/semcode.git` on branch `feature/rust-analyzer-integration` as it is not merged upstream yet).*
