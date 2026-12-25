@@ -899,7 +899,10 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         body,
     )
     .with_net_ns(net_ns_id);
-    if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
+    ctx.csum_unnecessary = csum.l4;
+    // A fragment may stay in PRE_ROUTING, to come out as a whole datagram with
+    // the last one.
+    if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
         return;
     }
     // ── Input routing decision ──
@@ -930,7 +933,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
-                crate::ip_forward::try_forward_from(net_ns_id, iface_in, decided, csum.rx_queue);
+                crate::ip_forward::try_forward_from(
+                    net_ns_id,
+                    iface_in,
+                    decided,
+                    csum.rx_queue,
+                    ctx.frag_max_size,
+                );
                 return;
             }
         }
@@ -940,8 +949,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     //
     // `ip_local_deliver` calls `ip_defrag(..., IP_DEFRAG_LOCAL_DELIVER)` when
     // `ip_is_fragment()`, after the routing decision (so forwarded fragments
-    // above are never reassembled) and before NF LOCAL_IN, which sees the
-    // whole datagram. A non-fragment pays one branch on the frag_off word.
+    // above are not reassembled) and before NF LOCAL_IN, which sees the
+    // whole datagram. Where connections are tracked, PRE_ROUTING did it. A
+    // non-fragment pays one branch on the frag_off word.
     if crate::ip_fragment::is_fragment(ctx.packet()) {
         let Some(crate::ip_fragment::Reassembled {
             packet: mut whole,
@@ -974,7 +984,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum.l4);
+    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
