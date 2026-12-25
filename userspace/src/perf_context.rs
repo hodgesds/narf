@@ -193,6 +193,12 @@ pub(super) fn add_to_cpu(cpu: usize, event: &Arc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CPU, event);
 }
 
+/// `list_del_event` for the event `id` of the CPU `cpu`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn take_from_cpu(cpu: usize, id: u64) {
+    take(&CPUS[cpu], OF_CPU, id);
+}
+
 /// `list_add_event` for an event of a cgroup on the CPU `cpu`.
 pub(super) fn add_to_cgroups(cpu: usize, event: &Arc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CGROUPS, event);
@@ -214,7 +220,7 @@ pub(super) fn forget(event: &PerfEventFile) {
     if event.entries.0.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(list) = usize::try_from(event.target_cpu)
+    if let Some(list) = usize::try_from(event.target_cpu())
         .ok()
         .and_then(|cpu| CPUS.get(cpu))
     {
