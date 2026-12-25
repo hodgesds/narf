@@ -262,16 +262,13 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
         }
     };
-    let _append_guard = if endpoint.append() {
-        match poll_blocking(endpoint.description.append_lock().lock()) {
-            Some(guard) => Some(guard),
-            None => {
-                ctx.set_return(errno_ret(EIO));
-                return;
-            }
+    let append = appends(&endpoint, 0);
+    let _append_guard = match lock_append(&endpoint, append) {
+        Ok(guard) => guard,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
-    } else {
-        None
     };
     // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
     // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
@@ -292,8 +289,9 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // before still writes is up to the filesystem (`ext4_write_checks`).
     // `vfs_write` -> `file_remove_privs`: a write strips the set-user-ID
     // bit (and set-group-ID, when it is a privilege rather than the
-    // mandatory-locking marker). Without this, anyone who can write a
-    // set-user-ID-root binary keeps it set-user-ID-root.
+    // mandatory-locking marker) and the file's capabilities. Without this,
+    // anyone who can write a set-user-ID-root binary keeps it
+    // set-user-ID-root.
     // The starting position is needed BEFORE `file_remove_privs`: Linux
     // reaches `generic_write_checks` (and its RLIMIT_FSIZE test) from inside
     // `generic_file_write_iter`, ahead of the `file_modified` that strips
@@ -304,7 +302,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // For an O_APPEND write the position is `i_size`, read under the append
     // lock taken above, so the limit is tested against the offset the write
     // will actually use.
-    let mut offset = if endpoint.append() {
+    let mut offset = if append {
         endpoint.ops.stat().size
     } else {
         endpoint.description.offset()
@@ -323,7 +321,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     };
 
-    file_remove_privs(endpoint.ops.as_ref(), task);
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
 
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
@@ -402,7 +403,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 });
                 return;
             }
-            if endpoint.append() {
+            if append {
                 offset = endpoint.ops.stat().size;
             }
             // `generic_perform_write`: a fatal signal ends the wait; the
@@ -413,13 +414,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             )
             .with_sb_flags(endpoint.description.sb_flags())
             .with_inode_flags(endpoint.ops.inode_flags());
-            match crate::killable_wait::write(
-                &endpoint.ops,
-                Some(endpoint.description.clone()),
-                offset,
-                &mut payload,
-                sync,
-            ) {
+            match write_step(&endpoint, task, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));

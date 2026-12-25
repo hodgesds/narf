@@ -69,6 +69,12 @@ unsafe fn copy_from_iovecs(
 /// iovecs before the first write; a small whole vector reaches a pipe as one
 /// FileOps call, preserving PIPE_BUF atomicity across iovec boundaries.
 pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
+    writev(ctx, 0);
+}
+
+/// [`sys_writev`] with the `RWF_*` flags of a pwritev2(2) that writes at the
+/// file's own position. The caller has looked at them.
+pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let task = current_task_id();
@@ -221,16 +227,13 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             }
         }
     };
-    let _append_guard = if endpoint.append() {
-        match poll_blocking(endpoint.description.append_lock().lock()) {
-            Some(guard) => Some(guard),
-            None => {
-                ctx.set_return(errno_ret(EIO));
-                return;
-            }
+    let append = appends(&endpoint, rwf);
+    let _append_guard = match lock_append(&endpoint, append) {
+        Ok(guard) => guard,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
-    } else {
-        None
     };
     // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
     // under O_APPEND (see sys_write).
@@ -245,7 +248,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
 
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
-    let mut offset = if endpoint.append() {
+    let mut offset = if append {
         endpoint.ops.stat().size
     } else {
         endpoint.description.offset()
@@ -266,6 +269,11 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `file_modified`, once the write may go ahead.
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
     let mut iov_index = 0usize;
     let mut iov_offset = 0usize;
     while total < count {
@@ -302,7 +310,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         if payload.is_empty() {
             break;
         }
-        if endpoint.append() {
+        if append {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
@@ -310,14 +318,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             endpoint.description.status_flags(),
         )
         .with_sb_flags(endpoint.description.sb_flags())
-        .with_inode_flags(endpoint.ops.inode_flags());
-        let outcome = match crate::killable_wait::write(
-            &endpoint.ops,
-            Some(endpoint.description.clone()),
-            offset,
-            &mut payload,
-            sync,
-        ) {
+        .with_inode_flags(endpoint.ops.inode_flags())
+        .with_rwf(rwf);
+        let outcome = match write_step(&endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));

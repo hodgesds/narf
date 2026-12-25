@@ -1737,6 +1737,32 @@ reused. Independent `O_APPEND` opens share an inode/FileOps append lock held
 across EOF selection and write, while their ordinary positions remain
 independent.
 
+A write through a descriptor opened with `O_APPEND` goes to the end of a regular
+file whatever position the call names (`generic_write_checks`): `pwrite64`,
+`pwritev*` and an `io_submit` write too; `sendfile`, `splice` and
+`copy_file_range` refuse such a descriptor. `RWF_APPEND` and `RWF_NOAPPEND` of
+`pwritev2` say the same, or the opposite, for one write; the latter is `EPERM` on
+an append-only file opened with `O_APPEND`. An append-only file is opened for
+writing with `O_APPEND` alone, keeps its length and cannot be mapped shared through
+a descriptor open for writing (`EACCES`). A descriptor from before the append-only
+or the immutable flag goes on writing, except where the filesystem refuses that for
+an immutable file, as ext4 does (`EPERM`).
+
+Before the contents of a regular file change, by any write, `fallocate`,
+`truncate`, `ftruncate` or `O_TRUNC`, it loses `security.capability`, whoever the
+caller is, and its set-user-ID and set-group-ID bits unless the caller has
+CAP_FSETID in the initial user namespace (`file_remove_privs`); if that fails, so
+does the call. A call that writes in several steps asks again before each. A
+`fallocate` mode that the filesystem does not have (`FileOps::fallocate_modes`)
+changes nothing. A changed owner takes the same from anything but a directory, and
+a chown that would take the bits away needs the file's owner or CAP_FOWNER, also
+if it names no new owner; one that names none, by anybody else, leaves the
+capabilities, which Linux takes. An open file remembers that it has no capabilities
+until its inode number, or one of the few that share a counter with it, is given
+one, also on a FUSE server that could give one by itself (Linux asks that at
+each write). As on Linux, a store to a shared mapping takes
+nothing away.
+
 In the calls below, the length a program passes does not size a staging buffer
 by itself. It is first cut to what the call can transfer: `PATH_MAX` for
 `readlink`, the 12-byte `struct ucred` for `getsockopt(SO_PEERCRED)` and 256 KiB

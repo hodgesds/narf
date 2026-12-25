@@ -1760,6 +1760,11 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
         })
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        // KEEP_SIZE
+        0x01
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;
