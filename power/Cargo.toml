@@ -43,6 +43,10 @@ argon2            = { version = "0.5", default-features = false, features = ["al
 
 [features]
 kernel-test = ["narf-power-core/kernel-test", "narf-ctap2/fixture-token", "narf-drivers-tpm/fixture-tpm", "wake-test"]
+# Guest half of `cargo narf smoke ctap-e2e` (#1007): fixture CTAP2
+# token + fixture-TPM acceptance in a booted guest. Fixture
+# features must never ship in a production kernel.
+ctap-e2e = ["narf-ctap2/fixture-token", "narf-drivers-tpm/fixture-tpm"]
 wake-test = ["narf-acpi/kernel-test", "narf-aml/kernel-test", "narf-bus/kernel-test"]
 
 [lints]

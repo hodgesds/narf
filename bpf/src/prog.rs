@@ -209,6 +209,8 @@ pub enum LoadError {
     NoRegistry,
     /// Empty program, or more than [`MAX_INSNS`] slots.
     BadSize(usize),
+    /// The memory cgroup of the task that loads is at its limit. `ENOMEM`.
+    NoMemory,
     /// The verifier rejected it.
     Rejected(VerifyError),
     /// The program needs more stack than the current provider offers.
@@ -425,6 +427,9 @@ pub struct BpfProg {
     /// concurrent syscalls. Object identity, not the fd used for the binding,
     /// makes repeated binds idempotent.
     bound_maps: IrqSafeSpinLock<Vec<Arc<crate::map::BpfMap>>>,
+    /// The program's memory, charged to the cgroup of the task that loaded it
+    /// until the program goes, whoever drops it.
+    _charge: crate::map::KernelCharge,
 }
 
 /// Owned copy of one typed-probe schema used during verification and dispatch.
@@ -783,6 +788,12 @@ impl BpfProg {
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
+        // `bpf_prog_alloc`: GFP_KERNEL_ACCOUNT, in whole pages.
+        let footprint = core::mem::size_of::<Self>() + core::mem::size_of_val(&req.insns[..]);
+        let charge = crate::map::KernelCharge::current(
+            (footprint as u64).next_multiple_of(narf_memory::frame::PAGE_SIZE),
+        )
+        .ok_or(LoadError::NoMemory)?;
         let registry = crate::kfunc::registry().ok_or(LoadError::NoRegistry)?;
         reject_unrunnable(&req.insns)?;
         let tag = calculate_tag(&req.insns);
@@ -1093,6 +1104,7 @@ impl BpfProg {
             map_indices: req.map_indices,
             _load_references: req.load_references,
             bound_maps: IrqSafeSpinLock::new(Vec::new()),
+            _charge: charge,
             runs: AtomicU64::new(0),
             stats_runs: AtomicU64::new(0),
             run_time_ns: AtomicU64::new(0),

@@ -12,10 +12,9 @@ use super::*;
 pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
     // Linux: execveat(dirfd, path, argv, envp, flags).
     let a = *ctx.args();
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const AT_EMPTY_PATH: u64 = 0x1000;
-    const AT_EXECVE_CHECK: u64 = 0x10000;
-    if a.arg4 & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_EXECVE_CHECK) != 0 {
+    let flags = u64::from(a.arg4 as u32); // `int flags`
+    if flags & !(AT_EXEC_NOFOLLOW | AT_EMPTY_PATH | AT_EXECVE_CHECK) != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -43,7 +42,7 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
     let task = current_task_id();
 
     if path_str.is_empty() {
-        if a.arg4 & AT_EMPTY_PATH == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
             ctx.set_return(errno_ret(ENOENT));
             return;
         }
@@ -56,27 +55,33 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
-        let is_open =
-            fd::with_table(task, |t| t.get(dirfd as u32).is_some()).unwrap_or(false);
-        if !is_open {
+        let open = fd::with_table(task, |t| Some(t.get(dirfd as u32)?.ops.clone())).flatten();
+        let Some(open) = open else {
             ctx.set_return(errno_ret(EBADF));
+            return;
+        };
+        // `may_open`: the descriptor is one of a symlink itself
+        // (`O_PATH | O_NOFOLLOW`), and `LOOKUP_EMPTY` ends there.
+        if open.stat().mode.file_type == narf_filesystem::FileType::Symlink {
+            ctx.set_return(errno_ret(ELOOP));
             return;
         }
         // The name of a file that no path leads to does not start with a slash.
         let path = fd_path_for_task(task, dirfd as u32).filter(|path| path.starts_with('/'));
         if let Some(p) = path {
             let start = WalkStart::at(&p, fd_inode(task, dirfd as u32));
-            do_execve_resolved(ctx, p, start, a.arg2, a.arg3, None);
+            do_execve_resolved(ctx, p, start, a.arg2, a.arg3, None, flags);
             return;
         }
         // No filesystem path for the fd. For an AT_EMPTY_PATH fexecve this is the
         // memfd case (systemd seals its sd-executor into a memfd and fexecve's it):
         // read the ELF straight out of the fd's FileOps and exec that.
-        match read_linked_image(task, task, OpenLink::Fd(dirfd as u32)) {
+        let check = flags & AT_EXECVE_CHECK != 0;
+        match read_linked_image(task, task, OpenLink::Fd(dirfd as u32), check) {
             Ok(Some(image)) => {
                 let label = alloc::format!("/proc/self/fd/{}", dirfd);
                 let start = WalkStart::default();
-                do_execve_resolved(ctx, label, start, a.arg2, a.arg3, Some(image));
+                do_execve_resolved(ctx, label, start, a.arg2, a.arg3, Some(image), flags);
             }
             Ok(None) => ctx.set_return(errno_ret(ENOENT)),
             Err(errno) => ctx.set_return(errno_ret(errno)),
@@ -91,5 +96,5 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    do_execve_resolved(ctx, resolved, start, a.arg2, a.arg3, None);
+    do_execve_resolved(ctx, resolved, start, a.arg2, a.arg3, None, flags);
 }

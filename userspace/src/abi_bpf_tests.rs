@@ -3998,6 +3998,68 @@ fn smoke_abi_bpf_obj_get_info_dump_neg() -> TestResult {
 }
 kernel_test_in!("bpf", smoke_abi_bpf_obj_get_info_dump_neg);
 
+/// The native image goes to a descriptor whose opener `/proc/kallsyms` shows
+/// addresses to (`bpf_dump_raw_ok`), whoever asks. For any other the pointer
+/// comes back zero, the length is still told and the buffer stays as it was.
+fn smoke_abi_bpf_obj_get_info_jited_needs_syslog() -> TestResult {
+    const CAP_SYSLOG: u32 = 34;
+    with_setup(|| {
+        let loaded = load_prog(BPF_PROG_TYPE_TRACING, &ret_imm(1)).ok_or("bpf() not Ok")?;
+        if loaded < 0 {
+            return Err("BPF_PROG_LOAD failed");
+        }
+        let jited = prog_behind_fd(loaded)
+            .ok_or("program fd did not hold BpfProg")?
+            .jited_bytes()
+            .to_vec();
+        if jited.is_empty() {
+            return Err("trivial program did not produce a JIT image");
+        }
+        let id = id_of(loaded)?;
+        let open_with = |caps: &[u32]| {
+            with_caps_only(1000, caps);
+            let fd = fd_by_id(BPF_PROG_GET_FD_BY_ID, id);
+            restore_bpf_privilege();
+            fd.filter(|fd| *fd >= 0)
+                .ok_or("a program was not opened by its id")
+        };
+        let without = open_with(&[CAP_BPF, CAP_SYS_ADMIN])?;
+        let with = open_with(&[CAP_BPF, CAP_SYS_ADMIN, CAP_SYSLOG])?;
+        for (fd, asks_with_syslog, shown) in [
+            (without, true, false),
+            (without, false, false),
+            (with, false, true),
+            (loaded, false, true),
+        ] {
+            let mut out = alloc::vec![0xA5u8; jited.len()];
+            let mut info = [0u8; INFO_BUF];
+            info[PI_JITED_PROG_LEN..PI_JITED_PROG_LEN + 4]
+                .copy_from_slice(&(out.len() as u32).to_le_bytes());
+            put_info_u64(&mut info, PI_JITED_PROG_INSNS, out.as_mut_ptr() as u64);
+            if !asks_with_syslog {
+                with_caps_only(1000, &[CAP_BPF]);
+            }
+            let r = obj_info(fd, &mut info, PROG_INFO_LEN as u32).0;
+            restore_bpf_privilege();
+            if r != Some(0) || info_u32(&info, PI_JITED_PROG_LEN) as usize != jited.len() {
+                return Err("the length of the native image was not told");
+            }
+            let pointer = info_u64(&info, PI_JITED_PROG_INSNS);
+            if shown && (out != jited || pointer != out.as_ptr() as u64) {
+                return Err("the native image was not given to an opener with CAP_SYSLOG");
+            }
+            if !shown && (pointer != 0 || out.iter().any(|byte| *byte != 0xA5)) {
+                return Err("the native image was given to an opener without CAP_SYSLOG");
+            }
+        }
+        for fd in [loaded, without, with] {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bpf", smoke_abi_bpf_obj_get_info_jited_needs_syslog);
+
 /// `nr_map_ids` / `map_ids` — the in/out pair a loader uses to rediscover the
 /// maps a program holds.
 fn smoke_abi_bpf_obj_get_info_map_ids_pos() -> TestResult {

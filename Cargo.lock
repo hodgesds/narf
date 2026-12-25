@@ -1451,7 +1451,10 @@ dependencies = [
 name = "narf-drivers-fingerprint"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
  "narf-console",
+ "narf-drivers-i2c",
+ "narf-drivers-spi",
  "narf-init",
  "narf-kernel-test",
  "narf-lib",

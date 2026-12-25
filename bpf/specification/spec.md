@@ -22,7 +22,7 @@ net classifier, perf).
 
 **Out of scope, permanently:** helper calls (we have one call ABI), `LD_ABS`/
 `LD_IND`, unprivileged BPF, and Linux's map-type zoo beyond the native kinds in
-§3.4, §3.21 and §3.22.
+§3.4, §3.21 and §3.23.
 
 **Out of scope, for now:** offloaded programs and CO-RE relocation in-kernel
 (it is a userspace concern). Kfunc calls whose verifier metadata says the shim
@@ -243,7 +243,7 @@ range). The syscall layer applies `PR_SET_MDWE` before it, as Linux's
 
 Five native kinds behind a 9-method trait: `Array`, `Hash`, `PerCpuArray`,
 `PerCpuHash`, `RingBuf`, and those that hold kernel objects: the redirect maps,
-the socket maps (§3.21), perf event arrays and stack maps (§3.22). Everything
+the socket maps (§3.21), perf event arrays and stack maps (§3.23). Everything
 else Linux makes a map type — LRU, LPM tries, bloom filters, queues/stacks,
 map-in-map, and the graph data-structure API — is an arena + kfunc library here,
 not kernel code.
@@ -309,7 +309,7 @@ is `EFAULT`, an unopened fd is `EBADF`, and a live non-map/non-BTF fd is
 `BPF_OBJ_GET` creates a fresh close-on-exec fd for that same object. Pinning
 therefore extends object lifetime without preserving the creating descriptor's
 map access mode. The pin of a map has a `MapFile` of its own, a user reference
-that is no open file: what goes when the map's file closes (§3.22) does not wait
+that is no open file: what goes when the map's file closes (§3.23) does not wait
 for the pin. `BPF_F_PATH_FD` gives both commands `openat(2)` pathname
 semantics through the existing VFS `resolve_at_path` contract: relative paths
 are anchored beneath a live directory fd, absolute paths ignore it, and a
@@ -353,8 +353,11 @@ an interpreted program reports length zero. The caller supplies capacities in
 `xlated_prog_len` / `jited_prog_len`; each buffer receives at most that prefix,
 while both returned lengths report the complete images. Zero capacity performs
 a sizing query without touching its pointer, and a non-zero copy to an invalid
-pointer returns `EFAULT`. The syscall-wide privileged BPF credential gate also
-guards native dumps, which can contain resolved kernel addresses.
+pointer returns `EFAULT`. A native dump can contain resolved kernel addresses,
+so it is copied only where the `/proc/kallsyms` policy shows those to the opener
+of the descriptor (Linux `bpf_dump_raw_ok`, by the credential that loaded the
+program or opened it by id or pin), whoever asks; otherwise `jited_prog_insns`
+returns zero, with the length still reported and no error.
 
 ### 3.8 Program tags
 
@@ -438,13 +441,13 @@ attaches both claim the resolved dispatch id in the single-owner table, so the
 two ABIs cannot attach independently to one physical hook.
 
 `BPF_PROG_TYPE_TRACEPOINT` (5) is an atomic program too, attached with
-`PERF_EVENT_IOC_SET_BPF` or a link (§3.22) to a tracepoint event. Its context is the event's
+`PERF_EVENT_IOC_SET_BPF` or a link (§3.23) to a tracepoint event. Its context is the event's
 record as tracefs' `format` describes it, up to `TRACEPOINT_CTX` bytes. The
 first 8 bytes, the common fields, are not readable (`tp_prog_is_valid_access`),
 and `VerifiedProgram::ctx_reads` tells the attach how far the program reads:
 beyond the record's fixed fields is `EACCES`. `BpfProg::run_tracepoint(record)`
 runs it, and `run_tracepoint_at(record, site)` with the place that hit the
-tracepoint (§3.22); `run_atomic` refuses it. The kfuncs that act on an XDP frame
+tracepoint (§3.23); `run_atomic` refuses it. The kfuncs that act on an XDP frame
 (`kfuncs::is_xdp_only`) are refused as `bpf_tracing_func_proto` has it.
 
 A ring buffer record that is committed with interrupts masked, as a tracepoint's
@@ -461,7 +464,7 @@ the cumulative value through Linux's `bpf_prog_info.recursion_misses` field.
 The counter is independent of `BPF_ENABLE_STATS`, matching Linux: timing and
 successful-run counts pay the opt-in timestamp cost, while recursion refusals
 are counted whenever they occur. A program of a tracepoint that is not run
-because this CPU runs one already (`perf::activate`, §3.22) is counted too, as in
+because this CPU runs one already (`perf::activate`, §3.23) is counted too, as in
 `bpf_prog_run_array`'s `bpf_prog_inc_misses_counters`.
 
 ### 3.14 Rust-native typed tracing reads
@@ -808,7 +811,14 @@ uninitialised) into room reserved behind each message
 `narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
 raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
-### 3.22 Perf event programs, perf event arrays and stack maps
+### 3.22 Memory cgroup charge
+
+A map (its footprint) and a program (its object and instructions, in whole
+pages) are charged to the memory cgroup of the task that makes them until they
+go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+(`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
+
+### 3.23 Perf event programs, perf event arrays and stack maps
 
 `BPF_PROG_TYPE_PERF_EVENT` (7) runs at an overflow of a perf event.
 `BpfProg::run_perf_event(ctx, site)` runs it on a `struct bpf_perf_event_data`:

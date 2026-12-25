@@ -348,7 +348,8 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
 
     // A *new fd holding its own reference*: the object now survives this fd's
     // close only if the pin (or another fd) still holds it.
-    match fd::install(current_task_id(), crate::fd::FdEntry {
+    let task = current_task_id();
+    match fd::install(task, crate::fd::FdEntry {
             ops: obj,
             offset: 0,
             // As `bpf_prog_new_fd` / `bpf_map_new_fd`: `O_CLOEXEC`, because a
@@ -356,7 +357,10 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
         }) {
-        Some(n) => n as i64,
+        Some(n) => {
+            super::note_bpf_opener(task, n);
+            n as i64
+        }
         None => -EMFILE,
     }
 }
