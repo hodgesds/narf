@@ -1578,7 +1578,7 @@ The peer of a `veth` device takes its name, address, MTU, namespace, index and
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
-which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
+which must have no other `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
 and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
@@ -3705,7 +3705,33 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 `IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
-veth/bridge/macvlan/vxlan kinds).
+veth/bridge/vxlan kinds).
+
+`ip link add link <lower> type macvlan` makes an Ethernet device with an address
+of its own on another one, as `drivers/net/macvlan.c`
+(`macvlan::MACVLAN_LINK_OPS`):
+
+- `IFLA_MACVLAN_MODE` is `private`, `vepa` (the default), `bridge`, `passthru` or
+  `source` (`EINVAL` for another). A `passthru` device is the only one of its lower
+  device, and cannot become or stop being one (`EINVAL`).
+  `IFLA_MACVLAN_FLAGS`, `IFLA_MACVLAN_BC_QUEUE_LEN` (1000) and
+  `IFLA_MACVLAN_BC_CUTOFF` (1) can change at any time, and so can the list of
+  senders of a `source` device (`IFLA_MACVLAN_MACADDR_MODE`; `EINVAL` for a device
+  of another mode). A dump has all of them.
+- The lower device has one `rx_handler` for all its macvlan devices (`EBUSY` for a
+  device with another one). A frame for a running macvlan device's address goes
+  round again as one of that device (`RxHandlerResult::Another`). Clones go through
+  `softnet::netif_rx` as `Entry::Handed`, which keeps the metadata, the tag and the
+  packet type. Broadcasts, and frames for groups that more than `BC_CUTOFF` macvlan
+  devices joined, wait for a work in a queue; one that finds it full counts in the
+  lower device's `rx_dropped`.
+- A running device's address, groups, `IFF_PROMISC` and `IFF_ALLMULTI` are on the
+  lower device, and leave it when the device stops. An address that the lower
+  device or another running macvlan device has is `EADDRINUSE`, when it is set or
+  when the device is opened. A `passthru` device shares the lower device's address,
+  and the lower device gets its own back when the macvlan device goes.
+- The MTU is at least 68, at most the lower device's (`EINVAL`), and shrinks with
+  it. Carrier, offloads and VLAN filter are the lower device's.
 
 Software devices give received frames back to the stack through
 `softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or

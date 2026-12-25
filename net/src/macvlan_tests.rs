@@ -83,7 +83,7 @@ fn smoke_macvlan_create_xmit_delete() -> TestResult {
         }
         // fill_info reports bridge mode.
         let info = (ops.fill_info)(DEV).ok_or("macvlan fill_info")?;
-        if info.len() != 16
+        if info.len() != 40
             || u32::from_ne_bytes([info[4], info[5], info[6], info[7]])
                 != macvlan::MACVLAN_MODE_BRIDGE
         {
@@ -235,6 +235,7 @@ struct Below(String);
 impl Below {
     fn new() -> Self {
         macvlan::__reset_for_test();
+        macvlan::__hold_broadcasts_for_test(true);
         let name = iface::register_with_context("mvtl%d", LOWER_MAC, 0, capture);
         iface::set_link_state(&name, true);
         iface::set_link_metadata(&name, true, Some(1000), None);
@@ -252,6 +253,13 @@ impl Below {
     }
 
     fn receive_meta(&self, frame: &[u8], meta: &crate::RxMeta) -> Result<(), &'static str> {
+        self.arrive(frame, meta)?;
+        macvlan::__process_broadcasts_for_test();
+        Ok(())
+    }
+
+    /// `frame` arrives, and what goes to the queue of broadcasts stays there.
+    fn arrive(&self, frame: &[u8], meta: &crate::RxMeta) -> Result<(), &'static str> {
         let dev = self.dev()?;
         crate::rx_core::netif_receive_skb_core(
             Some(&dev),
@@ -304,6 +312,7 @@ impl Drop for Below {
     fn drop(&mut self) {
         macvlan::__reset_for_test();
         iface::unregister(&self.0);
+        macvlan::__hold_broadcasts_for_test(false);
         let _ = wire();
     }
 }
@@ -714,3 +723,143 @@ fn smoke_macvlan_between_vlan_devices() -> TestResult {
     result(run)
 }
 kernel_test_in!("net/macvlan", smoke_macvlan_between_vlan_devices);
+
+/// The payload of attribute `kind` of what a dump says about `name`.
+fn dumped(name: &str, kind: u16) -> Option<Vec<u8>> {
+    let info = (macvlan::MACVLAN_LINK_OPS.fill_info)(name)?;
+    crate::netlink_route::link_ops::find(&info, kind).map(Vec::from)
+}
+
+/// `MACVLAN_MODE_SOURCE`: a device gets what the senders on its list send, to
+/// whomever, and the others too unless it has `MACVLAN_FLAG_NODST`. The list is
+/// added to, set, emptied and shown.
+fn smoke_macvlan_source_mode_goes_by_the_sender() -> TestResult {
+    let below = Below::new();
+    result((|| {
+        let list = |mode: u32, addrs: &[[u8; 6]]| {
+            let mut data = attribute(macvlan::IFLA_MACVLAN_MACADDR_MODE, &mode.to_ne_bytes());
+            let mut nest = Vec::new();
+            for addr in addrs {
+                nest.extend(attribute(macvlan::IFLA_MACVLAN_MACADDR, addr));
+            }
+            data.extend(attribute(macvlan::IFLA_MACVLAN_MACADDR_DATA, &nest));
+            data
+        };
+        let bridge = with_mode(macvlan::MACVLAN_MODE_BRIDGE);
+        let mut wrong = bridge.clone();
+        wrong.extend(list(macvlan::MACVLAN_MACADDR_SET, &[OUTSIDE]));
+        if below.add(A, MAC_A, &wrong) != Err(22) || iface::lookup(A).is_some() {
+            return Err("a list for a device of another mode not -EINVAL");
+        }
+        let mut source = with_mode(macvlan::MACVLAN_MODE_SOURCE);
+        source.extend(list(macvlan::MACVLAN_MACADDR_SET, &[OUTSIDE, GROUP]));
+        if below.add(A, MAC_A, &source) != Err(99) {
+            return Err("a group as a sender not -EADDRNOTAVAIL");
+        }
+        let mut source = with_mode(macvlan::MACVLAN_MODE_SOURCE);
+        source.extend(list(macvlan::MACVLAN_MACADDR_SET, &[OUTSIDE]));
+        below.add(A, MAC_A, &source).map_err(|_| "newlink")?;
+        below.add(B, MAC_B, &bridge).map_err(|_| "second newlink")?;
+        for name in [A, B] {
+            iface::try_set_link_state(name, true).map_err(|_| "open")?;
+        }
+        if dumped(A, macvlan::IFLA_MACVLAN_MACADDR_DATA)
+            != Some(attribute(macvlan::IFLA_MACVLAN_MACADDR, &OUTSIDE))
+            || dumped(A, macvlan::IFLA_MACVLAN_MACADDR_COUNT) != Some(1u32.to_ne_bytes().to_vec())
+        {
+            return Err("the dump does not have the list");
+        }
+        if during(|| below.receive(&frame(MAC_B, OUTSIDE)))? != (1, 1) {
+            return Err("a listed sender's frame did not reach both devices");
+        }
+        if during(|| below.receive(&frame(MAC_A, LOWER_MAC)))? != (0, 0) {
+            return Err("a source device received from a sender not on its list");
+        }
+        let change = macvlan::MACVLAN_LINK_OPS.changelink.ok_or("changelink")?;
+        let nodst = attribute(
+            macvlan::IFLA_MACVLAN_FLAGS,
+            &macvlan::MACVLAN_FLAG_NODST.to_ne_bytes(),
+        );
+        change(A, Some(&nodst)).map_err(|_| "flags")?;
+        if during(|| below.receive(&frame(MAC_B, OUTSIDE)))? != (1, 0) {
+            return Err("MACVLAN_FLAG_NODST let the frame go on");
+        }
+        let add = attribute(
+            macvlan::IFLA_MACVLAN_MACADDR_MODE,
+            &macvlan::MACVLAN_MACADDR_ADD.to_ne_bytes(),
+        );
+        if change(A, Some(&add)) != Err(22) {
+            return Err("adding no address not -EINVAL");
+        }
+        change(A, Some(&list(macvlan::MACVLAN_MACADDR_FLUSH, &[]))).map_err(|_| "flush")?;
+        if during(|| below.receive(&frame(MAC_B, OUTSIDE)))? != (0, 1) {
+            return Err("an empty list still takes frames");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/macvlan", smoke_macvlan_source_mode_goes_by_the_sender);
+
+/// `macvlan_broadcast_enqueue`: broadcasts, and frames for groups that more
+/// devices joined than `IFLA_MACVLAN_BC_CUTOFF`, wait in a queue as long as the
+/// longest that a device asked for (`IFLA_MACVLAN_BC_QUEUE_LEN`).
+fn smoke_macvlan_broadcasts_wait_in_a_bounded_queue() -> TestResult {
+    let below = Below::new();
+    result((|| {
+        below.pair(macvlan::MACVLAN_MODE_BRIDGE)?;
+        let change = macvlan::MACVLAN_LINK_OPS.changelink.ok_or("changelink")?;
+        let length = |n: u32| attribute(macvlan::IFLA_MACVLAN_BC_QUEUE_LEN, &n.to_ne_bytes());
+        change(A, Some(&length(1))).map_err(|_| "queue length")?;
+        let used = || dumped(A, macvlan::IFLA_MACVLAN_BC_QUEUE_LEN_USED);
+        if used() != Some(1000u32.to_ne_bytes().to_vec()) {
+            return Err("the longest queue asked for is not used");
+        }
+        change(B, Some(&length(2))).map_err(|_| "queue length")?;
+        if used() != Some(2u32.to_ne_bytes().to_vec()) {
+            return Err("the queue did not get shorter");
+        }
+        let meta = crate::RxMeta::default();
+        let dropped = below.dev()?.stats.rx_drop;
+        let got = during(|| {
+            for _ in 0..3 {
+                below.arrive(&frame(BROADCAST, OUTSIDE), &meta)?;
+            }
+            Ok(())
+        })?;
+        if got != (0, 0) {
+            return Err("a broadcast did not wait");
+        }
+        if below.dev()?.stats.rx_drop != dropped + 1 {
+            return Err("the broadcast that found the queue full is not counted");
+        }
+        let waiting = || {
+            macvlan::__process_broadcasts_for_test();
+            Ok(())
+        };
+        if during(waiting)? != (2, 2) {
+            return Err("the broadcasts that waited were not received");
+        }
+        // One member: direct. Two: more than the cutoff of 1.
+        for (name, want) in [(A, (1, 0)), (B, (0, 0))] {
+            let index = iface::ifindex_of(name).ok_or("no macvlan device")?;
+            iface::dev_hw_addr_add(0, index, GROUP, false).map_err(|_| "join")?;
+            if during(|| below.arrive(&frame(GROUP, OUTSIDE), &meta))? != want {
+                return Err("a group's frame is not queued by its members");
+            }
+        }
+        macvlan::__process_broadcasts_for_test();
+        let never = attribute(macvlan::IFLA_MACVLAN_BC_CUTOFF, &(-1i32).to_ne_bytes());
+        change(A, Some(&never)).map_err(|_| "cutoff")?;
+        if dumped(B, macvlan::IFLA_MACVLAN_BC_CUTOFF) != Some((-1i32).to_ne_bytes().to_vec()) {
+            return Err("the dump does not have the cutoff");
+        }
+        if during(|| below.arrive(&frame(BROADCAST, OUTSIDE), &meta))? != (1, 1) {
+            return Err("a negative cutoff still queues");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/macvlan",
+    smoke_macvlan_broadcasts_wait_in_a_bounded_queue
+);

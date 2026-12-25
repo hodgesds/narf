@@ -181,6 +181,39 @@ fn step(wait: bool, mut change: impl FnMut() -> Result<(), i32>) -> Result<(), i
 }
 
 impl Port {
+    /// `macvlan_recompute_bc_filter`, for a lower device with the mode `lower`:
+    /// the groups that more than `bc_cutoff` devices joined. Frames that arrive
+    /// wait for the lock of the state, so it covers no more than a copy of the
+    /// lists; `rtnl_lock` keeps them as they are until the filter is stored.
+    fn bc_filter(&self, lower: &OwnMode) -> McFilter {
+        let (cutoff, mut joined) = {
+            let state = self.state.lock();
+            let mut joined = Vec::new();
+            for vlan in &state.vlans {
+                joined.extend(groups(&vlan.held.addrs));
+            }
+            (state.bc_cutoff, joined)
+        };
+        let Ok(cutoff) = usize::try_from(cutoff) else {
+            return McFilter::default();
+        };
+        joined.sort_unstable();
+        let many = joined.chunk_by(|a, b| a == b);
+        let many = many.filter(|same| same.len() > cutoff).map(|same| same[0]);
+        McFilter::compute(lower.promisc || lower.allmulti, many)
+    }
+
+    /// `update_port_bc_cutoff`.
+    pub(super) fn set_bc_cutoff(&self, cutoff: i32) {
+        if core::mem::replace(&mut self.state.lock().bc_cutoff, cutoff) == cutoff {
+            return;
+        }
+        if let Some(lower) = iface::lookup_uid(self.dev) {
+            let filter = self.bc_filter(&OwnMode::of(&lower));
+            self.state.lock().bc_filter = filter;
+        }
+    }
+
     /// What the lower device has from macvlan device `id`, if that is still one
     /// of this port.
     fn held(&self, id: u64) -> Option<RxMode> {
@@ -225,12 +258,16 @@ impl Port {
         let want = self.wanted(id, own).ok_or(ENODEV)?;
         let result = self.hold(id, &want, false);
         let filter = own.filter();
-        // "This is slightly inaccurate as we're including the subscription list
-        // of vlan->lowerdev too."
-        let port_filter = iface::lookup_uid(self.dev).map(|lower| OwnMode::of(&lower).filter());
+        let port_filters = iface::lookup_uid(self.dev).map(|lower| {
+            let lower = OwnMode::of(&lower);
+            // "This is slightly inaccurate as we're including the subscription
+            // list of vlan->lowerdev too."
+            (lower.filter(), self.bc_filter(&lower))
+        });
         let mut state = self.state.lock();
-        if let Some(port_filter) = port_filter {
-            state.mc_filter = port_filter;
+        if let Some((mc_filter, bc_filter)) = port_filters {
+            state.mc_filter = mc_filter;
+            state.bc_filter = bc_filter;
         }
         if let Some(vlan) = state.vlan_mut(id) {
             vlan.mc_filter = filter;

@@ -15,7 +15,11 @@
 //! the macvlan devices of one lower device: nothing (`private`), what a switch
 //! outside sends back (`vepa`), everything, directly (`bridge`). A `passthru`
 //! device is the only one of its lower device, shares its address and takes all
-//! its frames.
+//! its frames. A `source` device gets what the senders on its list send
+//! (`macvlan/source.rs`).
+//!
+//! Broadcasts, and frames for groups that many devices joined, wait in a queue
+//! for a work that copies them (`macvlan/queue.rs`).
 //!
 //! A macvlan device takes over the carrier of its lower device, has at most its
 //! MTU, and goes with it.
@@ -38,9 +42,19 @@ use crate::rtnl::rtnl_lock;
 
 pub(crate) mod filter;
 pub(crate) mod port;
+pub(crate) mod queue;
+mod source;
 
 pub(crate) use port::defrag_multicast;
 use port::{port_of, Port, Vlan};
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use queue::{
+    __hold_for_test as __hold_broadcasts_for_test,
+    __process_for_test as __process_broadcasts_for_test,
+};
+pub use source::{
+    MACVLAN_MACADDR_ADD, MACVLAN_MACADDR_DEL, MACVLAN_MACADDR_FLUSH, MACVLAN_MACADDR_SET,
+};
 
 const ENODEV: i32 = 19;
 const EBUSY: i32 = 16;
@@ -52,6 +66,13 @@ const EADDRNOTAVAIL: i32 = 99;
 /// `IFLA_MACVLAN_*` (include/uapi/linux/if_link.h).
 pub const IFLA_MACVLAN_MODE: u16 = 1;
 pub const IFLA_MACVLAN_FLAGS: u16 = 2;
+pub const IFLA_MACVLAN_MACADDR_MODE: u16 = 3;
+pub const IFLA_MACVLAN_MACADDR: u16 = 4;
+pub const IFLA_MACVLAN_MACADDR_DATA: u16 = 5;
+pub const IFLA_MACVLAN_MACADDR_COUNT: u16 = 6;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN: u16 = 7;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN_USED: u16 = 8;
+pub const IFLA_MACVLAN_BC_CUTOFF: u16 = 9;
 
 /// `enum macvlan_mode`.
 pub const MACVLAN_MODE_PRIVATE: u32 = 1;
@@ -64,6 +85,11 @@ pub const MACVLAN_MODE_SOURCE: u32 = 16;
 /// mode alone; frames from a source device's senders go to it only.
 pub const MACVLAN_FLAG_NOPROMISC: u16 = 1;
 pub const MACVLAN_FLAG_NODST: u16 = 2;
+
+/// `MACVLAN_DEFAULT_BC_QUEUE_LEN`.
+const MACVLAN_DEFAULT_BC_QUEUE_LEN: u32 = 1000;
+/// The `bc_cutoff` of a new port, which no dump shows.
+const MACVLAN_DEFAULT_BC_CUTOFF: i32 = 1;
 
 /// A macvlan device, by the cookie of its transmit hook.
 #[derive(Clone, Debug)]
@@ -125,13 +151,38 @@ pub(crate) fn attr<const N: usize>(data: Option<&[u8]>, kind: u16) -> Result<Opt
 struct Data {
     mode: Option<u32>,
     flags: Option<u16>,
+    macaddr_mode: Option<u32>,
+    macaddr: Option<[u8; 6]>,
+    macaddr_data: Vec<[u8; 6]>,
+    bc_queue_len: Option<u32>,
+    bc_cutoff: Option<i32>,
+}
+
+/// An `IFLA_MACVLAN_MACADDR`: `EINVAL` for another length than an Ethernet
+/// address's, `EADDRNOTAVAIL` for one that no device can have.
+fn source_address(raw: &[u8]) -> Result<[u8; 6], i32> {
+    let addr: [u8; 6] = raw.try_into().map_err(|_| EINVAL)?;
+    if valid_ether_addr(&addr) {
+        Ok(addr)
+    } else {
+        Err(EADDRNOTAVAIL)
+    }
 }
 
 fn parse(data: Option<&[u8]>) -> Result<Data, i32> {
-    let parsed = Data {
+    let find = |kind| data.and_then(|data| link_ops::find(data, kind));
+    let mut parsed = Data {
         mode: attr(data, IFLA_MACVLAN_MODE)?.map(u32::from_ne_bytes),
         flags: attr(data, IFLA_MACVLAN_FLAGS)?.map(u16::from_ne_bytes),
+        macaddr_mode: attr(data, IFLA_MACVLAN_MACADDR_MODE)?.map(u32::from_ne_bytes),
+        bc_queue_len: attr(data, IFLA_MACVLAN_BC_QUEUE_LEN)?.map(u32::from_ne_bytes),
+        bc_cutoff: attr(data, IFLA_MACVLAN_BC_CUTOFF)?.map(i32::from_ne_bytes),
+        ..Data::default()
     };
+    // `NLA_REJECT`.
+    if find(IFLA_MACVLAN_BC_QUEUE_LEN_USED).is_some() {
+        return Err(EINVAL);
+    }
     if parsed
         .flags
         .is_some_and(|flags| flags & !(MACVLAN_FLAG_NOPROMISC | MACVLAN_FLAG_NODST) != 0)
@@ -146,19 +197,33 @@ fn parse(data: Option<&[u8]>) -> Result<Data, i32> {
     if parsed
         .mode
         .is_some_and(|mode| !mode.is_power_of_two() || mode & known == 0)
+        || parsed
+            .macaddr_mode
+            .is_some_and(|mode| mode > MACVLAN_MACADDR_SET)
     {
         return Err(EINVAL);
     }
-    Ok(parsed)
+    parsed.macaddr = find(IFLA_MACVLAN_MACADDR).map(source_address).transpose()?;
+    if let Some(list) = find(IFLA_MACVLAN_MACADDR_DATA) {
+        crate::vlan::for_each_attr(list, |kind, addr| {
+            if kind != IFLA_MACVLAN_MACADDR {
+                return Err(EINVAL);
+            }
+            parsed.macaddr_data.push(source_address(addr)?);
+            Ok(())
+        })?;
+    }
+    // The number is for the dump only.
+    match find(IFLA_MACVLAN_MACADDR_COUNT) {
+        Some(_) => Err(EINVAL),
+        None => Ok(parsed),
+    }
 }
 
 /// `macvlan_validate`.
 fn macvlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
     if let Some(addr) = req.address_raw {
-        let addr: [u8; 6] = addr.try_into().map_err(|_| EINVAL)?;
-        if !valid_ether_addr(&addr) {
-            return Err(EADDRNOTAVAIL);
-        }
+        source_address(addr)?;
     }
     parse(data).map(drop)
 }
@@ -233,10 +298,19 @@ fn register(
     {
         // "Only 1 macvlan device can be created in passthru mode", and it is
         // the only one of its lower device.
-        let state = port.state.lock();
+        let mut state = port.state.lock();
         if state.passthru || (passthru && !state.vlans.is_empty()) {
             return Err(EINVAL);
         }
+        if let Some(macaddr_mode) = data.macaddr_mode {
+            if mode != MACVLAN_MODE_SOURCE {
+                return Err(EINVAL);
+            }
+            state.change_sources(id, macaddr_mode, data)?;
+        }
+    }
+    if let Some(cutoff) = data.bc_cutoff {
+        port.set_bc_cutoff(cutoff);
     }
     // NET_ADDR_SET, NET_ADDR_RANDOM, or what the lower device has.
     let (mac, assign_type) = match req.address {
@@ -251,7 +325,8 @@ fn register(
         id,
         macvlan_xmit_ctx,
         req.ifindex,
-    )?;
+    )
+    .inspect_err(|_| port.state.lock().flush_sources(id))?;
     let uid = iface::uid_of(&name).ok_or(ENODEV)?;
     let key: Arc<str> = Arc::from(name.as_str());
     {
@@ -263,11 +338,13 @@ fn register(
             name: key.clone(),
             mode,
             flags: data.flags.unwrap_or(0),
+            bc_queue_len_req: data.bc_queue_len.unwrap_or(MACVLAN_DEFAULT_BC_QUEUE_LEN),
             up: false,
             mac,
             mc_filter: Default::default(),
             held: Default::default(),
         });
+        state.update_bc_queue_len();
         let mut devs = DEVS.lock();
         devs.insert(
             id,
@@ -335,11 +412,25 @@ fn macvlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
             filter::passthru_promisc_changed(&port, id, promisc)?;
         }
     }
+    if let Some(cutoff) = data.bc_cutoff {
+        port.set_bc_cutoff(cutoff);
+    }
     let mut state = port.state.lock();
     let vlan = state.vlan_mut(id).ok_or(ENODEV)?;
     vlan.flags = data.flags.unwrap_or(vlan.flags);
     vlan.mode = data.mode.unwrap_or(vlan.mode);
-    Ok(())
+    vlan.bc_queue_len_req = data.bc_queue_len.unwrap_or(vlan.bc_queue_len_req);
+    let source = vlan.mode == MACVLAN_MODE_SOURCE;
+    state.update_bc_queue_len();
+    if !source {
+        // Only a source device has a list.
+        state.flush_sources(id);
+    }
+    match data.macaddr_mode {
+        Some(_) if !source => Err(EINVAL),
+        Some(macaddr_mode) => state.change_sources(id, macaddr_mode, &data),
+        None => Ok(()),
+    }
 }
 
 /// `macvlan_dellink`, with the port if this was its last device.
@@ -381,6 +472,8 @@ fn forget(port: &Port, id: u64) {
     let last = {
         let mut state = port.state.lock();
         state.vlans.retain(|vlan| vlan.id != id);
+        state.flush_sources(id);
+        state.update_bc_queue_len();
         let mut devs = DEVS.lock();
         devs.remove(&id);
         NR_DEVS.store(devs.len(), Ordering::Release);
@@ -554,6 +647,27 @@ fn macvlan_fill_info(name: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     put(&mut out, IFLA_MACVLAN_MODE, &vlan.mode.to_ne_bytes());
     put(&mut out, IFLA_MACVLAN_FLAGS, &vlan.flags.to_ne_bytes());
+    let sources = state.sources_of(id);
+    let count = sources.len() as u32;
+    put(&mut out, IFLA_MACVLAN_MACADDR_COUNT, &count.to_ne_bytes());
+    if count > 0 {
+        let mut nest = Vec::new();
+        for addr in sources {
+            put(&mut nest, IFLA_MACVLAN_MACADDR, &addr);
+        }
+        put(&mut out, IFLA_MACVLAN_MACADDR_DATA, &nest);
+    }
+    let (wanted, used) = (vlan.bc_queue_len_req, state.bc_queue_len_used);
+    put(&mut out, IFLA_MACVLAN_BC_QUEUE_LEN, &wanted.to_ne_bytes());
+    put(
+        &mut out,
+        IFLA_MACVLAN_BC_QUEUE_LEN_USED,
+        &used.to_ne_bytes(),
+    );
+    if state.bc_cutoff != MACVLAN_DEFAULT_BC_CUTOFF {
+        let cutoff = state.bc_cutoff.to_ne_bytes();
+        put(&mut out, IFLA_MACVLAN_BC_CUTOFF, &cutoff);
+    }
     Some(out)
 }
 

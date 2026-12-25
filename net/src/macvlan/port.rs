@@ -9,7 +9,7 @@
 //! A port's state is behind one short lock. The devices a frame is for are
 //! picked under it and get the frame after it is released.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::filter::{McFilter, RxMode};
+use super::queue::Queued;
 use super::{
     MACVLAN_MODE_BRIDGE, MACVLAN_MODE_PASSTHRU, MACVLAN_MODE_PRIVATE, MACVLAN_MODE_SOURCE,
     MACVLAN_MODE_VEPA,
@@ -44,6 +45,8 @@ pub(super) struct Vlan {
     pub(super) name: Arc<str>,
     pub(super) mode: u32,
     pub(super) flags: u16,
+    /// `bc_queue_len_req`.
+    pub(super) bc_queue_len_req: u32,
     /// `IFF_UP`: the device is in [`PortState::by_addr`].
     pub(super) up: bool,
     /// `dev->dev_addr`.
@@ -70,6 +73,16 @@ pub(super) struct PortState {
     pub(super) by_addr: BTreeMap<Mac, u64>,
     /// The groups that any of them receives.
     pub(super) mc_filter: McFilter,
+    /// Those of them whose frames wait in [`Port::bc_queue`].
+    pub(super) bc_filter: McFilter,
+    /// A group that more devices than this joined goes through the queue; with a
+    /// negative number none does.
+    pub(super) bc_cutoff: i32,
+    /// How many frames wait at most: what the device that asked for the longest
+    /// queue wants.
+    pub(super) bc_queue_len_used: u32,
+    /// `vlan_source_hash`: the source devices that take a sender's frames.
+    pub(super) sources: BTreeMap<Mac, Vec<u64>>,
 }
 
 impl PortState {
@@ -101,6 +114,8 @@ pub(super) struct Port {
     /// The kernel's own name of the lower device.
     pub(super) dev_name: String,
     pub(super) state: IrqSafeSpinLock<PortState>,
+    /// `bc_queue`: broadcasts, and frames for groups that many joined.
+    pub(super) bc_queue: IrqSafeSpinLock<VecDeque<Queued>>,
 }
 
 static PORTS: IrqSafeSpinLock<BTreeMap<DevUid, Arc<Port>>> = IrqSafeSpinLock::new(BTreeMap::new());
@@ -112,6 +127,11 @@ pub(super) fn port_of(dev: DevUid) -> Option<Arc<Port>> {
         return None;
     }
     PORTS.lock().get(&dev).cloned()
+}
+
+/// Every port.
+pub(super) fn ports() -> Vec<Arc<Port>> {
+    PORTS.lock().values().cloned().collect()
 }
 
 /// `macvlan_port_create`: `EINVAL` for a device that is not an Ethernet one,
@@ -134,7 +154,12 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
             vlans: Vec::new(),
             by_addr: BTreeMap::new(),
             mc_filter: McFilter::default(),
+            bc_filter: McFilter::default(),
+            bc_cutoff: super::MACVLAN_DEFAULT_BC_CUTOFF,
+            bc_queue_len_used: 0,
+            sources: BTreeMap::new(),
         }),
+        bc_queue: IrqSafeSpinLock::new(VecDeque::new()),
     });
     iface::netdev_rx_handler_register(&lower.name, macvlan_handle_frame)?;
     let mut ports = PORTS.lock();
@@ -154,6 +179,8 @@ pub(super) fn port_destroy(port: &Port) {
         NR_PORTS.store(ports.len(), Ordering::Release);
     }
     iface::netdev_rx_handler_unregister(&port.dev_name);
+    let waiting = core::mem::take(&mut *port.bc_queue.lock());
+    drop(waiting);
     let perm_addr = {
         let state = port.state.lock();
         state.passthru.then_some(state.perm_addr)
@@ -215,7 +242,7 @@ impl<'a> Skb<'a> {
     }
 
     /// `netif_rx` of a clone on `dev`.
-    fn netif_rx(&self, dev: &NetIfaceSnapshot, pkt_type: u8) -> bool {
+    pub(super) fn netif_rx(&self, dev: &NetIfaceSnapshot, pkt_type: u8) -> bool {
         let entry = softnet::Entry::Handed {
             meta: self.meta,
             queue: self.queue,
@@ -269,7 +296,7 @@ impl Port {
 
     /// `macvlan_multicast_rx`: `src` is the macvlan device that has the
     /// sender's address, with its mode.
-    fn multicast_rx(&self, src: Option<(DevUid, u32)>, skb: &Skb<'_>) {
+    pub(super) fn multicast_rx(&self, src: Option<(DevUid, u32)>, skb: &Skb<'_>) {
         match src {
             // "frame comes from an external address"
             None => self.broadcast(
@@ -295,11 +322,12 @@ impl Port {
     /// [`macvlan_handle_frame`] for a multicast or broadcast frame.
     fn handle_multicast(&self, skb: &Skb<'_>) -> RxHandlerResult {
         let (dst, sender) = (mac_at(skb.frame, 0), mac_at(skb.frame, 6));
-        let (src, wanted) = {
+        let (src, waits, wanted) = {
             let state = self.state.lock();
             let src = state.lookup(&sender);
             (
                 src.map(|vlan| (vlan.uid, vlan.name.clone(), vlan.mode)),
+                state.bc_filter.contains(&dst),
                 state.mc_filter.contains(&dst),
             )
         };
@@ -313,7 +341,9 @@ impl Port {
             }
         }
         let src = src.map(|(uid, _, mode)| (uid, mode));
-        if wanted {
+        if waits {
+            self.broadcast_enqueue(src, skb);
+        } else if wanted {
             self.multicast_rx(src, skb);
         }
         RxHandlerResult::Pass(None)
@@ -363,6 +393,9 @@ fn macvlan_handle_frame(
         meta: *meta,
         queue,
     };
+    if port.forward_source(lower, &skb) {
+        return RxHandlerResult::Consumed;
+    }
     let dst = mac_at(skb.frame, 0);
     if dst[0] & 1 != 0 {
         return port.handle_multicast(&skb);

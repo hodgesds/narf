@@ -209,7 +209,10 @@ pub struct VlanData {
 }
 
 /// Walk the attributes of `raw` (`nla_for_each_attr`).
-fn for_each_attr(raw: &[u8], mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>) -> Result<(), i32> {
+pub(crate) fn for_each_attr(
+    raw: &[u8],
+    mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>,
+) -> Result<(), i32> {
     let mut off = 0usize;
     while off + 4 <= raw.len() {
         let len = u16::from_ne_bytes([raw[off], raw[off + 1]]) as usize;
