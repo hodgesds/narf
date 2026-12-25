@@ -157,9 +157,6 @@ pub mod tracefs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
-pub mod vt_blank;
-mod vt_select;
-mod vt_select_tests;
 pub mod write_count;
 pub mod writeback;
 
@@ -193,6 +190,9 @@ mod sysfs_e2e_tests;
 mod sysfs_tests;
 mod tests;
 mod uevent_e2e_tests;
+pub mod vt_blank;
+mod vt_select;
+mod vt_select_tests;
 mod writeback_tests;
 #[cfg(feature = "cgroup")]
 pub use cgroupfs::CgroupFs;
