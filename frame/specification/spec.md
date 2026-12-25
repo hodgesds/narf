@@ -361,7 +361,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   and reset, hits of the task's breakpoints are recorded in its virtual DR6, and
   the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
   nests on the #DB stack.
-- Anonymous user demand faults that hit the protected memory reserve may yield
+- User demand faults and copy-on-write faults that hit the protected memory
+  reserve may yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
   Each waiting fault links an entry from its own kernel stack into its NUMA

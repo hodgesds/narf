@@ -391,6 +391,11 @@ pub fn wait_for_folio(waits: &mut narf_memory::reclaim::PageWaits) -> bool {
     waits.again(CacheFolio::try_alloc_order_zeroed(0).map(drop))
 }
 
+/// Whether a kernel thread runs, and not the system call or fault of a program.
+fn kernel_thread_runs() -> bool {
+    narf_scheduler::stackful::current_user_context().is_null()
+}
+
 /// A physically contiguous cache folio containing `2^order` pages.
 ///
 /// The bytes live in buddy frames reached through the kernel direct map,
@@ -425,24 +430,16 @@ impl CacheFolio {
             .checked_shl(u32::from(order))
             .and_then(|pages| PAGE_SIZE.checked_mul(pages))
             .ok_or(narf_memory::FrameAllocError::NotSupported)?;
-        // The task's memory policy and cpuset place the page (Linux
-        // `filemap_alloc_folio`).
-        let frame = if order == 0 {
-            narf_memory::alloc_cache_frame()?
+        // A kernel thread reads what it needs to write dirty pages out, and that
+        // must not wait for memory: it is what the wait is for.
+        let ctx = if order == 0 && kernel_thread_runs() {
+            narf_memory::frame::AllocContext::Kernel
         } else {
-            narf_memory::alloc_cache_pages(order)?
+            narf_memory::frame::AllocContext::KernelAboveMin
         };
-        // Page cache is user memory: charge it to the memory cgroup of the
-        // task bringing it in (Linux `filemap_add_folio` →
-        // `mem_cgroup_charge`); its final free uncharges that cgroup.
-        if let Err(error) = narf_memory::frame::charge_frame_to_current(frame, order) {
-            if order == 0 {
-                narf_memory::free_frame(frame);
-            } else {
-                narf_memory::free_pages(frame, order);
-            }
-            return Err(error);
-        }
+        // Page cache is user memory: it is charged to the memory cgroup of the
+        // task bringing it in; its final free uncharges that cgroup.
+        let frame = narf_memory::alloc_cache_pages(order, ctx)?;
         // SAFETY: the freshly-allocated contiguous run is exclusively owned
         // here and all `len` bytes are reachable through the direct map.
         unsafe {
@@ -1219,6 +1216,8 @@ impl PageCache {
             head,
             ticket,
         };
+        // Not waited for: the caller may hold locks that writeback needs. It goes on
+        // without the cache, or waits outside them ([`wait_for_folio`]).
         let folio = CacheFolio::alloc_order_zeroed(order).ok_or(FsError::OutOfMemory)?;
         let folio = Arc::new(fill(folio).await?);
         let published = guard.publish(folio.clone());

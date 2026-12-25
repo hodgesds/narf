@@ -194,8 +194,10 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
 /// with RAM above 4 GiB; on machines without any (all RAM below 4 GiB) the
 /// Normal zone is empty by construction, so the default is `Dma32` there
 /// (and while the ceiling is in force) — otherwise every default allocation
-/// fails on such machines. An explicit `Normal` request stays strict and is
-/// never remapped to Dma32 by the caller-facing API.
+/// fails on such machines. An ordinary request that `Normal` cannot serve above
+/// its `min` is served from Dma32 while that has more free than its own `min` and
+/// the lowmem reserve (Linux's zonelist). An explicit `Normal` request stays strict
+/// and is never remapped to Dma32 by the caller-facing API.
 pub enum Zone { Dma32, Normal }
 /// Allocate `2^order` contiguous frames from `zone`. The Dma32 zone is
 /// reserved for DMA-constrained callers; an explicit `Normal` request must
@@ -203,9 +205,9 @@ pub enum Zone { Dma32, Normal }
 /// stay within the requested zone. Fails fast when the zone is exhausted
 /// (Linux `__alloc_pages` behaviour); no cross-zone fallback.
 pub fn alloc_pages_zoned(zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
-/// `alloc_pages_zoned(default_zone(), order)`: `Normal` when the machine has
-/// RAM above 4 GiB (or while the early-phys ceiling is in force, `Dma32` —
-/// see `Zone` above), else `Dma32`.
+/// From the default zone: `Normal` when the machine has RAM above 4 GiB (while
+/// the early-phys ceiling is in force, `Dma32` — see `Zone` above), else `Dma32`.
+/// Like every ordinary request it may fall back from `Normal` to Dma32.
 pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `alloc_pages_zoned` on one NUMA node (cross-node fallback only when the
 /// node cannot supply the zone at all).
@@ -216,12 +218,18 @@ pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFr
 /// (`min = clamp(4·√total, floor, ceil)`, low/high derived by band).
 /// `reserve_permits` is zone-aware (the requested zone's band, mapped
 /// through the early-phys ceiling); per-zone checks drive kswapd
-/// wakeups. A Normal allocation is refused once granting it would leave
-/// Normal free at or below `min + reserve` (Linux `lowmem_reserve`,
-/// `mm/page_alloc.c:3653,3715`); Dma32 allocations may consume the
-/// reserve. A masked allocation that could be served from Normal skips
-/// the Dma32 leg once it would breach `min(Dma32) + reserve`, and takes
-/// Normal instead. Reserve = max(64 MiB, Dma32_pages/256) — Linux's
+/// wakeups. User memory, and kernel memory whose amount a program decides
+/// (`AllocContext::KernelAboveMin`), is refused at `min` of the zone it comes
+/// from (Linux `ALLOC_WMARK_MIN`), a copy-on-write copy like any other;
+/// `AllocContext::Kernel` goes below, down to the last page, since the heap cannot
+/// wait; a single page of it comes from what Dma32 keeps when nothing else is left.
+/// A single page that may come from any node comes last from the nodes that are
+/// down to their share of `min` (`get_page_from_freelist`).
+/// A masked allocation that could be
+/// served from Normal skips the Dma32 leg once it would breach
+/// `min(Dma32) + reserve` (Linux `lowmem_reserve`,
+/// `mm/page_alloc.c:3653,3715`), and takes Normal instead; 32-bit allocations
+/// may consume that reserve. Reserve = max(64 MiB, Normal_pages/256) — Linux's
 /// `lowmem_reserve_ratio` default (256) with a 64 MiB floor, sized for
 /// the active device set (modules allocate lazily) — tunable via the
 /// `lowmem_reserve=<MiB>` boot cmdline (`0` = auto). A 32-bit request
@@ -268,6 +276,10 @@ pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
 /// charged to the current task's memory cgroup as shmem. Not zeroed.
 pub fn frame::alloc_shmem_frame(file: Option<RangePolicy>, position: u64) -> Result<PhysFrame, FrameAllocError>;
+/// Kernel memory whose amount a program decides (pipe and device buffers): kept
+/// above the `min` reserve, not charged.
+pub fn frame::alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError>;
+pub fn frame::alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
@@ -369,27 +381,27 @@ pub fn install_stack_growth_hook(hook: StackGrowthHook);
 /// Allocations under a policy try one node at a time, nearest first: its
 /// default zone, then Dma32 above that zone's reserve; a node whose memory is
 /// all below 4 GiB begins with Dma32, also under a policy that only prefers
-/// it. When all nodes are full the error is
-/// `ReservePressure` with a ticket for the nearest one's reclaimer.
-/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
+/// it. Each node keeps its share of `min`. When all nodes are full the error is
+/// `ReservePressure` with a ticket for the nearest one's reclaimer, a
+/// copy-on-write break included.
+/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`), above
+/// the `min` reserve. The first is one page that no memory cgroup is charged for;
+/// the second charges the current task's for file pages, and with
+/// `AllocContext::Kernel`, for what a kernel thread reads to write dirty pages out,
+/// it may use the reserve.
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
-pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError>;
 /// A cache page was refused and the filesystem did not say why: ask for room
 /// where the task's policy, or its full memory cgroup, needs it.
 pub fn request_cache_room() -> Option<ReclaimTicket>;
-/// The page a private mapping of a file keeps: the mapping's policy.
+/// The page a private mapping of a file keeps: the mapping's policy. Charged to
+/// the current task, like the next.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
 /// A page that `mmap` fills before the mapping is there: the policy `own` that
 /// the file has for it, else the task's.
 pub fn alloc_new_mapping_frame(
     own: Option<RangePolicy>,
     position: u64,
-    file: bool,
-) -> Result<PhysFrame, FrameAllocError>;
-/// Shared anonymous memory: the file's policy, else the task's.
-pub fn alloc_shared_anonymous_frame(
-    file: Option<RangePolicy>,
-    index: u64,
 ) -> Result<PhysFrame, FrameAllocError>;
 /// Global Linux MPOL_WEIGHTED_INTERLEAVE ratios (valid weights 1..=255).
 pub fn interleave_weight(node: usize) -> Option<u8>;
@@ -2874,6 +2886,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   successful copy drops both the old region ownership and the pin after the
   new backing is visible. Faults on unrelated pages therefore do not serialize
   on a 4 KiB allocation/copy, while teardown cannot recycle a source mid-copy.
+  The copy leaves the `min` reserve alone: refused, it reports `ReclaimPressure`
+  with the shared page as it was, and the fault waits like a demand fault does
+  (`get_user_pages` callers through `cow_split_waiting`). The copy that a fork
+  makes of a pinned page cannot wait and may use the reserve.
 - Every AS-private x86_64 page-table frame has one live entry in the fixed
   atomic ownership registry. Open-addressed probing never overwrites a live
   entry; deletion leaves a tombstone so colliding ownership remains visible;
@@ -3055,9 +3071,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   monotonic completion sequence. User-fault OOM authority also carries a
   waiter-required bit: it expires if no live waiter owns a ticket consumed by
   that cycle, so a handled failure or exited stressor cannot make a late pass
-  kill an unrelated process. Generic kernel allocation failures request
-  reclaim without authorizing OOM because fallible heap callers may handle the
-  error. Eager `mlock` population is an explicitly scoped non-fault OOM site:
+  kill an unrelated process. A kernel allocation that takes a page below `min`,
+  outside an interrupt, authorizes OOM without a waiter: the heap cannot wait for
+  memory, and the kill is still subject to the reserve predicate. That predicate
+  asks for the zone user memory comes from and for what Dma32 has to spare, not
+  for the sum of all zones. Eager `mlock` population is an explicitly scoped non-fault OOM site:
   when reserve pressure ends the synchronous population with `EAGAIN`, it
   republishes the request without the fault-waiter requirement so the failed
   syscall cannot leave every memory hog resident while later kernel work drains
