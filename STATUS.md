@@ -828,6 +828,17 @@ vendor smart-amplifier quirks (#776) and system power-transition
 reinitialization remain open. See
 [audio's implemented contract](audio/specification/spec.md).
 
+## AC'97 and AudioPCI sound
+
+`drivers/audio/{ac97,intel8x0,ens137x}` are ports of Linux v6.8's
+`snd-ac97-codec`, `snd-intel8x0` and `snd-ens1370`/`snd-ens1371`: the sound of
+PCs from about 1998 to 2005, and of QEMU's `AC97` and `ES1370`, VirtualBox and
+VMware. Tests run the drivers on models of the controllers that play what the
+DMA registers point to, for every chipset family, and across a system sleep.
+Cards that have port BARs only, such as the AudioPCI, bind on x86_64 only.
+Real hardware, the VirtualBox and VMware devices, and the chip-specific codec
+patches are untested.
+
 ## Desktop audio: stock PipeWire and WirePlumber
 
 Unmodified Fedora 43 PipeWire 1.4 and WirePlumber 0.5 run on the Fedora KDE

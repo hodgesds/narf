@@ -39,7 +39,9 @@ pub use narf_drivers_audio_acp::{
 };
 #[allow(unused_imports)]
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
+pub use narf_drivers_audio_ens137x as ens137x;
 pub use narf_drivers_audio_hda::{hda, hda_codec};
+pub use narf_drivers_audio_intel8x0 as intel8x0;
 pub mod hda_params;
 pub mod msbc;
 pub mod sbc;
@@ -527,6 +529,15 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "hda-pci", || {
         hda_params::register();
         hda::register_pci_driver();
+        InitResult::Ok
+    });
+    // The PCI sound of older machines and of virtual ones.
+    narf_init::register(Stage::Subsys, "snd-intel8x0", || {
+        intel8x0::register_pci_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "snd-ens137x", || {
+        ens137x::register_pci_driver();
         InitResult::Ok
     });
     // Native Phoenix ACP 6.3 PDM capture; PCI revision and ACPI gate probe.
