@@ -33,14 +33,32 @@
 //! one whose datapath cannot work is refused by name.
 
 use super::*;
-use narf_net::alt_proto::{self, AltInfo, AltKind};
+use narf_net::alt_proto::{self, AltInfo, AltKind, VsockOptions};
 
 /// `VMADDR_CID_ANY` / `VMADDR_PORT_ANY` (vm_sockets.h).
 const VMADDR_ANY: u32 = 0xffff_ffff;
 /// `VMADDR_CID_LOCAL`: the loopback CID.
 const VMADDR_CID_LOCAL: u32 = 1;
-// `VMADDR_CID_HOST` (2) is accepted as a connect/sendto destination
-// and looped back by the registry while no transport is bound.
+/// `VMADDR_CID_HOST`, accepted as a connect/sendto destination and
+/// looped back by the registry while no transport is bound.
+const VMADDR_CID_HOST: u32 = 2;
+/// The socket option level of AF_VSOCK, and its options (vm_sockets.h).
+const SOL_VSOCK: u32 = AF_VSOCK as u32;
+const SO_VM_SOCKETS_BUFFER_SIZE: u32 = 0;
+const SO_VM_SOCKETS_BUFFER_MIN_SIZE: u32 = 1;
+const SO_VM_SOCKETS_BUFFER_MAX_SIZE: u32 = 2;
+const SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD: u32 = 6;
+const SO_VM_SOCKETS_CONNECT_TIMEOUT_NEW: u32 = 8;
+
+/// The send half was shut: what a blocked AF_VSOCK send waits for besides
+/// room, and `vsock_poll` does not show. No poll event has this bit.
+pub(super) const SEND_SHUT: u32 = 1 << 16;
+/// The levels that an endpoint's readiness cell holds.
+pub(super) const LEVELS: u32 = narf_filesystem::POLL_IN
+    | narf_filesystem::POLL_OUT
+    | narf_filesystem::POLL_HUP
+    | crate::epoll::EPOLLRDHUP
+    | SEND_SHUT;
 
 /// Live `SocketFile`s by alt-protocol endpoint id, so a send /
 /// connect / shutdown / close can wake the peer socket's readiness
@@ -66,12 +84,7 @@ pub(super) fn wake_alt_socket(id: u32) {
             .and_then(|(_, w)| w.upgrade())
     };
     if let Some(sock) = sock {
-        let bits = sock.alt_poll_bits();
-        let both = narf_filesystem::POLL_IN
-            | narf_filesystem::POLL_OUT
-            | narf_filesystem::POLL_HUP
-            | crate::epoll::EPOLLRDHUP;
-        sock.dgram_readiness.set(bits & both, both & !bits);
+        let bits = sock.publish_alt_level(id);
         if bits != 0 {
             sock.dgram_readiness.notify(bits);
         }
@@ -87,6 +100,15 @@ fn wake_alt_pair(id: u32) {
     if let Some(peer) = alt_proto::alt_peer_id(id) {
         wake_alt_socket(peer);
     }
+}
+
+/// Close endpoint `id` and wake whoever that is an event for, a thread that
+/// still waits on the socket itself included.
+pub(super) fn close_alt_endpoint(id: u32) {
+    for told in alt_proto::alt_close(id) {
+        wake_alt_socket(told);
+    }
+    wake_alt_socket(id);
 }
 
 /// Map a registry errno onto the socket layer's error type.
@@ -130,12 +152,195 @@ impl SocketFile {
         }
     }
 
-    /// Poll bits for this alt-protocol endpoint.
-    pub(super) fn alt_poll_bits(&self) -> u32 {
-        match self.alt_id() {
-            Some(id) => alt_poll_bits_for(id, self.kind),
-            None => narf_filesystem::POLL_HUP,
+    /// Put the level of endpoint `id`, this socket's, into the readiness cell,
+    /// and return it.
+    pub(super) fn publish_alt_level(&self, id: u32) -> u32 {
+        let bits = alt_poll_bits(id, self.kind) & LEVELS;
+        self.dgram_readiness.set(bits, LEVELS & !bits);
+        bits
+    }
+
+    /// What a blocked send waits for.
+    pub(crate) fn send_wait_interest(&self) -> u32 {
+        let room = narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP;
+        if self.is_alt_stream() {
+            room | SEND_SHUT
+        } else {
+            room
         }
+    }
+
+    /// The network namespace whose names this socket binds and looks up.
+    fn alt_net_ns(&self) -> u64 {
+        if self.domain == AF_VSOCK {
+            alt_proto::vsock_name_ns(self.net_ns_id())
+        } else {
+            self.net_ns_id()
+        }
+    }
+
+    /// Tell the registry `SO_SNDBUF` and `SO_RCVBUF`, and wake the senders that
+    /// have room now (`sk_setsockopt`: "Wake up sending tasks if we upped the
+    /// value.").
+    pub(super) fn set_alt_buffers(&self, id: u32) {
+        let (sndbuf, rcvbuf) = {
+            let o = self.options.lock();
+            (o.sndbuf as usize, o.rcvbuf as usize)
+        };
+        for sender in alt_proto::alt_set_buffers(id, sndbuf, rcvbuf) {
+            wake_alt_socket(sender);
+        }
+        wake_alt_pair(id);
+    }
+
+    /// The errno for a socket option of `level` that AF_VSOCK does not know: a
+    /// datagram socket has those of SOL_SOCKET only (`vsock_dgram_ops`), another
+    /// one its own too (`vsock_connectible_setsockopt`).
+    fn vsock_level_error(&self, level: u32) -> Option<SockError> {
+        if self.domain != AF_VSOCK || level == SOL_SOCKET {
+            None
+        } else if self.kind == SOCK_DGRAM {
+            Some(SockError::NotSupported)
+        } else {
+            (level != SOL_VSOCK).then_some(SockError::NoProtoOpt)
+        }
+    }
+
+    /// `vsock_connectible_setsockopt`.
+    fn set_vsock_option(&self, id: u32, name: u32, value: &[u8]) -> Result<(), SockError> {
+        let word = |at: usize| {
+            value
+                .get(at..at + 8)
+                .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+                .ok_or(SockError::InvalidArg)
+        };
+        match name {
+            SO_VM_SOCKETS_BUFFER_SIZE
+            | SO_VM_SOCKETS_BUFFER_MIN_SIZE
+            | SO_VM_SOCKETS_BUFFER_MAX_SIZE => {
+                let size = u64::from_ne_bytes(word(0)?);
+                alt_proto::set_vsock_options(id, |o| match name {
+                    SO_VM_SOCKETS_BUFFER_SIZE => o.set_buffer_size(size),
+                    SO_VM_SOCKETS_BUFFER_MIN_SIZE => {
+                        o.buffer_min_size = size;
+                        o.set_buffer_size(o.buffer_size);
+                    }
+                    _ => {
+                        o.buffer_max_size = size;
+                        o.set_buffer_size(o.buffer_size);
+                    }
+                });
+                // `notify_buffer_size`: either end may have room now.
+                wake_alt_pair(id);
+                Ok(())
+            }
+            SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD | SO_VM_SOCKETS_CONNECT_TIMEOUT_NEW => {
+                let (sec, usec) = (i64::from_ne_bytes(word(0)?), i64::from_ne_bytes(word(8)?));
+                if sec < 0 || !(0..1_000_000).contains(&usec) || sec >= i64::MAX / 100 - 1 {
+                    return Err(SockError::Stack(errno::ERANGE as i32));
+                }
+                // Whole ticks (100 a second), and 0 for the default.
+                let ticks = sec as u64 * 100 + (usec as u64).div_ceil(10_000);
+                alt_proto::set_vsock_options(id, |o| {
+                    o.connect_timeout_ns = if ticks == 0 {
+                        VsockOptions::default().connect_timeout_ns
+                    } else {
+                        ticks.saturating_mul(10_000_000)
+                    };
+                });
+                Ok(())
+            }
+            _ => Err(SockError::NoProtoOpt),
+        }
+    }
+
+    /// `vsock_connectible_getsockopt`.
+    fn get_vsock_option(&self, id: u32, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        let Some(o) = alt_proto::vsock_options(id) else {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        };
+        let ns = o.connect_timeout_ns;
+        let (words, len) = match name {
+            SO_VM_SOCKETS_BUFFER_SIZE => ([o.buffer_size, 0], 8),
+            SO_VM_SOCKETS_BUFFER_MIN_SIZE => ([o.buffer_min_size, 0], 8),
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE => ([o.buffer_max_size, 0], 8),
+            SO_VM_SOCKETS_CONNECT_TIMEOUT_OLD | SO_VM_SOCKETS_CONNECT_TIMEOUT_NEW => {
+                ([ns / 1_000_000_000, ns % 1_000_000_000 / 1000], 16)
+            }
+            _ => return SocketOpResult::Err(SockError::NoProtoOpt),
+        };
+        if buf.len() < len {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        for (out, word) in buf[..len].chunks_exact_mut(8).zip(words) {
+            out.copy_from_slice(&word.to_ne_bytes());
+        }
+        SocketOpResult::OptValue { n: len }
+    }
+
+    /// Whether `dest`, a key of [`Self::alt_dest`], can be reached: it is an
+    /// address of this socket's own network namespace, or a CID that is
+    /// looped back.
+    fn alt_dest_is_local(&self, dest: u32) -> bool {
+        match self.domain {
+            AF_VSOCK => matches!(dest, VMADDR_CID_LOCAL | VMADDR_CID_HOST),
+            AF_INET => {
+                dest == 0 || narf_net::iface::is_local_addr_in(self.net_ns_id(), dest.to_be_bytes())
+            }
+            // `alt_dest` refuses every other IPv6 address itself.
+            _ => true,
+        }
+    }
+
+    /// A connection of the registry that is no SCTP or DCCP one: MPTCP or
+    /// AF_VSOCK.
+    fn is_alt_stream(&self) -> bool {
+        match self.domain {
+            AF_VSOCK => self.kind != SOCK_DGRAM,
+            AF_INET | AF_INET6 => self.kind == SOCK_STREAM && self.protocol == IPPROTO_MPTCP,
+            _ => false,
+        }
+    }
+
+    /// Whether a blocking send on this stream waits in place until all of
+    /// it is queued, one [`Self::stream_sendmsg`] after the other.
+    pub(crate) fn sends_in_units(&self) -> bool {
+        self.kind == SOCK_STREAM && (self.domain == AF_UNIX || self.is_alt_stream())
+    }
+
+    /// Whether a `write` or `writev` is one message, whatever its length: SCTP,
+    /// DCCP and AF_VSOCK without its streams.
+    pub(crate) fn writes_are_messages(&self) -> bool {
+        match self.domain {
+            AF_VSOCK => self.kind != SOCK_STREAM,
+            AF_INET | AF_INET6 => {
+                self.kind != SOCK_RAW && matches!(self.protocol, IPPROTO_SCTP | IPPROTO_DCCP)
+            }
+            _ => false,
+        }
+    }
+
+    /// Queue what there is room for of `buf` on a [`Self::sends_in_units`]
+    /// stream. `fds` and `cred` are for AF_UNIX.
+    pub(crate) fn stream_sendmsg(
+        &self,
+        buf: &[u8],
+        fds: Vec<ScmRightsFile>,
+        cred: Option<Ucred>,
+    ) -> Result<usize, SockError> {
+        if self.is_alt_stream() {
+            let id = self.alt_id().ok_or(SockError::NotConnected)?;
+            self.alt_send_to_peer(id, buf).map_err(alt_err)
+        } else {
+            self.unix_sendmsg(buf, fds, cred)
+        }
+    }
+
+    /// Send on the association of endpoint `id`, this socket's.
+    fn alt_send_to_peer(&self, id: u32, buf: &[u8]) -> Result<usize, i32> {
+        let sent = alt_proto::alt_send(id, buf)?;
+        wake_alt_pair(id);
+        Ok(sent)
     }
 
     /// Render an endpoint (addr, port) in this socket's family.
@@ -184,10 +389,26 @@ impl SocketFile {
         if self.domain == AF_VSOCK {
             let (cid, port) = parse_sockaddr_vm(addr)?;
             if bind {
+                // `__vsock_bind`: EINVAL for a socket that has a name comes
+                // before what is wrong with the new one.
+                let info = self.alt_id().and_then(alt_proto::alt_info);
+                if info.is_some_and(|i| i.bound || i.peer.is_some()) {
+                    return Err(SockError::InvalidArg);
+                }
                 // `vsock_bind`: only the local CID (or ANY) may be
                 // bound; anything else is not a local address.
                 if cid != VMADDR_ANY && cid != VMADDR_CID_LOCAL {
                     return Err(SockError::AddrNotAvail);
+                }
+                // `__vsock_bind_connectible`, `vmci_transport_dgram_bind`:
+                // ports up to LAST_RESERVED_PORT (1023) are reserved.
+                if port < u32::from(INET_PROT_SOCK)
+                    && !crate::handlers::task_capable(
+                        crate::handlers::current_task_id(),
+                        CAP_NET_BIND_SERVICE,
+                    )
+                {
+                    return Err(SockError::Access);
                 }
                 let cid = if cid == VMADDR_ANY { 0 } else { cid };
                 let port = if port == VMADDR_ANY { 0 } else { port };
@@ -200,6 +421,10 @@ impl SocketFile {
         }
         if self.domain == AF_INET6 {
             let (ip, port) = inet6_sockaddr(addr)?;
+            // `__inet6_bind` looks at the port before the address.
+            if bind && inet_port_denied(port) {
+                return Err(SockError::Access);
+            }
             let key = if ip == [0u8; 16] {
                 0
             } else if ip[..15] == [0u8; 15] && ip[15] == 1 {
@@ -248,7 +473,7 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                match alt_proto::alt_bind(id, dest, port) {
+                match alt_proto::alt_bind(id, self.alt_net_ns(), dest, port) {
                     Ok(_) => SocketOpResult::Ok(0),
                     Err(e) => SocketOpResult::Err(alt_err(e)),
                 }
@@ -267,11 +492,14 @@ impl SocketFile {
                 // An unbound listener autobinds an ephemeral port
                 // (`vsock_listen` / `inet_listen`).
                 if !info.bound {
-                    if let Err(e) = alt_proto::alt_bind(id, 0, 0) {
+                    if let Err(e) = alt_proto::alt_bind(id, self.alt_net_ns(), 0, 0) {
                         return SocketOpResult::Err(alt_err(e));
                     }
                 }
-                match alt_proto::alt_listen(id, backlog as usize) {
+                match alt_proto::alt_listen(
+                    id,
+                    narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize),
+                ) {
                     Ok(()) => {
                         wake_alt_socket(id);
                         SocketOpResult::Ok(0)
@@ -296,6 +524,16 @@ impl SocketFile {
                             accepted_id,
                         );
                         socket.set_local_cred(self.local_cred());
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                            socket.set_net_namespace(namespace);
+                        }
+                        // `sctp_copy_sock`, `mptcp_sk_clone_init`: the options
+                        // of the listener. AF_VSOCK has its own in the endpoint.
+                        if self.domain != AF_VSOCK {
+                            let options = self.options.lock().clone();
+                            *socket.options.lock() = options;
+                        }
                         wake_alt_socket(id);
                         let peer = socket.alt_peer_addr();
                         SocketOpResult::Accepted { socket, peer }
@@ -323,12 +561,17 @@ impl SocketFile {
                 if self.domain != AF_VSOCK && port == 0 {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                match alt_proto::alt_connect(id, dest, port) {
+                // Only local peers can be reached (see the module docs).
+                if !self.alt_dest_is_local(dest) && info.is_some_and(|i| i.peer.is_none()) {
+                    return SocketOpResult::Err(SockError::NetUnreach);
+                }
+                match alt_proto::alt_connect(id, self.alt_net_ns(), dest, port) {
                     Ok(()) => {
                         // The listener (stream) or bound peer
                         // (datagram) changed level too.
                         if let Some(listener) = alt_proto::alt_lookup(
                             info.map(|i| i.kind).unwrap_or(AltKind::VsockStream),
+                            self.alt_net_ns(),
                             dest,
                             port,
                         ) {
@@ -355,19 +598,19 @@ impl SocketFile {
                         Ok(v) => v,
                         Err(e) => return SocketOpResult::Err(e),
                     };
-                    let r = alt_proto::alt_sendto(id, dest, port, buf);
+                    if !self.alt_dest_is_local(dest) {
+                        return SocketOpResult::Err(SockError::NetUnreach);
+                    }
+                    let net = self.alt_net_ns();
+                    let r = alt_proto::alt_sendto(id, net, dest, port, buf);
                     if r.is_ok() {
-                        if let Some(peer) = alt_proto::alt_lookup(info.kind, dest, port) {
+                        if let Some(peer) = alt_proto::alt_lookup(info.kind, net, dest, port) {
                             wake_alt_socket(peer);
                         }
                     }
                     r
                 } else if info.peer.is_some() {
-                    let r = alt_proto::alt_send(id, buf);
-                    if r.is_ok() {
-                        wake_alt_pair(id);
-                    }
-                    r
+                    self.alt_send_to_peer(id, buf)
                 } else if self.alt_is_message(&info) {
                     return SocketOpResult::Err(SockError::DestAddrReq);
                 } else {
@@ -389,14 +632,19 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::NotConnected);
                 }
                 match alt_proto::alt_recv_from(id, buf, flags & MSG_PEEK != 0) {
-                    Ok((n, full, src_addr, src_port)) => {
+                    Ok(received) => {
                         wake_alt_socket(id);
+                        for sender in received.senders {
+                            wake_alt_socket(sender);
+                        }
+                        let (n, full) = (received.copied, received.full_len);
+                        let (src_addr, src_port) = received.source;
                         let peer = if self.alt_is_message(&info) && full > 0 {
                             Some(self.alt_sockaddr(src_addr, src_port))
                         } else {
                             self.alt_peer_addr()
                         };
-                        if full > n && self.alt_is_message(&info) {
+                        if full > n {
                             SocketOpResult::ReceivedTruncated {
                                 copied: n,
                                 full_len: full,
@@ -437,20 +685,43 @@ impl SocketFile {
                 None => SocketOpResult::Err(SockError::NotConnected),
             },
             SocketOp::SetSockOpt { level, name, value } => {
-                self.handle_setsockopt(level, name, value)
+                if let Some(e) = self.vsock_level_error(level) {
+                    return SocketOpResult::Err(e);
+                }
+                if self.domain == AF_VSOCK && level == SOL_VSOCK {
+                    return match self.set_vsock_option(id, name, value) {
+                        Ok(()) => SocketOpResult::Ok(0),
+                        Err(e) => SocketOpResult::Err(e),
+                    };
+                }
+                let result = self.handle_setsockopt(level, name, value);
+                if level == SOL_SOCKET {
+                    self.set_alt_buffers(id);
+                }
+                result
             }
-            SocketOp::GetSockOpt { level, name, buf } => self.handle_getsockopt(level, name, buf),
+            SocketOp::GetSockOpt { level, name, buf } => {
+                if let Some(e) = self.vsock_level_error(level) {
+                    return SocketOpResult::Err(e);
+                }
+                if self.domain == AF_VSOCK && level == SOL_VSOCK {
+                    return self.get_vsock_option(id, name, buf);
+                }
+                self.handle_getsockopt(level, name, buf)
+            }
         }
     }
 }
 
 /// Poll bits for alt-protocol endpoint `id` of socket type `kind`,
 /// from its registry snapshot. A listener is readable with a
-/// pending connection; a connected endpoint is writable until its
-/// send half shuts and readable with queued data or a receive EOF;
-/// an unconnected stream socket reports the TCP_CLOSE `HUP|OUT`
+/// pending connection; an endpoint is writable while a send has room, and
+/// readable with queued data or a receive EOF. After its send half shut, an
+/// AF_VSOCK one is no longer writable (`vsock_poll`), another always is
+/// (`tcp_poll`); [`SEND_SHUT`] says so for both.
+/// An unconnected stream socket reports the TCP_CLOSE `HUP|OUT`
 /// the other stream families report, a datagram one `OUT`.
-pub(super) fn alt_poll_bits_for(id: u32, kind: u32) -> u32 {
+pub(super) fn alt_poll_bits(id: u32, kind: u32) -> u32 {
     use narf_filesystem::{POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
     let Some(info) = alt_proto::alt_info(id) else {
         return POLL_HUP;
@@ -472,7 +743,13 @@ pub(super) fn alt_poll_bits_for(id: u32, kind: u32) -> u32 {
             bits |= crate::epoll::EPOLLRDHUP;
         }
     }
-    if !info.shutdown_wr {
+    let writable = if info.shutdown_wr {
+        bits |= SEND_SHUT;
+        !info.kind.is_vsock()
+    } else {
+        info.has_room
+    };
+    if writable {
         bits |= POLL_OUT | POLL_WRNORM;
     }
     if info.peer.is_none() && kind == SOCK_STREAM {

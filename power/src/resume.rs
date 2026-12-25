@@ -58,6 +58,32 @@ impl AsyncSystemPm for BatteryAcResume {
     }
 }
 
+/// `random_nb`: the random pool hears of every sleep, and is seeded again after
+/// it. Hibernation is one, for the machine that is restored too.
+#[derive(Debug)]
+struct RandomResume;
+
+impl AsyncSystemPm for RandomResume {
+    fn prepare_suspend(&self) -> SystemPmFuture<'_> {
+        Box::pin(async {
+            narf_filesystem::csprng::pm_notification(false);
+            Ok::<(), DevicePmError>(())
+        })
+    }
+
+    fn resume_from_suspend(&self) -> SystemPmFuture<'_> {
+        Box::pin(async {
+            narf_filesystem::csprng::pm_notification(true);
+            Ok::<(), DevicePmError>(())
+        })
+    }
+}
+
+/// `register_pm_notifier(&random_nb)`.
+pub fn install_random_hook() {
+    crate::system_pm::register_async_system_pm("random", Arc::new(RandomResume));
+}
+
 /// Register (or replace, by name) the battery / AC resume hook.
 /// Called once from the `Stage::Late` `power-battery-ac-resume`
 /// initcall; the hook runs on every S3 and s2idle resume after

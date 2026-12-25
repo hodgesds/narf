@@ -59,9 +59,12 @@ pub(crate) enum Held {
     FanotifyGroups,
     /// `fs.fanotify.max_user_marks`.
     FanotifyMarks,
+    /// `fs.epoll.max_user_watches`. Linux has this in `struct user_struct`
+    /// (`epoll_watches`), so it is counted as [`Counted::RightsInFlight`] is.
+    EpollWatches,
 }
 
-const HELD: usize = 5;
+const HELD: usize = 6;
 
 impl Held {
     /// The sysctl. LINUX-GAP: it is one for all user namespaces. Linux has one
@@ -79,6 +82,7 @@ impl Held {
             Self::InotifyWatches => sys_fs::inotify_max_user_watches(),
             Self::FanotifyGroups => sys_fs::fanotify_max_user_groups(),
             Self::FanotifyMarks => sys_fs::fanotify_max_user_marks(),
+            Self::EpollWatches => sys_fs::epoll_max_user_watches(),
         };
         i64::try_from(max).unwrap_or(i64::MAX)
     }
