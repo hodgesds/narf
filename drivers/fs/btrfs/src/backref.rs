@@ -305,6 +305,9 @@ pub(crate) struct RefOverlay {
     /// The extent item of every tree block this overlay freed, as it stood
     /// just before its last reference went, for the pre-write audit.
     pub(crate) freed_bodies: BTreeMap<u64, Vec<u8>>,
+    /// Data extents whose last reference went through this overlay, for the
+    /// commit to free `(bytenr, len)`.
+    pub(crate) released_data: Vec<(u64, u64)>,
 }
 
 impl RefOverlay {
@@ -328,6 +331,8 @@ impl RefOverlay {
         for (addr, body) in &other.freed_bodies {
             self.freed_bodies.insert(*addr, body.clone());
         }
+        self.released_data
+            .extend(other.released_data.iter().copied());
         Ok(())
     }
 
@@ -410,6 +415,24 @@ impl RefOverlay {
         target: Target,
     ) -> Result<Vec<u8>, FsError> {
         Ok(self.item(vol, extent_root, target).await?.1)
+    }
+
+    /// Whether `target` is referred to by `kind` (`check_ref_exists`).
+    pub(crate) async fn holds<B: BlockDevice + 'static>(
+        &self,
+        vol: &BtrfsVolume<B>,
+        extent_root: u64,
+        target: Target,
+        kind: RefKind,
+    ) -> Result<bool, FsError> {
+        let (key, body) = self.item(vol, extent_root, target).await?;
+        if find_inline(&body, &key, kind)?.is_ok() {
+            return Ok(true);
+        }
+        let keyed = self
+            .find_keyed(vol, extent_root, target.bytenr(), kind)
+            .await?;
+        Ok(keyed.is_some())
     }
 
     /// Set `FULL_BACKREF` on a tree block (`btrfs_set_disk_extent_flags`).

@@ -77,6 +77,7 @@ use narf_filesystem::{FsError, NewDirAttrs};
 use crate::allocator::Allocator;
 
 pub(crate) mod chunk_alloc;
+pub(crate) mod drop_tree;
 pub(crate) mod fileops;
 mod free_space;
 #[cfg(feature = "kernel-test")]
@@ -1952,7 +1953,8 @@ pub(crate) fn background_task_spec() -> narf_scheduler::TaskSpec {
 }
 
 /// The reaper task's body: asleep until an unlinked inode's last reference
-/// goes (`MmapAnchor`'s drop wakes it), then the delayed iputs.
+/// goes (`MmapAnchor`'s drop wakes it), then the delayed iputs, and the deleted
+/// subvolumes that nothing holds.
 pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
     weak: alloc::sync::Weak<crate::volume::VolCore<B>>,
 ) {
@@ -1968,7 +1970,33 @@ pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
             continue;
         }
         let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
+        drop(core);
         view.run_delayed_iputs_waiting().await;
+        drop(view);
+        drop_dead_roots(&weak).await;
+    }
+}
+
+/// Drop the deleted subvolumes that nothing holds, a transaction at a time.
+/// Between two of them this holds nothing of the filesystem: once the last
+/// mount is gone the next one does not start (`btrfs_need_cleaner_sleep`), and
+/// a later mount goes on.
+pub(crate) async fn drop_dead_roots<B: BlockDevice + 'static>(
+    weak: &alloc::sync::Weak<crate::volume::VolCore<B>>,
+) {
+    let mut pass = crate::dead_roots::Pass::default();
+    while let Some(core) = weak.upgrade() {
+        if core.is_core_read_only() {
+            return;
+        }
+        let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
+        drop(core);
+        let more = view.clean_dead_roots_step(&mut pass).await;
+        drop(view);
+        if !more {
+            return;
+        }
+        step_break().await;
     }
 }
 
@@ -2016,7 +2044,7 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
                     // interval: an orphan whose eviction was given up on, or
                     // whose last reference went while a pass was past it,
                     // is not left until something else wakes the reaper.
-                    if core.orphan_count() != 0 {
+                    if core.orphan_count() != 0 || core.has_dead_roots() {
                         core.wake_reaper();
                     }
                     let open = core
@@ -4591,8 +4619,8 @@ fn normalize_cow_header(buf: &mut [u8], tree_id: u64) {
 /// `full_backref_released` is the caller's statement that it has already
 /// moved the block's children off their `FULL_BACKREF` refs (Linux
 /// `update_ref_for_cow`'s `refs == 1` branch: `btrfs_inc_ref(cow)` then
-/// `btrfs_dec_ref(buf, full_backref)`), which is the only way such a block
-/// becomes freeable. Pure: the unit of the refusal tests.
+/// `btrfs_dec_ref(buf, full_backref)`) or dropped them with the block
+/// ([`drop_tree`]), which is the only way such a block becomes freeable. Pure: the unit of the refusal tests.
 pub(crate) fn check_freeable_tree_block(
     body: &[u8],
     non_skinny: bool,
@@ -4615,7 +4643,17 @@ pub(crate) fn check_freeable_tree_block(
     } else {
         24
     };
-    if body.len() != at + 9 || body[at] != TREE_BLOCK_REF_KEY {
+    // A caller that dropped the reference itself named it: from a parent
+    // block, or in an item of its own.
+    let sole = match body.get(at) {
+        Some(&TREE_BLOCK_REF_KEY) => body.len() == at + 9,
+        Some(&crate::backref::SHARED_BLOCK_REF_KEY) => {
+            full_backref_released && body.len() == at + 9
+        }
+        Some(_) => false,
+        None => full_backref_released && body.len() == at,
+    };
+    if !sole {
         return Err("tree block's only reference is not one inline TREE_BLOCK_REF");
     }
     let hflags = le64(header, HDR_FLAGS).map_err(|_| "short node header")?;
@@ -4917,7 +4955,7 @@ async fn resolve_ref_changes<B: BlockDevice + 'static>(
         ov.add(vol, extent_root, data_target(id), data_kind(id))
             .await?;
     }
-    let mut released = Vec::new();
+    let mut released = core::mem::take(&mut ov.released_data);
     for id in &txn.dropped_data {
         if ov
             .drop_ref(vol, extent_root, data_target(id), data_kind(id))
@@ -5715,6 +5753,11 @@ async fn prepare_quota_tree<B: BlockDevice + 'static>(
                     continue;
                 };
                 let root_item = leaf_item_data(change.root_logical, slot)?;
+                // Half of a deleted subvolume's tree is no tree to walk: once
+                // its blocks go it accounts for nothing.
+                if drop_tree::is_dropping(root_item)? {
+                    continue;
+                }
                 let root = le64(root_item, 176)?;
                 root_extents.insert(id, qgroup_root_extents(vol, change.pending, root).await?);
             }
@@ -7789,6 +7832,10 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
 ) -> Result<u64, FsError> {
     let name_bytes = name.as_bytes();
     check_subvol_name(name)?;
+    // `btrfs_mksubvol`: nothing is made in a deleted subvolume.
+    if vol.subvol_is_dead(vol.fs_tree_id()) {
+        return Err(FsError::NotFound);
+    }
     // Not a batchable operation: it reads the extent/csum/root/free-space
     // trees and builds its own allocator, all of which an open batch has left
     // at their pre-batch state while holding space and fs-tree blocks only the
@@ -8002,6 +8049,10 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
 ) -> Result<u64, FsError> {
     let name_bytes = name.as_bytes();
     check_subvol_name(name)?;
+    // `create_snapshot`: nothing is made of or in a deleted subvolume.
+    if vol.subvol_is_dead(source_id) || vol.subvol_is_dead(vol.fs_tree_id()) {
+        return Err(FsError::NotFound);
+    }
     // Not a batchable operation, like `create_subvolume`: it reads the
     // extent/csum/root/free-space trees and builds its own allocator, all
     // of which an open batch has left at their pre-batch state while
@@ -8240,9 +8291,11 @@ async fn require_exclusive_extent<B: BlockDevice + 'static>(
     Ok(())
 }
 
-/// Delete a direct child subvolume by name or id. A root with other holders is
-/// detached with one delayed metadata-ref drop; the final holder walks and
-/// reclaims the complete tree plus its direct data references.
+/// Delete a direct child subvolume by name or id (Linux
+/// `btrfs_delete_subvolume`): its name and the root tree's records of where it
+/// is go, and its root item is marked deleted and named by an orphan item, all
+/// in one transaction. The tree stays for whoever has it open or mounted; its
+/// space is given back afterwards ([`crate::dead_roots`]).
 pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
@@ -8285,10 +8338,9 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         }
     }
     let (name, child_id, dir_index) = found.ok_or(FsError::NotFound)?;
-    // Linux refuses to delete a subvolume some mount is rooted at; with one
-    // core per filesystem that includes every other mount, not just this one.
-    if child_id == vol.fs_tree_id() || vol.subvol_mount_count(child_id) > 0 {
-        return Err(FsError::Busy);
+    // No subvolume is in itself, but a damaged one may say so.
+    if child_id == vol.fs_tree_id() {
+        return Err(FsError::InvalidData);
     }
     // `may_destroy_subvol`: nor the one a mount without `subvol=` starts at.
     // Deleted, it would leave a filesystem no such mount can open.
@@ -8310,18 +8362,12 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     }
     let dir_remaining = remove_dir_item(&dir_item, &name)?;
 
-    let root_start = BtrfsKey::new(child_id, format::ROOT_ITEM_KEY, 0);
-    let root_cursor = btree::Cursor::seek(vol, root_tree, &root_start).await?;
-    let (root_item_key, root_item) = match root_cursor.current()? {
-        Some((key, body)) if key.objectid == child_id && key.item_type == format::ROOT_ITEM_KEY => {
-            (key, body.to_vec())
-        }
-        _ => return Err(FsError::NotFound),
-    };
-    let (child_root, child_level) = roots::find_root(vol, root_tree, child_id).await?;
-    let child_node = vol.read_node(child_root).await?;
-    let child_owner = le64(&child_node, HDR_OWNER)?;
-    let child_root_refs = metadata_root_refcount(vol, child_root, child_level, child_id).await?;
+    let (root_item_key, mut root_item) = roots::find_root_item(vol, root_tree, child_id)
+        .await?
+        .ok_or(FsError::NotFound)?;
+    if root_item.len() < drop_tree::ROOT_ITEM_DROP_END {
+        return Err(FsError::InvalidData);
+    }
 
     // Linux's `may_destroy_subvol()` refuses to remove a root that still owns
     // child ROOT_REFs. Those child roots are independent subvolumes and must be
@@ -8335,46 +8381,6 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         Some((key, _)) if key.objectid == child_id && key.item_type == format::ROOT_REF_KEY
     ) {
         return Err(FsError::Busy);
-    }
-
-    let mut dropped_meta = Vec::new();
-    let mut dropped_data = Vec::new();
-    let mut child_blocks = Vec::new();
-    if child_root_refs > 1 {
-        // Other roots still name the entire tree, so deletion is one metadata
-        // root-ref drop regardless of the number of descendant blocks/items.
-        dropped_meta.push(MetaRefId {
-            bytenr: child_root,
-            level: child_level,
-            ref_root: child_id,
-        });
-    } else {
-        let (child_logical, blocks) = read_fs_oversized(vol, child_root).await?;
-
-        // This is either an ordinary private tree or the final holder of a
-        // formerly-shared tree. In both cases all blocks and direct data refs
-        // are now exclusive and can be retired together.
-        let (extent_root, _) =
-            roots::find_root(vol, root_tree, format::EXTENT_TREE_OBJECTID).await?;
-        for &(addr, block_level) in &blocks {
-            let ref_owner = if addr == child_root {
-                child_id
-            } else {
-                child_owner
-            };
-            require_exclusive_extent(
-                vol,
-                extent_root,
-                BtrfsKey::new(addr, format::METADATA_ITEM_KEY, u64::from(block_level)),
-                TREE_BLOCK_REF_KEY,
-                ref_owner,
-                0,
-                0,
-            )
-            .await?;
-        }
-        dropped_data = collect_data_refs(&child_logical, child_owner)?;
-        child_blocks = blocks;
     }
 
     let gen = vol
@@ -8413,43 +8419,60 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     let parent_commit = fs_commit_from(parent_out, gen, vol.csum_type())?;
 
     let parent_id = vol.fs_tree_id();
-    let root_edits = alloc::vec![
-        Edit::Delete(root_item_key),
-        Edit::Delete(BtrfsKey::new(child_id, format::ROOT_BACKREF_KEY, parent_id,)),
-        Edit::Delete(BtrfsKey::new(parent_id, format::ROOT_REF_KEY, child_id,)),
-    ];
+    let back_ref = BtrfsKey::new(child_id, format::ROOT_BACKREF_KEY, parent_id);
+    let forward_ref = BtrfsKey::new(parent_id, format::ROOT_REF_KEY, child_id);
     // Validate the relationship before the root-tree delete turns it into a
     // hard transaction error halfway through construction.
-    for key in root_edits.iter().filter_map(|edit| match edit {
-        Edit::Delete(key) => Some(key),
-        Edit::Upsert(_, _) => None,
-    }) {
+    for key in [&back_ref, &forward_ref] {
         if btree::find_item(vol, root_tree, key).await?.is_none() {
             return Err(FsError::InvalidData);
         }
     }
+    let (child_root, child_level, _) = roots::decode_root(&root_item)?;
+    let uuids = [
+        (
+            format::UUID_KEY_SUBVOL,
+            root_item.get(247..263).map(<[u8]>::to_vec),
+        ),
+        (
+            format::UUID_KEY_RECEIVED_SUBVOL,
+            root_item.get(279..295).map(<[u8]>::to_vec),
+        ),
+    ];
+    let flags = drop_tree::mark_deleted(&mut root_item)?;
+    let mut root_edits = alloc::vec![
+        Edit::Delete(root_item_key),
+        Edit::Upsert(root_item_key, root_item),
+        Edit::Delete(back_ref),
+        Edit::Delete(forward_ref),
+    ];
+    let orphan = crate::orphans::key(child_id);
+    if btree::find_item(vol, root_tree, &orphan).await?.is_none() {
+        root_edits.push(Edit::Upsert(orphan, Vec::new()));
+    }
 
     let mut extra_trees = Vec::new();
-    if let (Some(uuid), Some((uuid_root, uuid_level))) = (
-        root_item.get(247..263),
-        roots::find_optional_root(vol, root_tree, format::UUID_TREE_OBJECTID).await?,
-    ) {
-        let uuid_key = BtrfsKey::new(
-            u64::from_le_bytes(uuid[..8].try_into().unwrap()),
-            format::UUID_KEY_SUBVOL,
-            u64::from_le_bytes(uuid[8..].try_into().unwrap()),
-        );
-        if btree::find_item(vol, uuid_root, &uuid_key).await?.is_none() {
-            return Err(FsError::InvalidData);
+    if let Some((uuid_root, uuid_level)) =
+        roots::find_optional_root(vol, root_tree, format::UUID_TREE_OBJECTID).await?
+    {
+        let mut uuid_edits = Vec::new();
+        for (item_type, uuid) in uuids {
+            let Some(uuid) = uuid.filter(|uuid| uuid.iter().any(|&byte| byte != 0)) else {
+                continue;
+            };
+            let key = BtrfsKey::new(le64(&uuid, 0)?, item_type, le64(&uuid, 8)?);
+            uuid_edits.extend(uuid_tree_remove(vol, uuid_root, key, child_id).await?);
         }
-        let uuid_out = PathCow::new(vol, gen, uuid_root, uuid_level)
-            .await?
-            .apply(&mut alloc, &[Edit::Delete(uuid_key)])
-            .await?;
-        extra_trees.push(ExtraTree {
-            owner: format::UUID_TREE_OBJECTID,
-            commit: fs_commit_from(uuid_out, gen, vol.csum_type())?,
-        });
+        if !uuid_edits.is_empty() {
+            let uuid_out = PathCow::new(vol, gen, uuid_root, uuid_level)
+                .await?
+                .apply(&mut alloc, &uuid_edits)
+                .await?;
+            extra_trees.push(ExtraTree {
+                owner: format::UUID_TREE_OBJECTID,
+                commit: fs_commit_from(uuid_out, gen, vol.csum_type())?,
+            });
+        }
     }
 
     vol.retire_subvol_id(child_id);
@@ -8460,27 +8483,53 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         Txn {
             chunk_alloc: None,
             fs: parent_commit,
-            dropped_data,
+            dropped_data: Vec::new(),
             added_data: Vec::new(),
             added_meta: Vec::new(),
-            dropped_meta,
+            dropped_meta: Vec::new(),
             new_data: Vec::new(),
             new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
-            retired_meta: child_blocks,
+            retired_meta: Vec::new(),
             qgroup_create: None,
-            qgroup_delete: Some(child_id),
+            qgroup_delete: None,
             qgroup_edits: Vec::new(),
             skip_qgroup_recount: false,
             incompat_flags_add: 0,
         },
     )
     .await?;
-    vol.note_subvol_deleted(child_id);
-    vol.prune_cache_generations(child_id);
+    vol.note_subvol_deleted(child_id, (child_root, child_level), flags);
     Ok(())
+}
+
+/// The edits that take subvolume `id` out of the uuid tree's item `key`
+/// (Linux `btrfs_uuid_tree_remove`): the item is a list of ids. One that does
+/// not have it is left as it is.
+async fn uuid_tree_remove<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    uuid_root: u64,
+    key: BtrfsKey,
+    id: u64,
+) -> Result<Option<Edit>, FsError> {
+    let Some(body) = btree::find_item(vol, uuid_root, &key).await? else {
+        return Ok(None);
+    };
+    let left: Vec<u8> = body
+        .chunks(8)
+        .filter(|entry| **entry != id.to_le_bytes())
+        .flatten()
+        .copied()
+        .collect();
+    Ok(if left.len() == body.len() {
+        None
+    } else if left.is_empty() {
+        Some(Edit::Delete(key))
+    } else {
+        Some(Edit::Upsert(key, left))
+    })
 }
 
 /// A namespace operation's parent must be a live directory: not a regular

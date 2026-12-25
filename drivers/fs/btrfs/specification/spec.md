@@ -226,10 +226,7 @@ dropped with the directory (rmdir, a rename over it, orphan eviction) and
 with its tree (subvolume deletion). A subvolume's id is given once while the
 filesystem is mounted (`btrfs_get_free_objectid`), and so is an inode number of
 a tree (`btrfs_root::free_objectid`, which starts above the highest on disk the
-first time that something is made in the tree). What is still open in a
-deleted subvolume can be asked for its attributes and synced; everything else
-is `NotFound` and never means a later one. Linux keeps the deleted tree until
-its last open inode is gone. Unlike Linux, an open directory does not
+first time that something is made in the tree). Unlike Linux, an open directory does not
 snapshot its last index (`btrfs_opendir`'s `last_index`), so a listing can
 return a name that was renamed within the directory after it began.
 
@@ -349,6 +346,34 @@ space is not reclaimed yet, those being evicted now, and the evictions done
 and failed since mount.
 Read-only mounts do not recover orphans. Final-view Drop only makes previously
 accepted changes durable, leaving any unreaped orphan record for recovery.
+
+Deleting a subvolume (`write::destroy_subvolume`, Linux
+`btrfs_delete_subvolume`) is one transaction that does not look at its tree:
+the name and the root refs go, the subvolume leaves its entries of the uuid
+tree, and its root item gets `refs = 0`, `BTRFS_ROOT_SUBVOL_DEAD` and an orphan
+item in the root tree. No mount and no lookup finds it after that. Whoever has
+an inode of it open or mapped, or a mount in it, goes on reading and writing its
+tree; an `fsync` there commits. `VolCore::begin_drop` marks the tree as being
+dropped and then looks for such holders, and everyone who takes hold of a
+subvolume looks for that mark afterwards, so no tree is dropped under a holder.
+The background reaper drops it (`src/dead_roots.rs`, `write/drop_tree.rs`; Linux
+`btrfs_clean_one_deleted_snapshot`, `btrfs_drop_snapshot`), woken by the last
+handle or mount, or by the commit timer. Each step is a transaction of its own
+that changes about 2048 references (128 when metadata space is short) and
+commits with it, in the root item, the key and level it came to
+(`drop_progress`, `drop_level`). A block only this tree refers to is freed
+after what it refers to; one that others refer to loses this tree's reference,
+and if this tree made it, its children are first moved from its owner's name to
+the block's (`FULL_BACKREF`), all the way down. Every freed block still passes
+the commit's audit. Between two steps the reaper holds nothing of the
+filesystem, so no step starts after the last unmount
+(`btrfs_need_cleaner_sleep`). The last step deletes the root item, the orphan
+item and the qgroup. A mount for writing finds what is left by the orphan items
+(`btrfs_find_orphan_roots`) and goes on, from the first block that the tree
+still holds (`check_ref_exists`), and does not give their ids again; it deletes
+an orphan item without a subvolume. A tree that turns out damaged is left as it
+is, its space in use, until the next mount (`drivers/fs/btrfs/deadsubvol`,
+`src/tests/dead_subvolumes.rs`).
 
 Read repair (`src/repair.rs`; Linux `btrfs_repair_io_failure`). A read of a
 mirrored range (DUP, RAID1/1C3/1C4, RAID10) that verified a good copy after

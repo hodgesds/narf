@@ -107,7 +107,7 @@ real laptop's btrfs root looks like.
   batch takes operations of every subvolume, and counts the references its trees
   change in one place, so a subvolume and its snapshot are written side by side.
   Mounts of the same subvolume share its live root. A
-  mounted subvolume cannot be deleted (`Busy`). A read-only view of a
+  mounted subvolume can be deleted, and goes on for its mounts. A read-only view of a
   writable core refuses writes, and a read-write mount of a read-only core
   makes it writable unless a member device or the feature set forbids that.
   The core is freed when its last mount goes. `compress=` is recorded, but new
@@ -160,12 +160,14 @@ real laptop's btrfs root looks like.
   un-shares only the blocks on its own path (`backref.rs`,
   `update_ref_for_cow`).
 - Legacy `BTRFS_IOC_SNAP_DESTROY` and V2 deletion by name or subvolume id.
-  The parent namespace, root refs/item, UUID index, checksums, extent tree and
-  free-space tree update in one transaction. The tree is walked and reclaimed;
-  shared data loses only the deleted root's backref and is reclaimed with its
-  checksum/free space only after the final reference disappears. A tree that
-  still shares metadata blocks with another — a snapshot, or a subvolume that
-  has one — is refused as `Unsupported` until those blocks are un-shared.
+  As in Linux (`btrfs_delete_subvolume`) that takes the name, the root refs and
+  the UUID index entries away and marks the root item deleted, in one small
+  transaction. The tree stays readable and writable while a file or directory
+  of it is open or mapped or it is mounted. After that the reaper drops it
+  (`btrfs_drop_snapshot`): a bounded number of references per transaction, its
+  progress in the root item, so a mount goes on where the last one stopped.
+  Blocks a snapshot shares only lose the deleted tree's reference; a data
+  extent goes, with its checksums, with its last one.
   A target that still owns nested subvolumes returns `Busy`/`ENOTEMPTY`; deleting
   those children first and retrying removes the hierarchy bottom-up.
 - **statfs** reports total/free blocks (free approximated from the superblock's

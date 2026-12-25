@@ -39,6 +39,7 @@ pub mod crash_check;
 pub mod csum;
 pub mod cycles;
 pub mod databuf;
+pub(crate) mod dead_roots;
 pub mod decompress_cache;
 pub(crate) mod device_opts;
 pub mod dir;

@@ -473,10 +473,6 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// it runs.
     async fn refresh_inode(&self) -> Result<InodeItem, FsError> {
         let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
-        // Its tree is gone: the inode as last read, as Linux's in memory.
-        if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
-            return Ok(self.inode());
-        }
         let _reader = vol.begin_reader();
         let seq = self
             .anchor
@@ -651,16 +647,10 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     }
 
     /// The volume this node reads through. `NotFound` once the filesystem was
-    /// unmounted or the node's own subvolume deleted.
-    ///
-    /// LINUX-GAP: Linux keeps a deleted subvolume's tree until the last inode
-    /// of it is gone (`btrfs_add_dead_root`), so what is open goes on working.
+    /// unmounted. A deleted subvolume's tree stays for as long as a node of it
+    /// does ([`crate::dead_roots`]).
     fn volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
-        let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
-        if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
-            return Err(FsError::NotFound);
-        }
-        Ok(vol)
+        self.vol.upgrade().ok_or(FsError::NotFound)
     }
 
     /// The volume a mutation of this node operates through
@@ -1287,8 +1277,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             format::ROOT_ITEM_KEY => {
                 let (root_tree, _) = vol.root_tree_root();
                 let (subvol_root, lvl, flags) =
-                    crate::roots::find_root_with_flags(&**vol, root_tree, entry.location.objectid)
-                        .await?;
+                    crate::roots::find_live_root(&**vol, root_tree, entry.location.objectid)
+                        .await?
+                        .ok_or(FsError::NotFound)?;
                 // Track it live (#3275): its root follows commits
                 // and mutations can take a view of its tree.
                 vol.track_subvol(entry.location.objectid, subvol_root, lvl, flags);
@@ -1297,13 +1288,18 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
                 }
                 let ino = format::FIRST_FREE_OBJECTID;
                 let child = vol.load_inode_in(subvol_root, ino).await?;
-                Ok(BtrfsNode::new_in_subvolume(
+                let node = BtrfsNode::new_in_subvolume(
                     vol.self_weak.clone(),
                     subvol_root,
                     entry.location.objectid,
                     ino,
                     child,
-                ))
+                );
+                // Deleted meanwhile, and nothing held it before this node.
+                if vol.subvol_is_dropped(entry.location.objectid) {
+                    return Err(FsError::NotFound);
+                }
+                Ok(node)
             }
             _ => Err(FsError::NotFound),
         }
@@ -1509,7 +1505,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
             let vol = self.vol.upgrade().ok_or(FsError::NotFound)?;
             // `btrfs_log_inode_parent`: an inode of a deleted root is not
             // logged, the transaction is committed instead.
-            if self.tree_id.is_some_and(|id| vol.subvol_is_dead(id)) {
+            if vol.subvol_is_dead(self.tree_id.unwrap_or_else(|| vol.fs_tree_id())) {
                 return vol.sync_to_disk_exclusive().await;
             }
             let vol = match self.tree_id {

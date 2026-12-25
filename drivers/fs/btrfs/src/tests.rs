@@ -30,6 +30,7 @@ mod commit_handover;
 mod commit_scale;
 mod concurrent_ops;
 mod data_cache;
+mod dead_subvolumes;
 mod default_acl;
 mod dir_xattr;
 mod discard;
@@ -2135,6 +2136,12 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_mount_and_ls);
 
 // ── Phase 5: FileOps read ──────────────────────────────────────────
 
+/// Drop the trees of deleted subvolumes that nothing holds, as the background
+/// reaper does; it is off in tests.
+fn drop_deleted_subvolumes<B: narf_block::BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
+    poll_once(vol.clean_dead_roots()).is_some()
+}
+
 fn read_all(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
     let mut buf = alloc::vec![0u8; size];
     match poll_once(file.read(0, &mut buf))? {
@@ -2545,6 +2552,9 @@ fn smoke_btrfs_qgroup_accounting_and_inheritance() -> TestResult {
         ) {
             return TestResult::Fail("quota subvolume/snapshot deletion failed");
         }
+    }
+    if !drop_deleted_subvolumes(&top) {
+        return TestResult::Fail("the deleted quota subvolumes were not dropped");
     }
     if qgroup_item(&top, format::QGROUP_INFO_KEY, child_id).is_some()
         || qgroup_item(&top, format::QGROUP_LIMIT_KEY, child_id).is_some()
@@ -3117,6 +3127,9 @@ fn smoke_btrfs_simple_quota_lifecycle() -> TestResult {
         Some(Ok(()))
     ) {
         return TestResult::Fail("simple shared-root source deletion failed");
+    }
+    if !drop_deleted_subvolumes(&top_for_delete) {
+        return TestResult::Fail("the deleted source was not dropped");
     }
     let orphan_usage = qgroup_item(&top_for_delete, format::QGROUP_INFO_KEY, child_id)
         .and_then(|body| format::le64(&body, 8).ok())
@@ -9693,6 +9706,9 @@ fn smoke_btrfs_shared_root_snapshot_lifecycle() -> TestResult {
     ) {
         return TestResult::Fail("final shared-root snapshot deletion failed");
     }
+    if !drop_deleted_subvolumes(&parent) {
+        return TestResult::Fail("the deleted snapshot was not dropped");
+    }
     // Batched commits: durable only once synced, as a real unmount would
     // flush. Without it this would assert UNSYNCED data survives.
     let _ = poll_once(parent.sync_to_disk());
@@ -9770,6 +9786,9 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
     ) {
         return TestResult::Fail("legacy subvolume destroy failed");
     }
+    if !drop_deleted_subvolumes(&vol) {
+        return TestResult::Fail("the deleted subvolume was not dropped");
+    }
     // Batched commits: the destroy above only staged its superblock, so the
     // mount below would still find the subvolume on disk. The sync belongs
     // here rather than beside the mount, which sits inside a `matches!`
@@ -9833,6 +9852,9 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
         Some(Ok(_))
     ) {
         return TestResult::Fail("V2 name snapshot destroy failed");
+    }
+    if !drop_deleted_subvolumes(&vol) {
+        return TestResult::Fail("the deleted snapshot was not dropped");
     }
 
     // Batched commits: the destroy was performed through `vol`, so it is
@@ -9985,8 +10007,8 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_destroy_ioctl);
 
 /// `btrfs_get_free_objectid`: a subvolume id is given once while the
-/// filesystem is mounted. What is open in a deleted subvolume reads and writes
-/// nothing any more, and the subvolumes made afterwards are not affected.
+/// filesystem is mounted. What is open in a deleted subvolume goes on in its
+/// own tree, and the subvolumes made afterwards are not affected.
 fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
     use narf_filesystem::FsInstance;
 
@@ -10034,14 +10056,14 @@ fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
     }
 
     let mut buf = [0u8; 8];
-    if matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(_)))
-        || matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(_)))
-        || matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
-        || matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
-        || matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
-        || matches!(poll_once(old_dir.unlink("f")), Some(Ok(_)))
+    if !matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(3)) if &buf[..3] == b"old")
+        || !matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(3)))
+        || !matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.unlink("g")), Some(Ok(_)))
     {
-        return TestResult::Fail("a deleted subvolume was read or written");
+        return TestResult::Fail("what was open in a deleted subvolume does not go on");
     }
     if !matches!(poll_once(old_file.fsync(false)), Some(Ok(())))
         || !matches!(poll_once(old_file.stat_async()), Some(Ok(stat)) if stat.size == 3)
@@ -13140,15 +13162,6 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
     }
     if poll_once(srv_ro.root().create("nope")).is_some_and(|r| r.is_ok()) {
         return TestResult::Fail("read-only view accepted a write");
-    }
-    let home_parent_busy = poll_once(crate::write::destroy_subvolume(
-        &top,
-        format::FIRST_FREE_OBJECTID,
-        Some("@home"),
-        None,
-    ));
-    if !matches!(home_parent_busy, Some(Err(FsError::Busy))) {
-        return TestResult::Fail("a mounted subvolume was deletable");
     }
     // One sync through any view makes every view's writes durable.
     if poll_once(srv_ro.sync_to_disk()).is_none_or(|r| r.is_err()) {

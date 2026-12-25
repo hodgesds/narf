@@ -673,8 +673,8 @@ struct LiveSubvol {
     flags: u64,
     /// Mounts currently rooted at this subvolume.
     mounts: usize,
-    /// The subvolume was deleted. Its blocks are free or somebody else's, so
-    /// what is still open in it has no tree to read or write any more.
+    /// The subvolume was deleted. Its tree stays until nothing holds it
+    /// ([`VolCore::begin_drop`]).
     dead: bool,
 }
 
@@ -985,9 +985,21 @@ impl<B: BlockDevice> core::ops::Deref for BtrfsVolume<B> {
 
 impl<B: BlockDevice> Drop for BtrfsVolume<B> {
     fn drop(&mut self) {
-        let id = self.view.lock().fs_tree_id;
-        if let Some(live) = self.core.state.lock().subvols.get_mut(&id) {
-            live.mounts = live.mounts.saturating_sub(1);
+        let (id, mounted) = {
+            let view = self.view.lock();
+            (view.fs_tree_id, view.root_inode.is_some())
+        };
+        let dead = match self.core.state.lock().subvols.get_mut(&id) {
+            Some(live) => {
+                live.mounts = live.mounts.saturating_sub(1);
+                live.dead
+            }
+            None => false,
+        };
+        // A mount kept a deleted subvolume; an internal view does not wake the
+        // reaper, which takes such views itself.
+        if dead && mounted {
+            self.core.wake_reaper();
         }
         // The last view of the core: nothing else can commit for it now.
         if Arc::strong_count(&self.core) == 1 {
@@ -1656,7 +1668,9 @@ impl Drop for MmapAnchor {
         // The last reference to an unlinked inode: queue its delayed iput
         // and wake the reaper (Linux `btrfs_add_delayed_iput` waking the
         // cleaner kthread).
-        let waker = if unlinked {
+        // The last reference to an inode of a deleted subvolume may be what
+        // its tree was kept for.
+        let waker = if unlinked || tables.dead_roots.contains_key(&self.tree) {
             tables.reap_wanted = true;
             tables.reap_waker.take()
         } else {
@@ -1718,6 +1732,9 @@ pub(crate) struct InodeTables {
     reap_wanted: bool,
     /// The reaper, asleep until then.
     reap_waker: Option<core::task::Waker>,
+    /// The deleted subvolumes whose trees are still there, and whether the
+    /// tree is being dropped: from then on nothing may take hold of it.
+    dead_roots: BTreeMap<u64, bool>,
 }
 
 /// Content-generation counters for one filesystem instance, backing
@@ -3769,7 +3786,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 let (id, root, level, flags) = match sel {
                     Subvol::Id(n) => {
                         let (bytenr, level, flags) =
-                            boxed!(crate::roots::find_root_with_flags(self, root_tree, *n)).await?;
+                            boxed!(crate::roots::find_live_root(self, root_tree, *n))
+                                .await?
+                                .ok_or(FsError::NotFound)?;
                         (*n, bytenr, level, flags)
                     }
                     Subvol::Name(path) => boxed!(self.resolve_subvol_path(root_tree, path)).await?,
@@ -3805,6 +3824,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             let mut view = self.view.lock();
             view.root_inode = Some(root_inode);
             view.subvol_path = path.filter(|path| path != "/");
+        }
+        // Deleted since its root item was read.
+        if self.subvol_is_dead(subvol_id) {
+            return Err(FsError::NotFound);
         }
         Ok(())
     }
@@ -3889,7 +3912,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 format::ROOT_ITEM_KEY => {
                     let subvol_id = entry.location.objectid;
                     let (bytenr, level, flags) =
-                        crate::roots::find_root_with_flags(self, root_tree, subvol_id).await?;
+                        crate::roots::find_live_root(self, root_tree, subvol_id)
+                            .await?
+                            .ok_or(FsError::NotFound)?;
                     if components.peek().is_none() {
                         return Ok((subvol_id, bytenr, level, flags));
                     }
@@ -4508,6 +4533,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 generations: CacheGenerations::new(),
                 reap_wanted: false,
                 reap_waker: None,
+                dead_roots: BTreeMap::new(),
             })),
             reaper_on: core::sync::atomic::AtomicBool::new(cfg!(not(feature = "kernel-test"))),
             orphans: IrqSafeSpinLock::new(BTreeSet::new()),
@@ -4671,7 +4697,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
-    /// Whether subvolume `id` was deleted since the filesystem was mounted.
+    /// Whether subvolume `id` is deleted. Its id is not given to another
+    /// ([`VolCore::take_subvol_id`]), so the mark stays.
     pub(crate) fn subvol_is_dead(&self, id: u64) -> bool {
         self.state
             .lock()
@@ -4680,22 +4707,91 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .is_some_and(|live| live.dead)
     }
 
-    /// Subvolume `id` was deleted. No other gets its id
-    /// ([`VolCore::take_subvol_id`]), so the mark stays. A write that is waiting
-    /// for the running operation to end finds the tree read-only.
-    pub(crate) fn note_subvol_deleted(&self, id: u64) {
-        let mut g = self.state.lock();
-        // Also where nobody tracks it yet: a lookup under way may have read its
-        // root item already.
-        let live = g.subvols.entry(id).or_insert(LiveSubvol {
-            root: 0,
-            level: 0,
-            flags: 0,
-            mounts: 0,
-            dead: true,
-        });
-        live.dead = true;
-        live.flags |= format::ROOT_SUBVOL_RDONLY;
+    /// Subvolume `id` is deleted (`btrfs_add_dead_root`), with the root, level
+    /// and flags of its root item. Whoever has it open goes on with the tree as
+    /// they have it.
+    pub(crate) fn note_subvol_deleted(&self, id: u64, (root, level): (u64, u8), flags: u64) {
+        // One found at mount too: its root item goes with the drop, its mark
+        // here does not.
+        self.retire_subvol_id(id);
+        {
+            let mut g = self.state.lock();
+            // Also where nobody tracks it yet: a lookup under way may have
+            // read its root item already.
+            let live = g.subvols.entry(id).or_insert(LiveSubvol {
+                root,
+                level,
+                flags,
+                mounts: 0,
+                dead: true,
+            });
+            live.dead = true;
+            live.flags = flags;
+        }
+        self.inode_tables.lock().dead_roots.entry(id).or_default();
+        self.wake_reaper();
+    }
+
+    /// The deleted subvolumes whose trees are still there.
+    pub(crate) fn dead_roots(&self) -> Vec<u64> {
+        self.inode_tables
+            .lock()
+            .dead_roots
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn has_dead_roots(&self) -> bool {
+        !self.inode_tables.lock().dead_roots.is_empty()
+    }
+
+    /// Whether the tree of the deleted subvolume `id` is being dropped, or is
+    /// gone.
+    pub(crate) fn subvol_is_dropped(&self, id: u64) -> bool {
+        self.subvol_is_dead(id)
+            && self
+                .inode_tables
+                .lock()
+                .dead_roots
+                .get(&id)
+                .is_none_or(|dropping| *dropping)
+    }
+
+    /// Take the deleted subvolume `id` for dropping its tree, unless something
+    /// holds it: a mount rooted in it, or an inode of it that is open or
+    /// mapped. The mark comes first: whoever takes hold of the subvolume does
+    /// so and then looks at the mark ([`Self::subvol_is_dropped`]), so one of
+    /// the two sees the other.
+    pub(crate) fn begin_drop(&self, id: u64) -> bool {
+        if let Some(dropping) = self.inode_tables.lock().dead_roots.get_mut(&id) {
+            if *dropping {
+                return true;
+            }
+            *dropping = true;
+        } else {
+            return false;
+        }
+        let mounted = self.subvol_mount_count(id) != 0;
+        let mut tables = self.inode_tables.lock();
+        let held = mounted
+            || tables
+                .anchors
+                .range((id, 0)..=(id, u64::MAX))
+                .any(|(_, inode)| inode.strong_count() != 0);
+        if held {
+            tables.dead_roots.insert(id, false);
+            return false;
+        }
+        drop(tables);
+        // Its unlinked inodes go with the tree.
+        self.prune_cache_generations(id);
+        true
+    }
+
+    /// The tree of the deleted subvolume `id` is dropped.
+    pub(crate) fn forget_dead_root(&self, id: u64) {
+        self.inode_tables.lock().dead_roots.remove(&id);
     }
 
     /// On-disk root-item flags of tracked subvolume `id`.

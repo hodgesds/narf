@@ -133,6 +133,10 @@ fn smoke_btrfs_freeable_tree_block_rules() -> TestResult {
     if check(&item(1, 2 | (1 << 8), &tree_ref(5)), false, &header, true).is_err() {
         return TestResult::Fail("a FULL_BACKREF block whose children moved was refused");
     }
+    // Held by a parent block: only for who dropped that reference.
+    if check(&item(1, 2, &shared_ref(8192)), false, &header, true).is_err() {
+        return TestResult::Fail("a block dropped with its parent was refused");
+    }
     if check(&item(1, 2, &shared_ref(4096)), false, &header, false).is_ok() {
         return TestResult::Fail("a block held by a SHARED_BLOCK_REF was freeable");
     }
@@ -249,13 +253,15 @@ fn smoke_btrfs_rw_gate_root_item_rules() -> TestResult {
     }
     let mut dead = item.clone();
     dead[216..220].copy_from_slice(&0u32.to_le_bytes());
-    if !matches!(check_root_item(257, &dead), Err(Refusal::DeadRoot(257))) {
-        return TestResult::Fail("a refs==0 root item was not refused");
+    dead[220..228].copy_from_slice(&300u64.to_le_bytes());
+    dead[237] = 1;
+    if check_root_item(257, &dead).is_err() {
+        return TestResult::Fail("a deleted subvolume was refused");
     }
     let mut dropping = item.clone();
     dropping[220..228].copy_from_slice(&300u64.to_le_bytes());
     if !matches!(check_root_item(258, &dropping), Err(Refusal::DeadRoot(258))) {
-        return TestResult::Fail("a half-dropped root item was not refused");
+        return TestResult::Fail("a half-dropped root item of a live subvolume was not refused");
     }
     // Non-subvolume trees never carry snapshots.
     if check_root_item(format::EXTENT_TREE_OBJECTID, &snapped).is_err() {
@@ -307,7 +313,8 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rw_gate_tree_block_rules);
 /// named); the unmodified image is accepted.
 fn smoke_btrfs_rw_gate_refuses_shared_images() -> TestResult {
     if crate::rw_gate::WRITER_HANDLES_SHARED_TREES {
-        // Sharing is handled; a subvolume Linux is still dropping is not.
+        // Sharing is handled, and so is a deleted subvolume that is still being
+        // dropped; one that is not deleted cannot be half gone.
         let dev = writable_sparse(FIXTURE_MANYFILES_SPARSE);
         {
             let vol = match mount_writable(dev.clone()) {

@@ -9,6 +9,8 @@
 //! root node. The same decoder locates selected subvolume, CSUM, and EXTENT
 //! roots for the read/write paths.
 
+use alloc::vec::Vec;
+
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
@@ -32,14 +34,12 @@ fn decode_root_item(body: &[u8]) -> Result<(u64, u8), FsError> {
     Ok((le64(body, ROOT_ITEM_BYTENR)?, body[ROOT_ITEM_LEVEL]))
 }
 
-/// Find a tree root and its root-item flags. Subvolume mounts use the flags to
-/// preserve Linux's read-only snapshot bit while allowing ordinary writable
-/// subvolumes to use the COW writer.
-pub async fn find_root_with_flags<B: BlockDevice + 'static>(
+/// A cursor at the root item of tree `objectid`, or where it would be.
+async fn seek_root_item<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     root_tree: u64,
     objectid: u64,
-) -> Result<(u64, u8, u64), FsError> {
+) -> Result<btree::Cursor<'_, B>, FsError> {
     // Root items are keyed (objectid, ROOT_ITEM_KEY, offset); the live root of a
     // tree is the first such item in key order.
     let start = BtrfsKey::new(objectid, format::ROOT_ITEM_KEY, 0);
@@ -48,7 +48,7 @@ pub async fn find_root_with_flags<B: BlockDevice + 'static>(
     // checks then fail. Retry from the live root tree in that case only.
     let mut root_tree = root_tree;
     let mut attempt = 0;
-    let cursor = loop {
+    loop {
         match btree::Cursor::seek(vol, root_tree, &start).await {
             Err(error)
                 if attempt < 4 && may_be_stale(error) && vol.root_tree_root().0 != root_tree =>
@@ -56,9 +56,20 @@ pub async fn find_root_with_flags<B: BlockDevice + 'static>(
                 root_tree = vol.root_tree_root().0;
                 attempt += 1;
             }
-            other => break other?,
+            other => return other,
         }
-    };
+    }
+}
+
+/// Find a tree root and its root-item flags. Subvolume mounts use the flags to
+/// preserve Linux's read-only snapshot bit while allowing ordinary writable
+/// subvolumes to use the COW writer.
+pub async fn find_root_with_flags<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root_tree: u64,
+    objectid: u64,
+) -> Result<(u64, u8, u64), FsError> {
+    let cursor = seek_root_item(vol, root_tree, objectid).await?;
     match cursor.current()? {
         Some((key, body)) if key.objectid == objectid && key.item_type == format::ROOT_ITEM_KEY => {
             let (bytenr, level) = decode_root_item(body)?;
@@ -94,6 +105,27 @@ pub(crate) async fn find_root_usage<B: BlockDevice + 'static>(
 /// (`btrfs_root_refs`).
 pub(crate) const ROOT_ITEM_REFS: usize = 216;
 
+/// The `(root, level, flags)` of a root item's body.
+pub(crate) fn decode_root(body: &[u8]) -> Result<(u64, u8, u64), FsError> {
+    let (bytenr, level) = decode_root_item(body)?;
+    Ok((bytenr, level, le64(body, ROOT_ITEM_FLAGS)?))
+}
+
+/// The root item of tree `objectid`, whole and with its key.
+pub(crate) async fn find_root_item<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root_tree: u64,
+    objectid: u64,
+) -> Result<Option<(BtrfsKey, Vec<u8>)>, FsError> {
+    let cursor = seek_root_item(vol, root_tree, objectid).await?;
+    Ok(match cursor.current()? {
+        Some((key, body)) if key.objectid == objectid && key.item_type == format::ROOT_ITEM_KEY => {
+            Some((key, body.to_vec()))
+        }
+        _ => None,
+    })
+}
+
 /// [`find_root_with_flags`] for a subvolume that is not deleted
 /// (`btrfs_get_fs_root` with `check_ref`): `None` if there is none.
 pub(crate) async fn find_live_root<B: BlockDevice + 'static>(
@@ -101,16 +133,8 @@ pub(crate) async fn find_live_root<B: BlockDevice + 'static>(
     root_tree: u64,
     objectid: u64,
 ) -> Result<Option<(u64, u8, u64)>, FsError> {
-    let start = BtrfsKey::new(objectid, format::ROOT_ITEM_KEY, 0);
-    let cursor = btree::Cursor::seek(vol, root_tree, &start).await?;
-    match cursor.current()? {
-        Some((key, body)) if key.objectid == objectid && key.item_type == format::ROOT_ITEM_KEY => {
-            let (bytenr, level) = decode_root_item(body)?;
-            if le32(body, ROOT_ITEM_REFS)? == 0 {
-                return Ok(None);
-            }
-            Ok(Some((bytenr, level, le64(body, ROOT_ITEM_FLAGS)?)))
-        }
+    match find_root_item(vol, root_tree, objectid).await? {
+        Some((_, body)) if le32(&body, ROOT_ITEM_REFS)? != 0 => Ok(Some(decode_root(&body)?)),
         _ => Ok(None),
     }
 }

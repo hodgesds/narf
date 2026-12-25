@@ -141,6 +141,8 @@ pub const QGROUP_INFO_KEY: u8 = 242;
 pub const QGROUP_LIMIT_KEY: u8 = 244;
 pub const QGROUP_RELATION_KEY: u8 = 246;
 pub const UUID_KEY_SUBVOL: u8 = 251;
+/// `BTRFS_UUID_KEY_RECEIVED_SUBVOL`.
+pub const UUID_KEY_RECEIVED_SUBVOL: u8 = 252;
 
 // ── File-extent item types (`btrfs_file_extent_item.type`) ─────────
 
