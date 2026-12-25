@@ -18,13 +18,15 @@
 //! (`WGALLOWEDIP_F_REMOVE_ME`) only removes it when it belongs to the
 //! named peer, and is not an error otherwise; and a peer's prefixes are
 //! listed in the order they were last assigned to it (the order
-//! `wg show` prints). [`AllowedIps::seq`] moves on every change so a
-//! multi-part netlink dump can tell its cursor went stale.
+//! `wg show` prints), from any place in that order on
+//! ([`AllowedIps::entries_from`], `peer->allowedips_list`).
 
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 /// A peer's identity in the table: the device's per-peer id.
 pub type PeerId = u64;
@@ -132,19 +134,10 @@ impl<const N: usize> Trie<N> {
         remove_peer_at(&mut self.root, peer)
     }
 
-    fn collect(&self, peer: PeerId, out: &mut Vec<(u64, Vec<u8>, u8)>) {
-        let mut stack: Vec<&Node<N>> = Vec::new();
-        if let Some(r) = self.root.as_deref() {
-            stack.push(r);
-        }
-        while let Some(node) = stack.pop() {
-            if node.peer == Some(peer) {
-                out.push((node.stamp, node.bits.to_vec(), node.cidr));
-            }
-            for c in node.child.iter().flatten() {
-                stack.push(c);
-            }
-        }
+    /// Whose `bits/cidr` is and since when.
+    fn assigned(&self, bits: &[u8; N], cidr: u8) -> Option<(PeerId, u64)> {
+        let node = self.find_exact(bits, cidr)?;
+        Some((node.peer?, node.stamp))
     }
 
     fn count(&self) -> usize {
@@ -283,6 +276,8 @@ pub const EINVAL: i32 = 22;
 pub struct AllowedIps {
     v4: Trie<4>,
     v6: Trie<16>,
+    /// The prefixes of both by their peer and [`Node::stamp`].
+    by_peer: BTreeMap<(PeerId, u64), AllowedIp>,
     seq: u64,
     stamp: u64,
 }
@@ -313,7 +308,13 @@ impl AllowedIps {
             return Err(EINVAL);
         }
         let stamp = self.bump();
+        let bits = masked(&ip, cidr);
+        if let Some(before) = self.v4.assigned(&bits, cidr) {
+            self.by_peer.remove(&before);
+        }
         self.v4.insert(&ip, cidr, peer, stamp);
+        self.by_peer
+            .insert((peer, stamp), AllowedIp::V4(bits, cidr));
         Ok(())
     }
 
@@ -322,7 +323,13 @@ impl AllowedIps {
             return Err(EINVAL);
         }
         let stamp = self.bump();
+        let bits = masked(&ip, cidr);
+        if let Some(before) = self.v6.assigned(&bits, cidr) {
+            self.by_peer.remove(&before);
+        }
         self.v6.insert(&ip, cidr, peer, stamp);
+        self.by_peer
+            .insert((peer, stamp), AllowedIp::V6(bits, cidr));
         Ok(())
     }
 
@@ -331,7 +338,11 @@ impl AllowedIps {
         if cidr > 32 {
             return Err(EINVAL);
         }
+        let before = self.v4.assigned(&masked(&ip, cidr), cidr);
         if self.v4.remove(&ip, cidr, peer) {
+            if let Some(before) = before {
+                self.by_peer.remove(&before);
+            }
             self.bump();
         }
         Ok(())
@@ -341,7 +352,11 @@ impl AllowedIps {
         if cidr > 128 {
             return Err(EINVAL);
         }
+        let before = self.v6.assigned(&masked(&ip, cidr), cidr);
         if self.v6.remove(&ip, cidr, peer) {
+            if let Some(before) = before {
+                self.by_peer.remove(&before);
+            }
             self.bump();
         }
         Ok(())
@@ -353,6 +368,13 @@ impl AllowedIps {
         let a = self.v4.remove_by_peer(peer);
         let b = self.v6.remove_by_peer(peer);
         if a || b {
+            let first = |by_peer: &BTreeMap<(PeerId, u64), AllowedIp>| {
+                let mut of_peer = by_peer.range((peer, 0)..=(peer, u64::MAX));
+                of_peer.next().map(|(key, _)| *key)
+            };
+            while let Some(key) = first(&self.by_peer) {
+                self.by_peer.remove(&key);
+            }
             self.bump();
         }
     }
@@ -388,17 +410,23 @@ impl AllowedIps {
     /// `peer`'s prefixes, IPv4 and IPv6 together, in the order they were
     /// last assigned to it.
     pub fn entries(&self, peer: PeerId) -> Vec<AllowedIp> {
-        let mut raw = Vec::new();
-        self.v4.collect(peer, &mut raw);
-        self.v6.collect(peer, &mut raw);
-        raw.sort_by_key(|(stamp, _, _)| *stamp);
-        raw.into_iter()
-            .filter_map(|(_, bits, cidr)| match bits.len() {
-                4 => Some(AllowedIp::V4(bits.try_into().ok()?, cidr)),
-                16 => Some(AllowedIp::V6(bits.try_into().ok()?, cidr)),
-                _ => None,
-            })
-            .collect()
+        self.entries_from(peer, 0).map(|(_, ip)| ip).collect()
+    }
+
+    /// Those of [`Self::entries`] behind the one that came with `last`, and all of
+    /// them for zero, each with its own such number.
+    pub fn entries_from(
+        &self,
+        peer: PeerId,
+        last: u64,
+    ) -> impl Iterator<Item = (u64, AllowedIp)> + '_ {
+        let of_peer = (
+            Bound::Excluded((peer, last)),
+            Bound::Included((peer, u64::MAX)),
+        );
+        self.by_peer
+            .range(of_peer)
+            .map(|((_, stamp), ip)| (*stamp, *ip))
     }
 
     /// Prefixes in the table.
@@ -414,6 +442,7 @@ impl AllowedIps {
     pub fn clear(&mut self) {
         self.v4 = Trie::default();
         self.v6 = Trie::default();
+        self.by_peer.clear();
         self.bump();
     }
 }

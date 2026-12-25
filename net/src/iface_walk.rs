@@ -68,6 +68,19 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// The place as the numbers that [`Self::kept`] takes.
+    pub(crate) fn keep(self) -> [u64; 2] {
+        [self.index as u64, u64::from(self.last.raw())]
+    }
+
+    /// What [`Self::keep`] gave; the default for zeros.
+    pub(crate) fn kept(kept: [u64; 2]) -> Self {
+        Self {
+            index: kept[0] as usize,
+            last: DevUid::from_raw(kept[1] as u32),
+        }
+    }
+
     /// The number of the device behind the place.
     fn next(self, entries: &[NetIfaceEntry]) -> usize {
         if self.last == DevUid::NONE {

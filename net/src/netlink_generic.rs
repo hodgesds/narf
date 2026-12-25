@@ -10,9 +10,12 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk, EMSGSIZE};
 
 #[path = "netlink_generic_deferred.rs"]
 mod deferred;
@@ -25,8 +28,6 @@ const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_MULTI: u16 = 2;
-/// `NLM_F_DUMP_INTR`: the dump was inconsistent due to a sequence change.
-const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_ACK: u16 = 4;
 const NLM_F_CAPPED: u16 = 0x100;
 const NLM_F_ACK_TLVS: u16 = 0x200;
@@ -144,81 +145,59 @@ type EventSink = fn(net_ns_id: u64, group: u32, message: &[u8]);
 type UnicastSink = fn(net_ns_id: u64, portid: u32, message: &[u8]) -> bool;
 /// A `NETLINK_URELEASE` notifier: a bound generic-netlink socket closed.
 pub type ReleaseNotifier = fn(net_ns_id: u64, portid: u32);
-/// `struct netlink_callback`: what a family's dumpit keeps between the
-/// passes of one dump (`cb->args`), and the consistency check's sequence
-/// numbers (`cb->seq`, set by the dumpit to its generation; `cb->prev_seq`).
+/// What a family's dumpit keeps between the passes of one dump (`cb->args`),
+/// and the generation that it lists (`cb->seq`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetlinkCallback {
     pub args: [u64; 6],
     pub seq: u32,
-    prev_seq: u32,
 }
 
-impl NetlinkCallback {
-    /// `nl_dump_check_consistent`: whether the message now going out
-    /// carries `NLM_F_DUMP_INTR` (the generation moved since the last
-    /// checked message of this dump).
-    fn check_consistent(&mut self) -> bool {
-        let intr = self.prev_seq != 0 && self.seq != self.prev_seq;
-        self.prev_seq = self.seq;
-        intr
-    }
-}
-
-/// `SKB_WITH_OVERHEAD(32768)`: the size of a dump skb once the socket has
-/// received with a large buffer (`netlink_dump`'s `max_recvmsg_len`,
-/// capped there), as iproute2's sockets have by the time they dump.
-const DUMP_SKB_SIZE: usize = 32768 - 320;
-static DUMP_SKB_LIMIT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(DUMP_SKB_SIZE);
-
-/// One pass of a dump: the skb `netlink_dump` hands the dumpit.
+/// One pass of a dump: the skb `netlink_dump` hands the dumpit, for messages of
+/// one family.
 #[derive(Debug)]
-pub struct DumpSkb {
-    room: usize,
-    used: usize,
-    msgs: Vec<(GenlReply, bool)>,
+pub struct DumpSkb<'a> {
+    skb: &'a mut Skb,
+    callback: &'a mut Callback,
+    family: u16,
+    version: u8,
+    seq: u32,
+    /// A message did not fit.
+    full: bool,
 }
 
-impl DumpSkb {
-    fn new() -> Self {
-        Self {
-            room: DUMP_SKB_LIMIT.load(core::sync::atomic::Ordering::Relaxed),
-            used: 0,
-            msgs: Vec::new(),
-        }
-    }
-
+impl DumpSkb<'_> {
     /// `genlmsg_put` .. `genlmsg_end`, with `genl_dump_check_consistent`
     /// when `check`: `false` (the dumpit's -EMSGSIZE, `genlmsg_cancel`)
     /// when the message does not fit what is left of this skb.
-    pub fn put(&mut self, cb: &mut NetlinkCallback, reply: GenlReply, check: bool) -> bool {
-        let len = align(NLMSG_HDRLEN + 4 + reply.attrs.len());
-        if self.used + len > self.room {
-            return false;
-        }
-        let intr = check && cb.check_consistent();
-        self.used += len;
-        self.msgs.push((reply, intr));
-        true
+    pub fn put(&mut self, cb: &NetlinkCallback, reply: &GenlReply, check: bool) -> bool {
+        let mut body = vec![reply.command, self.version, 0, 0];
+        body.extend_from_slice(&reply.attrs);
+        let message = frame(self.family, NLM_F_MULTI, self.seq, &body);
+        let put = if check {
+            self.callback.seq = cb.seq;
+            self.skb.put_checked(self.callback, &message, 0)
+        } else {
+            self.skb.put(&message, 0)
+        };
+        self.full |= put.is_err();
+        put.is_ok()
     }
 
     /// The attribute bytes one more message may still carry in this skb
     /// (`skb_tailroom` less the netlink and generic-netlink headers), for
     /// a dumpit that sizes a message to fit (`nla_nest_start` failing).
     pub fn tailroom(&self) -> usize {
-        self.room
-            .saturating_sub(self.used)
-            .saturating_sub(NLMSG_HDRLEN + 4)
+        self.skb.tailroom().saturating_sub(NLMSG_HDRLEN + 4)
     }
 
     /// `skb->len`: what a dumpit returns; 0 ends the dump.
     pub fn len(&self) -> usize {
-        self.used
+        self.skb.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.used == 0
+        self.skb.is_empty()
     }
 }
 
@@ -226,88 +205,159 @@ impl DumpSkb {
 /// dump skb until a pass adds nothing (`netlink_dump`). An error ends the
 /// dump, in its `NLMSG_DONE`.
 pub type DumpHandler =
-    fn(u8, &[u8], &mut DumpSkb, &mut NetlinkCallback, RequestContext<'_>) -> Result<(), i32>;
+    fn(u8, &[u8], &mut DumpSkb<'_>, &mut NetlinkCallback, RequestContext<'_>) -> Result<(), i32>;
+/// `genl_ops.start`, before the first pass: an error is the answer to the
+/// request, and there is no dump.
+pub type DumpStart = fn(u8, &[u8], &mut NetlinkCallback, RequestContext<'_>) -> Result<(), i32>;
 
-static DUMP_HANDLERS: IrqSafeSpinLock<Vec<(u16, u8, DumpHandler)>> =
-    IrqSafeSpinLock::new(Vec::new());
+#[derive(Clone, Copy)]
+struct Dumpit {
+    family: u16,
+    command: u8,
+    start: Option<DumpStart>,
+    pass: DumpHandler,
+}
+
+static DUMP_HANDLERS: IrqSafeSpinLock<Vec<Dumpit>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Run `command`'s dumps of family `id` through `handler`, one pass per
-/// dump skb, instead of the family's handler. `false` when the family is
-/// not registered or the command already has one.
+/// dump skb. `false` when the family is not registered or the command already
+/// has one. A command that `GENL_CMD_CAP_DUMP` is advertised for needs one.
 pub fn register_dump_handler(id: u16, command: u8, handler: DumpHandler) -> bool {
+    register_dump(id, command, None, handler)
+}
+
+/// [`register_dump_handler`] for a command with a `start`.
+pub fn register_dump(id: u16, command: u8, start: Option<DumpStart>, handler: DumpHandler) -> bool {
     if !FAMILIES.lock().iter().any(|family| family.id == id) {
         return false;
     }
     let mut handlers = DUMP_HANDLERS.lock();
-    if handlers.iter().any(|(f, c, _)| *f == id && *c == command) {
+    if handlers
+        .iter()
+        .any(|known| known.family == id && known.command == command)
+    {
         return false;
     }
-    handlers.push((id, command, handler));
+    handlers.push(Dumpit {
+        family: id,
+        command,
+        start,
+        pass: handler,
+    });
     true
 }
 
-/// Run between two passes of a dump (tests that change the dumped state
-/// while a dump is in progress, as another CPU may).
-#[cfg(any(test, feature = "kernel-test"))]
-static BETWEEN_PASSES: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
-
-/// Set the dump skb size and the between-passes hook (tests); `None`
-/// restores the defaults.
+/// Set the dump skb size of [`build_replies`] and its like, and what they run
+/// between two passes of a dump (tests that change the dumped state while a dump is
+/// in progress, as another CPU may); `None` restores the defaults.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
 pub fn __dump_test_knobs(skb_size: Option<usize>, between: Option<fn()>) {
-    DUMP_SKB_LIMIT.store(
-        skb_size.unwrap_or(DUMP_SKB_SIZE),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    *BETWEEN_PASSES.lock() = between;
+    *crate::netlink_dump::TEST_KNOBS.lock() = (skb_size, between);
 }
 
-/// `netlink_dump` driving `dumpit` pass by pass: each message carries
-/// `NLM_F_MULTI` (and `NLM_F_DUMP_INTR` when its consistency check said
-/// so); `NLMSG_DONE` carries the dumpit's errno (`dump_done_errno`) and
-/// its own `nl_dump_check_consistent`.
-fn run_dump(
-    family: &GenlFamily,
-    dumpit: DumpHandler,
-    command: u8,
-    attrs: &[u8],
+/// A dump of a family (`genl_dumpit`): its request, of whom, and how far it is.
+struct FamilyDump {
+    family: GenlFamily,
+    dumpit: Dumpit,
+    attrs: Vec<u8>,
     seq: u32,
-    context: RequestContext<'_>,
-) -> Vec<Vec<u8>> {
-    let mut cb = NetlinkCallback::default();
-    let mut out = Vec::new();
-    let mut errno = 0i32;
-    loop {
-        let mut skb = DumpSkb::new();
-        let r = dumpit(command, attrs, &mut skb, &mut cb, context);
-        let empty = skb.is_empty();
-        for (reply, intr) in skb.msgs {
-            let mut body = vec![reply.command, family.version, 0, 0];
-            body.extend_from_slice(&reply.attrs);
-            let flags = NLM_F_MULTI | if intr { NLM_F_DUMP_INTR } else { 0 };
-            out.push(frame(family.id, flags, seq, &body));
-        }
-        if let Err(e) = r {
-            errno = e;
-            break;
-        }
-        if empty {
-            break;
-        }
-        #[cfg(any(test, feature = "kernel-test"))]
-        if let Some(hook) = *BETWEEN_PASSES.lock() {
-            hook();
+    cb: NetlinkCallback,
+    sender: DumpSender,
+}
+
+/// The [`RequestContext`] that a dump keeps.
+struct DumpSender {
+    net_ns_id: u64,
+    admin: Option<crate::AdminHandle>,
+    init_net_admin: bool,
+    net_admin: bool,
+    capable: bool,
+    portid: u32,
+}
+
+impl DumpSender {
+    fn context(&self) -> RequestContext<'_> {
+        RequestContext {
+            net_ns_id: self.net_ns_id,
+            admin: self.admin.as_ref(),
+            init_net_admin: self.init_net_admin,
+            net_admin: self.net_admin,
+            capable: self.capable,
+            portid: self.portid,
+            ack_cookie: None,
         }
     }
-    let flags = NLM_F_MULTI
-        | if cb.check_consistent() {
-            NLM_F_DUMP_INTR
-        } else {
-            0
+}
+
+impl FamilyDump {
+    fn refused(&self, errno: i32) -> i32 {
+        let portid = self.sender.portid;
+        note_refusal(&self.family, self.dumpit.command, true, portid, errno);
+        errno
+    }
+}
+
+impl Walk for FamilyDump {
+    fn start(&mut self, _reader: &dyn Reader) -> Result<(), i32> {
+        let Some(start) = self.dumpit.start else {
+            return Ok(());
         };
-    out.push(frame(NLMSG_DONE, flags, seq, &(-errno).to_ne_bytes()));
-    out
+        start(
+            self.dumpit.command,
+            &self.attrs,
+            &mut self.cb,
+            self.sender.context(),
+        )
+        .map_err(|errno| self.refused(errno))
+    }
+
+    fn pass(&mut self, skb: &mut Skb, cb: &mut Callback, _reader: &dyn Reader) -> Result<(), i32> {
+        let context = self.sender.context();
+        let mut skb = DumpSkb {
+            skb,
+            callback: cb,
+            family: self.family.id,
+            version: self.family.version,
+            seq: self.seq,
+            full: false,
+        };
+        let command = self.dumpit.command;
+        let result = (self.dumpit.pass)(command, &self.attrs, &mut skb, &mut self.cb, context);
+        skb.callback.seq = self.cb.seq;
+        // It has more to list while it adds something.
+        let more = skb.full || !skb.is_empty();
+        match result {
+            Ok(()) if more => Err(EMSGSIZE),
+            Ok(()) => Ok(()),
+            Err(EMSGSIZE) => Err(EMSGSIZE),
+            Err(errno) => Err(self.refused(errno)),
+        }
+    }
+}
+
+/// `ctrl_dumpfamily`: a message for each family from number `next` on.
+struct Families {
+    seq: u32,
+    next: usize,
+}
+
+impl Walk for Families {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, _reader: &dyn Reader) -> Result<(), i32> {
+        loop {
+            let family = match self.next.checked_sub(1) {
+                None => Some(CONTROL_FAMILY),
+                // Families stay, and new ones come behind them.
+                Some(at) => FAMILIES.lock().get(at).copied(),
+            };
+            let Some(family) = family else {
+                return Ok(());
+            };
+            skb.put(&family_description(&family, self.seq, true), 0)?;
+            self.next += 1;
+        }
+    }
 }
 
 static CONTEXT_HANDLERS: IrqSafeSpinLock<Vec<(u16, ContextHandler)>> =
@@ -650,7 +700,7 @@ fn build_one(
     context: RequestContext<'_>,
     options: ReplyOptions,
     endpoint: Option<&alloc::sync::Arc<dyn DeferredReplySink>>,
-) -> Result<Vec<Vec<u8>>, ()> {
+) -> Result<Answer, ()> {
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
@@ -678,10 +728,10 @@ fn build_one(
             .copied();
         // `genl_rcv_msg`: `genl_family_find_byid()` miss → -ENOENT.
         let Some(family) = family else {
-            return Ok(vec![error(ENOENT, seq, request)]);
+            return Ok(Answer::Messages(vec![error(ENOENT, seq, request)]));
         };
         if !whole {
-            return Ok(vec![error(EINVAL, seq, request)]);
+            return Ok(Answer::Messages(vec![error(EINVAL, seq, request)]));
         }
         let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
         // `genl_family_rcv_msg` → `genl_get_cmd()`: the command must be in
@@ -699,7 +749,7 @@ fn build_one(
             .copied()
         else {
             note_refusal(&family, command, dump, context.portid, EOPNOTSUPP);
-            return Ok(vec![error(EOPNOTSUPP, seq, request)]);
+            return Ok(Answer::Messages(vec![error(EOPNOTSUPP, seq, request)]));
         };
         // Then the op's permission flags, before any attribute is parsed or
         // the family's pre_doit resolves an object: GENL_ADMIN_PERM needs
@@ -710,7 +760,7 @@ fn build_one(
         let capable = context.capable_for(op.flags);
         if !capable && context.admin.is_none() {
             note_refusal(&family, command, dump, context.portid, EPERM);
-            return Ok(vec![error(EPERM, seq, request)]);
+            return Ok(Answer::Messages(vec![error(EPERM, seq, request)]));
         }
         let cookie = core::cell::Cell::new(None);
         let context = RequestContext {
@@ -721,11 +771,29 @@ fn build_one(
         let dumpit = DUMP_HANDLERS
             .lock()
             .iter()
-            .find(|(f, c, _)| dump && *f == kind && *c == command)
-            .map(|(_, _, h)| *h);
+            .find(|known| dump && known.family == kind && known.command == command)
+            .copied();
         if let Some(dumpit) = dumpit {
-            let attrs = &request[NLMSG_HDRLEN + 4..];
-            return Ok(run_dump(&family, dumpit, command, attrs, seq, context));
+            let walk = FamilyDump {
+                family,
+                dumpit,
+                attrs: request[NLMSG_HDRLEN + 4..].to_vec(),
+                seq,
+                cb: NetlinkCallback::default(),
+                sender: DumpSender {
+                    net_ns_id: context.net_ns_id,
+                    admin: context.admin.cloned(),
+                    init_net_admin: context.init_net_admin,
+                    net_admin: context.net_admin,
+                    capable: context.capable,
+                    portid: context.portid,
+                },
+            };
+            // `genl_family_rcv_msg_dumpit` returns `__netlink_dump_start`'s
+            // -EINTR ("we successfully started a dump, signal not to send ACK
+            // even if it was requested") and `netlink_rcv_skb` then skips
+            // `netlink_ack`: NLMSG_DONE is the only terminator a dump has.
+            return Ok(Answer::Dump(Dump::new(seq, Box::new(walk))));
         }
         let contextual = CONTEXT_HANDLERS
             .lock()
@@ -753,13 +821,13 @@ fn build_one(
                     cookie.get(),
                     family.version,
                 );
-                return Ok(Vec::new());
+                return Ok(Answer::Messages(Vec::new()));
             }
             // A rejected/mixed response must never start native work or
             // acknowledge a queued command as though it had completed.
             drop(job);
             if result.is_ok() {
-                return Ok(vec![error(EINVAL, seq, request)]);
+                return Ok(Answer::Messages(vec![error(EINVAL, seq, request)]));
             }
         }
         let mut out = match result {
@@ -773,15 +841,12 @@ fn build_one(
                 .collect::<Vec<_>>(),
             Err(errno) => vec![error(errno, seq, request)],
         };
+        // A family without a dumpit of its own makes the whole dump at once.
         if dump
             && !matches!(out.first(), Some(message) if message.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()))
         {
             out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
         }
-        // `genl_family_rcv_msg_dumpit` returns `__netlink_dump_start`'s
-        // -EINTR ("we successfully started a dump, signal not to send ACK
-        // even if it was requested") and `netlink_rcv_skb` then skips
-        // `netlink_ack`: NLMSG_DONE is the only terminator a dump has.
         if flags & NLM_F_ACK != 0
             && !dump
             && !out
@@ -800,67 +865,119 @@ fn build_one(
             }
             out.push(ack);
         }
-        return Ok(out);
+        return Ok(Answer::Messages(out));
     }
     if !whole {
-        return Ok(vec![error(EINVAL, seq, request)]);
+        return Ok(Answer::Messages(vec![error(EINVAL, seq, request)]));
     }
     if command != CTRL_CMD_GETFAMILY {
-        return Ok(vec![error(EOPNOTSUPP, seq, request)]);
+        return Ok(Answer::Messages(vec![error(EOPNOTSUPP, seq, request)]));
     }
 
-    let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
-    let mut out = Vec::new();
-    if dump {
-        out.push(family_description(&CONTROL_FAMILY, seq, true));
-        for family in FAMILIES.lock().iter() {
-            out.push(family_description(family, seq, true));
-        }
-        out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
-    } else {
-        let name = requested_attr(request, CTRL_ATTR_FAMILY_NAME);
-        let family_id = requested_attr(request, CTRL_ATTR_FAMILY_ID)
-            .filter(|raw| raw.len() == 2)
-            .map(|raw| u16::from_ne_bytes(raw.try_into().unwrap_or([0; 2])));
-        let registered = FAMILIES
-            .lock()
-            .iter()
-            .find(|family| {
-                family_id == Some(family.id)
-                    || name.is_some_and(|requested| {
-                        requested.strip_suffix(&[0]).unwrap_or(requested) == family.name.as_bytes()
-                    })
-            })
-            .copied();
-        if name.is_none() && family_id.is_none() {
-            out.push(error(EINVAL, seq, request));
-            return Ok(out);
-        }
-        if name.is_some_and(|name| name == b"nlctrl" || name == b"nlctrl\0")
-            || family_id == Some(GENL_ID_CTRL)
-        {
-            out.push(family_description(&CONTROL_FAMILY, seq, false));
-        } else if let Some(family) = registered {
-            out.push(family_description(&family, seq, false));
-        } else {
-            out.push(error(ENOENT, seq, request));
-        }
+    if flags & NLM_F_DUMP == NLM_F_DUMP {
+        let families = Families { seq, next: 0 };
+        return Ok(Answer::Dump(Dump::new(seq, Box::new(families))));
     }
-    // `ctrl_dumpfamily` is a dump like any other: never acknowledged.
+    let mut out = Vec::new();
+    let name = requested_attr(request, CTRL_ATTR_FAMILY_NAME);
+    let family_id = requested_attr(request, CTRL_ATTR_FAMILY_ID)
+        .filter(|raw| raw.len() == 2)
+        .map(|raw| u16::from_ne_bytes(raw.try_into().unwrap_or([0; 2])));
+    let registered = FAMILIES
+        .lock()
+        .iter()
+        .find(|family| {
+            family_id == Some(family.id)
+                || name.is_some_and(|requested| {
+                    requested.strip_suffix(&[0]).unwrap_or(requested) == family.name.as_bytes()
+                })
+        })
+        .copied();
+    if name.is_none() && family_id.is_none() {
+        out.push(error(EINVAL, seq, request));
+        return Ok(Answer::Messages(out));
+    }
+    if name.is_some_and(|name| name == b"nlctrl" || name == b"nlctrl\0")
+        || family_id == Some(GENL_ID_CTRL)
+    {
+        out.push(family_description(&CONTROL_FAMILY, seq, false));
+    } else if let Some(family) = registered {
+        out.push(family_description(&family, seq, false));
+    } else {
+        out.push(error(ENOENT, seq, request));
+    }
     if flags & NLM_F_ACK != 0
-        && !dump
         && !out
             .iter()
             .any(|message| message.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()))
     {
         out.push(error(0, seq, request));
     }
-    Ok(out)
+    Ok(Answer::Messages(out))
+}
+
+/// The answer to `request`, one whole message, for the socket that `endpoint`
+/// is: it reads a dump as it has room (`netlink_dump_start`).
+pub fn answer(
+    request: &[u8],
+    options: ReplyOptions,
+    context: RequestContext<'_>,
+    endpoint: &alloc::sync::Arc<dyn DeferredReplySink>,
+) -> Result<Answer, ()> {
+    let mut answer = build_one(request, context, options, Some(endpoint))?;
+    if let Answer::Messages(replies) = &mut answer {
+        finish(replies, options);
+    }
+    Ok(answer)
+}
+
+/// `netlink_ack` as the sender's `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` ask.
+fn finish(replies: &mut [Vec<u8>], options: ReplyOptions) {
+    for reply in replies {
+        if options.cap_ack {
+            cap_acknowledgement(reply);
+        }
+        if options.ext_ack {
+            append_extended_ack(reply);
+        }
+    }
 }
 
 /// Handle every aligned generic-netlink request in one datagram.
 pub fn build_replies(datagram: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
     build_replies_with_options(datagram, ReplyOptions::default())
+}
+
+/// What a dump of `command` of family `id` lists, or the error that it ends with.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __dump(
+    id: u16,
+    command: u8,
+    attrs: &[u8],
+    context: RequestContext<'_>,
+) -> Result<Vec<GenlReply>, i32> {
+    let mut body = vec![command, 1, 0, 0];
+    body.extend_from_slice(attrs);
+    let request = frame(id, 1 | NLM_F_DUMP, 1, &body);
+    let answer = build_replies_with_context(&request, ReplyOptions::default(), context);
+    let mut listed = Vec::new();
+    for message in answer.map_err(|()| EINVAL)? {
+        let kind = u16::from_ne_bytes([message[4], message[5]]);
+        if kind == id {
+            listed.push(GenlReply {
+                command: message[NLMSG_HDRLEN],
+                attrs: message[NLMSG_HDRLEN + 4..].to_vec(),
+            });
+            continue;
+        }
+        let errno = message[NLMSG_HDRLEN..].first_chunk::<4>();
+        match errno.map_or(0, |errno| -i32::from_ne_bytes(*errno)) {
+            0 => {}
+            errno => return Err(errno),
+        }
+    }
+    Ok(listed)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -913,12 +1030,19 @@ fn build_routed_replies(
         if len < NLMSG_HDRLEN || len > remaining.len() {
             return Err(());
         }
-        replies.extend(build_one(
-            &remaining[..len],
-            context,
-            options,
-            endpoint.as_ref(),
-        )?);
+        let answer = build_one(&remaining[..len], context, options, endpoint.as_ref())?;
+        replies.append(&mut match answer {
+            Answer::Messages(messages) => messages,
+            // A `start` that fails is an error like that of a doit.
+            Answer::Dump(mut dump) => match dump.start(&NoSocket) {
+                Ok(()) => dump.into_messages(options.ext_ack, &NoSocket),
+                Err(errno) => {
+                    let request = &remaining[..len];
+                    let seq = u32::from_ne_bytes(request[8..12].try_into().map_err(|_| ())?);
+                    vec![error(errno, seq, request)]
+                }
+            },
+        });
         let step = align(len);
         if step > remaining.len() {
             if len == remaining.len() {
@@ -930,14 +1054,7 @@ fn build_routed_replies(
             offset += step;
         }
     }
-    for reply in &mut replies {
-        if options.cap_ack {
-            cap_acknowledgement(reply);
-        }
-        if options.ext_ack {
-            append_extended_ack(reply);
-        }
-    }
+    finish(&mut replies, options);
     Ok(replies)
 }
 
@@ -1106,6 +1223,10 @@ mod authority_tests {
             handler: unsupported_control,
         });
         let _ = register_context_handler(PERM_FAMILY, perm_handle);
+        let _ = register_dump_handler(PERM_FAMILY, DUMP_ONLY_CMD, |_, _, _, _, _| {
+            PERM_HANDLER_RUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
         let before = PERM_HANDLER_RUNS.load(core::sync::atomic::Ordering::Relaxed);
         let request = frame(PERM_FAMILY, flags, 91, &[command, 1, 0, 0]);
         let options = ReplyOptions {
@@ -1555,6 +1676,15 @@ mod tests {
             operations: OPS,
             groups: &[],
             handler,
+        });
+        let _ = register_dump_handler(DUMP_FAMILY, 5, |command, attrs, skb, cb, _| {
+            if cb.args[0] == 0 {
+                for reply in handler(command, attrs, true)? {
+                    skb.put(cb, &reply, false);
+                }
+                cb.args[0] = 1;
+            }
+            Ok(())
         });
         let kind = |m: &Vec<u8>| u16::from_ne_bytes([m[4], m[5]]);
         let seq = |m: &Vec<u8>| u32::from_ne_bytes(m[8..12].try_into().unwrap());
