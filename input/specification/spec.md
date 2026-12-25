@@ -318,11 +318,11 @@ All code is derived strictly from the references below.
   field of the HID device's `MODALIAS`. Malformed items are skipped as
   Linux skips them. LINUX-GAP: no quirk table, so
   `HID_QUIRK_HAVE_SPECIAL_DRIVER` devices are scanned too.
+- `current_modifiers()`: a modifier is held until both of its keys are up.
 - `key_to_ascii(code, modifiers)` (`keymap`): the US-QWERTY translation
-  shared by the console line discipline and the boot credential prompt.
+  of the boot credential prompt. A VT translates its keys itself, by its key map.
   Caps Lock inverts Shift for letters only, as Linux's default keymap
-  does (`kbd_keycode` flips the shift map for `KT_LETTER` only). Ctrl gives the
-  control character that the default keymap has for the key.
+  does (`kbd_keycode` flips the shift map for `KT_LETTER` only).
 - Secret key entry (`secret`), for a credential prompt that runs in the
   kernel before PID 1. `begin_secret_entry()` returns the single
   `SecretEntry` guard (`None` while another prompt holds it). While it is

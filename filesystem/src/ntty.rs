@@ -27,6 +27,16 @@ use alloc::vec::Vec;
 /// (`n_tty_receive_buf_common` -> `receive_room`, then `tty_throttle`).
 pub const N_TTY_BUF_SIZE: usize = 4096;
 
+/// What [`LineState::flow_control`] asks of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Same,
+    /// Output was stopped or started.
+    Changed,
+    /// Send the character that `c_cc` has at this index to the other end.
+    Send(usize),
+}
+
 /// Cooked line-discipline buffers for one tty.
 #[derive(Debug)]
 pub struct LineState {
@@ -43,6 +53,12 @@ pub struct LineState {
     /// Output stopped by VSTOP (`^S`) under IXON; VSTART (`^Q`) — or any
     /// byte under IXANY — restarts it. Linux `tty->flow.stopped`.
     pub stopped: bool,
+    /// `TCOOFF` stopped it: only `TCOON` restarts it. Linux
+    /// `tty->flow.tco_stopped`.
+    pub tco_stopped: bool,
+    /// Echo that came while output was stopped, before OPOST. Linux
+    /// `ldata->echo_buf`.
+    pub held_echo: Vec<u8>,
     /// Mid-erase under ECHOPRT: a `\` has been echoed and the matching `/`
     /// is still owed. Linux `ldata->erasing`, closed by `finish_erasing`.
     pub erasing: bool,
@@ -56,6 +72,8 @@ impl LineState {
             eof: false,
             lnext: false,
             stopped: false,
+            tco_stopped: false,
+            held_echo: Vec::new(),
             erasing: false,
         }
     }
@@ -63,6 +81,65 @@ impl LineState {
     /// Bytes held: completed input plus the line being edited.
     pub fn held(&self) -> usize {
         self.ready.len() + self.line.len()
+    }
+
+    /// `reset_buffer_flags`: drop the input that nobody has read. The echo that
+    /// waits is output, and stays.
+    pub fn flush(&mut self) {
+        self.ready.clear();
+        self.line.clear();
+        self.eof = false;
+        self.erasing = false;
+    }
+
+    /// `start_tty`: output goes on, unless `TCOOFF` stopped it.
+    pub fn start(&mut self) {
+        self.stopped = self.tco_stopped;
+    }
+
+    /// The echo that can go out now that `echo` was added to it: all of it, or
+    /// nothing while output is stopped. The oldest is lost once more waits than
+    /// `echo_buf` holds.
+    pub fn take_echo(&mut self, mut echo: Vec<u8>) -> Vec<u8> {
+        if !self.stopped && self.held_echo.is_empty() {
+            return echo;
+        }
+        self.held_echo.append(&mut echo);
+        if !self.stopped {
+            return core::mem::take(&mut self.held_echo);
+        }
+        let lost = self.held_echo.len().saturating_sub(N_TTY_BUF_SIZE);
+        self.held_echo.drain(..lost);
+        echo
+    }
+
+    /// `TCXONC`: whether output starts or stops, or what [`Flow`] says instead;
+    /// `None` for an argument that is none.
+    pub fn flow_control(&mut self, arg: usize) -> Option<Flow> {
+        let was_stopped = self.stopped;
+        match arg {
+            // TCOOFF.
+            0 => {
+                self.stopped = true;
+                self.tco_stopped = true;
+            }
+            // TCOON restarts what TCOOFF stopped, not what ^S did.
+            1 if self.tco_stopped => {
+                self.stopped = false;
+                self.tco_stopped = false;
+            }
+            1 => {}
+            // TCIOFF and TCION: `tty_send_xchar` gets past a ^S, not past TCOOFF.
+            2 | 3 if self.tco_stopped => {}
+            2 => return Some(Flow::Send(crate::devfs_pty::VSTOP)),
+            3 => return Some(Flow::Send(crate::devfs_pty::VSTART)),
+            _ => return None,
+        }
+        Some(if self.stopped == was_stopped {
+            Flow::Same
+        } else {
+            Flow::Changed
+        })
     }
 
     /// Drain up to `buf.len()` ready bytes into `buf`; returns the count.
@@ -373,18 +450,18 @@ pub fn feed_byte(
         if t.ixon() {
             let vstop = t.cc(crate::devfs_pty::VSTOP);
             let vstart = t.cc(crate::devfs_pty::VSTART);
-            if vstop != 0 && b == vstop {
-                state.stopped = true;
+            if vstart != 0 && b == vstart {
+                state.start();
                 return;
             }
-            if vstart != 0 && b == vstart {
-                state.stopped = false;
+            if vstop != 0 && b == vstop {
+                state.stopped = true;
                 return;
             }
             // IXANY: any other byte restarts output, and is still
             // processed normally afterwards.
             if state.stopped && t.ixany() {
-                state.stopped = false;
+                state.start();
             }
         }
 
@@ -392,15 +469,14 @@ pub fn feed_byte(
         // unless NOFLSH is set.
         if t.isig() && signal(b) {
             if !t.noflsh() {
-                state.line.clear();
-                state.ready.clear();
-                state.eof = false;
-                state.erasing = false;
+                state.flush();
+                // `isig` drops the echo as well.
+                state.held_echo.clear();
             }
             // `n_tty_receive_signal_char`: stopped output goes on, and the
             // character is echoed (`^C`).
             if t.ixon() {
-                state.stopped = false;
+                state.start();
             }
             if do_echo {
                 echo_char(t, b, echo);

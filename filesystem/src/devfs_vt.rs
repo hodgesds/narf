@@ -36,10 +36,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::console_tty::{vt_perm, TtyPort};
+use crate::console_tty::{is_callers_ctty, vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
+pub(crate) const KDGETLED: u32 = 0x4B31;
+pub(crate) const KDSETLED: u32 = 0x4B32;
 pub(crate) const KDGKBTYPE: u32 = 0x4B33;
 pub(crate) const KDGKBENT: u32 = 0x4B46;
 pub(crate) const KDSKBENT: u32 = 0x4B47;
@@ -49,9 +51,22 @@ pub(crate) const KDGKBDIACR: u32 = 0x4B4A;
 pub(crate) const KDSKBDIACR: u32 = 0x4B4B;
 pub(crate) const KDGKBMETA: u32 = 0x4B62;
 pub(crate) const KDSKBMETA: u32 = 0x4B63;
+pub(crate) const KDGKBLED: u32 = 0x4B64;
+pub(crate) const KDSKBLED: u32 = 0x4B65;
 pub(crate) const KDFONTOP: u32 = 0x4B72;
 pub(crate) const KDGKBDIACRUC: u32 = 0x4BFA;
 pub(crate) const KDSKBDIACRUC: u32 = 0x4BFB;
+
+/// `VT_GETHIFONTMASK`, `VT_SETACTIVATE`, `VT_GETCONSIZECSRPOS`.
+const VT_GETHIFONTMASK: u32 = 0x560D;
+const VT_SETACTIVATE: u32 = 0x560F;
+const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
+/// `KIOCSOUND`, `KDMKTONE`.
+const KIOCSOUND: u32 = 0x4B2F;
+const KDMAPDISP: u32 = 0x4B3C;
+const KDUNMAPDISP: u32 = 0x4B3D;
+const KDMKTONE: u32 = 0x4B30;
+const TIOCLINUX: u32 = 0x541C;
 
 /// `KB_101`.
 const KB_101: u8 = 0x02;
@@ -81,6 +96,109 @@ fn conv_uni_to_8bit(uni: u32) -> u8 {
     }
 }
 
+/// More of `vt_ioctl` and `vt_k_ioctl`, on `vt` through a file of `port`.
+fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64, FsError> {
+    match cmd {
+        // `kd_mksound` on a machine without a speaker.
+        KIOCSOUND | KDMKTONE | VT_SETACTIVATE if !vt_perm(port) => {
+            Err(FsError::OperationNotPermitted)
+        }
+        KIOCSOUND | KDMKTONE => Ok(0),
+        // `struct vt_setactivate { unsigned int console; struct vt_mode mode; }`.
+        VT_SETACTIVATE => {
+            let mut raw = [0u8; 12];
+            // SAFETY: `arg` is the caller's `struct vt_setactivate *`.
+            unsafe { copy_in(arg, &mut raw)? };
+            let console = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if !(1..=crate::vt::MAX_VT).contains(&console) {
+                return Err(FsError::NoDeviceAddress);
+            }
+            let signal = |at: usize| i16::from_ne_bytes([raw[at], raw[at + 1]]);
+            let mode = crate::vt::VtMode {
+                mode: raw[4],
+                waitv: raw[5],
+                relsig: signal(6),
+                acqsig: signal(8),
+                frsig: 0,
+            };
+            // Any mode will do here, unlike for VT_SETMODE.
+            crate::vt::set_any_mode(console, mode);
+            crate::vt::activate(console)
+                .map(|()| 0)
+                .map_err(|()| FsError::InvalidData)
+        }
+        // Fonts have at most 256 characters.
+        VT_GETHIFONTMASK => {
+            // SAFETY: `arg` is the caller's `unsigned short *`.
+            unsafe { copy_out(arg, &0u16.to_ne_bytes())? };
+            Ok(0)
+        }
+        // `struct vt_consizecsrpos { __u16 con_rows, con_cols, csr_row, csr_col; }`.
+        VT_GETCONSIZECSRPOS => {
+            let (cols, rows, (x, y)) = match narf_console::vt_text(vt) {
+                Some(text) => (text.cols, text.rows, text.cursor),
+                None => {
+                    let size = port.winsize();
+                    (u32::from(size.cols), u32::from(size.rows), (0, 0))
+                }
+            };
+            let mut raw = [0u8; 8];
+            for (field, value) in raw.chunks_exact_mut(2).zip([rows, cols, y, x]) {
+                field.copy_from_slice(&(value as u16).to_ne_bytes());
+            }
+            // SAFETY: `arg` is the caller's `struct vt_consizecsrpos *`.
+            unsafe { copy_out(arg, &raw)? };
+            Ok(0)
+        }
+        TIOCLINUX => tioclinux(port, arg),
+        // "This could be easily finished."
+        KDMAPDISP | KDUNMAPDISP => Err(FsError::InvalidData),
+        _ => Err(FsError::Unsupported),
+    }
+}
+
+/// `tioclinux`: what the byte at `arg` says.
+///
+/// There is never a selection, so there is nothing to paste, and the console keeps
+/// no lines to scroll back to, as fbcon.
+///
+/// LINUX-GAP: TIOCL_SETSEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT and
+/// TIOCL_BLANKSCREEN are -EINVAL, and the screen is never blank.
+fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
+    if !is_callers_ctty(port) && !crate::caller_capable(CAP_SYS_ADMIN) {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let mut code = [0u8; 1];
+    // SAFETY: `arg` is the caller's `char *`.
+    unsafe { copy_in(arg, &mut code)? };
+    let read = |at: usize, buf: &mut [u8]| {
+        // SAFETY: the parameter is in the same structure of the caller's.
+        unsafe { copy_in(arg.wrapping_add(at), buf) }
+    };
+    let answer = match code[0] {
+        // TIOCL_PASTESEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT.
+        3 | 5 | 11 if !crate::caller_capable(CAP_SYS_ADMIN) => {
+            return Err(FsError::OperationNotPermitted);
+        }
+        3 => return Ok(0),
+        // TIOCL_SETVESABLANK, TIOCL_SCROLLCONSOLE.
+        10 => return read(1, &mut [0; 1]).map(|_| 0),
+        13 => return read(4, &mut [0; 4]).map(|_| 0),
+        // TIOCL_GETSHIFTSTATE.
+        6 => crate::vt::shift_state(),
+        // TIOCL_GETMOUSEREPORTING, TIOCL_GETKMSGREDIRECT: neither is on.
+        7 | 17 => 0,
+        // TIOCL_GETFGCONSOLE counts from 0.
+        12 => return Ok(u64::from(crate::vt::active_vt() - 1)),
+        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN, TIOCL_GETBRACKETEDPASTE.
+        4 | 15 | 16 => return Ok(0),
+        _ => return Err(FsError::InvalidData),
+    };
+    // SAFETY: the answer goes where the subcode was.
+    unsafe { copy_out(arg, &[answer])? };
+    Ok(0)
+}
+
 /// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`, on
 /// `vt` through a file of `port`.
 pub(crate) fn vt_keyboard_ioctl(
@@ -106,6 +224,25 @@ pub(crate) fn vt_keyboard_ioctl(
         KDSKBMETA => crate::vt::set_kbd_meta(vt, arg as u32)
             .map(|()| 0)
             .map_err(|()| FsError::InvalidData),
+        // `vt_do_kdskled`: the lock flags of the VT, and the lamps.
+        KDGKBLED | KDGETLED => {
+            let flags = if cmd == KDGKBLED {
+                crate::vt::kbd_lock_flags(vt)
+            } else {
+                crate::vt::kbd_lamps()
+            };
+            // SAFETY: `arg` is the caller's `char *`.
+            unsafe { copy_out(arg, &[flags])? };
+            Ok(0)
+        }
+        KDSKBLED | KDSETLED if !vt_perm(port) => Err(FsError::OperationNotPermitted),
+        KDSKBLED => crate::vt::set_kbd_lock_flags(vt, arg)
+            .map(|()| 0)
+            .map_err(|()| FsError::InvalidData),
+        KDSETLED => {
+            crate::vt::set_kbd_lamps(vt, arg);
+            Ok(0)
+        }
         // `vt_do_kdsk_ioctl`: `struct kbentry { u8 kb_table, kb_index; u16
         // kb_value; }`.
         KDGKBENT | KDSKBENT => {
@@ -240,7 +377,7 @@ pub(crate) fn vt_keyboard_ioctl(
             Ok(0)
         }
         KDFONTOP => font_op(port, vt, arg),
-        _ => Err(FsError::Unsupported),
+        _ => vt_screen_ioctl(port, vt, cmd, arg),
     }
 }
 
