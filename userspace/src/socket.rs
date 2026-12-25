@@ -12883,10 +12883,11 @@ impl SocketFile {
                         let ns = self.net_ns_id();
                         let to = ip.to_be_bytes();
                         if narf_net::tcp_stack::loopback_is_hooked(ns, to.into()) {
-                            let (src_ip, src_port, claimed) = match self.inet_loopback_source(ip) {
-                                Ok(source) => source,
-                                Err(e) => return SocketOpResult::Err(e),
-                            };
+                            let (src_ip, src_port, claimed) =
+                                match self.inet_loopback_source(ip, port) {
+                                    Ok(source) => source,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                };
                             let from = (src_ip.to_be_bytes(), src_port).into();
                             let unheard =
                                 self.inet_connect_hooks(from, (to, port).into(), false, |tcb_id| {
