@@ -16,7 +16,8 @@
 //! `hidinput_hid_event`) and the walk over a report is
 //! `drivers/hid/hid-core.c` (`hid_report_raw_event`, `hid_input_field`).
 //! Touch screens, touch pads and pens are decoded by the code I2C-HID uses
-//! ([`crate::i2c_hid_touch`]).
+//! ([`crate::i2c_hid_touch`]). What a single maker's devices do differently is
+//! in `special`.
 //!
 //! LINUX-GAPs:
 //! - no force feedback through the PID page;
@@ -75,12 +76,15 @@ use crate::i2c_hid_touch::{
 };
 
 mod battery;
+mod codes;
 mod keys;
 mod scroll;
+mod special;
 pub mod tests;
 
 use battery::Battery;
 use scroll::Multiplier;
+use special::Special;
 
 /// Offer this driver to devices whose transport asks for one.
 pub fn register_initcalls() {
@@ -331,8 +335,17 @@ struct Draft {
 }
 
 impl Draft {
-    /// `hidinput_configure_usage`, for an input field.
-    fn configure(&mut self, field: &Field, hid: u32) -> Target {
+    /// `hidinput_configure_usage`, for usage `index` of an input field.
+    fn configure(
+        &mut self,
+        special: Option<&dyn Special>,
+        field: &Field,
+        hid: u32,
+        index: usize,
+    ) -> Target {
+        if let Some(target) = special.and_then(|s| s.map(self, field, hid, index)) {
+            return target;
+        }
         let target = self.map(field, hid);
         let page = (hid >> 16) as u16;
         if target != Target::Nothing || !matches!(page, KEYBOARD | BUTTON | CONSUMER) {
@@ -822,6 +835,8 @@ struct HidGeneric {
     work: IrqSafeSpinLock<Work>,
     multipliers: Arc<Vec<Multiplier>>,
     battery: Option<Battery>,
+    /// The device's own driver. Whoever decodes takes it too.
+    special: IrqSafeSpinLock<Option<Box<dyn Special>>>,
     this: Weak<Self>,
     /// [`Self::release_lost_fingers`] runs.
     watching: AtomicBool,
@@ -854,7 +869,8 @@ impl HidGeneric {
 fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let info = hid.info();
     let parsed = narf_hid::parse(&info.report_descriptor).ok()?;
-    let flags = quirk_flags(hid);
+    let special = special::of(info);
+    let flags = quirk_flags(hid) | special.as_ref().map_or(0, |s| s.quirks());
     let for_input = parsed
         .top_level_apps
         .iter()
@@ -876,8 +892,10 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let group = narf_hid::scan_group(&parsed, info.vendor as u16, info.product as u16);
     let sharing = if flags & quirks::MULTI_INPUT != 0 {
         Sharing::Report
-    } else {
+    } else if special.is_none() || flags & quirks::INPUT_PER_APP != 0 {
         Sharing::Application
+    } else {
+        Sharing::Device
     };
     let mut touch = None;
     let mut drafts: Vec<Draft> = Vec::new();
@@ -941,9 +959,10 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
             let multiplier = Multiplier::index_for(&multipliers, field);
             let usages: Vec<Usage> = hids
                 .into_iter()
-                .map(|hid| Usage {
+                .enumerate()
+                .map(|(index, hid)| Usage {
                     hid,
-                    target: draft.configure(field, hid),
+                    target: draft.configure(special.as_deref(), field, hid, index),
                     multiplier,
                     left_over: 0,
                 })
@@ -964,6 +983,9 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                     .any(|usage| matches!(usage.target, Target::Abs(axis) if is_position(axis)))
             {
                 (layout.logical_min, layout.logical_max) = BADPAD_RANGE;
+            }
+            if let Some(special) = &special {
+                special.mapped(draft, &mut layout, &usages);
             }
             if battery.is_none() && usages.iter().any(|usage| usage.target == Target::Charge) {
                 let percent = usages.iter().any(|usage| usage.hid == BATTERY_CHARGE);
@@ -1060,6 +1082,7 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         }),
         multipliers,
         battery,
+        special: IrqSafeSpinLock::new(special),
         this: this.clone(),
         watching: AtomicBool::new(false),
     }))
@@ -1133,6 +1156,8 @@ enum Sharing {
     Application,
     /// An input and an output report of one id (`HID_QUIRK_MULTI_INPUT`).
     Report,
+    /// All of them.
+    Device,
 }
 
 impl Draft {
@@ -1166,6 +1191,7 @@ fn draft_for(
     let found = drafts.iter().position(|draft| {
         !draft.closed
             && match sharing {
+                Sharing::Device => true,
                 Sharing::Report => draft.report_id == first.report_id,
                 // "Keep SystemControl and ConsumerControl applications
                 // together with the main keyboard, if present."
@@ -1178,7 +1204,10 @@ fn draft_for(
     });
     found.unwrap_or_else(|| {
         let info = hid.info();
-        let caps = identity(info, &node_name(info, parsed, application));
+        let caps = match sharing {
+            Sharing::Device => identity(info, &info.name),
+            _ => identity(info, &node_name(info, parsed, application)),
+        };
         drafts.push(Draft::new(application, first.report_id, flags, caps));
         drafts.len() - 1
     })
@@ -1564,6 +1593,7 @@ struct Frame<'a> {
     pen: PenTool,
     multipliers: &'a [Multiplier],
     battery: Option<&'a Battery>,
+    special: Option<Box<dyn Special>>,
 }
 
 impl<'a> Frame<'a> {
@@ -1576,6 +1606,7 @@ impl<'a> Frame<'a> {
             pen: report.pen,
             multipliers: &device.multipliers,
             battery: device.battery.as_ref(),
+            special: None,
         }
     }
 
@@ -1600,6 +1631,13 @@ impl<'a> Frame<'a> {
     /// `hidinput_hid_event`. `changed` is whether the report says something
     /// else about the usage than the last one did.
     fn usage(&mut self, layout: &Field, usage: &mut Usage, value: i32, changed: bool) {
+        if let Some(mut special) = self.special.take() {
+            let done = special.event(self, layout, usage, value);
+            self.special = Some(special);
+            if done {
+                return;
+            }
+        }
         let (min, max) = (layout.logical_min, layout.logical_max);
         match usage.target {
             Target::Nothing => return,
@@ -1980,13 +2018,21 @@ impl HidGeneric {
             return;
         };
         let start = usize::from(self.numbered);
-        // A report cut short reads as zeros from there on.
         let mut data = data.to_vec();
+        let mut special = self.special.lock().take();
+        if let Some(driver) = &mut special {
+            if !driver.raw_event(&mut data) {
+                *self.special.lock() = special;
+                return;
+            }
+        }
+        // A report cut short reads as zeros from there on.
         if data.len() < start + report.len {
             data.resize(start + report.len, 0);
         }
         let node = self.nodes[report.node].1.as_ref();
         let mut frame = Frame::new(self, report, narf_time::monotonic_ns());
+        frame.special = special;
         match &mut report.decoder {
             Decoder::Fields(fields) => {
                 frame.fields(fields, &report.first, &data[start..]);
@@ -2017,6 +2063,7 @@ impl HidGeneric {
                 }
             }
         }
+        *self.special.lock() = frame.special.take();
     }
 }
 

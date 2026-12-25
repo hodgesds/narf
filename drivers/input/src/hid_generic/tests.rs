@@ -35,6 +35,7 @@ const EV_LED: u16 = 0x11;
 const EV_REP: u16 = 0x14;
 const MSC_SCAN: u16 = 4;
 const SYN: Record = (0, 0, 0);
+const BUS_USB: u16 = 3;
 const BUS_BLUETOOTH: u16 = 5;
 
 const fn scan(usage: i32) -> Record {
@@ -1007,6 +1008,118 @@ fn smoke_hid_generic_battery() -> TestResult {
     })
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_battery);
+
+/// The device `vendor`:`product` on USB.
+fn usb(vendor: u32, product: u32, report_descriptor: Vec<u8>) -> Rig {
+    let info = HidInfo {
+        bus: BUS_USB,
+        ..device(vendor, product, report_descriptor)
+    };
+    Rig::of(info, Manner::default())
+}
+
+/// One variable byte for each of `usages`, a page and an id, in a consumer
+/// control.
+fn controls(usages: &[(u16, u16)]) -> Vec<u8> {
+    let mut descriptor = vec![
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01,
+    ];
+    for (page, id) in usages {
+        let ([p0, p1], [u0, u1]) = (page.to_le_bytes(), id.to_le_bytes());
+        descriptor.extend_from_slice(&[0x06, p0, p1, 0x0a, u0, u1, 0x81, 0x02]);
+    }
+    descriptor.push(0xc0);
+    descriptor
+}
+
+/// Usages that only their maker knows are the keys printed on the device.
+fn smoke_hid_special_keys_by_table() -> TestResult {
+    run(|| {
+        // Vendor, product, usage, code: Cherry, Chicony, Topseed, Monterey,
+        // Logitech, ASUS, Lenovo.
+        for (vendor, product, usage, code) in [
+            (0x046a, 0x0023, (0x000c, 0x301), 148),
+            (0x04f2, 0x0418, (0xff00, 0x00f2), 224),
+            (0x0766, 0x0204, (0xffbc, 0x005b), 0x18e),
+            (0x0566, 0x3004, (0x000c, 0x15c), 128),
+            (0x046d, 0xc50c, (0x000c, 0x1012), 163),
+            (0x0b05, 0x1866, (0xff31, 0x007c), 248),
+            (0x17ef, 0x60ee, (0xff0a, 0x00c4), 225),
+        ] {
+            let rig = usb(vendor, product, controls(&[usage]));
+            let client = rig.client(0)?;
+            let scancode = (i32::from(usage.0) << 16) | i32::from(usage.1);
+            check(
+                rig.after(&client, &[1]) == [scan(scancode), (EV_KEY, code, 1), SYN],
+                "a key of the maker's table",
+            )?;
+            check(
+                rig.after(&client, &[0]) == [scan(scancode), (EV_KEY, code, 0), SYN],
+                "and its release",
+            )?;
+        }
+        // The same usage of any other maker is none of those keys.
+        let rig = usb(
+            0x1234,
+            0x5678,
+            controls(&[(0xff31, 0x007c), (0x000c, 0xe2)]),
+        );
+        let client = rig.client(0)?;
+        check(
+            !client.node().caps.keybit.get(248) && client.node().caps.keybit.get(113),
+            "another device keeps the usual tables",
+        )?;
+        drop((client, rig));
+        // ASUS: what is not in the table is nothing, and a report that says
+        // no key is left out.
+        let mut numbered = controls(&[(0xff31, 0x0011), (0xff31, 0x007c)]);
+        numbered.insert(6, 0x5a);
+        numbered.insert(6, 0x85);
+        let rig = usb(0x0b05, 0x1866, numbered);
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[0x5a, 0xec, 1]).is_empty(),
+            "a report of no keys",
+        )?;
+        check(
+            rig.after(&client, &[0x5a, 1, 1]).len() == 3,
+            "only the known usage is a key",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_keys_by_table);
+
+/// ThinkPad Ultrabook Keyboard: sixteen keys of one usage, each known by its
+/// place.
+fn smoke_hid_special_keys_by_place() -> TestResult {
+    run(|| {
+        let rig = usb(
+            0x17ef,
+            0x6062,
+            vec![
+                0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+                0x95, 0x10, 0x81, 0x02, 0xc0,
+            ],
+        );
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[0, 0x08]) == [scan(0xc_0001), (EV_KEY, 217, 1), SYN],
+            "the twelfth is KEY_SEARCH",
+        )?;
+        check(
+            rig.after(&client, &[0, 0x01])
+                == [
+                    scan(0xc_0001),
+                    (EV_KEY, 0x1d1, 1),
+                    scan(0xc_0001),
+                    (EV_KEY, 217, 0),
+                    SYN,
+                ],
+            "and the ninth KEY_FN_ESC",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_keys_by_place);
 
 fn smoke_hid_generic_volume_knob() -> TestResult {
     run(|| {
