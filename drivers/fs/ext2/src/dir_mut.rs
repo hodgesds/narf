@@ -1669,6 +1669,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !new_parent_probe.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // `may_create_dentry`: a removed directory (`IS_DEADDIR`) takes no name.
+        if new_parent_probe.links_count == 0 {
+            return Err(FsError::NotFound);
+        }
+        // `lock_rename`'s trap, as the tree is now that no other rename can
+        // change it: the VFS compared the two paths with nothing held.
+        if is_dir
+            && old_parent_inode_no != new_parent_inode_no
+            && self.is_in_subtree(new_parent_inode_no, target_ino).await?
+        {
+            return Err(FsError::InvalidPath);
+        }
         old_parent.check_removable()?;
         target.check_removable()?;
         new_parent_probe.check_not_immutable()?;
@@ -1826,6 +1838,37 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let released = self.release_unlinked(victim_ino, &mut victim_inode).await;
         finished.and(released)
+    }
+
+    /// Whether directory `dir_no` is `top` or below it, by its chain of "..".
+    /// The caller holds the update lock, so the chain stays as it is.
+    #[inline(never)]
+    async fn is_in_subtree(&self, dir_no: u32, top: u32) -> Result<bool, FsError> {
+        let mut at = dir_no;
+        // A chain that comes back to `seen` never reaches the root (Brent).
+        let (mut seen, mut steps, mut limit) = (at, 0u32, 1u32);
+        while at != top {
+            if at == crate::EXT2_ROOT_INO {
+                return Ok(false);
+            }
+            let dir = self.authoritative_inode(at).await?;
+            if !dir.is_dir() {
+                return Err(FsError::Corrupted);
+            }
+            at = match self.dir_lookup(at, &dir, b"..").await {
+                Ok((up, _)) => up,
+                Err(FsError::NotFound) => return Err(FsError::Corrupted),
+                Err(error) => return Err(error),
+            };
+            if at == seen {
+                return Err(FsError::Corrupted);
+            }
+            steps += 1;
+            if steps == limit {
+                (seen, steps, limit) = (at, 0, limit.saturating_mul(2));
+            }
+        }
+        Ok(true)
     }
 
     /// Point directory `dir_no`'s ".." at `parent`. It is the second entry

@@ -2705,10 +2705,10 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     }
 
     /// `ext4_rename` across directories of this volume. The VFS has already
-    /// done `do_renameat2`'s checks (same mount, types, permissions,
-    /// ancestry); `dir_rename` moves the dirent, replaces a victim (an empty
-    /// directory only), and rebalances link counts and a moved directory's
-    /// `..`. Without this every cross-directory move on ext2/ext4 fell back to
+    /// done `do_renameat2`'s checks (same mount, types, permissions);
+    /// `dir_rename` decides whether a directory would go below itself, moves
+    /// the dirent, replaces a victim (an empty directory only), and rebalances
+    /// link counts and a moved directory's `..`. Without this every cross-directory move on ext2/ext4 fell back to
     /// EXDEV (directories) or a link+unlink emulation (files). A
     /// `RENAME_NOREPLACE` rename comes here within one directory too, so the
     /// flag reaches `dir_rename`.
