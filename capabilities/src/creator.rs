@@ -10,10 +10,8 @@
 //! this crate cannot obtain the creator, and it is never
 //! installed into a task table.
 
-static CREATOR: narf_capabilities::CreatorCell<narf_capabilities::creator_scopes::Capabilities> =
-    narf_capabilities::CreatorCell::new();
+static CREATOR: crate::CreatorCell<crate::creator_scopes::Capabilities> = crate::CreatorCell::new();
 
-pub(crate) fn creator(
-) -> narf_capabilities::Cap<narf_capabilities::Creator, narf_capabilities::Create> {
+pub(crate) fn creator() -> crate::Cap<crate::Creator, crate::Create> {
     CREATOR.creator()
 }
