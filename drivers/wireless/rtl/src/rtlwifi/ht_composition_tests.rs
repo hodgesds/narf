@@ -281,6 +281,38 @@ kernel_test_in!(
     "drivers/wireless/rtlwifi/ht20",
     smoke_rtl8188ee_ht20_default3839_whole_amsdu_and_atomic_pn
 );
+/// `_rtl_pci_rx_interrupt` hands up everything that it finds: however many
+/// frames one pass decrypts, all are delivered and the link goes on.
+fn smoke_rtl8188ee_ht20_one_pass_delivers_more_than_a_batch() -> TestResult {
+    check(|| {
+        for protected in [false, true] {
+            let h = Harness::new_profile(protected, true);
+            ht_join(&h)?;
+            let mut small = packet(&h, 6, false);
+            small.truncate(20);
+            let mut frames = vec![small; 64];
+            let raw = aggregate(&h, &frames, 101)?;
+            h.packet.emit_native(&raw, 0x53, 0, None).unwrap();
+            let last = packet(&h, 7, false);
+            let raw = h.peer.lock().downlink(&last)?;
+            h.packet.emit_native(&raw, 0x53, 0, None).unwrap();
+            frames.push(last);
+            h.pump();
+            if h.received() != frames {
+                return Err("a full pass lost frames");
+            }
+            if !h.device.link_up() {
+                return Err("a full pass ended the link");
+            }
+            complete(h.device.disassociate()).map_err(|_| "teardown after a full pass")?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/rtlwifi/ht20",
+    smoke_rtl8188ee_ht20_one_pass_delivers_more_than_a_batch
+);
 fn smoke_rtl8188ee_ht20_native_rx_phy_width_rate_aggregate_before_pn() -> TestResult {
     check(|| {
         let h = Harness::new_profile(true, true);

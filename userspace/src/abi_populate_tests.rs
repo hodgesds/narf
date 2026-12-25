@@ -510,7 +510,7 @@ kernel_test_in!(
 /// A mapped range extending past the file's EOF: mappings may
 /// extend past EOF, but the pages there can only SIGBUS on touch.
 /// POPULATE must not generate that SIGBUS (the man page is
-/// explicit) — it fails the call with ENOMEM instead, installs
+/// explicit) — it fails the call with EFAULT instead, installs
 /// nothing past EOF, and leaves the in-EOF pages populated. The
 /// in-EOF range alone populates cleanly.
 fn smoke_populate_past_eof() -> TestResult {
@@ -518,8 +518,8 @@ fn smoke_populate_past_eof() -> TestResult {
     with_fat_file(&bytes, |fx| {
         let base = map_file(fx.fd, 5 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED)?;
         match madvise(base, 5 * PAGE, MADV_POPULATE_READ) {
-            Some(v) if v == ENOMEM => {}
-            _ => return Err("populate extending past EOF must fail with ENOMEM, not SIGBUS"),
+            Some(v) if v == EFAULT => {}
+            _ => return Err("populate extending past EOF must fail with EFAULT, not SIGBUS"),
         }
         for page in 0..3 {
             if mapped_frame(&fx.aspace, base + page * PAGE).is_none() {
@@ -580,6 +580,42 @@ fn smoke_populate_anonymous() -> TestResult {
 }
 kernel_test_in!("syscall_abi/populate/anonymous", smoke_populate_anonymous);
 
+/// A range of more than one batch is populated whole, for the price of the
+/// batches, and the first page that cannot be had ends the call.
+fn smoke_populate_goes_batch_by_batch() -> TestResult {
+    // Two and a half batches.
+    const PAGES: u64 = 1280;
+    with_aspace(|aspace| {
+        let base = map_anon(PAGES * PAGE, PROT_READ | PROT_WRITE)?;
+        if madvise(base, PAGES * PAGE, MADV_POPULATE_WRITE) != Some(0) {
+            return Err("a range of several batches was not populated");
+        }
+        let missing = (0..PAGES).any(|page| {
+            aspace
+                .page_backing(VirtAddr::new(base + page * PAGE))
+                .is_none_or(|(_, phys)| phys.raw() == 0)
+        });
+        if missing {
+            return Err("the call returned 0 and left a page out");
+        }
+        let base = map_anon(4 * PAGE, PROT_READ | PROT_WRITE)?;
+        if call(Syscall::Munmap.raw(), a2(base + PAGE, PAGE, 0)) != Some(0) {
+            return Err("munmap failed");
+        }
+        if madvise(base, 4 * PAGE, MADV_POPULATE_READ) != Some(ENOMEM) {
+            return Err("a hole did not fail the call");
+        }
+        if mapped_frame(aspace, base).is_none() || mapped_frame(aspace, base + 2 * PAGE).is_some() {
+            return Err("the call did not end at the hole");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/populate/batches",
+    smoke_populate_goes_batch_by_batch
+);
+
 /// The permission rule: POPULATE_WRITE on a read-only mapping is
 /// EINVAL (the man page refuses mappings without write permission),
 /// and the refusal installs nothing. The same mapping populates
@@ -629,7 +665,7 @@ fn smoke_populate_shared_guard_is_not_resident() -> TestResult {
             return Err("fixture must retain shared backing behind a guard");
         }
         for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
-            if madvise(base, PAGE, advice) != Some(ENOMEM) {
+            if madvise(base, PAGE, advice) != Some(EFAULT) {
                 return Err("guarded shared backing was reported as populated");
             }
             if !aspace.is_guard_page(VirtAddr::new(base)) {

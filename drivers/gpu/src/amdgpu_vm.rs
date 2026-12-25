@@ -521,6 +521,11 @@ pub struct Mapping {
     pub vm_flags: u32,
 }
 
+/// Mapping records one hold of the records' lock removes. The lock is IRQ-safe,
+/// so a range with many mappings is cleared in such steps; the card gate keeps
+/// other edits of the space out between them.
+const RECORDS_PER_HOLD: usize = 512;
+
 /// Rings an address space tracks jobs on (`amdgpu_cs` ticket ring indices).
 const RINGS: usize = 16;
 
@@ -638,6 +643,27 @@ impl Drop for Rebind {
 /// refuses the move `Busy`.
 pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 
+/// Wait for `fences` under the placement gate: `Busy` once `deadline` passed,
+/// `Canceled` once a reset waits for that gate.
+async fn settle(
+    card: u32,
+    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    deadline: u64,
+) -> Result<(), FsError> {
+    for fence in fences {
+        while !fence.is_signalled() {
+            if crate::amdgpu_cs::resetting(card) {
+                return Err(FsError::Canceled);
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(FsError::Busy);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+        }
+    }
+    Ok(())
+}
+
 /// Move a BO and rebind every registered VM which maps it. Waiting occurs
 /// before releasing any address lease; cancellation leaves mappings
 /// untouched. CPU leases and unregistered VM mappings still pin backing.
@@ -733,18 +759,15 @@ pub(crate) async fn relocate(
     if engine_move {
         // Async move: wait only for KERNEL fences — a clear still landing,
         // a prior move — never for the jobs still reading the source.
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
+            deadline,
+        )
+        .await?;
     } else {
         if let Some(engine) = crate::amdgpu_cs::submitter(card) {
             for &ticket in &jobs {
@@ -762,18 +785,15 @@ pub(crate) async fn relocate(
         } else if !jobs.is_empty() {
             return Err(FsError::NoDevice);
         }
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep),
+            deadline,
+        )
+        .await?;
     }
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
@@ -1032,8 +1052,11 @@ impl VmInner {
                 .collect()
         };
         let mut closed = closed;
+        // After a reset the engine that ran the job is gone, and the one that
+        // replaced it knows that the job was stopped.
         closed.retain(|(_, r)| {
             r.ticket() == 0
+                || engine.gone(r.ticket())
                 || r.engine
                     .upgrade()
                     .is_some_and(|engine| engine.gone(r.ticket()))
@@ -1295,28 +1318,25 @@ impl VmInner {
                 object,
             })
         });
-        let removed = {
-            let mut g = self.mappings.lock();
-            let map = g.get_or_insert_with(BTreeMap::new);
-            let removed = if replace {
-                Self::clear_range(map, mapping.va, mapping.size)
-            } else if Self::overlaps(map, mapping.va, mapping.size) {
-                // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is
-                // the op that asks for one to be dropped.
-                return Err(FsError::InvalidData);
-            } else {
-                Vec::new()
-            };
-            // An already-fenced BO may become visible without any new fence
-            // publication. CLEAR and UNMAP only remove objects or split aliases.
-            if object.is_some() {
-                self.kernel_fences.lock().invalidate();
-            }
-            map.insert(mapping.va, Entry { mapping, object });
-            removed
-        };
-        let any = !removed.is_empty();
-        self.release_removed(removed, any);
+        if replace {
+            // Their entries are gone already (`dematerialise`).
+            let removed = self.clear(mapping.va, mapping.size);
+            let any = !removed.is_empty();
+            self.release_removed(removed, any);
+        }
+        let mut g = self.mappings.lock();
+        let map = g.get_or_insert_with(BTreeMap::new);
+        // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is the op
+        // that asks for one to be dropped.
+        if Self::overlaps(map, mapping.va, mapping.size) {
+            return Err(FsError::InvalidData);
+        }
+        // An already-fenced BO may become visible without any new fence
+        // publication. CLEAR and UNMAP only remove objects or split aliases.
+        if object.is_some() {
+            self.kernel_fences.lock().invalidate();
+        }
+        map.insert(mapping.va, Entry { mapping, object });
         Ok(())
     }
 
@@ -1325,7 +1345,11 @@ impl VmInner {
     /// the remainder, its offset advanced for the right-hand piece, so the
     /// record still covers every entry left in the tables (the caller
     /// clears exactly the requested range's entries) and keeps its buffer.
-    /// Returns the removed records' buffers, for the caller to release.
+    ///
+    /// Looks at the mappings of the range only, as `amdgpu_vm_it_iter_first`
+    /// does, and takes the first [`RECORDS_PER_HOLD`] of them: [`Self::clear`]
+    /// takes them all. Returns the removed records' buffers, for the caller to
+    /// release.
     fn clear_range(
         map: &mut BTreeMap<u64, Entry>,
         va: u64,
@@ -1333,9 +1357,15 @@ impl VmInner {
     ) -> Vec<alloc::sync::Arc<MappedObject>> {
         let end = va.saturating_add(size);
         let mut removed = Vec::new();
+        // Records do not overlap: besides those that start inside the range,
+        // only the last one before it can reach in.
         let doomed: Vec<u64> = map
-            .iter()
-            .filter(|(_, e)| e.mapping.va < end && va < e.mapping.va.saturating_add(e.mapping.size))
+            .range(..va)
+            .next_back()
+            .filter(|(_, e)| va < e.mapping.va.saturating_add(e.mapping.size))
+            .into_iter()
+            .chain(map.range(va..end))
+            .take(RECORDS_PER_HOLD)
             .map(|(k, _)| *k)
             .collect();
         for k in doomed {
@@ -1394,10 +1424,20 @@ impl VmInner {
 
     /// `amdgpu_vm_bo_clear_mappings` for `AMDGPU_VA_OP_CLEAR`: as `unmap`,
     /// the removed buffers are the caller's to release after `retire_range`.
-    fn clear(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
-        let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
-        Ok(Self::clear_range(map, va, size))
+    /// The lock is dropped after every [`RECORDS_PER_HOLD`] records; what a
+    /// step puts back lies outside the range, so the steps end.
+    fn clear(&self, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
+        let mut removed = Vec::new();
+        loop {
+            let mut g = self.mappings.lock();
+            let map = g.get_or_insert_with(BTreeMap::new);
+            if size == 0 || !Self::overlaps(map, va, size) {
+                return removed;
+            }
+            let step = Self::clear_range(map, va, size);
+            drop(g);
+            removed.extend(step);
+        }
     }
 
     /// `amdgpu_vm_clear_freed` and then the BO references: count the removal
@@ -1604,38 +1644,48 @@ pub async fn dispatch_async(
     if let Err(error) = wait_input_fences(&fences, vm.card()).await {
         return Some(Err(error));
     }
-    let _placement = match vm.card() {
-        Some(card) => match crate::amdgpu_gem::lock_placement_live(card).await {
-            Ok(guard) => Some(guard),
-            Err(error) => return Some(Err(error)),
-        },
-        None => None,
-    };
-    Some(
-        async {
-            // Producers could publish jobs during the input-fence wait.
-            // Sample only after admission, retained through the actual edit.
-            if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
-                let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
-                for ticket in jobs {
-                    if engine.gone(ticket) {
-                        continue;
-                    }
-                    let result = engine.wait(ticket, deadline).await;
-                    // A failed fence can wake its clients before hardware has
-                    // stopped using the mapping. Only retirement permits edits.
-                    // Conversely, a completed queue reset may retire an errored
-                    // job: allow cleanup in that case.
-                    if !engine.gone(ticket) {
-                        result?;
-                        return Err(engine.error(ticket).unwrap_or(FsError::Busy));
-                    }
-                }
+    loop {
+        let _placement = match vm.card() {
+            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+                Ok(guard) => Some(guard),
+                Err(error) => return Some(Err(error)),
+            },
+            None => None,
+        };
+        // Producers could publish jobs during the input-fence wait.
+        // Sample only after admission, retained through the actual edit.
+        if let Err(error) = wait_mapping_jobs(vm, &bytes).await {
+            // A reset stops the jobs that the edit waits for.
+            if vm.card().is_some_and(crate::amdgpu_cs::resetting) {
+                continue;
             }
-            dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
+            return Some(Err(error));
         }
-        .await,
-    )
+        return Some(dispatch_inner(&bytes, vm, gem, syncobjs, &fences));
+    }
+}
+
+/// Wait up to five seconds for the jobs that [`mapping_dependencies`] names.
+async fn wait_mapping_jobs(vm: &VmState, bytes: &[u8]) -> Result<(), FsError> {
+    let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, bytes)? else {
+        return Ok(());
+    };
+    let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
+    for ticket in jobs {
+        if engine.gone(ticket) {
+            continue;
+        }
+        let result = engine.wait(ticket, deadline).await;
+        // A failed fence can wake its clients before hardware has
+        // stopped using the mapping. Only retirement permits edits.
+        // Conversely, a completed queue reset may retire an errored
+        // job: allow cleanup in that case.
+        if !engine.gone(ticket) {
+            result?;
+            return Err(engine.error(ticket).unwrap_or(FsError::Busy));
+        }
+    }
+    Ok(())
 }
 
 /// Linux `amdgpu_vm_clear_freed` collects same-VM submissions, and
@@ -1892,7 +1942,7 @@ fn dispatch_inner(
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
             verify_parameters(None, va, 0, size)?;
-            let removed = vm.clear(va, size)?;
+            let removed = vm.clear(va, size);
             vm.retire_range(va, size, removed);
         }
         _ => unreachable!("operation validated above"),

@@ -8,7 +8,7 @@ use super::*;
 /// Stage one byte range of an already imported vector. No user pointer is
 /// retained by the socket; guarded copies still catch an unmap after import.
 /// `len` is at most [`MAX_USER_COPY`].
-fn gather_iovecs(
+pub(super) fn gather_iovecs(
     iovecs: &[ImportedRwIovec],
     mut offset: usize,
     len: usize,
@@ -198,7 +198,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(lock) = endpoint.ops.tty_write_lock() {
-        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+        write_tty_user(ctx, &endpoint, lock, count, |offset, len| {
             gather_iovecs(&iovecs, offset, len)
         });
         return;
@@ -306,10 +306,13 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync =
-            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
-                .with_sb_flags(endpoint.description.sb_flags());
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
+        let sync = crate::killable_wait::WriteSync::of_description(
+            endpoint.description.status_flags(),
+        )
+        .with_sb_flags(endpoint.description.sb_flags())
+        .with_inode_flags(endpoint.ops.inode_flags());
+        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
+        {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));
