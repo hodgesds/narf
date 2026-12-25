@@ -51,8 +51,10 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, O
 
 use narf_lib::cputime::exclusive_span;
 use narf_lib::percpu::MAX_CPUS;
+use narf_lib::tracepoint::{self, Tp};
 
 use crate::pelt::{Busy, Load, Tracker, QUEUES};
+use crate::task_trace::{Change, Last};
 
 /// Context of the code a CPU is executing (low bits of a context word).
 const CTX_USER: usize = 0;
@@ -159,6 +161,8 @@ pub struct TaskCputime {
     avx512_cycles: AtomicU64,
     /// Its pressure-stall state (`psi_flags`).
     pub(crate) psi: crate::psi::PsiTask,
+    /// What the tracepoints say of it.
+    pub(crate) trace: crate::task_trace::TaskTrace,
 }
 
 const _: () = assert!(core::mem::align_of::<TaskCputime>() > WORD_FLAGS);
@@ -210,6 +214,7 @@ impl TaskCputime {
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
             psi: crate::psi::PsiTask::new(),
+            trace: crate::task_trace::TaskTrace::new(),
         }
     }
 
@@ -227,6 +232,12 @@ impl TaskCputime {
         self.load.note_wait(cycles);
         if cycles != 0 {
             self.run_delay_cycles.fetch_add(cycles, Ordering::Relaxed);
+            if tracepoint::enabled(Tp::SchedStatWait) {
+                masked(|| {
+                    let delay = narf_time::cycles_to_ns(cycles);
+                    crate::task_trace::tell_of_wait(this_cpu(), self, delay);
+                });
+            }
         }
     }
 
@@ -250,6 +261,7 @@ impl TaskCputime {
     pub(crate) fn note_depart(&self, runnable: bool, now: u64) {
         self.load.depart(runnable, now, &QUEUES[this_cpu()]);
         self.psi.depart(this_cpu(), runnable);
+        self.trace.depart(this_cpu(), runnable, now);
         if !runnable {
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
@@ -448,7 +460,7 @@ impl TaskCputime {
         self.folded()
     }
 
-    fn folded(&self) -> TaskTimes {
+    pub(crate) fn folded(&self) -> TaskTimes {
         TaskTimes {
             utime_ns: self.utime_ns.load(Ordering::Relaxed),
             stime_ns: self.stime_ns.load(Ordering::Relaxed),
@@ -712,6 +724,9 @@ pub(crate) fn load_tick() {
         let scale = frequency.map(|at| crate::topology::current().scale_clock(cpu, at));
         QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
     });
+    if tracepoint::enabled(Tp::SchedStatRuntime) {
+        with_running_task(crate::task_trace::tick);
+    }
 }
 
 /// Fold the open span and install the context `next(previous)` returns.
@@ -731,6 +746,7 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
     let old = fold(cell, cpu, now);
     let mut new = next(old) & !WORD_NICE;
     let task = task_of(new);
+    let mut from = None;
     // SAFETY: caller contract — `task` is live while installed. The owning
     // CPU refreshes the flag at every user entry, so a nice change takes
     // effect from the task's next return to user mode.
@@ -786,7 +802,14 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             CTX_IDLE => IDLE_IDENTITY,
             _ => task as usize,
         };
-        if identity != 0 && identity != cell.last_switched.load(Ordering::Relaxed) {
+        let last = cell.last_switched.load(Ordering::Relaxed);
+        if identity != 0 && identity != last {
+            from = match last {
+                // Nobody had the CPU before.
+                0 => None,
+                IDLE_IDENTITY => Some(Last::Idle),
+                _ => Some(Last::Task(last)),
+            };
             cell.last_switched.store(identity, Ordering::Relaxed);
             cell.nr_switches.store(
                 cell.nr_switches.load(Ordering::Relaxed).wrapping_add(1),
@@ -795,6 +818,21 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         }
     }
     cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+    let left = task_of(old);
+    let changed = left != task;
+    if changed || from.is_some() {
+        // SAFETY: caller contract — `left` was installed until now, and
+        // whoever switches keeps it until this returns; `task` is installed.
+        let (left, arrived) = unsafe { (left.as_ref(), task.as_ref()) };
+        crate::task_trace::change(&Change {
+            cpu,
+            // One that goes on in another context neither leaves nor arrives.
+            left: left.filter(|_| changed),
+            arrived: arrived.filter(|_| changed),
+            idle: new & CTX_MASK == CTX_IDLE,
+            from,
+        });
+    }
     old
 }
 
@@ -850,6 +888,29 @@ pub(crate) fn with_current_task(f: impl FnOnce(&TaskCputime)) {
             f(task);
         }
     });
+}
+
+/// As [`with_current_task`], but also for a task that runs in softirq context.
+/// For any context: interrupts are masked and nothing is waited for.
+pub(crate) fn with_running_task(f: impl FnOnce(&TaskCputime)) {
+    masked(|| {
+        let word = CELLS[this_cpu()].cur.load(Ordering::Relaxed);
+        // SAFETY: as in `with_current_task`; an idle word names no task.
+        if let Some(task) = unsafe { task_of(word).as_ref() } {
+            f(task);
+        }
+    });
+}
+
+/// Whether the task whose accounting is at `identity`, and no other nor the idle
+/// task, was the last to have `cpu`.
+pub(crate) fn had_last(cpu: usize, identity: usize) -> bool {
+    identity != 0 && CELLS[cpu].last_switched.load(Ordering::Relaxed) == identity
+}
+
+/// Whether this CPU serves a softirq, and is not in an interrupt over it.
+pub(crate) fn in_softirq() -> bool {
+    masked(|| CELLS[this_cpu()].cur.load(Ordering::Relaxed) & CTX_MASK == CTX_SOFTIRQ)
 }
 
 #[inline]

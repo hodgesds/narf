@@ -638,7 +638,7 @@ fn smoke_abi_pidns_bpf_task_fd_query_self_pid_in_caller_pid_ns() -> TestResult {
             let mut pattr = [0u8; 144];
             pattr[0..4].copy_from_slice(&PERF_TYPE_TRACEPOINT.to_le_bytes());
             pattr[4..8].copy_from_slice(&144u32.to_le_bytes()); // size
-            pattr[8..16].copy_from_slice(&1u64.to_le_bytes()); // config != 0
+            pattr[8..16].copy_from_slice(&0x1_0001u64.to_le_bytes()); // config: a probe
             let event_fd = match call(
                 Syscall::PerfEventOpen.raw(),
                 a3(pattr.as_ptr() as u64, 0, -1i64 as u64, -1i64 as u64),

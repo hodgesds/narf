@@ -72,7 +72,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 mod sampling;
 pub use sampling::{
     arm_sampling, arm_sampling_with_reload, check_sample_period, disable_all, disarm_sampling,
-    enable_all, handle_overflow_interrupt, in_interrupt, pause_sampling, restart_slot,
+    enable_all, handle_overflow_interrupt, hold_slot, in_interrupt, pause_sampling, restart_slot,
     sampling_count, sampling_state, set_slot_period, slot_count, slot_last_period, slot_period,
     start_slot, stop_slot, take_loop_stuck, PmiClient, PmiOutcome, SamplePeriod,
 };
@@ -82,7 +82,10 @@ use super::pmu_events::{
     EXTRA_REG_MAX, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED, INTEL_PMC_IDX_FIXED_SLOTS,
     INTEL_PMC_IDX_METRIC_BASE, INTEL_TD_CFG_METRIC_CLEAR, INTEL_TD_METRIC_NUM, X86_RAW_EVENT_MASK,
 };
+use super::pmu_extra::{ExtraCounter, ExtraEvent};
 use super::pmu_hybrid::{CorePmu, CounterClass, HwEvent};
+use super::pmu_ibs::IbsUnit;
+use super::pmu_lbr::BranchFilter;
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::msr::{rdmsr, rdmsr_or_gp, wrmsr_or_gp};
 
@@ -499,8 +502,12 @@ pub const MAX_GP_COUNTERS: u8 = 8;
 pub const MAX_FIXED_COUNTERS: u8 = 16;
 /// [`PmuCounter::sample_slot`] of fixed counter 0.
 pub const FIXED_SAMPLE_SLOT_BASE: usize = MAX_GP_COUNTERS as usize;
-/// Sampling slots per CPU: the GP counters, then the fixed counters.
-pub const SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// The core PMU's sampling slots per CPU: the GP counters, then the fixed
+/// counters.
+pub const CORE_SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// Sampling slots per CPU: the core PMU's, then the fetch and the op unit of
+/// IBS.
+pub const SAMPLE_SLOTS: usize = CORE_SAMPLE_SLOTS + 2;
 /// `ARCH_PERFMON_EVENTS_COUNT`: `intel_pmu_init` refuses a PMU whose
 /// CPUID.0AH:EAX[31:24] event-mask length is shorter.
 const ARCH_PERFMON_EVENTS_COUNT: u32 = 7;
@@ -675,7 +682,7 @@ static PERF_CAPS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
 
 /// IA32_PERF_CAPABILITIES of the current CPU `cpu` (0 without PDCM).
-fn perf_capabilities(cpu: usize) -> u64 {
+pub(super) fn perf_capabilities(cpu: usize) -> u64 {
     let cached = PERF_CAPS[cpu].load(Ordering::Acquire);
     if cached != u64::MAX {
         return cached;
@@ -859,6 +866,8 @@ pub enum CounterKind {
     /// A PERF_METRICS field (`idx` = 48 + field): no counter of its own,
     /// read through fixed counter 3 + IA32_PERF_METRICS.
     Metric,
+    /// What an event of another PMU than the core one has ([`alloc_extra`]).
+    Extra(ExtraCounter),
 }
 
 /// A live hardware counter slot.
@@ -885,6 +894,9 @@ pub struct PmuCounter {
     pub(crate) fw: bool,
     /// The shared extra register (OFFCORE_RSP, ...) this event holds.
     pub(crate) er: Option<ExtraRegIdx>,
+    /// The branches that each sample of the event is to have
+    /// (`event->hw.branch_reg`).
+    pub branches: Option<BranchFilter>,
 }
 
 impl PmuCounter {
@@ -898,10 +910,31 @@ impl PmuCounter {
             }
             CounterKind::Fixed | CounterKind::Slots => {
                 Some(FIXED_SAMPLE_SLOT_BASE + self.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as usize)
-                    .filter(|&slot| slot < SAMPLE_SLOTS)
+                    .filter(|&slot| slot < CORE_SAMPLE_SLOTS)
             }
-            CounterKind::Metric => None,
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit.slot()),
+            CounterKind::Metric | CounterKind::Extra(_) => None,
         }
+    }
+
+    /// The IBS unit that this is, if it is one.
+    fn ibs_unit(&self) -> Option<IbsUnit> {
+        match self.kind {
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit),
+            _ => None,
+        }
+    }
+
+    /// Whether a reading is the event's count itself and not a point to count
+    /// from ([`counter_delta`] then takes the count for `prev`).
+    pub fn shows_count(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(extra) if extra.shows_count())
+    }
+
+    /// Whether this is a register that counts by itself: there is nothing to stop
+    /// and nothing to give back.
+    pub fn runs_by_itself(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(ExtraCounter::Free(_)))
     }
 
     /// The fixed counter number of a fixed or slots counter.
@@ -1130,6 +1163,8 @@ fn reserve_counter(
                     )
                     .is_ok()
             }
+            // Not a counter of this PMU, and never picked.
+            CounterKind::Extra(_) => return Err(PmuError::UnsupportedEvent),
         };
         if taken {
             return Ok((kind, idx));
@@ -1150,6 +1185,7 @@ fn unreserve_counter(cpu: usize, kind: CounterKind, idx: u8) {
             METRIC_ALLOC_MASK[cpu]
                 .fetch_and(!(1 << (idx - INTEL_PMC_IDX_METRIC_BASE)), Ordering::AcqRel);
         }
+        CounterKind::Extra(_) => {}
     }
 }
 
@@ -1343,6 +1379,7 @@ pub unsafe fn alloc_counter_filtered(
         width,
         fw,
         er: None,
+        branches: None,
     })
 }
 
@@ -1469,6 +1506,7 @@ pub unsafe fn alloc_event(
                 update_fixed_ctrl(3, fixed_clear, bits);
             }
         }
+        CounterKind::Extra(_) => {}
     }
     write_global_ctrl(&inv);
     drop(state);
@@ -1484,7 +1522,41 @@ pub unsafe fn alloc_event(
         width: inv.width,
         fw: inv.full_width_write,
         er: er.map(|got| got.idx),
+        branches: None,
     })
+}
+
+/// Have an event of another PMU than the core one count on the current CPU
+/// (`pmu->add` with `PERF_EF_START`). The counter is read, sampled and released
+/// like any other.
+///
+/// # Safety
+/// CPL = 0 with interrupts masked, on the CPU that will own the counter.
+pub unsafe fn alloc_extra(event: &ExtraEvent) -> Result<PmuCounter, PmuError> {
+    let extra = ExtraCounter::get(event)?;
+    Ok(PmuCounter {
+        idx: 0,
+        event: PmuEvent::Raw(0),
+        os: true,
+        usr: true,
+        vendor: PmuVendor::Intel,
+        cpu: narf_lib::percpu::current_cpu() as u16,
+        kind: CounterKind::Extra(extra),
+        width: 64,
+        fw: false,
+        er: None,
+        branches: None,
+    })
+}
+
+/// What the next reading of `counter` is after, once the reading `now` has been
+/// counted: `now`, unless the counter had to be set back so that it does not
+/// saturate. On the counter's CPU, interrupts masked.
+pub fn rebase(counter: &PmuCounter, now: u64) -> u64 {
+    match counter.kind {
+        CounterKind::Extra(extra) => extra.rebase(now),
+        _ => now,
+    }
 }
 
 /// Counts between two raw reads `prev` and `now` of `counter`, modulo the
@@ -1494,6 +1566,7 @@ pub unsafe fn alloc_event(
 pub fn counter_delta(counter: &PmuCounter, prev: u64, now: u64) -> u64 {
     match counter.kind {
         CounterKind::Metric => now.wrapping_sub(prev),
+        CounterKind::Extra(extra) => extra.delta(prev, now),
         _ => width_delta(counter.width, prev, now),
     }
 }
@@ -1621,6 +1694,9 @@ pub fn topdown_delta(
 /// `counter` must be a value returned by `alloc_counter` that has not
 /// yet been passed to `release`.  CPL = 0.
 pub unsafe fn read(counter: &PmuCounter) -> u64 {
+    if let CounterKind::Extra(extra) = counter.kind {
+        return extra.read();
+    }
     // SAFETY: caller-asserted.
     unsafe {
         match (counter.vendor, counter.kind) {
@@ -1629,6 +1705,7 @@ pub unsafe fn read(counter: &PmuCounter) -> u64 {
                 rdmsr(MSR_PERF_FIXED_CTR_BASE + u32::from(counter.idx - INTEL_PMC_IDX_FIXED))
             }
             (PmuVendor::Intel, CounterKind::Metric) => rdmsr(MSR_PERF_METRICS),
+            (PmuVendor::Intel, CounterKind::Extra(_)) => 0,
             (PmuVendor::Amd, _) => rdmsr(amd_ctr_msr(counter.idx)),
         }
     }
@@ -1647,6 +1724,10 @@ pub unsafe fn release(counter: PmuCounter) {
     let cpu = narf_lib::percpu::current_cpu();
     debug_assert_eq!(counter.cpu as usize, cpu);
     disarm_sampling(&counter);
+    if let CounterKind::Extra(extra) = counter.kind {
+        extra.put();
+        return;
+    }
     // x86_pmu_del: `__set_bit(event->hw.idx, cpuc->dirty)`. A metric field
     // has no counter of its own to zero.
     if counter.kind != CounterKind::Metric {
@@ -1676,6 +1757,7 @@ pub unsafe fn release(counter: PmuCounter) {
                         update_fixed_ctrl(3, fixed_clear_bits(), 0);
                     }
                 }
+                CounterKind::Extra(_) => {}
             }
             // Clear allocation bit.
             unreserve_counter(cpu, counter.kind, counter.idx);
@@ -1708,6 +1790,8 @@ pub const fn rdpmc_index(counter: &PmuCounter) -> u32 {
             (counter.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as u32) | INTEL_PMC_FIXED_RDPMC_BASE
         }
         CounterKind::Metric => INTEL_PMC_FIXED_RDPMC_METRICS,
+        // Events of these PMUs show user space no counter to read.
+        CounterKind::Extra(_) => 0,
     }
 }
 
@@ -2377,6 +2461,7 @@ pub mod tests {
         model: 0x9a,
         version: 5,
         events_maskl: 0,
+        perf_metrics: false,
     };
 
     fn adl(pmu: CorePmu, caps: u64) -> Option<CounterInventory> {
@@ -2395,6 +2480,7 @@ pub mod tests {
             width,
             fw: false,
             er: None,
+            branches: None,
         }
     }
 
