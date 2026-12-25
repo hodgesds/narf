@@ -113,6 +113,8 @@ impl FuseHandle {
         let end = offset + len as u64;
         if self.has(FOPEN_DIRECT_IO) {
             let _lock = inode.lock_for_direct_write(self, end).await?;
+            // A mapping may have stored something there.
+            inode.write_back(offset, len as u64).await?;
             let written = self.write_direct(offset, buf).await;
             inode.grow(offset, *written.as_ref().unwrap_or(&0) as u64);
             return written;
@@ -127,6 +129,7 @@ impl FuseHandle {
             return self.write_through(offset, buf).await;
         }
         // `generic_file_direct_write`, `fuse_direct_IO`.
+        inode.write_back(offset, len as u64).await?;
         let written = match self.write_direct(offset, buf).await {
             Ok(written) => written,
             Err(error) => {
@@ -210,6 +213,10 @@ impl FuseHandle {
             }
             page += 1;
         }
+        // Not while the server has older data of the pages on its way.
+        pages
+            .wait_writeback_range(offset / PAGE, end.div_ceil(PAGE))
+            .await;
         let kills = inode.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
         let flags = if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 };
         let taken = self.send_write(offset, data, flags, None).await;
@@ -280,6 +287,10 @@ impl FuseHandle {
         let inode = &self.inode;
         let conn = &inode.conn;
         let _lock = inode.lock().await?;
+        if mode & PUNCHES != 0 {
+            inode.write_back(offset, len).await?;
+            drop(inode.hold_page_writes().await?);
+        }
         let extends = mode & FALLOC_FL_KEEP_SIZE == 0;
         let _unstable = extends.then(|| inode.size_changes());
         let body = pod_as_bytes(&FuseFallocateIn {
@@ -313,7 +324,9 @@ impl FuseHandle {
     ) -> Result<u64, FsError> {
         let target = &out.inode;
         let conn = &target.conn;
+        self.inode.write_back(offset, len).await?;
         let _lock = target.lock().await?;
+        target.write_back(offset_out, len).await?;
         let mut input = FuseCopyFileRangeIn {
             fh_in: self.fh,
             off_in: offset,
@@ -344,7 +357,10 @@ impl FuseHandle {
         if copied > len {
             return Err(EIO);
         }
-        target.invalidate(offset_out, copied);
+        if let Some(pages) = target.pages.get() {
+            let end = offset_out.saturating_add(copied);
+            pages.truncate_range(offset_out / PAGE, end.div_ceil(PAGE));
+        }
         target.grow(offset_out, copied);
         self.inode.outdate(super::STATX_ATIME);
         Ok(copied)
@@ -412,6 +428,7 @@ impl FuseInode {
     /// `do_truncate`.
     pub(super) async fn resize(&self, size: u64, fh: Option<u64>) -> Result<(), FsError> {
         let _lock = self.lock().await?;
+        let _no_writes = self.hold_page_writes().await?;
         self.set_size(size, fh).await
     }
 
@@ -440,8 +457,6 @@ impl FuseInode {
                 None => self.invalidate(page * PAGE, PAGE),
             }
         }
-        if first < last {
-            self.invalidate(first * PAGE, (last - first) * PAGE);
-        }
+        pages.truncate_range(first, last);
     }
 }

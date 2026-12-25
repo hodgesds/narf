@@ -804,6 +804,18 @@ fn mkclean_hook() -> Option<fn(usize, u64, u64)> {
     Some(unsafe { core::mem::transmute::<usize, fn(usize, u64, u64)>(raw) })
 }
 
+/// `try_to_unmap`, as far as this crate can do it: take the frames `pages`, each
+/// with its byte offset in the file `anchor`, out of every user mapping.
+static UNMAP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the reverse-map walk [`FileMapping::invalidate_range`] and
+/// [`FileMapping::truncate_range`] take pages away from user mappings with, so
+/// that the next access faults them in again. `hook(anchor, pages)` is as
+/// [`install_mkclean_hook`]'s, with the offsets and frames of several pages.
+pub fn install_unmap_hook(hook: fn(anchor: usize, pages: &[(u64, u64)])) {
+    UNMAP_HOOK.store(hook as usize, Ordering::Release);
+}
+
 /// The tracked owner of mapped frame `phys`, if it has one: its mapping, its
 /// file page and the folio the registry knows it by.
 fn mapped_owner(phys: u64) -> Option<(FileMapping, u64, Weak<CacheFolio>)> {
@@ -2642,6 +2654,77 @@ impl FileMapping {
     pub fn remove_range(&self, first_page: u64, end_page: u64) -> usize {
         self.cache
             .remove_range(self.fs_id, self.inode, first_page, end_page)
+    }
+
+    /// The folios of `[first_page, end_page)` that a user mapping was offered,
+    /// with their first page; the clean ones alone if `clean`.
+    fn mapped_folios(&self, first: u64, end: u64, clean: bool) -> Vec<(u64, Arc<CacheFolio>)> {
+        if first >= end {
+            return Vec::new();
+        }
+        let g = self.cache.inner.lock();
+        let in_range = g.folios.range(self.key(first)..self.key(end));
+        in_range
+            .filter_map(|(key, slot)| match &slot.state {
+                SlotState::Resident {
+                    folio,
+                    dirty,
+                    writeback,
+                    mapped: true,
+                    ..
+                } if !(clean && (*dirty || *writeback)) => Some((key.page_off, folio.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Take `folios`, which are out of the cache, away from user mappings. Call
+    /// it without a spinlock.
+    fn unmap_folios(folios: &[(u64, Arc<CacheFolio>)]) {
+        let raw = UNMAP_HOOK.load(Ordering::Acquire);
+        if raw == 0 || folios.is_empty() {
+            return;
+        }
+        let mut anchor = None;
+        let mut pages = Vec::new();
+        for (page, folio) in folios {
+            let base = folio.frame.start_address().raw();
+            for index in 0..folio.page_count() as u64 {
+                let phys = base + index * PAGE_SIZE as u64;
+                let mapped = MAPPED_FILE_FOLIOS.lock();
+                let entry = mapped.get(&phys).filter(|entry| entry.aliases != 0);
+                if let Some(owner) = entry.and_then(|entry| entry.owner.as_ref()) {
+                    anchor = Some(owner.anchor);
+                    pages.push(((page + index) * PAGE_SIZE as u64, phys));
+                }
+            }
+        }
+        if let Some(anchor) = anchor {
+            // SAFETY: only `install_unmap_hook` stores here, a function of this
+            // type.
+            let hook = unsafe { core::mem::transmute::<usize, fn(usize, &[(u64, u64)])>(raw) };
+            hook(anchor, &pages);
+        }
+    }
+
+    /// The pages `[first_page, end_page)` are out of date: drop the clean ones,
+    /// from user mappings too, and void fills of them (Linux
+    /// `invalidate_inode_pages2_range`). A page that still owes a writeback, or
+    /// is under one, stays, for it is newer than what is written over.
+    pub fn invalidate_range(&self, first_page: u64, end_page: u64) -> usize {
+        let mapped = self.mapped_folios(first_page, end_page, true);
+        let dropped = (self.cache).invalidate_range(self.fs_id, self.inode, first_page, end_page);
+        Self::unmap_folios(&mapped);
+        dropped
+    }
+
+    /// [`Self::remove_range`] that takes the pages from user mappings too (Linux
+    /// `truncate_pagecache_range`).
+    pub fn truncate_range(&self, first_page: u64, end_page: u64) -> usize {
+        let mapped = self.mapped_folios(first_page, end_page, false);
+        let dropped = self.remove_range(first_page, end_page);
+        Self::unmap_folios(&mapped);
+        dropped
     }
 
     /// Drop the clean, unreferenced pages of `[first_page, end_page)` (see

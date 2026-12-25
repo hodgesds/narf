@@ -48,15 +48,18 @@ mod open;
 mod request;
 mod tests;
 mod write;
+mod writeback;
 
 use open::{
     caller_keeps_suidgid, caller_lock_owner, FuseHandle, IoUse, O_EXCL, O_LARGEFILE, O_NOCTTY,
     O_RDWR, O_TRUNC,
 };
 use request::{encode, request_of, wire_unique, Background};
+use writeback::PageWrites;
 
 use crate::fuse::*;
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache};
+use crate::writeback::{BackingDevInfo, InodeWritebackOps, WbInode};
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
@@ -230,6 +233,13 @@ struct FuseInode {
     /// FUSE_NOTIFY_STORE, and what was read. Its key in the page cache is not the
     /// node's id, which another inode may get while the pages of this one go.
     pages: OnceLock<FileMapping>,
+    /// Itself, for the writeback of the pages.
+    weak: Weak<FuseInode>,
+    /// `fi->write_files`: the files open for writing.
+    writers: IrqSafeSpinLock<Vec<Weak<FuseHandle>>>,
+    page_writes: IrqSafeSpinLock<PageWrites>,
+    /// `fi->page_waitq`: a write of pages ended.
+    page_wait: narf_lib::readiness::WaitQueue,
 }
 
 /// What `fi->lock` guards in Linux.
@@ -477,12 +487,10 @@ impl FuseInode {
 
     fn mapping(&self) -> &FileMapping {
         self.pages.get_or_init(|| {
-            let cache = self.conn.page_cache.get_or_init(|| {
-                let cache = Arc::new(PageCache::new());
-                register_for_reclaim(&cache);
-                cache
-            });
-            FileMapping::new(Arc::clone(cache), 0, self.conn.alloc_unique())
+            let (cache, bdi) = self.conn.page_cache();
+            let ops: Weak<dyn InodeWritebackOps> = self.weak.clone();
+            let number = self.conn.alloc_unique();
+            FileMapping::with_host(WbInode::new(bdi, Arc::clone(cache), 0, number, ops))
         })
     }
 
@@ -522,6 +530,7 @@ impl FuseInode {
         let auto = flags & FuseInitFlag::AutoInvalData as u64 != 0;
         let explicit = !auto && flags & FuseInitFlag::ExplicitInvalData as u64 != 0;
         if old_size != size {
+            self.resized(size);
             // From the page on where the file ends or ended, if not all.
             let from = match explicit && version != 0 {
                 true => old_size.min(size),
@@ -544,11 +553,24 @@ impl FuseInode {
         known.stale |= STATX_MODSIZE;
     }
 
-    /// `invalidate_inode_pages2_range`, for `len` bytes from `offset` on.
+    /// `invalidate_inode_pages2_range`, for `len` bytes from `offset` on. What the
+    /// server does not have yet stays.
     fn invalidate(&self, offset: u64, len: u64) {
         if let Some(pages) = self.pages.get() {
             let end = offset.saturating_add(len);
-            pages.remove_range(offset / PAGE, end.div_ceil(PAGE));
+            pages.invalidate_range(offset / PAGE, end.div_ceil(PAGE));
+        }
+    }
+
+    /// `truncate_pagecache`: the file ends at `size` now.
+    fn resized(&self, size: u64) {
+        let Some(pages) = self.pages.get() else {
+            return;
+        };
+        pages.truncate_range(size.div_ceil(PAGE), u64::MAX);
+        let tail = (size % PAGE) as usize;
+        if let Some(folio) = pages.lookup(size / PAGE).filter(|_| tail != 0) {
+            folio.zero(tail, PAGE_SIZE - tail);
         }
     }
 
@@ -662,7 +684,9 @@ impl Drop for FuseInode {
                 inodes.remove(&self.nodeid);
             }
         }
-        self.invalidate(0, u64::MAX);
+        if let Some(host) = self.host() {
+            host.evict();
+        }
         // Once the server has this it may give the number to another node, which
         // must not find the pages of this one. The root stays.
         let nlookup = self.known.lock().lookups;
@@ -987,6 +1011,7 @@ pub struct FuseConnection {
     missing: AtomicU64,
     no_opendir: AtomicBool,
     no_flush: AtomicBool,
+    no_fsync: AtomicBool,
     no_syncfs: AtomicBool,
     no_access: AtomicBool,
     no_create: AtomicBool,
@@ -1007,8 +1032,9 @@ pub struct FuseConnection {
     entries: IrqSafeSpinLock<entry::EntryCache>,
     /// `st_dev` of the filesystem.
     dev: crate::inode_id::LazyAnonDev,
-    /// The pages of all of them, once there are any.
-    page_cache: OnceLock<Arc<PageCache>>,
+    /// The pages of all of them, once there are any, and where they are written
+    /// back to (`sb->s_bdi`).
+    page_cache: OnceLock<(Arc<PageCache>, Arc<BackingDevInfo>)>,
     /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
     /// lock.
     notify_replies: AtomicUsize,
@@ -1070,6 +1096,7 @@ impl FuseConnection {
             missing: AtomicU64::new(0),
             no_opendir: AtomicBool::new(false),
             no_flush: AtomicBool::new(false),
+            no_fsync: AtomicBool::new(false),
             no_syncfs: AtomicBool::new(false),
             no_access: AtomicBool::new(false),
             no_create: AtomicBool::new(false),
@@ -1123,7 +1150,7 @@ impl FuseConnection {
                 Some(found) if same(&found) => found,
                 other => {
                     stale = other;
-                    let fresh = Arc::new(FuseInode {
+                    let fresh = Arc::new_cyclic(|weak| FuseInode {
                         conn: Arc::clone(self),
                         nodeid: entry.nodeid,
                         generation: entry.generation,
@@ -1135,6 +1162,10 @@ impl FuseConnection {
                         changes: narf_lib::mutex::Mutex::new(()),
                         io_wait: narf_lib::readiness::WaitQueue::new(),
                         pages: OnceLock::new(),
+                        weak: weak.clone(),
+                        writers: IrqSafeSpinLock::new(Vec::new()),
+                        page_writes: IrqSafeSpinLock::new(PageWrites::default()),
+                        page_wait: narf_lib::readiness::WaitQueue::new(),
                     });
                     inodes.insert(entry.nodeid, Arc::downgrade(&fresh));
                     fresh
@@ -1149,6 +1180,16 @@ impl FuseConnection {
         let valid = Self::valid_until(entry.attr_valid, entry.attr_valid_nsec);
         inode.set_attr(&entry.attr, valid, version);
         inode
+    }
+
+    fn page_cache(&self) -> &(Arc<PageCache>, Arc<BackingDevInfo>) {
+        self.page_cache.get_or_init(|| {
+            let cache = Arc::new(PageCache::new());
+            let bdi = BackingDevInfo::register(&alloc::format!("fuse-{}", self.connection_id));
+            cache.attach_bdi(&bdi);
+            register_for_reclaim(&cache);
+            (cache, bdi)
+        })
     }
 
     /// [`Self::iget`] for an answer that must name a node, and one of `format`
@@ -2426,6 +2467,10 @@ impl FuseConnection {
     /// `fuse_sync_fs`. A `/dev/fuse` mount sends nothing (`fc->sync_fs` is not
     /// set for it): whoever serves it must not hold sync(2) up with this.
     pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
+        if let Some((_, bdi)) = self.page_cache.get() {
+            // Nor with the answers to the writes of this.
+            crate::writeback::writeback_inodes_sb(bdi, crate::writeback::WbReason::Sync).await;
+        }
         if self.access.get().is_some() {
             return Ok(());
         }
@@ -2903,6 +2948,15 @@ impl FuseFile {
     }
 }
 
+impl Drop for FuseFile {
+    fn drop(&mut self) {
+        let handle = self.handle.lock().take();
+        if let Some(handle) = handle {
+            handle.last_use();
+        }
+    }
+}
+
 impl FileOps for FuseFile {
     fn admits_caller(&self) -> bool {
         self.conn.admits_caller()
@@ -3179,48 +3233,100 @@ impl FileOps for FuseFile {
     }
 
     fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let handle = self.opened(false).await?;
-            if handle.has(FOPEN_NOFLUSH) {
-                return Ok(());
-            }
-            let fh = handle.fh;
-            // The server drops the owner's record locks on this file, so it
-            // must be the owner that SETLK gave (`fuse_flush`).
-            let body = pod_as_bytes(&FuseFlushIn {
-                fh,
-                lock_owner,
-                ..Default::default()
-            });
-            self.conn
-                .request_optional(
-                    request_context(),
-                    &self.conn.no_flush,
-                    FuseOpcode::Flush,
-                    self.inode.nodeid,
-                    body,
-                )
-                .await
-        })
+        Box::pin(async move { self.opened(false).await?.flush(lock_owner).await })
     }
 
     fn has_flush(&self) -> bool {
-        let noflush = |handle: Arc<FuseHandle>| handle.has(FOPEN_NOFLUSH);
-        !self.conn.no_flush.load(Ordering::Acquire) && !self.known_handle().is_some_and(noflush)
+        let no_flush = self.conn.no_flush.load(Ordering::Acquire);
+        self.known_handle()
+            .map_or(!no_flush, |handle| handle.needs_flush())
     }
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        self.fsync_range(0, u64::MAX, data_only)
+    }
+
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            let fh = self.ensure_open().await?;
-            let body = pod_as_bytes(&FuseFsyncIn {
-                fh,
-                fsync_flags: if data_only { FUSE_FSYNC_FDATASYNC } else { 0 },
-                padding: 0,
-            });
-            self.conn
-                .request(FuseOpcode::Fsync, self.inode.nodeid, body)
-                .await
-                .map(|_| ())
+            let handle = self.opened(false).await?;
+            handle.fsync(start, end, data_only).await
+        })
+    }
+
+    fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            match self.inode.host() {
+                Some(host) => crate::writeback::sync_file_range(host, start, end, flags).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn validate_mmap(
+        &self,
+        _offset: u64,
+        _len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, FsError> {
+        const MAP_TYPE: u32 = 0xf;
+        const MAP_PRIVATE: u32 = 0x2;
+        const PROT_WRITE: u32 = 0x2;
+        if let Some(handle) = self.known_handle() {
+            let shared = flags & MAP_TYPE != MAP_PRIVATE;
+            handle.may_map(shared, prot & PROT_WRITE != 0)?;
+        }
+        Ok(prot)
+    }
+
+    fn mmap_shared_max_prot(&self, _offset: u64, _prot: u32) -> u32 {
+        let handle = self.known_handle();
+        let backing = handle.as_ref().and_then(|handle| handle.backing.as_ref());
+        match backing.is_some_and(|backing| !backing.writable) {
+            true => 5,
+            false => 7,
+        }
+    }
+
+    fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
+        // `fuse_passthrough_mmap`.
+        let handle = self.known_handle();
+        let backing = handle.as_ref().and_then(|handle| handle.backing.as_ref());
+        match backing {
+            Some(backing) => {
+                let file = Arc::clone(&backing.file);
+                file.mmap_pinned_file(Arc::clone(&file))
+            }
+            None => own,
+        }
+    }
+
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        if self.inode.format != S_IFREG {
+            return None;
+        }
+        Some(Box::pin(async move {
+            self.opened(false).await?.map_shared().await
+        }))
+    }
+
+    fn mmap_is_ram(&self) -> bool {
+        self.inode.format == S_IFREG
+    }
+
+    fn supports_mmap_fault(&self) -> bool {
+        self.inode.format == S_IFREG
+    }
+
+    /// Every file open on the inode shows the same pages.
+    fn mmap_backing_identity(&self) -> usize {
+        Arc::as_ptr(&self.inode) as *const () as usize
+    }
+
+    fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            let handle = self.opened(false).await?;
+            handle.fault(offset, self.mmap_backing_identity()).await
         })
     }
 
@@ -3326,21 +3432,9 @@ impl FileOps for FuseFile {
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
-        /// `linux/falloc.h`.
-        const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
         Box::pin(async move {
             let handle = self.opened(true).await?;
-            handle.fallocate(mode, offset, len).await?;
-            if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-                // The daemon deallocated the range: revoke installed PTEs
-                // from its first page, or a mapped page keeps serving the
-                // pre-punch bytes instead of the hole.
-                crate::unmap_mapping_range(
-                    self,
-                    (offset / crate::PAGE_SIZE as u64) * crate::PAGE_SIZE as u64,
-                )?;
-            }
-            Ok(())
+            handle.fallocate(mode, offset, len).await
         })
     }
 
@@ -4734,6 +4828,9 @@ impl FuseFs {
 
 impl Drop for FuseConnection {
     fn drop(&mut self) {
+        if let Some((_, bdi)) = self.page_cache.get() {
+            bdi.unregister();
+        }
         {
             if !self.sysfs_registered.load(Ordering::Acquire) {
                 return;
@@ -4799,6 +4896,10 @@ impl FsInstance for FuseFs {
 
     fn fs_type(&self) -> &str {
         &self.fs_type
+    }
+
+    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+        self.conn.page_cache.get().map(|(_, bdi)| Arc::clone(bdi))
     }
 
     /// `fuse_statfs` zero-fills the result and `convert_fuse_statfs` copies

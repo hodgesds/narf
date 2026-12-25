@@ -167,6 +167,8 @@ pub enum FuseInitFlag {
     InitExt = 1 << 30,
 }
 
+/// A file with [`FOPEN_DIRECT_IO`] may be mapped as shared.
+pub const FUSE_DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
 pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 /// Linux `FILESYSTEM_MAX_STACK_DEPTH`: the deepest filesystem stack, and so the
 /// largest `max_stack_depth` a passthrough server may ask for.
@@ -211,6 +213,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::ExplicitInvalData as u64
     | FuseInitFlag::SetxattrExt as u64
     | FuseInitFlag::InitExt as u64
+    | FUSE_DIRECT_IO_ALLOW_MMAP
     | FUSE_PASSTHROUGH
     | FUSE_HAS_RESEND
     | FUSE_REQUEST_TIMEOUT;

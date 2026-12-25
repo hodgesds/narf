@@ -208,11 +208,18 @@ impl FuseInode {
             known.attr.size = 0;
             known.stale |= STATX_MODSIZE;
             drop(known);
-            self.invalidate(0, u64::MAX);
+            self.resized(0);
         } else if !handle.has(FOPEN_KEEP_CACHE) {
             self.invalidate(0, u64::MAX);
         }
-        Ok(Arc::new(handle))
+        let handle = Arc::new(handle);
+        if handle.writable() {
+            // `fuse_link_write_file`.
+            let mut writers = self.writers.lock();
+            writers.retain(|writer| writer.strong_count() != 0);
+            writers.push(Arc::downgrade(&handle));
+        }
+        Ok(handle)
     }
 
     /// `fuse_file_io_open`.

@@ -989,3 +989,205 @@ fn smoke_fs_fuse_direct_writes_side_by_side() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_direct_writes_side_by_side);
+
+/// What FUSE_WRITE brings of the page cache.
+fn next_page_write(conn: &FuseConnection) -> Option<(u64, u64, Vec<u8>)> {
+    let message = conn.dequeue_request()?;
+    let front = core::mem::size_of::<FuseInHeader>();
+    let header: FuseInHeader = pod_from_bytes(&message)?;
+    let input: FuseWriteIn = pod_from_bytes(message.get(front..)?)?;
+    let data = message.get(front + core::mem::size_of::<FuseWriteIn>()..)?;
+    let cached = header.opcode == FuseOpcode::Write as u32
+        && input.write_flags & FUSE_WRITE_CACHE != 0
+        && input.fh == 7
+        && data.len() == input.size as usize;
+    cached.then(|| (header.unique, input.offset, data.to_vec()))
+}
+
+/// Change page `page` of the inode as a store through a mapping does.
+fn store_mapped(node: &FuseInode, page: u64, bytes: &[u8]) -> Checked {
+    let pages = node.mapping();
+    let folio = pages.lookup(page).ok_or("the page is not there")?;
+    folio.write(0, bytes);
+    check(pages.mark_dirty(page), "the page cannot be made dirty")
+}
+
+/// `fuse_writepages`, `fuse_fsync`: pages that were stored to through a mapping
+/// reach the server in one request, no further than the file goes, before the
+/// FUSE_FSYNC. An error is for that fsync alone. A new size waits for pages on
+/// their way.
+fn smoke_fs_fuse_mapped_stores_reach_the_server() -> TestResult {
+    const P: usize = PAGE_SIZE;
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        conn.max_write.store(1 << 20, Ordering::Release);
+        let file = open_node(&conn, 2 * PAGE + 10, 2, FOPEN_KEEP_CACHE)?;
+        let node = fuse_node(&conn).ok_or("no inode")?;
+        check(
+            file.supports_mmap_fault() && file.validate_mmap(0, P, 3, 1) == Ok(3),
+            "a file cannot be mapped",
+        )?;
+        let mut fault = file.mmap_fault_async(0);
+        check(
+            poll_once(fault.as_mut()).is_pending(),
+            "a page came from nowhere",
+        )?;
+        let (unique, page, size) = next_read(&conn).ok_or("a fault read nothing")?;
+        check(
+            (page, size) == (0, 3 * P),
+            "a fault did not read what is around it",
+        )?;
+        reply(&conn, unique, 0, &alloc::vec![1; 2 * P + 10]).map_err(|_| "no answer")?;
+        let Poll::Ready(Ok(phys)) = poll_once(fault.as_mut()) else {
+            return Err("a fault did not get its page");
+        };
+        drop(fault);
+        // The fault took the page for a mapping that there is not.
+        crate::page_cache::release_mapped_folio(phys);
+        check(
+            poll_once(file.mmap_fault_async(3 * PAGE).as_mut())
+                == Poll::Ready(Err(FsError::InvalidData)),
+            "a page past the end was mapped",
+        )?;
+
+        for page in 0..3 {
+            store_mapped(&node, page, b"new")?;
+        }
+        let fsync = |answer: i32| -> Result<Result<(), FsError>, &'static str> {
+            let mut fsync = file.fsync(false);
+            check(poll_once(fsync.as_mut()).is_pending(), "fsync did not wait")?;
+            let (unique, at, data) = next_page_write(&conn).ok_or("no FUSE_WRITE")?;
+            check(
+                at == 0 && data.len() == 2 * P + 10 && data.starts_with(b"new\x01"),
+                "the pages did not reach the server at once",
+            )?;
+            check(!conn.has_request(), "FUSE_FSYNC did not wait for the data")?;
+            match answer {
+                0 => took(&conn, unique, data.len())?,
+                error => reply(&conn, unique, error, &[]).map_err(|_| "no error")?,
+            }
+            let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+                (header.opcode == FuseOpcode::Fsync as u32).then(|| Ok(Vec::new()))
+            };
+            serve(&conn, fsync, &server)
+        };
+        check(fsync(0)? == Ok(()), "fsync failed")?;
+        for page in 0..3 {
+            store_mapped(&node, page, b"new")?;
+        }
+        check(
+            fsync(-28)? == Err(FsError::NoSpace),
+            "fsync did not tell of a write that failed",
+        )?;
+        let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+            (header.opcode == FuseOpcode::Fsync as u32).then(|| Ok(Vec::new()))
+        };
+        let host = node.host().ok_or("no writeback state")?;
+        check(
+            serve(&conn, file.fsync(false), &server)? == Ok(()) && !host.owes_sync(),
+            "an error was kept, or a page is dirty",
+        )?;
+
+        // Cut off while the last page is on its way.
+        store_mapped(&node, 2, b"tail")?;
+        let mut flush = file.flush(9);
+        check(
+            poll_once(flush.as_mut()).is_pending(),
+            "a close did not wait",
+        )?;
+        let (unique, at, data) = next_page_write(&conn).ok_or("no FUSE_WRITE")?;
+        check(
+            at == 2 * PAGE && data.len() == 10,
+            "another page was written",
+        )?;
+        let mut cut = file.truncate(5);
+        check(
+            poll_once(cut.as_mut()).is_pending() && !conn.has_request(),
+            "a new size did not wait for a page on its way",
+        )?;
+        took(&conn, unique, 10)?;
+        let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+            match header.opcode == FuseOpcode::Setattr as u32 {
+                true => Some(Ok(pod_as_bytes(&FuseAttrOut {
+                    attr: node_attr(2, S_IFREG | 0o644),
+                    ..Default::default()
+                }))),
+                false => (header.opcode == FuseOpcode::Flush as u32).then(|| Err(38)),
+            }
+        };
+        let cut = serve(&conn, cut, &server)?;
+        let flushed = serve(&conn, flush, &server)?;
+        check(
+            cut == Ok(()) && flushed == Ok(()) && file.stat().size == 5,
+            "a new size or a close failed",
+        )?;
+        // Another size: what was read before does not count.
+        check(
+            node.mapping().lookup(0).is_none() && !file.has_flush(),
+            "a page outlasted the size",
+        )
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_mapped_stores_reach_the_server);
+
+/// `fuse_file_mmap`: with FOPEN_DIRECT_IO a mapping that others see needs
+/// FUSE_DIRECT_IO_ALLOW_MMAP, and one on a backing is the backing's.
+fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
+    const SHARED: u32 = 1;
+    const PRIVATE: u32 = 2;
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let direct = open_node(&conn, PAGE, 2, FOPEN_DIRECT_IO)?;
+        let map = |file: &Arc<dyn FileOps>, flags| file.validate_mmap(0, PAGE_SIZE, 3, flags);
+        check(
+            map(&direct, SHARED) == Err(FsError::NoDevice) && map(&direct, PRIVATE) == Ok(3),
+            "a direct file was mapped as shared, or not as private",
+        )?;
+        let flags = FUSE_DIRECT_IO_ALLOW_MMAP;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        let mut ready = direct
+            .prepare_shared_mmap(0, PAGE_SIZE)
+            .ok_or("no page cache for a mapping")?;
+        check(
+            map(&direct, SHARED) == Ok(3)
+                && poll_once(ready.as_mut()) == Poll::Ready(Ok(()))
+                && fuse_node(&conn).is_some_and(|node| node.io.lock().users == 1),
+            "a direct file does not use the page cache for a mapping",
+        )?;
+        drop(ready);
+        drop(direct);
+
+        conn.__test_negotiate_passthrough(1);
+        let store = crate::MemFs::with_seeds("fuse-map", &[("f", b"back")]);
+        let backing = store.root().lookup("f").ok_or("no backing file")?;
+        let id = conn.register_backing(Arc::clone(&backing), true, false);
+        let id = id.map_err(|_| "no backing")? as u32;
+        let node = fuse_node(&conn).map_or_else(|| open_again(&conn), Ok)?;
+        let answer = FuseOpenOut {
+            fh: 7,
+            open_flags: FOPEN_PASSTHROUGH,
+            padding: id,
+        };
+        let opened = poll_once(Box::pin(node.opened(2, Some(answer))).as_mut());
+        let Poll::Ready(Ok(handle)) = opened else {
+            return Err("an open on a backing failed");
+        };
+        let through: Arc<dyn FileOps> = Arc::new(FuseFile::new(node, Some(handle)));
+        let pinned = through.mmap_pinned_file(Arc::clone(&through));
+        check(
+            pinned.mmap_backing_identity() == backing.mmap_backing_identity(),
+            "a mapping is not of the backing",
+        )?;
+        check(
+            map(&through, SHARED) == Err(FsError::PermissionDenied)
+                && through.mmap_shared_max_prot(0, 1) == 5,
+            "a backing that cannot be written to was mapped for that",
+        )
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_what_may_be_mapped);
+
+/// The inode of node 2, which nothing refers to.
+fn open_again(conn: &Arc<FuseConnection>) -> Result<Arc<FuseInode>, &'static str> {
+    Ok(conn.iget(&entry_of(2, S_IFREG | 0o644), 0))
+}

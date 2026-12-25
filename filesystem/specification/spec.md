@@ -4277,6 +4277,21 @@ reclaimed like any other). A daemon's notification about any other node is
   reader of any page of the write waits for its end. What the daemon did not take goes
   from the page cache. `FOPEN_DIRECT_IO` and `O_DIRECT` writes bypass it, name the owner
   of the caller's record locks, and leave nothing of their range there.
+- `mmap(2)` shows the pages of the page cache. A store through a shared mapping makes
+  its page dirty, and the flusher, fsync(2), close(2) and whatever goes around the page
+  cache bring such pages to the daemon: `FUSE_WRITE` with `FUSE_WRITE_CACHE`, as many
+  successive pages as a request takes and no further than the file goes, in the
+  background and without a caller's ids (`fuse_writepages`). The flusher leaves a
+  congested daemon alone, and sync(2) and syncfs(2) start the writes and do not wait for
+  the daemon. An error is for the next fsync(2) or close(2) (`FileOps::flush`, which goes
+  on after the first `ENOSYS` to `FUSE_FLUSH` while something is owed). `FUSE_FSYNC` comes
+  after the data; its first `ENOSYS` is success from then on. A page that is dirty or on
+  its way outlasts an invalidation; a new size waits for those on their way.
+  `FileMapping::invalidate_range` and `truncate_range` take pages from user mappings too
+  (`page_cache::install_unmap_hook`).
+- With `FOPEN_DIRECT_IO` a shared mapping is `ENODEV`, or with
+  `FUSE_DIRECT_IO_ALLOW_MMAP` through the page cache, which the open file then uses. A
+  passthrough file is mapped as its backing, and nothing else maps an inode that has one.
 - What changes a file does so alone (`inode_lock`). Only `FOPEN_DIRECT_IO` writes go on
   side by side, with `FOPEN_PARALLEL_DIRECT_WRITES`, inside the file, without
   `O_APPEND`, and while no open file uses the page cache; one that will waits for them.

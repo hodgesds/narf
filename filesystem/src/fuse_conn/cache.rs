@@ -66,6 +66,8 @@ impl FuseHandle {
         inode.check_good()?;
         // FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH.
         if self.has(FOPEN_DIRECT_IO) {
+            // A mapping may have stored something there.
+            inode.write_back(offset, len as u64).await?;
             return self.read_direct(offset, buf).await;
         }
         if let Some(backing) = &self.backing {
@@ -85,6 +87,7 @@ impl FuseHandle {
             return self.read_cached(offset, buf).await;
         }
         // `generic_file_read_iter`, `fuse_direct_IO`.
+        inode.write_back(offset, len as u64).await?;
         if offset >= inode.size() {
             return Ok(0);
         }
