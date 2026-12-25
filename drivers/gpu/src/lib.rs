@@ -184,6 +184,8 @@ pub mod fixture_deadline;
 pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod out_of_line;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod ratelimit;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_cp as amdgpu_cp_navi22;

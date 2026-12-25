@@ -175,6 +175,17 @@ fn memory_info_tracks_allocations_and_retained_owners() -> TestResult {
         assert_eq!(words(&vm, u::AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS, 1), [0]);
         let lost = ask(&vm, u::AMDGPU_INFO_VRAM_LOST_COUNTER, 16).unwrap();
         assert!(lost[4..].iter().all(|&b| b == 0xa5));
+        // One counter for every family, the one contexts compare: Raphael's
+        // resets count too, though Raphael answers as Navi22 does.
+        let losses = crate::amdgpu_ctx::vram_losses() as u32;
+        assert_eq!(lost[..4], losses.to_le_bytes());
+        let health = crate::amdgpu_ctx::Health::default();
+        crate::amdgpu_platform::count_phoenix_recovery(false);
+        assert!(!health.lost_vram());
+        crate::amdgpu_platform::count_phoenix_recovery(true);
+        assert!(health.lost_vram());
+        let lost = ask(&vm, u::AMDGPU_INFO_VRAM_LOST_COUNTER, 4).unwrap();
+        assert_eq!(lost[..4], (losses + 1).to_le_bytes());
         let other = VmState::for_card(CARD + 1);
         assert_eq!(words(&other, u::AMDGPU_INFO_NUM_BYTES_MOVED, 1), [0]);
         assert_eq!(words(&other, u::AMDGPU_INFO_NUM_EVICTIONS, 1), [0]);

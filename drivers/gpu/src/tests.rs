@@ -16219,6 +16219,16 @@ fn smoke_amdgpu_vmid_grab_reuses_and_flushes_like_linux() -> TestResult {
     if m.grab(a, &|t| t <= 2).is_some() {
         return TestResult::Fail("A must wait for an idle VMID");
     }
+    // amdgpu_vmid_had_gpu_reset: C keeps its VMID, but flushes and maps again.
+    match m.grab(c, &all_done) {
+        Some(r) if r.vmid == g.vmid && !r.needs_flush && !r.map_pasid => {}
+        _ => return TestResult::Fail("reuse before a reset"),
+    }
+    m.gpu_reset();
+    match m.grab(c, &all_done) {
+        Some(r) if r.vmid == g.vmid && r.needs_flush && r.map_pasid => {}
+        _ => return TestResult::Fail("flush after a reset"),
+    }
     TestResult::Pass
 }
 #[cfg(feature = "amdgpu")]
