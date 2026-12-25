@@ -927,11 +927,37 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
             Some((root, active)) => (root, Some(active)),
             None => (false, None),
         };
+        let node = (active.as_deref()).and_then(|active| device_node(&*ops, &path, active));
         description.hold_mount(active);
         description.opened_by(task);
         let at = names::OpenedOn::of(task, mount_id);
         names::bind(&description, &ops, path, at, mount_root);
+        if let Some(node) = node {
+            names::set_object(&description, node);
+        }
     }
+}
+
+/// The inode of a device node at the host path `path`, just opened as `ops`. On the
+/// filesystems of devices that is what `ops` says. Anywhere else (`mknod`) the open
+/// file is the device's own and has no word of the node that led to it.
+fn device_node(
+    ops: &dyn FileOps,
+    path: &str,
+    active: &narf_filesystem::SuperActive,
+) -> Option<crate::fsnotify::object::Inode> {
+    use narf_filesystem::FileType;
+    if !matches!(
+        ops.stat().mode.file_type,
+        FileType::Special | FileType::Block
+    ) {
+        return None;
+    }
+    let kind = active.filesystem()?.fs_type();
+    if matches!(kind, "devtmpfs" | "devpts") {
+        return None;
+    }
+    crate::fsnotify::hooks::inode_at(path)
 }
 
 /// Whether `path` is the root of mount `mount_id` in `task`'s namespace,

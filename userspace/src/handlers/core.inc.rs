@@ -2436,53 +2436,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES));
             return;
         }
-        // An `O_PATH` open has no `security_file_open`.
-        if !opath {
-            if opens_w {
-                if let Err(errno) = reservation.get_write_access(&ops, source.mount_reference()) {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-            }
-            match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
-                Ok(denied) => {
-                    if flags & 0o1000 != 0 {
-                        let active = source.mount_reference();
-                        match truncate_on_open(task, &ops, None, active, denied) {
-                            Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
-                            Ok(false) => {}
-                            Err(errno) => {
-                                ctx.set_return(errno_ret(errno));
-                                return;
-                            }
-                        }
-                    }
-                    reservation.deny_landlock(denied);
-                }
-                Err(errno) => {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-            }
-        }
-        let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
-            crate::fd::FD_CLOEXEC
-        } else {
-            0
-        };
-        let new_fd = reservation.install(crate::fd::FdEntry {
-            ops,
-            offset: 0,
-            flags: fd_flags,
-            status_flags: open_status_flags,
-        });
-        match new_fd {
-            Some(fd) => {
-                crate::mqueue::register_fd_reopened(task, fd, &source);
-                ctx.set_return(SyscallReturn::ok(fd as u64));
-            }
-            None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
-        }
+        open_again(ctx, task, (ops, source), flags, reservation);
         return;
     }
 
@@ -3685,6 +3639,74 @@ fn read_only_mount_errno(
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
 }
 
+/// The end of an open of the file `ops`, open as `source` already, when no path leads
+/// to it: what follows [`may_reopen`]. `flags` are those of the open.
+#[inline(never)]
+fn open_again(
+    ctx: &mut dyn TrapContext,
+    task: u64,
+    (ops, source): (Arc<dyn narf_filesystem::FileOps>, crate::fd::Description),
+    flags: u64,
+    mut reservation: fd::FdReservation,
+) {
+    use crate::fd::{O_ACCMODE, O_PATH, O_SETFL_MASK};
+    let opath = flags & u64::from(O_PATH) != 0;
+    let access_mode = (flags & 0o3) as u32;
+    let opens_w = crate::fd::opened_for_writing(access_mode);
+    let landlock_open = crate::landlock::OpenFor {
+        read: crate::fd::opened_for_reading(access_mode),
+        write: opens_w,
+        exec: false,
+    };
+    // An `O_PATH` open has no `security_file_open`.
+    if !opath {
+        if opens_w {
+            if let Err(errno) = reservation.get_write_access(&ops, source.mount_reference()) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+        match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
+            Ok(denied) => {
+                if flags & 0o1000 != 0 {
+                    let active = source.mount_reference();
+                    match truncate_on_open(task, &ops, None, active, denied) {
+                        Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
+                        Ok(false) => {}
+                        Err(errno) => {
+                            ctx.set_return(errno_ret(errno));
+                            return;
+                        }
+                    }
+                }
+                reservation.deny_landlock(denied);
+            }
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    }
+    let fd_flags = if flags & crate::fd::O_CLOEXEC as u64 != 0 {
+        crate::fd::FD_CLOEXEC
+    } else {
+        0
+    };
+    let new_fd = reservation.install(crate::fd::FdEntry {
+        ops,
+        offset: 0,
+        flags: fd_flags,
+        status_flags: (flags as u32) & (O_ACCMODE | O_SETFL_MASK | O_PATH),
+    });
+    match new_fd {
+        Some(fd) => {
+            crate::mqueue::register_fd_reopened(task, fd, &source);
+            ctx.set_return(SyscallReturn::ok(fd as u64));
+        }
+        None => ctx.set_return(errno_ret(EMFILE)), // -EMFILE
+    }
+}
+
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
 /// again through its descriptor when no path leads to it: its name is gone, or
 /// it never had one. Its inode, its mount and the device controller are asked
@@ -4230,7 +4252,7 @@ fn validate_fanotify_copy_range(ptr: u64, len: usize) -> Result<(), u64> {
 }
 
 /// `security_file_open` for an object that `task` is to read by an event's
-/// descriptor or a file handle: which optional rights the open file does not get.
+/// descriptor: which optional rights the open file does not get.
 fn fanotify_landlock(
     task: u64,
     abs: &str,
@@ -4246,64 +4268,6 @@ fn fanotify_landlock(
         None => crate::landlock::Found::File(ops),
     };
     crate::landlock::file_open(task, abs, found, open)
-}
-
-/// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
-/// is looked up in the caller's mount namespace, where `name_to_handle_at`
-/// found it and where the descriptor's name is read. `Err` is a positive errno.
-fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
-    // Without symlinks, as the descriptor is to have it for a name.
-    let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
-    let abs = abs.as_str();
-    let ops = current_resolve_absolute(abs, |_fs, root, rel| {
-        poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
-    })
-    .flatten()
-    // A directory that is no file to its filesystem, such as a cgroup.
-    .or_else(|| {
-        let dir = resolve_dir_absolute(abs)?;
-        Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
-    })
-    .ok_or(ESTALE)?;
-    // `do_open_by_handle_at` opens through `path_openat`, with its
-    // `security_file_open`.
-    let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
-    let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
-    reservation.deny_landlock(landlock_denied);
-    let is_dir = ops.as_dir().is_some();
-    let entry = fd::FdEntry {
-        ops,
-        offset: 0,
-        flags: 0,
-        status_flags: crate::fd::O_RDONLY,
-    };
-    let fd = reservation.install(entry).ok_or(EMFILE)?;
-    crate::mqueue::notify_open(abs, is_dir);
-    crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
-    Ok(fd)
-}
-
-// ── File handles: name_to_handle_at / open_by_handle_at ─────────────
-//
-// Linux file handles are an opaque, FS-defined encoding of a file's
-// identity that `open_by_handle_at` later resolves. NARF's Stat carries no
-// inode number, so instead of an inode/fid encoding we store the file's
-// absolute path directly in `f_handle[]` — a self-contained, stateless
-// handle that round-trips through both syscalls. `handle_type` carries a
-// NARF marker so a foreign handle is rejected with ESTALE.
-
-const NARF_HANDLE_TYPE: i32 = 0x4e41; // "NA"
-
-/// `FILEID_KERNFS` (`include/linux/exportfs.h`): a handle on cgroupfs, which is
-/// the "64 bit unique kernfs id" of the file and nothing else. The id of a
-/// directory is its cgroup's.
-const FILEID_KERNFS: i32 = 0xfe;
-
-/// Whether the file at `path` has a [`FILEID_KERNFS`] handle. cgroupfs is the
-/// one kernfs that makes handles (`KERNFS_ROOT_SUPPORT_EXPORTOP`).
-fn has_kernfs_handle(path: &str) -> bool {
-    current_fs_arc_at(path)
-        .is_some_and(|fs| fs.magic() == narf_filesystem::super_magic::CGROUP2_SUPER_MAGIC)
 }
 
 // ── Dup family + fcntl ─────────────────────────────────────────────

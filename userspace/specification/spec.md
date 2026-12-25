@@ -3131,8 +3131,9 @@ file as on one with a name: its mode, the flags of the mount that it was opened 
 Landlock's rules for the directory that it is or was in count. A call that needs a name
 (`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
 interpreter) is `ENOENT`. A mount on a file that has one on it already goes on top
-of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A handle with the inode number is made for such a file
-(`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
+of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A
+handle is made for such a file as for any other (`name_to_handle_at`), if it is on a
+mount.
 A link is known by the directory it is in. What only has the form of one, in a root
 whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),
 also in the middle of a path, and a link in a procfs mounted elsewhere is one all the
@@ -3182,9 +3183,17 @@ under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one ove
 `MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
 mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
 the files in it.
+Any other handle (`file_handle::FileHandle`) is the inode number and what tells the
+inode from others with that number, as `FILEID_INO64_GEN` or, where that has no room
+for it, a type of NARF's own. It names the inode whatever path it was made by. A filesystem whose files Linux cannot find by a
+handle (`file_handle::can_decode`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
+otherwise). `open_by_handle_at` finds the inode on the mount of `mount_fd` and is
+`ESTALE` if it is not there. LINUX-GAP: a filesystem cannot be asked for an inode by
+number, so the last 1024 places of inodes with a handle, the open files, and then all
+of the mount are looked through. A file without a name is found while it is open on that
+mount, and is opened again as one that a `/proc/<pid>/fd` link leads to.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
-namespace, except for a namespace handle, which has nsfs's own rule. A file
-handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+namespace, except for a namespace handle, which has nsfs's own rule. Linux's
 relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those

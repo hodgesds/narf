@@ -177,8 +177,12 @@ pub(crate) fn bound_from(fs: &dyn FsInstance) -> Option<(InodeKey, String)> {
     Some((object::directory_key(&*dir), String::from(name)))
 }
 
-/// The path of an open file that is of `inode` and still has its name.
-pub(crate) fn path_of(inode: &Inode) -> Option<Arc<str>> {
+/// The first open file that is of `inode` and whose name `is_it` says yes to, and that
+/// name.
+pub(crate) fn open_file_of(
+    inode: &Inode,
+    is_it: impl Fn(&FileName) -> bool,
+) -> Option<(Arc<OpenFileDescription>, FileName)> {
     INDEX.iter().find_map(|shard| {
         // Dropped outside the shard lock: see `any_on_mounts`.
         let files: Vec<Arc<OpenFileDescription>> = shard
@@ -188,9 +192,9 @@ pub(crate) fn path_of(inode: &Inode) -> Option<Arc<str>> {
             .flatten()
             .filter_map(Weak::upgrade)
             .collect();
-        files.iter().find_map(|file| {
+        files.into_iter().find_map(|file| {
             let name = file.name()?;
-            (name.object == *inode && name.leads_there()).then_some(name.path)
+            (name.object == *inode && is_it(&name)).then_some((file, name))
         })
     })
 }
@@ -363,6 +367,14 @@ pub(crate) fn bind(
         unlist(&previous, Arc::as_ptr(file));
     }
     insert(path, Arc::downgrade(file));
+}
+
+/// `file`, which was just bound to its name, is an open of the inode `object`: what
+/// it says of itself is another.
+pub(crate) fn set_object(file: &OpenFileDescription, object: Inode) {
+    if let Some(name) = file.name.lock().as_mut() {
+        name.object = object;
+    }
 }
 
 /// `d_tmpfile`: `file` is an inode created without a name inside the

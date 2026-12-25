@@ -66,6 +66,8 @@ pub mod errno;
 mod exec_lock;
 pub mod fd;
 mod file_caps;
+#[allow(dead_code)] // some of it is for later parts
+pub(crate) mod file_handle;
 #[allow(dead_code)] // for later parts
 pub(crate) mod fsnotify;
 mod futex_pi;

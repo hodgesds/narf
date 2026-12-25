@@ -7,4 +7,5 @@
 //!
 //! What is watched is an object and never a path ([`object`]).
 
+pub(crate) mod hooks;
 pub(crate) mod object;
