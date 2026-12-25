@@ -2854,6 +2854,7 @@ dependencies = [
  "narf-drivers-storage-core",
  "narf-drivers-storage-megaraid",
  "narf-drivers-storage-mpt3sas",
+ "narf-drivers-storage-mptfusion",
  "narf-drivers-storage-mtd",
  "narf-drivers-storage-pvscsi",
  "narf-drivers-storage-rtsx",
@@ -2976,6 +2977,27 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-mptfusion"
+version = "7.0.0"
+dependencies = [
+ "narf-arch",
+ "narf-block",
+ "narf-bus",
+ "narf-capabilities",
+ "narf-console",
+ "narf-drivers-storage-core",
+ "narf-filesystem",
+ "narf-interrupts",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]

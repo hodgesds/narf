@@ -121,6 +121,7 @@ members = [
     "drivers/storage/megaraid",
     "drivers/storage/mpt3sas",
     "drivers/storage/mtd",
+    "drivers/storage/mptfusion",
     "drivers/storage/pvscsi",
     "drivers/storage/rtsx",
     "drivers/storage/sdhci",

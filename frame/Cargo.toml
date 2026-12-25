@@ -337,6 +337,7 @@ default = [
     "narf-drivers-storage/ata_piix",
     "narf-drivers-storage/megaraid",
     "narf-drivers-storage/mpt3sas",
+    "narf-drivers-storage/mptfusion",
     "narf-drivers-storage/rtsx",
     "narf-drivers-storage/sdhci",
     "narf-drivers-storage/pvscsi",

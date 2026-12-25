@@ -23,9 +23,11 @@ sizes, user capacity, and lifetime/health estimates. `rtsx` drives Realtek
 card-reader bridges and provides the block-device bridge that publishes an
 enumerated card as a block device. The enterprise storage controllers —
 `megaraid`, `smartpqi`, and `mpt3sas` — bring up LSI/Broadcom MegaRAID,
-Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `pvscsi` drives
-VMware's paravirtual SCSI adapter through the shared SCSI disk layer in
-[`core/`](./core/). `ata_piix` drives the IDE controllers of Intel's PIIX and
+Microsemi smartpqi, and Fusion-MPT SAS/SATA HBAs respectively. `mptfusion`
+drives the generation before `mpt3sas`, the 53C1030 and the SAS1064 to SAS1078,
+which VMware, VirtualBox and QEMU emulate, and `pvscsi` VMware's paravirtual
+SCSI adapter; both go through the shared SCSI disk layer in [`core/`](./core/).
+`ata_piix` drives the IDE controllers of Intel's PIIX and
 ICH chipsets, which QEMU's `pc` machine, VirtualBox and VMware emulate, with
 their disks and CD-ROM drives. `ufs` / `ufshci_driver` cover
 Universal Flash Storage host-controller bring-up (probe/platform glue,
@@ -34,8 +36,8 @@ Intel Volume Management Device, which re-roots a subtree of NVMe/storage
 functions behind a PCIe bridge and must inject its children into the bus
 registry early enough for the same PCI walk to probe them.
 
-Except for `mtd`, `ata_piix` and `pvscsi` (with the shared SCSI layer), which
-are credited derived works of their Linux counterparts, the drivers are
+Except for `mtd`, `ata_piix`, `mptfusion` and `pvscsi` (with the shared
+SCSI layer), which are credited derived works of their Linux counterparts, the drivers are
 clean-room implementations traced to public specifications
 (Serial ATA AHCI 1.3.1, the SD Host Controller and Physical Layer Simplified
 Specifications, JEDEC JESD84/JESD223/JESD220, and the respective controller

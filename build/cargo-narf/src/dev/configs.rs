@@ -230,13 +230,23 @@ pub const NET_KEYS: &[&str] = &[
     "vmxnet3",
 ];
 
-/// Per-driver keys of `[drivers.storage]`: the 9 per-driver
+/// Per-driver keys of `[drivers.storage]`: the per-driver
 /// features of `narf-drivers-storage`
 /// (`drivers/storage/Cargo.toml`, `default` list) PLUS the special
 /// key `nvme`, which maps to the standalone dual-build crate
 /// `drivers/nvme` (not a facade feature).
 pub const STORAGE_KEYS: &[&str] = &[
-    "ahci", "ata_piix", "megaraid", "mpt3sas", "pvscsi", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
+    "ahci",
+    "ata_piix",
+    "megaraid",
+    "mpt3sas",
+    "mptfusion",
+    "pvscsi",
+    "rtsx",
+    "sdhci",
+    "smartpqi",
+    "vmd",
+    "nvme",
 ];
 
 /// Per-driver keys of `[drivers.platform]`: the dual-build platform
@@ -435,7 +445,7 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (58 of 72: 15 net + 4 storage + `intel_npu` + 4 fs + 1 sound
+/// Valid `"m"` keys (58 of 73: 15 net + 4 storage + `intel_npu` + 4 fs + 1 sound
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
 /// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
@@ -537,10 +547,10 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   facade's `virtio-blk-module-only` suppression leaves the
 ///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (12 keys): every other net key (`bnxt`, `cxgb4`,
+/// NOT valid `"m"` (13 keys): every other net key (`bnxt`, `cxgb4`,
 /// `e100`, `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
-/// `smartpqi`, `vmd` — remainder #3955) plus `ata_piix` and
-/// `pvscsi`, built in only (the SCSI disk layer under them has no
+/// `smartpqi`, `vmd` — remainder #3955) plus `ata_piix`,
+/// `mptfusion` and `pvscsi`, built in only (the SCSI disk layer under them has no
 /// block KABI path yet), and the gpu keys (`amdgpu`, `intel`),
 /// registration-only until the datapath KABI (#3976); `e100` has
 /// no module form yet either. Census: `modules/CONVERSION_CENSUS.md`.
@@ -1408,10 +1418,10 @@ mod tests {
                 expressed += 1;
             }
         }
-        // 19 net + 10 storage + 1 accel + 8 platform + 1 serial +
+        // 19 net + 11 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
         // 1 video + 1 virtio + 2 gpu + 4 fs + 3 sound.
-        assert_eq!(expressed, 72);
+        assert_eq!(expressed, 73);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }

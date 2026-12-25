@@ -572,6 +572,9 @@ pub fn capture() {
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 // DELTA (2026-12-24, AC'97 and AudioPCI): Subsys gains `snd-intel8x0` and
 // `snd-ens137x` (after `hda-pci`, their order in `audio/src/lib.rs`).
+// DELTA (2026-12-24, Fusion MPT): Subsys gains `mptfusion` (after `mpt3sas`),
+// Late gains `mptfusion-monitor` (before `pvscsi-monitor`).
+// DELTA (2026-12-24, NBD): Subsys gains `nbd` (after `mptfusion`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -675,6 +678,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "megaraid",
         "smartpqi",
         "mpt3sas",
+        "mptfusion",
         "pvscsi",
         "sdhci",
         "rtsx",
@@ -907,6 +911,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
+        "mptfusion-monitor",
         "pvscsi-monitor",
         "scsi-media-monitor",
         "rtsx-card-poll",
@@ -1055,9 +1060,9 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: eight Subsys registrations,
-/// the Late PVSCSI, SCSI media, RTSX card-detect and two SDHCI monitors,
-/// and the Device-stage VMD registration, from
+/// `drivers-storage` group is selected: nine Subsys registrations,
+/// the Late Fusion-MPT, PVSCSI, SCSI media, RTSX card-detect and two
+/// SDHCI monitors, and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
 /// rule as `NET_GROUP_NAMES`. (The two SDHCI Late names were
 /// missing from this table before #2929 even though the baseline
@@ -1072,9 +1077,11 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "megaraid",
     "smartpqi",
     "mpt3sas",
+    "mptfusion",
     "pvscsi",
     "sdhci",
     "rtsx",
+    "mptfusion-monitor",
     "pvscsi-monitor",
     "scsi-media-monitor",
     "rtsx-card-poll",
