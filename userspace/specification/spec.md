@@ -3447,7 +3447,8 @@ count and sample (`perf_swevent.rs`, Linux `perf_swevent_event`): an occurrence 
 a mode that the event excludes is not counted, every period of them makes a
 sample with the registers and the address of the fault, and a frequency adjusts
 the period as `perf_adjust_period` does. `EMULATION_FAULTS` and `BPF_OUTPUT` open
-and stay 0: NARF emulates no instruction and has no program that writes them.
+and stay 0: NARF emulates no instruction, and an event for output has only the
+samples that BPF programs write to it (§3.13).
 
 `PERF_TYPE_BREAKPOINT` events use the debug registers on x86_64
 (`perf_breakpoint.rs`), shared with ptrace. A breakpoint is checked as
@@ -3751,9 +3752,10 @@ different record clock (`use_clockid`), opposite `write_backward`, a source with
 that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
-`PERF_EVENT_IOC_SET_BPF` gives a tracepoint event one program for as long as it is
-open: `EEXIST` for a second one, `EBADF` for a number that is no descriptor (-1
-too), `EINVAL` for what is no program of a type for tracing.
+`PERF_EVENT_IOC_SET_BPF` gives an event one program for as long as it is open:
+`EEXIST` for a second one, `EBADF` for a number that is no descriptor (-1 too),
+`EINVAL` for what is no program or one of a type that the event does not take
+(§3.13).
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits (`event_limit`) and enables the event;
 each hardware overflow or admitted timer sample consumes one credit. The
@@ -4195,8 +4197,8 @@ A minor or major fault that demand paging resolved has no registers and no
 address in its sample, since the resolution may have slept.
 `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
-`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY
-map type, no `bpf_perf_event_output` helper); both open and stay 0. On aarch64 a major fault on a swapped page has no counting site
+`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0. On
+aarch64 a major fault on a swapped page has no counting site
 yet (swap-in batching lives only in the x86_64 demand path).
 Hardware events require a real programmable PMU. Task-scoped events follow
 scheduler execution across CPUs; per-CPU events count on their named CPU.
@@ -5668,6 +5670,65 @@ options of their own (`big_key`, `trusted`, `encrypted`, `asymmetric`:
 pub fn keyring::kernel_key_payload(ktype: &str, desc: &str)
     -> Result<narf_block::dm_crypt::KeyPayload, i32>;
 ```
+
+### 3.13 BPF programs and perf events
+
+A `BPF_PROG_TYPE_PERF_EVENT` program is attached to an event that is no
+tracepoint's, of hardware, software, a clock or a breakpoint, by
+`PERF_EVENT_IOC_SET_BPF` or a link (`perf_event_set_bpf_handler`). An event has
+one: `EEXIST` comes before the program's type, `EINVAL`. An event with
+`precise_ip` takes a program that walks call stacks only if its samples have both
+parts of the chain, `EPROTO` otherwise. Children that inherit the event have its
+program.
+
+The program runs where the overflow is handled (`bpf::allows`), on x86_64 for a
+counter in an NMI: after the overflow was accounted for the throttle, and before
+the event's budget (`PERF_EVENT_IOC_REFRESH`), its sample and its signal. If it
+returns 0, none of these follows. It returns 0 too when a program runs already on
+the CPU (`bpf_overflow_handler`). Its context has the interrupted registers, with
+the address of the instruction from the PMU where that is exact, the period that
+ended and the event's address. The handler finds the program by the event's id in
+a table that it reads without a lock; an event that goes away takes its program out
+and waits for the last look.
+
+`bpf_perf_event_output` takes an enabled `PERF_COUNT_SW_BPF_OUTPUT` event of the
+array that is on this CPU (`EOPNOTSUPP`), for the running task or for any
+(`EINVAL` for another kind of event). The sample is what the event's `sample_type`
+asks for, about the place that the program was called about, with the data as
+`PERF_SAMPLE_RAW`. It is staged on the CPU, in a ring of its own for programs in an
+NMI, and written by the drain that writes the tracepoints' samples, which also
+wakes the readers. The samples of one CPU keep their order, except between those
+of an NMI and others. `ENOSPC` is for a ring that has no room at the time of the
+call. LINUX-GAP: an event whose records go to
+another event's ring always takes the sample, and a loss is told in that ring
+alone (`PERF_RECORD_LOST`).
+
+`bpf_perf_event_read` and `bpf_perf_event_read_value` read an event of this CPU or
+of the running task (`perf_event_read_local`): `EINVAL` for another one,
+`EOPNOTSUPP` with `inherit`, `EBUSY` for a pinned event that is not on. LINUX-GAP:
+also `EBUSY` when the program interrupted whoever schedules the event, and for a
+task's software clock in an NMI.
+
+`BPF_LINK_CREATE` with `BPF_PERF_EVENT` (41) attaches a `PERF_EVENT` or
+`TRACEPOINT` program to the event `target_fd`, with a `bpf_cookie`
+(`perf_event::bpf_link`). The link holds the event; closing the last descriptor
+or pin of the link detaches the program. Flags are `EINVAL`, a target that is no
+perf event `EBADF`. `BPF_LINK_UPDATE` is `EINVAL` and `BPF_LINK_DETACH`
+`EOPNOTSUPP`. `bpf_link_info` (`BPF_LINK_TYPE_PERF_EVENT`, 7) has the type, config
+and cookie of an event, or the name and the cookie of a tracepoint, and fdinfo has
+the same. These links are in the walk of link ids.
+
+`BPF_TASK_FD_QUERY` tells the program and the name behind a tracepoint event or a
+raw tracepoint's link. An event without a program is `ENOENT`, one with a
+`PERF_EVENT` program `EOPNOTSUPP`, no descriptor `EBADF`, and every other file 524
+(`ENOTSUPP`, which Linux lets out here). `PERF_EVENT_IOC_QUERY_BPF` is about
+tracepoints, `EINVAL` for others.
+
+`BPF_MAP_CREATE` makes perf event arrays (`BPF_F_PRESERVE_ELEMS`) and stack maps
+(`BPF_F_STACK_BUILD_ID`); each flag is `EINVAL` for every other map, and so are the
+flags of other maps for these. `BPF_MAP_UPDATE_ELEM` of a perf event array takes
+the descriptor of an event: `EINVAL` for a flag, `E2BIG` past the end, `EBADF` for
+no event, `EOPNOTSUPP` for one with `inherit`. Batches are 524.
 
 ## 4. Invariants & safety properties
 
