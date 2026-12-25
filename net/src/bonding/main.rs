@@ -831,7 +831,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
             BOND_LINK_UP
         };
     }
-    if s.params.uses_primary() && s.params.primary == new.name {
+    if s.params.uses_primary() && *s.params.primary == *new.ifname() {
         s.primary = new.ifindex;
         s.force_primary = true;
     }

@@ -121,13 +121,14 @@ pub(crate) fn handle_martian(
         return;
     }
     let (src, dst) = (Ipv4Addr::from(src), Ipv4Addr::from(dst));
+    let dev = iface::ifname_of(iface_in);
     let what = match martian {
         Martian::Source => "source",
         Martian::Destination => "destination",
     };
     let _ = writeln!(
         PriorityWriter::<4>,
-        "IPv4: martian {what} (src={src}, dst={dst}, dev={iface_in})"
+        "IPv4: martian {what} (src={src}, dst={dst}, dev={dev})"
     );
     if martian == Martian::Destination || !has_link_header(iface_in) {
         return;

@@ -592,7 +592,7 @@ calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
 in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
 queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
 descriptor (`-ENOBUFS`); `xsk_generic_rcv(id, net_ns_id, iface, queue, bytes)`
-for the stack's generic XDP, where `iface` is the device of that name in
+for the stack's generic XDP, where `iface` is the key of a device in
 `net_ns_id`. A zero-copy queue publishes its own UMEM buffer to its bound socket
 instead.
 
@@ -1480,6 +1480,18 @@ of either end, and a `vxlan` device goes with the one that it sends in. The othe
 devices return to the initial namespace, down and without addresses, routes or
 master (`default_device_exit_net`). Devices leave before the namespace's protocol
 state does.
+
+A device has two names. Its key (`NetIfaceSnapshot::name`) is the kernel's own:
+unique in the machine, never changed, and what drivers, the stack, `lookup` and
+every table use. Its visible name (`NetIfaceSnapshot::ifname`, `dev->name`) is what
+programs give and read. Both are the same text unless the key was taken when the
+device was made; then the key is the name with `:` and a number, which no visible
+name can be. A name that a program gives becomes a device with
+`iface::dev_get_by_name(net_ns_id, name)` or `key_by_name`; one that it reads comes
+from `ifname`, `ifname_of(key)` or, where the device may be a namespace's own `lo`,
+`ifname_in(net_ns_id, key)`. This holds for rtnetlink, the device ioctls,
+`SO_BINDTODEVICE`, ethtool, `nl80211`, WireGuard, firewall rules (`meta iifname`),
+the files of bonds and VLANs, `/proc/net` and `/proc/sys/net/*/conf`.
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers

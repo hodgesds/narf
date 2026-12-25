@@ -154,7 +154,10 @@ pub const POLL_ERR: u32 = 0x0008;
 #[derive(Clone, Debug)]
 pub struct NetDev {
     pub ifindex: u32,
+    /// The kernel's own name of the device.
     pub name: String,
+    /// `dev->name`: the one that programs see.
+    pub ifname: Arc<str>,
     pub dev_addr: [u8; 6],
     /// `dev->type`.
     pub hatype: u16,
@@ -171,6 +174,7 @@ impl NetDev {
         Self {
             ifindex: snap.ifindex,
             name: snap.name.clone(),
+            ifname: snap.ifname.clone(),
             dev_addr: snap.mac,
             hatype: snap.hatype(),
             packet_generation: snap.packet_generation,
@@ -199,7 +203,7 @@ fn dev_by_index(net_ns_id: u64, ifindex: u32) -> Option<NetDev> {
 }
 
 fn dev_by_name(net_ns_id: u64, name: &str) -> Option<NetDev> {
-    crate::iface::lookup_in(net_ns_id, name).map(|s| NetDev::from_snapshot(&s))
+    crate::iface::dev_get_by_name(net_ns_id, name).map(|s| NetDev::from_snapshot(&s))
 }
 
 /// One queued frame, carrying what `packet_rcv` / `packet_rcv_spkt` store in
@@ -578,7 +582,7 @@ impl PacketSock {
                 dev.hatype,
                 dev.addr_len() as u8,
                 dev.dev_addr,
-                Some(dev.name),
+                Some(String::from(&*dev.ifname)),
             ),
             None => (ifindex, num.to_be(), 0, 0, [0; 6], None),
         }
@@ -830,8 +834,8 @@ impl PacketSock {
         }
         let mut dev_name = [0u8; 14];
         // `strscpy(spkt_device, dev->name, sizeof(spkt_device))`.
-        let n = dev.name.len().min(13);
-        dev_name[..n].copy_from_slice(&dev.name.as_bytes()[..n]);
+        let n = dev.ifname.len().min(13);
+        dev_name[..n].copy_from_slice(&dev.ifname.as_bytes()[..n]);
         let protocol = if !spkt && self.sock_type == SOCK_DGRAM {
             skb.dgram_protocol()
         } else {

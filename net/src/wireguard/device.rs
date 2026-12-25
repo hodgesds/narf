@@ -268,9 +268,9 @@ fn by_token(token: u64) -> Option<Arc<WgDevice>> {
     DEVICES.lock().iter().find(|d| d.token == token).cloned()
 }
 
-/// The device named `name` in `net_ns_id`.
+/// The device that programs call `name` in `net_ns_id`.
 pub fn by_name_in(net_ns_id: u64, name: &str) -> Option<Arc<WgDevice>> {
-    let ifindex = crate::iface::lookup_in(net_ns_id, name)?.ifindex;
+    let ifindex = crate::iface::dev_get_by_name(net_ns_id, name)?.ifindex;
     by_ifindex(ifindex)
 }
 

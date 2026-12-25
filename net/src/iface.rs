@@ -34,8 +34,11 @@ pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
 };
-pub(crate) use names::check_room;
-pub use names::{dev_valid_name, ifname_attr, keep_name, KeptName, IFNAMSIZ};
+pub(crate) use names::{check_room, meta_of};
+pub use names::{
+    dev_get_by_name, dev_valid_name, ifname_attr, ifname_in, ifname_of, keep_name, key_by_name,
+    KeptName, IFNAMSIZ,
+};
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
 /// `meta` carries the per-frame transmit offloads the stack is requesting
@@ -227,7 +230,12 @@ pub enum LinkDuplex {
 
 #[derive(Clone, Debug)]
 pub struct NetIfaceEntry {
+    /// What the kernel calls the device: unique in the machine, and the same for
+    /// as long as the device is registered. It is the key of everything that is
+    /// kept for a device. A program never sees it: see [`Self::ifname`].
     pub name: String,
+    /// `dev->name`: what programs call the device in its network namespace.
+    pub ifname: Arc<str>,
     pub mac: [u8; 6],
     pub link_layer: LinkLayer,
     /// Binding generation for devices whose link representation can change.
@@ -979,6 +987,9 @@ pub fn stable_ifindex(name: &str) -> u32 {
 /// A name that is kept for the registration of a driver.
 #[derive(Debug)]
 struct Reserved {
+    /// [`NetIfaceEntry::name`] of the device.
+    key: String,
+    /// [`NetIfaceEntry::ifname`] of the device.
     name: String,
     /// User space gave the name to a device it asked the driver for
     /// ([`keep_name`]).
@@ -986,23 +997,8 @@ struct Reserved {
 }
 
 /// Names handed out by [`reserve_name`] and [`keep_name`] that are not
-/// registered yet. They count as taken for [`alloc_name`].
+/// registered yet. They count as taken (`netdev_name_in_use`).
 static RESERVED: IrqSafeSpinLock<Vec<Reserved>> = IrqSafeSpinLock::new(Vec::new());
-
-/// Linux `dev_alloc_name`: a name containing `%d` takes the lowest number not
-/// already used by a registered or reserved device; any other name is used
-/// as-is.
-fn alloc_name(
-    ifaces: &[NetIfaceEntry],
-    reserved: &[Reserved],
-    pattern: &str,
-    mac: Option<[u8; 6]>,
-) -> String {
-    boot_names::allocate(narf_boot::args(), pattern, mac, |candidate| {
-        ifaces.iter().any(|entry| entry.name == candidate)
-            || reserved.iter().any(|held| held.name == candidate)
-    })
-}
 
 /// Allocate a device name before registration. The name stays reserved until registered.
 pub fn reserve_name(pattern: &str) -> &'static str {
@@ -1016,13 +1012,15 @@ pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str {
 
 fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
     let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
     let mut reserved = RESERVED.lock();
-    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, mac);
+    let (key, name) = names::reserve(entries, &reserved, pattern, mac);
     reserved.push(Reserved {
-        name: name.clone(),
+        key: key.clone(),
+        name,
         requested: false,
     });
-    alloc::boxed::Box::leak(name.into_boxed_str())
+    alloc::boxed::Box::leak(key.into_boxed_str())
 }
 
 /// Interfaces retired by [`retire_for_rebind`]: their exact names stay
@@ -1058,9 +1056,10 @@ pub fn retire_for_rebind(name: &str) -> bool {
     }
     {
         let mut reserved = RESERVED.lock();
-        if !reserved.iter().any(|held| held.name == name) {
+        if !reserved.iter().any(|held| held.key == name) {
             reserved.push(Reserved {
-                name: String::from(name),
+                key: String::from(name),
+                name: String::from(&*entry.ifname),
                 requested: false,
             });
         }
@@ -1088,7 +1087,7 @@ pub fn rebind_name(name: &str) -> Option<&'static str> {
         .as_deref()
         .is_some_and(|entries| entries.iter().any(|entry| entry.name == name));
     let retired = RETIRED.lock().iter().any(|entry| entry.name == name);
-    let reserved = RESERVED.lock().iter().any(|held| held.name == name);
+    let reserved = RESERVED.lock().iter().any(|held| held.key == name);
     drop(g);
     (!registered && retired && reserved)
         .then(|| &*alloc::boxed::Box::leak(String::from(name).into_boxed_str()))
@@ -1485,7 +1484,9 @@ pub fn register_requested(
     cookie: u64,
     send: SendCtxFn,
 ) -> Result<String, i32> {
-    names::check_new(name)?;
+    if !names::is_kept(name) {
+        names::check_new(name)?;
+    }
     register_inner(
         name,
         mac,
@@ -1565,8 +1566,8 @@ enum Claim {
     /// has the name, the device gets the next free one.
     Driver,
     /// User space asked for a new device in `net_ns_id`, and no other one has the
-    /// name. With `kept`, a driver makes the device, and its name may be in
-    /// [`crate::registry`] and with [`keep_name`] already.
+    /// name. With `kept`, a driver makes the device, and calls it by the key that
+    /// [`keep_name`] gave; it may be in [`crate::registry`] already.
     User { net_ns_id: u64, kept: bool },
 }
 
@@ -1585,29 +1586,17 @@ fn register_inner(
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
-    let mut enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
     // control-only proof before that representation becomes observable.
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
-    let mut name = alloc_name(v, &RESERVED.lock(), name, Some(mac));
-    match claim {
-        Claim::User { net_ns_id, kept } => {
-            if let Err(e) = names::room_in(v, net_ns_id)
-                .and_then(|()| names::check_free(v, &typed, &name, kept))
-            {
-                return Err((name, e));
-            }
-        }
-        Claim::Driver => {
-            if names::user_has(v, &name) {
-                name = alloc_name(v, &RESERVED.lock(), "eth%d", Some(mac));
-                enumerated_name = true;
-            }
-        }
-    }
+    let names::Settled {
+        key: name,
+        ifname,
+        enumerated,
+    } = names::settle(v, &typed, name, mac, claim)?;
     // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
     // anything is allocated. A re-registration of a name keeps its own.
     if requested_ifindex != 0 {
@@ -1619,7 +1608,7 @@ fn register_inner(
         }
     }
     // Registering a reserved name consumes the reservation.
-    RESERVED.lock().retain(|held| held.name != name);
+    RESERVED.lock().retain(|held| held.key != name);
     let retired_control = typed
         .iter_mut()
         .find(|entry| entry.name == name && entry.control_namespace.is_some())
@@ -1660,7 +1649,7 @@ fn register_inner(
         || {
             if name == "lo" {
                 2 // NET_NAME_PREDICTABLE
-            } else if enumerated_name {
+            } else if enumerated {
                 1 // NET_NAME_ENUM
             } else {
                 0 // NET_NAME_UNKNOWN
@@ -1697,7 +1686,7 @@ fn register_inner(
     let phy_type = old.as_ref().and_then(|old| old.phy_type);
     let phy_type_name = old.as_ref().and_then(|old| old.phy_type_name);
     let stats = old.as_ref().map_or_else(
-        || IfaceCounterSnapshot::empty(&name),
+        || IfaceCounterSnapshot::empty(&ifname),
         |old| old.stats.clone(),
     );
     let promiscuity = old.as_ref().map_or(0, |old| old.promiscuity);
@@ -1714,6 +1703,7 @@ fn register_inner(
     };
     let entry = NetIfaceEntry {
         name: name.clone(),
+        ifname: Arc::from(ifname),
         mac,
         link_layer: old
             .as_ref()
@@ -1968,6 +1958,7 @@ pub fn count() -> usize {
 /// reported, rather than being synthesized by a compatibility renderer.
 #[derive(Clone, Debug)]
 pub struct IfaceCounterSnapshot {
+    /// [`NetIfaceEntry::ifname`].
     pub name: String,
     pub rx_bytes: u64,
     pub rx_packets: u64,
@@ -2060,7 +2051,12 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
     let mut counters = counters_for_namespace(entries, net_ns_id);
     // As in RTM_GETLINK, each namespace owns a loopback even before it has
     // registered an L3 device. Prefer measured counters whenever present.
-    if !counters.iter().any(|c| c.name == "lo") {
+    if let Some(lo) = NAMESPACE_LOOPBACKS.lock().get(&net_ns_id) {
+        counters.insert(0, stats_of(&lo.entry));
+    } else if !entries
+        .iter()
+        .any(|e| e.net_ns_id == net_ns_id && e.name == "lo")
+    {
         counters.insert(0, IfaceCounterSnapshot::empty("lo"));
     }
     for driver in drivers {
@@ -2140,10 +2136,9 @@ pub fn primary() -> Option<NetIfaceSnapshot> {
     Some(snapshot(e))
 }
 
-/// Look up a registered interface by name. Returns `None` if the
-/// registry is empty or no entry matches. Used by tests + admin
-/// callers that need to address a specific NIC; the routing layer
-/// still picks via `primary` for outbound frames today.
+/// Look up a registered interface by the kernel's own name for it
+/// ([`NetIfaceEntry::name`]). Returns `None` if the registry is empty or no
+/// entry matches. The name that a program gives goes to [`dev_get_by_name`].
 pub fn lookup(name: &str) -> Option<NetIfaceSnapshot> {
     let g = IFACES.lock();
     let v = g.as_ref()?;
@@ -2545,8 +2540,8 @@ pub fn primary_in(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     Some(snapshot(entry))
 }
 
-/// Look up an interface only when it belongs to `net_ns_id`
-/// (`__dev_get_by_name(net, name)`).
+/// Look up an interface by the kernel's own name for it, only when it belongs to
+/// `net_ns_id`. The name that a program gives goes to [`dev_get_by_name`].
 pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
     if net_ns_id != 0 && name == "lo" {
         if let Some(lo) = namespace_loopback_snapshot(net_ns_id) {
@@ -2755,6 +2750,8 @@ static NAMESPACE_LOOPBACKS: IrqSafeSpinLock<
 /// A non-initial namespace's `lo` as its control plane reports it.
 #[derive(Clone, Debug)]
 pub struct NamespaceLoopback {
+    /// The name that programs see.
+    pub ifname: Arc<str>,
     /// `IFF_UP`.
     pub up: bool,
     /// The IPv4 addresses, `(address, prefix length)`, in list order.
@@ -2786,6 +2783,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
     let g = NAMESPACE_LOOPBACKS.lock();
     let lo = g.get(&net_ns_id)?;
     Some(NamespaceLoopback {
+        ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
         ipv4: lo.ipv4.clone(),
         mtu: lo.entry.mtu,
@@ -2893,6 +2891,7 @@ fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
 fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
     NetIfaceEntry {
         name: String::from("lo"),
+        ifname: Arc::from("lo"),
         mac: [0; 6],
         link_layer: LinkLayer::Ethernet,
         packet_generation: 0,
@@ -3071,7 +3070,11 @@ pub fn send_for_dst(dst: [u8; 4], frame: &[u8]) -> Result<(), ()> {
 /// holding the IFACES lock while rendering / sending.
 #[derive(Clone, Debug)]
 pub struct NetIfaceSnapshot {
+    /// The kernel's own name of the device ([`NetIfaceEntry::name`]), for
+    /// [`lookup`] and everything else that is kept for a device.
     pub name: String,
+    /// The name that programs see and give ([`NetIfaceEntry::ifname`]).
+    pub ifname: Arc<str>,
     pub mac: [u8; 6],
     pub link_layer: LinkLayer,
     /// Binding generation for devices whose link representation can change.
@@ -4302,6 +4305,7 @@ impl<'a> TxOrigin<'a> {
 fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
     NetIfaceSnapshot {
         name: entry.name.clone(),
+        ifname: entry.ifname.clone(),
         mac: entry.mac,
         link_layer: entry.link_layer,
         packet_generation: entry.packet_generation,

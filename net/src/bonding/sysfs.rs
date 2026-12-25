@@ -15,7 +15,7 @@ use super::{
     bond_by_name, bond_destroy, bond_newlink, bonds_in, netdev_event, BOND_MODE_8023AD, EINVAL,
     ENODEV, EPERM,
 };
-use crate::iface::dev_valid_name;
+use crate::iface::{self, dev_valid_name};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::LinkReq;
 use crate::rtnl::rtnl_lock;
@@ -65,10 +65,10 @@ pub const BOND_SYSFS_ATTRS: &[(&str, bool)] = &[
 
 /// Items separated by spaces, on one line; nothing for no item ("eat the
 /// leftover space").
-fn line_of(items: impl Iterator<Item = String>) -> String {
+fn line_of(items: impl Iterator<Item = impl AsRef<str>>) -> String {
     let mut out = String::new();
     for item in items {
-        out.push_str(&item);
+        out.push_str(item.as_ref());
         out.push(' ');
     }
     if out.pop().is_some() {
@@ -79,7 +79,8 @@ fn line_of(items: impl Iterator<Item = String>) -> String {
 
 /// `bonding_show_bonds`: the bonds of network namespace `net_ns_id`.
 pub fn masters_show(net_ns_id: u64) -> String {
-    line_of(bonds_in(net_ns_id).iter().map(|b| b.name.clone()))
+    let bonds = bonds_in(net_ns_id);
+    line_of(bonds.iter().map(|b| iface::ifname_of(&b.name)))
 }
 
 /// `bonding_store_bonds`: the first word, `+name`, creates a bond with
@@ -109,7 +110,7 @@ pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
     // `bond_get_by_name(bn, ifname)`: no bond of another namespace.
     let bond = bonds_in(net_ns_id)
         .into_iter()
-        .find(|b| b.name == name)
+        .find(|b| *iface::ifname_of(&b.name) == *name)
         .ok_or(ENODEV)?;
     bond_destroy(&bond);
     Ok(())
@@ -133,12 +134,12 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str, net_admin: bool) -> Optio
     };
     let mut out = String::new();
     let number: u32 = match attr {
-        "slaves" => return Some(line_of(s.slaves.iter().map(|sl| sl.name.clone()))),
+        "slaves" => return Some(line_of(s.slaves.iter().map(super::Slave::ifname))),
         "queue_id" => {
             let pairs = s
                 .slaves
                 .iter()
-                .map(|sl| alloc::format!("{}:{}", sl.name, sl.queue_id));
+                .map(|sl| alloc::format!("{}:{}", sl.ifname(), sl.queue_id));
             return Some(line_of(pairs));
         }
         "arp_ip_target" => {

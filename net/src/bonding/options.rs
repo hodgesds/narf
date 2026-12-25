@@ -673,7 +673,7 @@ fn primary_set(bond: &Arc<BondDev>, name: &str) {
         let mut s = bond.state.lock();
         // `strscpy_pad(bond->params.primary, primary, IFNAMSIZ)`.
         s.params.primary = String::from(name.get(..15).unwrap_or(name));
-        let ifindex = s.slaves.iter().find(|sl| sl.name == name);
+        let ifindex = s.slaves.iter().find(|sl| *sl.ifname() == *name);
         let ifindex = ifindex.map_or(0, |sl| sl.ifindex);
         let had = s.primary != 0;
         s.primary = ifindex;
@@ -715,7 +715,7 @@ fn active_slave_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
 /// `__dev_get_by_name(dev_net(bond->dev), name)`.
 fn dev_get_by_name(bond: &BondDev, name: &str) -> Option<iface::NetIfaceSnapshot> {
     let ns = bond.dev()?.net_ns_id;
-    iface::lookup_in(ns, name)
+    iface::dev_get_by_name(ns, name)
 }
 
 /// `bond_option_queue_id_set`: `<slave>:<queue>`, each queue but 0 for one
@@ -748,7 +748,7 @@ fn slaves_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
     }
     let dev = dev_get_by_name(bond, name).ok_or(ENODEV)?;
     if add {
-        bond_enslave(bond, name)
+        bond_enslave(bond, &dev.name)
     } else {
         bond_release_one(bond, dev.ifindex, None, None, false, false)
     }

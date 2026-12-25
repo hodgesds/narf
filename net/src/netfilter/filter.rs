@@ -1072,6 +1072,8 @@ fn filter_with(
             conntrack::CtState::Invalid
         }
     });
+    let (iif, iifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_in);
+    let (oif, oifname) = crate::iface::meta_of(ctx.net_ns_id, ctx.iface_out);
     let mut facts = nft_expr::Packet {
         saddr4: u32::from_be_bytes(tuple.src_ip),
         daddr4: u32::from_be_bytes(tuple.dst_ip),
@@ -1079,10 +1081,10 @@ fn filter_with(
         sport: port(l4),
         dport: port(l4 + 2),
         no_ports: !has_ports,
-        iif: crate::iface::ifindex_of(ctx.iface_in).unwrap_or(0),
-        oif: crate::iface::ifindex_of(ctx.iface_out).unwrap_or(0),
-        iifname: nft_expr::ifname(ctx.iface_in),
-        oifname: nft_expr::ifname(ctx.iface_out),
+        iif,
+        oif,
+        iifname,
+        oifname,
         len: packet.len() as u32,
         ct_state: match ct_state {
             // Linux NF_CT_STATE_* bits. A packet without a flow is invalid.

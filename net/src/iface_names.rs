@@ -5,10 +5,23 @@
 //! The names of network devices: `dev_valid_name` and `dev_get_valid_name`
 //! (`net/core/dev.c`), and `IFLA_IFNAME` of `ifla_policy`
 //! (`net/core/rtnetlink.c`).
+//!
+//! A device has two names. The one that programs see belongs to its network
+//! namespace and can change ([`NetIfaceEntry::ifname`]). The other one, the key,
+//! is the kernel's own: unique in the machine, and never changed
+//! ([`NetIfaceEntry::name`]). Drivers, the stack and every table of devices use
+//! the key. The two are the same text unless another device had that key when
+//! this one was made. What a program gives or reads is translated where it comes
+//! in or goes out: [`dev_get_by_name`], [`key_by_name`], [`ifname_in`].
 
 use alloc::string::String;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{alloc_name, NetIfaceEntry, Reserved, IFACES, RESERVED};
+use super::{
+    boot_names, snapshot, Claim, NetIfaceEntry, NetIfaceSnapshot, Reserved, IFACES,
+    LOOPBACK_IFINDEX, NAMESPACE_LOOPBACKS, RESERVED, RETIRED,
+};
 
 const ENOMEM: i32 = 12;
 const EEXIST: i32 = 17;
@@ -86,52 +99,271 @@ pub(super) fn check_new(want: &str) -> Result<(), i32> {
     }
 }
 
-/// The rest, under the locks that add the device: the name that a template gave
-/// fits in `IFNAMSIZ` (`ENFILE`), and no device has `name`, registered here or by
-/// a driver of frame rings, nor is it reserved for one (`EEXIST`,
-/// `netdev_name_in_use`). A driver that makes a device for user space (`own`) has
-/// its own entry with the frame rings, and the name from [`keep_name`].
-#[inline(never)]
-pub(super) fn check_free(
-    entries: &[NetIfaceEntry],
-    drivers: &[crate::Entry],
-    name: &str,
-    own: bool,
-) -> Result<(), i32> {
-    if name.len() >= IFNAMSIZ {
-        return Err(ENFILE);
-    }
-    let used = entries.iter().any(|entry| entry.name == name)
-        || !own && drivers.iter().any(|entry| entry.name == name)
-        || RESERVED
-            .lock()
-            .iter()
-            .any(|held| held.name == name && !(own && held.requested));
-    if used {
-        return Err(EEXIST);
-    }
-    Ok(())
+/// `dev_alloc_name`: a name with `%d` takes the lowest number that is free; any
+/// other name is used as it is.
+fn alloc_name(pattern: &str, mac: Option<[u8; 6]>, used: impl Fn(&str) -> bool) -> String {
+    boot_names::allocate(narf_boot::args(), pattern, mac, used)
 }
 
-/// Whether user space has a device of the name, or asked a driver for one.
+/// What the locks over the devices give a look at.
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    entries: &'a [NetIfaceEntry],
+    /// The devices that drivers have in [`crate::registry`]. One that is not also
+    /// in `entries` has its key for its name, in the initial namespace.
+    drivers: &'a [crate::Entry],
+    reserved: &'a [Reserved],
+}
+
+impl Held<'_> {
+    /// `netdev_name_in_use`: a device has the name, or it is kept for one.
+    fn in_use(&self, name: &str) -> bool {
+        let has = |entry: &NetIfaceEntry| *entry.ifname == *name;
+        self.entries.iter().any(has)
+            || RETIRED.lock().iter().any(has)
+            || self.reserved.iter().any(|held| held.name == name)
+            || self.drivers.iter().any(|entry| {
+                entry.name == name && !self.entries.iter().any(|known| known.name == entry.name)
+            })
+    }
+
+    /// The key of a new device of the name `name`: the same text, or one that no
+    /// device can have for a name if something is kept under it already.
+    fn new_key(&self, name: &str) -> String {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let taken = self.entries.iter().any(|entry| entry.name == name)
+            || RETIRED.lock().iter().any(|entry| entry.name == name)
+            || self.reserved.iter().any(|held| held.key == name)
+            || self.drivers.iter().any(|entry| entry.name == name);
+        if !taken {
+            return String::from(name);
+        }
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        alloc::format!("{name}:{serial}")
+    }
+}
+
+/// The key and the name of a device that is registered.
+pub(super) struct Settled {
+    pub(super) key: String,
+    pub(super) ifname: String,
+    /// The name is numbered by the kernel (`NET_NAME_ENUM`).
+    pub(super) enumerated: bool,
+}
+
+/// `dev_get_valid_name` under the locks that add the device. For user space: a
+/// name that fits in `IFNAMSIZ` (`ENFILE`) and that no device has (`EEXIST`). A
+/// driver gets the entry of its earlier registration or of its reservation by its
+/// key; any other name that is taken gives it the next free `eth%d` one.
 #[inline(never)]
-pub(super) fn user_has(entries: &[NetIfaceEntry], name: &str) -> bool {
+pub(super) fn settle(
+    entries: &[NetIfaceEntry],
+    drivers: &[crate::Entry],
+    want: &str,
+    mac: [u8; 6],
+    claim: Claim,
+) -> Result<Settled, (String, i32)> {
+    let reserved = RESERVED.lock();
+    let held = Held {
+        entries,
+        drivers,
+        reserved: &reserved,
+    };
+    let enumerated = want.contains("%d");
+    let settled = |key: &str, ifname: &str| Settled {
+        key: String::from(key),
+        ifname: String::from(ifname),
+        enumerated: false,
+    };
+    match claim {
+        Claim::User { net_ns_id, kept } => {
+            let refuse = |errno: i32| (String::from(want), errno);
+            room_in(entries, net_ns_id).map_err(refuse)?;
+            if kept {
+                // The driver calls the device by the key of [`keep_name`], and may
+                // have it with the frame rings already.
+                if entries.iter().any(|entry| entry.name == want) {
+                    return Err(refuse(EEXIST));
+                }
+                let name = reserved.iter().find(|held| held.key == want);
+                return match name {
+                    Some(name) if !name.requested => Err(refuse(EEXIST)),
+                    Some(name) => Ok(settled(want, &name.name)),
+                    None if (Held {
+                        drivers: &[],
+                        ..held
+                    })
+                    .in_use(want) =>
+                    {
+                        Err(refuse(EEXIST))
+                    }
+                    None => Ok(settled(want, want)),
+                };
+            }
+            let ifname = alloc_name(want, Some(mac), |name| held.in_use(name));
+            if ifname.len() >= IFNAMSIZ {
+                return Err((ifname, ENFILE));
+            }
+            if held.in_use(&ifname) {
+                return Err((ifname, EEXIST));
+            }
+            Ok(Settled {
+                key: held.new_key(&ifname),
+                ifname,
+                enumerated,
+            })
+        }
+        Claim::Driver => {
+            let mine = |entry: &&NetIfaceEntry| entry.name == want && !entry.requested;
+            if let Some(entry) = entries.iter().find(mine) {
+                return Ok(settled(want, &entry.ifname));
+            }
+            if let Some(entry) = RETIRED.lock().iter().find(mine) {
+                return Ok(settled(want, &entry.ifname));
+            }
+            let kept = reserved.iter().find(|held| held.key == want);
+            if let Some(kept) = kept.filter(|kept| !kept.requested) {
+                return Ok(settled(want, &kept.name));
+            }
+            // The driver may have put it with the frame rings under this name.
+            let held = Held {
+                drivers: &[],
+                ..held
+            };
+            let ifname = alloc_name(want, Some(mac), |name| held.in_use(name));
+            if held.in_use(&ifname) {
+                let ifname = alloc_name("eth%d", Some(mac), |name| held.in_use(name));
+                return Ok(Settled {
+                    key: held.new_key(&ifname),
+                    ifname,
+                    enumerated: true,
+                });
+            }
+            Ok(Settled {
+                key: held.new_key(&ifname),
+                ifname,
+                enumerated,
+            })
+        }
+    }
+}
+
+/// The key and the name that are kept for a driver which asks for `pattern`
+/// before it registers. A name without `%d` is a key that the driver has had.
+pub(super) fn reserve(
+    entries: &[NetIfaceEntry],
+    reserved: &[Reserved],
+    pattern: &str,
+    mac: Option<[u8; 6]>,
+) -> (String, String) {
+    let held = Held {
+        entries,
+        drivers: &[],
+        reserved,
+    };
+    if !pattern.contains("%d") {
+        let known = entries.iter().find(|entry| entry.name == pattern);
+        let name = known.map_or(pattern, |entry| &entry.ifname);
+        return (String::from(pattern), String::from(name));
+    }
+    let name = alloc_name(pattern, mac, |name| held.in_use(name));
+    (held.new_key(&name), name)
+}
+
+/// Whether `key` is that of a [`KeptName`].
+pub(super) fn is_kept(key: &str) -> bool {
+    let reserved = RESERVED.lock();
+    reserved
+        .iter()
+        .any(|held| held.requested && held.key == key)
+}
+
+/// `__dev_get_by_name(net, name)`: the device that programs in namespace
+/// `net_ns_id` call `name`.
+pub fn dev_get_by_name(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
+    if net_ns_id != 0 {
+        if let Some(lo) = NAMESPACE_LOOPBACKS.lock().get(&net_ns_id) {
+            if *lo.entry.ifname == *name {
+                return Some(snapshot(&lo.entry));
+            }
+        }
+    }
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
     entries
         .iter()
-        .any(|entry| entry.requested && entry.name == name)
-        || RESERVED
-            .lock()
-            .iter()
-            .any(|held| held.requested && held.name == name)
+        .find(|entry| entry.net_ns_id == net_ns_id && *entry.ifname == *name)
+        .map(snapshot)
+}
+
+/// The key of the device that programs in namespace `net_ns_id` call `name`,
+/// also of one that only a driver of frame rings has.
+pub fn key_by_name(net_ns_id: u64, name: &str) -> Option<String> {
+    if let Some(dev) = dev_get_by_name(net_ns_id, name) {
+        return Some(dev.name);
+    }
+    let driver = net_ns_id == 0 && crate::registry().with_interface(name, |_| ()).is_some();
+    (driver && super::lookup(name).is_none()).then(|| String::from(name))
+}
+
+/// The name in a key that no registered device has: what stands before `:<n>`.
+fn name_in_key(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(name, _)| name)
+}
+
+/// The name that programs see for the device of the key `key`; the name in
+/// the key for one that is not registered. Each namespace has its own `lo`, so
+/// for one that may be a loopback device see [`ifname_in`].
+pub fn ifname_of(key: &str) -> Arc<str> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    entries
+        .iter()
+        .find(|entry| entry.name == key)
+        .map_or_else(|| Arc::from(name_in_key(key)), |entry| entry.ifname.clone())
+}
+
+/// [`ifname_of`] for a device of namespace `net_ns_id`, which may be its `lo`.
+pub fn ifname_in(net_ns_id: u64, key: &str) -> Arc<str> {
+    if net_ns_id != 0 && key == "lo" {
+        if let Some(lo) = super::by_index_in(net_ns_id, LOOPBACK_IFINDEX) {
+            return lo.ifname;
+        }
+    }
+    ifname_of(key)
+}
+
+/// The index of a device and its name as a firewall rule compares it
+/// (`nft_meta_store_ifindex`, `nft_meta_store_ifname`), under one lock and
+/// without an allocation: a packet asks for them. No device is 0 and "".
+pub(crate) fn meta_of(net_ns_id: u64, key: &str) -> (u32, u128) {
+    use crate::nft_expr::ifname;
+    if key.is_empty() {
+        return (0, ifname(""));
+    }
+    if net_ns_id != 0 && key == "lo" {
+        if let Some(lo) = NAMESPACE_LOOPBACKS.lock().get(&net_ns_id) {
+            return (LOOPBACK_IFINDEX, ifname(&lo.entry.ifname));
+        }
+    }
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    match entries.iter().find(|entry| entry.name == key) {
+        Some(entry) => (entry.ifindex, ifname(&entry.ifname)),
+        None if key == "lo" => (LOOPBACK_IFINDEX, ifname(key)),
+        None => (0, ifname(name_in_key(key))),
+    }
 }
 
 /// The name of a device that a driver makes for user space, from the request to
-/// [`super::register_requested`]. It is free again when this is dropped.
+/// [`super::register_requested`]. It is free again when this is dropped. It holds
+/// the key of the device.
 #[derive(Debug)]
 #[must_use = "the name is free again when this is dropped"]
 pub struct KeptName(String);
 
 impl KeptName {
+    /// What the driver calls the device ([`NetIfaceEntry::name`]).
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -147,7 +379,7 @@ impl Drop for KeptName {
         if !self.0.is_empty() {
             RESERVED
                 .lock()
-                .retain(|held| !held.requested || held.name != self.0);
+                .retain(|held| !held.requested || held.key != self.0);
         }
     }
 }
@@ -158,14 +390,26 @@ pub fn keep_name(want: &str) -> Result<KeptName, i32> {
     check_new(want)?;
     let typed = crate::registry().inner.lock();
     let g = IFACES.lock();
-    let entries = g.as_deref().unwrap_or(&[]);
-    let name = alloc_name(entries, &RESERVED.lock(), want, None);
-    check_free(entries, &typed, &name, false)?;
-    RESERVED.lock().push(Reserved {
-        name: name.clone(),
+    let mut reserved = RESERVED.lock();
+    let held = Held {
+        entries: g.as_deref().unwrap_or(&[]),
+        drivers: &typed,
+        reserved: &reserved,
+    };
+    let name = alloc_name(want, None, |name| held.in_use(name));
+    if name.len() >= IFNAMSIZ {
+        return Err(ENFILE);
+    }
+    if held.in_use(&name) {
+        return Err(EEXIST);
+    }
+    let key = held.new_key(&name);
+    reserved.push(Reserved {
+        key: key.clone(),
+        name,
         requested: true,
     });
-    Ok(KeptName(name))
+    Ok(KeptName(key))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

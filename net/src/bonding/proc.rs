@@ -116,7 +116,8 @@ fn show_master(out: &mut String, s: &BondState, carrier: bool) -> core::fmt::Res
             }
             None => writeln!(out, "Primary Slave: None")?,
         }
-        let active = s.slave_name(s.curr_active).unwrap_or("None");
+        let active = s.slave_name(s.curr_active);
+        let active = active.as_deref().unwrap_or("None");
         writeln!(out, "Currently Active Slave: {active}")?;
     }
     writeln!(out, "MII Status: {}", if carrier { "up" } else { "down" })?;
@@ -132,7 +133,7 @@ fn show_master(out: &mut String, s: &BondState, carrier: bool) -> core::fmt::Res
 
 /// `bond_info_show_slave`.
 fn show_slave(out: &mut String, slave: &Slave) -> core::fmt::Result {
-    writeln!(out, "\nSlave Interface: {}", slave.name)?;
+    writeln!(out, "\nSlave Interface: {}", slave.ifname())?;
     writeln!(out, "MII Status: {}", link_status(slave.link))?;
     match slave.speed {
         Some(speed) => writeln!(out, "Speed: {speed} Mbps")?,

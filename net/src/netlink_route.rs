@@ -328,7 +328,10 @@ struct LinkInfo {
     ifindex: u32,
     flags: u32,
     arphrd: u16,
+    /// The kernel's own name of the device.
     name: alloc::string::String,
+    /// The name that programs see (`dev->name`).
+    ifname: alloc::sync::Arc<str>,
     /// Hardware address bytes (6 for ethernet; empty for loopback, which
     /// carries no IFLA_ADDRESS).
     mac: Vec<u8>,
@@ -404,7 +407,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     body.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ifi_change = ~0
 
     // IFLA_IFNAME is a NUL-terminated string.
-    let mut name_bytes = link.name.as_bytes().to_vec();
+    let mut name_bytes = link.ifname.as_bytes().to_vec();
     name_bytes.push(0);
     push_rtattr(&mut body, IFLA_IFNAME, &name_bytes);
     if !link.mac.is_empty() {
@@ -1092,6 +1095,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
             flags: IFF_LOOPBACK | if lo.up { IFF_UP | IFF_RUNNING } else { 0 },
             arphrd: ARPHRD_LOOPBACK,
             name: alloc::string::String::from("lo"),
+            ifname: lo.ifname.clone(),
             mac: Vec::new(),
             mtu: lo.mtu,
             carrier: true,
@@ -1107,7 +1111,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
                 ifindex: crate::iface::LOOPBACK_IFINDEX,
                 prefix_len,
                 addr,
-                label: alloc::string::String::from("lo"),
+                label: alloc::string::String::from(&*lo.ifname),
             });
         }
     } else {
@@ -1120,11 +1124,13 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
 /// The initial namespace's `lo`: ifindex 1, IFF_UP|IFF_LOOPBACK|IFF_RUNNING,
 /// ARPHRD_LOOPBACK, MTU 65536, initially 127.0.0.1/8.
 fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut Vec<AddrInfo>) {
+    let ifname = crate::iface::ifname_of("lo");
     links.push(LinkInfo {
         ifindex: 1,
         flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
         arphrd: ARPHRD_LOOPBACK,
         name: alloc::string::String::from("lo"),
+        ifname: ifname.clone(),
         mac: Vec::new(),
         mtu: 65536,
         carrier: true,
@@ -1133,7 +1139,7 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         netdev_group: crate::iface::lookup_in(net_ns_id, "lo").map_or(0, |lo| lo.netdev_group),
         stats: crate::iface::snapshot_counters_in(net_ns_id)
             .into_iter()
-            .find(|stats| stats.name == "lo"),
+            .find(|stats| *stats.name == *ifname),
         kind: None,
         qdisc: "noqueue",
     });
@@ -1142,7 +1148,7 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
             ifindex: 1,
             prefix_len,
             addr,
-            label: alloc::string::String::from("lo"),
+            label: alloc::string::String::from(&*ifname),
         });
     }
 }
@@ -1172,6 +1178,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
                 },
             arphrd: nic.hatype(),
             name: nic.name.clone(),
+            ifname: nic.ifname.clone(),
             mac: nic.mac.to_vec(),
             mtu: nic.mtu,
             carrier: nic.carrier,
@@ -1193,7 +1200,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
                 ifindex,
                 prefix_len: *prefix_len,
                 addr: address.0,
-                label: nic.name.clone(),
+                label: alloc::string::String::from(&*nic.ifname),
             });
         }
         // Preserve the boot-time primary address for legacy drivers that have
@@ -1204,7 +1211,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
                 ifindex,
                 prefix_len: 24,
                 addr: nic.ipv4,
-                label: nic.name.clone(),
+                label: alloc::string::String::from(&*nic.ifname),
             });
         }
     }
@@ -1231,6 +1238,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
                 | IFF_MULTICAST
                 | if nic.link_up { IFF_UP | IFF_RUNNING } else { 0 },
             arphrd: ARPHRD_ETHER,
+            ifname: alloc::sync::Arc::from(nic.name.as_str()),
             name: nic.name,
             mac: nic.mac.to_vec(),
             mtu: nic.mtu,
@@ -1313,7 +1321,7 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
                 if ifindex > 0 {
                     link.ifindex == ifindex as u32
                 } else {
-                    requested_name.is_some_and(|name| link.name == name)
+                    requested_name.is_some_and(|name| *link.ifname == *name)
                 }
             });
             if let Some(link) = selected {
@@ -2249,7 +2257,8 @@ pub fn iface_name_for_index(ifindex: u32) -> Option<alloc::string::String> {
     iface_name_for_index_in(0, ifindex)
 }
 
-/// The device of `net_ns_id` with `ifindex` (`__dev_get_by_index(net, ...)`).
+/// The device of `net_ns_id` with `ifindex` (`__dev_get_by_index(net, ...)`), by
+/// the kernel's own name for it.
 pub fn iface_name_for_index_in(net_ns_id: u64, ifindex: u32) -> Option<alloc::string::String> {
     enumerate_in(net_ns_id)
         .0
@@ -2258,18 +2267,28 @@ pub fn iface_name_for_index_in(net_ns_id: u64, ifindex: u32) -> Option<alloc::st
         .map(|iface| iface.name)
 }
 
-/// Resolve a name to the same ifindex exposed by RTM_GETLINK.
+/// The ifindex exposed by RTM_GETLINK of the device that the kernel calls `name`.
 pub fn ifindex_for_name(name: &str) -> Option<u32> {
     ifindex_for_name_in(0, name)
 }
 
-/// The ifindex of `net_ns_id`'s device `name` (`__dev_get_by_name(net, ...)`).
+/// The ifindex of `net_ns_id`'s device that the kernel calls `name`.
 pub fn ifindex_for_name_in(net_ns_id: u64, name: &str) -> Option<u32> {
     enumerate_in(net_ns_id)
         .0
         .into_iter()
         .find(|iface| iface.name == name)
         .map(|iface| iface.ifindex)
+}
+
+/// `net_ns_id`'s device that programs call `ifname` (`__dev_get_by_name(net,
+/// ...)`), by the kernel's own name for it.
+fn iface_name_for_ifname_in(net_ns_id: u64, ifname: &str) -> Option<alloc::string::String> {
+    let (links, _addrs) = enumerate_in(net_ns_id);
+    let mut links = links.into_iter();
+    links
+        .find(|link| *link.ifname == *ifname)
+        .map(|link| link.name)
 }
 
 fn admin_errno(error: crate::AdminError) -> i32 {
@@ -2465,9 +2484,7 @@ fn resolve_link(
     let found = if ifindex > 0 {
         iface_name_for_index_in(net_ns_id, ifindex as u32)
     } else {
-        requested_name.and_then(|name| {
-            ifindex_for_name_in(net_ns_id, name).map(|_| alloc::string::String::from(name))
-        })
+        requested_name.and_then(|name| iface_name_for_ifname_in(net_ns_id, name))
     };
     match found {
         Some(name) => {
@@ -2674,9 +2691,7 @@ fn rtnl_dellink(
     let dev = if ifindex > 0 {
         iface_name_for_index_in(net_ns_id, ifindex as u32)
     } else {
-        requested_name.and_then(|name| {
-            ifindex_for_name_in(net_ns_id, name).map(|_| alloc::string::String::from(name))
-        })
+        requested_name.and_then(|name| iface_name_for_ifname_in(net_ns_id, name))
     };
     match dev {
         Some(dev) => {
@@ -3094,13 +3109,14 @@ fn apply_mutation(
                     }
                     None => None,
                 };
+                let ifname = crate::iface::ifname_in(authority.net_ns_id, &iface_name);
                 let label = find_attr(request, 8, IFA_LABEL).map(|raw| {
                     let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
                     &raw[..end]
                 });
                 let victim = configured.into_iter().find(|(addr, prefix)| {
                     local.is_none_or(|local| local == *addr)
-                        && label.is_none_or(|label| label == iface_name.as_bytes())
+                        && label.is_none_or(|label| label == ifname.as_bytes())
                         && address.is_none_or(|address| {
                             // `inet_ifa_match`: same subnet under the address's mask.
                             let mask = if *prefix == 0 {
@@ -3991,7 +4007,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
             .into_iter()
             .find(|link| {
                 requested_ifindex == Some(link.ifindex)
-                    || requested_name.is_some_and(|name| name == link.name)
+                    || requested_name.is_some_and(|name| *name == *link.ifname)
             })
             .map(|link| {
                 let mut message = build_newlink(&link, 0, 0);

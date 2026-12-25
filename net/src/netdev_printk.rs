@@ -104,9 +104,10 @@ pub fn netdev_prefix(name: &str) -> alloc::string::String {
     if name.is_empty() || name.contains('%') {
         return alloc::string::String::from(UNNAMED_UNINITIALIZED);
     }
+    let ifname = crate::iface::ifname_of(name);
     match crate::iface::driver_info(name) {
-        Some((driver, _, bus)) if !bus.is_empty() => alloc::format!("{driver} {bus} {name}"),
-        _ => alloc::string::String::from(name),
+        Some((driver, _, bus)) if !bus.is_empty() => alloc::format!("{driver} {bus} {ifname}"),
+        _ => alloc::string::String::from(&*ifname),
     }
 }
 

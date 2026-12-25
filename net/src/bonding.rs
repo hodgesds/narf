@@ -25,6 +25,8 @@
 //!   is never held over a transmit, an interface setter, a notifier, the
 //!   adjacency lists or the proc and sysfs hooks: code takes what it needs,
 //!   drops the lock and acts. Neither registry lock below is taken under it.
+//!   The lock over the interface table is, for a slave's name
+//!   (`Slave::ifname`); nothing that holds that one takes this one.
 //! * `BONDS` (`bond_net->dev_list`) and `SLAVES` (`dev->rx_handler_data`) are
 //!   looked up and released at once.
 //! * A pending work holds a reference on its bond, so a bond that is deleted
@@ -327,8 +329,16 @@ impl BondState {
         self.slaves.iter_mut().find(|s| s.ifindex == ifindex)
     }
 
-    fn slave_name(&self, ifindex: u32) -> Option<&str> {
-        self.slave(ifindex).map(|s| s.name.as_str())
+    /// The name that programs see of a slave.
+    fn slave_name(&self, ifindex: u32) -> Option<Arc<str>> {
+        self.slave(ifindex).map(Slave::ifname)
+    }
+}
+
+impl Slave {
+    /// `slave->dev->name`.
+    fn ifname(&self) -> Arc<str> {
+        iface::ifname_of(&self.name)
     }
 }
 
@@ -336,7 +346,7 @@ impl BondState {
 struct BondDev {
     /// Identity of this device; also the transmit hook's cookie.
     id: u64,
-    /// NARF does not rename or renumber a registered device.
+    /// The kernel's own name of the device ([`iface::NetIfaceEntry::name`]).
     name: String,
     ifindex: u32,
     state: IrqSafeSpinLock<BondState>,
