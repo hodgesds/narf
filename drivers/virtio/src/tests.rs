@@ -691,6 +691,35 @@ kernel_test_in!(
     smoke_virtio_net_fast_poll_quantum_is_bounded
 );
 
+/// Each forwarder is on the CPU that takes its queue's interrupt; a pair
+/// without one polls beside the first, and a device without any on one CPU
+/// that was chosen for polling.
+fn smoke_virtio_net_forwarders_follow_their_interrupts() -> TestResult {
+    use crate::net_pci::place_rx_forwarders;
+
+    let unused = || u32::MAX;
+    let all = [Some(1), Some(4), Some(8), Some(12)];
+    if place_rx_forwarders(4, |pair| all[pair], unused) != [1, 4, 8, 12] {
+        return TestResult::Fail("a forwarder is not where its queue interrupts");
+    }
+    let first_only = [Some(3), None, None];
+    if place_rx_forwarders(3, |pair| first_only[pair], unused) != [3, 3, 3] {
+        return TestResult::Fail("a polled pair does not run beside the first one");
+    }
+    let late = [None, Some(5)];
+    if place_rx_forwarders(2, |pair| late[pair], unused) != [5, 5] {
+        return TestResult::Fail("a pair whose vector was refused has no CPU");
+    }
+    if place_rx_forwarders(2, |_| None, || 7) != [7, 7] {
+        return TestResult::Fail("a device without interrupts polls on several CPUs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/net-pci",
+    smoke_virtio_net_forwarders_follow_their_interrupts
+);
+
 /// Construct the ordinary Ethernet/IPv4/TCP layout emitted by the TCP stack.
 /// The offload-header tests keep this tiny fixture local so they exercise the
 /// driver encoder without needing PCI, DMA, or a live QEMU NIC.

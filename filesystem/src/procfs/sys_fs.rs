@@ -25,6 +25,9 @@
 //!     (`propagation::VfsRegistry::survey`).
 //!   - `protected_hardlinks` — whose files `link` may give another name
 //!     (`may_linkat`).
+//!   - `protected_symlinks`, `protected_fifos`, `protected_regular` — which
+//!     links in a sticky directory a path walk follows (`may_follow_link`), and
+//!     which files there `open` with `O_CREAT` takes (`may_create_in_sticky`).
 //!   - `inotify/max_queued_events` — bounds each inotify instance's event
 //!     queue, queueing one `IN_Q_OVERFLOW` record when it is reached.
 //!   - `inotify/max_user_instances`, `inotify/max_user_watches` — what one
@@ -121,6 +124,13 @@ static LEASE_BREAK_TIME: AtomicU64 = AtomicU64::new(45);
 /// `fs.protected_hardlinks` (`sysctl_protected_hardlinks`). Off until a boot
 /// script turns it on, as systemd's `50-default.conf` does.
 static PROTECTED_HARDLINKS: AtomicU64 = AtomicU64::new(0);
+/// `fs.protected_symlinks`, off at boot like the other three.
+static PROTECTED_SYMLINKS: AtomicU64 = AtomicU64::new(0);
+/// `fs.protected_fifos`: 1 is for directories that everybody may write to, 2
+/// also for those that their group may.
+static PROTECTED_FIFOS: AtomicU64 = AtomicU64::new(0);
+/// `fs.protected_regular`, with the values of [`PROTECTED_FIFOS`].
+static PROTECTED_REGULAR: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
 
@@ -257,6 +267,23 @@ pub fn protected_hardlinks() -> bool {
     PROTECTED_HARDLINKS.load(Ordering::Relaxed) != 0
 }
 
+/// Whether following a symlink in a sticky directory that everybody may write
+/// to is restricted (`may_follow_link`).
+pub fn protected_symlinks() -> bool {
+    PROTECTED_SYMLINKS.load(Ordering::Relaxed) != 0
+}
+
+/// How far opening a FIFO in a sticky directory with `O_CREAT` is restricted
+/// (`may_create_in_sticky`): 0 to 2.
+pub fn protected_fifos() -> u64 {
+    PROTECTED_FIFOS.load(Ordering::Relaxed)
+}
+
+/// [`protected_fifos`] for a regular file.
+pub fn protected_regular() -> u64 {
+    PROTECTED_REGULAR.load(Ordering::Relaxed)
+}
+
 /// System-wide ceiling on the sum of every AIO context's `nr_events`.
 ///
 /// Linux keeps a global `aio_nr` against it and answers EAGAIN from
@@ -367,14 +394,43 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // `namei_sysctls`. LINUX-GAP: `protected_symlinks`, `protected_fifos` and
-    // `protected_regular` are not there.
+    // `namei_sysctls`.
     register_sysctl(SysctlEntry {
         path: "fs/protected_hardlinks",
         read: || read_u64(&PROTECTED_HARDLINKS),
         write: Some(|s| {
             let v = parse_u64_range(s, 0, 1)?;
             PROTECTED_HARDLINKS.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "fs/protected_symlinks",
+        read: || read_u64(&PROTECTED_SYMLINKS),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 0, 1)?;
+            PROTECTED_SYMLINKS.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "fs/protected_fifos",
+        read: || read_u64(&PROTECTED_FIFOS),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 0, 2)?;
+            PROTECTED_FIFOS.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "fs/protected_regular",
+        read: || read_u64(&PROTECTED_REGULAR),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 0, 2)?;
+            PROTECTED_REGULAR.store(v, Ordering::Relaxed);
             Ok(())
         }),
         perms: 0o644,
@@ -827,6 +883,35 @@ fn smoke_fs_protected_hardlinks_is_a_switch() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_fs",
     smoke_fs_protected_hardlinks_is_a_switch
+);
+
+fn smoke_fs_protected_names_take_their_range() -> TestResult {
+    ensure_registered();
+    let switches: [(&str, &AtomicU64, &str, &str); 3] = [
+        ("protected_symlinks", &PROTECTED_SYMLINKS, "1\n", "2\n"),
+        ("protected_fifos", &PROTECTED_FIFOS, "2\n", "3\n"),
+        ("protected_regular", &PROTECTED_REGULAR, "2\n", "3\n"),
+    ];
+    for (name, cell, most, past) in switches {
+        let path = ["sys", "fs", name];
+        let found = cell.load(Ordering::Relaxed);
+        let set = sysctl_write(&path, most.as_bytes());
+        let read = sysctl_read(&path);
+        let over = sysctl_write(&path, past.as_bytes());
+        let kept = sysctl_read(&path);
+        cell.store(found, Ordering::Relaxed);
+        if !matches!(set, Some(Ok(_))) || read.as_deref() != Some(most) {
+            return TestResult::Fail("a protected_* sysctl did not take its highest value");
+        }
+        if matches!(over, Some(Ok(_))) || kept.as_deref() != Some(most) {
+            return TestResult::Fail("a protected_* sysctl took a value past its range");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_fs",
+    smoke_fs_protected_names_take_their_range
 );
 
 fn smoke_fs_epoll_max_user_watches_default() -> TestResult {

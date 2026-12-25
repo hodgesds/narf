@@ -64,18 +64,27 @@ pub fn spawn_poller(
         }
         pollers.push((owner, token, id));
     }
-    narf_scheduler::spawn(async move {
+    let turn = narf_bus::driver_match::module_upcall_turn(owner);
+    let task = async move {
         loop {
+            let upcall = turn.lock().await;
             if !current(owner, token, id) || !narf_bus::module_usb::context_live(owner, token) {
                 retire(owner, token, id);
                 return;
             }
-            if narf_bus::module_usb::call_module_usb_callback(owner, callback, cookie) != 0 {
+            let rc = narf_bus::module_usb::call_module_usb_callback(owner, callback, cookie);
+            drop(upcall);
+            if rc != 0 {
                 retire(owner, token, id);
                 return;
             }
             narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
         }
+    };
+    // On one CPU, like the poller of a PCI module's NIC: it hands received
+    // frames to the stack. And like that one not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || {
+        narf_scheduler::spawn_with_spec(task, narf_net::napi::polled_pump_spec());
     });
     0
 }

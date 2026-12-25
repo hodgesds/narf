@@ -557,3 +557,41 @@ kernel_test_in!(
     "drivers/platform/amd_pmf",
     smoke_pmf_aml_firmware_evaluates_apmf
 );
+
+/// A profile that is set while the worker pushes the old one's limits stays set
+/// (`pmf->current_profile` is written by `amd_pmf_profile_set` alone).
+fn smoke_pmf_push_keeps_a_newer_profile() -> TestResult {
+    if bound() || PMF.lock().is_some() {
+        return TestResult::Skip("a real PMF device is bound");
+    }
+    *PMF.lock() = Some(Bound {
+        fw: AmlFirmware {
+            device: alloc::string::String::from("\\PMFX"),
+        },
+        st: State {
+            version: PMF_IF_V1,
+            supported: 0,
+            notifications: 0,
+            hb_interval: 0,
+            profile: PlatformProfile::Balanced,
+            sps: None,
+        },
+    });
+    let pushed = with_bound(|st, _| {
+        store_profile(PlatformProfile::Performance);
+        st.profile
+    });
+    let now = profile_get();
+    *PMF.lock() = None;
+    if pushed != Some(PlatformProfile::Balanced) {
+        return TestResult::Fail("a push changed its profile half way");
+    }
+    if now != Some(PlatformProfile::Performance) {
+        return TestResult::Fail("the end of a push put the old profile back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmf",
+    smoke_pmf_push_keeps_a_newer_profile
+);

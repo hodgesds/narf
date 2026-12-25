@@ -118,7 +118,8 @@ pub(super) fn request_geometry(
         return Err(Error::Profile);
     }
     let result = {
-        let mut slot = WORK.try_lock().ok_or(Error::Busy)?;
+        // The supervisor polls the running change from its own CPU.
+        let mut slot = brief_lock(BRIEF_LOCK_MS, || WORK.try_lock()).ok_or(Error::Busy)?;
         if let Some(work) = slot.as_ref() {
             if work.geometry != geometry || work.source != source || work.generation != generation {
                 return Err(Error::Busy);
@@ -187,11 +188,13 @@ pub(super) fn request_geometry(
                         _ => Error::State,
                     })?;
                     let device = interface::current().ok_or(Error::State)?;
-                    let correct = device.radio.try_lock().is_some_and(|r| {
+                    // Its worker runs already and uses the radio.
+                    let correct = {
+                        let r = device.radio.lock().await;
                         r.frequency_mhz() == geometry.control()
                             && (r.geometry() == geometry || r.geometry() == geometry.twenty())
                             && r.phase() == station::Phase::Passive
-                    });
+                    };
                     if !correct {
                         return Err(Error::State);
                     }
@@ -250,10 +253,13 @@ pub(super) fn poll(cx: &mut Context<'_>) {
             completion.result = Some(result);
             core::mem::take(&mut completion.waiters)
         };
+        let runner = work.wake.clone();
         *slot = None;
         drop(slot);
         for waker in wake {
             waker.wake();
         }
+        // Whoever polled last ends the task that `request_geometry` spawned.
+        runner.wake();
     }
 }

@@ -370,6 +370,9 @@ prints `read error corrected: ino I off O (dev devid D sector S)` (metadata:
 (100 per 5 s). `BtrfsVolume::repair_stats()` counts repairs and each kind of
 skip. The read never fails because of its repair.
 
+A new inode's item has its owner and mode in the transaction step that makes its
+directory entry (`create_node`), whatever its type.
+
 Default-ACL inheritance (Linux `btrfs_new_inode_prepare` → `posix_acl_create`,
 `btrfs_init_inode_security`). A directory node answers
 `DirOps::default_acl()` with its `system.posix_acl_default` xattr item, the

@@ -1183,19 +1183,21 @@ pub fn aq_ndev_install_admin_target(nic: &Arc<AqNic>) {
 /// Record the requested `IFF_UP` and schedule the admin worker.
 pub fn aq_ndev_admin_request(nic: &Arc<AqNic>, up: bool) {
     nic.admin_up.store(up, Ordering::Release);
-    nic.admin_pending.store(true, Ordering::Release);
+    // SeqCst on both flags here and in the worker below: either this sees the
+    // worker gone, or the worker sees the request before it goes.
+    nic.admin_pending.store(true, Ordering::SeqCst);
     // Fixtures (no tasks) run `aq_ndev_admin_work` by hand.
-    if !nic.tasks_enabled() || nic.admin_busy.swap(true, Ordering::AcqRel) {
+    if !nic.tasks_enabled() || nic.admin_busy.swap(true, Ordering::SeqCst) {
         return;
     }
     let n = nic.clone();
     narf_scheduler::spawn(async move {
         loop {
-            n.admin_pending.store(false, Ordering::Release);
+            n.admin_pending.store(false, Ordering::SeqCst);
             let _ = aq_ndev_admin_work(&n);
-            n.admin_busy.store(false, Ordering::Release);
+            n.admin_busy.store(false, Ordering::SeqCst);
             // A request that arrived while this pass ran gets another.
-            if !n.admin_pending.load(Ordering::Acquire) || n.admin_busy.swap(true, Ordering::AcqRel)
+            if !n.admin_pending.load(Ordering::SeqCst) || n.admin_busy.swap(true, Ordering::SeqCst)
             {
                 break;
             }

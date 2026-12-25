@@ -1726,37 +1726,35 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     Ok(())
 }
 
+/// How long the pump sleeps between two passes.
+const PUMP_INTERVAL_MS: u64 = 5;
+
 /// Report pump: drains the IPC doorbell at a 5 ms cadence (IRQ
 /// routing for input-class devices is not wired yet — see the
 /// module header) and rebuilds the session if the firmware
 /// reset underneath us.
 async fn pump_task() {
-    let mut last_poll_ns: u64 = 0;
     loop {
         let now = narf_time::monotonic_ns();
-        if now.saturating_sub(last_poll_ns) >= 5_000_000 {
-            last_poll_ns = now;
-            let mut guard = HUB.lock();
-            if let Some(hub) = guard.as_mut() {
-                if hub.session_dead() {
+        if let Some(hub) = HUB.lock().as_mut() {
+            if hub.session_dead() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-ish: firmware reset detected; rebuilding session"
+                );
+                if let Err(e) = hub.bring_up() {
                     let _ = writeln!(
                         narf_console::Writer,
-                        "  intel-ish: firmware reset detected; rebuilding session"
+                        "  intel-ish: session rebuild failed: {e:?}"
                     );
-                    if let Err(e) = hub.bring_up() {
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "  intel-ish: session rebuild failed: {e:?}"
-                        );
-                    }
-                } else {
-                    hub.service(now);
-                    hub.apply_pending_intervals();
                 }
+            } else {
+                hub.service(now);
+                hub.apply_pending_intervals();
             }
-            drop(guard);
         }
-        narf_scheduler::yield_now().await;
+        // Sleep between passes: a pump that only yields keeps its CPU busy.
+        narf_time::sleep_ms(PUMP_INTERVAL_MS).await;
     }
 }
 

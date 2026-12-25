@@ -373,12 +373,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     //     Mirror the BSP arm in LapicClockEvent::arm_periodic
     //     (prefer TSC-deadline, fall back to fixed-count
     //     periodic) so the trap handler routes ticks identically
-    //     per CPU. APs only run tasks they can legally take
-    //     (Affinity.allowed.contains(this_cpu)) — today
-    //     TaskSpec::unthrottled() pins to BSP, so APs idle until
-    //     something is explicitly spawned at AP affinity. The
-    //     SMP-safety audit per task is gated on this being in
-    //     place + the affinity defaults having flipped.
+    //     per CPU.
     // SAFETY: init_ap above already enabled x2APIC + spurious;
     // LAPIC timer programming is per-CPU MSR/MMIO.
     // SAFETY: Valid memory or trusted environment

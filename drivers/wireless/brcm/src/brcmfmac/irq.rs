@@ -17,6 +17,8 @@
 //! level-triggered GSI route that could clear `MAILBOXINT` from hard IRQ).
 use crate::platform::IrqSafeSpinLock;
 use alloc::sync::Arc;
+#[cfg(feature = "builtin")]
+use core::sync::atomic::AtomicU16;
 use core::{
     future::Future,
     pin::Pin,
@@ -28,13 +30,29 @@ use core::{
 pub struct Signal {
     count: AtomicU64,
     waker: IrqSafeSpinLock<Option<Waker>>,
+    /// The vector that raises this signal; [`NO_VECTOR`] without one.
+    #[cfg(feature = "builtin")]
+    vector: AtomicU16,
 }
+#[cfg(feature = "builtin")]
+const NO_VECTOR: u16 = u16::MAX;
 impl Signal {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             count: AtomicU64::new(0),
             waker: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            vector: AtomicU16::new(NO_VECTOR),
         })
+    }
+    /// The vector that raises this signal from now on.
+    #[cfg(feature = "builtin")]
+    fn set_vector(&self, vector: u8) {
+        self.vector.store(u16::from(vector), Ordering::Release);
+    }
+    #[cfg(feature = "builtin")]
+    fn vector(&self) -> Option<u8> {
+        u8::try_from(self.vector.load(Ordering::Acquire)).ok()
     }
     /// Vector top half (and explicit reschedules): count and wake; never
     /// touches the BAR.
@@ -101,6 +119,25 @@ pub const fn fallback_ms(delivered: bool) -> u64 {
         10
     } else {
         1
+    }
+}
+
+/// Spawn the service task of a device. For PCIe it is `brcmf_pcie_isr_thread`,
+/// which runs on the CPU that takes the interrupt: the task follows the vector
+/// of `signal`. Without one it is `brcmf_sdio_dataworker` on `bus->brcmf_wq`,
+/// an ordered workqueue that is bound to no CPU.
+#[cfg(feature = "builtin")]
+pub(crate) fn spawn_service<F>(signal: Option<&Signal>, service: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match signal.and_then(Signal::vector) {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
+        }
+        None => {
+            narf_scheduler::spawn(service);
+        }
     }
 }
 
@@ -172,6 +209,7 @@ impl super::pcie::PcieBackplane {
             let _ = narf_interrupts::vector::free(vector);
             return false;
         }
+        signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
         narf_interrupts::install_handler_named(vector, "brcmfmac", 0, vector_irq);
         let msi = Msi {

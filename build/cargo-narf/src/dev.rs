@@ -11487,6 +11487,9 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("procsig_thread_glibc", "procsig-thread-ok"),
         ("sigwake_wait_smoke", "sigwake-wait-ok"),
         ("sigwake_wait_glibc", "sigwake-wait-ok"),
+        // SA_RESTART for a wait for a child, and sa_mask.
+        ("sigaction_wait_smoke", "sigaction-wait-ok"),
+        ("sigaction_wait_glibc", "sigaction-wait-ok"),
         ("flock_release_smoke", "flock-release-ok"),
         ("flock_release_glibc", "flock-release-ok"),
         ("inode_identity_smoke", "inode-identity-ok"),

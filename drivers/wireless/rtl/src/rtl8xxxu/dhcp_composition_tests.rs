@@ -2194,6 +2194,34 @@ fn ht_reentrant() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// The watchdog and senders run on other CPUs than the worker. One that holds
+/// the owner while a batch is delivered must not cost a frame of it.
+fn ht_busy_owner() -> Result<(), &'static str> {
+    let h = Harness::new_profile(true, true)?;
+    h.scan()?;
+    h.join()?;
+    let (frame, expected) = aggregate(&h, &[11, 13], 1, 0)?;
+    h.link.0.lock().raw_queue.push_back(ht_record(&frame, 32));
+    let mut delivered = Vec::new();
+    let mut busy = None;
+    h.device.dispatch_with(|frame| {
+        delivered.push(frame.to_vec());
+        if busy.is_none() {
+            busy = h.device.busy_for_test();
+        }
+    });
+    ensure!(busy.is_some(), "EU owner was not free during delivery");
+    drop(busy);
+    ensure!(delivered == expected, "EU frames were lost to a busy owner");
+    Ok(())
+}
+fn smoke_rtl8188eu_ht20_busy_owner_loses_no_received_frame() -> TestResult {
+    ht_result(ht_busy_owner())
+}
+kernel_test_in!(
+    "drivers/wireless/rtl8xxxu/ht20",
+    smoke_rtl8188eu_ht20_busy_owner_loses_no_received_frame
+);
 fn smoke_rtl8188eu_ht20_reentrant_key_epochs_and_ordinary_credit() -> TestResult {
     ht_result(ht_reentrant())
 }

@@ -621,6 +621,27 @@ executor's heartbeat; wakers and IRQ callbacks only bring the next pass
 forward. Module code always runs in task context, so the locks spin
 across CPUs but never mask interrupts.
 
+The kernel makes one call at a time from the pollers, the interrupt tasks
+and the USB completion tasks of a module, whatever CPUs those run on: a
+callback never meets another of them. An interrupt callback runs on the CPU
+that takes the interrupt; a poller without one stays on the CPU it started
+on; a USB bulk or interrupt completion runs where the host controller's
+interrupt arrives.
+
+These callbacks do not wait for that turn and come on any CPU and at any
+time, so what they share with the ones above needs a lock:
+
+- transmit, ethtool and other control callbacks, from system calls;
+- the kick of a serial or video node, from a `write` or an `ioctl`;
+- the receive drain (`narf_netif_set_rx_drain`), from a network wait;
+- the completion of an interrupt-IN request that `narf_usb_cancel` ends. It
+  runs inside that call: do not hold a lock that the callback takes.
+
+A probe is no exception. The poller, the interrupt task or the completion of
+a transfer that it starts can run on another CPU before the call that
+started it returns. Take the lock of the shared state before that call and
+store the request id under it.
+
 `modules/rt-smoke` is the reference: it allocates, formats and runs two
 futures under an async mutex from `narf_module_init`, and the
 `modules/e2e` kernel test loads it on both architectures.

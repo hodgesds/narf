@@ -366,6 +366,8 @@ pub(crate) fn bring_up() -> narf_init::InitResult {
             return;
         }
         loop {
+            // Before the scan: a connector event during it asks for another.
+            DIRTY.store(false, Ordering::Release);
             if PHASE
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -415,13 +417,7 @@ pub(crate) fn bring_up() -> narf_init::InitResult {
                     }
                 }
             }
-            DIRTY.store(false, Ordering::Release);
-            for _ in 0..10 {
-                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(100).as_instant()).await;
-                if DIRTY.swap(false, Ordering::AcqRel) {
-                    break;
-                }
-            }
+            wait_for_rescan().await;
         }
     });
     narf_init::InitResult::Ok

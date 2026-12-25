@@ -492,6 +492,11 @@ impl<C: ControlIo, B: PacketIo> Device<C, B> {
         if was_up && !up && published {
             crate::platform::wireless::nl80211::notify_disconnect(&self.name, 1, false);
         }
+        // A close on another CPU can fall between the look at the flags and
+        // the store: its own link-down then came first and is undone here.
+        if up && (self.closed.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)) {
+            self.link(None);
+        }
     }
     fn fail(&self, state: &mut State<C, B>) {
         state.clear_transmit();
@@ -670,12 +675,35 @@ pub(crate) async fn system_resume_active() -> Result<(), WirelessError> {
 /// fails its publication check instead of publishing a stale station.
 #[cfg(feature = "builtin")]
 pub(crate) fn withdraw_active(controller: u8, slot_id: u8) -> Option<String> {
-    if *ACTIVE_IDENTITY.lock() != Some((controller, slot_id)) {
-        return None;
+    {
+        let mut identity = ACTIVE_IDENTITY.lock();
+        if *identity != Some((controller, slot_id)) {
+            return None;
+        }
+        *identity = None;
     }
-    *ACTIVE_IDENTITY.lock() = None;
+    let active = ACTIVE.lock().take();
+    // Last: from here on a fresh attach may claim and publish.
     CLAIMED.store(false, Ordering::Release);
-    ACTIVE.lock().take().map(|active| active.withdraw())
+    active.map(|active| active.withdraw())
+}
+/// The disconnect came on another CPU while `device` was being published:
+/// take back what it may have missed. Harmless where it found everything.
+#[cfg(feature = "builtin")]
+fn retract<D>(device: &Arc<D>, name: &str) {
+    let stale = {
+        let mut active = ACTIVE.lock();
+        let ours = active
+            .as_ref()
+            .is_some_and(|active| core::ptr::addr_eq(Arc::as_ptr(active), Arc::as_ptr(device)));
+        if ours {
+            active.take()
+        } else {
+            None
+        }
+    };
+    drop(stale);
+    super::unpublish(name);
 }
 fn send(bytes: &[u8], meta: crate::platform::net::TxMeta) -> Result<(), ()> {
     let active = ACTIVE.lock().clone().ok_or(())?;
@@ -699,12 +727,23 @@ pub async fn attach(
         .and_then(|cap| cap.derive().ok())
         .ok_or(gen2_radio::Error::Profile)?;
     let usb = firmware.usb_device();
+    #[cfg(feature = "module")]
     CLAIMED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| gen2_radio::Error::State)?;
+    // A disconnect removes the DEVICES entry and then looks at the identity.
+    // With the claim taken and named under one lock, either it finds the
+    // claim and releases it, or no claim is made for the lost function.
     #[cfg(feature = "builtin")]
     {
-        *ACTIVE_IDENTITY.lock() = Some((usb.controller_id(), usb.slot_id()));
+        let mut identity = ACTIVE_IDENTITY.lock();
+        if !super::still_bound(&firmware) {
+            return Err(gen2_radio::Error::State);
+        }
+        CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| gen2_radio::Error::State)?;
+        *identity = Some((usb.controller_id(), usb.slot_id()));
     }
     let _bound = firmware.clone();
     let mut radio = Radio::new(firmware, UsbIo::new(usb), grant)?;
@@ -732,6 +771,13 @@ pub async fn attach(
         device.bind_admin(registration)?;
         crate::platform::net::iface::install_rx_drain(drain);
         narf_wireless::registry::register(device.clone());
+        // Again, now that a disconnect finds the station: one that came
+        // since the look above may have found none.
+        if !super::still_bound(&_bound) {
+            device.close();
+            retract(&device, name);
+            return Err(gen2_radio::Error::State);
+        }
     }
     // `rtl.ko`: the module netdev (no wiphy for a USB function), its TX
     // entering through the same send hook; the device stays unbound from
@@ -748,7 +794,7 @@ pub async fn attach(
     }
     crate::watchdog_work::start(&device, gen2_radio::WATCHDOG_MS);
     let worker = device.clone();
-    crate::platform::scheduler::spawn(async move {
+    crate::platform::spawn_polled(async move {
         // A withdrawn/terminal station releases its worker so a
         // re-probe does not accumulate dead owners.
         while !worker.failed.load(Ordering::Acquire) {

@@ -1620,6 +1620,43 @@ mod tests {
         smoke_core_sched_lingers_after_the_last_cookie
     );
 
+    /// A kernel task is placed without the cookie of the user task that spawns
+    /// it, as Linux forks it from `kthreadd`; a user task has its parent's.
+    fn smoke_core_sched_kernel_task_has_no_cookie_from_its_spawner() -> TestResult {
+        let Some(pair) = Pair::new() else {
+            return TestResult::Skip("no CPU id is free to stand in for a sibling");
+        };
+        let user = TaskSpec {
+            work_kind: crate::WorkKind::UserThread,
+            ..TaskSpec::kernel_any()
+        };
+        let kernel = [
+            TaskSpec::unthrottled(),
+            TaskSpec::kernel_any(),
+            TaskSpec::kernel_any().with_work_kind(crate::WorkKind::SoftIrq),
+        ];
+        let spawner = crate::alloc_user_task_id();
+        crate::core_sched_create(spawner);
+        let cookie = crate::core_sched_cookie(spawner);
+        let current = &crate::CURRENT_TASK[pair.here];
+        let before = current.swap(spawner.raw(), Ordering::SeqCst);
+        let of_user = crate::placement_cookie(crate::fork_parent(&user));
+        let of_kernel = kernel.map(|spec| crate::placement_cookie(crate::fork_parent(&spec)));
+        current.store(before, Ordering::SeqCst);
+        crate::release_user_scheduling(spawner);
+        if cookie == 0 || of_user != cookie {
+            return TestResult::Fail("a user task was not placed by its parent's cookie");
+        }
+        if of_kernel != [0; 3] {
+            return TestResult::Fail("a kernel task was placed by its spawner's cookie");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_kernel_task_has_no_cookie_from_its_spawner
+    );
+
     /// The cookie of a task changes on another CPU again and again while this one
     /// dispatches it. Whatever change is complete, the task holds its seat by the
     /// new cookie or has to leave.

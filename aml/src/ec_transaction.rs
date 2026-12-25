@@ -36,6 +36,9 @@ pub const EC_DELAY_MS: u64 = 500;
 /// `ec_poll`'s `repeat`.
 const COMMAND_ATTEMPTS: u32 = 5;
 
+/// Between two looks at the EC, with its lock free.
+const LOOK_GAP_NS: u64 = 1_000;
+
 /// `ec_storm_threshold`: the interrupts without a reason within one command
 /// after which the EC's GPE is turned off until the command is done.
 const STORM_THRESHOLD: u32 = 8;
@@ -303,9 +306,16 @@ fn run(
         }
         let done = narf_scheduler::responsive_spin_until(
             || {
-                let mut ec = ec.lock();
-                ec.advance(io, false);
-                ec.curr.as_ref().is_none_or(|t| t.complete)
+                let complete = {
+                    let mut ec = ec.lock();
+                    ec.advance(io, false);
+                    ec.curr.as_ref().is_none_or(|t| t.complete)
+                };
+                if !complete {
+                    // The EC's interrupt may want the lock on another CPU.
+                    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(LOOK_GAP_NS));
+                }
+                complete
             },
             narf_time::Deadline::after_ms(delay_ms),
         );

@@ -152,6 +152,7 @@ use narf_input::evdev::{bus, dispatch_key_to_node, DeviceCaps, DeviceNode, Input
 use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
 use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
+use crate::i2c_hid_bind::GpioWake;
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
     configure_functions, decode_f12_data1, decode_f30_buttons, find_function, flip_y_axis,
@@ -172,15 +173,15 @@ pub const SMBUS_RMI_POLL_INTERVAL_MS: u64 = 16;
 
 // ── Attention GPIO routing ─────────────────────────────────────────
 
-/// Wake flag flipped by the ATTN GPIO ISR. The pump task waits
+/// Wake source signalled by the ATTN GPIO ISR. The pump task waits
 /// on it; the ISR never touches the bus or the pump state.
-static ATTN_WAKE: AtomicBool = AtomicBool::new(false);
+static ATTN_WAKE: GpioWake = GpioWake::new();
 
 /// GPIO ISR shim for the SMBus RMI4 ATTN line. The controller
 /// dispatches this only for the registered pin, so the pin
-/// argument needs no check — set the flag and return.
+/// argument needs no check — signal the pump and return.
 fn on_smbus_rmi_attn(_pin: u16) {
-    ATTN_WAKE.store(true, Ordering::Release);
+    ATTN_WAKE.signal();
 }
 
 /// A routable ATTN line, decoded from a touchpad ACPI node's
@@ -788,12 +789,9 @@ async fn pump_task(
                 irq_line = None;
                 continue;
             }
-            // Wait for the ISR to flip the flag. Yield each poll
-            // so peer tasks make progress (same shape as the
-            // i2c-hid pump).
-            while !ATTN_WAKE.swap(false, Ordering::Acquire) {
-                narf_scheduler::yield_now().await;
-            }
+            // Sleep until the ISR signals, as the i2c-hid pump does. An
+            // attention that arrived since the last pass ends it at once.
+            ATTN_WAKE.wait().await;
         } else {
             // Coordinated poll: one F$01 status-register read
             // per tick through the shared controller (see the
@@ -1019,5 +1017,38 @@ pub fn register_initcalls() {
             AttnBindOutcome::NotPresent => InitResult::NotPresent,
         },
         3000,
+    );
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, Waker};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The pump sleeps until the attention line fires, and one that fired
+    /// before the wait is not lost.
+    fn smoke_smbus_rmi_attention_ends_the_wait() -> TestResult {
+        let _ = ATTN_WAKE.take_pending();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiting = ATTN_WAKE.wait();
+        if Pin::new(&mut waiting).poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("the pump did not sleep on a quiet line");
+        }
+        on_smbus_rmi_attn(0);
+        if Pin::new(&mut waiting).poll(&mut cx) != Poll::Ready(()) {
+            return TestResult::Fail("an attention did not end the wait");
+        }
+        on_smbus_rmi_attn(0);
+        if Pin::new(&mut ATTN_WAKE.wait()).poll(&mut cx) != Poll::Ready(()) {
+            return TestResult::Fail("an attention before the wait was lost");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attention_ends_the_wait
     );
 }

@@ -216,6 +216,11 @@ commands poison the PPM until reset. Shared-memory accesses and all firmware
 lengths/connector indices are checked. Failed workers publish unavailable
 state, retry reset at bounded intervals, and stop after three failures.
 
+The tasks of a TCPM port (the port itself, cable discovery, DisplayPort
+alternate mode) run on any CPU and hold `TcpmPort::lock_work` for each step,
+so that one at a time uses the chip, its receive FIFO and the port state.
+Linux runs all of them on the port's one `kthread_worker`, under `port->lock`.
+
 PM gates prevent AML/shared-memory access during suspend; in-flight commands
 return Busy to the system suspend caller. Resume requests a PPM reinitialization.
 No hardware polling holds a spinlock or runs a custom busy-spin loop.

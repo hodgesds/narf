@@ -667,14 +667,10 @@ static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioGpioPci>>> = IrqSafeSpinLock
 /// Eventq pump: 5 ms cadence drain (ISH pump shape). Spawned only
 /// when F_IRQ was negotiated; handlers run in task context.
 async fn event_pump(dev: Arc<VirtioGpioPci>) {
-    let mut last_poll_ns: u64 = 0;
     loop {
-        let now = narf_time::monotonic_ns();
-        if now.saturating_sub(last_poll_ns) >= 5_000_000 {
-            last_poll_ns = now;
-            dev.drain_events();
-        }
-        narf_scheduler::yield_now().await;
+        dev.drain_events();
+        // Asleep in between: a loop of yields would keep a whole CPU busy.
+        narf_time::sleep_ms(5).await;
     }
 }
 

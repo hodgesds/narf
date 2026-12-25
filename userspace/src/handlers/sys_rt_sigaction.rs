@@ -5,22 +5,10 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// `sigaction(signum, handler, old_out_ptr, flags)` —
-/// NARF-shaped sigaction surface (a Linux `rt_sigaction` is a
-/// 4-arg `(sig, act, oact, sigsetsize)` over a `struct sigaction`;
-/// we flatten the struct into registers for fewer copies).
-///
-/// arg0 = signum,
-/// arg1 = handler vaddr (0 = clear),
-/// arg2 = old_out_ptr (optional, may be 0; receives prior handler
-///        vaddr — 8 bytes — for Linux's `oldact->sa_handler`),
-/// arg3 = `sa_flags` (SA_*). Honoured: SA_SIGINFO, SA_RESTART,
-///        SA_ONSTACK, SA_NODEFER, SA_RESETHAND, and SA_NOCLDSTOP for SIGCHLD.
-///        Unknown bits stored
-///        but no action taken.
-///
-/// Older 3-arg callers (arg3 = 0) get flags = 0 as before — the
-/// new arg slot is back-compatible.
+/// `rt_sigaction(sig, act, oact, sigsetsize)` over Linux's kernel
+/// `struct sigaction`: handler, `sa_flags`, restorer, `sa_mask`. Honoured flags:
+/// SA_SIGINFO, SA_RESTART, SA_ONSTACK, SA_NODEFER, SA_RESETHAND, and for SIGCHLD
+/// SA_NOCLDSTOP and SA_NOCLDWAIT.
 pub(crate) fn sys_rt_sigaction(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let signum = args.arg0 as usize;
@@ -57,8 +45,7 @@ pub(crate) fn sys_rt_sigaction(ctx: &mut dyn TrapContext) {
 
     // (2) Read the NEW action FIRST (Linux reads `act` before touching
     // `oact`, so a faulting `act` is -EFAULT even when `oact` is valid).
-    // `Some(inner)` = act provided; `inner` = None clears, Some installs.
-    let new_action: Option<Option<SigAction>> = if act_ptr != 0 {
+    let new_action: Option<SigAction> = if act_ptr != 0 {
         let mut buf = [0u8; 32]; // sa_handler(8) + sa_flags(8) + sa_restorer(8) + sa_mask(8)
         // SAFETY: `act_ptr` is the user sigaction pointer (non-zero, checked);
         // copy_from_user range-validates it and SMAP-brackets the read of
@@ -67,24 +54,19 @@ pub(crate) fn sys_rt_sigaction(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }
-        let (handler, flags, restorer) = if compat {
+        let quad = |i: usize| u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap());
+        let (handler, flags, restorer, mask) = if compat {
             let word = |i: usize| u64::from(u32::from_ne_bytes(buf[i..i + 4].try_into().unwrap()));
-            (word(0), word(4) as u32, word(8))
+            // `compat_sigset_t` is two words, the low signals first.
+            (word(0), word(4) as u32, word(8), quad(12))
         } else {
-            (
-                u64::from_ne_bytes(buf[0..8].try_into().unwrap()),
-                u64::from_ne_bytes(buf[8..16].try_into().unwrap()) as u32,
-                u64::from_ne_bytes(buf[16..24].try_into().unwrap()),
-            )
+            (quad(0), quad(8) as u32, quad(16), quad(24))
         };
-        Some(if handler == 0 {
-            None
-        } else {
-            Some(SigAction {
-                handler,
-                restorer,
-                flags,
-            })
+        Some(SigAction {
+            handler,
+            restorer,
+            flags: flags & UAPI_SA_FLAGS,
+            mask: mask & !UNBLOCKABLE_MASK,
         })
     } else {
         None
@@ -118,22 +100,21 @@ pub(crate) fn sys_rt_sigaction(ctx: &mut dyn TrapContext) {
     }
 
     // (4) Write the prior action out LAST. Linux `struct sigaction`:
-    // sa_handler(8) sa_flags(8) sa_restorer(8) sa_mask(8). sa_mask isn't
-    // modelled per-action; report empty.
+    // sa_handler(8) sa_flags(8) sa_restorer(8) sa_mask(8).
     if oact_ptr != 0 {
         let mut out = [0u8; 32];
-        if let Some(a) = prior {
-            if compat {
-                // `ptr_to_compat`: an i386 task's handler and restorer are
-                // 32-bit addresses.
-                out[0..4].copy_from_slice(&(a.handler as u32).to_ne_bytes());
-                out[4..8].copy_from_slice(&a.flags.to_ne_bytes());
-                out[8..12].copy_from_slice(&(a.restorer as u32).to_ne_bytes());
-            } else {
-                out[0..8].copy_from_slice(&a.handler.to_ne_bytes());
-                out[8..16].copy_from_slice(&u64::from(a.flags).to_ne_bytes());
-                out[16..24].copy_from_slice(&a.restorer.to_ne_bytes());
-            }
+        if compat {
+            // `ptr_to_compat`: an i386 task's handler and restorer are
+            // 32-bit addresses.
+            out[0..4].copy_from_slice(&(prior.handler as u32).to_ne_bytes());
+            out[4..8].copy_from_slice(&prior.flags.to_ne_bytes());
+            out[8..12].copy_from_slice(&(prior.restorer as u32).to_ne_bytes());
+            out[12..20].copy_from_slice(&prior.mask.to_ne_bytes());
+        } else {
+            out[0..8].copy_from_slice(&prior.handler.to_ne_bytes());
+            out[8..16].copy_from_slice(&u64::from(prior.flags).to_ne_bytes());
+            out[16..24].copy_from_slice(&prior.restorer.to_ne_bytes());
+            out[24..32].copy_from_slice(&prior.mask.to_ne_bytes());
         }
         // SAFETY: `oact_ptr` is the user oldact pointer (non-zero, checked);
         // copy_to_user range-validates it and SMAP-brackets the write of the

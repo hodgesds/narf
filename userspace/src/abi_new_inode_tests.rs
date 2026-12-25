@@ -153,3 +153,134 @@ fn smoke_abi_tmpfile_is_its_creators() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_tmpfile_is_its_creators);
+
+/// `vfs_mknod` and `vfs_mkdir` of the other kinds of inode: they too belong to
+/// their creator, who pays for them, with the mode asked for, or are not made.
+/// `S_IFSOCK` makes a socket inode.
+fn smoke_abi_new_nodes_are_their_creators() -> TestResult {
+    const S_IFIFO: u64 = 0o010000;
+    const S_IFSOCK: u64 = 0o140000;
+    with_tmpfs("/nin2", "usrquota,size=1M,mode=1777", || {
+        limit_inodes(c"/nin2", 3)?;
+        let mkdir = |path: &core::ffi::CStr| call_mkdir(path.as_ptr() as u64, 0o700);
+        let (within, over) = as_user(|| {
+            let within = [
+                mknod(c"/nin2/fifo", S_IFIFO | 0o600),
+                mknod(c"/nin2/sock", S_IFSOCK | 0o600),
+                mkdir(c"/nin2/dir"),
+            ];
+            let over = [mknod(c"/nin2/late", S_IFIFO | 0o600), mkdir(c"/nin2/late")];
+            (within, over)
+        })?;
+        if within != [Some(0); 3] {
+            return Err("mknod or mkdir within the quota failed");
+        }
+        for (path, mode) in [
+            (c"/nin2/fifo", 0o600),
+            (c"/nin2/sock", 0o600),
+            (c"/nin2/dir", 0o700),
+        ] {
+            if owner_and_mode(path) != Ok((USER, 0, mode)) {
+                return Err("a new node is not its creator's, with the mode asked for");
+            }
+        }
+        let mut stat = Vec::from([0u8; STAT_SIZE]);
+        let sock = c"/nin2/sock".as_ptr() as u64;
+        if call_stat(sock, stat.as_mut_ptr() as u64) != Some(0)
+            || u64::from(stat_mode(&stat)) & 0o170000 != S_IFSOCK
+        {
+            return Err("mknod(S_IFSOCK) did not make a socket inode");
+        }
+        if over != [Some(EDQUOT); 2] || owner_and_mode(c"/nin2/late") != Err(ENOENT) {
+            return Err("over the quota, a node was made or refused with another errno");
+        }
+        // `shmem_setattr` -> `dquot_transfer`: a FIFO given away counts for its
+        // new owner.
+        if call_chown(c"/nin2/fifo".as_ptr() as u64, 0, 0) != Some(0) {
+            return Err("chown of a FIFO failed");
+        }
+        if as_user(|| mknod(c"/nin2/late", S_IFIFO | 0o600))? != Some(0) {
+            return Err("a FIFO that was given away still counts for its maker");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_new_nodes_are_their_creators);
+
+/// `posix_acl_create`: what is made in a directory with a default ACL has the
+/// access ACL that follows from it, and the mode that goes with it. A new
+/// directory keeps the default ACL and an inherited set-group-ID bit.
+fn smoke_abi_default_acl_reaches_new_inodes() -> TestResult {
+    const DEFAULT: &core::ffi::CStr = c"system.posix_acl_default";
+    const ACCESS: &core::ffi::CStr = c"system.posix_acl_access";
+    const O_CREAT: u64 = 0o100;
+    const S_IFIFO: u64 = 0o010000;
+    with_tmpfs("/nia", "size=1M,mode=2777", || {
+        // `struct posix_acl_xattr_header`, then tag, permissions and id of each
+        // entry: user::rwx user:77:rw- group::--- mask::rw- other::r--.
+        let mut acl = Vec::from(2u32.to_le_bytes());
+        for (tag, perms, id) in [
+            (0x01u16, 7u16, u32::MAX),
+            (0x02, 6, 77),
+            (0x04, 0, u32::MAX),
+            (0x10, 6, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perms.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let args = a4(
+            c"/nia".as_ptr() as u64,
+            DEFAULT.as_ptr() as u64,
+            acl.as_ptr() as u64,
+            acl.len() as u64,
+            0,
+        );
+        if call(Syscall::Setxattr.raw(), args) != Some(0) {
+            return Err("fixture: the default ACL could not be set");
+        }
+        let (file, unnamed, dir, fifo) = as_user(|| {
+            let args = a3(
+                AT_FDCWD,
+                c"/nia/file".as_ptr() as u64,
+                O_CREAT | O_RDWR,
+                0o666,
+            );
+            let file = call(Syscall::Openat.raw(), args);
+            let dir = call_mkdir(c"/nia/dir".as_ptr() as u64, 0o777);
+            let fifo = mknod(c"/nia/fifo", S_IFIFO | 0o666);
+            (file, tmpfile(c"/nia", 0o666), dir, fifo)
+        })?;
+        let (Some(file @ 0..), Some(unnamed @ 0..), Some(0)) = (file, unnamed, dir) else {
+            return Err("creating in a directory with a default ACL failed");
+        };
+        for fd in [file, unnamed] {
+            if fd_owner_and_mode(fd) != Some((USER, 0, 0o664)) {
+                return Err("a new file has not the mode that its ACL says");
+            }
+            let args = a3(fd as u64, ACCESS.as_ptr() as u64, 0, 0);
+            if call(Syscall::Fgetxattr.raw(), args) != Some(acl.len() as i64) {
+                return Err("a new file has no access ACL");
+            }
+        }
+        if owner_and_mode(c"/nia/dir") != Ok((USER, 0, 0o2764)) {
+            return Err("a new directory has not the mode that its ACL says");
+        }
+        if fifo != Some(0) || owner_and_mode(c"/nia/fifo") != Ok((USER, 0, 0o664)) {
+            return Err("a new FIFO has not the mode that its ACL says");
+        }
+        let args = a3(c"/nia/fifo".as_ptr() as u64, ACCESS.as_ptr() as u64, 0, 0);
+        if call(Syscall::Getxattr.raw(), args) != Some(acl.len() as i64) {
+            return Err("a new FIFO has no access ACL");
+        }
+        for name in [ACCESS, DEFAULT] {
+            let args = a3(c"/nia/dir".as_ptr() as u64, name.as_ptr() as u64, 0, 0);
+            if call(Syscall::Getxattr.raw(), args) != Some(acl.len() as i64) {
+                return Err("a new directory lacks an ACL of its parent");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_default_acl_reaches_new_inodes);

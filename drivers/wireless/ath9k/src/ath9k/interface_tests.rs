@@ -268,6 +268,26 @@ kernel_test_in!(
     "drivers/wireless/ath9k/device",
     smoke_ar9285_receive_batch_waits_for_a_radio_in_use
 );
+/// The PCI callbacks and the stack wait for a step of the worker on another
+/// CPU, and give up on a lock that stays taken.
+fn smoke_ath9k_brief_lock_waits_for_its_holder() -> TestResult {
+    let mut left = 3;
+    let taken = crate::ath9k::brief_lock(1000, || {
+        left -= 1;
+        (left == 0).then_some(7u8)
+    });
+    if (taken, left) != (Some(7), 0) {
+        return TestResult::Fail("a lock that became free was not taken once");
+    }
+    if crate::ath9k::brief_lock(1, || None::<u8>).is_some() {
+        return TestResult::Fail("a lock that stays taken was reported as taken over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ath9k_brief_lock_waits_for_its_holder
+);
 struct Wakes(AtomicU64);
 impl alloc::task::Wake for Wakes {
     fn wake(self: Arc<Self>) {

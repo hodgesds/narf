@@ -6,7 +6,13 @@
 
 use super::*;
 use alloc::{boxed::Box, sync::Arc};
-use core::{cell::RefCell, fmt, future::Future, pin::Pin, task::Poll};
+use core::{
+    cell::RefCell,
+    fmt,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "kernel-test")]
@@ -182,6 +188,106 @@ pub(super) fn handler(id: u16) -> Option<DeferredContextHandler> {
         .map(|(_, handler)| *handler)
 }
 
+/// Deferred work starts in the order of its requests, on whatever CPUs its
+/// tasks run. Linux runs a request in its sender, so what a socket sends first
+/// reaches the driver first; here the tasks could overtake each other.
+struct StartOrder {
+    /// The place that the next request takes.
+    next: u64,
+    /// The place whose work may start.
+    turn: u64,
+    /// Work that waits for its turn.
+    waiting: Vec<(u64, Waker)>,
+    /// Places given up before their turn came.
+    gone: Vec<u64>,
+}
+
+impl StartOrder {
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            turn: 0,
+            waiting: Vec::new(),
+            gone: Vec::new(),
+        }
+    }
+}
+
+static START_ORDER: IrqSafeSpinLock<StartOrder> = IrqSafeSpinLock::new(StartOrder::new());
+
+/// A request's place in a [`StartOrder`]. Dropping it lets the next one start.
+struct StartPlace {
+    order: &'static IrqSafeSpinLock<StartOrder>,
+    place: Option<u64>,
+}
+
+impl StartPlace {
+    fn take(order: &'static IrqSafeSpinLock<StartOrder>) -> Self {
+        let mut o = order.lock();
+        let place = o.next;
+        o.next += 1;
+        drop(o);
+        Self {
+            order,
+            place: Some(place),
+        }
+    }
+
+    fn poll_turn(&self, cx: &Context<'_>) -> Poll<()> {
+        let Some(place) = self.place else {
+            return Poll::Ready(());
+        };
+        let mut order = self.order.lock();
+        if order.turn == place {
+            return Poll::Ready(());
+        }
+        order.waiting.retain(|(p, _)| *p != place);
+        order.waiting.push((place, cx.waker().clone()));
+        Poll::Pending
+    }
+
+    /// The work has started, or never will.
+    fn started(&mut self) {
+        let Some(place) = self.place.take() else {
+            return;
+        };
+        let woken = {
+            let mut order = self.order.lock();
+            order.waiting.retain(|(p, _)| *p != place);
+            order.gone.push(place);
+            // Whoever has the turn passes it on, over the places given up.
+            let mut turn = order.turn;
+            while order.gone.contains(&turn) {
+                order.gone.retain(|p| *p != turn);
+                turn += 1;
+            }
+            order.turn = turn;
+            let next = order.waiting.iter().position(|(p, _)| *p == turn);
+            next.map(|i| order.waiting.swap_remove(i).1)
+        };
+        if let Some(waker) = woken {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for StartPlace {
+    fn drop(&mut self) {
+        self.started();
+    }
+}
+
+/// Run `work` once every earlier request's work has had its first poll.
+async fn start_in_order(mut place: StartPlace, mut work: Pin<Box<dyn Future<Output = ()> + Send>>) {
+    core::future::poll_fn(|cx| place.poll_turn(cx)).await;
+    core::future::poll_fn(|cx| {
+        let poll = work.as_mut().poll(cx);
+        place.started();
+        poll
+    })
+    .await;
+}
+
 /// Commit after the family's complete synchronous validation returned
 /// Ok(empty). No hardware work has been polled before this point.
 pub(super) fn spawn_ack(
@@ -192,8 +298,9 @@ pub(super) fn spawn_ack(
     cookie: Option<u64>,
     version: u8,
 ) {
-    match job.future {
-        CompletionFuture::Ack(future) => narf_scheduler::spawn(run_ack(
+    let place = StartPlace::take(&START_ORDER);
+    let work: Pin<Box<dyn Future<Output = ()> + Send>> = match job.future {
+        CompletionFuture::Ack(future) => Box::pin(run_ack(
             future,
             job.authority,
             sink,
@@ -201,7 +308,7 @@ pub(super) fn spawn_ack(
             options,
             cookie,
         )),
-        CompletionFuture::Replies(future) => narf_scheduler::spawn(run_replies(
+        CompletionFuture::Replies(future) => Box::pin(run_replies(
             future,
             job.authority,
             sink,
@@ -211,6 +318,7 @@ pub(super) fn spawn_ack(
             version,
         )),
     };
+    narf_scheduler::spawn(start_in_order(place, work));
 }
 
 async fn run_ack(

@@ -261,13 +261,13 @@ const INPUT_POLL_INTERVAL_MS: u64 = 16;
 /// One IRQ source and one consuming pump. Keep the source flag separate from
 /// the waiter queue so a delivery before registration remains observable.
 #[derive(Debug)]
-struct GpioWake {
+pub(crate) struct GpioWake {
     pending: AtomicBool,
     waiters: WaitQueue,
 }
 
 impl GpioWake {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
             waiters: WaitQueue::new(),
@@ -275,7 +275,7 @@ impl GpioWake {
     }
 
     /// IRQ-safe and drop-free: publish first, then notify an armed waiter.
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         self.pending.store(true, Ordering::Release);
         self.waiters.wake(1);
     }
@@ -284,11 +284,11 @@ impl GpioWake {
     /// Returns `true` when an IRQ arrived since the flag was last
     /// consumed. Used by the sticky-finger poll loop, which cannot
     /// park on `wait()` while a release deadline is pending.
-    fn take_pending(&self) -> bool {
+    pub(crate) fn take_pending(&self) -> bool {
         self.pending.swap(false, Ordering::Acquire)
     }
 
-    fn wait(&self) -> GpioWakeWait<'_> {
+    pub(crate) fn wait(&self) -> GpioWakeWait<'_> {
         GpioWakeWait { source: self }
     }
 }
@@ -296,7 +296,7 @@ impl GpioWake {
 /// Exactly one waiter exists per device: its input pump. The fixed queue ID
 /// belongs to that one consumer. Dropping an interrupted/cancelled wait removes
 /// its waker, while an unconsumed IRQ stays in the source flag.
-struct GpioWakeWait<'a> {
+pub(crate) struct GpioWakeWait<'a> {
     source: &'a GpioWake,
 }
 

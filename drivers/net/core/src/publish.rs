@@ -186,7 +186,21 @@ pub fn publish_netdev_with_context(
     send: SendCtxFn,
     initial: LinkSample,
 ) -> alloc::string::String {
-    let name = narf_net::iface::register_with_context("eth%d", mac, cookie, send);
+    publish_named_netdev("eth%d", mac, cookie, send, initial)
+}
+
+/// [`publish_netdev_with_context`] under `name`: one that the probe reserved
+/// (`narf_net::iface::reserve_ethernet_name`), so that a device whose
+/// bring-up goes on after its probe is numbered in probe order, as Linux's
+/// `register_netdev` at the end of each probe does.
+pub fn publish_named_netdev(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    initial: LinkSample,
+) -> alloc::string::String {
+    let name = narf_net::iface::register_with_context(name, mac, cookie, send);
     publish_link(&name, initial);
     name
 }

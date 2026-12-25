@@ -46,6 +46,7 @@ pub(crate) fn install() {
                 path: concat!("net/netfilter/nf_conntrack_", $name),
                 read: |ns| show(ns, |own| &own.$field),
                 write: |ns, text| store(ns, text, $most, |own| &own.$field),
+                append: None,
             }
             .register();)*
         };

@@ -399,6 +399,40 @@ kernel_test_in!(
     smoke_page_cache_rejects_misaligned_and_overlapping_folios
 );
 
+/// The CLOCK ring does not grow with pages that come and go, and a page that is
+/// there keeps its place in it.
+fn smoke_page_cache_ring_forgets_removed_pages() -> TestResult {
+    let cache = PageCache::with_capacity(0);
+    for page_off in 0..100 {
+        cache.__insert_folio_for_test(key(page_off), clean_folio(1));
+    }
+    for round in 0..2000 {
+        cache.__insert_folio_for_test(key(200), clean_folio(2));
+        let dropped = match round % 3 {
+            0 => cache.remove_range(0, 0, 200, 201),
+            1 => cache.invalidate_range(0, 0, 200, 201),
+            _ => cache.drop_clean_range(0, 0, 200, 201),
+        };
+        if dropped != 1 {
+            return TestResult::Fail("the page was not removed");
+        }
+    }
+    let entries = cache.__clock_len_for_test();
+    if entries > 500 {
+        return TestResult::Fail("the CLOCK ring grew with removed pages");
+    }
+    // One call looks at a part of the ring.
+    let shed: usize = (0..10).map(|_| cache.shrink(100)).sum();
+    if shed != 100 || !cache.is_empty() {
+        return TestResult::Fail("a page is no longer in the CLOCK ring");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_ring_forgets_removed_pages
+);
+
 /// `invalidate_range` drops exactly the folios of one `(fs_id, inode)` that
 /// overlap the page range — a multi-page folio straddling an end goes whole —
 /// and leaves neighbours and other inodes cached.

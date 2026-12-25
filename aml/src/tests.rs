@@ -112,6 +112,7 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::TypeMismatch => "type mismatch",
                 crate::AmlError::TableLoad => "table load refused",
                 crate::AmlError::Timeout => "timed out",
+                crate::AmlError::MutexOrder => "mutex order",
             })
         }
     };

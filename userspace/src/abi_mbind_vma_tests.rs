@@ -179,8 +179,28 @@ fn smoke_abi_mbind_policy_goes_with_the_vma() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_policy_goes_with_the_vma);
 
-/// A stack that grows keeps the policy of its lowest VMA for the new pages
-/// (`expand_downwards`), and the mapping above is none of its business.
+/// Neighbours with one policy are one range, whatever the order they were bound
+/// in.
+fn smoke_abi_mbind_joins_equal_neighbours() -> TestResult {
+    with_space(|| {
+        let base = anon(0, 8, false)?;
+        for page in [0, 2, 1, 5, 4, 3, 7, 6] {
+            if mbind(base + page * PAGE, 1, MPOL_BIND, NODE0) != Some(0) {
+                return Err("mbind of a mapped page failed");
+            }
+        }
+        let scope = crate::handlers::__test_mbind_scope();
+        if crate::handlers::__test_mbind_range_count(scope) != 1 {
+            return Err("neighbours with one policy were not joined");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 8 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_joins_equal_neighbours);
+
+/// A stack that grows keeps the policy and the seal of its lowest VMA for the new
+/// pages (`expand_downwards`), and the mapping above is none of its business.
 fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
     use narf_memory::{Region, RegionPerms, VirtAddr};
     with_space(|| {
@@ -202,6 +222,9 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
         if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(guard) {
             return Err("mbind of the stack failed");
         }
+        if call(Syscall::Mseal.raw(), a2(stack, PAGE, 0)) != Some(0) {
+            return Err("mseal of the stack failed");
+        }
         // SAFETY: the test's address space has a live root of its own, and the
         // allocator and the direct map are up.
         if unsafe { space.try_grow_stack(VirtAddr::new(guard - PAGE)) }.is_err() {
@@ -212,6 +235,9 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
         }
         if bound(guard - 2 * PAGE) || bound(stack + PAGE) {
             return Err("the stack's policy reaches past the stack");
+        }
+        if call(Syscall::Munmap.raw(), a1(guard, PAGE)) != Some(EPERM) {
+            return Err("the grown part of a sealed stack was not sealed");
         }
         Ok(())
     })

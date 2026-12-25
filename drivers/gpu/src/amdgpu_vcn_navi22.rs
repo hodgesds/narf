@@ -2839,6 +2839,7 @@ pub fn route_interrupts(
     ih: &crate::amdgpu_ih_navi22::Handle,
     status: Status,
 ) -> Result<(), crate::amdgpu_ih_navi22::Error> {
+    use crate::amdgpu_ih_navi22::Delivery;
     let mut subscriptions = ih.subscriptions();
     let mut added = false;
     for from in interrupt_sources(status) {
@@ -2850,23 +2851,35 @@ pub fn route_interrupts(
             Err(error) => return Err(error),
         }
     }
-    if added {
-        narf_scheduler::spawn(async move {
-            loop {
-                match subscriptions.wait().await {
-                    Ok(iv) => {
-                        if let Some(engine) = fence_engine(&iv) {
-                            crate::amdgpu_navi22_cs::fence_interrupt(engine);
-                            fence::notify(engine);
-                        }
-                    }
-                    Err(_) => {
-                        fence::notify_all();
-                        return;
+    if !added {
+        return Ok(());
+    }
+    let router = async move {
+        loop {
+            match subscriptions.wait().await {
+                Ok(iv) => {
+                    if let Some(engine) = fence_engine(&iv) {
+                        crate::amdgpu_navi22_cs::fence_interrupt(engine);
+                        fence::notify(engine);
                     }
                 }
+                Err(_) => {
+                    fence::notify_all();
+                    return;
+                }
             }
-        });
+        }
+    };
+    // amdgpu_fence_process runs from the IH vector's hard IRQ here too
+    // (vcn_v3_0_process_interrupt, jpeg_v2_0_process_interrupt): the router
+    // follows that vector, as the kernel-queue router does.
+    match ih.delivery() {
+        Delivery::Msi { vector } | Delivery::MsiX { vector } => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, router);
+        }
+        Delivery::Pending | Delivery::Polling => {
+            narf_scheduler::spawn(router);
+        }
     }
     Ok(())
 }

@@ -51,6 +51,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device::USBDevice;
@@ -491,6 +493,84 @@ pub fn dispatch_unbind(controller: u8, slot_id: u8) -> UnbindReport {
     report
 }
 
+// ── Binds in a task of their own ────────────────────────────────────
+
+/// `(controller, slot)` of every device whose bind is running in a task
+/// ([`spawn_probe`]).
+static PROBING: IrqSafeSpinLock<Vec<(u8, u8)>> = IrqSafeSpinLock::new(Vec::new());
+/// Woken when one of [`PROBING`] ends.
+static PROBE_DONE: WaitQueue = WaitQueue::new();
+static NEXT_PROBE_WAITER: AtomicU64 = AtomicU64::new(1);
+
+/// One running bind; dropping it is its end.
+struct Probing(u8, u8);
+
+impl Probing {
+    fn begin(controller: u8, slot_id: u8) -> Self {
+        PROBING.lock().push((controller, slot_id));
+        Self(controller, slot_id)
+    }
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        {
+            let mut probing = PROBING.lock();
+            if let Some(i) = probing.iter().position(|&key| key == (self.0, self.1)) {
+                probing.swap_remove(i);
+            }
+        }
+        PROBE_DONE.wake(1);
+    }
+}
+
+/// Run `bind`, the asynchronous rest of a driver's probe of the device
+/// `(controller, slot)`, in a task. The device's detach waits for it
+/// ([`wait_for_probes`]), as `usb_disconnect` waits in `usb_lock_device`
+/// for a probe on another CPU: without that, a bind that publishes its
+/// interface just after the detach looked for one leaves it behind for
+/// good.
+#[track_caller]
+pub(crate) fn spawn_probe<F>((controller, slot_id): (u8, u8), bind: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let probing = Probing::begin(controller, slot_id);
+    // On the heap: the task below would hold a large bind twice, and pass it
+    // through several stack frames.
+    let bind = Box::pin(bind);
+    narf_scheduler::spawn_stackful(async move {
+        let _probing = probing;
+        bind.await;
+    });
+}
+
+/// Whether a bind runs for `slot_id` of `controller`, or for any of its
+/// slots.
+pub(crate) fn probing(controller: u8, slot_id: Option<u8>) -> bool {
+    PROBING
+        .lock()
+        .iter()
+        .any(|&(c, s)| c == controller && slot_id.is_none_or(|slot| slot == s))
+}
+
+/// Wait until no bind runs for `slot_id` of `controller`, or for any of its
+/// slots. The transfers of a bind have deadlines, so this ends.
+pub(crate) async fn wait_for_probes(controller: u8, slot_id: Option<u8>) {
+    let probing = || probing(controller, slot_id);
+    if !probing() {
+        return;
+    }
+    let id = NEXT_PROBE_WAITER.fetch_add(1, Ordering::Relaxed);
+    core::future::poll_fn(|cx| {
+        // Registered before the look, so the end of a bind is not missed.
+        PROBE_DONE
+            .arm(id, 1, cx.waker(), || u32::from(!probing()))
+            .map(|_| ())
+    })
+    .await;
+}
+
 /// Return whether one match entry accepts this device. A non-zero
 /// VID/PID pair is exact; `(0, 0)` is the explicit class-only
 /// wildcard. Class/subclass/protocol guards are evaluated against
@@ -704,4 +784,75 @@ pub fn reset_for_test() {
     REGISTRY.lock().clear();
     SUSPEND_HOOKS.lock().clear();
     MODULE_DRIVERS.lock().clear();
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use core::task::{Context, Waker};
+
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    /// The detach of a device waits for the bind that still runs for it,
+    /// and for no other device's (Linux `device_lock` around probe and
+    /// disconnect).
+    fn smoke_usb_detach_waits_for_running_bind() -> TestResult {
+        // No controller has this index.
+        const CONTROLLER: u8 = 0xF0;
+        let mut cx = Context::from_waker(Waker::noop());
+        let bind = Probing::begin(CONTROLLER, 3);
+        let mut mine = Box::pin(wait_for_probes(CONTROLLER, Some(3)));
+        let mut all = Box::pin(wait_for_probes(CONTROLLER, None));
+        let mut other = Box::pin(wait_for_probes(CONTROLLER, Some(4)));
+        if other.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("detach waited for another device's bind");
+        }
+        if mine.as_mut().poll(&mut cx).is_ready() || all.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("detach did not wait for the running bind");
+        }
+        drop(bind);
+        if mine.as_mut().poll(&mut cx).is_pending() || all.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("detach still waits after the bind ended");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/class_registry",
+        smoke_usb_detach_waits_for_running_bind
+    );
+
+    /// While the detach waits for a bind, the controller's other devices
+    /// are still pumped: a keyboard does not go dead until the bind of an
+    /// unplugged adapter times out.
+    fn smoke_usb_detach_wait_pumps_the_other_devices() -> TestResult {
+        const CONTROLLER: u8 = 0xF1;
+        let mut cx = Context::from_waker(Waker::noop());
+        let bind = Probing::begin(CONTROLLER, 3);
+        if !probing(CONTROLLER, Some(3)) || probing(CONTROLLER, Some(4)) {
+            return TestResult::Fail("the running bind is not the one of its slot");
+        }
+        let pumps = core::cell::Cell::new(0u32);
+        let mut wait = Box::pin(crate::enumeration_wait::run(
+            wait_for_probes(CONTROLLER, Some(3)),
+            || pumps.set(pumps.get() + 1),
+        ));
+        for _ in 0..3 {
+            if wait.as_mut().poll(&mut cx).is_ready() {
+                return TestResult::Fail("detach did not wait for the running bind");
+            }
+        }
+        if pumps.get() != 3 {
+            return TestResult::Fail("the wait for a bind did not pump the other devices");
+        }
+        drop(bind);
+        if wait.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("detach still waits after the bind ended");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/class_registry",
+        smoke_usb_detach_wait_pumps_the_other_devices
+    );
 }

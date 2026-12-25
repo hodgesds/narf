@@ -1458,23 +1458,22 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     Ok(())
 }
 
+/// How long the pump sleeps between two passes.
+const PUMP_INTERVAL_MS: u64 = 5;
+
 /// Report pump: polls the hub at the sensors' cadence and feeds
 /// the shared sensor ring. INTx from the MP2 is not routed yet
 /// (see the module header); the firmware posts reports at the
 /// programmed period, so a 5 ms poll cadence loses nothing.
 async fn pump_task() {
-    let mut last_poll_ns: u64 = 0;
     loop {
         let now = narf_time::monotonic_ns();
-        if now.saturating_sub(last_poll_ns) >= 5_000_000 {
-            last_poll_ns = now;
-            let mut guard = HUB.lock();
-            if let Some(hub) = guard.as_mut() {
-                hub.poll_all(now);
-            }
-            drop(guard);
+        if let Some(hub) = HUB.lock().as_mut() {
+            hub.poll_all(now);
         }
-        narf_scheduler::yield_now().await;
+        // Sleep, as Linux `amd_sfh_work_buffer` does by queueing itself again
+        // with a delay: a pump that only yields keeps its CPU busy.
+        narf_time::sleep_ms(PUMP_INTERVAL_MS).await;
     }
 }
 

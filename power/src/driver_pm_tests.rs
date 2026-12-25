@@ -122,6 +122,31 @@ fn driver_pm_runtime_system_and_retirement() -> TestResult {
         hw.fail.store(false, Ordering::Relaxed);
         kt_assert_eq!(pm.prepare(SleepState::S4).await, Ok(()));
         kt_assert_eq!(pm.resume_from_suspend().await, Ok(()));
+        // The idle poll runs on another CPU: prepare waits for the look that
+        // is under way, and a look that starts later leaves the device alone.
+        pm.polling.store(true, Ordering::SeqCst);
+        let count = hw.events.lock().len();
+        {
+            let mut prepare = Box::pin(pm.prepare(SleepState::S3));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            let mut result = core::future::Future::poll(prepare.as_mut(), &mut cx);
+            kt_assert_eq!(result.is_pending(), true);
+            kt_assert_eq!(hw.events.lock().len(), count);
+            pm.polling.store(false, Ordering::SeqCst);
+            let deadline = narf_time::Deadline::after_ms(1_000);
+            while result.is_pending() && !deadline.expired() {
+                core::hint::spin_loop();
+                result = core::future::Future::poll(prepare.as_mut(), &mut cx);
+            }
+            kt_assert_eq!(result, core::task::Poll::Ready(Ok(())));
+        }
+        let count = hw.events.lock().len();
+        pm.poll_idle();
+        kt_assert_eq!(hw.events.lock().len(), count);
+        kt_assert_eq!(pm.resume_from_suspend().await, Ok(()));
+        hw.idle.store(false, Ordering::Relaxed);
+        pm.poll_idle();
+        kt_assert_eq!(hw.events.lock().last().copied(), Some(0));
         kt_assert_eq!(pm.set_wol(0x20).await, Ok(()));
         kt_assert_eq!(hw.wol.load(Ordering::Relaxed), 0x20);
         // Retirement stops both PM entry paths without invoking module code.

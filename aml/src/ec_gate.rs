@@ -37,9 +37,7 @@
 //! sequence to interleave. Nothing that can use the EC again runs under it:
 //! `_Qxx` methods and query handlers run after the query transaction.
 
-use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::Context;
 
 use narf_lib::readiness::WaitQueue;
 use narf_scheduler::sleep_pumps::{block_nested, NestedBlock};
@@ -183,37 +181,11 @@ fn acquire_within(timeout_ms: u64) -> Result<Held, EcTxnTimeout> {
 }
 
 /// Put the calling task to sleep until the mutex is released or `deadline`
-/// passes. False if the caller cannot sleep: interrupts masked (a lock may be
-/// held), an interrupt handler, preemption disabled, or no stack of its own.
+/// passes. False if the caller cannot sleep ([`crate::sync::sleep_on`]).
 fn sleep_until_released(deadline: narf_time::Deadline) -> bool {
-    if !crate::sync::may_leave_cpu() {
-        return false;
-    }
-    let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
-        return false;
-    };
-    let id = narf_scheduler::current_task_id().raw();
-    let released = core::future::poll_fn(|cx: &mut Context<'_>| {
-        WAITERS
-            .arm(id, RELEASED, cx.waker(), || {
-                if HELD.load(Ordering::Acquire) {
-                    0
-                } else {
-                    RELEASED
-                }
-            })
-            .map(|_| ())
-    });
-    let mut wait = core::pin::pin!(narf_time::timeout(deadline, released));
-    let mut cx = Context::from_waker(&waker);
-    while wait.as_mut().poll(&mut cx).is_pending() {
-        // SAFETY: `current_stackful_waker` returned this task's waker, so it
-        // runs on its own stack under its executor; the wait queue and the
-        // timer both hold that waker and make it runnable again.
-        unsafe { narf_scheduler::stackful::yield_current_stackful() };
-    }
-    WAITERS.disarm(id);
-    true
+    crate::sync::sleep_on(&WAITERS, RELEASED, deadline, || {
+        !HELD.load(Ordering::Acquire)
+    })
 }
 
 /// For a caller that cannot sleep. The holder runs on another CPU: it does not

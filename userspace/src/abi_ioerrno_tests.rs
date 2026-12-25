@@ -1320,44 +1320,57 @@ fn smoke_abi_ioerrno_preadv2_sync_flags_accepted() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_ioerrno_preadv2_sync_flags_accepted);
 
-fn smoke_abi_ioerrno_pwritev2_append_is_rejected() -> TestResult {
+/// `pwritev2(2)` of "ZZ" at `pos`, -1 for the file's own position.
+fn pwritev2_zz(fd: u32, pos: u64, flags: u64) -> Option<i64> {
+    let iov = iovec(c"ZZ".as_ptr() as u64, 2);
+    let args = SyscallArgs {
+        arg0: fd as u64,
+        arg1: iov.as_ptr() as u64,
+        arg2: 1,
+        arg3: pos,
+        arg4: 0,
+        arg5: flags,
+    };
+    call(Syscall::Pwritev2.raw(), args)
+}
+
+/// Whether the file now holds `want` and nothing after it, and the position of
+/// `fd` is `pos`.
+fn holds_at(fd: u32, want: &[u8], pos: i64) -> bool {
+    const SEEK_CUR: u64 = 1;
+    let mut buf = [0u8; 16];
+    let args = a3(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+    call(Syscall::Pread64.raw(), args) == Some(want.len() as i64)
+        && buf.starts_with(want)
+        && call(Syscall::Lseek.raw(), a2(fd as u64, 0, SEEK_CUR)) == Some(pos)
+}
+
+const RWF_APPEND: u64 = 0x10;
+const RWF_NOAPPEND: u64 = 0x20;
+
+/// `generic_write_checks_count`: "if (iocb->ki_flags & IOCB_APPEND)
+/// iocb->ki_pos = i_size_read(inode);", so RWF_APPEND overrides the position,
+/// the call's own and the file's.
+fn smoke_abi_ioerrno_pwritev2_append_goes_to_the_end() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"abcdef")], || {
         let fd = open_rw(b"/abi/f\0")?;
-        let payload = *b"ZZ";
-        let iov = iovec(payload.as_ptr() as u64, 2);
-        // `generic_write_checks_count` does
-        // `if (iocb->ki_flags & IOCB_APPEND) iocb->ki_pos = i_size_read(inode);`
-        // — RWF_APPEND OVERRIDES the explicit offset and writes at EOF.
-        // Accepting the flag and honouring `pos` would put these two bytes at
-        // offset 0 instead of offset 6, which no error would ever reveal.
-        let r = call_raw(
-            Syscall::Pwritev2.raw(),
-            SyscallArgs {
-                arg0: fd as u64,
-                arg1: iov.as_ptr() as u64,
-                arg2: 1,
-                arg3: 0,
-                arg4: 0,
-                arg5: 0x10, // RWF_APPEND
-            },
-        );
-        expect(
-            (r.status == SyscallReturn::OK).then_some(r.value as i64),
-            EOPNOTSUPP,
-            "pwritev2 RWF_APPEND must be -EOPNOTSUPP, never silently ignored",
-        )?;
-        // And nothing may have been written at the offset it was told to use.
-        let mut buf = [0u8; 6];
-        match call(
-            Syscall::Pread64.raw(),
-            a3(fd as u64, buf.as_mut_ptr() as u64, 6, 0),
-        ) {
-            Some(6) if &buf == b"abcdef" => Ok(()),
-            _ => Err("a rejected RWF_APPEND write must not have moved any bytes"),
+        if pwritev2_zz(fd, 0, RWF_APPEND) != Some(2) || !holds_at(fd, b"abcdefZZ", 0) {
+            return Err("pwritev2 with RWF_APPEND did not append");
         }
+        if pwritev2_zz(fd, u64::MAX, RWF_APPEND) != Some(2) || !holds_at(fd, b"abcdefZZZZ", 10) {
+            return Err("pwritev2 with RWF_APPEND at the file's position did not append");
+        }
+        // It was for those writes alone.
+        if pwritev2_zz(fd, 0, 0) != Some(2) || !holds_at(fd, b"ZZcdefZZZZ", 10) {
+            return Err("pwritev2 without RWF_APPEND did not go to its position");
+        }
+        Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_ioerrno_pwritev2_append_is_rejected);
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ioerrno_pwritev2_append_goes_to_the_end
+);
 
 fn smoke_abi_ioerrno_pwritev2_nosignal_is_rejected() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"")], || {
@@ -1390,35 +1403,46 @@ kernel_test_in!(
     smoke_abi_ioerrno_pwritev2_nosignal_is_rejected
 );
 
-fn smoke_abi_ioerrno_pwritev2_noappend_is_rejected() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"")], || {
-        let fd = open_rw(b"/abi/f\0")?;
-        let payload = *b"Z";
-        let iov = iovec(payload.as_ptr() as u64, 1);
-        // RWF_NOAPPEND negates the description's O_APPEND for one I/O. The
-        // `pos == -1` form delegates to writev, which honours O_APPEND and
-        // cannot be told not to, so the flag cannot be expressed here.
-        let r = call_raw(
-            Syscall::Pwritev2.raw(),
-            SyscallArgs {
-                arg0: fd as u64,
-                arg1: iov.as_ptr() as u64,
-                arg2: 1,
-                arg3: 0,
-                arg4: 0,
-                arg5: 0x20, // RWF_NOAPPEND
-            },
-        );
+/// RWF_NOAPPEND takes O_APPEND from one write, but not on an append-only file
+/// (`kiocb_set_rw_flags`: EPERM).
+fn smoke_abi_ioerrno_pwritev2_noappend_goes_to_its_position() -> TestResult {
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+    const FS_APPEND_FL: u32 = 0x20;
+    fn set_flags(fd: u32, flags: u32) -> Option<i64> {
+        let args = a2(fd as u64, FS_IOC_SETFLAGS, &raw const flags as u64);
+        call(Syscall::Ioctl.raw(), args)
+    }
+    with_memfs("/abi", "abi", &[("f", b"abcdef")], || {
+        let flags = crate::fd::O_RDWR | crate::fd::O_APPEND;
+        let fd = open_fd_flags(b"/abi/f\0", flags as u64)?;
+        if pwritev2_zz(fd, 2, RWF_NOAPPEND) != Some(2) || !holds_at(fd, b"abZZef", 0) {
+            return Err("pwritev2 with RWF_NOAPPEND did not go to its position");
+        }
+        if pwritev2_zz(fd, u64::MAX, RWF_NOAPPEND) != Some(2) || !holds_at(fd, b"ZZZZef", 2) {
+            return Err("pwritev2 with RWF_NOAPPEND did not go to the file's position");
+        }
+        if set_flags(fd, FS_APPEND_FL) != Some(0) {
+            return Err("FS_IOC_SETFLAGS failed");
+        }
+        let refused = pwritev2_zz(fd, 0, RWF_NOAPPEND);
+        let appended = pwritev2_zz(fd, 0, 0);
+        if set_flags(fd, 0) != Some(0) {
+            return Err("FS_IOC_SETFLAGS failed");
+        }
         expect(
-            (r.status == SyscallReturn::OK).then_some(r.value as i64),
-            EOPNOTSUPP,
-            "pwritev2 RWF_NOAPPEND must be -EOPNOTSUPP, never silently ignored",
-        )
+            refused,
+            EPERM,
+            "pwritev2 with RWF_NOAPPEND to an append-only file must be -EPERM",
+        )?;
+        if appended != Some(2) || !holds_at(fd, b"ZZZZefZZ", 2) {
+            return Err("an append-only file did not grow by what was written");
+        }
+        Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_ioerrno_pwritev2_noappend_is_rejected
+    smoke_abi_ioerrno_pwritev2_noappend_goes_to_its_position
 );
 
 // ── fadvise64 / readahead / sync_file_range ────────────────────────

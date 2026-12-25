@@ -5277,12 +5277,12 @@ fn spawn_tx_pump(device: Arc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // shares the `rx_head` lock with the synchronous `igb_rx_pump_step`
     // busy-wait drain, so the two never double-consume a descriptor.
     // NAPI polls on the CPU the vector is delivered to; a polled-only
-    // device stays on the probe CPU.
+    // device gets a CPU of its own.
     let cpu = device
         .irq_vector
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .unwrap_or_else(narf_lib::percpu::current_cpu);
-    let (spec, deferral) = rx_task_specs(cpu as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |c| c as u32);
+    let (spec, deferral) = rx_task_specs(cpu);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
     if let Some(deferral) = deferral {

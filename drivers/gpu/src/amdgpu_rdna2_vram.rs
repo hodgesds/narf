@@ -73,11 +73,20 @@ impl State {
         self.draining = false;
         false
     }
-    fn complete(&mut self) {
-        let request = self.queued.pop_front().expect("one drain owns the front");
-        drop(request.held);
-        drop(request.upload);
-        request.done.0.store(true, Ordering::Release);
+    /// Take the request that ran off the queue, for [`Request::complete`]
+    /// once the queue lock is released.
+    fn finished(&mut self) -> Request {
+        self.queued.pop_front().expect("one drain owns the front")
+    }
+}
+impl Request {
+    /// Retire the request's leases, then publish its completion. Not under
+    /// the queue lock: a last lease frees its backing under the allocators'
+    /// locks, and enqueuers on other CPUs take the queue lock.
+    fn complete(self) {
+        drop(self.held);
+        drop(self.upload);
+        self.done.0.store(true, Ordering::Release);
     }
 }
 #[derive(Debug)]
@@ -223,10 +232,11 @@ impl Engine {
                 offset += MAX_PACKET_BYTES;
             }
             drop(upload);
-            let mut state = self.state.lock();
             if success {
-                state.complete();
-            } else if !state.failed(pulse) {
+                // This task is the only drain: the front is still `op`'s.
+                let finished = self.state.lock().finished();
+                finished.complete();
+            } else if !self.state.lock().failed(pulse) {
                 return;
             }
             // Otherwise a recovery/enqueue raced the failure; retry the
@@ -625,7 +635,7 @@ mod tests {
             return TestResult::Fail("failed or abandoned copy released live backing");
         }
         state.kick();
-        state.complete();
+        state.finished().complete();
         if !retired.load(Ordering::Acquire) || !done.is_signalled() {
             return TestResult::Fail("completion published before backing lease retirement");
         }
@@ -685,14 +695,14 @@ mod tests {
         {
             return TestResult::Fail("large clear lost its final chunk");
         }
-        state.complete();
+        state.finished().complete();
         if !first.is_signalled()
             || recycled.is_signalled()
             || state.queued.front().unwrap().op != op
         {
             return TestResult::Fail("recycled-range clear overtook its predecessor");
         }
-        state.complete();
+        state.finished().complete();
         if !recycled.is_signalled() || !state.queued.is_empty() {
             return TestResult::Fail("last ordered clear did not retire");
         }

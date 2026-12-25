@@ -113,6 +113,17 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFBIG));
         return;
     }
+    // `f_op->fallocate` refuses a mode it does not have first.
+    if mode as u32 & !endpoint.ops.fallocate_modes() != 0 {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    // `file_modified`, which the `->fallocate` of ext4, Btrfs and FUSE goes on
+    // with.
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
     let target_end = offset.saturating_add(len);
     // Excluded from writeback, with the file cache brought into line with
     // whatever the mode did to the file's contents and size afterwards: see

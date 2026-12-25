@@ -671,8 +671,12 @@ pub fn spawn_discovery_task(
     narf_scheduler::spawn(async move {
         let cap = narf_usbpd::bootstrap_usbpd_authority();
         loop {
-            match p.step(&cap) {
-                Ok(CableStep::Done(id)) => {
+            let step = {
+                // Held until what the plug said is registered, so that a
+                // detach the port task sees meanwhile takes it off again.
+                let _work = p.port.lock_work().await;
+                let step = p.step(&cap);
+                if let Ok(CableStep::Done(id)) = &step {
                     if !typec.has_cable() && p.port.contract_live() {
                         let _ = writeln!(
                             narf_console::Writer,
@@ -681,8 +685,13 @@ pub fn spawn_discovery_task(
                             id.near.kind,
                             id.far.is_some()
                         );
-                        crate::typec_devices::tcpm_register_cable(&typec, &id);
+                        crate::typec_devices::tcpm_register_cable(&typec, id);
                     }
+                }
+                step
+            };
+            match step {
+                Ok(CableStep::Done(_)) => {
                     SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
                 }
                 Ok(CableStep::NotPresent) => {

@@ -105,9 +105,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     // REMOVE and COLLAPSE, and unknown values, have observable
     // semantics beyond a hint. Fail explicitly until those state
     // machines exist. LINUX-GAP: Linux accepts the named ones; only
-    // a genuinely unknown `advice` is EINVAL there. The fork-flag
-    // family (DONTFORK/DOFORK, WIPEONFORK/KEEPONFORK) is wired to
-    // the fork range sets in `mapped_file` (#3812).
+    // a genuinely unknown `advice` is EINVAL there.
     if !accepted {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -164,8 +162,11 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         })
         .flatten();
     let len = refused.map_or(len, |at| at - base.as_u64());
-    if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_GUARD_INSTALL)
-        && len != 0
+    // The advice that empties a mapping for a fork child is a discard as well.
+    if matches!(
+        advice,
+        MADV_DONTNEED | MADV_FREE | MADV_DONTFORK | MADV_WIPEONFORK | MADV_GUARD_INSTALL
+    ) && len != 0
         && handler_sys_mseal::range_is_sealed(as_ref.identity(), base.as_u64(), len)
     {
         let writable = as_ref
@@ -297,8 +298,11 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 Ok(()) if as_ref.range_fully_mapped(base, len) => {
                     ctx.set_return(SyscallReturn::ok(0))
                 }
-                Ok(()) | Err(narf_memory::ksm::KsmError::NoMemory) => {
-                    ctx.set_return(errno_ret(ENOMEM))
+                Ok(()) => ctx.set_return(errno_ret(ENOMEM)),
+                // `madvise_vma_behavior`: `if (error == -ENOMEM) error =
+                // -EAGAIN;`.
+                Err(narf_memory::ksm::KsmError::NoMemory) => {
+                    ctx.set_return(errno_ret(EAGAIN))
                 }
                 Err(_) => ctx.set_return(errno_ret(EINVAL)),
             }
@@ -334,47 +338,35 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(ENOMEM));
             }
         }
-        // MADV_DONTDUMP / MADV_DODUMP (`madvise_vma_behavior`):
-        // set/clear VM_DONTDUMP over the range; the coredump path
-        // already excludes those ranges (`dont_dump_ranges`). A
-        // hole is ENOMEM after the mapped parts, as for hints.
-        MADV_DONTDUMP | MADV_DODUMP => {
-            crate::mapped_file::madvise_dontdump(
-                as_ref.identity(),
-                base.as_u64(),
-                base.as_u64() + len,
-                advice == MADV_DONTDUMP,
-            );
-            if as_ref.range_fully_mapped(base, len) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ENOMEM));
-            }
-        }
-        // MADV_DONTFORK/DOFORK and MADV_WIPEONFORK/KEEPONFORK
-        // (`madvise_vma_behavior`): set/clear VM_DONTFORK /
-        // VM_WIPEONFORK over the range. Linux refuses WIPEONFORK on
-        // a shared VMA with EINVAL; NARF's range sets do not track
-        // sharing per range, so that refusal is the disclosed
-        // remainder. A hole is ENOMEM after the mapped parts, as
-        // for DONTDUMP.
-        MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK => {
-            let flag = if matches!(advice, MADV_DONTFORK | MADV_DOFORK) {
-                crate::mapped_file::MadviseFlag::DontFork
-            } else {
-                crate::mapped_file::MadviseFlag::WipeOnFork
+        // `madvise_vma_behavior`: set or clear `VM_DONTDUMP`, `VM_DONTCOPY` or
+        // `VM_WIPEONFORK` on every mapping of the range, cutting the first and
+        // last. The first mapping the advice is not for (`MADV_WIPEONFORK` on
+        // a shared or file mapping, `MADV_DODUMP` and `MADV_DOFORK` on a
+        // device's) ends it with EINVAL, the ones before it changed. "madvise()
+        // returns EAGAIN if kernel resources, such as slab, are temporarily
+        // unavailable", which a full `vm.max_map_count` counts as. A hole is
+        // ENOMEM after the mapped parts.
+        MADV_DONTDUMP | MADV_DODUMP | MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK
+        | MADV_KEEPONFORK => {
+            use narf_memory::VmaAdvice;
+            let kept = match advice {
+                MADV_DONTDUMP => VmaAdvice::DontDump,
+                MADV_DODUMP => VmaAdvice::DoDump,
+                MADV_DONTFORK => VmaAdvice::DontFork,
+                MADV_DOFORK => VmaAdvice::DoFork,
+                MADV_WIPEONFORK => VmaAdvice::WipeOnFork,
+                _ => VmaAdvice::KeepOnFork,
             };
-            crate::mapped_file::madvise_fork_flag(
-                flag,
-                as_ref.identity(),
-                base.as_u64(),
-                base.as_u64() + len,
-                matches!(advice, MADV_DONTFORK | MADV_WIPEONFORK),
-            );
-            if as_ref.range_fully_mapped(base, len) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ENOMEM));
+            let start = base.as_u64();
+            match crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept) {
+                Ok(()) if as_ref.range_fully_mapped(base, len) => {
+                    ctx.set_return(SyscallReturn::ok(0))
+                }
+                Ok(()) => ctx.set_return(errno_ret(ENOMEM)),
+                Err(narf_memory::AddressSpaceError::AlignmentMismatch) => {
+                    ctx.set_return(errno_ret(EINVAL))
+                }
+                Err(_) => ctx.set_return(errno_ret(EAGAIN)),
             }
         }
         // The remaining values are performance hints only. NARF has no

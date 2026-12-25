@@ -2832,7 +2832,8 @@ pub fn probe(
 ) -> Result<(), crate::class_registry::UsbProbeError> {
     // The probe is synchronous, but we need to do async xHCI requests to fetch
     // the config descriptor and bind. So we spawn a task to do that.
-    narf_scheduler::spawn_stackful(async move {
+    let key = (device.controller_id(), device.slot_id());
+    crate::class_registry::spawn_probe(key, async move {
         let mut buf = vec![0u8; 9];
         if device.get_config_descriptor(0, &mut buf).await.is_err() {
             return;

@@ -187,6 +187,10 @@ impl PciIo {
     pub(super) fn interrupt(&self) -> Option<alloc::sync::Arc<super::irq::Signal>> {
         self.msi.lock().as_ref().map(|m| m.signal.clone())
     }
+    /// The MSI vector, while one is armed.
+    pub(super) fn vector(&self) -> Option<u8> {
+        self.msi.lock().as_ref().map(|m| m.vector)
+    }
     /// Enable delivery, or disable it and release the vector. A failed
     /// cfg-space disable keeps the vector quarantined rather than freed.
     pub(super) fn deliver(&self, enabled: bool) -> bool {

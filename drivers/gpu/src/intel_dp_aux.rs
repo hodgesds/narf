@@ -106,7 +106,7 @@ use crate::intel_gpu_aux::{
     AuxExclusion, IntelAux, MmioWindow, XELPDP_AUX_CH_CTL_POWER_REQUEST,
     XELPDP_AUX_CH_CTL_POWER_STATUS,
 };
-use crate::intel_gpu_edp::{PanelDelays, PP_CONTROL, PP_STATUS};
+use crate::intel_gpu_edp::{PanelDelays, PP_CONTROL, PP_CONTROL_LOCK, PP_STATUS};
 use crate::intel_gpu_kms::{AuxConversation, Display, Physical};
 use crate::intel_gpu_xe2lpd::DisplayIp;
 use crate::intel_gpu_xelpg::XeLpgPort;
@@ -532,6 +532,7 @@ fn vdd_step<M: MmioWindow + ?Sized>(
 /// `Ok(true)` while the panel still has no power (the power-up delay is
 /// owed before the AUX channel).
 fn vdd_force<M: MmioWindow + ?Sized>(io: &M) -> Result<bool, i32> {
+    let _pps = PP_CONTROL_LOCK.lock();
     let control = io.read32(PP_CONTROL);
     if control == u32::MAX {
         return Err(EIO);
@@ -550,6 +551,7 @@ fn vdd_force<M: MmioWindow + ?Sized>(io: &M) -> Result<bool, i32> {
 /// `EDP_FORCE_VDD`. `Some(true)` when it went with the panel off (the
 /// power-cycle delay starts), `None` when VDD was not forced.
 fn vdd_unforce<M: MmioWindow + ?Sized>(io: &M) -> Option<bool> {
+    let _pps = PP_CONTROL_LOCK.lock();
     let control = io.read32(PP_CONTROL);
     if control == u32::MAX || control & EDP_FORCE_VDD == 0 {
         return None;
@@ -574,6 +576,15 @@ pub(crate) fn edp_vdd_off_sync(view: &AuxView<'_>) {
         PANEL_POWER_OFF_AT.store(narf_time::monotonic_ns().max(1), Ordering::Release);
     }
     drop(vdd);
+}
+
+/// Forget a force whose delayed off is due at `now`, without a register
+/// access: the owner was refused. A force that is not due is a newer one, of
+/// a transfer on another CPU that found the owner back (a resume); its own
+/// delay runs.
+fn vdd_forget_due(now: u64) {
+    let gone = VDD.lock().take_if(|vdd| vdd.off_at <= now);
+    drop(gone);
 }
 
 /// `edp_panel_vdd_work`: once no transfer has re-armed it for
@@ -604,8 +615,7 @@ async fn vdd_off_worker(display: Arc<Display>) {
             Err(_) => {
                 // Suspended (the quiesce dropped it), failed or lost to a
                 // GT reset: nothing left to drive.
-                let gone = VDD.lock().take();
-                drop(gone);
+                vdd_forget_due(narf_time::monotonic_ns());
                 continue;
             }
         };

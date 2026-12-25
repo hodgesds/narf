@@ -208,6 +208,12 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `file_modified`, in the filesystem's own copy as in its `->write_iter`.
+    if let Err(error) = endpoint_remove_privs(&output, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
+
     let mut cur_in = start_in;
     let mut cur_out = start_out;
     let mut copied = 0usize;
@@ -260,6 +266,14 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
                     None => break,
                 };
                 if read_n == 0 {
+                    break;
+                }
+                // As for each part of a write: see `write_step`.
+                if let Err(error) = endpoint_remove_privs(&output, task) {
+                    if copied == 0 {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
                     break;
                 }
                 let stamp = crate::mapped_file::write_stamp();

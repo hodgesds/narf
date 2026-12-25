@@ -8509,22 +8509,23 @@ pub async fn create_file<B: BlockDevice + 'static>(
 }
 
 /// Create an empty subdirectory `name` in directory `parent_ino` (default
-/// subvolume). Returns the new inode number and its [`InodeItem`]. btrfs
+/// subvolume), born with `attrs`. Returns the new inode number and its [`InodeItem`]. btrfs
 /// directories carry `nlink == 1` (subdirectories are not counted), so the
 /// parent's link count is unchanged — only its `i_size` grows.
 pub async fn mkdir_dir<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     name: &str,
+    attrs: NewDirAttrs,
 ) -> Result<(u64, InodeItem), FsError> {
     create_node(
         vol,
         parent_ino,
         name,
         NewNode {
-            mode: 0o040755,
-            uid: 0,
-            gid: 0,
+            mode: 0o040000 | u32::from(attrs.perms & 0o7777), // S_IFDIR
+            uid: attrs.uid,
+            gid: attrs.gid,
             ftype: format::FT_DIR,
             rdev: 0,
             inline: None,
@@ -8572,7 +8573,7 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
 
 /// Create a special file `name` (char/block device, FIFO or socket) in directory
 /// `parent_ino` (mounted subvolume). `mode` carries the `S_IF*` type bits; `rdev`
-/// is the Linux `dev_t` (0 for FIFO/socket).
+/// is the Linux `dev_t` (0 for FIFO/socket). The inode is born `uid:gid`'s.
 pub async fn mknod_node<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
@@ -8580,6 +8581,7 @@ pub async fn mknod_node<B: BlockDevice + 'static>(
     mode: u32,
     ftype: u8,
     rdev: u64,
+    (uid, gid): (u32, u32),
 ) -> Result<(u64, InodeItem), FsError> {
     create_node(
         vol,
@@ -8587,8 +8589,8 @@ pub async fn mknod_node<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             ftype,
             rdev,
             inline: None,

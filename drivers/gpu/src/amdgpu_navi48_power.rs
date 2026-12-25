@@ -250,6 +250,9 @@ enum Request {
         knobs: Vec<crate::amdgpu_dpm_level::BootKnob<'static>>,
         generation: u64,
     },
+    /// A `power1_cap` write, in watts. Not fenced to a generation: the
+    /// limit is the board's, whichever owner takes it.
+    PowerCap { watts: u32 },
 }
 
 /// Linux performance-level spellings this owner implements
@@ -319,6 +322,14 @@ async fn apply(request: Request) {
             }
         }
         Request::BootKnobs { knobs, generation } => apply_boot_knobs(&knobs, generation).await,
+        Request::PowerCap { watts } => {
+            if let Err(e) = crate::amdgpu_navi48_platform::set_power_cap(watts).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi48 power1_cap {watts} W refused: {e:?}"
+                );
+            }
+        }
     }
 }
 /// The `pp_dpm_*` write: `smu_force_smuclk_levels`' `manual` check, then
@@ -474,16 +485,10 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     let watts = power_cap_request(snapshot().and_then(|s| s.limits), bytes)?;
     // sysfs stores run in a syscall; the SMU exchange needs the async
     // platform owner, so apply on the executor. power1_cap reads the
-    // accepted limit (`smu->current_power_limit`) once PMFW took it.
-    narf_scheduler::spawn(async move {
-        if let Err(e) = crate::amdgpu_navi48_platform::set_power_cap(watts).await {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi48 power1_cap {watts} W refused: {e:?}"
-            );
-        }
-    });
+    // accepted limit (`smu->current_power_limit`) once PMFW took it. In
+    // the queue of the other controls: the last of two writes wins, as
+    // with Linux's `adev->pm.mutex`, whichever CPU runs which task.
+    submit(Request::PowerCap { watts });
     Ok(())
 }
 

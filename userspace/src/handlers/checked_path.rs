@@ -399,6 +399,8 @@ pub(crate) struct CheckedPath {
     search: PinnedSearch,
     creds: PtraceCreds,
     listed: Option<Listed>,
+    /// The link to an open file led here, and not a name.
+    jumped: bool,
 }
 
 /// Where the final link of a [`CheckedPath`] leads.
@@ -526,6 +528,7 @@ impl CheckedPath {
             search,
             creds,
             listed: place.map(|place| Listed::new(task, place)),
+            jumped: false,
         }
     }
 
@@ -537,6 +540,7 @@ impl CheckedPath {
             search: new_search(0, None),
             creds: PtraceCreds::Fs,
             listed: None,
+            jumped: false,
         }
     }
 
@@ -731,8 +735,9 @@ impl CheckedPath {
             return Ok(Landing::Here);
         };
         let path = resolved.host_path.clone();
-        let search = search_after(&resolved);
-        let there = Self::new(task, path, search, Some(resolved), creds);
+        let next = search_after(&resolved);
+        let mut there = Self::new(task, path, next, Some(resolved), creds);
+        there.jumped = search.landed;
         Ok(Landing::There(Box::new(there)))
     }
 
@@ -744,7 +749,9 @@ impl CheckedPath {
         let search = Some(&mut self.search);
         let resolved = resolve_vfs_symlink_path_impl(&self.path, follow, false, search, self.creds);
         may_search_all(task, &mut self.search, self.creds)?;
-        Self::expanded(task, resolved, self.creds)
+        let mut expanded = Self::expanded(task, resolved, self.creds)?;
+        expanded.jumped = self.jumped || self.search.landed;
+        Ok(expanded)
     }
 
     /// The end of [`Self::expand`], off the stack of the walk.
@@ -763,7 +770,14 @@ impl CheckedPath {
             search: new_search(0, None),
             creds,
             listed: place.map(|place| Listed::new(task, place)),
+            jumped: false,
         })
+    }
+
+    /// Whether the walk ended by the link to an open file (`nd_jump_link`), so
+    /// that no name was looked up in a directory for the last component.
+    pub(crate) fn jumped(&self) -> bool {
+        self.jumped
     }
 
     /// `LOOKUP_FOLLOW` for the lookup of the object, when the caller asked for

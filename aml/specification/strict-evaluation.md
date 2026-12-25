@@ -57,9 +57,9 @@ Fields of 1–64 bits, with known update rules, no LockRule and no bank/index
 indirection. `FieldInfo::lock_rule` retains FieldFlags bit4 rather than losing
 the firmware lock requirement. Extents and address arithmetic must fit the
 actual declared region. Byte access supports mapped SystemMemory, x86
-SystemIO and the actual configured EC transaction path. Checked EC admission
-uses a nonblocking transaction-gate claim; contention is a failure rather
-than an unbounded wait. The unchanged under-gate hardware transaction retains
+SystemIO and the actual configured EC transaction path. Checked EC access waits
+for the transaction mutex like any other, since the EC may be busy with a
+command of another CPU; the wait has a limit. The under-gate hardware transaction retains
 its bounded scheduler-compatible waits. Mapping/EC failures
 propagate; stub spaces, PCI-config resolution, bank/index fields, global-lock
 requirements and other access widths are refused. A multi-byte write can

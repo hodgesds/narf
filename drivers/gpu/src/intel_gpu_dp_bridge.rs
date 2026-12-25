@@ -241,6 +241,7 @@ impl DpAltModeGpuBridge for IntelDpBridge {
         let Some(ddi) = probed_ddi(cfg.connector) else {
             return Err(DpBridgeError::NoSuchConnector);
         };
+        let _pass = intel_gpu::external_pass_sync().ok_or(DpBridgeError::NotReady)?;
         self.connect(ddi, Some(cfg))
     }
 
@@ -248,6 +249,7 @@ impl DpAltModeGpuBridge for IntelDpBridge {
         let Some(ddi) = probed_ddi(connector) else {
             return Ok(());
         };
+        let _pass = intel_gpu::external_pass_sync().ok_or(DpBridgeError::NotReady)?;
         self.disconnect(ddi)
     }
 
@@ -265,8 +267,13 @@ impl DpAltModeGpuBridge for IntelDpBridge {
 /// Out-of-band hotplug detection ([`crate::intel_gpu_oob_hotplug`]) for a
 /// Type-C DDI this bridge drives on the probed source: a connected pin
 /// without a session starts one, a disconnected pin stops its session.
-/// `None` when `ddi` is not one of the bridge's DDIs.
-pub(crate) fn oob_detect(ddi: Ddi, connected: bool) -> Option<Result<(), DpBridgeError>> {
+/// `None` when `ddi` is not one of the bridge's DDIs. The caller holds the
+/// external-output pass.
+pub(crate) fn oob_detect(
+    ddi: Ddi,
+    connected: bool,
+    _pass: &intel_gpu::ExternalPass,
+) -> Option<Result<(), DpBridgeError>> {
     let family = intel_gpu::with_display_info(|gpu| bridge_family(gpu.chip)).flatten()?;
     if !(0..6).any(|i| connector_to_ddi_for(family, ConnectorId::from_index(i)) == Some(ddi)) {
         return None;
@@ -287,13 +294,14 @@ pub(crate) fn oob_detect(ddi: Ddi, connected: bool) -> Option<Result<(), DpBridg
 
 impl IntelDpBridge {
     /// Start `ddi`'s session for a DP Alt Mode entry (`cfg`), or for an
-    /// out-of-band hotplug (`None`: the FIA's lane count applies).
+    /// out-of-band hotplug (`None`: the FIA's lane count applies), under the
+    /// caller's external-output pass.
     fn connect(&self, ddi: Ddi, cfg: Option<&DpLinkConfig>) -> Result<(), DpBridgeError> {
         let display =
             intel_gpu::with_controller(|gpu| crate::intel_gpu_kms::display_for_bar(&gpu.gtt_mmadr))
                 .flatten();
         let mut ownership = match display.as_ref() {
-            Some(display) => Some(display.legacy().map_err(|_| DpBridgeError::NotReady)?),
+            Some(display) => Some(display.legacy_wait().map_err(|_| DpBridgeError::NotReady)?),
             None => None,
         };
         if let Some(guard) = ownership.as_mut() {
@@ -310,7 +318,8 @@ impl IntelDpBridge {
         outcome
     }
 
-    /// Stop `ddi`'s session, if it has one.
+    /// Stop `ddi`'s session, if it has one, under the caller's
+    /// external-output pass.
     fn disconnect(&self, ddi: Ddi) -> Result<(), DpBridgeError> {
         if SESSIONS.try_lock().ok_or(DpBridgeError::NotReady)?[ddi as usize].is_none() {
             return Ok(());
@@ -319,7 +328,7 @@ impl IntelDpBridge {
             intel_gpu::with_controller(|gpu| crate::intel_gpu_kms::display_for_bar(&gpu.gtt_mmadr))
                 .flatten();
         let mut guard = match display.as_ref() {
-            Some(display) => Some(display.legacy().map_err(|_| DpBridgeError::NotReady)?),
+            Some(display) => Some(display.legacy_wait().map_err(|_| DpBridgeError::NotReady)?),
             None => None,
         };
         if let Some(guard) = guard.as_mut() {

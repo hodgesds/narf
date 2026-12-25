@@ -163,7 +163,7 @@ fn navi22_tdr_arms_nothing_without_a_job_and_times_out_a_stuck_one() -> TestResu
     let count = alloc::sync::Arc::new(Count(core::sync::atomic::AtomicUsize::new(0)));
     let waker = core::task::Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
-    let mut wait = core::pin::pin!(job_emitted_wait());
+    let mut wait = core::pin::pin!(job_emitted_wait(EPOCH.load(Ordering::Acquire)));
     let _ = wait.as_mut().poll(&mut cx);
     job_emitted();
     if count.0.load(Ordering::SeqCst) == 0 || wait.as_mut().poll(&mut cx).is_pending() {
@@ -185,6 +185,50 @@ fn navi22_tdr_arms_nothing_without_a_job_and_times_out_a_stuck_one() -> TestResu
 kernel_test_in!(
     "drivers/gpu/navi22-tdr/timer",
     navi22_tdr_arms_nothing_without_a_job_and_times_out_a_stuck_one
+);
+
+/// A recovery stops the parked detector and starts another one. The stopped
+/// one ends at its next poll, whenever its CPU gets to it: it neither takes
+/// the successor's place as the task an emitted job wakes nor consumes the
+/// job, so the job's timeout is armed.
+fn navi22_tdr_stopped_detector_leaves_the_job_to_its_successor() -> TestResult {
+    use core::{future::Future, task::Context};
+    let current = EPOCH.load(Ordering::Acquire);
+    let _ = __take_job_emitted();
+    let count = alloc::sync::Arc::new(Count(core::sync::atomic::AtomicUsize::new(0)));
+    let successor = core::task::Waker::from(count.clone());
+    let mut new = core::pin::pin!(job_emitted_wait(current));
+    if new
+        .as_mut()
+        .poll(&mut Context::from_waker(&successor))
+        .is_ready()
+    {
+        return TestResult::Fail("the detector woke without a job");
+    }
+    // The stopped detector is polled after its successor parked.
+    let mut old = core::pin::pin!(job_emitted_wait(current.wrapping_sub(1)));
+    let ended = old
+        .as_mut()
+        .poll(&mut Context::from_waker(core::task::Waker::noop()))
+        .is_ready();
+    job_emitted();
+    let stole = begin_sample(current.wrapping_sub(1));
+    if !ended || stole {
+        return TestResult::Fail("a stopped detector went on");
+    }
+    if count.0.load(Ordering::SeqCst) != 1
+        || new
+            .as_mut()
+            .poll(&mut Context::from_waker(&successor))
+            .is_pending()
+    {
+        return TestResult::Fail("the job did not reach the running detector");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-tdr/timer",
+    navi22_tdr_stopped_detector_leaves_the_job_to_its_successor
 );
 
 /// Linux gives every VCN and JPEG ring a drm_sched with `adev->video_timeout`

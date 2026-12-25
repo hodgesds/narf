@@ -2092,13 +2092,23 @@ impl narf_net::Interface for Mlx4NetIface {
 
 #[cfg(feature = "builtin")]
 fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
+    // The CQ is polled, without an interrupt that would name a CPU. The TX
+    // pump reaps the same CQ when the send queue is full, received frames
+    // included, so it stays on the CPU of the RX pump.
+    let spec = narf_net::napi::polled_pump_spec();
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        mlx4_rx_pump(d1).await;
-    });
-    narf_scheduler::spawn(async move {
-        mlx4_tx_pump(device, tx_cons).await;
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_rx_pump(d1).await;
+        },
+        spec,
+    );
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_tx_pump(device, tx_cons).await;
+        },
+        spec,
+    );
 }
 
 #[cfg(feature = "builtin")]
@@ -2110,6 +2120,10 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
             // More completions (RX or TX) were ready; reap again at once.
             continue;
         }
+        // The pass is over (`napi_complete_done` flushes GRO): a segment held
+        // for its flow's next one must not wait for a sender that waits for
+        // the acknowledgment.
+        narf_net::tcp_stack::gro_flush();
         if device.tx_outstanding() != 0 {
             // TX WQEs are still in flight; their completions are imminent.
             // Poll at a short interval so the SQ recycles and BQL-stopped

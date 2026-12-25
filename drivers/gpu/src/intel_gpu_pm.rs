@@ -1045,9 +1045,10 @@ pub fn production_suspend() -> Result<(), PmError> {
         return Err(PmError::Busy);
     }
     let window = production_window().ok_or(PmError::NotProbed)?;
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {
@@ -1078,9 +1079,10 @@ pub fn production_resume() -> Result<(), PmError> {
     if !crate::intel_gpu::external_routes_stopped(&window.0) {
         return Err(PmError::Busy);
     }
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {
@@ -1107,9 +1109,10 @@ pub fn production_reconcile() -> Result<(), PmError> {
     if !crate::intel_gpu::external_routes_stopped(&window.0) {
         return Err(PmError::Busy);
     }
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {

@@ -1141,6 +1141,7 @@ fn enqueue_recovery(root: crate::BusAddr, cfg_phys: u64, source_id: u16, fatal: 
                     break;
                 };
                 if let Some(root) = crate::devices().into_iter().find(|d| d.addr == addr) {
+                    let _work = crate::pcie_port::PORT_SERVICE_WORK.lock().await;
                     drive_recovery(&root, cfg, source, fatal);
                     AER_DEFERRED_RECOVERY_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }

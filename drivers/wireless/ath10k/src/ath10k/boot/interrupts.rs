@@ -93,6 +93,7 @@ impl PciBoot {
             return None;
         }
         let signal = self.signal.clone();
+        signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
         narf_interrupts::install_handler_named(vector, "ath10k", 0, vector_irq);
         let msi = Msi {

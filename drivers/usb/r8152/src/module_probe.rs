@@ -192,6 +192,11 @@ impl Device {
             core::hint::spin_loop();
         }
     }
+    fn try_lock(&self) -> bool {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
     fn unlock(&self) {
         self.busy.store(false, Ordering::Release);
     }
@@ -320,14 +325,17 @@ extern "C" fn probe_c(dev_token: u64) -> i32 {
     dev.ticks.store(0, Ordering::Relaxed);
     dev.poll_tries.store(0, Ordering::Relaxed);
     // 1 ms poller: reset poll pacing + 1 s link sampling.
+    // Under the lock: the poller may run on another CPU before the first
+    // request is out, and a tick that finds stage 0 retires it.
+    dev.lock();
     // SAFETY: on_event mapped until unload retires context.
     let rc =
         unsafe { narf_usb_spawn_poller(dev_token, on_event as usize, cookie(dev, slot, EV_TICK)) };
     if rc != 0 {
+        dev.unlock();
         release_claim(dev);
         return rc;
     }
-    dev.lock();
     let rc = submit_setup(dev, slot, ST_CONFIGURE);
     dev.unlock();
     if rc != 0 {
@@ -919,7 +927,16 @@ extern "C" fn on_event(cookie_value: u64) -> i32 {
     {
         return ENODEV;
     }
-    dev.lock();
+    if cookie_value & 0xff == EV_TICK {
+        // The poller may have taken the CPU from the probe while that holds the
+        // lock: waiting here would keep it from ever releasing it. The next
+        // tick is 1 ms away.
+        if !dev.try_lock() {
+            return 0;
+        }
+    } else {
+        dev.lock();
+    }
     let rc = match cookie_value & 0xff {
         EV_SETUP => {
             on_setup(dev, slot);

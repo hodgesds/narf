@@ -107,7 +107,7 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         return;
     }
     // `if (IS_APPEND(inode)) goto mnt_drop_write_and_out;` — -EPERM.
-    if immutable_check(iflags, true, false).is_err() {
+    if immutable_check(iflags, true).is_err() {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -139,9 +139,12 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
-    // size change, for the same reason a write does.
-    file_remove_privs(ops.as_ref(), task);
+    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_KILL_PRIV`
+    // alongside the size change, for the same reason a write does.
+    if let Err(error) = file_remove_privs(ops.as_ref(), Some(&path), task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
     let Some(outcome) = crate::mapped_file::size_change_serialized(&ops, || {

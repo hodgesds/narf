@@ -887,6 +887,9 @@ pub struct ForcedethNic {
     /// post landing mid-reset could be zeroed with the stale ring
     /// or never rung).
     recovering: AtomicBool,
+    /// Carrier as the RX pump last sampled it. The watchdog timer reads
+    /// this: the PHY is behind the MII window, which has one user at a time.
+    carrier_up: AtomicBool,
     /// TX ring epoch, advanced by [`ForcedethNic::recover`] on
     /// every recovery. A `transmit` whose VALID poll straddles a
     /// reset sees VALID clear because the reset zeroed the ring —
@@ -925,6 +928,9 @@ pub struct ForcedethNic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// PCI address of the function this instance drives. Probe
     /// refuses a second bind of the same address (issue #795): two
     /// `ForcedethNic`s for one chip would drive one set of rings.
@@ -1188,6 +1194,7 @@ impl ForcedethNic {
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
+            carrier_up: AtomicBool::new(link_up),
             tx_epoch: AtomicU64::new(0),
             rx_ring,
             rx_pool,
@@ -1200,6 +1207,7 @@ impl ForcedethNic {
             txrxctl_bits,
             wol_enabled: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
@@ -1517,6 +1525,7 @@ impl ForcedethNic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         // Issue #793: stop the paths + drain first (this also masks
         // IRQs and acknowledges pending causes).
         pm::suspend_plan(&pm::MmioBank::new(&self.mmio), self.txrxctl_bits);
@@ -1565,6 +1574,7 @@ impl ForcedethNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let words = crate::wol::resume_words();
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -1640,6 +1650,8 @@ impl ForcedethNic {
         // went out — the epoch lets it report `TxTimeout` instead
         // of a success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // The reset re-primes the receive ring that the pump reads.
+        let _stopped = self.poll_gate.stop();
         let result = self.recover_inner();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -2013,9 +2025,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        forcedeth_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            forcedeth_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     let d2 = device.clone();
     narf_scheduler::spawn(async move {
@@ -2035,7 +2051,14 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
     // link observer; a BMSR transition republishes the metadata.
     let mut last_up = device.live_link_up();
     loop {
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         let up = device.live_link_up();
+        let received = device.receive();
+        drop(pass);
+        device.carrier_up.store(up, Ordering::Release);
         if up != last_up {
             last_up = up;
             crate::publish::publish_link(
@@ -2043,7 +2066,7 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
                 crate::publish::LinkSample::carrier_only(up),
             );
         }
-        if let Some(pkt) = device.receive() {
+        if let Some(pkt) = received {
             // `receive` never returns an empty frame, but a buffer
             // allocation can still fail under memory pressure: drop
             // the frame and count it (Linux `rx_dropped`), never
@@ -2090,7 +2113,7 @@ impl narf_net::watchdog::NetdevWatchdog for ForcedethNic {
         if self.recovering.load(Ordering::Acquire) {
             return false;
         }
-        if !self.live_link_up() {
+        if !self.carrier_up.load(Ordering::Acquire) {
             return false;
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
@@ -2825,6 +2848,7 @@ mod tests {
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
                 recovering: AtomicBool::new(false),
+                carrier_up: AtomicBool::new(true),
                 tx_epoch: AtomicU64::new(0),
                 rx_ring,
                 rx_pool,
@@ -2837,6 +2861,7 @@ mod tests {
                 txrxctl_bits: TXRXCTL_DESC_2,
                 wol_enabled: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
                 ifname: crate::publish::IfName::new(),
                 rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),

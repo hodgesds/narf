@@ -1100,13 +1100,14 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
             }
             // The retained owner proves the current controlled port; only an
             // owned epoch/source/PCI token survives into the unlocked callback.
-            let allowed = {
-                let Some(storage) = self.prepared.try_lock() else {
-                    break;
-                };
-                storage.as_ref().is_some_and(|owner| {
+            // An owner that is busy on another CPU (the watchdog, a sender)
+            // is no reason to lose the frame: its token is retired with the
+            // receive epoch, and `invoke` below looks at it again.
+            let allowed = match self.prepared.try_lock() {
+                Some(storage) => storage.as_ref().is_some_and(|owner| {
                     owner.station_receive_open() && frame.publication.current()
-                })
+                }),
+                None => frame.publication.current(),
             };
             if !allowed {
                 break;
@@ -2310,90 +2311,128 @@ pub(super) fn publish(device: Arc<Native>) -> Result<(), Error> {
     // `rtl_watch_dog_timer` → `rtl_watchdog_wq_callback`, every
     // `RTL_WATCH_DOG_TIME`, until `rtl_pci_remove`.
     crate::watchdog_work::start(&device, WATCHDOG_MS);
-    crate::platform::scheduler::spawn(async move {
-        let mut retries = 0;
-        let mut retry_at = 0;
-        loop {
-            core::future::poll_fn(|cx| {
-                device.poll_transition(cx);
-                core::task::Poll::Ready(())
-            })
-            .await;
-            device.service_sleep_rollback();
-            let working = device.work.try_lock().is_none_or(|slot| slot.is_some());
-            if device.removed.load(Ordering::Acquire) && !working {
-                break;
-            }
-            if !working
-                && !device.removed.load(Ordering::Acquire)
-                && !device.lifecycle.suspended.load(Ordering::Acquire)
-                && !device.lifecycle.inactive.load(Ordering::Acquire)
+    let vector = worker_vector(&device);
+    spawn_worker(device, vector, Retry::default());
+    Ok(())
+}
+/// The station worker's bring-up retries.
+#[derive(Clone, Copy, Default)]
+struct Retry {
+    count: u32,
+    at_ms: u64,
+}
+/// The vector the device's interrupts come by, `None` while it is polled. A
+/// recovery gives the old one back and arms another.
+#[cfg(feature = "builtin")]
+fn worker_vector(device: &Native) -> Option<u8> {
+    device.environment.firmware().native().vector()
+}
+/// `rtl.ko`: the kernel runs the module's executor from the vector's
+/// callback, on the CPU of the interrupt.
+#[cfg(feature = "module")]
+fn worker_vector(_device: &Native) -> Option<u8> {
+    None
+}
+/// Start the station worker. It is `_rtl_pci_interrupt` with its tasklet, so
+/// it runs on the CPU that takes `vector`; polled, on any one. The future is
+/// built on the heap, as the worker itself comes through here.
+#[inline(never)]
+fn spawn_worker(device: Arc<Native>, vector: Option<u8>, retry: Retry) {
+    let worker = crate::future_heap::build(|| serve(device, vector, retry));
+    #[cfg(feature = "builtin")]
+    if let Some(irq) = vector {
+        narf_interrupts::irq_thread::spawn_irq_thread(irq, worker);
+        return;
+    }
+    crate::platform::spawn_polled(worker);
+}
+/// The station worker, until removal. When the vector is not `vector` any
+/// more, a new worker takes over for the new one: there is always just one.
+async fn serve(device: Arc<Native>, vector: Option<u8>, mut retry: Retry) {
+    loop {
+        let now = worker_vector(&device);
+        if now != vector {
+            spawn_worker(device, now, retry);
+            return;
+        }
+        core::future::poll_fn(|cx| {
+            device.poll_transition(cx);
+            core::task::Poll::Ready(())
+        })
+        .await;
+        device.service_sleep_rollback();
+        let working = device.work.try_lock().is_none_or(|slot| slot.is_some());
+        if device.removed.load(Ordering::Acquire) && !working {
+            break;
+        }
+        if !working
+            && !device.removed.load(Ordering::Acquire)
+            && !device.lifecycle.suspended.load(Ordering::Acquire)
+            && !device.lifecycle.inactive.load(Ordering::Acquire)
+        {
+            if !device.admission.closed.load(Ordering::Acquire) {
+                retry.count = 0;
+            } else if retry.count < 3
+                && device.environment.now_ms() >= retry.at_ms
+                && device.schedule(supervisor::Operation::Recover).is_ok()
             {
-                if !device.admission.closed.load(Ordering::Acquire) {
-                    retries = 0;
-                } else if retries < 3
-                    && device.environment.now_ms() >= retry_at
-                    && device.schedule(supervisor::Operation::Recover).is_ok()
-                {
-                    retries += 1;
-                    retry_at = device.environment.now_ms().saturating_add(1000);
-                }
-            }
-            if !working
-                && !INACTIVE_PS.load(Ordering::Acquire)
-                && device.lifecycle.inactive.load(Ordering::Acquire)
-                && !device.lifecycle.suspended.load(Ordering::Acquire)
-                && !device.removed.load(Ordering::Acquire)
-            {
-                let _ = device.schedule(supervisor::Operation::Resume);
-            }
-            if !working
-                && INACTIVE_PS.load(Ordering::Acquire)
-                && !device.removed.load(Ordering::Acquire)
-                && !device.admission.closed.load(Ordering::Acquire)
-                && device
-                    .environment
-                    .now_ms()
-                    .saturating_sub(device.lifecycle.activity_ms.load(Ordering::Acquire))
-                    >= WATCHDOG_MS
-                && device.prepared.try_lock().is_some_and(|owner| {
-                    owner.as_ref().is_some_and(|owner| {
-                        owner.chip() != super::prepare::Chip::Rtl8723ae
-                            && owner.station_phase() == station::Phase::Passive
-                    })
-                })
-            {
-                let _ = device.schedule(supervisor::Operation::Idle);
-            }
-            // Snapshot before servicing so a vector raised mid-pass is seen.
-            let signal = device.environment.interrupt();
-            let seen = signal.as_ref().map(|s| s.count());
-            // Owned pending frames remain parked across this async preflight.
-            // Failure/cancellation closes the station before drain can emit.
-            let _ = device.coex_flush_special().await;
-            device.drain();
-            // The periodic steps run from the watchdog work; only a
-            // data-path LPS leave is served here, without waiting for it.
-            device.lps_leave(FW_LPS.load(Ordering::Acquire)).await;
-            match (signal, seen) {
-                (Some(signal), Some(seen)) => {
-                    // Station deadlines are millisecond timers; a slow
-                    // housekeeping tick replaces 1 ms polling.
-                    let tick = Box::pin(crate::platform::time::sleep_cycles(
-                        crate::platform::time::wall::ns_to_cycles(HOUSEKEEPING_NS),
-                    ));
-                    signal.wait(seen, tick).await;
-                }
-                _ => {
-                    crate::platform::time::sleep_cycles(crate::platform::time::wall::ns_to_cycles(
-                        1_000_000,
-                    ))
-                    .await
-                }
+                retry.count += 1;
+                retry.at_ms = device.environment.now_ms().saturating_add(1000);
             }
         }
-    });
-    Ok(())
+        if !working
+            && !INACTIVE_PS.load(Ordering::Acquire)
+            && device.lifecycle.inactive.load(Ordering::Acquire)
+            && !device.lifecycle.suspended.load(Ordering::Acquire)
+            && !device.removed.load(Ordering::Acquire)
+        {
+            let _ = device.schedule(supervisor::Operation::Resume);
+        }
+        if !working
+            && INACTIVE_PS.load(Ordering::Acquire)
+            && !device.removed.load(Ordering::Acquire)
+            && !device.admission.closed.load(Ordering::Acquire)
+            && device
+                .environment
+                .now_ms()
+                .saturating_sub(device.lifecycle.activity_ms.load(Ordering::Acquire))
+                >= WATCHDOG_MS
+            && device.prepared.try_lock().is_some_and(|owner| {
+                owner.as_ref().is_some_and(|owner| {
+                    owner.chip() != super::prepare::Chip::Rtl8723ae
+                        && owner.station_phase() == station::Phase::Passive
+                })
+            })
+        {
+            let _ = device.schedule(supervisor::Operation::Idle);
+        }
+        // Snapshot before servicing so a vector raised mid-pass is seen.
+        let signal = device.environment.interrupt();
+        let seen = signal.as_ref().map(|s| s.count());
+        // Owned pending frames remain parked across this async preflight.
+        // Failure/cancellation closes the station before drain can emit.
+        let _ = device.coex_flush_special().await;
+        device.drain();
+        // The periodic steps run from the watchdog work; only a
+        // data-path LPS leave is served here, without waiting for it.
+        device.lps_leave(FW_LPS.load(Ordering::Acquire)).await;
+        match (signal, seen) {
+            (Some(signal), Some(seen)) => {
+                // Station deadlines are millisecond timers; a slow
+                // housekeeping tick replaces 1 ms polling.
+                let tick = Box::pin(crate::platform::time::sleep_cycles(
+                    crate::platform::time::wall::ns_to_cycles(HOUSEKEEPING_NS),
+                ));
+                signal.wait(seen, tick).await;
+            }
+            _ => {
+                crate::platform::time::sleep_cycles(crate::platform::time::wall::ns_to_cycles(
+                    1_000_000,
+                ))
+                .await
+            }
+        }
+    }
 }
 /// The device's `rtl_watchdog_wq_callback` work; `rtl_pci_remove` stops it.
 impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'static>

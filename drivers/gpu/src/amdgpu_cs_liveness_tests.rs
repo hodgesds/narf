@@ -446,7 +446,7 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
         Err(FsError::NoDevice)
     );
     assert_eq!(vm.mapping_count(), 2);
-    assert!(gem_va(uapi::AMDGPU_VA_OP_UNMAP, 0, VA).is_ok());
+    assert!(gem_va(uapi::AMDGPU_VA_OP_UNMAP, given_up, VA).is_ok());
     assert_eq!(refused(), None);
     assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, cleared, VA + 0x2_0000).is_ok());
     assert_eq!(refused(), None);

@@ -318,6 +318,8 @@ enum Request {
         knobs: Vec<crate::amdgpu_dpm_level::BootKnob<'static>>,
         generation: u64,
     },
+    /// A `power1_cap` write, in watts.
+    PowerCap { watts: u32, generation: u64 },
 }
 
 /// Linux performance-level spellings this owner implements
@@ -370,7 +372,29 @@ async fn apply(request: Request) {
             }
         }
         Request::BootKnobs { knobs, generation } => apply_boot_knobs(&knobs, generation).await,
+        Request::PowerCap { watts, generation } => {
+            if let Err(e) = apply_power_cap(watts, generation).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi31 power1_cap {watts} W refused: {e:?}"
+                );
+            }
+        }
     }
+}
+/// The `power1_cap` write: `smu_v13_0_set_ppt_limit` through the SMU
+/// owner, recorded once PMFW accepted it.
+async fn apply_power_cap(watts: u32, generation: u64) -> Result<(), smu::Error> {
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return Err(smu::Error::Busy);
+    }
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+    smu.set_ppt_limit(watts).await?;
+    if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+        snapshot.ppt_limit_w = Some(watts);
+    }
+    Ok(())
 }
 /// The level write: `smu_v13_0_set_performance_level` through the SMU
 /// owner, published only once PMFW accepted every clock's bounds.
@@ -698,29 +722,10 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     // sysfs stores run in a syscall; the SMU exchange needs the async
     // owner lock, so apply on the executor. power1_cap reads the
-    // accepted limit (`smu->current_power_limit`) once PMFW took it.
-    narf_scheduler::spawn(async move {
-        let result = async {
-            if GENERATION.load(Ordering::Acquire) != generation {
-                return Err(smu::Error::Busy);
-            }
-            let mut owner = smu::lock().await;
-            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            smu.set_ppt_limit(watts).await?;
-            if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-                snapshot.ppt_limit_w = Some(watts);
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi31 power1_cap {watts} W refused: {e:?}"
-            );
-        }
-    });
+    // accepted limit (`smu->current_power_limit`) once PMFW took it. In
+    // the queue of the other controls: the last of two writes wins, as
+    // with Linux's `adev->pm.mutex`, whichever CPU runs which task.
+    submit(Request::PowerCap { watts, generation });
     Ok(())
 }
 

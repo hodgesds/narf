@@ -900,7 +900,7 @@ pub type StackGrowthHook = fn(u64, u64, u64);
 
 static STACK_GROWTH_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install what keeps a stack's memory policy with it when it grows. It is called
+/// Install what keeps a stack's memory policy and seal with it when it grows. It is called
 /// under the address space's VMA transaction.
 pub fn install_stack_growth_hook(hook: StackGrowthHook) {
     STACK_GROWTH_HOOK.store(hook as usize, Ordering::Release);

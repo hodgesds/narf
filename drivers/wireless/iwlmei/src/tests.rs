@@ -280,6 +280,34 @@ fn smoke_iwlmei_start_handshake() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/iwlwifi/mei", smoke_iwlmei_start_handshake);
 
+/// The receive task of a removed bind may still hold a message when the next
+/// bind is made on another CPU. That START_OK does not connect the new one.
+fn smoke_iwlmei_old_bind_does_not_connect_the_next() -> TestResult {
+    let Some(r) = rig(sap::SAP_VERSION_4) else {
+        return TestResult::Fail("attach");
+    };
+    r.sap.detach(false);
+    let Ok(next) = r.sap.attach(r.fake.clone(), sap::SAP_VERSION_4) else {
+        return TestResult::Fail("second attach");
+    };
+    let mut ok = [0u8; sap::ME_MSG_START_OK_LEN];
+    ok[0..4].copy_from_slice(&sap::SAP_ME_MSG_START_OK.to_le_bytes());
+    ok[16] = sap::SAP_VERSION_4;
+    r.sap.handle_me_msg_of(next - 1, &ok);
+    if r.sap.is_connected() {
+        return TestResult::Fail("a message of the removed bind connected the new one");
+    }
+    r.sap.handle_me_msg_of(next, &ok);
+    if !r.sap.is_connected() {
+        return TestResult::Fail("START_OK of the current bind did not connect");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mei",
+    smoke_iwlmei_old_bind_does_not_connect_the_next
+);
+
 /// `AMT_STATE` on: `iwl_mei_set_init_conf`'s messages in order, one
 /// CHECK_SHARED_AREA, the throttle, and `sap_connected`.
 fn smoke_iwlmei_amt_state_sends_init_conf() -> TestResult {

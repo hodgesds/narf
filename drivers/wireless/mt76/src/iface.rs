@@ -1889,8 +1889,10 @@ pub(crate) fn register_scan_iface_profile(
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
         }
+        // Polled: any one CPU. The owner lock keeps the worker and the data
+        // pump apart, and only one of the two delivers frames in a given role.
         None => {
-            narf_scheduler::spawn(service);
+            narf_scheduler::spawn_with_spec(service, narf_net::napi::polled_pump_spec());
         }
     }
     let (spec, deferral) = data_task_specs();
@@ -1981,12 +1983,12 @@ static ACTIVE: IrqSafeSpinLock<Option<Arc<Mt76Iface>>> = IrqSafeSpinLock::new(No
 /// The task specs of the station data-queue poll (Linux `napi[MT_RXQ_MAIN]`)
 /// and of its deferral task, on the CPU the function's MSI vector is
 /// delivered to (the tasklet's `napi_schedule` runs there; the interrupt
-/// core placed it). A polled owner keeps the boot CPU.
+/// core placed it). A polled owner stays on one CPU, whichever.
 pub(crate) fn data_task_specs() -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
     let cpu = crate::mt7921::irq::LINE
         .vector()
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |cpu| cpu as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |cpu| cpu as u32);
     data_task_specs_on(cpu)
 }
 
@@ -2248,17 +2250,18 @@ mod tests {
     /// The station data queue has its own poll on the softirq model
     /// (`narf_net::napi`), as Linux polls `napi[MT_RXQ_MAIN]` apart from the
     /// MCU queue and the tasklet: an Interactive-class pump with a
-    /// Default-class deferral task, both on the CPU the MSI reaches (the
-    /// boot CPU without a bound vector).
+    /// Default-class deferral task, both on the CPU the MSI reaches (without
+    /// a bound vector on the one picked for polled queues, in a test build
+    /// this one).
     fn mt76_data_queue_polls_like_napi_in_softirq() -> TestResult {
         use narf_scheduler::affinity::{Affinity, CpuId};
         use narf_scheduler::SchedClass;
         let expected = crate::mt7921::irq::LINE
             .vector()
             .and_then(narf_interrupts::affinity::irq_effective_cpu)
-            .map_or(CpuId::BOOT, |cpu| CpuId(cpu as u32));
+            .map_or_else(narf_net::napi::polled_pump_cpu, |cpu| cpu as u32);
         for (cpu, (pump, deferral)) in [
-            (expected, data_task_specs()),
+            (CpuId(expected), data_task_specs()),
             (CpuId(1), data_task_specs_on(1)),
         ] {
             if pump.class != SchedClass::Interactive || pump.affinity != Affinity::pinned(cpu) {

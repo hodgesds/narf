@@ -1275,9 +1275,10 @@ fn device_from_endpoints(slot_id: u8, vendor: FpVendor, eps: &FpEndpoints) -> Fi
 /// index — the first-only `/dev/fp0` special case is gone (#920),
 /// and no per-device node is installed here.
 fn register_bound_device(dev: Arc<FingerprintDevice>) -> usize {
-    let idx = FP_DEVICES.lock().len();
-    FP_DEVICES.lock().push(dev);
-    idx
+    // One step: two controllers' supervisors bind readers at once.
+    let mut devices = FP_DEVICES.lock();
+    devices.push(dev);
+    devices.len() - 1
 }
 
 /// Post-address fingerprint bind.

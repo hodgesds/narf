@@ -97,6 +97,7 @@ fn write_byte(region: &OpRegionInfo, address: u64, value: u8) -> Result<(), Fiel
 /// Strict plain-Field read. Unsupported/stub spaces, lock/index/bank rules,
 /// invalid extents, mapping failures and EC transaction errors propagate.
 pub fn read_field_checked(path: &str) -> Result<u64, FieldAccessError> {
+    let _interpreter = super::enter_interpreter()?;
     let (field, region, address, bytes) = field(path)?;
     // An EmbeddedControl Field is one gated (burst, when multi-byte) span.
     let raw = super::ec_checked::span(&region, bytes, || {
@@ -114,6 +115,7 @@ pub fn read_field_checked(path: &str) -> Result<u64, FieldAccessError> {
 /// receipt. A failed multi-byte write may be partial and requires the caller's
 /// retained firmware-operation rollback; it never claims atomicity.
 pub fn write_field_checked(path: &str, value: u64) -> Result<(), FieldAccessError> {
+    let _interpreter = super::enter_interpreter()?;
     let (field, region, address, bytes) = field(path)?;
     let mask = ((1u128 << field.bit_length) - 1) << (field.bit_offset % 8);
     let value = u128::from(value) << (field.bit_offset % 8);

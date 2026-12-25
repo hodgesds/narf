@@ -7184,7 +7184,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
     // Initial link sample, then the RX pump owns the device.
     sample_link(&device, idx).await;
     let pump_dev = device.clone();
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(device.controller_id(), async move {
         rx_pump(pump_dev, idx).await;
     });
     Ok(idx)
@@ -7536,7 +7536,8 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
     // control transfers — spawn it (xpad precedent). The hub
     // context rides into bind so the record can participate in
     // hub idle-suspend (#1256).
-    narf_scheduler::spawn_stackful(async move {
+    let key = (device.controller_id(), device.slot_id());
+    crate::class_registry::spawn_probe(key, async move {
         use core::fmt::Write;
         if bind(device, hub_port).await.is_err() {
             let _ = writeln!(

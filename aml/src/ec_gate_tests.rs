@@ -77,6 +77,62 @@ fn ec_gate_waiter_sleeps_until_release() -> TestResult {
 }
 kernel_test_in!("aml/ec-gate", ec_gate_waiter_sleeps_until_release);
 
+/// A checked access to an EC field waits for the transaction of another task
+/// too: a power resource must not fail to turn on because the EC was busy.
+#[cfg(target_arch = "x86_64")]
+fn checked_field_access_waits_for_the_ec() -> TestResult {
+    const WAITING: u32 = 0;
+    const TIMED_OUT: u32 = 1;
+    const DONE: u32 = 2;
+    static STATE: AtomicU32 = AtomicU32::new(WAITING);
+    /// Device (ZEC0) { OperationRegion (REGN, EmbeddedControl, 0, 1)
+    /// Field (REGN, ByteAcc) { BITS, 8 } }
+    const BODY: &[u8] = &[
+        0x5b, 0x82, 0x1b, b'Z', b'E', b'C', b'0', 0x5b, 0x80, b'R', b'E', b'G', b'N', 3, 0, 1,
+        0x5b, 0x81, 0x0b, b'R', b'E', b'G', b'N', 1, b'B', b'I', b'T', b'S', 8,
+    ];
+
+    if !on_boot_cpu_outside_tasks() {
+        return TestResult::Skip("must run on the boot CPU outside any task");
+    }
+    if crate::oregion::ec_ports().is_some() {
+        return TestResult::Skip("the access would reach this machine's EC");
+    }
+    // SAFETY: a serialized smoke; nothing else it polls evaluates AML.
+    let _namespace = unsafe { crate::__test_namespace_scope() };
+    if crate::__parse_body_for_test(BODY, "\\").is_err() {
+        return TestResult::Fail("the EC field fixture does not parse");
+    }
+    if HELD.swap(true, Ordering::AcqRel) {
+        return TestResult::Fail("EC transaction mutex held at test start");
+    }
+    STATE.store(WAITING, Ordering::Release);
+    let task = async {
+        // SAFETY: as in `ec_gate_waiter_sleeps_until_release`.
+        unsafe { narf_arch::enable_interrupts() };
+        let state = match crate::oregion::read_field_checked("\\ZEC0.BITS") {
+            Err(crate::oregion::FieldAccessError::Timeout) => TIMED_OUT,
+            _ => DONE,
+        };
+        STATE.store(state, Ordering::Release);
+    };
+    narf_scheduler::spawn_stackful_pinned(task, narf_scheduler::affinity::CpuId::BOOT.0);
+    let asleep = poll_until(|| WAITERS.waiter_count() == 1);
+    let state = STATE.load(Ordering::Acquire);
+    HELD.store(false, Ordering::Release);
+    WAITERS.wake(RELEASED);
+    let finished = poll_until(|| STATE.load(Ordering::Acquire) != WAITING);
+    if !asleep || state != WAITING {
+        return TestResult::Fail("a checked EC access did not wait for the EC mutex");
+    }
+    if !finished || STATE.load(Ordering::Acquire) != DONE {
+        return TestResult::Fail("the checked EC access did not go on after the release");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("aml/ec-gate", checked_field_access_waits_for_the_ec);
+
 /// A holder is neither preempted nor has another task polled on top of its
 /// waits, since a waiter on its CPU may only be able to spin.
 fn ec_gate_holder_keeps_its_cpu() -> TestResult {

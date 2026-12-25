@@ -29,6 +29,7 @@
 extern crate alloc;
 
 use alloc::format;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_graphics::Pixel32;
 
@@ -134,6 +135,23 @@ pub fn wifi_line(diag: &narf_memory::diag::Snapshot) -> alloc::string::String {
     s
 }
 
+/// The one painter of the panel, until dropped.
+struct PaintClaim<'a>(&'a AtomicBool);
+
+impl<'a> PaintClaim<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for PaintClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Paint the status panel into the bottom of the active FB. Best-
 /// effort — clipping handles small framebuffers; FbWriter cap
 /// failures fall through silently.
@@ -158,12 +176,19 @@ pub fn paint(fb: &FbWriter) {
     if fb.check_live().is_err() {
         return;
     }
-    use core::sync::atomic::Ordering;
     let w = fb.width();
     let h = fb.height();
     if h < RESERVED_BOTTOM_PX || w < PANEL_MIN_WIDTH {
         return;
     }
+
+    // One painter at a time: the refresh task runs on any CPU and the boot CPU
+    // paints once after the initcalls. A second one would mix two states of
+    // the panel; the first draws all there is.
+    static PAINTING: AtomicBool = AtomicBool::new(false);
+    let Some(_painting) = PaintClaim::try_acquire(&PAINTING) else {
+        return;
+    };
 
     // Skip-when-unchanged: re-render only when meaningful state changed
     // (see `change_signature`). A ~700µs full repaint at 5 Hz otherwise

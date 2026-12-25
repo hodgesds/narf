@@ -37,10 +37,11 @@
 //! retaining only the removed BOs would not preserve their translations.
 //! The next grant flushes stale translations before executing another IB.
 //!
-//! LINUX-GAP: `AMDGPU_VM_DELAY_UPDATE` is accepted and ignored. It asks the
-//! kernel to batch the page-table write until the next submission; this
-//! implementation performs CPU updates synchronously with the VA ioctl, so a
-//! delayed UNMAP, CLEAR or REPLACE waits for the space's jobs as well.
+//! LINUX-GAP: `AMDGPU_VM_DELAY_UPDATE` is honoured for the output syncobj
+//! only, which then gets no fence. It asks the kernel to batch the page-table
+//! write until the next submission; this implementation performs CPU updates
+//! synchronously with the VA ioctl, so a delayed UNMAP, CLEAR or REPLACE waits
+//! for the space's jobs as well.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -1450,25 +1451,51 @@ impl VmInner {
         removed
     }
 
-    /// `amdgpu_vm_bo_unmap`: drop the mapping record starting at `va`. Its
-    /// buffer comes back to the caller, which must clear the entries
-    /// (`retire_range`) before releasing it.
+    /// The mapping at `va` of the buffer `object`, or of a PRT range.
+    fn mapping_of(
+        map: &BTreeMap<u64, Entry>,
+        object: Option<&alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+        va: u64,
+    ) -> Result<Mapping, FsError> {
+        map.get(&va)
+            .filter(|entry| match (&entry.object, object) {
+                (Some(mapped), Some(object)) => alloc::sync::Arc::ptr_eq(&mapped.object, object),
+                (None, None) => true,
+                _ => false,
+            })
+            .map(|entry| entry.mapping)
+            .ok_or(FsError::NotFound)
+    }
+
+    /// `amdgpu_vm_bo_unmap`: drop the mapping of `object` (a PRT range for
+    /// `None`) that starts at `va`, whatever its size; ENOENT without one.
+    /// The caller clears the entries of the mapping it gets back
+    /// (`retire_range`) before it releases the buffer.
+    fn unmap_object(
+        &self,
+        object: Option<&alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+        va: u64,
+    ) -> Result<(Mapping, Vec<alloc::sync::Arc<MappedObject>>), FsError> {
+        let mut g = self.mappings.lock();
+        let map = g.get_or_insert_with(BTreeMap::new);
+        let mapping = Self::mapping_of(map, object, va)?;
+        let removed = map.remove(&va).and_then(|entry| entry.object);
+        Ok((mapping, removed.into_iter().collect()))
+    }
+
+    /// Take back the record of a mapping that was just made: the one that
+    /// starts at `va` with exactly `size` bytes. Its buffer comes back to the
+    /// caller, which must clear the entries (`retire_range`) before releasing
+    /// it.
     fn unmap(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
         let mut g = self.mappings.lock();
         let map = g.get_or_insert_with(BTreeMap::new);
-        Self::check_unmap(map, va, size)?;
-        let removed = map.remove(&va);
+        let removed = match map.get(&va).map(|e| e.mapping) {
+            Some(m) if m.size == size => map.remove(&va),
+            Some(_) => return Err(FsError::InvalidData),
+            None => return Err(FsError::NotFound),
+        };
         Ok(removed.and_then(|e| e.object).into_iter().collect())
-    }
-
-    /// UNMAP names an existing mapping exactly; Linux answers -ENOENT when
-    /// no mapping starts there.
-    fn check_unmap(map: &BTreeMap<u64, Entry>, va: u64, size: u64) -> Result<(), FsError> {
-        match map.get(&va) {
-            Some(e) if e.mapping.size == size => Ok(()),
-            Some(_) => Err(FsError::InvalidData),
-            None => Err(FsError::NotFound),
-        }
     }
 
     /// `amdgpu_vm_bo_clear_mappings` for `AMDGPU_VA_OP_CLEAR`: as `unmap`,
@@ -1638,6 +1665,7 @@ pub fn dispatch(
         return Err(FsError::Unsupported);
     }
     let bytes = copy_va_request(cmd, arg)?;
+    check_va_request(&bytes, vm, gem)?;
     let fences = snapshot_input_fences(&bytes, syncobjs)?;
     // A synchronous caller cannot park. In particular, do not take the
     // card gate and then wait for a producer which needs it to submit.
@@ -1684,6 +1712,10 @@ pub async fn dispatch_async(
         Ok(bytes) => bytes,
         Err(error) => return Some(Err(error)),
     };
+    // A request that cannot succeed is refused before anything is waited for.
+    if let Err(error) = check_va_request(&bytes, vm, gem) {
+        return Some(Err(error));
+    }
     // Linux amdgpu_gem_add_input_fence waits before drm_exec takes any
     // buffer reservations. Here placement admission excludes submissions,
     // including the producer of an input fence, so it must follow the wait.
@@ -1765,6 +1797,34 @@ fn copy_va_request(cmd: u32, arg: usize) -> Result<Vec<u8>, FsError> {
     unsafe { copy_in(arg, in_size) }
 }
 
+/// What `amdgpu_gem_va_ioctl` checks before it waits for anything: the
+/// address, then the flags, then the operation (EINVAL), then the buffer's
+/// handle (ENOENT). CLEAR and a PRT range name no buffer. Returns the address
+/// without its sign extension.
+fn check_va_request(
+    bytes: &[u8],
+    vm: &VmState,
+    gem: &crate::amdgpu_gem::GemState,
+) -> Result<u64, FsError> {
+    let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let va = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let va = validate_va(&vm.geometry, va, size, flags)?;
+    let buffer = match operation {
+        uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_UNMAP | uapi::AMDGPU_VA_OP_REPLACE => {
+            flags & uapi::AMDGPU_VM_PAGE_PRT == 0
+        }
+        uapi::AMDGPU_VA_OP_CLEAR => false,
+        _ => return Err(FsError::InvalidData),
+    };
+    if buffer && !gem.owns(handle) {
+        return Err(FsError::NotFound);
+    }
+    Ok(va)
+}
+
 /// The GEM_VA input-fence syncobjs (`input_fence_syncobj_handles`), if any:
 /// the handles the 64-byte `drm_amdgpu_gem_va` layout in `bytes` names,
 /// resolved to their current fences. No waiting — the caller waits in its
@@ -1839,39 +1899,45 @@ async fn wait_input_fences(
     }
 }
 
-/// The checks of a request that need no job to end. Returns its address
+/// The checks of a request that need no job to end: [`check_va_request`], and
+/// what the operation asks of its buffer, range or mapping. Returns its address
 /// without the hole.
 fn check_request(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
 ) -> Result<u64, FsError> {
+    let va = check_va_request(bytes, vm, gem)?;
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let va_raw = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
     let offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
     let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
-    let va = validate_va(&vm.geometry, va_raw, size, flags)?;
-    // The operation is checked after the address, as Linux checks it.
+    let prt = flags & uapi::AMDGPU_VM_PAGE_PRT != 0;
     match operation {
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE => {
             // A mapping must name a live buffer in THIS open's table, and must
             // fit inside it: `offset + size` past the end would map pages the
             // buffer does not own. A PRT range names no buffer.
-            let len = if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 {
+            let len = if prt {
                 None
             } else {
-                Some(gem.object(handle).ok_or(FsError::InvalidData)?.byte_len)
+                Some(gem.object(handle).ok_or(FsError::NotFound)?.byte_len)
             };
             verify_parameters(len, va, offset, size)?;
         }
         uapi::AMDGPU_VA_OP_UNMAP => {
+            let object = if prt {
+                None
+            } else {
+                Some(gem.object_unvalidated(handle).ok_or(FsError::NotFound)?)
+            };
             let mut mappings = vm.mappings.lock();
-            VmInner::check_unmap(mappings.get_or_insert_with(BTreeMap::new), va, size)?;
+            let map = mappings.get_or_insert_with(BTreeMap::new);
+            VmInner::mapping_of(map, object.as_ref(), va & !(GPU_PAGE_SIZE - 1))?;
         }
-        uapi::AMDGPU_VA_OP_CLEAR => verify_parameters(None, va, 0, size)?,
-        _ => return Err(FsError::InvalidData),
+        // CLEAR: `check_va_request` has refused every other operation.
+        _ => verify_parameters(None, va, 0, size)?,
     }
     Ok(va)
 }
@@ -1911,6 +1977,17 @@ fn dispatch_inner(
 
     // Again after a wait: another edit or a closed handle may have come first.
     let va = check_request(bytes, vm, gem)?;
+    // amdgpu_gem_update_timeline_node: an output syncobj that does not exist
+    // is ENOENT before the address space changes.
+    let timeline = if vm_timeline_syncobj_out == 0 {
+        None
+    } else {
+        let table = syncobjs.ok_or(FsError::NotFound)?.lock();
+        let obj = table
+            .get(vm_timeline_syncobj_out)
+            .map_err(|_| FsError::NotFound)?;
+        Some(obj.core().clone())
+    };
 
     match operation {
         // amdgpu_gem_va_ioctl: a PRT range names no buffer (the handle is
@@ -1940,7 +2017,7 @@ fn dispatch_inner(
             }
         }
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE => {
-            let object = gem.object(handle).ok_or(FsError::InvalidData)?;
+            let object = gem.object(handle).ok_or(FsError::NotFound)?;
             // The buffer's bytes are not known to be its own. A clear given
             // up later stops the space's jobs (`VmInner::clear_abandoned`).
             if object.clear_abandoned() {
@@ -1991,8 +2068,16 @@ fn dispatch_inner(
         // mapping to the freed list; amdgpu_vm_clear_freed clears the PTEs
         // and the BO reference goes after that.
         uapi::AMDGPU_VA_OP_UNMAP => {
-            let removed = vm.unmap(va, size)?;
-            vm.retire_range(va, size, removed);
+            let object = if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 {
+                None
+            } else {
+                Some(gem.object_unvalidated(handle).ok_or(FsError::NotFound)?)
+            };
+            // The request's size is not looked at, and its address is taken
+            // to the page (`saddr /= AMDGPU_GPU_PAGE_SIZE`).
+            let page = va & !(GPU_PAGE_SIZE - 1);
+            let (mapping, removed) = vm.unmap_object(object.as_ref(), page)?;
+            vm.retire_range(mapping.va, mapping.size, removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
             let removed = vm.clear(va, size);
@@ -2001,18 +2086,14 @@ fn dispatch_inner(
         _ => unreachable!("operation validated above"),
     }
 
-    if vm_timeline_syncobj_out != 0 {
-        if let Some(syncobjs) = syncobjs {
-            let table = syncobjs.lock();
-            let obj = table
-                .get(vm_timeline_syncobj_out)
-                .map_err(|_| FsError::NotFound)?;
-            let fence = crate::drm::syncobj::stub();
-            if vm_timeline_point != 0 {
-                obj.core().add_point(fence, vm_timeline_point);
-            } else {
-                obj.core().replace_fence(Some(fence));
-            }
+    // The update is complete: its fence is a signalled one. With DELAY_UPDATE
+    // Linux updates no page table here and gives the syncobj nothing.
+    if let Some(timeline) = timeline.filter(|_| flags & uapi::AMDGPU_VM_DELAY_UPDATE == 0) {
+        let fence = crate::drm::syncobj::stub();
+        if vm_timeline_point != 0 {
+            timeline.add_point(fence, vm_timeline_point);
+        } else {
+            timeline.replace_fence(Some(fence));
         }
     }
 

@@ -2126,6 +2126,67 @@ kernel_test_in!(
     native_hda_pm_system_fanout_suspends_and_resumes
 );
 
+/// A controller that fails to resume is reported and does not keep the ones
+/// after it asleep: each is a device of its own to `dpm_resume`.
+fn native_hda_pm_failed_resume_does_not_stop_the_others() -> TestResult {
+    use narf_power::device_pm::{DevicePmOps as _, DeviceSuspendError};
+    struct ControllersGuard {
+        len: usize,
+    }
+    impl Drop for ControllersGuard {
+        fn drop(&mut self) {
+            CONTROLLERS.lock().truncate(self.len);
+        }
+    }
+    let first = match Fixture::new() {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let failing = first.controller.as_ref().unwrap().clone();
+    // Parked while its codec still answers: the next fixture takes the model.
+    if failing.quiesce().is_err() {
+        return TestResult::Fail("quiesce the first controller");
+    }
+    let second = match Fixture::new() {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let other = second.controller.as_ref().unwrap().clone();
+    let _cguard = ControllersGuard {
+        len: CONTROLLERS.lock().len(),
+    };
+    for (addr, dev) in [(0xFEDC_0000, &failing), (0xFEDD_0000, &other)] {
+        CONTROLLERS.lock().push((
+            narf_bus::BusAddr::Mmio(narf_memory::PhysAddr::new(addr)),
+            dev.clone(),
+            0,
+        ));
+    }
+    if failing.system_suspend().is_err() || other.system_suspend().is_err() {
+        return TestResult::Fail("system suspend of both controllers");
+    }
+    // The first one cannot resume while something else holds its PM lock.
+    let Ok(held) = failing.lock_pm() else {
+        return TestResult::Fail("the PM lock of a sleeping controller");
+    };
+    let result = HdaSystemPm.resume();
+    drop(held);
+    if result != Err(DeviceSuspendError::DriverError) {
+        return TestResult::Fail("the failed resume was not reported");
+    }
+    if other.suspended.load(Ordering::Acquire) || other.ensure_active().is_err() {
+        return TestResult::Fail("a failed resume kept the next controller asleep");
+    }
+    if failing.system_sleep.load(Ordering::Acquire) {
+        return TestResult::Fail("the next use could not wake the controller that failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda",
+    native_hda_pm_failed_resume_does_not_stop_the_others
+);
+
 /// Minimal PCI power-state model for the `PciRuntimePm` wrapper
 /// test: no real config space, and the settle delay completes
 /// immediately (the default delay awaits a timer, which the
@@ -4171,6 +4232,53 @@ fn native_hda_pm_codec_state_change_wakes_a_parked_controller() -> TestResult {
 kernel_test_in!(
     "audio/hda/pm-wake",
     native_hda_pm_codec_state_change_wakes_a_parked_controller
+);
+
+/// While the system sleeps no runtime wake touches a parked controller (Linux
+/// `pm_runtime_disable`): the resume would take a controller that woke, and then
+/// lost its power, for one that runs. The resume sets it up again, also if
+/// something did wake it.
+fn native_hda_pm_codec_wake_waits_for_the_system_resume() -> TestResult {
+    let fixture = match Fixture::with(false, true) {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    dev.autosuspend_ms.store(10, Ordering::Release);
+    super::wait(|| false, 20);
+    if dev.autosuspend() != Autosuspend::Parked || dev.system_suspend().is_err() {
+        return TestResult::Fail("a parked controller goes through a system suspend");
+    }
+    // A plug event of codec 0 while the other CPUs still run.
+    // SAFETY: Fixture owns the fake MMIO until all test leases drop.
+    unsafe { dev.bar0.write16(REG_STATESTS, 1) };
+    if dev.autosuspend() != Autosuspend::Parked
+        || !dev.suspended.load(Ordering::Acquire)
+        || dev.ensure_active() != Err(HdaError::Suspended)
+    {
+        return TestResult::Fail("a runtime wake reached a controller of a sleeping system");
+    }
+    dev.jack_dirty.store(false, Ordering::Release);
+    // Not parked any more, as if a wake had come through.
+    dev.suspended.store(false, Ordering::Release);
+    if dev.system_resume().is_err()
+        || dev.suspended.load(Ordering::Acquire)
+        || !dev.jack_dirty.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("the system resume must set the controller up again");
+    }
+    // Runtime PM works again.
+    if dev.quiesce().is_err() || dev.ensure_active().is_err() {
+        return TestResult::Fail("the system resume must allow runtime wakes again");
+    }
+    if dev.system_resume().is_err() || dev.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("a resume without a suspend must leave the controller alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda/pm-wake",
+    native_hda_pm_codec_wake_waits_for_the_system_resume
 );
 
 /// Linux `hda_call_codec_suspend` runs `hda_cleanup_all_streams` before

@@ -902,14 +902,18 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             );
         }
     }
-    // Pump: RX drain + protocol-status watch at 1 ms.
+    // Pump: RX drain + protocol-status watch at 1 ms, on one CPU like
+    // every receive pump that polls.
     let pump = controller.clone();
-    narf_scheduler::spawn(async move {
-        loop {
-            pump.poll();
-            narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
-        }
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            loop {
+                pump.poll();
+                narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            }
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
     let _ = writeln!(
         narf_console::Writer,
         "  m_can {name}: bound {} at {:#x}, CREL {:#010x}, clock {} Hz, FD {}",

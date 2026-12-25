@@ -496,7 +496,11 @@ pub fn spawn_discovery_task(p: Arc<DpAltModePort>, label: String) {
     narf_scheduler::spawn(async move {
         let cap = narf_usbpd::bootstrap_usbpd_authority();
         loop {
-            match p.step(&cap) {
+            let step = {
+                let _work = p.port.lock_work().await;
+                p.step(&cap)
+            };
+            match step {
                 Ok(DpAltStep::Active(_)) => {
                     // Steady-state: poll for partner Attention
                     // (HPD / IRQ_HPD) VDMs.

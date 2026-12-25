@@ -353,6 +353,7 @@ fn spawn_tcpm_task(
         let mut last_logged_state = PortState::Unattached;
         let mut announced = false;
         loop {
+            let work = port.lock_work().await;
             let outcome = match port.step(&cap) {
                 Ok(o) => o,
                 Err(e) => {
@@ -365,6 +366,7 @@ fn spawn_tcpm_task(
                     if matches!(e, tcpm::SourceError::AuthorityRevoked) {
                         return;
                     }
+                    drop(work);
                     SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
                     continue;
                 }
@@ -386,7 +388,8 @@ fn spawn_tcpm_task(
                     announced = false;
                 }
             }
-            match outcome {
+            // The pause until the next step; none only yields.
+            let pause_ms = match outcome {
                 PortStepOutcome::SinkReady(c) | PortStepOutcome::SourceReady(c) => {
                     // A live contract (SNK_READY / SRC_READY): PD power
                     // operation mode, and the partner is PD capable — also
@@ -405,17 +408,13 @@ fn spawn_tcpm_task(
                         );
                         announced = true;
                     }
-                    SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
+                    Some(100)
                 }
-                PortStepOutcome::Idle(_) => {
-                    SleepUntil::new(Deadline::after_ms(25).as_instant()).await;
-                }
-                PortStepOutcome::Advanced(_) => {
-                    narf_scheduler::yield_now().await;
-                }
+                PortStepOutcome::Idle(_) => Some(25),
+                PortStepOutcome::Advanced(_) => None,
                 PortStepOutcome::BistEntered => {
                     let _ = writeln!(narf_console::Writer, "  tcpm: {} entered BIST", label);
-                    SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
+                    Some(100)
                 }
                 PortStepOutcome::RoleSwapped(next) => {
                     let _ = writeln!(
@@ -425,7 +424,7 @@ fn spawn_tcpm_task(
                         next
                     );
                     announced = false;
-                    narf_scheduler::yield_now().await;
+                    None
                 }
                 PortStepOutcome::DataRoleSwapped { now_dfp } => {
                     let _ = writeln!(
@@ -437,7 +436,7 @@ fn spawn_tcpm_task(
                     // PortState does not change on a DR swap, so the
                     // state-change branch above does not fire: sync here.
                     sync_typec_connector(&typec, &port).await;
-                    narf_scheduler::yield_now().await;
+                    None
                 }
                 PortStepOutcome::VconnSwapped { now_supplying } => {
                     typec_devices::tcpm_sync_class(&typec, &port);
@@ -451,12 +450,17 @@ fn spawn_tcpm_task(
                             "consumer"
                         }
                     );
-                    narf_scheduler::yield_now().await;
+                    None
                 }
                 PortStepOutcome::EprModeEntered => {
                     let _ = writeln!(narf_console::Writer, "  tcpm: {} entered EPR mode", label);
-                    narf_scheduler::yield_now().await;
+                    None
                 }
+            };
+            drop(work);
+            match pause_ms {
+                Some(ms) => SleepUntil::new(Deadline::after_ms(ms).as_instant()).await,
+                None => narf_scheduler::yield_now().await,
             }
         }
     });
