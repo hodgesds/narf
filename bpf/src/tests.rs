@@ -68,6 +68,7 @@ unsafe impl narf_tracing::TypedProbe for OtherTypedTraceSample {
 /// `load`/`asm`/`diff_run` helpers the hand-written cases use — there is one
 /// comparison in this crate and the fuzzer goes through it.
 mod jit_fuzz;
+mod perf;
 mod sockmap;
 
 // Minted once, at first use, and cached — `Cap::bootstrap_with` allocates an

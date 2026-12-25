@@ -11676,6 +11676,7 @@ unsafe fn enter_idle_state(
     plan: narf_power_core::executor::IdlePlan,
     armed: u32,
 ) -> bool {
+    stackful::user_perf_idle();
     tracepoint::cpu_idle(plan.state_index(), cpu);
     let entered = !narf_lib::deferred_wake::has_pending_local()
         // SAFETY: the caller's contract.

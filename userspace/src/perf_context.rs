@@ -22,7 +22,7 @@
 //!   so. A walk may thus use each event it finds, in an interrupt too, and never
 //!   has the last reference to one.
 //! - So nothing that may drop an event runs with one of these locks held, and
-//!   none is taken in an NMI.
+//!   an NMI only tries them.
 //! - A list makes room with its lock free. The timer's interrupt waits for that
 //!   lock, maybe on top of a wait for the allocator's.
 //!
@@ -271,7 +271,8 @@ pub(super) fn lock(cpu: usize, task: u64) -> Contexts {
     Contexts { task, cpu }
 }
 
-/// [`lock`], if nothing has one of the two locks.
+/// [`lock`], if nothing has one of the two locks. For any context: an NMI may
+/// have interrupted who has one, or stay between two others for a moment.
 pub(super) fn try_lock(cpu: usize, task: u64) -> Option<Contexts> {
     let cpu = CPUS[cpu].0.try_lock()?;
     let task = if task == NO_TASK {

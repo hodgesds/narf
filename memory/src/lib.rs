@@ -118,13 +118,14 @@ mod tests;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
-    install_shared_frame_hooks, install_shared_page_write_hooks, max_map_count, pagemap,
-    set_max_map_count, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
-    NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
-    RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    install_shared_frame_hooks, install_shared_page_write_hooks, kernel_page_size,
+    kernel_phys_addr, max_map_count, pagemap, set_max_map_count,
+    with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
+    AddressSpaceError, BrkUpdateResult, ClearRefs, Conform, FileFaultError, FixedRelocationError,
+    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared,
+    MremapLimits, NofaultReader, NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata,
+    RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice,
+    ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
