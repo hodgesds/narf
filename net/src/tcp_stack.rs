@@ -921,17 +921,20 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     // drops. Without this step every packet reaching the stack was
     // delivered as if addressed to us.
     {
+        use crate::ip_local::{handle_martian, martian, Martian};
         let decided = ctx.packet();
         if let Some((ip, _)) = parse_ipv4(decided) {
             // `ip_route_input_slow` → `martian_source` /
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
             let (src, dst) = (ip.src_ip, ip.dst_ip);
-            if crate::ip_local::is_martian(net_ns_id, iface_in, src, dst, ip.protocol) {
+            if let Some(why) = martian(net_ns_id, iface_in, src, dst, ip.protocol) {
+                handle_martian(why, iface_in, eth, src, dst);
                 return;
             }
             if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
                 RP_FILTER_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
             if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
