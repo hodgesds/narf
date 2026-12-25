@@ -621,6 +621,29 @@ fn mcu_tx_packet_id_distinguishes_ack_from_status_request() -> TestResult {
     // unicast RA; neither it nor a raw ToDS fragment is a no-ACK frame.
     let mut ethernet = [0xff; 14];
     ethernet[12..14].copy_from_slice(&[8, 0]);
+    // `MT_TXD1_ETH_802_3` tells an EtherType from the length of an 802.3
+    // frame.
+    let mut length = [0xff; 17];
+    length[12..17].copy_from_slice(&[0, 3, 0x42, 0x42, 3]);
+    let station = |frame: &[u8]| {
+        packet_tx::connac3_station_data(
+            crate::mt7921::vif_slots::Link::HOME,
+            frame,
+            0x1000,
+            1,
+            true,
+            None,
+            false,
+            false,
+        )
+    };
+    if packet_tx::ethernet(&ethernet, 0x1000, 1, 1, true).map(|h| h[5] & 0x80) != Ok(0x80)
+        || packet_tx::ethernet(&length, 0x1000, 1, 1, true).map(|h| h[5] & 0x80) != Ok(0)
+        || station(&ethernet).map(|h| h[6] & 0x10) != Ok(0x10)
+        || station(&length).map(|h| h[6] & 0x10) != Ok(0)
+    {
+        return TestResult::Fail("802.3 length described as an EtherType, or refused");
+    }
     for qos in [false, true] {
         let header = packet_tx::ethernet_qos(&ethernet, 0x1000, 1, 1, true, qos).unwrap();
         if header[20..24] != [1, 0, 0, 0] || header[12] & 1 != 0 {

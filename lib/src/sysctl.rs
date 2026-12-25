@@ -167,6 +167,30 @@ pub mod ipv4 {
     /// 0 (the Linux default).
     static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.ipv4.conf.all.accept_local`: take packets that have one of this
+    /// host's own addresses as their source from a device. On for a device
+    /// when this or its own value is (`IN_DEV_ORCONF`). Linux default 0.
+    pub static ACCEPT_LOCAL_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.accept_local`, seeding new devices.
+    pub static ACCEPT_LOCAL_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.route_localnet`: 127.0.0.0/8 is not martian on a
+    /// device other than `lo`. On for a device when this or its own value is
+    /// (`IN_DEV_ORCONF`). Linux default 0.
+    pub static ROUTE_LOCALNET_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.route_localnet`, seeding new devices.
+    pub static ROUTE_LOCALNET_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.log_martians`: log packets with impossible
+    /// addresses. On for a device when this or its own value is
+    /// (`IN_DEV_ORCONF`). Linux default 0.
+    pub static LOG_MARTIANS_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.log_martians`, seeding new devices.
+    pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
     fn count_rp_filter_devices(g: &BTreeMap<String, DevConf>) {
         let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
@@ -191,6 +215,23 @@ pub mod ipv4 {
         forwarding: u32,
         send_redirects: u32,
         rp_filter: u32,
+        accept_local: u32,
+        route_localnet: u32,
+        log_martians: u32,
+    }
+
+    impl DevConf {
+        /// What a new device starts with (`devconf_dflt`).
+        fn seeded() -> Self {
+            Self {
+                forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
+                send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
+                rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
+                accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+                route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
+                log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+            }
+        }
     }
 
     /// Per-interface conf, for interfaces that have been seeded. Absent means
@@ -327,15 +368,6 @@ pub mod ipv4 {
         }
     }
 
-    /// What `conf.default` gives an interface.
-    fn seeded() -> DevConf {
-        DevConf {
-            forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-            send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-            rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-        }
-    }
-
     /// Set one interface's `conf.<dev>.forwarding`. Affects only that
     /// interface, as writing the per-device key does in Linux.
     pub fn set_device_forwarding(iface: &str, on: bool) {
@@ -344,9 +376,11 @@ pub mod ipv4 {
         match g.get_mut(iface) {
             Some(d) => d.forwarding = v,
             None => {
-                let mut d = seeded();
-                d.forwarding = v;
-                g.insert(String::from(iface), d);
+                let conf = DevConf {
+                    forwarding: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
             }
         }
     }
@@ -380,9 +414,11 @@ pub mod ipv4 {
         match g.get_mut(iface) {
             Some(d) => d.send_redirects = v,
             None => {
-                let mut d = seeded();
-                d.send_redirects = v;
-                g.insert(String::from(iface), d);
+                let conf = DevConf {
+                    send_redirects: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
             }
         }
     }
@@ -418,7 +454,7 @@ pub mod ipv4 {
         if g.contains_key(iface) {
             return;
         }
-        g.insert(String::from(iface), seeded());
+        g.insert(String::from(iface), DevConf::seeded());
         count_rp_filter_devices(&g);
     }
 
@@ -437,9 +473,11 @@ pub mod ipv4 {
         match g.get_mut(iface) {
             Some(d) => d.rp_filter = v,
             None => {
-                let mut d = seeded();
-                d.rp_filter = v;
-                g.insert(String::from(iface), d);
+                let conf = DevConf {
+                    rp_filter: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
             }
         }
         count_rp_filter_devices(&g);
@@ -449,6 +487,93 @@ pub mod ipv4 {
     /// goes.
     pub fn has_device_conf(iface: &str) -> bool {
         DEV_CONF.lock().contains_key(iface)
+    }
+
+    /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
+    pub fn accept_local(iface: &str) -> bool {
+        ACCEPT_LOCAL_ALL.load(Ordering::Relaxed) != 0 || device_accept_local_value(iface) != 0
+    }
+
+    /// The raw per-interface `accept_local` value, as procfs prints it.
+    pub fn device_accept_local_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.accept_local,
+            None => ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.accept_local`.
+    pub fn set_device_accept_local(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.accept_local = v,
+            None => {
+                let conf = DevConf {
+                    accept_local: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+    }
+
+    /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
+    pub fn route_localnet(iface: &str) -> bool {
+        ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
+    }
+
+    /// The raw per-interface `route_localnet` value, as procfs prints it.
+    pub fn device_route_localnet_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.route_localnet,
+            None => ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.route_localnet`.
+    pub fn set_device_route_localnet(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.route_localnet = v,
+            None => {
+                let conf = DevConf {
+                    route_localnet: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+    }
+
+    /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
+    pub fn log_martians(iface: &str) -> bool {
+        LOG_MARTIANS_ALL.load(Ordering::Relaxed) != 0 || device_log_martians_value(iface) != 0
+    }
+
+    /// The raw per-interface `log_martians` value, as procfs prints it.
+    pub fn device_log_martians_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.log_martians,
+            None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.log_martians`.
+    pub fn set_device_log_martians(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.log_martians = v,
+            None => {
+                let conf = DevConf {
+                    log_martians: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
     }
 
     /// Drop an interface's settings when it goes away.
@@ -488,6 +613,12 @@ pub mod ipv4 {
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);
         RP_FILTER_DEFAULT.store(0, Ordering::Relaxed);
+        ACCEPT_LOCAL_ALL.store(0, Ordering::Relaxed);
+        ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
+        ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
+        ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         DEV_CONF.lock().clear();
         RP_FILTER_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);

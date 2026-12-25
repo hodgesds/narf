@@ -8,6 +8,39 @@ use crate::mt7921::{ap_wire, firmware_transport::Error};
 use alloc::collections::BTreeMap;
 use narf_wireless::StationConfig;
 
+/// What the TX status of the frames sent to a station adds up to.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TxStatus {
+    /// `wcid->stats.tx_failed`.
+    pub failed: u32,
+    /// `status_stats.lost_packets`.
+    lost: u32,
+    /// `status_stats.last_pkt_time`: the last acknowledged frame.
+    last_ack_ns: u64,
+}
+impl TxStatus {
+    /// `ieee80211_tx_status_ext` with `ieee80211_lost_packet` for one frame:
+    /// the number of lost packets to report, once `STA_LOST_PKT_THRESHOLD`
+    /// frames in a row had no acknowledgement and `STA_LOST_PKT_TIME` passed
+    /// since the last one that had.
+    pub fn frame_done(&mut self, acked: bool, now: u64) -> Option<u32> {
+        const STA_LOST_PKT_THRESHOLD: u32 = 50;
+        const STA_LOST_PKT_TIME_NS: u64 = 1_000_000_000;
+        if acked {
+            self.lost = 0;
+            self.last_ack_ns = now;
+            return None;
+        }
+        self.lost = self.lost.saturating_add(1);
+        if self.lost < STA_LOST_PKT_THRESHOLD
+            || now.saturating_sub(self.last_ack_ns) <= STA_LOST_PKT_TIME_NS
+        {
+            return None;
+        }
+        Some(core::mem::take(&mut self.lost))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Peer {
     pub config: StationConfig,
@@ -15,6 +48,7 @@ pub(super) struct Peer {
     pub rates: u16,
     pub associated: bool,
     pub authorized: bool,
+    pub tx: TxStatus,
 }
 impl core::fmt::Debug for Peer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -145,6 +179,7 @@ impl Peer {
             rates,
             associated: false,
             authorized,
+            tx: TxStatus::default(),
         })
     }
 }
