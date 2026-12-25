@@ -274,7 +274,10 @@ pub(super) fn read_message_or_park(
     copy: impl FnMut(&[u8]) -> Result<(), u64>,
 ) {
     match read_message(device, count, copy) {
-        Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Ok(read) => {
+            endpoint.accessed();
+            ctx.set_return(SyscallReturn::ok(read as u64));
+        }
         Err(errno) if waits_for_message(endpoint, errno) => wait_for_message(ctx, endpoint),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }

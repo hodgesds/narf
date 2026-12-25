@@ -19,7 +19,7 @@ pub(super) fn write_message(
             fetch(at, part).map_err(|_| narf_filesystem::FsError::BadAddress)
         })
         .map_err(copy_fs_errno)?;
-    crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    endpoint.modified();
     Ok(written)
 }
 
