@@ -898,9 +898,10 @@ mod zp {
     pub const EFI64_LOADER_SIGNATURE: u32 = 0x3436_4c45;
     /// `screen_info.capabilities`: 64-bit `lfb_base`.
     pub const VIDEO_CAPABILITY_64BIT_BASE: u32 = 1 << 1;
-    /// `type_of_loader`: 0xFF = undefined/other, the honest value
-    /// for a loader with no assigned ID.
-    pub const TYPE_OF_LOADER_OTHER: u8 = 0xff;
+    /// `type_of_loader`: 0xD is kexec-tools, which Linux's own
+    /// `kexec_file_load` gives too. It tells the next kernel that a
+    /// kernel ran before it; 0xFF (no assigned ID) would not.
+    pub const TYPE_OF_LOADER_KEXEC: u8 = 0xd0;
 }
 
 /// Build the zero page for the next kernel into `page` (zeroed
@@ -977,7 +978,7 @@ pub fn build_zero_page(page: &mut [u8], handoff: &Handoff<'_>) -> Result<(), Kex
     let mut put = |at: usize, bytes: &[u8]| {
         page[at..at + bytes.len()].copy_from_slice(bytes);
     };
-    put(off::HDR_TYPE_OF_LOADER, &[zp::TYPE_OF_LOADER_OTHER]);
+    put(off::HDR_TYPE_OF_LOADER, &[zp::TYPE_OF_LOADER_KEXEC]);
     put(
         off::HDR_RAMDISK_IMAGE,
         &(ramdisk_image as u32).to_le_bytes(),

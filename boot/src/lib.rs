@@ -50,6 +50,23 @@ pub use narf_boot_protocol::bzimage as bzimage_protocol;
 pub use narf_boot_protocol::kexec;
 pub use narf_boot_protocol::{kexec_admission, kexec_execute, kexec_purgatory};
 
+/// Set by `parse_raw` when another kernel handed over.
+static AFTER_KEXEC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn record_after_kexec() {
+    AFTER_KEXEC.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether another kernel ran before this one and handed over by
+/// kexec, so that devices may still hold that kernel's state. Known for
+/// the bzImage handoff on x86_64, from the loader ID in the zero page.
+/// False for every other entry: a kexec through the multiboot2 header is
+/// not told from a boot loader, and aarch64 has no kexec entry yet.
+pub fn after_kexec() -> bool {
+    AFTER_KEXEC.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Bootloader-supplied kernel command-line as a `&'static str`.
 /// Empty before the per-arch `parse_raw` runs, or when the loader
 /// passed no cmdline.
