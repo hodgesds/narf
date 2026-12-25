@@ -20,7 +20,7 @@
 //! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
 //! `boot_id` one generated at first read and then fixed for the boot
 //! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
-//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! `csprng` pool (`csprng::fill`) and always answer, also while
 //! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
@@ -99,7 +99,7 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
 /// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
 fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    crate::csprng::random_id_bytes(&mut bytes);
+    crate::csprng::fill(&mut bytes);
     fmt_uuid(bytes)
 }
 
@@ -624,6 +624,18 @@ fn read_sched_rt_period_us() -> String {
 fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
     let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
     if narf_scheduler::tunables::set_rt_period_us(n) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+
+fn read_sched_cfs_bandwidth_slice_us() -> String {
+    format!("{}\n", narf_scheduler::tunables::cfs_bandwidth_slice_us())
+}
+fn write_sched_cfs_bandwidth_slice_us(v: &str) -> Result<(), FsError> {
+    let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
+    if narf_scheduler::tunables::set_cfs_bandwidth_slice_us(n) {
         Ok(())
     } else {
         Err(FsError::InvalidData)
@@ -1259,6 +1271,12 @@ pub fn register_all() {
         path: "kernel/sched_rt_period_us",
         read: read_sched_rt_period_us,
         write: Some(write_sched_rt_period_us),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_cfs_bandwidth_slice_us",
+        read: read_sched_cfs_bandwidth_slice_us,
+        write: Some(write_sched_cfs_bandwidth_slice_us),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -2255,6 +2273,32 @@ fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_rt_period_us_default
+);
+
+/// `sched_cfs_bandwidth_slice_us`: 5000 unless set, and at least 1.
+fn smoke_kernel_sched_cfs_bandwidth_slice_us() -> TestResult {
+    use narf_scheduler::tunables;
+
+    let restore = tunables::set_cfs_bandwidth_slice_us;
+    register_all();
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    let default = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let refused = write_sched_cfs_bandwidth_slice_us("0").is_err();
+    let set = write_sched_cfs_bandwidth_slice_us("2500").is_ok();
+    let after = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    if default.as_deref() != Some("5000\n")
+        || !refused
+        || !set
+        || after.as_deref() != Some("2500\n")
+    {
+        return TestResult::Fail("kernel/sched_cfs_bandwidth_slice_us mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_cfs_bandwidth_slice_us
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

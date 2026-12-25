@@ -460,6 +460,7 @@ fn smoke_rtl8126_model() -> TestResult {
         xid: 0,
         mac_version: MacVersion::Ver70,
         mtu: IrqSafeSpinLock::new(1500),
+        rx_mode: IrqSafeSpinLock::new(crate::r8169::default_rx_mode(super::VER)),
         wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
         link_up: false,
         suspended: AtomicBool::new(false),
@@ -644,6 +645,7 @@ impl TxTimeoutFixture {
             xid: 0,
             mac_version: MacVersion::Ver70,
             mtu: IrqSafeSpinLock::new(1500),
+            rx_mode: IrqSafeSpinLock::new(crate::r8169::default_rx_mode(super::VER)),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up: true,
             suspended: AtomicBool::new(false),
@@ -988,3 +990,48 @@ fn smoke_rtl8126_ipv6_tso_csum_prep() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_ipv6_tso_csum_prep);
+
+/// `rtl_set_rx_mode`: promiscuity, all-multicast and the hash reach RxConfig and
+/// MAR0, the other bits of RxConfig stay, and a reset loses nothing.
+fn smoke_rtl8126_rx_mode_fixture() -> TestResult {
+    use super::{RCR_MXDMA_UNLIMITED, REG_MAR0, REG_RCR, RX_PAUSE_SLOT_ON, VER};
+    use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
+    const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
+    const REST: u32 = RCR_MXDMA_UNLIMITED | RX_PAUSE_SLOT_ON;
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // SAFETY: fixture-owned fake MMIO.
+    let read = |register: u64| unsafe { device.mmio.read32(register) };
+    // SAFETY: as above.
+    let write = |register: u64, value: u32| unsafe { device.mmio.write32(register, value) };
+    write(REG_RCR, REST);
+    for (promisc, allmulti, accept) in [
+        (true, false, 0x0f),
+        (false, true, 0x0e),
+        (true, true, 0x0f),
+        (false, false, 0x0e),
+    ] {
+        device.set_rx_filter(promisc, allmulti, &[GROUP]);
+        let all = allmulti || !STACK_REGISTERS_MC_GROUPS;
+        let want = crate::rtl8168::mac::rx_mode(VER, promisc, all, &[GROUP]);
+        let hash = (want.mar0, want.mar4);
+        if want.accept != accept
+            || read(REG_RCR) != REST | accept
+            || (read(REG_MAR0), read(REG_MAR0 + 4)) != hash
+        {
+            return TestResult::Fail("rtl8126 does not take the receive mode");
+        }
+        // The chip reset clears the hash; the fake one does not.
+        write(REG_MAR0, 0);
+        write(REG_MAR0 + 4, 0);
+        if device.recover().is_err()
+            || read(REG_RCR) & 0x3f != accept
+            || (read(REG_MAR0), read(REG_MAR0 + 4)) != hash
+        {
+            return TestResult::Fail("rtl8126 recovery lost the receive mode");
+        }
+        write(REG_RCR, REST);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_rx_mode_fixture);

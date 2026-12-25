@@ -42,6 +42,7 @@ mod item_limits;
 mod member_selection;
 mod metadata_times;
 mod mirror_repair;
+mod node_check;
 mod ordered_data;
 mod overwrite_cost;
 mod release_cost;
@@ -3949,8 +3950,8 @@ kernel_test_in!(
 /// #680; the minix/FAT smokes of the same name are the shape): the
 /// generation lives in the shared core, keyed by (fs tree, inode),
 /// so every open of one file reports the same value and a mutation
-/// through any open — or the inode's destruction, or a create that
-/// recycles its number — moves it for all of them.
+/// through any open — or the inode's destruction — moves it for all of
+/// them. A deleted file's number and generation go to no other file.
 fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_fixture() {
@@ -4033,9 +4034,9 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     if doomed.mmap_cache_generation() != dg || read_all(&doomed, 8).as_deref() != Some(b"bye") {
         return TestResult::Fail("unlink invalidated a still-open inode's contents");
     }
-    // Inode numbers are issued max+1: the next create reuses the
-    // highest freed number, and the recycled file must not inherit
-    // its predecessor's generation.
+    // An inode number is given once while the filesystem is mounted
+    // (`btrfs_get_free_objectid`): neither while the deleted file is open nor
+    // after its eviction does another file get it.
     let victim = match poll_once(root.create("gen-last.dat")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create gen-last.dat failed"),
@@ -4053,27 +4054,28 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
         _ => return TestResult::Fail("create while victim open failed"),
     };
     if still_open.ino() == victim_ino {
-        return TestResult::Fail("still-open inode number was recycled");
+        return TestResult::Fail("the number of an open deleted file was given again");
     }
+    let highest = still_open.ino();
     drop(victim);
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
     }
-    // The victim's last handle went after its unlink, so its number is free
-    // once the delayed iputs have evicted it.
+    // The victim's last handle went after its unlink: the delayed iputs evict
+    // it.
     if poll_once(vol.run_delayed_iputs()).is_none() {
         return TestResult::Fail("the delayed iputs did not finish");
     }
-    let recycled = match poll_once(root.create("gen-recycled.dat")) {
+    let next = match poll_once(root.create("gen-next.dat")) {
         Some(Ok(f)) => f,
-        _ => return TestResult::Fail("create gen-recycled.dat failed"),
+        _ => return TestResult::Fail("create gen-next.dat failed"),
     };
-    if recycled.ino() != victim_ino {
-        return TestResult::Fail("inode number was not recycled; test premise broken");
+    if next.ino() <= highest {
+        return TestResult::Fail("the number of a deleted file was given again");
     }
-    if recycled.mmap_cache_generation() == Some(vg) {
-        return TestResult::Fail("recycled inode inherited its predecessor's generation");
+    if next.mmap_cache_generation() == Some(vg) {
+        return TestResult::Fail("a new file has the generation of a deleted one");
     }
     // A directory is not a cacheable file.
     let dir = match poll_once(root.lookup_async("subdir")) {
@@ -8133,6 +8135,57 @@ fn smoke_btrfs_zstd_window_is_limited() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_window_is_limited);
+
+/// A zstd block decodes to at most `Block_Maximum_Size`, the smaller of the
+/// window and 128 KiB (RFC 8878 section 3.1.1.2.4); a frame with a larger one
+/// is refused. A block below it is decoded.
+fn smoke_btrfs_zstd_block_is_limited() -> TestResult {
+    // An RLE block of eight bytes, then a last compressed block without
+    // literals: `copies` sequences whose three codes are RLE coded, each a
+    // match of 65539 bytes with 16 zero extra bits.
+    let decode = |window: u8, copies: u8| {
+        let size = 7 + 2 * copies;
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, window];
+        frame.extend_from_slice(&[0x42, 0, 0, b'n']);
+        frame.extend_from_slice(&[(size << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&[0, copies, 0x54, 0, 0, 52]);
+        frame.resize(frame.len() + 2 * usize::from(copies), 0);
+        frame.push(1);
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match decode(7 << 3, 1) {
+        Some(data) if data.len() == 8 + 65539 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 64 KiB did not decode"),
+    }
+    if decode(0, 1).is_some() {
+        return TestResult::Fail("a block larger than its frame's window was decoded");
+    }
+    if decode(7 << 3, 2).is_some() {
+        return TestResult::Fail("a block larger than 128 KiB was decoded");
+    }
+    // The decoder that refused a frame decodes the next one.
+    if decode(7 << 3, 1).is_none() {
+        return TestResult::Fail("a frame after a refused one did not decode");
+    }
+    // One last compressed block in a window of 1 KiB: literals that are one
+    // byte repeated, and no sequences.
+    let literals = |size: u32| {
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+        frame.extend_from_slice(&[(5 << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&((size << 4) | 0b1101).to_le_bytes()[..3]);
+        frame.extend_from_slice(b"n\0");
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match literals(1000) {
+        Some(data) if data.len() == 1000 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 1000 literals did not decode"),
+    }
+    if literals(2000).is_some() {
+        return TestResult::Fail("more literals than the frame's window were decoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_block_is_limited);
 
 fn smoke_btrfs_lzo_read() -> TestResult {
     use narf_filesystem::FsInstance;

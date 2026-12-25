@@ -75,6 +75,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ip_fragment::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
+    alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
@@ -146,11 +147,15 @@ pub mod netlink_crypto;
 pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
+pub mod netlink_nft;
+#[cfg(any(test, feature = "kernel-test"))]
+mod netlink_nft_tests;
 pub mod netlink_route;
 pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
+mod per_net;
 pub mod pkt;
 pub mod pkt_coap;
 pub mod pkt_dhcp;

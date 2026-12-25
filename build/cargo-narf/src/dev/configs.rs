@@ -382,6 +382,18 @@ pub const GPU_KEYS: &[&str] = &["amdgpu", "intel"];
 /// btrfs have no path-serving `.ko` yet.
 pub const FS_KEYS: &[&str] = &["minix", "iso9660", "fat", "exfat"];
 
+/// Per-driver keys of `[drivers.sound]` (#4080 remainder): the
+/// dual-build audio leaves. `snd_dummy` is the PCM+mixer KABI
+/// reference consumer with a real card body, so `"m"` is valid
+/// and stages `narf-drivers-audio-snd-dummy`; `hda`/`acp` bodies
+/// are registration-only in the `.ko` until they port onto
+/// `kabi_sound`, so their `"m"` stays a hard error through the
+/// [`MODULE_CRATES`] gate. `"n"`/`"m"` suppress the built-in
+/// initcall registration through the audio facade's
+/// `*-no-builtin` features, forwarded by frame (bluetooth shape);
+/// the ALSA core stays built in for the `.ko` to register into.
+pub const SOUND_KEYS: &[&str] = &["hda", "acp", "snd_dummy"];
+
 /// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
 /// crates under `drivers/usb/` (#4080 remainder item 1). Every
 /// leaf's `.ko` is real and CI build-module covers all eleven;
@@ -423,7 +435,7 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (57 of 69: 15 net + 4 storage + `intel_npu` + 4 fs
+/// Valid `"m"` keys (58 of 72: 15 net + 4 storage + `intel_npu` + 4 fs + 1 sound
 /// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
 /// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
@@ -525,11 +537,13 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   facade's `virtio-blk-module-only` suppression leaves the
 ///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (10 keys): every other net key (`bnxt`, `cxgb4`,
+/// NOT valid `"m"` (12 keys): every other net key (`bnxt`, `cxgb4`,
 /// `e100`, `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
-/// `smartpqi`, `vmd` — tracker #3944 remainder) plus `ata_piix` and
+/// `smartpqi`, `vmd` — remainder #3955) plus `ata_piix` and
 /// `pvscsi`, built in only (the SCSI disk layer under them has no
-/// block KABI path yet); `e100` has no module form yet either.
+/// block KABI path yet), and the gpu keys (`amdgpu`, `intel`),
+/// registration-only until the datapath KABI (#3976); `e100` has
+/// no module form yet either. Census: `modules/CONVERSION_CENSUS.md`.
 /// The others split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
@@ -642,6 +656,7 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("fs", "iso9660", "narf-drivers-fs-iso9660"),
     ("fs", "fat", "narf-drivers-fs-fat"),
     ("fs", "exfat", "narf-drivers-fs-exfat"),
+    ("sound", "snd_dummy", "narf-drivers-audio-snd-dummy"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -733,6 +748,8 @@ pub struct DriverConfig {
     pub gpu: BTreeMap<&'static str, Selection>,
     /// `[drivers.fs]`, one entry per key in [`FS_KEYS`].
     pub fs: BTreeMap<&'static str, Selection>,
+    /// `[drivers.sound]`, one entry per key in [`SOUND_KEYS`].
+    pub sound: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -760,6 +777,7 @@ impl DriverConfig {
             virtio: VIRTIO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             gpu: GPU_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             fs: FS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            sound: SOUND_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -865,6 +883,7 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "virtio" => (VIRTIO_KEYS, &mut config.virtio),
                 "gpu" => (GPU_KEYS, &mut config.gpu),
                 "fs" => (FS_KEYS, &mut config.fs),
+                "sound" => (SOUND_KEYS, &mut config.sound),
                 other => {
                     bail!(
                         "unknown table in {}: [drivers.{other}] has no selection surface yet",
@@ -1002,6 +1021,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("virtio", &config.virtio),
         ("gpu", &config.gpu),
         ("fs", &config.fs),
+        ("sound", &config.sound),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -1160,6 +1180,15 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
             features.push(format!("fs-{key}-no-builtin"));
         }
     }
+    // Sound leaves: audio facade always linked (bluetooth shape);
+    // "n"/"m" suppress the built-in initcall registration, "m"
+    // additionally staging the .ko (snd_dummy only — hda/acp "m"
+    // never reaches here, the MODULE_CRATES gate refuses it).
+    for (key, selection) in &config.sound {
+        if *selection != Selection::Yes {
+            features.push(format!("sound-{}-no-builtin", key.replace('_', "-")));
+        }
+    }
     Ok(ResolvedConfig {
         no_default_features: true,
         features,
@@ -1233,6 +1262,30 @@ mod tests {
             if let Some(module) = config.modules.first() {
                 assert_eq!(module.package, "narf-accel");
             }
+        }
+    }
+
+    #[test]
+    fn sound_config_snd_dummy_m_hda_acp_m_refused() {
+        let config =
+            resolve_text("[drivers.sound]\nsnd_dummy = \"m\"\n").expect("snd_dummy m resolves");
+        assert!(config
+            .features
+            .iter()
+            .any(|f| f == "sound-snd-dummy-no-builtin"));
+        assert_eq!(config.modules.len(), 1);
+        assert_eq!(config.modules[0].package, "narf-drivers-audio-snd-dummy");
+        for key in ["hda", "acp"] {
+            assert!(
+                resolve_text(&format!("[drivers.sound]\n{key} = \"m\"\n")).is_err(),
+                "{key} m must stay a hard error until its body ports onto kabi_sound"
+            );
+            let config = resolve_text(&format!("[drivers.sound]\n{key} = \"n\"\n"))
+                .expect("sound n resolves");
+            assert!(config
+                .features
+                .iter()
+                .any(|f| f == &format!("sound-{key}-no-builtin")));
         }
     }
 
@@ -1325,7 +1378,7 @@ mod tests {
         assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
         assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
         let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
-        let groups: [(&str, &[&str]); 13] = [
+        let groups: [(&str, &[&str]); 14] = [
             ("net", NET_KEYS),
             ("storage", STORAGE_KEYS),
             ("accel", &["intel_npu"]),
@@ -1339,6 +1392,7 @@ mod tests {
             ("virtio", VIRTIO_KEYS),
             ("gpu", GPU_KEYS),
             ("fs", FS_KEYS),
+            ("sound", SOUND_KEYS),
         ];
         let mut expressed = 0;
         for (group, keys) in groups {
@@ -1356,8 +1410,8 @@ mod tests {
         }
         // 19 net + 10 storage + 1 accel + 8 platform + 1 serial +
         // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
-        // 1 video + 1 virtio + 2 gpu + 4 fs.
-        assert_eq!(expressed, 69);
+        // 1 video + 1 virtio + 2 gpu + 4 fs + 3 sound.
+        assert_eq!(expressed, 72);
         assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
         assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
@@ -1423,6 +1477,13 @@ mod tests {
         let mut fs: Vec<&str> = FS_KEYS.to_vec();
         fs.sort_unstable();
         expected.extend(fs.iter().map(|key| format!("fs-{key}-no-builtin")));
+        let mut sound: Vec<&str> = SOUND_KEYS.to_vec();
+        sound.sort_unstable();
+        expected.extend(
+            sound
+                .iter()
+                .map(|key| format!("sound-{}-no-builtin", key.replace('_', "-"))),
+        );
         assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));

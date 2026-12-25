@@ -725,6 +725,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// directory's `st_mtim` to the nanosecond.
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
         narf_filesystem::InodeAttrs {
+            // LINUX-GAP: a read does not move it (`btrfs_dirty_inode`). Every
+            // change of an inode is a tree update here, which a read would
+            // have to wait for.
             atime_ns: self.inode().atime_ns(),
             ctime_ns: self.inode().ctime_ns(),
             mtime_ns: self.inode().mtime_ns(),
@@ -1574,11 +1577,9 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// node of this volume's trees — each bumps before it mutates —
     /// through the write engine when an inode is destroyed (a final
     /// `unlink`, a rename whose destination is destroyed, both bump
-    /// there), or at `create`, which bumps the new inode's key
-    /// because inode numbers are issued max+1 and a freed number is
-    /// reissued. Snapshots and subvolume creation mint a new tree
-    /// (no entries under it: a tree id is given once), and COW
-    /// guarantees a write never
+    /// there), or at `create`, which bumps the new inode's key.
+    /// Inode numbers and tree ids are given once while the
+    /// filesystem is mounted, and COW guarantees a write never
     /// mutates a shared extent in place, so no path changes one
     /// file's bytes under another file's key. Every node of one
     /// inode reports the same value, so a mutation through any one

@@ -703,6 +703,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             }
             p
         }
+        Err(narf_bpf::LoadError::NoMemory) => return -ENOMEM,
         Err(narf_bpf::LoadError::AuthorityRevoked) => {
             return log
                 .emit("program load authority was revoked\n")
@@ -717,6 +718,9 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             };
         }
     };
+    // "Upon success of bpf_prog_alloc_id(), the BPF prog is effectively publicly
+    // exposed ... perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_LOAD, 0)".
+    crate::perf_event::on_bpf_load(&prog);
 
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(ProgFile::new(prog));
@@ -730,7 +734,10 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
         }) {
-        Some(n) => n as i64,
+        Some(n) => {
+            super::note_bpf_opener(task, n);
+            n as i64
+        }
         None => -EMFILE,
     }
 }

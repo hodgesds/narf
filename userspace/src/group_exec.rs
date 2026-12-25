@@ -26,7 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -65,6 +65,9 @@ pub(crate) struct GroupExec {
     /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
     /// namespace. It gets no signal that it has no handler for.
     pub(crate) unkillable: AtomicBool,
+    /// `self_exec_id`: how many programs the process has run in place of its
+    /// first. Changed under `TASKLIST`.
+    pub(crate) self_exec_id: AtomicU32,
     /// Between an exec and who asks for access to the process.
     pub(crate) locks: Arc<crate::exec_lock::ExecLocks>,
     /// The stops of the process, whose lock is also the one for
@@ -84,6 +87,7 @@ impl Default for GroupExec {
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
+            self_exec_id: AtomicU32::new(0),
             locks: Arc::default(),
             stop: IrqSafeSpinLock::new(crate::jobctl::GroupStop::default()),
         }
@@ -177,6 +181,15 @@ pub(crate) fn of(task: u64) -> Option<Arc<GroupExec>> {
 pub(crate) fn condemned(task: u64) -> bool {
     crate::task::with_task_ref(task, |t| {
         t.group_exec.exec_task().is_some_and(|exec| exec != task)
+    })
+    .unwrap_or(false)
+}
+
+/// `task` has given its new program to the main thread's task ([`hand_over`]) and
+/// only the task ends: in Linux the thread itself goes on.
+pub(crate) fn handed_over(task: u64) -> bool {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.image_ready.load(Ordering::SeqCst) && t.group_exec.exec_task() == Some(task)
     })
     .unwrap_or(false)
 }
@@ -285,6 +298,9 @@ pub(crate) fn hand_over(
 /// observers, and leave the stack for good — or, for a leader whose group
 /// lives on, sleep until the group is dead or an exec wants the task back.
 pub(crate) fn finish_exit(ctx: &mut dyn TrapContext, pid: u64, task: u64) -> ! {
+    // `do_exit` runs `perf_event_exit_task` before `exit_files`, so a ring that
+    // this task's files hold has its last records.
+    crate::perf_event::exit_task(pid, task);
     // `do_exit` runs `exit_files` before `exit_notify`: by the time the parent
     // sees a zombie, a pipe this was the last writer of is closed and every
     // filesystem has been told about its files.

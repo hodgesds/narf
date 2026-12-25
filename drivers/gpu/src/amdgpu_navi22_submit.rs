@@ -25,9 +25,13 @@
 //!    context changes) and FRAME_CONTROL start;
 //! 3. the IBs (`emit_ib_gfx` / `_compute` with `vmid << 24`, SDMA
 //!    `OP_INDIRECT` with `VMID`);
-//! 4. gfx: FRAME_CONTROL end; HDP read-cache invalidation; then the ring
-//!    fence (RELEASE_MEM / SDMA FENCE + TRAP) with a fresh 32-bit sequence;
-//!    gfx: SWITCH_BUFFER after the fence.
+//! 4. gfx: FRAME_CONTROL end; HDP read-cache invalidation; the job's 64-bit
+//!    user fence, if it has one; then the ring fence (RELEASE_MEM / SDMA
+//!    FENCE + TRAP) with a fresh 32-bit sequence, so that a job whose fence is
+//!    seen writes nothing more; gfx: SWITCH_BUFFER after the fence.
+//!
+//! A job may first have to flush VMID 0 (`amdgpu_gart`), through the ring's
+//! invalidation engine too.
 //!
 //! At most `amdgpu_sched_hw_submission` (2) submissions are outstanding per
 //! ring: a submission first waits for the fence two behind it, which also
@@ -39,6 +43,7 @@
 //! IB contents are not parsed (Linux has no `parse_cs` for these rings);
 //! the VMID's page tables are the boundary. Callers validate that every IB
 //! lies in a mapping of the submitting client's VM.
+use crate::amdgpu_gart::RingWrites;
 use crate::amdgpu_uapi::{AMDGPU_IB_FLAG_EMIT_MEM_SYNC, AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID};
 use crate::{
     amdgpu_cp_navi22::{pm4, Error, Hw, Io, Kind, Layout, Queue, FENCE},
@@ -95,15 +100,15 @@ pub const HW_SUBMISSIONS: u32 = 2; // linux: n/a (amdgpu_sched_hw_submission mod
 /// 2048-dword ring (`amdgpu_cp_navi22::RING_DW`), because two submissions
 /// may be outstanding per ring (`HW_SUBMISSIONS`) and the throttle only
 /// waits out the job two back. Worst case, every optional section on:
-/// - GFX, 192 IBs: 192 x 4 (INDIRECT_BUFFER) + 76 fixed = 844 dwords;
+/// - GFX, 192 IBs: 192 x 4 (INDIRECT_BUFFER) + 99 fixed = 867 dwords;
 /// - compute, 125 IBs, every IB flagged `RESET_GDS_MAX_WAVE_ID`:
-///   125 x (4 + 3) + 65 fixed = 940 dwords;
-/// - SDMA, 49 IBs: 49 x 13 (6-dword INDIRECT + up to 7 NOP pad) + 45
-///   fixed = 682 dwords.
+///   125 x (4 + 3) + 88 fixed = 963 dwords;
+/// - SDMA, 49 IBs: 49 x 13 (6-dword INDIRECT + up to 7 NOP pad) + 65
+///   fixed = 702 dwords.
 ///   Each pads to at most one 1024-dword ring half, so two max-size frames
 ///   never overwrite each other; `Queue::emit` still refuses any frame over
-///   the ring. A single 192 cap for SDMA would not hold: 192 x 13 + 45 =
-///   2541 dwords overflows the ring, so the cap is per ring, not one number.
+///   the ring. A single 192 cap for SDMA would not hold: 192 x 13 + 65 =
+///   2561 dwords overflows the ring, so the cap is per ring, not one number.
 pub const MAX_IBS_GFX: usize = 192; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_GFX)
 pub const MAX_IBS_COMPUTE: usize = 125; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_COMPUTE)
 pub const MAX_IBS_SDMA: usize = 49; // linux: amdgpu_ring_max_ibs(...) — everything else
@@ -320,13 +325,24 @@ pub struct VmRef {
 pub struct RingState {
     context: u64,
     gds_max_wave_id: Option<u32>,
+    /// What the next frame writes in VMID 0 besides its fences.
+    writes: RingWrites,
 }
 impl RingState {
     pub const fn new() -> Self {
         Self {
             context: 0,
             gds_max_wave_id: None,
+            writes: RingWrites {
+                flush: None,
+                user_fence: None,
+            },
         }
+    }
+    /// The next [`submit`] on this ring emits `writes`, or drops them if it
+    /// refuses.
+    pub(crate) fn set_writes(&mut self, writes: RingWrites) {
+        self.writes = writes;
     }
     /// gfx_v10_0_set_gds_init uses discovery maxima, not harvested CUs.
     pub(crate) fn configure_gds(&mut self, gc: Option<crate::amdgpu_discovery::GcInfo>) {
@@ -433,6 +449,8 @@ pub(crate) struct Frame<'a> {
     pub seq: u32,
     /// Ring position the frame starts at (SDMA IB alignment).
     pub wptr: u64,
+    /// The VMID 0 flush and the user fence, both at kernel addresses.
+    pub writes: RingWrites,
 }
 
 /// Encode one CP submission (gfx or compute).
@@ -441,6 +459,19 @@ pub(crate) fn encode_cp(l: Layout, f: &Frame<'_>) -> Vec<u32> {
     let base = l.segment(0);
     let eng_sel = u32::from(gfx);
     let mut w = Vec::new();
+    if let Some((address, value)) = f.writes.flush {
+        w.extend(wait_reg_mem(
+            eng_sel,
+            0,
+            1,
+            base + INV_REQ + engine,
+            base + INV_ACK + engine,
+            invalidate_request(0),
+            1,
+            0x20,
+        ));
+        w.extend(pm4::release_mem_64(address, value));
+    }
     if let Some((address, value)) = f.sync {
         // gfx_v10_0_ring_emit_pipeline_sync
         w.extend(wait_reg_mem(
@@ -562,6 +593,9 @@ pub(crate) fn encode_cp(l: Layout, f: &Frame<'_>) -> Vec<u32> {
     if let Some(hdp) = l.hdp.map(core::num::NonZeroU64::get) {
         w.extend(cp_wreg(gfx, bank_reg(hdp, HDP_READ_CACHE_INVALIDATE), 1));
     }
+    if let Some((address, value)) = f.writes.user_fence {
+        w.extend(pm4::release_mem_64(address, value));
+    }
     w.extend(pm4::release_mem(f.fence, f.seq));
     if gfx {
         // amdgpu_ib_schedule: emit_switch_buffer after the job fence
@@ -580,6 +614,15 @@ pub(crate) const fn invalidate_request(vmid: u8) -> u32 {
 pub(crate) fn encode_sdma(l: Layout, f: &Frame<'_>) -> Vec<u32> {
     let base = l.segment(0);
     let mut w = Vec::new();
+    if let Some((address, value)) = f.writes.flush {
+        w.extend([
+            8 | (4 << 8) | (f.engine << 16) | (0x1f << 24),
+            invalidate_request(0),
+            u32::MAX,
+            1 | (0x1f << 16),
+        ]);
+        w.extend(pm4::sdma_fence_64(address, value));
+    }
     if let Some((address, value)) = f.sync {
         // sdma_v5_2_ring_emit_pipeline_sync: POLL_REGMEM, mem, equal.
         w.extend([
@@ -644,6 +687,9 @@ pub(crate) fn encode_sdma(l: Layout, f: &Frame<'_>) -> Vec<u32> {
     if let Some(hdp) = l.hdp.map(core::num::NonZeroU64::get) {
         w.extend(sdma_wreg(bank_reg(hdp, HDP_READ_CACHE_INVALIDATE), 1));
     }
+    if let Some((address, value)) = f.writes.user_fence {
+        w.extend(pm4::sdma_fence_64(address, value));
+    }
     w.extend(pm4::sdma_fence(f.fence, f.seq));
     w
 }
@@ -692,6 +738,7 @@ pub(crate) fn submit<I: Io>(
         context,
         ibs,
     } = args;
+    let writes = core::mem::take(&mut state.writes);
     validate(ring, vm, ibs)?;
     if ring == Ring::Compute
         && ibs
@@ -729,6 +776,7 @@ pub(crate) fn submit<I: Io>(
         fence: fence_address,
         seq,
         wptr: queue.wptr,
+        writes,
     };
     let result = hw.access(|io, l| {
         let words = match queue.kind {

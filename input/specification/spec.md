@@ -179,20 +179,34 @@ All code is derived strictly from the references below.
   a relative move of 0 and a `SYN_DROPPED`, and an axis is smoothed by its
   fuzz. `/dev/uinput`, hid-generic and the gamepad driver report through it;
   other drivers use `dispatch`, which takes events as they are, LEDs aside.
+- `evdev` autorepeat: on a device with `DeviceCaps::add_rep` the input core
+  repeats the key that was pressed last while it is held (`EV_KEY` with a value
+  of 2, then a `SYN_REPORT` with a value of 1), after the delay and with the
+  period of `DeviceNode::rep`. `DeviceCaps::add_hardware_rep` is for keyboards
+  that do that by themselves (PS/2). A repeat reaches the console as
+  `repeat_key`: a press that changes no modifier. `DeviceNode::set_rep` sends
+  clients an `EV_REP` event for each value that changes, and the driver of such a
+  keyboard the rate (`DeviceNode::set_rep_sink`), which answers with the one it took.
+  While a boot credential prompt reads the keys, none repeats, and a node only
+  keeps which are down. `Router::release_keys` lets go of all of them at a suspend.
+- The console hears nothing of a device that a client has grabbed
+  (`DeviceNode::is_grabbed`, `console_key`, `console_key_for`) and of a key that
+  SysRq takes, and has the keys that are held on a device released when the device
+  goes. A driver asks for the console's key first, then dispatches the event, and
+  tells the console last, so that no repeat follows a release.
 - `evdev` LED output surface: `DeviceCaps::ledbit` (declared via
   `add_led`) advertises `EV_LED` codes. The input core owns the
   per-device LED state (`DeviceNode::led_state`, the bitmap
   `EVIOCGLED` returns, indexed by Linux `EV_LED` code):
-  `DeviceNode::dispatch` sets/clears bits for `EV_LED` events and
-  toggles the matching bit on a lock-key (Caps/Num/Scroll) press, which
-  clients read as an `EV_LED` event after the key's. An `EV_LED` with the
-  state an LED already has is no event. LINUX-GAP: the LED event is in the
-  key's own frame, where Linux's keyboard handler sends it in one of its own,
-  and it comes while a client holds the grab too, which Linux's handler never
-  hears of. LINUX-GAP: a HID keyboard key mapped to `KEY_RESERVED` still
+  `DeviceNode::dispatch` sets/clears bits for `EV_LED` events, those of
+  clients and those of `Router::set_leds`, with which the console shows the
+  lock keys of the VT in the foreground on every keyboard, in a frame of
+  their own, and on one that is registered later. It leaves those of a grabbed
+  device alone until the grab ends. An `EV_LED` with the
+  state an LED already has is no event. LINUX-GAP: a HID keyboard key mapped to `KEY_RESERVED` still
   reports `MSC_SCAN`.
-  On every change the core invokes the producer's registered LED
-  sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
+  On every change, and at once if an LED is on, the core invokes the producer's
+  registered LED sink (`DeviceNode::set_led_sink`, a plain `fn(u16)`) — or the
   producer polls `led_state` from its own pump (I2C-HID). evdev
   `write()` on a hardware device accepts *only* a buffer of `EV_LED` and
   `EV_SND` codes the device declares and `EV_FF` events for one with
@@ -318,8 +332,9 @@ All code is derived strictly from the references below.
   field of the HID device's `MODALIAS`. Malformed items are skipped as
   Linux skips them. LINUX-GAP: no quirk table, so
   `HID_QUIRK_HAVE_SPECIAL_DRIVER` devices are scanned too.
+- `current_modifiers()`: a modifier is held until both of its keys are up.
 - `key_to_ascii(code, modifiers)` (`keymap`): the US-QWERTY translation
-  shared by the console line discipline and the boot credential prompt.
+  of the boot credential prompt. A VT translates its keys itself, by its key map.
   Caps Lock inverts Shift for letters only, as Linux's default keymap
   does (`kbd_keycode` flips the shift map for `KT_LETTER` only).
 - Secret key entry (`secret`), for a credential prompt that runs in the

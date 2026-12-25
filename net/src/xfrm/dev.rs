@@ -249,10 +249,11 @@ fn xfrmi_netdev_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierI
 }
 
 /// `xfrmi_newlink` + `xfrmi_create` + `xfrmi_dev_init`. The SAs and
-/// policies are those of the namespace the request came from.
+/// policies are those of the namespace the device is made in
+/// (`net = link_net ? : dev_net(dev)`; there is no `IFLA_LINK_NETNSID` here).
 fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let p = parse_parms(data)?;
-    let net = req.net_ns_id;
+    let net = req.dev_net();
     check_new(net, &p)?;
     let pattern = req.ifname.unwrap_or("xfrm%d");
     ensure_notifier();
@@ -270,13 +271,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         };
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let name =
-        crate::iface::try_register_with_context(pattern, mac, token, xfrmi_xmit, req.ifindex)?;
-    if net != 0 {
-        if let Err(e) = crate::iface::dev_change_net_namespace(&name, net) {
-            crate::iface::unregister(&name);
-            return Err(e);
-        }
-    }
+        crate::iface::try_register_with_context(net, pattern, mac, token, xfrmi_xmit, req.ifindex)?;
     let Some(ifindex) = crate::iface::lookup_in(net, &name).map(|d| d.ifindex) else {
         crate::iface::unregister(&name);
         return Err(ENOMEM);

@@ -827,6 +827,9 @@ pub(super) fn check_locked_after_removal() -> Verdict {
         ),
         "no key after removal"
     );
+    drop(mk);
+    drop(key);
+    ensure!(kr.len() == 1, "the key goes with its last inode");
     // A v1 master key shorter than the mode's key never unlocks.
     let kr = Keyring::new();
     let _ = kr.add(KeySpec::Descriptor(V1_DESC), &mk_v1()[..32], 0);
@@ -904,6 +907,7 @@ struct MockCx {
     mem: IrqSafeSpinLock<Vec<u8>>,
     fsuid: u32,
     caps: u64,
+    mount_read_only: bool,
 }
 
 impl core::fmt::Debug for MockCx {
@@ -918,6 +922,7 @@ impl MockCx {
             mem: IrqSafeSpinLock::new(vec![0; 512]),
             fsuid,
             caps: caps.iter().fold(0, |m, &c| m | 1 << c),
+            mount_read_only: false,
         }
     }
     fn put(&self, off: usize, bytes: &[u8]) {
@@ -933,6 +938,12 @@ impl MockCx {
 }
 
 impl IoctlContext for MockCx {
+    fn want_write(&self) -> Result<(), FsError> {
+        if self.mount_read_only {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(())
+    }
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.mem.lock();
@@ -1320,6 +1331,27 @@ pub(super) fn check_ioctl_policies() -> Verdict {
     ensure!(
         call(&dir, set, &stranger) == Err(FsError::PermissionDenied),
         "not the owner"
+    );
+    // `mnt_want_write_file` comes after the policy and the owner.
+    let read_only = |fsuid| MockCx {
+        mount_read_only: true,
+        ..MockCx::new(fsuid, &[])
+    };
+    let (ro_owner, ro_stranger) = (read_only(1000), read_only(2000));
+    ro_owner.put(0, &[1]);
+    ensure!(
+        call(&dir, set, &ro_owner) == Err(FsError::InvalidData),
+        "read-only mount, unknown version"
+    );
+    ro_owner.put(0, &policy.to_uapi());
+    ro_stranger.put(0, &policy.to_uapi());
+    ensure!(
+        call(&dir, set, &ro_stranger) == Err(FsError::PermissionDenied),
+        "read-only mount, not the owner"
+    );
+    ensure!(
+        call(&dir, set, &ro_owner) == Err(FsError::ReadOnly),
+        "read-only mount"
     );
     let fowner = MockCx::new(2000, &[3]);
     let other_key = v2_policy(mode::AES_256_XTS, mode::AES_256_CTS, 0, 0, [9; 16]);

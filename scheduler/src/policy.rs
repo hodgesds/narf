@@ -2235,6 +2235,8 @@ fn pick_slot(
             return 0u8;
         }
         let eligibility = if slot.spec.budget.period.is_none()
+            // The other policies leave out those that `cpu.max` holds themselves.
+            && (!builtin_class || slot.spec.cgroup.quota == 0)
             && slot
                 .user_scheduling
                 .as_ref()
@@ -2269,6 +2271,7 @@ fn pick_slot(
     let mut wake_next_hit: Option<(usize, u8)> = None;
     let mut wake_request_hit: Option<(usize, u8)> = None;
     let mut dispatchable_count = 0usize;
+    let mut waiting = false;
     // Per eligibility tier: the highest class rank dispatchable at that
     // tier, and same-class weight-weighted vruntime sums for the EEVDF
     // buddy eligibility gate below (Linux `vruntime_eligible` against
@@ -2286,6 +2289,7 @@ fn pick_slot(
     for (index, slot) in q.iter().enumerate() {
         let awake = slot.awake.executor_runnable();
         let tier = dispatch_tier(slot, awake);
+        waiting |= awake && tier == 0 && slot.spec.cgroup.quota != 0;
         if tier != 0 {
             dispatchable_count += 1;
             let rank = slot.spec.class.rank();
@@ -2368,7 +2372,9 @@ fn pick_slot(
     }) {
         requested_hit = Some((index, tier));
     }
-    if dispatchable_count > 1 {
+    // One that waits for the time of its `cpu.max` is a peer when that comes, and
+    // nothing says so here at that moment.
+    if dispatchable_count > 1 || (dispatchable_count == 1 && waiting) {
         crate::publish_runnable_peer(cpu.0 as usize, true);
     }
     if best_tier == 0 {

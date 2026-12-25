@@ -2436,6 +2436,93 @@ kernel_test_in!(
     smoke_scheduler_masked_wake_for_stalled_cpu_kicks_an_idle_cpu
 );
 
+/// The CPU of the test below that wakes, the one that goes idle, and the IPIs
+/// that one got.
+static IDLING_WAKER: AtomicUsize = AtomicUsize::new(NO_CPU);
+static IDLING_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
+static IDLING_IPIS: AtomicUsize = AtomicUsize::new(0);
+static IDLING_NEXT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Count the IPIs of [`IDLING_CPU`]. One to any other CPU goes out, and if the
+/// waker sends it, it is the moment at which [`IDLING_CPU`] commits to idle in
+/// its executor.
+fn idling_hook(target: u32) {
+    let idling = IDLING_CPU.load(Ordering::Acquire);
+    if target as usize == idling {
+        IDLING_IPIS.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    if idling < MAX_CPUS && narf_lib::percpu::current_cpu() == IDLING_WAKER.load(Ordering::Acquire)
+    {
+        let _ = crate::idle_word_arm(idling, false);
+        crate::__test_set_cpu_halted(idling, true);
+        crate::WAKE_PENDING[idling].store(false, Ordering::SeqCst);
+    }
+    let next = IDLING_NEXT_HOOK.load(Ordering::Acquire);
+    if next != 0 {
+        // SAFETY: saved from RESCHED_IPI_HOOK, which only holds `fn(u32)`.
+        let next: fn(u32) = unsafe { core::mem::transmute::<usize, fn(u32)>(next) };
+        next(target);
+    }
+}
+
+/// The wake above, whose stalled CPU goes idle just after the idle CPU was
+/// asked to pull. It must be kicked then: the notification that the wake leaves
+/// there would keep every later wake from sending an IPI.
+fn smoke_scheduler_masked_wake_kicks_an_owner_that_went_idle() -> TestResult {
+    reset_probes();
+    let live = live_aps();
+    if live.is_empty() {
+        return TestResult::Skip("needs an AP that really came up");
+    }
+    if narf_arch::interrupts_enabled() {
+        return TestResult::Skip("the harness runs with interrupts enabled");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    if park_probe_on(0, 1, stuck.0, None).is_none() {
+        stuck.release();
+        return TestResult::Fail("could not park the probe on the stuck CPU");
+    }
+    let_cool();
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(STALL_WAIT_NS));
+    let _ = wait_for(100_000_000, || {
+        live.iter().any(crate::cpu_halted_and_schedulable)
+    });
+    crate::enable_work_stealing();
+    let next = crate::RESCHED_IPI_HOOK.load(Ordering::Acquire);
+    IDLING_NEXT_HOOK.store(next, Ordering::Release);
+    IDLING_IPIS.store(0, Ordering::Release);
+    IDLING_WAKER.store(narf_lib::percpu::current_cpu(), Ordering::Release);
+    IDLING_CPU.store(stuck.0, Ordering::Release);
+    crate::RESCHED_IPI_HOOK.store(idling_hook as usize, Ordering::Release);
+    let woke = take_waker(0).map(Waker::wake).is_some();
+    crate::RESCHED_IPI_HOOK.store(next, Ordering::Release);
+    let went_idle = crate::__test_cpu_halted(stuck.0);
+    let kicks = IDLING_IPIS.load(Ordering::Acquire);
+    IDLING_CPU.store(NO_CPU, Ordering::Release);
+    crate::__test_set_cpu_halted(stuck.0, false);
+    crate::idle_word_disarm(stuck.0);
+    crate::WAKE_PENDING[stuck.0].store(false, Ordering::SeqCst);
+    crate::disable_work_stealing();
+    stuck.release();
+    if !woke {
+        return TestResult::Fail("probe published no waker");
+    }
+    if !went_idle {
+        return TestResult::Skip("no AP was idle in a state that takes an IPI");
+    }
+    if kicks != 1 {
+        return TestResult::Fail("a CPU that went idle over a masked wake was not kicked once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_masked_wake_kicks_an_owner_that_went_idle
+);
+
 /// Hold real CPU `ap` inside its executor: a plain (non-yielding) future
 /// pinned to it spins in its poll until [`release_cpu`]. `false` if the CPU
 /// never started it.

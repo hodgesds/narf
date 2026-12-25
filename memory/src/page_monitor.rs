@@ -323,7 +323,7 @@ impl AddressSpace {
                 if !perms.contains(RegionPerms::SOFT_CLEAN) {
                     view.flags |= PageView::SOFT_DIRTY;
                 }
-                if regions.guard_pages.contains(&va) {
+                if regions.guard_pages.contains(va) {
                     // `softleaf_is_guard_marker`: a marker is a swap entry.
                     view.flags |= PageView::GUARD;
                     continue;

@@ -396,6 +396,7 @@ fn write_chunked(bytes: &[u8], mut uart: impl FnMut(&[u8])) {
         },
         text,
     );
+    vt_text_changed(vt);
 }
 
 /// [`write_chunked`] with the framebuffer fan-out optional: `fb == false`
@@ -496,17 +497,16 @@ pub fn write_uart_raw(bytes: &[u8]) {
 pub fn write_vt_raw(vt: u32, bytes: &[u8]) {
     prepare_vt(vt);
     let _g = lock_console();
+    let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
     if shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0 {
         write_chunked_sinks(bytes, |_| {}, true);
-        return;
-    }
-    let raw = VT_WRITE_HOOK.load(Ordering::Acquire);
-    if raw != 0 {
+    } else if raw != 0 {
         // SAFETY: stored as `VtWriteHook as usize` by `set_vt_screen_hooks`;
         // fn pointers and usize share size and alignment.
         let write: VtWriteHook = unsafe { core::mem::transmute(raw) };
         write_chunked_sinks(bytes, |chunk| write(vt, chunk), false);
     }
+    vt_text_changed(vt);
 }
 
 /// Enable RX-data-available IRQ on the active UART. After this
@@ -741,6 +741,7 @@ pub fn set_shown_vt(vt: u32, text: bool) {
     let _g = lock_console();
     let shown = if text { vt } else { vt | SHOWN_GRAPHICS };
     SHOWN_VT.store(shown, Ordering::Release);
+    vt_text_changed(vt);
 }
 
 /// See [`set_vt_screen_hooks`].
@@ -759,6 +760,170 @@ static VT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook) {
     VT_PREPARE_HOOK.store(prepare as usize, Ordering::Release);
     VT_WRITE_HOOK.store(write as usize, Ordering::Release);
+}
+
+/// The text of a VT, as `/dev/vcs*` shows it.
+#[derive(Clone, Debug)]
+pub struct VtText {
+    pub cols: u32,
+    pub rows: u32,
+    /// Column and row.
+    pub cursor: (u32, u32),
+    /// `cols * rows` characters, row by row; 0 is an empty cell.
+    pub chars: alloc::vec::Vec<u8>,
+}
+
+/// What `/dev/vcs*` and `VT_DISALLOCATE` do to the screens of the framebuffer
+/// console. `write` and `set_cursor` run under the console lock.
+#[derive(Debug)]
+pub struct VtTextOps {
+    /// Columns and rows, the same for every VT; `None` without a framebuffer
+    /// console.
+    pub size: fn() -> Option<(u32, u32)>,
+    /// The text of a VT; `None` without a framebuffer console.
+    pub read: fn(u32) -> Option<VtText>,
+    /// Replace characters from a cell on, and draw them if the flag is set.
+    pub write: fn(u32, usize, &[u8], bool),
+    /// Move the cursor to a column and a row.
+    pub set_cursor: fn(u32, u32, u32),
+    /// Forget the text of a VT that is not shown.
+    pub free: fn(u32),
+    /// Give the text of every VT so many columns and rows, 0 for as many as it has.
+    /// The answer is how many it has then; `None` if there is no room for them.
+    pub resize: fn(u32, u32) -> Option<(u32, u32)>,
+}
+
+static VT_TEXT_OPS: AtomicPtr<VtTextOps> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the framebuffer console's [`VtTextOps`].
+pub fn set_vt_text_ops(ops: &'static VtTextOps) {
+    VT_TEXT_OPS.store(core::ptr::from_ref(ops).cast_mut(), Ordering::Release);
+}
+
+/// Replace the installed [`VtTextOps`] and return the previous ones. Test-only.
+#[doc(hidden)]
+pub fn __test_swap_vt_text_ops(ops: Option<&'static VtTextOps>) -> Option<&'static VtTextOps> {
+    let old = vt_text_ops();
+    let new = ops.map_or(core::ptr::null_mut(), |ops| {
+        core::ptr::from_ref(ops).cast_mut()
+    });
+    VT_TEXT_OPS.store(new, Ordering::Release);
+    old
+}
+
+fn vt_text_ops() -> Option<&'static VtTextOps> {
+    // SAFETY: null, or stored from a `&'static VtTextOps` by `set_vt_text_ops`;
+    // nothing writes through it.
+    unsafe { VT_TEXT_OPS.load(Ordering::Acquire).as_ref() }
+}
+
+/// How often the text of each VT changed (`notify_update`). Slot 0 counts for
+/// the VT in the foreground, and a switch too.
+static VT_TEXT_GEN: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+/// Set by a change until [`flush_vt_text_wakeups`] has told [`VT_TEXT_WAIT`].
+static VT_TEXT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Where the pollers of `/dev/vcs*` wait. A change comes from any context, the
+/// kernel log's included, so the wake waits for [`flush_vt_text_wakeups`], as
+/// that of `/dev/kmsg` does ([`klog::flush_kmsg_wakeups`]).
+pub static VT_TEXT_WAIT: narf_lib::readiness::WaitQueue = narf_lib::readiness::WaitQueue::new();
+
+/// The text of VT `vt` changed, or it came to the foreground.
+fn vt_text_changed(vt: u32) {
+    if let Some(count) = VT_TEXT_GEN.get(vt as usize) {
+        count.fetch_add(1, Ordering::AcqRel);
+    }
+    if vt == shown_vt().0 {
+        VT_TEXT_GEN[0].fetch_add(1, Ordering::AcqRel);
+    }
+    VT_TEXT_WAKE_PENDING.store(true, Ordering::Release);
+}
+
+/// How often the text of VT `vt` changed, or for 0 that of the VT in the
+/// foreground. Only good for a comparison with an earlier answer.
+pub fn vt_text_generation(vt: u32) -> u32 {
+    VT_TEXT_GEN
+        .get(vt as usize)
+        .map_or(0, |count| count.load(Ordering::Acquire))
+}
+
+/// Wake the pollers of `/dev/vcs*` if a text changed since the last call. Runs
+/// in task context, where a wake may take the scheduler's locks.
+pub fn flush_vt_text_wakeups() {
+    /// `POLLPRI`, `POLLERR` and `POLLHUP`.
+    const CHANGED: u32 = 0x02 | 0x08 | 0x10;
+    if VT_TEXT_WAKE_PENDING.load(Ordering::Acquire)
+        && VT_TEXT_WAKE_PENDING.swap(false, Ordering::AcqRel)
+    {
+        VT_TEXT_WAIT.wake(CHANGED);
+    }
+}
+
+/// Columns and rows of the text of every VT; `None` without a framebuffer
+/// console.
+pub fn vt_text_size() -> Option<(u32, u32)> {
+    vt_text_ops().and_then(|ops| (ops.size)())
+}
+
+/// The text of VT `vt`; `None` without a framebuffer console.
+pub fn vt_text(vt: u32) -> Option<VtText> {
+    vt_text_ops().and_then(|ops| (ops.read)(vt))
+}
+
+/// Replace the characters of VT `vt` from cell `first` on (`vcs_write`). They
+/// are drawn if the VT's text is on the screen.
+pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]) {
+    let Some(ops) = vt_text_ops() else {
+        return;
+    };
+    prepare_vt(vt);
+    let _g = lock_console();
+    let draw = shown_vt() == (vt, true) && FB_HOOK.load(Ordering::Acquire) != 0;
+    for (i, part) in chars.chunks(MASKED_CHUNK).enumerate() {
+        if i != 0 {
+            narf_lib::sync::service_masked_work();
+        }
+        (ops.write)(vt, first + i * MASKED_CHUNK, part, draw);
+    }
+    vt_text_changed(vt);
+}
+
+/// Move the cursor of VT `vt` (`putconsxy`).
+pub fn set_vt_cursor(vt: u32, col: u32, row: u32) {
+    if let Some(ops) = vt_text_ops() {
+        prepare_vt(vt);
+        let _g = lock_console();
+        (ops.set_cursor)(vt, col, row);
+        vt_text_changed(vt);
+    }
+}
+
+/// Give the text of every VT `cols` columns and `rows` rows, 0 for as many as it has
+/// (`vc_resize`), and tell the ttys ([`set_text_grid_hook`]). `None` without a
+/// framebuffer console, and false if that has no room for them.
+pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool> {
+    let ops = vt_text_ops()?;
+    let before = (ops.size)()?;
+    let Some(size) = (ops.resize)(cols, rows) else {
+        return Some(false);
+    };
+    if size != before {
+        set_text_grid(size.0, size.1);
+        for vt in 1..VT_TEXT_GEN.len() as u32 {
+            vt_text_changed(vt);
+        }
+    }
+    Some(true)
+}
+
+/// Forget the text of VT `vt` (`vc_deallocate`), unless it is shown.
+pub fn free_vt(vt: u32) {
+    if let Some(ops) = vt_text_ops() {
+        (ops.free)(vt);
+    }
+    // For whoever polls it: it is gone.
+    vt_text_changed(vt);
 }
 
 /// Atomically replace the VT screen hooks by a token from an earlier call, or

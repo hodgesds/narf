@@ -355,6 +355,8 @@ pub mod amdgpu_frl_cap;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_frl_training;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_gart;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_gddr6;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_gem;
@@ -680,6 +682,8 @@ mod amdgpu_rdna2_vram;
 pub mod amdgpu_rdna3;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna3_firmware;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_rdna3_stages;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna4;
 #[cfg(feature = "amdgpu")]
