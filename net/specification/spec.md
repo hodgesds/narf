@@ -1724,8 +1724,9 @@ and of the sender, in the initial user namespace and over the socket's
 network namespace respectively.
 
 Families may additionally register a `ContextHandler` receiving
-`RequestContext { net_ns_id, admin, init_net_admin, net_admin, capable,
-portid, ack_cookie }`. `portid` is the sender's port (`info->snd_portid`;
+`RequestContext { net_ns_id, admin, init_net_admin, init_sys_admin, net_admin,
+capable, portid, ack_cookie }`. `init_sys_admin` is `netlink_capable(skb,
+CAP_SYS_ADMIN)`, for families that ask for it themselves, as `nbd` does. `portid` is the sender's port (`info->snd_portid`;
 the socket bridge assigns it before dispatch, `netlink_autobind`);
 `ack_cookie` is where a doit leaves `nl_set_extack_cookie_u64`'s value,
 which the layer appends to the success ACK as `NLMSGERR_ATTR_COOKIE` (with

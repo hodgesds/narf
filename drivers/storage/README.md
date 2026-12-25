@@ -29,14 +29,15 @@ which VMware, VirtualBox and QEMU emulate, and `pvscsi` VMware's paravirtual
 SCSI adapter; both go through the shared SCSI disk layer in [`core/`](./core/).
 `ata_piix` drives the IDE controllers of Intel's PIIX and
 ICH chipsets, which QEMU's `pc` machine, VirtualBox and VMware emulate, with
-their disks and CD-ROM drives. `ufs` / `ufshci_driver` cover
+their disks and CD-ROM drives. `nbd` has no controller: its disks are served by
+a program at the other end of a socket. `ufs` / `ufshci_driver` cover
 Universal Flash Storage host-controller bring-up (probe/platform glue,
 UTRL/UTMRL DMA, SCSI UPIU data path, LUN block publication), and `vmd` handles
 Intel Volume Management Device, which re-roots a subtree of NVMe/storage
 functions behind a PCIe bridge and must inject its children into the bus
 registry early enough for the same PCI walk to probe them.
 
-Except for `mtd`, `ata_piix`, `mptfusion` and `pvscsi` (with the shared
+Except for `mtd`, `ata_piix`, `mptfusion`, `nbd` and `pvscsi` (with the shared
 SCSI layer), which are credited derived works of their Linux counterparts, the drivers are
 clean-room implementations traced to public specifications
 (Serial ATA AHCI 1.3.1, the SD Host Controller and Physical Layer Simplified

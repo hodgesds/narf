@@ -29,6 +29,8 @@ pub use narf_drivers_storage_megaraid::megaraid;
 pub use narf_drivers_storage_mpt3sas::mpt3sas;
 #[cfg(feature = "mptfusion")]
 pub use narf_drivers_storage_mptfusion as mptfusion;
+#[cfg(feature = "nbd")]
+pub use narf_drivers_storage_nbd as nbd;
 #[cfg(feature = "pvscsi")]
 pub use narf_drivers_storage_pvscsi as pvscsi;
 #[cfg(feature = "rtsx")]
@@ -54,6 +56,7 @@ pub use narf_drivers_storage_core::*;
     feature = "megaraid",
     feature = "mpt3sas",
     feature = "mptfusion",
+    feature = "nbd",
     feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
@@ -69,6 +72,7 @@ mod scsi_tests;
     feature = "megaraid",
     feature = "mpt3sas",
     feature = "mptfusion",
+    feature = "nbd",
     feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
@@ -105,6 +109,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "mpt3sas",
     #[cfg(feature = "mptfusion")]
     "mptfusion",
+    #[cfg(feature = "nbd")]
+    "nbd",
     #[cfg(feature = "pvscsi")]
     "pvscsi",
     #[cfg(feature = "sdhci")]
@@ -142,6 +148,7 @@ pub fn register_initcalls() {
         feature = "megaraid",
         feature = "mpt3sas",
         feature = "mptfusion",
+        feature = "nbd",
         feature = "pvscsi",
         feature = "rtsx",
         feature = "sdhci",
@@ -181,6 +188,11 @@ pub fn register_initcalls() {
     #[cfg(feature = "mptfusion")]
     narf_init::register(Stage::Subsys, "mptfusion", || {
         narf_drivers_storage_mptfusion::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "nbd")]
+    narf_init::register(Stage::Subsys, "nbd", || {
+        narf_drivers_storage_nbd::register();
         InitResult::Ok
     });
     #[cfg(feature = "pvscsi")]

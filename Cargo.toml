@@ -122,6 +122,7 @@ members = [
     "drivers/storage/mpt3sas",
     "drivers/storage/mtd",
     "drivers/storage/mptfusion",
+    "drivers/storage/nbd",
     "drivers/storage/pvscsi",
     "drivers/storage/rtsx",
     "drivers/storage/sdhci",

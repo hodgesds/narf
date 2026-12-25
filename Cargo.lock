@@ -2856,6 +2856,7 @@ dependencies = [
  "narf-drivers-storage-mpt3sas",
  "narf-drivers-storage-mptfusion",
  "narf-drivers-storage-mtd",
+ "narf-drivers-storage-nbd",
  "narf-drivers-storage-pvscsi",
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
@@ -3018,6 +3019,23 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-nbd"
+version = "7.0.0"
+dependencies = [
+ "narf-block",
+ "narf-boot",
+ "narf-console",
+ "narf-filesystem",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-memory",
+ "narf-net",
+ "narf-scheduler",
  "narf-time",
 ]
 

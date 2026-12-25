@@ -217,6 +217,26 @@ All driver code is derived strictly from the references below.
   commands that a target dropped. Members of an integrated RAID volume are SCSI
   units for tools only, on channel 1. Suspend, resume and shutdown. Built in
   only.
+- **Network block devices** (`nbd`): `/dev/nbd<N>` (block major 43, 32 minors
+  each), a disk behind a stream socket that a user program connected. Set-up by
+  the `NBD_*` ioctls (`NBD_DO_IT` returns when the device is disconnected) and by
+  the generic netlink family `nbd` (connect, disconnect, reconfigure, status, and
+  the multicast group for dead connections). Reads, writes, flush, FUA and trim
+  as far as the server has them; 128 commands per connection, up to 32 MiB
+  each, without a bounce buffer; several connections, with a command of a
+  dead one sent again on another, or once a new socket arrives within the
+  dead-connection timeout; command timeouts; devices that go when they are
+  disconnected or closed; partitions; `pid` and `backend` in sysfs, and
+  `/sys/kernel/debug/nbd`. The sockets are the device's until it is disconnected,
+  whatever becomes of the program that connected it. A mount, a partition, a swap
+  area or a mapping has the device open (`BlockDeviceSync::open`), as whoever has
+  the node open does. LINUX-GAP: an unconnected device is a node without a disk
+  in the block layer, as an unbound loop device is; a disk that was opened before a disconnect stays dead and does
+  not lead to the next server; `NBD_SET_SOCK` on a running device is `EBUSY`,
+  where v6.8 adds a socket that nothing receives from. Boot parameters
+  `nbd.nbds_max` (16) and `nbd.max_part` (16; 0 for no partitions). As in Linux
+  there is no driver at all with values that need more minors than there are.
+  Built in only.
 - **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
   driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
   blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,

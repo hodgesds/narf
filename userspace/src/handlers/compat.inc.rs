@@ -8100,6 +8100,11 @@ pub fn caller_capable(cap: u32) -> bool {
     task_capable(current_task_id(), cap)
 }
 
+/// Answer [`narf_filesystem::caller_file`] for the task currently running.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    handler_sys_ioctl::fget(fd).map(|opened| opened.file)
+}
+
 /// Answer `narf_filesystem::caller_in_group_or_capable` for the task
 /// currently running — `fs/inode.c::in_group_or_capable` for one inode.
 ///

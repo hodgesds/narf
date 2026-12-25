@@ -1,0 +1,29 @@
+# nbd — network block devices (Linux nbd): a disk served by a program at the
+# other end of a socket. Built in only, as the other block drivers are.
+[package]
+name         = "narf-drivers-storage-nbd"
+description  = "Network block devices."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+[lib]
+name = "narf_drivers_storage_nbd"
+path = "src/lib.rs"
+[features]
+kernel-test = []
+[dependencies]
+narf-block        = { path = "../../../block" }
+narf-boot         = { path = "../../../boot" }
+narf-console      = { path = "../../../console" }
+narf-filesystem   = { path = "../../../filesystem" }
+narf-io           = { path = "../../../io" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-lib          = { path = "../../../lib" }
+narf-memory       = { path = "../../../memory" }
+narf-net          = { path = "../../../net" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+[lints]
+workspace = true

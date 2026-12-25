@@ -679,6 +679,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "smartpqi",
         "mpt3sas",
         "mptfusion",
+        "nbd",
         "pvscsi",
         "sdhci",
         "rtsx",
@@ -1060,7 +1061,7 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: nine Subsys registrations,
+/// `drivers-storage` group is selected: ten Subsys registrations,
 /// the Late Fusion-MPT, PVSCSI, SCSI media, RTSX card-detect and two
 /// SDHCI monitors, and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
@@ -1078,6 +1079,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "smartpqi",
     "mpt3sas",
     "mptfusion",
+    "nbd",
     "pvscsi",
     "sdhci",
     "rtsx",
