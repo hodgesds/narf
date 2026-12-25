@@ -141,7 +141,6 @@ pub(crate) fn try_forward_from(
     }
     let icmp_ok = icmp_error_permitted(packet, ihl);
     let src = Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]);
-    let dst = Ipv4Addr([packet[16], packet[17], packet[18], packet[19]]);
 
     // ── TTL ──
     //
