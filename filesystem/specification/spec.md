@@ -1417,6 +1417,10 @@ the owner of the link, in the same way; a FUSE server gives the owner itself.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.
+tmpfs, Btrfs, ext2/ext3/ext4, MINIX, overlayfs (its upper layer) and FUSE have
+it (`DirOps::supports_tmpfile`); elsewhere the open is EOPNOTSUPP.
+`DirOps::link_node` gives the open file its first name, and an open file that
+has one another.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
