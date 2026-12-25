@@ -650,7 +650,10 @@ original inbox owner keeps its notification so it can drain the pinned node.
 Independent wakes retain the pending-bit and halt-handshake checks.
 Scheduler wakers invoked with interrupts masked publish the awake bit and
 activation node and notify its owner, but skip optional placement callbacks
-and migration. This includes direct hard-hrtimer expiry before architecture
+and migration. An owner that is not rescheduling is notified without an IPI, and
+an idle CPU is asked to pull the task instead; an owner found halted by then is
+kicked, since a notification set on a halted CPU stands for a kick under way.
+This includes direct hard-hrtimer expiry before architecture
 IRQ-depth accounting begins. The executor or safe user-return boundary performs
 activation where queue growth and policy callbacks are permitted.
 Both channels and the pending queues participate in the idle-halt handshake.
@@ -1516,7 +1519,8 @@ pub struct TaskSpec {
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
   to pull it instead of IPI-ing the stalled target. Each wake or enqueue sends
-  at most one reschedule IPI.
+  at most one reschedule IPI, and a wake one more to the target if that went
+  idle while the other CPU was being asked.
 - **Steal policies see staged wakes.** The hints the core hands a
   `StealStrategy` (`StealContext`) count them: a CPU with wakes staged is not
   reported idle whatever its executor state, is reported as possibly having a
@@ -1875,7 +1879,8 @@ pub fn realtime_bandwidth(cpu: CpuId) -> RealtimeBandwidth;
 A CPU committing to idle in its executor publishes a per-CPU idle word before
 `CPU_HALTED` and its Dekker fence: `IDLE_EXEC` always, and `IDLE_POLLING` when
 the prepared idle plan polls (power §3.1). Every remote kick of a halted CPU
-(`notify_wake_cpu`, `resched_remote`, `resched_remote_force`) first tries Linux
+(`notify_wake_cpu`, `notify_pulled_wake`, `resched_remote`,
+`resched_remote_force`) first tries Linux
 `set_nr_if_polling`: if `IDLE_POLLING` is set it stores `IDLE_KICKED` into the
 monitored word and sends no IPI. A wake to a CPU halted in its executor whose
 `WAKE_PENDING` is already set sends no second IPI (the setter that took the

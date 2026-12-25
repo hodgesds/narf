@@ -4505,30 +4505,61 @@ fn notify_wake_cpu(target_cpu: u32) {
     if cpu >= WAKE_PENDING.len() {
         return;
     }
-    let pending = WAKE_PENDING[cpu].swap(true, Ordering::SeqCst);
-    core::sync::atomic::fence(Ordering::SeqCst);
-    if cpu == narf_lib::percpu::current_cpu() {
+    // Masked from the edge to the kick: a waker preempted in between would
+    // leave a notification that every other waker takes for a kick under way.
+    narf_lib::sync::without_interrupts(|| {
+        let pending = WAKE_PENDING[cpu].swap(true, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if cpu == narf_lib::percpu::current_cpu() {
+            return;
+        }
+        if !pending {
+            kick_remote_cpu(target_cpu);
+        } else if CPU_HALTED[cpu].load(Ordering::SeqCst) {
+            // A halted target with the notification already set. Its executor
+            // idle commit consumed `WAKE_PENDING` under the halted fence, so the
+            // waker that set it since took the false→true edge above and kicked
+            // it; a second IPI wakes nothing (`IDLE_EXEC`). A `block_on` bridge
+            // or a lifecycle park halts without consuming it, so it is kicked.
+            if idle_committed_in_executor(cpu) {
+                local_scheduler_telemetry()
+                    .resched_dup_skip
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                kick_remote_cpu(target_cpu);
+            }
+        } else {
+            local_scheduler_telemetry()
+                .resched_skip
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Leave the notification for a wake that another CPU was asked to pull
+/// ([`masked_wake_pulled`]). An awake target gets no IPI: it consumes the
+/// notification at its next round, return to user mode or idle commit, and
+/// until then, for a tick at most, later wakes there ride on it. A target that
+/// committed to idle after the caller last looked at it gets one, because every
+/// later waker reads a set `WAKE_PENDING` on a committed CPU as a kick already
+/// under way ([`notify_wake_cpu`]): set silently, it would leave the CPU halted
+/// over all of their wakes until an unrelated interrupt. The caller has
+/// interrupts masked. Linux keeps the same rule: who
+/// makes `call_single_queue` non-empty sends the IPI or ends the polling idle
+/// (`__smp_call_single_queue`).
+#[inline]
+fn notify_pulled_wake(target_cpu: u32) {
+    let cpu = target_cpu as usize;
+    if cpu >= WAKE_PENDING.len() {
         return;
     }
-    if !pending {
+    let pending = WAKE_PENDING[cpu].swap(true, Ordering::SeqCst);
+    // Pairs with the executor's idle commit, its `CPU_HALTED` store and fence:
+    // either that commit consumes the notification, or this load sees the CPU
+    // halted.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if CPU_HALTED[cpu].load(Ordering::SeqCst) && !(pending && idle_committed_in_executor(cpu)) {
         kick_remote_cpu(target_cpu);
-    } else if CPU_HALTED[cpu].load(Ordering::SeqCst) {
-        // A halted target with the notification already set. Its executor
-        // idle commit consumed `WAKE_PENDING` under the halted fence, so the
-        // waker that set it since took the false→true edge above and kicked
-        // it; a second IPI wakes nothing (`IDLE_EXEC`). A `block_on` bridge
-        // or a lifecycle park halts without consuming it, so it is kicked.
-        if idle_committed_in_executor(cpu) {
-            local_scheduler_telemetry()
-                .resched_dup_skip
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            kick_remote_cpu(target_cpu);
-        }
-    } else {
-        local_scheduler_telemetry()
-            .resched_skip
-            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -4546,28 +4577,31 @@ pub(crate) fn activate_pending_wakes(cpu: usize) -> usize {
 
 #[inline]
 fn resched_remote(target_cpu: u32) {
-    let me = narf_lib::percpu::current_cpu() as u32;
-    if target_cpu == me || target_cpu as usize >= narf_lib::percpu::MAX_CPUS {
-        return;
-    }
-    // Publish the reschedule request BEFORE the Dekker fence so a target that
-    // commits to halt after this point observes it in its halt-commit check
-    // (see NEED_RESCHED). Authoritative even when the IPI below is skipped.
-    let already_requested = NEED_RESCHED[target_cpu as usize].swap(true, Ordering::AcqRel);
-    // Pair with the idle side's `mark_halted(true); fence; final-scan`.
-    core::sync::atomic::fence(Ordering::SeqCst);
-    // A request that was already pending on a halted target has its IPI on
-    // the way (Linux `set_nr_and_not_polling` sends only on the first setter):
-    // the halt commit consumes the flag before halting, so a set flag on a
-    // halted CPU was set after its commit, and that setter saw it halted and
-    // sends. A second IPI for the same request is a wake storm, not a wake.
-    if already_requested || !CPU_HALTED[target_cpu as usize].load(Ordering::SeqCst) {
-        local_scheduler_telemetry()
-            .resched_skip
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    kick_remote_cpu(target_cpu);
+    // Masked from the request to the kick, as in `notify_wake_cpu`.
+    narf_lib::sync::without_interrupts(|| {
+        let me = narf_lib::percpu::current_cpu() as u32;
+        if target_cpu == me || target_cpu as usize >= narf_lib::percpu::MAX_CPUS {
+            return;
+        }
+        // Publish the reschedule request BEFORE the Dekker fence so a target that
+        // commits to halt after this point observes it in its halt-commit check
+        // (see NEED_RESCHED). Authoritative even when the IPI below is skipped.
+        let already_requested = NEED_RESCHED[target_cpu as usize].swap(true, Ordering::AcqRel);
+        // Pair with the idle side's `mark_halted(true); fence; final-scan`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // A request that was already pending on a halted target has its IPI on
+        // the way (Linux `set_nr_and_not_polling` sends only on the first setter):
+        // the halt commit consumes the flag before halting, so a set flag on a
+        // halted CPU was set after its commit, and that setter saw it halted and
+        // sends. A second IPI for the same request is a wake storm, not a wake.
+        if already_requested || !CPU_HALTED[target_cpu as usize].load(Ordering::SeqCst) {
+            local_scheduler_telemetry()
+                .resched_skip
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        kick_remote_cpu(target_cpu);
+    });
 }
 
 /// Publish a policy/timer/control request and interrupt a remote CPU even if
@@ -6877,9 +6911,9 @@ fn parked_wake_push(cell: &WakeCell) -> Option<u32> {
 /// ([`kick_idle_puller`]); its steal pass takes the staged wake, lifting the
 /// floor and the cache-hot window for the stalled victim
 /// (`try_steal_staged`). The owner keeps its notification without an IPI —
-/// one does nothing for a CPU that is not rescheduling — so a wake still
-/// sends one IPI at most. Allocation-free: one affinity lookup under its
-/// IRQ-safe shard lock. Returns whether an idle CPU was kicked.
+/// one does nothing for a CPU that is not rescheduling — unless it went idle
+/// meanwhile ([`notify_pulled_wake`]). Allocation-free: one affinity lookup
+/// under its IRQ-safe shard lock. Returns whether an idle CPU was kicked.
 #[inline]
 fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
     if narf_arch::interrupts_enabled()
@@ -6892,8 +6926,7 @@ fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
     if !kick_idle_puller(cpu, allowed.without(cpu)) {
         return false;
     }
-    WAKE_PENDING[cpu].store(true, Ordering::SeqCst);
-    core::sync::atomic::fence(Ordering::SeqCst);
+    notify_pulled_wake(cpu as u32);
     true
 }
 
@@ -9270,6 +9303,8 @@ fn notify_wake_cpu_once(cpu: u32, notified: Option<u32>) {
 ///
 /// At most one IPI per wake: to the halted `home`, to the destination of a
 /// move (`enqueue_on`'s first-entry kick), or to the idle CPU asked to pull.
+/// One more goes to a `home` that went idle while that CPU was being asked
+/// ([`notify_pulled_wake`]).
 /// A reschedule request to an awake `home` sends none.
 ///
 /// Runs in the raw-waker path (possibly IRQ context): allocation-free,
@@ -9386,11 +9421,14 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
                 schedstat::note_ttwu_move(home, t as u32, t == me);
                 return;
             }
-            request_rt_pull(t, h);
+            // Masked from the request to its kick, as in `notify_wake_cpu`.
+            narf_lib::sync::without_interrupts(|| {
+                request_rt_pull(t, h);
+                if t != me {
+                    resched_remote_force(t as u32);
+                }
+            });
             notify_wake_cpu_once(home, notified);
-            if t != me {
-                resched_remote_force(t as u32);
-            }
             note_wake_placement(WakePlacement::PullKick);
             return;
         }
@@ -12827,6 +12865,10 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     }
     CPU_HALTED[cpu].store(true, Ordering::SeqCst);
     core::sync::atomic::fence(Ordering::SeqCst);
+    // Consume the request that brought this CPU here, before looking at the
+    // state: `resched_remote` reads one still set on a halted CPU as a kick
+    // under way, and the request that ends the park would send none.
+    NEED_RESCHED[cpu].swap(false, Ordering::SeqCst);
 
     let state_after_publish = policy::cpu_state(cpu_id);
     if state_after_publish == CpuState::Draining {
