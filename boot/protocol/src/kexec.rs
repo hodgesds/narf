@@ -221,12 +221,15 @@ pub struct FileLoadPlan {
 }
 
 /// Validate `kexec_file_load(kernel_fd, initrd_fd, cmdline_len,
-/// cmdline, flags)` given the kernel image bytes. `cmdline_len`
+/// cmdline, flags)` given the start of the kernel image, which
+/// holds its setup header, and the length of the whole file.
+/// The caller need not have the image in memory. `cmdline_len`
 /// includes the terminating NUL, as Linux counts it; the image's
 /// advertised `cmdline_size` is the bound, so an over-long cmdline
 /// is refused at load instead of truncated at boot.
 pub fn validate_kexec_file_load(
-    image: &[u8],
+    head: &[u8],
+    image_len: usize,
     cmdline_len: usize,
     flags: u64,
 ) -> Result<FileLoadPlan, KexecError> {
@@ -246,14 +249,14 @@ pub fn validate_kexec_file_load(
         // reading the fd. Reaching here with an image is malformed.
         return Err(Error::InvalidSegment.into());
     }
-    let header = read_setup_header(image)?;
+    let header = read_setup_header(head)?;
     let payload_offset = (usize::from(header.setup_sects) + 1) * 512;
     let payload_len =
         usize::try_from(u64::from(header.syssize) * 16).map_err(|_| Error::Overflow)?;
     if header.syssize == 0
         || payload_offset
             .checked_add(payload_len)
-            .is_none_or(|end| end > image.len())
+            .is_none_or(|end| end > image_len)
     {
         return Err(Error::Truncated.into());
     }
@@ -1137,19 +1140,24 @@ mod tests {
     #[test]
     fn file_load_accepts_bzimage_and_bounds_cmdline() {
         let image = bzimage_file();
-        let plan = validate_kexec_file_load(&image, 64, 0).unwrap();
+        let plan = validate_kexec_file_load(&image[..1024], image.len(), 64, 0).unwrap();
         assert_eq!(plan.payload_offset, 2560);
         assert_eq!(plan.payload_len, 0x10_0000);
         assert!(!plan.no_initramfs);
-        assert!(validate_kexec_file_load(&image, crate::CMDLINE_CAP + 1, 0).is_err());
+        assert!(
+            validate_kexec_file_load(&image[..1024], image.len(), crate::CMDLINE_CAP + 1, 0)
+                .is_err()
+        );
         assert_eq!(
-            validate_kexec_file_load(&image, 0, KEXEC_FILE_ON_CRASH),
+            validate_kexec_file_load(&image[..1024], image.len(), 0, KEXEC_FILE_ON_CRASH),
             Err(KexecError::Refused(Refusal::CrashKernel))
         );
-        assert!(validate_kexec_file_load(&image, 0, KEXEC_FILE_NO_CMA).is_err());
+        assert!(
+            validate_kexec_file_load(&image[..1024], image.len(), 0, KEXEC_FILE_NO_CMA).is_err()
+        );
         // Truncated payload and non-bzImage are malformed, not refused.
-        assert!(validate_kexec_file_load(&image[..3000], 0, 0).is_err());
-        assert!(validate_kexec_file_load(&vec![0u8; 4096], 0, 0).is_err());
+        assert!(validate_kexec_file_load(&image[..1024], 3000, 0, 0).is_err());
+        assert!(validate_kexec_file_load(&[0u8; 1024], 4096, 0, 0).is_err());
     }
 
     fn handoff<'a>(e820: &'a [E820Entry]) -> Handoff<'a> {

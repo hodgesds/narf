@@ -286,6 +286,92 @@ pub fn bus_mastering_refused() -> bool {
     inherited_translation().mastering_refused(mode())
 }
 
+/// Tear down IOMMU translation + interrupt remapping for a
+/// kexec execute (#4274): the next kernel must not inherit
+/// units walking this kernel's tables, and no device may DMA
+/// through a stale translation while purgatory copies. The
+/// caller parks bus mastering first; this disables every unit
+/// the ACPI tables named (not only the primary), readback-
+/// verified, and reports how many units were disabled. A unit
+/// that cannot be mapped or does not report disabled is an
+/// error — execute aborts before AP parking, never jumps over
+/// a live translation. Mode is recorded `Disabled` so no
+/// later code in this kernel claims translation it tore down.
+pub fn teardown_for_kexec() -> Result<usize, IommuInitError> {
+    let mut disabled = 0usize;
+    match vendor() {
+        IommuVendor::None => {}
+        IommuVendor::ArmSmmuV3 => {
+            // aarch64 kexec execute is not wired; refuse rather
+            // than claim a teardown this path did not perform.
+            return Err(IommuInitError::NoIommusFound);
+        }
+        IommuVendor::AmdVi => {
+            use crate::amd_vi::{
+                AmdViRegs, MmioRegs, CONTROL_CMDBUF_EN, CONTROL_EVT_LOG_EN, CONTROL_IOMMU_EN,
+                CONTROL_PPRLOG_EN, MMIO_CONTROL,
+            };
+            let mut units = [narf_acpi::IvrsIommu::default(); narf_acpi::MAX_IVRS_IOMMUS];
+            let count = narf_acpi::copy_ivrs_iommus(&mut units);
+            for unit in &units[..count] {
+                // SAFETY: IVRS-reported AMD-Vi register window;
+                // the execute path owns the machine (devices
+                // parked, APs about to park).
+                let regs = unsafe { MmioRegs::map(unit.base) }.ok_or(IommuInitError::DeadMmio)?;
+                let control = regs.read64(MMIO_CONTROL);
+                let clear = (1u64 << CONTROL_IOMMU_EN)
+                    | (1u64 << CONTROL_CMDBUF_EN)
+                    | (1u64 << CONTROL_EVT_LOG_EN)
+                    | (1u64 << CONTROL_PPRLOG_EN);
+                if control & clear != 0 {
+                    regs.write64(MMIO_CONTROL, control & !clear);
+                    if regs.read64(MMIO_CONTROL) & (1u64 << CONTROL_IOMMU_EN) != 0 {
+                        return Err(IommuInitError::DeadMmio);
+                    }
+                    disabled += 1;
+                }
+            }
+        }
+        IommuVendor::IntelVtd => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use crate::irq_remap::vtd::{
+                    MmioRegs, VtdRegs, DMAR_GCMD_REG, DMAR_GSTS_REG, DMA_GSTS_IRES, DMA_GSTS_QIES,
+                    DMA_GSTS_TES,
+                };
+                let mut units = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];
+                let count = narf_acpi::copy_dmar_drhds(&mut units);
+                for unit in &units[..count] {
+                    // SAFETY: DMAR-reported VT-d register window;
+                    // execute-path ownership as above.
+                    let regs = unsafe { MmioRegs::map(unit.register_base, 4096) }
+                        .ok_or(IommuInitError::DeadMmio)?;
+                    let live = DMA_GSTS_TES | DMA_GSTS_IRES | DMA_GSTS_QIES;
+                    if regs.read32(DMAR_GSTS_REG) & live != 0 {
+                        // GCMD with TE/IRE/QIE/CFI all clear:
+                        // translation, interrupt remapping and
+                        // queued invalidation stop together.
+                        regs.write32(DMAR_GCMD_REG, 0);
+                        let mut spins = 0u32;
+                        while regs.read32(DMAR_GSTS_REG) & live != 0 {
+                            spins += 1;
+                            if spins > 1_000_000 {
+                                return Err(IommuInitError::DeadMmio);
+                            }
+                            core::hint::spin_loop();
+                        }
+                        disabled += 1;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            return Err(IommuInitError::NoIommusFound);
+        }
+    }
+    *STATE.mode.lock() = IommuMode::Disabled;
+    Ok(disabled)
+}
+
 /// Probe the platform for an IOMMU. Reads ACPI tables (which
 /// must already be parsed via `narf_acpi::parse_dmar` /
 /// `parse_ivrs`), inspects the first reported unit, and sets up
