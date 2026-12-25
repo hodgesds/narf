@@ -16025,6 +16025,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     } else {
         None
     };
+    let mut fork_signals =
+        (flags & CLONE_THREAD == 0).then(|| ForkSignals::begin(process_state_key(parent_pid)));
+    if signals_go_before_fork(ctx) {
+        return;
+    }
 
     let parent_as = match current_address_space() {
         Some(a) => a,
@@ -16700,6 +16705,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
         register_thread_task_mapping(allocated_linux_id, child_tid.raw(), child_visible_pid);
     } else {
+        if let Some(fork) = &fork_signals {
+            fork.child_is(child_tid.raw());
+        }
         register_pid_task_mapping(child_visible_pid, child_tid.raw());
         // A clone() that creates a new process (not a thread) joins
         // the parent's cgroup. Threads share the process's membership
@@ -16792,15 +16800,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }) == Some(true);
         assert!(installed, "reserved clone pidfd slot disappeared");
     }
-
-    // A child (process or thread) inherits its parent's process group,
-    // session, and controlling terminal (POSIX). pgid inheritance is what
-    // keeps a forked foreground job in the terminal's foreground pgrp so
-    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
-    // first console read; a job-control shell moves it out via setpgid.
-    // One fused call: one pass over the three job-control tables (see
-    // `job_control_fork`).
-    job_control_fork(parent_pid, child_tid.raw());
 
     // `copy_fs`: CLONE_FS shares the parent's root + cwd (a chdir or chroot
     // by either is seen by both); otherwise the child gets a copy. Without
@@ -16910,6 +16909,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         signal_mask_fork(parent_pid, child_tid.raw());
     } else {
         signal_fork(parent_pid, child_tid.raw());
+    }
+
+    // A child (process or thread) inherits its parent's process group,
+    // session, and controlling terminal (POSIX). pgid inheritance is what
+    // keeps a forked foreground job in the terminal's foreground pgrp so
+    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
+    // first console read; a job-control shell moves it out via setpgid.
+    // One fused call: one pass over the three job-control tables (see
+    // `job_control_fork`). A signal to the group finds a new process from here
+    // on, so its handlers are in place.
+    match fork_signals.take() {
+        Some(fork) => fork_join_signals(fork, parent_pid, child_tid.raw()),
+        None => job_control_fork(parent_pid, child_tid.raw()),
     }
 
     // CLONE_PARENT_SETTID: write child TID to *parent_tid in the
@@ -18197,6 +18209,33 @@ pub(crate) fn cgroup_post_fork(
     if fork.is_some_and(|fork| fork.is_killed()) {
         raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
     }
+}
+
+/// "Force any signals received before this point to be delivered before the fork
+/// happens" (`copy_process`): with one pending, the call does nothing and is made
+/// again after it. A task whose signals keep coming forks between two of them, or
+/// blocks them, as on Linux.
+pub(crate) fn signals_go_before_fork(ctx: &mut dyn TrapContext) -> bool {
+    let task = current_task_id();
+    let first = has_interrupting_signal(task) || task_fatal_signal_pending(task);
+    if first {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+    }
+    first
+}
+
+/// The new process `child` joins the process group, session and terminal of
+/// `parent`, and gets what was sent to several processes during the `fork`. Its
+/// signal handlers are in place by now. Linux has no siginfo for those signals:
+/// SI_USER from nobody.
+pub(crate) fn fork_join_signals(fork: ForkSignals, parent: u64, child: u64) {
+    fork.join(
+        || job_control_fork(parent, child),
+        |signum| {
+            let nobody = QueuedSiginfo::generic(SI_USER, 0, 0);
+            let _ = raise_group_signal(child, signum, GroupSigInfo::Queued(nobody));
+        },
+    );
 }
 
 /// "Let kill terminate clone/fork in the middle" (`copy_process`): what a killed
@@ -21596,13 +21635,17 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
     if pgrp == 0 {
         return;
     }
-    for (process, member) in pgrp_processes(pgrp) {
-        if exiting == Some(process) {
-            continue;
-        }
-        let _ = raise_group_signal(member, SIGHUP, GroupSigInfo::Kernel);
-        if wake {
-            let _ = raise_group_signal(member, SIGCONT, GroupSigInfo::Kernel);
+    // One `kill_pgrp` for each signal.
+    for signum in [Some(SIGHUP), wake.then_some(SIGCONT)].into_iter().flatten() {
+        let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+        let mut next = 0;
+        while let Some(&(process, member)) = processes.get(next) {
+            next += 1;
+            if exiting == Some(process) {
+                continue;
+            }
+            let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
         }
     }
 }

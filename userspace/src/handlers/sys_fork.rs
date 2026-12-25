@@ -108,6 +108,10 @@ pub(crate) fn sys_vfork(ctx: &mut dyn TrapContext) {
 }
 
 fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
+    let fork_signals = ForkSignals::begin(process_state_key(current_task_id()));
+    if signals_go_before_fork(ctx) {
+        return;
+    }
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -412,6 +416,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     pid_plan.install(child_tid.raw());
     // Record the explicit ProcessId ↔ TaskId binding.  Must happen
     // before any code that crosses the ID-space boundary.
+    fork_signals.child_is(child_tid.raw());
     register_pid_task_mapping(child_pid.raw(), child_tid.raw());
     crate::keyring::settle(parent_pid);
     cred_fork(parent_pid, child_tid.raw());
@@ -446,7 +451,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // One fused call: one pass over the three job-control tables, with the
     // session and ctty rows read and written under a single lock each
     // instead of two acquisitions apiece.
-    job_control_fork(parent_pid, child_tid.raw());
+    fork_join_signals(fork_signals, parent_pid, child_tid.raw());
     // Mount namespaces are implemented by the Linux-compat layer itself, not
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.

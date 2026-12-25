@@ -13947,11 +13947,14 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    let processes = pgrp_processes(pgrp);
-    for &(_, member) in &processes {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+        processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
     }
-    !processes.is_empty()
+    next != 0
 }
 
 /// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
@@ -13969,7 +13972,10 @@ pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
 fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
     let sender = current_task_id();
     let mut result = Err(ESRCH);
-    for (process, member) in pgrp_processes(pgrp) {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let sent = check_kill_permission(sender, signum, process).and_then(|()| {
             let info = match info {
                 Some(info) => imported_for(member, signum, info),
@@ -13980,6 +13986,10 @@ fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Resu
                 .map(|_| ())
                 .ok_or(EAGAIN)
         });
+        if sent.is_ok() {
+            // Children that the process made after the list was taken.
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
+        }
         if result.is_err() {
             result = sent;
         }
