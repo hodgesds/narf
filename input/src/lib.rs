@@ -1033,6 +1033,13 @@ fn wake_console_readers() {
     CONSOLE_INPUT_WAIT.wake(CONSOLE_POLL_IN);
 }
 
+/// A console tty was hung up: wake its readers and pollers with `mask`, the
+/// readiness of a hung-up file.
+pub fn wake_console_hangup(mask: u32) {
+    wake_console_readers();
+    CONSOLE_INPUT_WAIT.wake(mask);
+}
+
 fn ring_for(ev: &InputEvent) -> &'static IrqSafeSpinLock<Option<EventRing>> {
     match ev {
         InputEvent::Key(_) => &KEY_RING,

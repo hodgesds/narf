@@ -940,6 +940,10 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::Restart: a signal or the freezer ended an interruptible wait
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read. The
+// read(2) family runs the call again, or returns EINTR after a handler
+// without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
 
@@ -1346,9 +1350,13 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 ```
 
 `DirOps::create_with_attrs` publishes a new inode with the requested owner and
-mode as one create operation when the backend supports it. The default adapts
-legacy backends by creating first and applying both metadata updates; tmpfs /
-`MemFs` initialises the inode and its quota charge atomically before insertion.
+mode, both there before the name is (`inode_init_owner` before `d_instantiate`):
+no other task sees the file with another owner or mode. Every filesystem that
+keeps either for each file implements it; tmpfs / `MemFs` also charge the quota
+of the owner, and a FUSE server gets the mode in `FUSE_CREATE` and gives the
+owner itself. The default is for a filesystem that keeps neither: it creates
+first, and if the owner or the mode is then refused, it removes the file and
+reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
 
@@ -1835,6 +1843,12 @@ its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
 that nobody has open and `VT_GETSTATE` the VTs in use.
+`TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
+leader) hangs up every file open on a console tty but those of `/dev/console`:
+they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
+which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
+default termios, and the tty can be opened again. Ending the session is the
+syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
@@ -2027,10 +2041,11 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`: perf events, BPF maps and
-programs, a running netlink dump, the UMEM of an XDP socket); that is `kernel`
-in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux
-`mem_cgroup_id`, 1..=65535); the allocator records it on each charged frame, and the frame's
+make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
+socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+`MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
+charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
 charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
@@ -2780,8 +2795,10 @@ work (refcount-style) until they too are released.
 `TmpFs` is a distinct Linux-compatible in-memory filesystem instance, rather
 than an alias for unlimited `MemFs`. `TmpFsOptions` parses `size=`,
 `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`, `noswap`, `inode32`,
-`inode64`, `huge=never`, and the allocation policies NARF can truthfully
-honour (`mpol=default|local`). Default block and inode limits are half of
+`inode64`, `huge=never`, and `mpol=`: every policy that Linux `mpol_parse_str`
+takes, over nodes with memory. A new file starts with the mount's policy for all
+its pages, as if `mbind` had set it; a remount changes it for later files, and
+`mpol=default` there changes nothing (`shmem_reconfigure`). Default block and inode limits are half of
 managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
@@ -2921,7 +2938,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -3839,6 +3858,9 @@ matching Linux's connection-level timeout behavior.
   `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
+- `FUSE_CREATE` carries the mode of the new file, less the umask, and the
+  flags `O_RDWR | O_CREAT | O_EXCL`; no `FUSE_SETATTR` follows it. A server
+  that answers it with `ENOSYS` gets `FUSE_MKNOD` from then on.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
   unlink, rmdir, same- and cross-directory rename/link, symlink, open, read,
   write, flush, fsync/fdatasync, extended attributes, access checks,
@@ -4421,6 +4443,9 @@ are installed. That completed projection begins or extends the bounded udev
 replay window and queues one canonical `add` uevent per interface before PID 1,
 so a later systemd-udevd initializes every link before NetworkManager evaluates
 it.
+An event takes its variables from the lines of the device's `uevent` attribute.
+`uevent::uevent_value(text)` makes a string that a device, its firmware or user
+space supplied (an input or HID device's name, an ACPI ID) a value of one line.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4500,9 +4525,13 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `cpus` (the CPUs it counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4950,8 +4979,12 @@ pub fn register_all();
 pub trait KeyTables: Sync {
     fn keys(&self) -> Arc<dyn ProcFile>;
     fn key_users(&self) -> Arc<dyn ProcFile>;
+    fn charge(&self, uid: u32, bytes: usize) -> bool; // one more key; false: over quota
+    fn uncharge(&self, uid: u32, bytes: usize);
 }
 pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub struct HeldKey;                            // a key held outside the service, in quota
+impl HeldKey { pub fn new(uid: u32, bytes: usize) -> Result<Self, FsError>; } // QuotaExceeded
 pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
 pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
 pub fn persistent_expiry() -> u32;             // boots 259200
@@ -4978,12 +5011,23 @@ impl PerfCallchainUser {
 `callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
 is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
+
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata
 page). Any int is accepted, a negative one included (Linux shifts and widens
 it to an unsigned long, an effectively unlimited allowance); text that is not
 an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
 per online CPU before charging the mapping address space (`userspace/` §3.1).
+
+`kernel.perf_event_max_sample_rate` and `kernel.perf_cpu_time_max_percent` are
+0644 `proc_dointvec_minmax` ints over `narf_lib::perf_limits::LIMITS`, which boot
+at 100000 and 25. The rate is at least 1 and refuses a write (`EINVAL`) while the
+percentage is 0 or 100, which switch the time throttle off with Linux's warning;
+the percentage is 0 to 100, and a write of either recomputes the allowed length
+of a sample. Both can be given on the command line as `sysctl.kernel.*`.
 
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them
@@ -5003,7 +5047,7 @@ file mode allowed) and anything else is `EINVAL`. It boots at **0** and
 user profiles its own tasks in user mode and reads zeros from
 `/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
 `sysctl.kernel.perf_event_paranoid=1` on the kernel command line
-(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+(`do_sysctl_args`; `apply_boot_args` reads this name and the two above) or a write of 1
 lets every user profile the kernel for its own tasks and, at
 `kptr_restrict` 0, read the addresses that takes.
 `kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with
@@ -5193,7 +5237,11 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
 ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
-on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+on its master key. Every claim on a v2 key is a key in the claiming user's
+quota (`procfs::keys::HeldKey`, `EDQUOT` when it is full; shared with the
+user's `add_key` keys and counted in `/proc/key-users`) until the claim goes.
+Lookups cost the logarithm of the number of keys.
+Key removal wipes the secret; the filesystem's `lock_files`
 then writes back, drops the dentries pinning the key's inodes and evicts every
 one nothing else uses (its key and plaintext page cache go). Inodes still in
 use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,

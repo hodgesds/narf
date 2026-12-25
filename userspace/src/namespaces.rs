@@ -1268,7 +1268,9 @@ pub fn unshare_uts(task: u64) {
 
 /// Install a fresh per-task net namespace (just `lo`).
 pub fn unshare_net(task: u64) {
+    let parent = current_net_ns(task).map_or(0, |ns| ns.id());
     let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task));
+    narf_net::alt_proto::vsock_net_init(parent, fresh.id());
     setns_net(task, fresh);
 }
 

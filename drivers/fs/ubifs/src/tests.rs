@@ -64,22 +64,26 @@ impl Drop for Ubi {
 }
 
 fn volume(lebs: &Lebs, vol_lebs: u32) -> Result<Ubi, &'static str> {
+    aligned_volume(lebs, vol_lebs, 1, LEB)
+}
+
+/// [`volume`] with a LEB alignment, which leaves `leb` bytes of each LEB.
+fn aligned_volume(
+    lebs: &Lebs,
+    vol_lebs: u32,
+    alignment: i32,
+    leb: usize,
+) -> Result<Ubi, &'static str> {
     let ram =
         narf_drivers_storage_mtd::mtdram::new_device("ubifs-test", 40 * u64::from(ERASE), ERASE)
             .map_err(|_| "mtdram failed")?;
     let num = ubi::attach_mtd_dev(&ram, UBI_DEV_NUM_AUTO, 0, 0, 0).map_err(|_| "attach failed")?;
     let dev = ubi::get_device(num).ok_or("no UBI device")?;
     let mut u = Ubi { dev, vol: 0 };
-    let bytes = i64::from(vol_lebs) * LEB as i64;
-    u.vol = u
-        .dev
-        .create_volume(&UbiMkvolReq::new(
-            UBI_VOL_NUM_AUTO,
-            "rootfs",
-            bytes,
-            UBI_DYNAMIC_VOLUME,
-        ))
-        .map_err(|_| "mkvol failed")?;
+    let bytes = i64::from(vol_lebs) * leb as i64;
+    let mut req = UbiMkvolReq::new(UBI_VOL_NUM_AUTO, "rootfs", bytes, UBI_DYNAMIC_VOLUME);
+    req.alignment = alignment;
+    u.vol = u.dev.create_volume(&req).map_err(|_| "mkvol failed")?;
     let d = u
         .dev
         .open_volume(u.vol, VolumeMode::ReadWrite)
@@ -722,6 +726,92 @@ fn smoke_ubifs_bad_images() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_bad_images);
+
+/// The size of a LEB and the fan-out: an index node must leave some of the LEB,
+/// and the LEB must be a multiple of 8 bytes.
+fn smoke_ubifs_geometry_limits() -> TestResult {
+    // The fixture on LEBs of `leb` bytes, with index nodes of `fanout`
+    // branches; whether it mounts, and that its `statfs` numbers are there.
+    let try_mount = |leb: usize, fanout: u32| -> Result<Option<FsError>, &'static str> {
+        let mut lebs = fixture();
+        patch_sb(&mut lebs, sb::LEB_SIZE, leb as u32);
+        patch_sb(&mut lebs, sb::FANOUT, fanout);
+        // The free space of the main area's 16 LEBs, which are smaller now.
+        let free = le32(&lebs[&UBIFS_MST_LNUM], mst::TOTAL_FREE);
+        patch_masters(
+            &mut lebs,
+            mst::TOTAL_FREE,
+            free - 16 * (LEB - leb).next_multiple_of(8) as u32,
+        );
+        let alignment = if leb == LEB { 1 } else { leb as i32 };
+        let u = aligned_volume(&lebs, LEB_CNT, alignment, leb)?;
+        let m = mount(&u);
+        Ok(match m {
+            Ok(v) => {
+                let _ = v.ubifs().usage();
+                None
+            }
+            Err(e) => Some(e),
+        })
+    };
+    // 811 branches are 16248 bytes: 8 less than the fixture's LEB, and all of
+    // the next smaller one.
+    kt_assert_eq!(try_mount(LEB, 811), Ok(None));
+    kt_assert_eq!(try_mount(LEB - 8, 810), Ok(None));
+    kt_assert_eq!(try_mount(LEB - 8, 811), Ok(Some(FsError::InvalidData)));
+    kt_assert_eq!(try_mount(LEB - 6, 8), Ok(Some(FsError::InvalidData)));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_geometry_limits);
+
+/// An index names no more than the main area holds: one whose branches lead to
+/// the same node again and again fails the mount instead of growing the map.
+fn smoke_ubifs_index_is_bounded() -> TestResult {
+    const INDEX_LNUM: u32 = 9;
+    const BRANCH: usize = UBIFS_BRANCH_SZ + UBIFS_SK_LEN;
+    let mut lebs = fixture();
+    let index = lebs.get_mut(&INDEX_LNUM).expect("index LEB");
+    let found = nodes(index)
+        .into_iter()
+        .find(|&(at, _, t)| t == UBIFS_IDX_NODE && le16(index, at + idx::CHILD_CNT) == 8);
+    let Some((at, len, _)) = found else {
+        return TestResult::Fail("no full index node");
+    };
+    // Two copies of a full node: one of 8 data nodes of the largest size, and
+    // one whose 8 branches all lead to the first.
+    let full = index[at..at + len].to_vec();
+    let mut added = |level: u16, lnum: u32, offs: u32, child_len: u32| -> u32 {
+        let start = index.len().next_multiple_of(8);
+        index.resize(start, 0xFF);
+        index.extend_from_slice(&full);
+        let node = &mut index[start..];
+        node[idx::LEVEL..idx::LEVEL + 2].copy_from_slice(&level.to_le_bytes());
+        for slot in 0..8 {
+            let b = &mut node[UBIFS_IDX_NODE_SZ + slot * BRANCH..];
+            put32(b, 0, lnum);
+            put32(b, 4, offs);
+            put32(b, 8, child_len);
+            put32(b, 12, 100);
+            put32(
+                b,
+                16,
+                (UBIFS_DATA_KEY << UBIFS_S_KEY_BLOCK_BITS) | slot as u32,
+            );
+        }
+        recrc(index, start);
+        start as u32
+    };
+    let leaf = added(0, 8, 0, UBIFS_MAX_DATA_NODE_SZ as u32);
+    let root = added(1, INDEX_LNUM, leaf, len as u32);
+    patch_masters(&mut lebs, mst::ROOT_OFFS, root);
+    patch_masters(&mut lebs, mst::ROOT_LEN, len as u32);
+    let Ok((_u, m)) = mount_lebs(&lebs) else {
+        return TestResult::Fail("UBI setup failed");
+    };
+    kt_assert_eq!(m.err(), Some(FsError::InvalidData));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_index_is_bounded);
 
 fn smoke_ubifs_auto_resize_and_sources() -> TestResult {
     let lebs = fixture();

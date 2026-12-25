@@ -219,9 +219,7 @@ impl<T: SchedJob> SubmitQueue<T> {
                 }
                 let entry = head.entry.as_mut().expect("claimed job");
                 let job = &entry.job;
-                if job.health().reset_epoch() != crate::amdgpu_ctx::recoveries()
-                    || job.health().error().is_some()
-                {
+                if job.health().lost_vram() || job.health().error().is_some() {
                     return Some((head, Ok(())));
                 }
                 if job

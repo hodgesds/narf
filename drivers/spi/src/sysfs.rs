@@ -53,6 +53,7 @@ pub(crate) fn device_added(client: &SpiClient) {
         .unwrap_or_else(|| format!("spi:{}", client.modalias()));
     let shown = format!("{modalias}\n");
     kobject_add_attr(&dir, "modalias", move || shown.clone());
+    let modalias = narf_filesystem::uevent::uevent_value(&modalias);
     kobject_add_uevent_attr(&dir, format!("MODALIAS={modalias}\n"));
     dir.add_symlink("subsystem", String::from("../../../bus/spi"));
     let _ = sys_dir(&["bus", "spi", "drivers"]);
