@@ -289,6 +289,7 @@ pub(super) fn update_mapping(
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
     let mut updated_at = now;
+    let mut usable = false;
     if let Some(entry) = map.get(&ip) {
         let valid = !matches!(entry.state, ArpState::Incomplete | ArpState::Failed);
         if valid
@@ -306,6 +307,7 @@ pub(super) fn update_mapping(
         if entry.mac == mac && entry.state == state {
             updated_at = entry.updated_at;
         }
+        usable = valid;
     } else if mode != MappingUpdate::CreateOrReplace {
         return false;
     } else {
@@ -323,6 +325,10 @@ pub(super) fn update_mapping(
             retrans_at: 0,
         },
     );
+    drop(g);
+    if !usable {
+        crate::route::gateway_changed(iface_name, ip);
+    }
     true
 }
 
@@ -463,6 +469,8 @@ pub(crate) fn poll_resolution_with_failure(
         entry.mac = [0u8; 6];
         entry.retrans_at = 0;
         detach_failed();
+        drop(g);
+        crate::route::gateway_changed(iface_name, ip);
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
@@ -522,6 +530,9 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
         });
         dropped += before - cache.entries.len();
     }
+    drop(g);
+    // Those that `maybe_evict` took since the last pass count too.
+    crate::route::gateways_forgotten();
     dropped
 }
 
@@ -595,9 +606,15 @@ pub fn entry_state(iface_name: &str, ip: [u8; 4]) -> Option<ArpState> {
 /// Returns whether an entry was there.
 pub fn remove(iface_name: &str, ip: [u8; 4]) -> bool {
     let mut g = CACHES.lock();
-    g.iter_mut()
+    let removed = g
+        .iter_mut()
         .find(|c| c.name == iface_name)
-        .is_some_and(|c| c.entries.remove(&ip).is_some())
+        .is_some_and(|c| c.entries.remove(&ip).is_some());
+    drop(g);
+    if removed {
+        crate::route::gateway_changed(iface_name, ip);
+    }
+    removed
 }
 
 /// Directly read an entry (for tests that inspect state without side-effects).

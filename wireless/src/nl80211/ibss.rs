@@ -131,7 +131,7 @@ pub(super) fn handle(
             if crate::rfkill::blocked(iface.wiphy_id()) {
                 return Err(ERFKILL);
             }
-            narf_scheduler::spawn(async move {
+            crate::wiphy_work::spawn(iface.wiphy_id(), async move {
                 if let Err(error) = iface.join_ibss(params).await {
                     narf_console::klog!("nl80211: {}: JOIN_IBSS failed: {:?}", iface.name(), error);
                 }
@@ -142,7 +142,7 @@ pub(super) fn handle(
             if attrs.iter().any(|(kind, _)| *kind != 3) {
                 return Err(EOPNOTSUPP);
             }
-            narf_scheduler::spawn(async move {
+            crate::wiphy_work::spawn(iface.wiphy_id(), async move {
                 let _ = iface.leave_ibss().await;
             });
             Ok(Vec::new())

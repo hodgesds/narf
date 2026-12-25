@@ -3001,7 +3001,7 @@ fn alloc_system(pages: u64) -> Result<Vec<(u64, u8)>, FsError> {
         pages,
         narf_memory::buddy::MAX_ORDER,
         |order| {
-            narf_memory::frame::alloc_pages_on(0, order)
+            narf_memory::frame::alloc_pages_above_min(order)
                 .ok()
                 .map(|frame| frame.start_address().raw())
         },

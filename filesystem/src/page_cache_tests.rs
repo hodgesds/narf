@@ -124,6 +124,35 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
 
+/// Reclaim finds a clean page behind many dirty ones, and the last try before
+/// the OOM killer runs looks at the whole cache.
+fn smoke_page_cache_reclaim_looks_past_dirty_pages() -> TestResult {
+    reset_globals();
+    // More dirty pages than one window has, and than one call looks at.
+    for (dirty, last_try) in [(300, false), (2100, true)] {
+        let cache = PageCache::with_capacity(0);
+        for i in 0..=dirty {
+            cache.__insert_folio_for_test(key(i), clean_folio(1));
+            if i < dirty && !cache.mark_dirty(key(i)) {
+                return TestResult::Fail("mark_dirty on a resident page must succeed");
+            }
+        }
+        let freed = if last_try {
+            cache.shrink_memcg(0, 1, 0).freed
+        } else {
+            cache.shrink(1)
+        };
+        if freed != 1 || cache.lookup_folio(key(dirty)).is_some() {
+            return TestResult::Fail("the clean page behind dirty ones was not freed");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_reclaim_looks_past_dirty_pages
+);
+
 /// A page installed in a borrowed user PTE carries an external folio hold.
 /// Reclaim may evict it only after the last PTE releases that hold.
 fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
@@ -397,6 +426,40 @@ fn smoke_page_cache_rejects_misaligned_and_overlapping_folios() -> TestResult {
 kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_rejects_misaligned_and_overlapping_folios
+);
+
+/// The CLOCK ring does not grow with pages that come and go, and a page that is
+/// there keeps its place in it.
+fn smoke_page_cache_ring_forgets_removed_pages() -> TestResult {
+    let cache = PageCache::with_capacity(0);
+    for page_off in 0..100 {
+        cache.__insert_folio_for_test(key(page_off), clean_folio(1));
+    }
+    for round in 0..2000 {
+        cache.__insert_folio_for_test(key(200), clean_folio(2));
+        let dropped = match round % 3 {
+            0 => cache.remove_range(0, 0, 200, 201),
+            1 => cache.invalidate_range(0, 0, 200, 201),
+            _ => cache.drop_clean_range(0, 0, 200, 201),
+        };
+        if dropped != 1 {
+            return TestResult::Fail("the page was not removed");
+        }
+    }
+    let entries = cache.__clock_len_for_test();
+    if entries > 500 {
+        return TestResult::Fail("the CLOCK ring grew with removed pages");
+    }
+    // One call looks at a part of the ring.
+    let shed: usize = (0..10).map(|_| cache.shrink(100)).sum();
+    if shed != 100 || !cache.is_empty() {
+        return TestResult::Fail("a page is no longer in the CLOCK ring");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_ring_forgets_removed_pages
 );
 
 /// `invalidate_range` drops exactly the folios of one `(fs_id, inode)` that

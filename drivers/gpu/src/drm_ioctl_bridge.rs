@@ -7895,7 +7895,8 @@ fn handle_create_dumb(
     };
 
     // Allocate contiguous physical pages via the buddy allocator.
-    let frame = narf_memory::frame::alloc_pages_on(0, order).map_err(|_| invalid_at(line!()))?;
+    let frame =
+        narf_memory::frame::alloc_pages_above_min(order).map_err(|_| invalid_at(line!()))?;
     let phys = frame.start_address().raw();
 
     // Zero the buffer so userspace doesn't see stale kernel data.

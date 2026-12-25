@@ -1131,15 +1131,15 @@ kernel_test_in!(
 );
 
 fn snat(packet: &mut [u8]) -> crate::netfilter::Verdict {
-    use crate::netfilter::{nat::snat_postrouting, HookPoint, PktCtx};
+    use crate::netfilter::{conntrack::tracked, nat::snat_postrouting, HookPoint, PktCtx};
     let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "", "cov-nat0", packet);
-    snat_postrouting(&mut ctx)
+    tracked(&mut ctx, snat_postrouting)
 }
 
 fn dnat(packet: &mut [u8]) {
-    use crate::netfilter::{nat::dnat_prerouting, HookPoint, PktCtx};
+    use crate::netfilter::{conntrack::tracked, nat::dnat_prerouting, HookPoint, PktCtx};
     let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "cov-nat0", "", packet);
-    let _ = dnat_prerouting(&mut ctx);
+    let _ = tracked(&mut ctx, dnat_prerouting);
 }
 
 const NAT_INSIDE: [u8; 4] = [10, 0, 73, 5];
@@ -1258,8 +1258,8 @@ fn smoke_cov_nat_rewrites_behind_ip_options() -> TestResult {
 }
 kernel_test_in!("net/coverage/nat", smoke_cov_nat_rewrites_behind_ip_options);
 
-// A non-first fragment has no L4 header: NAT may rewrite its addresses but
-// must not touch its payload bytes.
+// A fragment that was not reassembled (`IP_NODEFRAG`) is of no flow, and what
+// is of no flow is not translated (`nf_nat_inet_fn`).
 fn smoke_cov_nat_leaves_fragment_payload_intact() -> TestResult {
     nat_setup();
     let payload: Vec<u8> = (0u8..32).collect();
@@ -1272,16 +1272,11 @@ fn smoke_cov_nat_leaves_fragment_payload_intact() -> TestResult {
         &[],
         &payload,
     );
+    let before = p.clone();
     let _ = snat(&mut p);
     crate::netfilter::__reset_all_for_test();
-    if p[12..16] != NAT_PUBLIC {
-        return TestResult::Fail("later fragment's source not masqueraded");
-    }
-    if ip_checksum(&p[..20]) != 0 {
-        return TestResult::Fail("IP header checksum invalid after fragment SNAT");
-    }
-    if p[20..] != payload[..] {
-        return TestResult::Fail("NAT rewrote payload bytes of a non-first fragment");
+    if p != before {
+        return TestResult::Fail("NAT rewrote a fragment that is of no flow");
     }
     TestResult::Pass
 }

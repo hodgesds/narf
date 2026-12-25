@@ -79,10 +79,15 @@ impl IntelHda {
     /// `snd_hdac_query_supported_pcm` (`sound/hda/core/device.c`)
     /// walks `rate_bits[]` in order — 8k, 11.025k, 16k, 22.05k, 32k,
     /// 44.1k, 48k, 88.2k, 96k, 176.4k, 192k — testing bit `i` of the
-    /// parameter word, so the rates the sound core can name sit at
-    /// bits 5..=10.
+    /// parameter word. HDA has no 5.5125 kHz.
     pub(super) fn pcm_rate_bit(rate: SampleRate) -> u32 {
         1 << match rate {
+            SampleRate::R5512 => return 0,
+            SampleRate::R8000 => 0,
+            SampleRate::R11025 => 1,
+            SampleRate::R16000 => 2,
+            SampleRate::R22050 => 3,
+            SampleRate::R32000 => 4,
             SampleRate::R44100 => 5,
             SampleRate::R48000 => 6,
             SampleRate::R88200 => 7,
@@ -1144,12 +1149,17 @@ impl IntelHda {
             // The HDA backend exposes no mic-mute or headset-button
             // control (the Realtek mixer surface owns
             // `ControlKind::MicMute`, the RT711 SoundWire consumer
-            // owns `ControlKind::JackButton`); these arms exist only
+            // owns `ControlKind::JackButton`, the AC'97 codecs the named
+            // ones); these arms exist only
             // because the match is exhaustive. They are unreachable
             // in practice: `mixer_controls()` never lists either
             // kind, so the `contains` guard above rejects such an
             // id before the match.
-            ControlKind::MicMute | ControlKind::JackButton => Err(SoundError::NoSuchControl),
+            ControlKind::MicMute
+            | ControlKind::JackButton
+            | ControlKind::NamedInteger
+            | ControlKind::NamedSwitch
+            | ControlKind::NamedEnum => Err(SoundError::NoSuchControl),
         }
     }
     pub(super) fn set_mixer(
