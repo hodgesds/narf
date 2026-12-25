@@ -535,6 +535,14 @@ nanoseconds, btrfs nanoseconds, FAT 2 s, exFAT 10 ms with UTC offset, udf
 microseconds with timezone, iso9660 recording date with GMT offset, whole
 seconds for minix/squashfs/jffs2/9P2000, nanoseconds for ubifs). Times before the epoch clamp to 0.
 
+`atime::touch_atime` moves the access time. The VFS calls it where Linux does
+(read, splice, mmap, getdents, readlink, a followed link, exec), with the flags
+of the mount: `noatime`, `nodiratime`, `relatime` (the default of every mount)
+or `strictatime`. `O_NOATIME`, `chattr +A` and a read-only mount or superblock
+keep it. A filesystem answers `FileOps::atime_needs_update` and
+`update_atime`, and their `DirOps` twins, or has no access times. ext2/3/4 and
+tmpfs do; `FileOps::read` alone never moves one.
+
 `devfs::register_provider(DeviceProvider)` registers a named device family with
 file lookup, directory lookup and enumeration callbacks. Replacement is
 idempotent; `unregister_provider` removes the family from every devtmpfs view.
@@ -1221,6 +1229,9 @@ pub trait FileOps {
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    /// Linux `mapping_map_writable`: a writable shared mapping is counted
+    /// while what this returns is held, or refused.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError>; // default Ok(None)
     fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
@@ -1270,7 +1281,10 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
+                                 // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
+fn uid(&self) -> Option<u32>;    // current_uid(): whose limits apply
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
 fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
@@ -1378,6 +1392,9 @@ first, and if the owner or the mode is then refused, it removes the file and
 reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
+
+`DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
+way: with its mode and owner and charged to that owner's quota, or not at all.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -1895,7 +1912,14 @@ string or a cursor sequence, combines with the next character, or asks for one o
 the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
 released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
 and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
-(`KDGKBLED`, `KDSKBLED`). `console_tty::keyboard_work`,
+(`KDGKBLED`, `KDSKBLED`), and the lamps of every keyboard show those of the VT in
+the foreground, or what `KDSETLED` said (`vt::show_lamps`), all of them again after a
+switch. A key that is held
+types again and again, as fast as `KDKBDREP` says; `KDGETKEYCODE` and
+`KDSETKEYCODE` (which takes `CAP_SYS_TTY_CONFIG`) are about the scancodes of the
+keyboards. A `/dev/uinput` keyboard
+types on the VT too, and one that a client has grabbed does not.
+`console_tty::keyboard_work`,
 which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
 must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
 the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
@@ -1915,8 +1939,13 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
 for the state of the console.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
+the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
+`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+(`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
+as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
-unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
+unregisters on cancellation, and a signal ends it with `EINTR`; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
 (`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
@@ -1970,10 +1999,15 @@ surface is `MqueueFs`, `MqueueOpenOptions`, `MqueueAttr`,
 effective CPUs are the live online set (`narf_scheduler::online_cpu_set`,
 from AP bring-up), resolved when read, not the scheduler's hot-plug
 counter; a child inherits the root's set at creation.
-`cpuset.mems.effective` is the parent-effective/requested intersection
-and is pushed into the scheduler's per-task allowed-node table on attach
-and every local policy update. Empty requests inherit the parent; an
-explicit request with an empty intersection is rejected.
+`cpuset.mems.effective` is the parent-effective/requested intersection,
+worked out from the live ancestor chain; a request that is empty or has none
+of the parent's nodes inherits the parent, and one that names a node the
+machine does not have is refused. It is pushed into the scheduler's per-task
+allowed-node table on attach and on a write at the task's level or above it.
+Both masks reach the leader and the other threads of a process alike, by their
+Linux ids (`install_process_task_resolver`). A new thread or process is placed
+before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`).
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -1986,10 +2020,13 @@ normalised product `100 * Π (w_level / 100)` down its ancestor chain
 subtree-wide on any level's write, so neither the root's default nor a
 later ancestor write overwrites the leaf. Sibling-sum group-entity
 normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
-shared scheduler quota group per level; members charge it collectively
-and throttle for the rest of the period when quota (+burst carry) is
-spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+shared scheduler quota group per level; members take their time from the
+groups of all levels above them, on however many CPUs they run,
+and throttle on their way to user mode for the rest of the period when quota
+(+burst carry) is
+spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` and
+`nr_bursts`/`burst_usec` in `cpu.stat` and `cpu.stat.local`. Limits on a
+write are those of `tg_set_cfs_bandwidth`. Every `cpu.stat` has Linux's
 `core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
 idle while the members ran, with the same best effort as `usage_usec`.
 `cpu.idle` on any ancestor demotes
@@ -2027,7 +2064,8 @@ transition rejects populated groups and domain-controller conflicts.
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
 thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 `CLONE_THREAD` the destination must share the source's threaded domain or the
-call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
+`EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
@@ -2040,12 +2078,16 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+perms)` and `fsids()`, whom the files belong to that it makes. A kernel task
+whose CPUs are the kernel's decision, one bound to a CPU
 or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
-refused move leaves the task charged where it was, whatever the limits there;
-moving a task that exits meanwhile is `ESRCH`.
+`mkdir` over `cgroup.max.depth` or `cgroup.max.descendants` of a cgroup above is
+`EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
+fails leaves the task charged where it was. No controller refuses a move, as in
+Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
+meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2067,15 +2109,29 @@ source or destination cgroup is outside its namespace. `favordynmods` and
 `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
-`can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
-and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and
-before creating anything, and fail with `EAGAIN` when it is false. It asks
+A new cgroup's directory and interface files belong to who made it
+(`cgroup_kn_set_ugid`), the directory with the mode `mkdir` gave. A chown moves
+only the inode it names: a cgroup is delegated with a chown of its directory and
+of `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`, and its limit
+files stay with its maker. The files of a controller that is enabled later are
+new ones, and belong to who enabled it (`css_populate_dir`). The files' inode
+numbers go with the cgroup.
+
+`can_fork(parent_pid, parent_tid) -> Option<Fork>` is Linux `cgroup_can_fork`:
+fork and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks
+and before creating anything, and fail with `EAGAIN` when it is `None`. It asks
 `ControllerState::can_fork()` of every active controller on every level of the
-creating thread's cgroup up to the root; the pids controller refuses when one
-more task would exceed `pids.max` and counts a `max` event there. The child is
-charged when it joins its cgroup, so concurrent forks may overshoot by at most
-their number. A `CLONE_INTO_CGROUP` child is decided by its target's
-controllers at placement instead.
+creating thread's cgroup up to the root. The pids controller counts the child
+there and then, and refuses when that exceeds `pids.max`; `fork_refused` counts
+the `max` event in `pids.events.local` of that level and in `pids.events` of it
+and those above. `Fork::join_process` and `Fork::join_thread` put the child into
+its creator's cgroup without counting it again, wherever that is by then.
+Dropping the `Fork` takes back what no child used (`cgroup_cancel_fork`).
+
+A write to `cgroup.kill` also reaches the children that are being made:
+`Fork::is_killed()`, asked once the child is in its cgroup, says whether one
+was made there or above since the fork began, and the child then gets the
+SIGKILL before it runs (`cgroup_post_fork`).
 
 Pressure Stall Information is optional. The `cgroup-psi` feature exposes
 `cgroup.pressure` plus `cpu.pressure`, `memory.pressure`, and `io.pressure`;
@@ -2098,10 +2154,11 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`, as for a perf event or a
-queued AF_UNIX message); that is
-`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
-1..=65535); the allocator records it on each charged frame, and the frame's
+make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
+socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+`MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
+charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
 charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
@@ -4708,7 +4765,8 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables.
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
-`MPTcpExt` header/value rows. `/proc/net/snmp6` uses Linux's one-counter-per-line
+`MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
+does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line
 format. Both consume the namespace-scoped SNMP snapshot and leave unavailable
 extended statistics at zero.
 The supported surface and known partial projections are tracked in
@@ -4781,7 +4839,10 @@ firmware backend. Directory enumeration, create, unlink, `uid=`/`gid=`,
 `QueryVariableInfo`-backed `statfs`, stable inode identities, GUID
 case-insensitive lookup, and Linux's default-immutable protection for unknown
 variables are supported. `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` expose and change
-`FS_IMMUTABLE_FL`.
+`FS_IMMUTABLE_FL` through `inode_flags`/`set_inode_flags`, so the VFS asks for
+the owner and `CAP_LINUX_IMMUTABLE`; any other flag is `EOPNOTSUPP`. As a read
+calls the firmware, each user but root gets 100 reads a second, by the real uid
+of whoever opened the file, and waits for more (`efivarfs_file_read`).
 
 An efivarfs mount is rejected when EFI Runtime Services and their persistent
 memory mappings were not installed by the boot path. NARF never substitutes a

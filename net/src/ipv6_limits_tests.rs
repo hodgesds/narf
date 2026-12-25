@@ -673,7 +673,7 @@ fn smoke_v6_tcp_segment_asks_for_its_sender() -> TestResult {
         syn.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
         let asked = || {
             // The checksum counts as verified by the device.
-            ipv6_stack::rx_frame_csum(iface, &syn, true);
+            ipv6_stack::rx_frame_csum(0, iface, &syn, true);
             let state = state_of(iface, router);
             ndp::neigh_remove(iface, &router);
             state == Some((NeighState::Incomplete, None))

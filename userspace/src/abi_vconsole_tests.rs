@@ -277,3 +277,51 @@ fn smoke_abi_vconsole_screen_and_state() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_vconsole_screen_and_state);
+
+/// `KDGETKEYCODE` and `KDSETKEYCODE` ask the keyboards for a scancode, and
+/// `KDKBDREP` sets how a held key repeats on all of them.
+fn smoke_abi_vconsole_keyboard_devices() -> TestResult {
+    use narf_input::evdev::{DeviceCaps, Keymap, ROUTER};
+    const KDGETKEYCODE: u64 = 0x4B4C;
+    const KDSETKEYCODE: u64 = 0x4B4D;
+    const KDKBDREP: u64 = 0x4B52;
+    /// No keyboard has it.
+    const SCANCODE: u32 = 0x1234_5678;
+    with_setup(|| {
+        let fd = open_tty1().ok_or("open /dev/tty1 failed")?;
+        let mut keymap = Keymap::new();
+        keymap.push(SCANCODE, 30);
+        let mut caps = DeviceCaps::new();
+        caps.add_key(30);
+        caps.set_keymap(keymap);
+        caps.add_rep();
+        let (id, node) = ROUTER.register_device(caps);
+        let ask = |cmd: u64, pair: [u32; 2]| {
+            let mut pair = pair;
+            let answer = ioctl(fd, cmd, pair.as_mut_ptr() as u64);
+            (answer, pair[1])
+        };
+        let first = ask(KDGETKEYCODE, [SCANCODE, 0]);
+        let set = ask(KDSETKEYCODE, [SCANCODE, 48]).0;
+        let second = ask(KDGETKEYCODE, [SCANCODE, 0]);
+        let unknown = ask(KDGETKEYCODE, [SCANCODE + 1, 0]).0;
+        let slower = ask(KDKBDREP, [500, 50]);
+        let same = ask(KDKBDREP, [0, 0]);
+        let rep = node.rep();
+        // As at boot again, for the keyboards of the machine.
+        let _ = ask(KDKBDREP, [250, 33]);
+        ROUTER.unregister_device(id);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if first != (Some(0), 30) || set != Some(0) || second != (Some(0), 48) {
+            return Err("KDSETKEYCODE did not change what KDGETKEYCODE says");
+        }
+        if unknown != Some(EINVAL) {
+            return Err("a scancode that no keyboard has must be EINVAL");
+        }
+        if slower != (Some(0), 50) || same != (Some(0), 50) || rep != [500, 50] {
+            return Err("KDKBDREP did not set the repeat rate, or not say it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_vconsole_keyboard_devices);

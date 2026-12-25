@@ -539,11 +539,15 @@ pub fn icmp_echo_send_tstamped(
     let cs = ip_checksum(&frame[icmp_off..icmp_off + icmp_len]);
     frame[icmp_off + 2..icmp_off + 4].copy_from_slice(&cs.to_be_bytes());
 
-    if nf_tx_filter_in(sock.net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
-        != crate::netfilter::Verdict::Accept
-    {
+    let verdict = nf_tx_filter_in(sock.net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..]);
+    if verdict != crate::netfilter::Verdict::Accept {
         frame.discard(&iface);
-        return Ok(());
+        // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
+        return if verdict == crate::netfilter::Verdict::Drop {
+            Err(IcmpError2::NotPermitted)
+        } else {
+            Ok(())
+        };
     }
 
     if dst_mac.is_none() {
@@ -706,6 +710,8 @@ pub fn icmp_raw_recv(sock: &Arc<IcmpRawSocket>) -> Option<IcmpDatagram> {
 /// ICMP socket error type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IcmpError2 {
+    /// A netfilter rule dropped the packet on its way out (-EPERM).
+    NotPermitted,
     /// The supplied IP_HDRINCL header does not describe an IPv4 ICMP datagram.
     InvalidHeader,
     NoInterface,

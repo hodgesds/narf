@@ -1619,30 +1619,23 @@ impl FileOps for DevConsole {
         arg: u64,
         _context: &'a dyn crate::IoctlContext,
     ) -> FsFuture<'a, u64> {
-        Box::pin(async move {
-            // VT_WAITACTIVE sleeps on the VT layer's wake. The wait is
-            // available through the console aliases (/dev/console, /dev/tty)
-            // whichever port backs the console, and through VT ttys: the
-            // switch it waits for is a logical VT-layer event, not UART
-            // state. A UART's own tty (/dev/ttyS<n>) keeps the sync
-            // fallback below, which answers -ENOTTY (#2137).
-            if cmd == crate::devfs_pty::VT_WAITACTIVE
-                && (matches!(
-                    self.kind,
-                    ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
-                ) || self.port().kind() != crate::console_tty::PortKind::Serial)
-                && !self.hung_up()
-            {
-                if !crate::console_tty::vt_perm(self.port()) {
-                    return Err(crate::FsError::OperationNotPermitted);
-                }
-                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
-                crate::vt::wait_active(target).await?;
-                Ok(0)
-            } else {
-                self.ioctl(cmd, arg as usize)
+        // VT_WAITACTIVE and VT_WAITEVENT sleep on the VT layer's wake. The wait is
+        // available through the console aliases (/dev/console, /dev/tty)
+        // whichever port backs the console, and through VT ttys: the
+        // switch it waits for is a logical VT-layer event, not UART
+        // state. A UART's own tty (/dev/ttyS<n>) keeps the sync
+        // fallback below, which answers -ENOTTY (#2137).
+        if (matches!(
+            self.kind,
+            ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
+        ) || self.port().kind() != crate::console_tty::PortKind::Serial)
+            && !self.hung_up()
+        {
+            if let Some(wait) = crate::console_tty::wait_ioctl(self.port(), cmd, arg) {
+                return wait;
             }
-        })
+        }
+        Box::pin(async move { self.ioctl(cmd, arg as usize) })
     }
 
     /// Terminal ioctls so `/dev/console` looks like a real tty: a

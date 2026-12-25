@@ -771,15 +771,9 @@ fn nft(
     for (kind, payload) in attrs {
         push_attr(&mut body, *kind, payload);
     }
-    // `NFNL_MSG_BATCH_BEGIN` and `END`: only a batch changes a ruleset.
-    let mark = |kind: u16| nlmsg(kind, NLM_F_REQUEST, 0, &[0, 0, 0, 10]);
-    let req = [
-        mark(0x10),
-        nlmsg(NFT_SUBSYS | msg, flags, 60, &body),
-        mark(0x11),
-    ]
-    .concat();
-    let replies = crate::netlink_netfilter::build_replies_authorized(ns, &req, Some(admin)).ok()?;
+    // nf_tables takes changes in a batch only (`NFNL_CB_BATCH`).
+    let req = crate::netlink_nft_tests::batch(&[nlmsg(NFT_SUBSYS | msg, flags, 60, &body)]);
+    let replies = crate::netlink_netfilter::build_replies_authorized(ns, &req, Some(admin));
     first_errno(&replies)
 }
 
@@ -794,7 +788,7 @@ fn smoke_nft_newtable_newchain_errnos() -> TestResult {
     const DELTABLE: u16 = 2;
     const NEWCHAIN: u16 = 3;
     const DELCHAIN: u16 = 5;
-    const NFPROTO_IPV6: u8 = 10;
+    const NFPROTO_DECNET: u8 = 12;
     let ns = 0x00e7_7a0e;
     let admin = NetfilterAdminHandle::mint(ns, NetfilterRights::ALL);
     let ack = NLM_F_REQUEST | NLM_F_ACK;
@@ -877,7 +871,7 @@ fn smoke_nft_newtable_newchain_errnos() -> TestResult {
         &admin,
         NEWTABLE,
         ack | NLM_F_CREATE,
-        NFPROTO_IPV6,
+        NFPROTO_DECNET,
         table,
     ) != Some(e::EOPNOTSUPP)
     {

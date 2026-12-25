@@ -391,5 +391,6 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     if !endpoint.ops.is_stream() {
         endpoint.description.set_offset(offset);
     }
+    endpoint.description.accessed(&*endpoint.ops);
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

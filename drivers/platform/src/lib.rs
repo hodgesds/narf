@@ -182,7 +182,6 @@ pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
-pub mod tpm_slot_conversation;
 pub mod vendor_hwmon;
 /// The Virtual Machine Generation ID: whether this machine is a copy.
 pub mod vmgenid;

@@ -1032,7 +1032,14 @@ fn xmit(
         Some(h) if packet => dst = h.peer,
         _ => dst.copy_from_slice(&pkt[24..40]),
     }
+    // The transformed packet's own LOCAL_OUT / POST_ROUTING pass.
+    let passes = |name: &str, pkt: &[u8]| {
+        crate::netfilter::ipv6_passes(ns, &crate::netfilter::HOOKS_OUT, "", name, pkt)
+    };
     if crate::ipv6::addrs::is_local_in(ns, &dst) {
+        if !passes("lo", &pkt) {
+            return false;
+        }
         if let Some(lo) = crate::iface::lookup_in(ns, "lo") {
             crate::softnet::netif_rx(&lo, pkt, crate::softnet::Entry::Ipv6);
         }
@@ -1042,6 +1049,9 @@ fn xmit(
         n.inc(Mib::OutError);
         return false;
     };
+    if !passes(&dev.name, &pkt) {
+        return false;
+    }
     if pkt.len() > dev.mtu as usize {
         n.inc(Mib::OutError);
         return false;

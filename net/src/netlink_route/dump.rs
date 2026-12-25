@@ -37,6 +37,8 @@ use super::{
     RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
+use super::stats::{self, RTM_GETSTATS};
+
 pub const ERANGE: i32 = 34;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
 pub const NLMSGERR_ATTR_OFFS: u16 = 2;
@@ -594,6 +596,8 @@ enum Dumpit {
     Mdb,
     /// `rtm_dump_nexthop`.
     Nexthop,
+    /// `rtnl_stats_dump`.
+    Stats,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -624,6 +628,7 @@ fn registered(msg_type: u16, family: u8) -> Option<Dumpit> {
         (RTM_GETADDRLABEL, AF_INET6) => Dumpit::AddrLabel,
         (RTM_GETMDB, AF_BRIDGE) => Dumpit::Mdb,
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => Dumpit::Nexthop,
+        (RTM_GETSTATS, 0) => Dumpit::Stats,
         _ => return None,
     })
 }
@@ -650,6 +655,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETADDRLABEL
             | RTM_GETMDB
             | RTM_GETNEXTHOP
+            | RTM_GETSTATS
     )
 }
 
@@ -660,6 +666,8 @@ struct Dump<'a> {
     family: u8,
     seq: u32,
     strict: bool,
+    /// The reader's `CAP_NET_ADMIN`.
+    net_admin: bool,
     net_ns_id: u64,
     answer_flags: u16,
     extack: ExtAck,
@@ -692,6 +700,7 @@ pub fn run(
     req: &[u8],
     strict: bool,
     ext_ack: bool,
+    net_admin: bool,
     nets: Option<&dyn super::link_ops::LinkNets>,
 ) -> Vec<Vec<u8>> {
     let Some(hdr) = parse_hdr(req) else {
@@ -707,6 +716,7 @@ pub fn run(
         family,
         seq: hdr.seq,
         strict,
+        net_admin,
         net_ns_id,
         answer_flags: 0,
         extack: ExtAck::default(),
@@ -743,6 +753,7 @@ pub fn run(
         Dumpit::AddrLabel => dump_addrlabel(&mut dump),
         Dumpit::Mdb => dump_mdb(&mut dump),
         Dumpit::Nexthop => dump_nexthop(&mut dump),
+        Dumpit::Stats => dump_stats(&mut dump),
     };
     let errno = match result {
         Ok(()) => 0,
@@ -882,7 +893,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                         let raw = attr_payload(d.req, attr);
                         kind_ops = super::link_ops::parse_linkinfo(raw)
                             .ok()
-                            .and_then(|(kind, _)| kind)
+                            .and_then(|info| info.kind)
                             .and_then(super::link_ops::rtnl_link_ops_get)
                             .map(|ops| ops.kind);
                     }
@@ -918,7 +929,22 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             continue;
         }
-        d.push(build_newlink(link, d.seq, 0), flags);
+        d.push(build_newlink(link, d.seq, 0, d.net_admin), flags);
+    }
+    d.links = links;
+    Ok(())
+}
+
+/// `rtnl_stats_dump`.
+fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
+    let (_, filter) = stats::valid_req(d.req, d.strict, true).map_err(|(errno, msg)| {
+        d.extack.set(msg);
+        errno
+    })?;
+    let links = core::mem::take(&mut d.links);
+    for link in &links {
+        let message = stats::fill(link, filter, d.seq, NLM_F_MULTI);
+        d.push(message, 0);
     }
     d.links = links;
     Ok(())
@@ -946,14 +972,13 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     // IFLA_PROTINFO (IFLA_INET6_*); NARF emits its AF_UNSPEC link shape.
     let links = core::mem::take(&mut d.links);
     for link in &links {
-        d.push(build_newlink(link, d.seq, 0), 0);
+        d.push(build_newlink(link, d.seq, 0, d.net_admin), 0);
     }
     d.links = links;
     Ok(())
 }
 
-/// `rtnl_bridge_getlink` / `valid_bridge_getlink_req`. No NARF device is a
-/// bridge port or implements ndo_bridge_getlink, so a valid request is empty.
+/// `rtnl_bridge_getlink` / `valid_bridge_getlink_req`.
 fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
     let parsed = if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
@@ -981,10 +1006,14 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
             &mut d.extack,
         )
     };
+    let mut filter = 0;
     match parsed {
         Err(err) if d.strict => return Err(err),
         Err(_) => {}
         Ok(tb) => {
+            if let Some(attr) = tb[IFLA_EXT_MASK] {
+                filter = attr_u32(d.req, attr);
+            }
             let unsupported = tb
                 .iter()
                 .enumerate()
@@ -995,6 +1024,9 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
                 return Err(EINVAL);
             }
         }
+    }
+    for message in super::bridge::getlink(&d.links, d.seq, filter) {
+        d.push(message, 0);
     }
     Ok(())
 }

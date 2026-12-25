@@ -16,7 +16,11 @@ alignment on NARF's supported 64-bit architectures.
 The crate exports `PerfEventAttr`, `PerfEventHeader`, attribute-size constants,
 event/config constants, sample/read-format bits, attribute flag bits, and
 record type/misc constants, `PERF_SAMPLE_REGS_ABI_{NONE,32,64}` tags, and the
-`PERF_CONTEXT_{KERNEL,USER}` marks of a call chain.
+`PERF_CONTEXT_{KERNEL,USER}` marks of a call chain, `PERF_SAMPLE_BRANCH_*`,
+`PERF_MEM_NA` and `HW_BREAKPOINT_*`. `validate_breakpoint` is
+`hw_breakpoint_parse` of x86_64 (EINVAL, EPERM or EOPNOTSUPP as
+`BreakpointRefusal`), and `perf_raw_bytes` the size of `PERF_SAMPLE_RAW` with its
+size word and padding.
 Callchain exclusion flags describe stack collection independently of the
 sample's user/kernel counting exclusions.
 

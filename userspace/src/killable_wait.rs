@@ -55,6 +55,12 @@ pub(crate) type Detached = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Killed;
 
+/// What keeps the file of an operation open, and with it its filesystem mounted,
+/// until the operation is over, even if that is after the task was killed: Linux
+/// has the task itself stay until then. An open file description or the
+/// reference of a mapping on its mount.
+pub(crate) type Hold = Arc<dyn core::any::Any + Send + Sync>;
+
 /// What a killable filesystem wait reports: `Err(Killed)`, or what
 /// `poll_blocking` would have — `None` when there was no executor to park on.
 pub(crate) type Waited<T> = Result<Option<Result<T, FsError>>, Killed>;
@@ -583,10 +589,11 @@ impl WriteSync {
 /// pos - 1, datasync)`). A failed sync is the write's result.
 ///
 /// Anything but stored file data ([`stores_file_data`]) is not waited for
-/// killably.
+/// killably. `hold` is let go of once the write is over.
 #[track_caller]
 pub(crate) fn write(
     ops: &Arc<dyn FileOps>,
+    hold: Option<Hold>,
     offset: u64,
     payload: &mut Vec<u8>,
     sync: WriteSync,
@@ -604,6 +611,7 @@ pub(crate) fn write(
             }
             other => other,
         };
+        drop((file, hold));
         (result, bytes)
     };
     if !stores_file_data(ops.as_ref()) {
@@ -661,9 +669,13 @@ fn durability(op: OwnedWait<Result<(), FsError>>) -> Waited<()> {
 
 /// `fsync(2)`/`fdatasync(2)`'s filesystem commit. See [`durability`].
 #[track_caller]
-pub(crate) fn fsync(ops: &Arc<dyn FileOps>, data_only: bool) -> Waited<()> {
+pub(crate) fn fsync(ops: &Arc<dyn FileOps>, hold: Option<Hold>, data_only: bool) -> Waited<()> {
     let file = ops.clone();
-    durability(Box::pin(async move { file.fsync(data_only).await }))
+    durability(Box::pin(async move {
+        let result = file.fsync(data_only).await;
+        drop((file, hold));
+        result
+    }))
 }
 
 /// `sync_file_range(2)`: start and/or wait for writeback of bytes
@@ -671,21 +683,28 @@ pub(crate) fn fsync(ops: &Arc<dyn FileOps>, data_only: bool) -> Waited<()> {
 #[track_caller]
 pub(crate) fn sync_file_range(
     ops: &Arc<dyn FileOps>,
+    hold: Hold,
     start: u64,
     end: u64,
     flags: u32,
 ) -> Waited<()> {
     let file = ops.clone();
     durability(Box::pin(async move {
-        file.sync_file_range(start, end, flags).await
+        let result = file.sync_file_range(start, end, flags).await;
+        drop((file, hold));
+        result
     }))
 }
 
 /// `syncfs(2)`'s filesystem commit. See [`durability`].
 #[track_caller]
-pub(crate) fn syncfs(ops: &Arc<dyn FileOps>) -> Waited<()> {
+pub(crate) fn syncfs(ops: &Arc<dyn FileOps>, hold: Hold) -> Waited<()> {
     let file = ops.clone();
-    durability(Box::pin(async move { file.syncfs().await }))
+    durability(Box::pin(async move {
+        let result = file.syncfs().await;
+        drop((file, hold));
+        result
+    }))
 }
 
 /// `sync(2)`: every mounted filesystem, then every disk. See
