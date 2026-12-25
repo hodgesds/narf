@@ -562,6 +562,144 @@ fn smoke_xfrm_allocspi_and_acquire() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_allocspi_and_acquire);
 
+/// Every SPI of a range is given out once, 0 never, then `-ENOENT`; the larval
+/// SAs of the range expire together, with one hard expire each.
+fn smoke_xfrm_allocspi_uses_the_whole_range() -> TestResult {
+    in_ns(0x5e, |ns| {
+        let n = super::net(ns);
+        let larval = |reqid| {
+            n.find_acq(
+                &Mark::default(),
+                XFRM_MODE_TUNNEL,
+                reqid,
+                0,
+                IPPROTO_ESP,
+                &addr(&O2),
+                &addr(&O1),
+                true,
+                AF_INET,
+            )
+            .ok_or("larval SA")
+        };
+        for reqid in 0..16 {
+            n.alloc_spi(&larval(reqid)?, 0, 16)
+                .map_err(|_| "an SPI is free")?;
+        }
+        let mut spis: Vec<u32> = n.states().iter().map(|x| x.spi()).collect();
+        spis.sort_unstable();
+        check!(spis.into_iter().eq(1..=16), "each SPI once");
+        let late = larval(16)?;
+        check!(n.alloc_spi(&late, 0, 16) == Err(ENOENT), "range used up");
+        check!(n.alloc_spi(&late, 0, 0) == Err(ENOENT), "0 is no SPI");
+        check!(n.alloc_spi(&late, 5, 5) == Err(ENOENT), "SPI in use");
+        check!(
+            n.alloc_spi(&late, u32::MAX, u32::MAX).is_ok() && late.spi() == u32::MAX,
+            "the last SPI"
+        );
+        let other = n
+            .find_acq(
+                &Mark::default(),
+                XFRM_MODE_TUNNEL,
+                17,
+                0,
+                IPPROTO_ESP,
+                &addr(&[198, 51, 100, 3]),
+                &addr(&O1),
+                true,
+                AF_INET,
+            )
+            .ok_or("larval SA")?;
+        check!(
+            n.alloc_spi(&other, 5, 5) == Err(ENOENT),
+            "SPI in use for another destination"
+        );
+        tick_at(super::now_secs() + 60);
+        check!(n.states().is_empty(), "larval SAs expired");
+        let expires = super::CAPTURED
+            .lock()
+            .iter()
+            .filter(|(at, group, _)| *at == ns && *group == XFRMNLGRP_EXPIRE)
+            .count();
+        check!(expires == 18, "one expire per SA");
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_allocspi_uses_the_whole_range);
+
+/// A namespace other than the initial one has at most `MAX_ENTRIES` states and
+/// as many policies; what takes the place of another still goes in.
+fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
+    in_ns(0x5f, |ns| {
+        let full = super::MAX_ENTRIES;
+        let n = super::net(ns);
+        let larval_at = |reqid, spi| {
+            XfrmState::larval(
+                ns,
+                Selector::default(),
+                XfrmId {
+                    daddr: addr(&O2),
+                    spi,
+                    proto: IPPROTO_ESP,
+                },
+                addr(&O1),
+                AF_INET,
+                XFRM_MODE_TUNNEL,
+                reqid,
+                Mark::default(),
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        let larval = |reqid| larval_at(reqid, 0);
+        let mut states = alloc::vec![larval(8); full - 1];
+        states.push(larval(7));
+        n.sad.lock().states = states;
+        super::active_add(full);
+        let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
+        let attrs: &[(u16, &[u8])] = &[(XFRMA_ALG_AEAD, &aead)];
+        let mut info = sa(
+            IPPROTO_ESP,
+            0x5f01,
+            XFRM_MODE_TUNNEL,
+            AF_INET,
+            &O1,
+            &O2,
+            32,
+            0,
+        );
+        check!(add_sa(ns, &info, attrs) == ENOMEM, "no room for an SA");
+        // The copy of an SA that moves takes the original's place.
+        let copy = larval_at(9, 0x5f02);
+        check!(n.state_add_beside(&copy, true).is_ok(), "a moved SA");
+        n.state_delete(&copy);
+        info.reqid = 7;
+        check!(add_sa(ns, &info, attrs) == 0, "an SA for a larval one");
+        let policy = |prio, sport: u16| {
+            let mut p = UserpolicyInfo::parse(&policy_info(XFRM_POLICY_OUT, prio, 0));
+            p.sel.sport = sport;
+            p.sel.sport_mask = 0xffff;
+            let mut b = alloc::vec![0u8; USERPOLICY_INFO_LEN];
+            p.write(&mut b);
+            b
+        };
+        let new = |p: &[u8]| errno(&req(ns, &msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, p, &[])));
+        check!(new(&policy(1, 1)) == 0, "NEWPOLICY");
+        {
+            let mut spd = n.spd.lock();
+            let first = spd.pols[usize::from(XFRM_POLICY_OUT)][0].clone();
+            spd.pols[usize::from(XFRM_POLICY_IN)] = alloc::vec![first; full - 1];
+        }
+        super::active_add(full - 1);
+        check!(new(&policy(1, 2)) == ENOMEM, "no room for a policy");
+        let upd = msg(XFRM_MSG_UPDPOLICY, NLM_F_ACK, &policy(2, 1), &[]);
+        check!(errno(&req(ns, &upd)) == 0, "a policy for its former self");
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_namespace_has_room_for_so_many);
+
 // ── ESP / AH ───────────────────────────────────────────────────────────
 
 /// Packets built by an independent implementation decrypt and verify:

@@ -5,15 +5,32 @@
 //! ixgbe SR-IOV / VMDq — PF-side virtualization: VT mode, VMDq pool
 //! registers, the VF mailbox, and the PF/VF message interface.
 //!
-//! Grounding (STRICT): every register address and bit in this module
-//! comes from Linux ixgbe @ cbbddb6 (`drivers/net/ethernet/intel/
-//! ixgbe/ixgbe_type.h`, `ixgbe_mbx.h`, `ixgbe_mbx.c`,
-//! `ixgbe_sriov.c`, `ixgbe_main.c`). No 82599 datasheet copy was
-//! available locally, so Linux is the authoritative source here,
-//! cross-checked against the in-tree datasheet-grounded values where
-//! they overlap (queue stride 0x40 and the IVAR layout in
-//! [`super::queues`]). Where Linux's own code is commented out, this
-//! module mirrors the ACTIVE behavior and says so:
+//! Grounding: register addresses and bits were transcribed from
+//! Linux ixgbe @ cbbddb6 (`drivers/net/ethernet/intel/ixgbe/
+//! ixgbe_type.h`, `ixgbe_mbx.h`, `ixgbe_mbx.c`, `ixgbe_sriov.c`,
+//! `ixgbe_main.c`) and re-grounded against the Intel 82599
+//! datasheet rev. 3.4 (331520-005) in #4303 (consolidating
+//! #1261): Table 8-2 and §8.2.3.27 (Virtualization PF Registers)
+//! confirm MTQC 0x08120, RTTDCS 0x04900, PFVTCTL 0x051B0
+//! (VT_Ena bit 0, DEF_PL bits 12:7, Dis_Def_Pool bit 29,
+//! Rpl_En bit 30), PFMailbox 0x04B00+4n (Sts 0, Ack 1, VFU 2,
+//! PFU 3, RVFU 4), PFMBICR 0x00710+4n, PFVFLRE 0x00600 /
+//! 0x001C0, PFVFLREC 0x00700+4n, PFVFRE 0x051E0+4n, PFVFTE
+//! 0x08110+4n, PFQDE 0x02F04 (QDE 0, WE 16, RE 17), PFDTXGSWC
+//! 0x08220 (LBE 0), PFVMVIR 0x08000+4n (VLANA bits 31:30),
+//! PFVML2FLT 0x0F000+4n (AUPE 24, ROMPE 25, ROPE 26, BAM 27,
+//! MPE 28; bits 23:0 reserved on 82599, so the Linux VMOLR
+//! UPE/VPE bits 22/23 are other-part fields kept for the shared
+//! Linux layout), PFVLVF 0x0F100+4n (VI_En 31), PFVLVFB
+//! 0x0F200+4n, MAXFRS 0x04268, PSRTYPE 0x0EA00+4n (alias
+//! 0x05480+4n for pools 0..15), MPSAR 0x0A600+4n, RAL/RAH
+//! 0x0A200/0x0A204+8n, MTA 0x05200+4n. No address or checked
+//! bit disagreed with the datasheet; the table is pinned by
+//! `reground_tests`. The VF mailbox *message* protocol
+//! (opcodes, reply shapes) is not in the datasheet register
+//! chapter and remains Linux-grounded. Where Linux's own code
+//! is commented out, this module mirrors the ACTIVE behavior
+//! and says so:
 //!
 //! * VF MACVLAN add is commented out in `ixgbe_sriov.c`
 //!   (`ixgbe_set_vf_macvlan`): `SET_MACVLAN` with index > 1 is a
@@ -143,7 +160,7 @@ pub const VT_CTL_REPLEN: u32 = 0x4000_0000;
 pub const VT_CTL_DIS_DEFPL: u32 = 0x2000_0000;
 /// `VT_CTL` default-pool field shift.
 pub const VT_CTL_POOL_SHIFT: u32 = 7;
-/// `VT_CTL` default-pool field mask (bits 13:7).
+/// `VT_CTL` default-pool field mask (DEF_PL, bits 12:7).
 pub const VT_CTL_POOL_MASK: u32 = 0x3F << VT_CTL_POOL_SHIFT;
 /// PF DMA Transmit General Switch Control (VEB switching).
 pub const REG_PFDTXGSWC: u64 = 0x08220;

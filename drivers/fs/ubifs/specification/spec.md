@@ -79,8 +79,9 @@ Nothing is written to the volume.
   CRC is checked, and its data must decompress to the size it records.
   A zstd frame may ask for any window: a node's data is never more than 4 KiB,
   so the decoder keeps no more than 128 KiB. A frame that states or yields
-  more data than a node holds, or yields another size than it states, is
-  refused (`EINVAL`).
+  more data than a node holds, yields another size than it states, or has a
+  block whose sequences or whose literals come to more than its window or
+  128 KiB, whichever is smaller, is refused (`EINVAL`).
 - Symlink targets and device numbers (4- or 8-byte, as Linux encodes them)
   come from the inode's inline data. Inodes are checked as
   `validate_inode` and `ubifs_iget` do.

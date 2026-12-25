@@ -35,7 +35,35 @@ pub(super) struct Owner {
     pub fenced: bool,
     /// Copies of this GO drained from the shared ring by the home station.
     pub demuxed: alloc::collections::VecDeque<super::CapturedData>,
+    /// The station that the AP frame in the hardware goes to; `None` for a
+    /// group frame. One AP frame at most is in the hardware.
+    pub tx_peer: Option<[u8; 6]>,
 }
+impl Owner {
+    /// The AP frame in the hardware is done (`mt7921_mac_tx_free`, then
+    /// `ieee80211_tx_status_ext`): count it for its station, and report a
+    /// station that lost too many (`cfg80211_cqm_pktloss_notify`).
+    pub fn frame_done(&mut self, status: u8, acked: bool, now: u64) {
+        let Some(mac) = self.tx_peer.take() else {
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(mac) else {
+            return;
+        };
+        peer.tx.failed = peer.tx.failed.saturating_add(u32::from(status != 0));
+        if let Some(packets) = peer.tx.frame_done(acked, now) {
+            if self.events.len() < MAX_EVENTS {
+                self.events.push_back(ApRxEvent {
+                    epoch: 0,
+                    event: ApEvent::PacketLoss { peer: mac, packets },
+                });
+            }
+        }
+    }
+}
+/// Radio input is untrusted and cannot allocate an unbounded notification
+/// backlog.
+const MAX_EVENTS: usize = 64;
 
 impl<B: Backend> Session<B> {
     pub(super) async fn start_ap_with_settings(
@@ -106,6 +134,7 @@ impl<B: Backend> Session<B> {
             floor: 0,
             fenced: false,
             demuxed: alloc::collections::VecDeque::new(),
+            tx_peer: None,
         });
         self.stage(Stage::ApStart);
         self.boot_started = Some(self.backend.now_ns());
@@ -422,6 +451,9 @@ pub(crate) enum ApEvent {
         pdu: alloc::vec::Vec<u8>,
         unencrypted: bool,
     },
+    /// `cfg80211_cqm_pktloss_notify`: `peer` did not acknowledge the last
+    /// `packets` frames.
+    PacketLoss { peer: [u8; 6], packets: u32 },
 }
 
 /// The supported START settings: open system, CCMP-128/PSK WPA2 or open,

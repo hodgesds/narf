@@ -726,11 +726,34 @@ fn tunnel_protocol(body: &[u8]) -> Option<[u8; 2]> {
         .filter(|protocol| u16::from_be_bytes(*protocol) >= 0x0600)
 }
 
+/// `ieee80211_build_hdr`: the LLC/SNAP header that the type of an Ethernet
+/// frame asks for, and where the rest of the MSDU starts in the frame. An
+/// 802.3 frame has a length there and brings its own LLC header.
+pub(super) fn encapsulation(frame: &[u8]) -> (&'static [u8], usize) {
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x80f3 | 0x8137 => (&BRIDGE_TUNNEL, 12),
+        0..=0x05ff => (&[], 14),
+        _ => (&RFC1042, 12),
+    }
+}
+
+/// The type or length field and the payload of the Ethernet frame for a
+/// received MSDU: RFC1042/bridge-tunnel SNAP is replaced by its EtherType,
+/// while any other LLC body (AARP/IPX SNAP, STP/NetBIOS LLC, other OUIs) is
+/// delivered as an 802.3 length-framed MSDU with its LLC header intact.
+pub(super) fn decapsulate(body: &[u8]) -> Option<([u8; 2], &[u8])> {
+    let (type_or_length, payload) = match tunnel_protocol(body) {
+        Some(protocol) => (protocol, &body[8..]),
+        // An 802.3 MSDU carries at least the 802.2 DSAP/SSAP/control header.
+        None if body.len() >= 3 => (u16::try_from(body.len()).ok()?.to_be_bytes(), body),
+        None => return None,
+    };
+    (payload.len() <= MAX_LLC_BODY).then_some((type_or_length, payload))
+}
+
 /// Convert an unfragmented native station RX frame to an Ethernet/802.3 frame,
 /// following Linux `ieee80211_data_to_8023_exthdr` for a non-A-MSDU, non-mesh
-/// station: RFC1042/bridge-tunnel SNAP is replaced by its EtherType, while any
-/// other LLC body (AARP/IPX SNAP, STP/NetBIOS LLC, other OUIs) is delivered as an
-/// 802.3 length-framed MSDU with its LLC header intact.
+/// station (`decapsulate`).
 /// The retained transport disables RX header translation. Rejected native
 /// frames must never be reinterpreted as an already translated Ethernet frame.
 pub fn to_ethernet(frame: &[u8]) -> Option<Vec<u8>> {
@@ -742,16 +765,7 @@ pub fn to_ethernet(frame: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let body = station_msdu_body(frame, fc)?;
-    let (type_or_length, payload) = match tunnel_protocol(body) {
-        Some(protocol) => (protocol, &body[8..]),
-        // An 802.3 MSDU carries at least the 802.2 DSAP/SSAP/control header.
-        None if body.len() >= 3 => (u16::try_from(body.len()).ok()?.to_be_bytes(), body),
-        None => return None,
-    };
-    if payload.len() > MAX_LLC_BODY {
-        return None;
-    }
+    let (type_or_length, payload) = decapsulate(station_msdu_body(frame, fc)?)?;
     let mut eth = Vec::with_capacity(14 + payload.len());
     eth.extend_from_slice(&header[4..10]);
     eth.extend_from_slice(&header[16..22]);
@@ -2239,11 +2253,7 @@ impl<B: Backend> Session<B> {
         let State::Associated { info, .. } = self.state else {
             return Err(Error::Busy);
         };
-        if !(14..=1514).contains(&frame.len())
-            || frame[6..12] != info.capabilities.mac
-            || u16::from_be_bytes([frame[12], frame[13]]) < 0x600
-            || frame[12..14] == [0x88, 0x8e]
-        {
+        if !crate::iface_station::transmit_admitted(frame, info.capabilities.mac) {
             return Err(Error::Bounds);
         }
         if self.data_pending.len() >= self.data_capacity()
@@ -2326,7 +2336,7 @@ impl<B: Backend> Session<B> {
     /// (`IEEE80211_TX_CTL_DONTFRAG`). Every fragment repeats the
     /// (QoS) DATA header with ToDS, Protected under a PTK, the fragment
     /// number and MoreFrags on all but the last; each carries
-    /// `threshold - header - FCS` body octets (RFC1042 LLC/SNAP + payload).
+    /// `threshold - header - FCS` body octets (LLC/SNAP + payload).
     pub(super) fn fragments(&self, frame: &[u8], tid: u8) -> Option<Vec<Vec<u8>>> {
         let State::Associated { peer, .. } = self.state else {
             return None;
@@ -2334,7 +2344,8 @@ impl<B: Backend> Session<B> {
         let qos = self.station.wmm.is_some();
         let header = if qos { 26 } else { 24 };
         let threshold = usize::try_from(self.frag_threshold).ok()?;
-        let body = frame.len() - 14 + 8;
+        let (encapsulation, skip) = encapsulation(frame);
+        let body = encapsulation.len() + frame.len() - skip;
         if self.frag_threshold == u32::MAX
             || header + body + 4 <= threshold
             || self.station.tx_ba.active_tid(tid)
@@ -2343,8 +2354,8 @@ impl<B: Backend> Session<B> {
         }
         let per = threshold.checked_sub(header + 4).filter(|per| *per > 0)?;
         let mut msdu = Vec::with_capacity(body);
-        msdu.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
-        msdu.extend_from_slice(&frame[12..]);
+        msdu.extend_from_slice(encapsulation);
+        msdu.extend_from_slice(&frame[skip..]);
         let count = msdu.len().div_ceil(per);
         let mut out = Vec::with_capacity(count);
         for (number, chunk) in msdu.chunks(per).enumerate() {
