@@ -112,7 +112,9 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // `fuse_getattr`: a caller that the filesystem does not admit is refused,
     // unless it asks for nothing (`request_mask` is `mask & STATX_ALL`).
     const STATX_ALL: u32 = 0xfff;
+    let request = StatRequest::new(mask & STATX_ALL, flags);
     let mut refused = false;
+    let mut failed = None;
     let (fs_stat, mnt_id, is_mount_root, walked_path) = if empty && dirfd >= 0 {
         let task = current_task_id();
         // Clone the FileOps out from under the fd-table lock before querying.
@@ -134,7 +136,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         refused = !ops.admits_caller();
         if !refused {
-            if let Err(errno) = attr_permission(&*ops) {
+            if let Err(errno) = getattr(&*ops, request) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -287,9 +289,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let follow_final = walked.follows(follow_final || dir_named);
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_walked(&walked, follow_final) {
+            None => match stat_walked(&walked, follow_final, request) {
                 Ok((st, landing)) => {
                     refused = landing.refused;
+                    failed = landing.failed;
                     (Ok(st), landing.mount)
                 }
                 Err(error) => (Err(error), None),
@@ -327,7 +330,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         }
     };
     if refused && mask & STATX_ALL != 0 {
-        ctx.set_return(errno_ret(EACCES));
+        failed = Some(EACCES);
+    }
+    if let Some(errno) = failed {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // dev_t (Linux `new_encode_dev`: minor bits 8+ live at bit 20) →

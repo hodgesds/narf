@@ -61,6 +61,8 @@ mod module_probe;
 
 #[cfg(feature = "builtin")]
 mod tests;
+#[cfg(feature = "builtin")]
+mod time_tests;
 
 narf_driver! {
     name: "vfat",

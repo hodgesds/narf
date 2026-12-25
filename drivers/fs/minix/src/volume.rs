@@ -28,7 +28,7 @@
 //! scan; the on-disk format is the same byte-level layout Tanenbaum
 //! describes.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,7 +37,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_block::{BlockDevice, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
-use narf_filesystem::{DirOps, FsError, FsInstance};
+use narf_filesystem::writeback::{BackingDevInfo, InodeWritebackOps, LateInodes, WritebackControl};
+use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -205,6 +206,11 @@ pub struct MinixVolume<B: BlockDevice> {
     /// an inode no open references gives its cell up. A freed inode
     /// loses it, so the next one with its number mints a fresh one.
     inode_cells: IrqSafeSpinLock<BTreeMap<u64, Weak<InodeCell>>>,
+    /// Inodes that were read and do not have the time of it on disk yet, each
+    /// kept until they do (`mark_inode_dirty`).
+    read_inodes: IrqSafeSpinLock<VecDeque<Arc<InodeCell>>>,
+    /// Has the flusher write them.
+    late_inodes: LateInodes,
 }
 
 /// The inodes that lost their last link.
@@ -281,13 +287,26 @@ pub struct MmapAnchor {
 #[derive(Debug)]
 pub struct InodeCell {
     ino: u32,
-    inode: IrqSafeSpinLock<Option<super::inode::Inode>>,
+    state: IrqSafeSpinLock<CellState>,
     /// Its last link went. The number and the zones stay the inode's until
     /// the last node lets go of this cell.
     orphaned: AtomicBool,
     /// It is in the queue, or was.
     queued: AtomicBool,
     orphans: Arc<Orphans>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CellState {
+    inode: Option<super::inode::Inode>,
+    /// When it was last read, if that is after `inode.atime` was taken from
+    /// it. It is apart because a read does not wait for a change that has the
+    /// inode in hand, and would lose its time to it.
+    read_at: Option<u32>,
+    /// `read_at` is not on disk yet.
+    read_dirty: bool,
+    /// It is in [`MinixVolume::read_inodes`].
+    listed: bool,
 }
 
 impl Drop for InodeCell {
@@ -302,7 +321,12 @@ impl InodeCell {
     fn new(ino: u32, inode: Option<super::inode::Inode>, orphans: &Arc<Orphans>) -> Self {
         Self {
             ino,
-            inode: IrqSafeSpinLock::new(inode),
+            state: IrqSafeSpinLock::new(CellState {
+                inode,
+                read_at: None,
+                read_dirty: false,
+                listed: false,
+            }),
             orphaned: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             orphans: orphans.clone(),
@@ -326,12 +350,30 @@ impl InodeCell {
     /// The cached decode, if any node (or `write_inode`) has
     /// published one yet.
     pub fn get(&self) -> Option<super::inode::Inode> {
-        *self.inode.lock()
+        let state = *self.state.lock();
+        state.inode.map(|inode| super::inode::Inode {
+            atime: state.read_at.unwrap_or(inode.atime),
+            ..inode
+        })
     }
 
     /// Publish `inode` as the inode's current decode.
     pub fn store(&self, inode: super::inode::Inode) {
-        *self.inode.lock() = Some(inode);
+        self.state.lock().inode = Some(inode);
+    }
+
+    /// The atime is set now, and no read's any more.
+    pub fn forget_read(&self) {
+        let mut state = self.state.lock();
+        state.read_at = None;
+        state.read_dirty = false;
+    }
+
+    /// The time of the last read, for an inode that is about to be written.
+    fn take_read(&self) -> Option<u32> {
+        let mut state = self.state.lock();
+        state.read_dirty = false;
+        state.read_at
     }
 
     /// Fill the cell from a fresh decode, unless another node
@@ -341,9 +383,9 @@ impl InodeCell {
     /// `write_inode` before it completes), so the decode a lookup
     /// just made is only a seed for an empty cell.
     fn seed(&self, inode: super::inode::Inode) {
-        let mut slot = self.inode.lock();
-        if slot.is_none() {
-            *slot = Some(inode);
+        let mut state = self.state.lock();
+        if state.inode.is_none() {
+            state.inode = Some(inode);
         }
     }
 }
@@ -398,7 +440,8 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             return Err(FsError::InvalidData);
         }
 
-        let volume = Arc::new_cyclic(|self_weak| MinixVolume {
+        let dev = narf_filesystem::inode_id::alloc_anon_dev();
+        let volume = Arc::new_cyclic(|self_weak: &Weak<Self>| MinixVolume {
             device,
             sb,
             domain,
@@ -411,11 +454,13 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
                 count: AtomicUsize::new(0),
             }),
             rmw: Mutex::new(()),
-            dev: narf_filesystem::inode_id::alloc_anon_dev(),
+            dev,
             root_inode: IrqSafeSpinLock::new(None),
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_cells: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_inodes: IrqSafeSpinLock::new(VecDeque::new()),
+            late_inodes: LateInodes::new(&alloc::format!("minix-{dev}"), self_weak.clone()),
         });
         let root = volume.read_inode(super::MINIX_ROOT_INO).await?;
         *volume.root_inode.lock() = Some(root);
@@ -891,6 +936,10 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         let (block, off_in_block) = self.sb.inode_location(ino).ok_or(FsError::NotFound)?;
         let bs = self.sb.block_size as usize;
         let mut buf = vec![0u8; bs];
+        let mut inode = *inode;
+        if let Some(read_at) = self.live_inode_cell(ino).and_then(|cell| cell.take_read()) {
+            inode.atime = read_at;
+        }
         {
             let _block_rmw = self.block_rmw.lock().await;
             self.read_block(block, &mut buf).await?;
@@ -898,14 +947,14 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             self.write_block(block, &buf).await?;
         }
         if ino == super::MINIX_ROOT_INO {
-            *self.root_inode.lock() = Some(*inode);
+            *self.root_inode.lock() = Some(inode);
         }
         // Publish into the shared cell, so every open of this inode
         // reads the decode just persisted — including writes that
         // bypass the inode's own node (unlink/rmdir publish the
         // victim's decremented link count through here).
         if let Some(cell) = self.live_inode_cell(ino) {
-            cell.store(*inode);
+            cell.store(inode);
         }
         Ok(())
     }
@@ -1054,6 +1103,8 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
     /// inode is freed at once if nothing holds a node of it: an open file, or
     /// a dentry until its grace period ends. The caller holds `update`.
     pub(crate) async fn orphan_inode(&self, ino: u32, inode: super::inode::Inode) {
+        // Its times need no writing any more, which would keep it.
+        self.read_inodes.lock().retain(|cell| cell.ino != ino);
         let cell = self.inode_cell(ino);
         cell.store(inode);
         self.orphans.count.fetch_add(1, Ordering::AcqRel);
@@ -1120,7 +1171,49 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             narf_rcu::sync_async().await;
         }
         let _update = self.lock_updates().await;
-        self.flush().await
+        // The first error, after all had their turn.
+        let mut times = Ok(());
+        while let Some(written) = self.write_a_read_time().await {
+            times = times.and(written);
+        }
+        self.flush().await?;
+        times
+    }
+
+    /// The inode was read now (`touch_atime`). The flusher or a sync writes it.
+    /// V1 has no place for it, so only whoever has the inode open sees it.
+    pub(crate) fn inode_read(&self, cell: &Arc<InodeCell>, now: u32) {
+        {
+            let mut state = cell.state.lock();
+            state.read_at = Some(now);
+            if self.sb.version == super::MinixVersion::V1 || cell.is_orphaned() {
+                return;
+            }
+            state.read_dirty = true;
+            if core::mem::replace(&mut state.listed, true) {
+                return;
+            }
+        }
+        self.read_inodes.lock().push_back(Arc::clone(cell));
+        self.late_inodes.mark_dirty();
+    }
+
+    /// Write one of the inodes that wait for it, if there is one. What cannot be
+    /// written is not tried again, as in Linux. The caller holds `update`.
+    async fn write_a_read_time(&self) -> Option<Result<(), FsError>> {
+        let cell = self.read_inodes.lock().pop_front()?;
+        cell.state.lock().listed = false;
+        Some(self.write_if_read(&cell).await)
+    }
+
+    /// `minix_write_inode` of an inode that was read since the last time. The
+    /// caller holds `update`.
+    pub(crate) async fn write_if_read(&self, cell: &InodeCell) -> Result<(), FsError> {
+        let due = cell.state.lock().read_dirty && !cell.is_orphaned();
+        match cell.get() {
+            Some(inode) if due => self.write_inode(cell.ino, &inode).await,
+            _ => Ok(()),
+        }
     }
 
     /// The inode as whoever has it open sees it, or as it is on disk.
@@ -1722,7 +1815,35 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> InodeWritebackOps for MinixVolume<B> {
+    /// Data is written through.
+    fn writepages<'a>(&'a self, _wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            let mut result = Ok(());
+            // Those that come while this runs are for the next time, and others
+            // get their turn between two.
+            let waiting = self.read_inodes.lock().len();
+            for _ in 0..waiting {
+                let _update = self.lock_updates().await;
+                let Some(written) = self.write_a_read_time().await else {
+                    break;
+                };
+                result = result.and(written);
+            }
+            result
+        })
+    }
+}
+
 impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
+    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+        Some(self.late_inodes.bdi())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         // Root inode in MINIX is #1 — NOT 2 (that's ext2). Tanenbaum
         // §5: inode 0 is reserved (always-free in the bitmap), inode

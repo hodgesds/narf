@@ -33,7 +33,7 @@
 //!   §7.1 Allocation Bitmap, §7.2 Up-case Table.
 //!   <https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification>
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -42,14 +42,16 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
-use narf_filesystem::{DirOps, FsError, FsInstance};
+use narf_filesystem::writeback::{BackingDevInfo, InodeWritebackOps, LateInodes, WritebackControl};
+use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::boot::{ExfatBootSector, BOOT_SIGNATURE, FIRST_CLUSTER};
 use super::dir::{
-    entry_type, AllocationBitmapEntry, StreamExtensionEntry, UpcaseTableEntry, DIR_ENTRY_SIZE,
+    entry_type, AllocationBitmapEntry, ExfatTimes, StreamExtensionEntry, UpcaseTableEntry,
+    DIR_ENTRY_SIZE,
 };
 use super::fat::{self, FatEntry};
 use super::upcase::UpcaseTable;
@@ -155,7 +157,7 @@ pub struct ExfatVolume<B: BlockDevice> {
     pub opts: crate::mount_opts::ExfatOpts,
     /// The root directory's times: the mount time, as Linux's
     /// `exfat_read_root` stamps it (the root has no file entry).
-    pub root_times: super::dir::ExfatTimes,
+    pub(crate) root_id: Arc<FileId>,
     /// Serialises every operation that reads or mutates directory
     /// state (lookup, enumerate, read, and all mutators) so a scan
     /// never observes a half-written entry group and two mutators
@@ -196,6 +198,11 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// Which file has its entry at a slot position, for the files that
     /// something holds a node of ([`FileId`]).
     file_ids: IrqSafeSpinLock<BTreeMap<u64, Weak<FileId>>>,
+    /// Files whose times are not written yet, each kept until they are
+    /// (`mark_inode_dirty`).
+    dirty_times: IrqSafeSpinLock<VecDeque<Arc<FileId>>>,
+    /// Has the flusher write them.
+    late_inodes: LateInodes,
     /// The directories that went to another directory since the mount, by first
     /// cluster, each with the `ancestors` of the directory that it is in now.
     /// The list in a node is that of its lookup. Changed under `write_lock`.
@@ -229,9 +236,69 @@ pub struct MmapAnchor {
 /// Names one file for as long as something holds this, by its address: the
 /// position of the file's entry changes with a rename, and another file can get
 /// the old one.
+///
+/// It has the file's times as well, which one open node has to see change by
+/// another, and by a read that nothing is written for yet.
 #[derive(Debug)]
 pub(crate) struct FileId {
-    _slot: u64,
+    state: IrqSafeSpinLock<FileState>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct FileState {
+    /// `None` for the root, and for a file that is removed.
+    home: Option<Home>,
+    times: ExfatTimes,
+    /// The entry does not have the times yet.
+    dirty: bool,
+    /// It is in [`ExfatVolume::dirty_times`].
+    queued: bool,
+}
+
+/// Where a file's entry is: the stream of its directory, and the index in it.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Home {
+    pub first_cluster: u32,
+    pub no_fat_chain: bool,
+    pub data_length: u64,
+    pub index: u32,
+}
+
+impl FileId {
+    fn new(home: Option<Home>, times: ExfatTimes) -> Self {
+        Self {
+            state: IrqSafeSpinLock::new(FileState {
+                home,
+                times,
+                dirty: false,
+                queued: false,
+            }),
+        }
+    }
+
+    pub fn times(&self) -> ExfatTimes {
+        self.state.lock().times
+    }
+
+    pub fn change_times(&self, change: impl FnOnce(&mut ExfatTimes)) {
+        let mut state = self.state.lock();
+        let before = state.times;
+        change(&mut state.times);
+        state.dirty |= before.mtime_ns != state.times.mtime_ns
+            || before.shown_atime() != state.times.shown_atime();
+    }
+
+    /// The times for an entry that is about to be written.
+    pub fn take_times(&self) -> ExfatTimes {
+        let mut state = self.state.lock();
+        state.dirty = false;
+        state.times
+    }
+
+    /// It was not.
+    pub fn times_not_written(&self) {
+        self.state.lock().dirty = true;
+    }
 }
 
 /// Content-generation counters for one volume (the FAT construction).
@@ -370,7 +437,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let writable = !device.is_read_only();
         let (bitmap_first_cluster, bitmap_len) = root_meta.bitmap;
 
-        Ok(Arc::new_cyclic(|self_weak| ExfatVolume {
+        let dev = narf_filesystem::inode_id::alloc_anon_dev();
+        let now = narf_time::now_wall().as_nanos().max(0) as u64;
+        Ok(Arc::new_cyclic(|self_weak: &Weak<Self>| ExfatVolume {
             device,
             boot,
             bytes_per_sector,
@@ -381,12 +450,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             domain,
             self_weak: self_weak.clone(),
             io: IrqSafeSpinLock::new(io),
-            dev: narf_filesystem::inode_id::alloc_anon_dev(),
+            dev,
             tz_offset_min: opts.tz_offset_min as i64,
             opts,
-            root_times: super::dir::ExfatTimes::root_at(
-                narf_time::now_wall().as_nanos().max(0) as u64
-            ),
+            root_id: Arc::new(FileId::new(None, ExfatTimes::root_at(now))),
             write_lock: Mutex::new(()),
             bitmap_first_cluster,
             bitmap_len,
@@ -397,6 +464,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
+            dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+            late_inodes: LateInodes::new(&alloc::format!("exfat-{dev}"), self_weak.clone()),
             moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
             writable_epoch: AtomicU64::new(0),
         }))
@@ -410,7 +479,14 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// later mutation re-sets the dirty bit before touching
     /// anything. A volume that mounted dirty is never marked clean
     /// here: only fsck earns that.
+    ///
+    /// The caller holds the write lock.
     pub async fn sync(&self) -> Result<(), FsError> {
+        // The first error, after all had their turn.
+        let mut times = Ok(());
+        while let Some(written) = self.write_a_time_locked().await {
+            times = times.and(written);
+        }
         self.device.flush_result().await.map_err(FsError::Io)?;
         if self.dirty_on_disk.load(Ordering::Relaxed) {
             let percent = match self.count_used_clusters().await {
@@ -423,7 +499,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             self.device.flush_result().await.map_err(FsError::Io)?;
             self.dirty_on_disk.store(false, Ordering::Relaxed);
         }
-        Ok(())
+        times
     }
 
     /// Flush the device cache, reporting failure — the barrier
@@ -538,33 +614,86 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// The live [`FileId`] of the file whose entry sits at slot position
     /// `slot`, created on first use. Dead entries are pruned as the table
     /// grows.
-    pub(crate) fn file_id(&self, slot: u64) -> Arc<FileId> {
+    ///
+    /// `times` are the entry's. A live id may have newer ones.
+    pub(crate) fn file_id(&self, slot: u64, home: Home, times: ExfatTimes) -> Arc<FileId> {
         let mut ids = self.file_ids.lock();
         if let Some(id) = ids.get(&slot).and_then(Weak::upgrade) {
+            id.state.lock().home = Some(home);
             return id;
         }
         if ids.len() >= 256 && ids.len().is_power_of_two() {
             ids.retain(|_, id| id.strong_count() != 0);
         }
-        let id = Arc::new(FileId { _slot: slot });
+        let id = Arc::new(FileId::new(Some(home), times));
         ids.insert(slot, Arc::downgrade(&id));
         id
     }
 
     /// The entries at the slot positions `moved.0` are written at `moved.1`
-    /// instead: a rename moves one, an exchange two.
-    pub(crate) fn move_file_ids(&self, moved: &[(u64, u64)]) {
+    /// instead, which is `moved.2`: a rename moves one, an exchange two. It
+    /// was `now` (`simple_rename_timestamp`).
+    pub(crate) fn move_file_ids(&self, moved: &[(u64, u64, Home)], now: u64) {
         let mut ids = self.file_ids.lock();
-        for (from, to) in moved {
-            if let Some(id) = ids.remove(from) {
+        // Before any is put back: one can go where the other was.
+        let taken: Vec<_> = moved.iter().map(|(from, ..)| ids.remove(from)).collect();
+        for ((_, to, home), id) in moved.iter().zip(taken) {
+            if let Some(id) = id {
+                if let Some(id) = id.upgrade() {
+                    let mut state = id.state.lock();
+                    state.home = Some(*home);
+                    state.times.ctime_ns = now;
+                }
                 ids.insert(*to, id);
             }
         }
     }
 
-    /// The file whose entry was at slot position `slot` is removed.
-    pub(crate) fn forget_file_id(&self, slot: u64) {
-        self.file_ids.lock().remove(&slot);
+    /// The file whose entry was at slot position `slot` is removed. Whoever has
+    /// it open sees the times of its removal, if that sets any.
+    pub(crate) fn forget_file_id(&self, slot: u64, removed: Option<u64>) {
+        let id = self.file_ids.lock().remove(&slot);
+        if let Some(id) = id.and_then(|id| id.upgrade()) {
+            let mut state = id.state.lock();
+            state.home = None;
+            if let Some(now) = removed {
+                state.times.init(now);
+            }
+        }
+    }
+
+    /// Have the times written if the entry does not have them.
+    pub(crate) fn queue_times(&self, id: &Arc<FileId>) {
+        {
+            let mut state = id.state.lock();
+            if !state.dirty || state.queued || state.home.is_none() {
+                return;
+            }
+            state.queued = true;
+        }
+        self.dirty_times.lock().push_back(Arc::clone(id));
+        self.late_inodes.mark_dirty();
+    }
+
+    /// Write the times of one of the files that wait for it, if there is one
+    /// (`exfat_write_inode`). What cannot be written is not tried again, as in
+    /// Linux. The caller holds the write lock.
+    async fn write_a_time_locked(&self) -> Option<Result<(), FsError>> {
+        let id = self.dirty_times.lock().pop_front()?;
+        let due = {
+            let mut state = id.state.lock();
+            state.queued = false;
+            core::mem::take(&mut state.dirty)
+                .then_some(state.home)
+                .flatten()
+                .map(|home| (home, state.times))
+        };
+        Some(match (due, self.self_weak.upgrade()) {
+            (Some((home, times)), Some(volume)) => {
+                super::node::write_times_locked(volume, home, times).await
+            }
+            _ => Ok(()),
+        })
     }
 
     /// Whether the directory whose `ancestors` are `dir` is now the one at
@@ -1488,7 +1617,35 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
+    /// Data is written through.
+    fn writepages<'a>(&'a self, _wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            let mut result = Ok(());
+            // Those that come while this runs are for the next time, and others
+            // get their turn between two.
+            let waiting = self.dirty_times.lock().len();
+            for _ in 0..waiting {
+                let _guard = self.write_lock.lock().await;
+                let Some(written) = self.write_a_time_locked().await else {
+                    break;
+                };
+                result = result.and(self.mutation_result(written));
+            }
+            result
+        })
+    }
+}
+
 impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
+    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+        Some(self.late_inodes.bdi())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         let first_cluster = self.boot.first_cluster_of_root_directory;
         Arc::new(super::node::ExfatNode::new_root(
