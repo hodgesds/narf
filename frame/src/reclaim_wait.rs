@@ -381,6 +381,45 @@ pub(crate) fn demand_page(
     result
 }
 
+/// Give the task that writes to a shared private page at `vaddr` its own copy
+/// (`wp_page_copy`). When the nodes its memory policy allows are full, it waits
+/// for one reclaim cycle there, in place of the reclaim inside the allocation in
+/// Linux, and then takes the copy from any node. The trap suspends a guarded
+/// copy first, as for [`demand_page`].
+pub(crate) fn split_shared_page(
+    aspace: &AddressSpace,
+    vaddr: VirtAddr,
+) -> Result<(), AddressSpaceError> {
+    split_after_wait(
+        |waited| {
+            // SAFETY: callers are the architecture's write-fault paths: the
+            // direct map, the frame allocator and the share counts are up, and
+            // `aspace` is the active user address space.
+            unsafe { aspace.cow_split_for_fault(vaddr, waited) }
+        },
+        |ticket| {
+            if !narf_userspace::handlers::current_task_fatal_signal_pending() {
+                let _ = park_until_reclaim(ticket);
+            }
+        },
+    )
+}
+
+/// `split(false)`, and after one `wait` for the ticket it may give,
+/// `split(true)`.
+fn split_after_wait(
+    mut split: impl FnMut(bool) -> Result<(), AddressSpaceError>,
+    wait: impl FnOnce(ReclaimTicket),
+) -> Result<(), AddressSpaceError> {
+    match split(false) {
+        Err(AddressSpaceError::ReclaimPressure(ticket)) => {
+            wait(ticket);
+            split(true)
+        }
+        done => done,
+    }
+}
+
 /// Whether [`demand_page`] ended without room at a cgroup's limit. For a user
 /// access the trap then delivers what signals there are and has the access made
 /// again, as Linux goes back to user mode between two tries: without room, and
@@ -612,6 +651,46 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("frame", smoke_reclaim_wait_retry_is_bounded);
+
+    /// A write to a shared page whose nodes are full waits once for the cycle
+    /// it was given and then takes any node; no other result waits.
+    fn smoke_reclaim_wait_page_split_waits_once() -> TestResult {
+        let ticket = ReclaimTicket {
+            node: 0,
+            sequence: 11,
+            memcg: false,
+        };
+        let mut waited_for = None;
+        let mut tries = [None; 3];
+        let mut count = 0usize;
+        let result = split_after_wait(
+            |waited| {
+                if let Some(slot) = tries.get_mut(count) {
+                    *slot = Some(waited);
+                }
+                count += 1;
+                if waited {
+                    Ok(())
+                } else {
+                    Err(AddressSpaceError::ReclaimPressure(ticket))
+                }
+            },
+            |ticket| waited_for = Some(ticket),
+        );
+        if result.is_err() || tries != [Some(false), Some(true), None] {
+            return TestResult::Fail("a full node did not get exactly one more try");
+        }
+        if waited_for != Some(ticket) {
+            return TestResult::Fail("the write did not wait for its own cycle");
+        }
+        let mut waited = false;
+        let result = split_after_wait(|_| Err(AddressSpaceError::Bus), |_| waited = true);
+        if result != Err(AddressSpaceError::Bus) || waited {
+            return TestResult::Fail("a refused store waited for memory");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame", smoke_reclaim_wait_page_split_waits_once);
 
     fn smoke_reclaim_wait_fatal_signal_aborts_after_single_wake() -> TestResult {
         let ticket = ReclaimTicket {

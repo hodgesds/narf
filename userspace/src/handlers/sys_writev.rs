@@ -274,10 +274,13 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync =
-            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
-                .with_sb_flags(endpoint.description.sb_flags());
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
+        let sync = crate::killable_wait::WriteSync::of_description(
+            endpoint.description.status_flags(),
+        )
+        .with_sb_flags(endpoint.description.sb_flags())
+        .with_inode_flags(endpoint.ops.inode_flags());
+        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
+        {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));
