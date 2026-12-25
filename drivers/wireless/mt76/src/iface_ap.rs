@@ -175,7 +175,10 @@ impl Mt76Iface {
                 *pending = self.next_ap_tx();
             }
             let result = boot_ap::step(pending.as_ref().map(Frame::payload));
-            if result.as_ref().is_ok_and(|(step, _)| step.transmitted) {
+            if result
+                .as_ref()
+                .is_ok_and(|(step, _)| step.transmitted || step.dropped)
+            {
                 *pending = None;
             }
             result
@@ -188,7 +191,8 @@ impl Mt76Iface {
                 return Err(map_error(error));
             }
         };
-        let progress = step.transmitted || !step.received.is_empty() || !events.is_empty();
+        let progress =
+            step.transmitted || step.dropped || !step.received.is_empty() || !events.is_empty();
         deliver_received_batch(
             step,
             |epoch| self.ap_receive_current(epoch),
@@ -240,7 +244,7 @@ impl Mt76Iface {
             .control
             .as_ref()
             .is_some_and(|(control, _)| control.no_preauth);
-        proto >= 0x600 && proto != 0x888e && (proto != 0x88c7 || no_preauth)
+        proto != 0x888e && (proto != 0x88c7 || no_preauth)
     }
     fn ap_receive_current(&self, epoch: u64) -> Result<bool, WirelessError> {
         if !self.ap_host_current()
@@ -312,6 +316,9 @@ impl Mt76Iface {
                         let _ = source.control_received(peer, ethertype, &pdu, unencrypted);
                     }
                 }
+            }
+            ApEvent::PacketLoss { peer, packets } => {
+                narf_wireless::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
             }
         }
         Ok(())

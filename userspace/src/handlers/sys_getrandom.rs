@@ -53,12 +53,11 @@ pub(crate) fn sys_getrandom(ctx: &mut dyn TrapContext) {
     // NARF's syscall handlers have no readiness source to park on, so
     // a blocking caller takes -EAGAIN too — the same failure mode the
     // compat read paths use when a blocking read has nothing to park
-    // on. GRND_INSECURE waives blocking, not provenance: it is served
-    // from the seeded pool like any other call and takes the same
-    // -EAGAIN while unseeded — there is no partial-entropy pool state
-    // to honour it with. On any machine with a hardware RNG the pool
-    // seeds during Stage::Subsys init, before userspace runs, so the
-    // refusal window is "hardware with no RNG source", not early boot.
+    // on. GRND_INSECURE skips the wait, as in Linux: while the pool is
+    // unseeded it gets `csprng::fill`'s uncredited bytes. On any machine
+    // with a hardware RNG the pool seeds during Stage::Subsys init, before
+    // userspace runs, so the refusal window is "hardware with no RNG
+    // source", not early boot.
     if ptr == 0 {
         // `import_ubuf`'s `access_ok` arm.
         ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
@@ -98,11 +97,16 @@ pub(crate) fn sys_getrandom(ctx: &mut dyn TrapContext) {
     // Since #1026 the fill is the fallible `try_fill`: the pool seeds
     // only from hardware entropy through narf-crypto's fail-closed
     // surface, and an unseeded pool refuses here (see the crng_ready
-    // note above) rather than serving weaker bytes.
+    // note above) rather than serving weaker bytes unasked.
     let mut done = 0usize;
     while done < len {
         let chunk = &mut kbuf[..(len - done).min(CHUNK)];
-        let filled = narf_filesystem::csprng::try_fill(chunk).map_err(|_| EAGAIN);
+        let filled = if flags & GRND_INSECURE != 0 {
+            narf_filesystem::csprng::fill(chunk);
+            Ok(())
+        } else {
+            narf_filesystem::csprng::try_fill(chunk).map_err(|_| EAGAIN)
+        };
         let copied = filled.and_then(|()| {
             // SAFETY: the whole user range was validated above; copy_to_user
             // checks this part again and SMAP-brackets the write of `chunk`.

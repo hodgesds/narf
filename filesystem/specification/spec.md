@@ -481,15 +481,37 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   exists: there is no cycle-counter or timer fallback, and a
   present-but-refusing higher rung (starvation or health latch) is
   never routed around via a weaker draw.
-- Reseeds (every 1 MiB of output) draw from the pool's own class only and
+- Every processor answers from a key of its own, drawn from the pool's after
+  each seed (`crng_make_state`; processors beyond 64 share). Every request
+  replaces that key (`crng_fast_key_erasure`), and its lock is held for one block
+  of the cipher whatever the request's length. A work item reseeds the pool when
+  the seed is a minute old (`crng_reseed_interval`: sooner in the first two
+  minutes); a request that comes first does, and one after 1 MiB of output, of
+  which every processor reports 128 KiB at a time. Reseeds draw from the pool's own class only and
   never downgrade it; a failed reseed leaves the pool serving from its
   existing key, counted in `PoolState::reseed_failures`.
+- `csprng::add_vmfork_randomness(id)` is for a virtual machine that is a copy:
+  it takes `id` in, seeds the pool again and calls whoever used
+  `register_vmfork_notifier`. The VM Generation ID driver calls it.
+- `csprng::pm_notification(resumed)` (`random_pm_notification`) runs before and
+  after every suspend and hibernation: it mixes the moment in, and seeds the pool
+  again after the sleep. `narf-power` registers it.
+- `csprng::reseed()` (`crng_reseed`) does it at once: for `RNDRESEEDCRNG`, and
+  for a machine that may be running from a copy of its memory. What is written
+  to the devices or passed to `RNDADDENTROPY` is mixed into the input of the
+  next seed (`csprng::add_uncredited`); it is never credited, so userspace
+  cannot make an unseeded pool ready. The ioctls that change the pool need
+  `CAP_SYS_ADMIN`, and an unknown one is EINVAL (`random_ioctl`).
 - While unseeded, cryptographic fills fail: `csprng::try_fill` returns
   `CsprngError::EntropyUnavailable`, device reads fail with
-  `FsError::WouldBlock`, `getrandom(2)` returns `-EAGAIN`, and `AT_RANDOM`
-  is omitted from new processes. The infallible in-kernel `csprng::fill`
-  (net IP-ID hook) leaves its buffer unchanged on refusal; it is not a
-  cryptographic interface.
+  `FsError::WouldBlock`, `getrandom(2)` without `GRND_INSECURE` returns
+  `-EAGAIN`, and `AT_RANDOM`
+  is omitted from new processes. The in-kernel `csprng::fill`
+  (`get_random_bytes`, the net stack's hook) always answers and returns
+  whether the bytes are the pool's. While the pool is unseeded it answers
+  from a hash chain over the clocks, the device timings and the CPU's
+  random instruction, which is not credited and never reaches the pool:
+  such bytes do for identifiers, hash seeds and backoffs, never for keys.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
   HwRng seed or an unseeded pool; `RNDGETENTCNT` and
@@ -499,10 +521,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   independently of readiness, so seedrng can size its saved seed.
 - `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
   `boot_id` (one per boot, drawn at the first read) are pool output, as in
-  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
-  for identifiers only. While the pool is unseeded it answers from a hash
-  chain over the clocks, the device timings and the CPU's random
-  instruction, which is not credited and never reaches the pool.
+  Linux's `proc_do_uuid`, and always answer, by way of `csprng::fill`.
 
 ### 3.0b Inode timestamps
 
@@ -940,6 +959,10 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::Restart: a signal or the freezer ended an interruptible wait
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read. The
+// read(2) family runs the call again, or returns EINTR after a handler
+// without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
 
@@ -1824,9 +1847,16 @@ A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
 buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
 not: `FileOps::write` on the master returns the count it had room for, then
 `FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
-room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
-`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
-written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and for a console
+tty, and tells `write(2)`, `writev(2)`, `sendfile`, `splice` and `io_submit` to go
+on, waiting for room, until all of the buffer is written, and to hold the tty's
+lock (`PtyWriter`) for that long, during which `poll` does not report `POLL_OUT`.
+`FileOps::tty_redirect` is the tty that a write to `/dev/console` goes to instead
+(`TIOCCONS`), chosen once for a write. Wrappers forward both. A signal character, a
+hangup and `TCOFLUSH` drop the slave's output but for the oldest 4095 bytes. While the slave's output is
+stopped (VSTOP under IXON until VSTART, `TCOOFF` until `TCOON`), a write to the slave
+is `FsError::WouldBlock`, it has no `POLL_OUT`, and echo waits; what the master has
+not read yet stays readable. `TCOOFF` on the master does that to the master's writes.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1868,22 +1898,59 @@ Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
 its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
-that nobody has open and `VT_GETSTATE` the VTs in use.
+that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
+(`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
+the first two can be written. `poll` reports `POLLPRI` when that text changed since
+the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
+write and lseek are `ENXIO`.
+`TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
+leader) hangs up every file open on a console tty but those of `/dev/console`:
+they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
+which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
+default termios, and the tty can be opened again. The close of the last file does
+the same to the input and a VT's termios. Ending the session is the
+syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
 before a VT tty is read or polled, and before the foreground VT or its keyboard
-mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+mode changes. What a key does is in the key maps, function strings and accents
+(`vt::set_kbent`, `set_func`, `set_accents`: `KDSKBENT`, `KDSKBSENT`,
+`KDSKBDIACR[UC]`), which every VT shares and which are those of Linux's
+`defkeymap.map` at boot: Shift, Ctrl, Alt and AltGr choose the map, and the entry
+types a character in the VT's mode (`K_UNICODE`: UTF-8, `K_XLATE`: one byte), a
+string or a cursor sequence, combines with the next character, or asks for one of
+the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
+released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
+and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
+(`KDGKBLED`, `KDSKBLED`). `console_tty::keyboard_work`,
+which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
+must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
+the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
+a START or STOP character there (IXON) and Scroll Lock (`KDGKBLED` shows it) stop and
+restart the tty's output, for which a write and `POLL_OUT` wait
+(`TtyPort::output_stopped`, `TtyPort::flow_control`: `TCXONC`),
+and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
+switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
+the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
+`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
 `console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
 `tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
+`VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
+the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
+for the state of the console.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
-(`VT_ACTIVATE`, `VT_GETMODE`, `VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
+(`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
+`VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
 `VT_SETMODE`, `VT_WAITACTIVE`) to the VT layer whichever port backs the
 console: the switch is a logical VT-layer operation, so a serial-backed
 console can switch VTs (#2137). The KD ioctls stay rejected on a
@@ -1907,8 +1974,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 `console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
@@ -2061,7 +2128,8 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`, today a perf event); that is
+make may charge it (`narf_memory::KernelCharge`, as for a perf event or a
+queued AF_UNIX message); that is
 `kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
 1..=65535); the allocator records it on each charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
@@ -2956,7 +3024,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -4459,6 +4529,9 @@ are installed. That completed projection begins or extends the bounded udev
 replay window and queues one canonical `add` uevent per interface before PID 1,
 so a later systemd-udevd initializes every link before NetworkManager evaluates
 it.
+An event takes its variables from the lines of the device's `uevent` attribute.
+`uevent::uevent_value(text)` makes a string that a device, its firmware or user
+space supplied (an input or HID device's name, an ACPI ID) a value of one line.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4538,9 +4611,13 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `cpus` (the CPUs it counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4610,6 +4687,16 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
+`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+the network namespace was made in, or to the host's root when that one had no
+ids at the time (`nf_conntrack_standalone_init_proc`).
+`/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
+the reader's network namespace (`procfs::net::install_conntrack_count`);
+`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
+`nf_conntrack_tcp_loose` and the timeouts beside it are
+`narf_lib::sysctl::conntrack`, one value for all namespaces.
+`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
+to size. There is nothing for features that connection tracking does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
@@ -4988,8 +5075,12 @@ pub fn register_all();
 pub trait KeyTables: Sync {
     fn keys(&self) -> Arc<dyn ProcFile>;
     fn key_users(&self) -> Arc<dyn ProcFile>;
+    fn charge(&self, uid: u32, bytes: usize) -> bool; // one more key; false: over quota
+    fn uncharge(&self, uid: u32, bytes: usize);
 }
 pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub struct HeldKey;                            // a key held outside the service, in quota
+impl HeldKey { pub fn new(uid: u32, bytes: usize) -> Result<Self, FsError>; } // QuotaExceeded
 pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
 pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
 pub fn persistent_expiry() -> u32;             // boots 259200
@@ -5015,6 +5106,10 @@ impl PerfCallchainUser {
 `kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
 `callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
 is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
+
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata
@@ -5238,7 +5333,11 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
 ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
-on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+on its master key. Every claim on a v2 key is a key in the claiming user's
+quota (`procfs::keys::HeldKey`, `EDQUOT` when it is full; shared with the
+user's `add_key` keys and counted in `/proc/key-users`) until the claim goes.
+Lookups cost the logarithm of the number of keys.
+Key removal wipes the secret; the filesystem's `lock_files`
 then writes back, drops the dentries pinning the key's inodes and evicts every
 one nothing else uses (its key and plaintext page cache go). Inodes still in
 use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,

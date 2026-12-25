@@ -3851,8 +3851,24 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
         let mut path: Vec<PathEntry> = Vec::new();
         let mut upper: Option<BtrfsKey> = None;
         let mut addr = self.state.root;
+        // The node above `addr`, and its slot that leads there.
+        let mut above: Option<(alloc::sync::Arc<Vec<u8>>, usize)> = None;
         let leaf = loop {
-            let buf = self.read(addr).await?;
+            // `read_block_for_search`: a committed block is the one its parent
+            // names. One made in this transaction is stamped only when it is
+            // written, but as every other it is one level below its parent, so
+            // the descent ends.
+            let buf = match &above {
+                Some((parent, slot)) if !self.state.pending.contains_key(&addr) => {
+                    btree::read_child_shared(self.vol, parent, *slot).await?
+                }
+                _ => self.read(addr).await?,
+            };
+            if let Some((parent, _)) = &above {
+                if level(parent)? != level(&buf)?.saturating_add(1) {
+                    return Err(FsError::InvalidData);
+                }
+            }
             // Every committed block on the path is about to be COWed: settle
             // its references before its children's are looked at.
             if !self.state.pending.contains_key(&addr) {
@@ -3885,6 +3901,7 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
                 });
             }
             path.push((addr, lvl, ptrs, slot));
+            above = Some((buf, slot));
             addr = child;
         };
         // Every following edit below the leaf's upper bound reaches this same
@@ -3907,18 +3924,18 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
             // A sparse committed leaf takes in its (committed) right sibling
             // under the same parent, which is then gone from the tree.
             let cap = self.nodesize - HEADER_SIZE;
-            let sibling = match path.last() {
-                Some((_, _, ptrs, slot))
+            let sibling = match (path.last(), &above) {
+                (Some((_, _, ptrs, slot)), Some((parent, _)))
                     if !self.state.pending.contains_key(&leaf_addr)
                         && slot + 1 < ptrs.len()
                         && !self.state.pending.contains_key(&ptrs[slot + 1].1) =>
                 {
-                    Some(ptrs[slot + 1].1)
+                    let buf = btree::read_child_shared(self.vol, parent, slot + 1).await?;
+                    Some((ptrs[slot + 1].1, buf))
                 }
                 _ => None,
             };
-            if let Some(sibling) = sibling {
-                let sibling_buf = self.read(sibling).await?;
+            if let Some((sibling, sibling_buf)) = sibling {
                 let (mine, theirs) = (leaf_used(&leaf)?, leaf_used(&sibling_buf)?);
                 if level(&sibling_buf)? == 0 && mine < cap / 3 && mine + theirs <= cap / 4 * 3 {
                     items.extend(leaf_items(&sibling_buf)?);
@@ -4100,8 +4117,13 @@ async fn read_fs_oversized<B: BlockDevice + 'static>(
     // Collect every block in the tree (root + internals + leaves) with its level
     // (a skinny METADATA_ITEM key encodes the block's level in its offset).
     let mut old_blocks: Vec<(u64, u8)> = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut stack = alloc::vec![fs_root];
     while let Some(addr) = stack.pop() {
+        // One parent each, so the walk ends with the tree.
+        if !seen.insert(addr) {
+            return Err(FsError::InvalidData);
+        }
         let node = vol.read_node(addr).await?;
         let lvl = level(&node)?;
         old_blocks.push((addr, lvl));
@@ -7565,11 +7587,17 @@ fn file_extent_reg_encoded(
     v
 }
 
-/// Next free inode number: one past the highest in-range `INODE_ITEM` objectid.
+/// The next inode number of the mounted tree (`btrfs_get_free_objectid`). One is
+/// given once while the filesystem is mounted. The first time, the count starts
+/// one past the highest in-range objectid (`btrfs_init_root_free_objectid`).
 async fn next_inode_number<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     fs_root: u64,
 ) -> Result<u64, FsError> {
+    let tree = vol.fs_tree_id();
+    if let Some(ino) = vol.take_inode_number(tree, None)? {
+        return Ok(ino);
+    }
     // The greatest key below the inode-number ceiling belongs to the highest-
     // numbered inode (every inode owns at least an INODE_ITEM at its objectid).
     let ceiling = BtrfsKey::new(format::LAST_FREE_OBJECTID + 1, 0, 0);
@@ -7582,7 +7610,8 @@ async fn next_inode_number<B: BlockDevice + 'static>(
         }
         _ => format::FIRST_FREE_OBJECTID,
     };
-    Ok(max + 1)
+    vol.take_inode_number(tree, Some(max))?
+        .ok_or(FsError::NoSpace)
 }
 
 /// Next `DIR_INDEX` sequence for directory `dir_ino` — Linux
@@ -8426,8 +8455,7 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
 }
 
 /// A namespace operation's parent must be a live directory: not a regular
-/// file whose inode number a stale directory handle now names (the number
-/// is reissued once the removed directory is evicted), and not an unlinked
+/// file that a damaged image puts in its place, and not an unlinked
 /// directory orphan, whose entries would resurrect under an inode eviction
 /// is waiting to reclaim (Linux answers both from the VFS: `ENOTDIR` /
 /// `ENOENT` on a deleted directory).
@@ -8892,6 +8920,7 @@ pub async fn unlink_file<B: BlockDevice + 'static>(
     }
     commit_fs_edits_reclaiming(vol, &edits, Vec::new()).await?;
     if last_link {
+        vol.retire_inode_number(vol.fs_tree_id(), child_ino);
         vol.note_orphan(vol.fs_tree_id(), child_ino);
     }
     Ok(())
@@ -9299,8 +9328,8 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
     let mut dropped_data = Vec::new();
     // A replaced last-link target — file or empty directory — becomes an
     // orphan until its final eviction, as Linux's rename leaves both
-    // (`btrfs_orphan_add` before `btrfs_unlink_inode`): deleting a still-open
-    // directory's inode here would reissue its number under the open handle.
+    // (`btrfs_orphan_add` before `btrfs_unlink_inode`): a directory may still
+    // be open.
     let orphan = last_link;
     let inode_update = if orphan && !target_is_dir {
         inode_body[8..16].copy_from_slice(&gen.to_le_bytes());
@@ -9380,8 +9409,7 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
 /// `unlink` of a file's last link (Linux `btrfs_rmdir`: `btrfs_orphan_add`,
 /// then `btrfs_unlink_inode`), the inode stays unlinked under an
 /// `ORPHAN_ITEM` until its final eviction, so a directory still open keeps
-/// its inode number (and its xattrs) instead of the number being reissued
-/// under the open handle; other item types remain unsupported.
+/// its inode and xattrs; other item types remain unsupported.
 /// btrfs directories carry `nlink == 1`, so the parent's link count is unchanged
 /// (only its `i_size` shrinks).
 pub async fn rmdir_dir<B: BlockDevice + 'static>(
@@ -9501,6 +9529,7 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
 
     commit_fs_edits_reclaiming(vol, &edits, Vec::new()).await?;
     if !RMDIR_LEAVES_ORPHAN.load(core::sync::atomic::Ordering::Acquire) {
+        vol.retire_inode_number(vol.fs_tree_id(), child_ino);
         vol.note_orphan(vol.fs_tree_id(), child_ino);
     }
     Ok(())
@@ -9744,6 +9773,9 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         .as_ref()
         .filter(|target| target.inode_update.is_none())
         .map(|target| target.ino);
+    if let Some(ino) = destroyed_target {
+        vol.retire_inode_number(vol.fs_tree_id(), ino);
+    }
     if let Some(target) = target {
         target.append_edits(&mut edits);
     }
@@ -9756,6 +9788,7 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         vol.forget_dir_index(vol.fs_tree_id(), ino);
     }
     if let Some(ino) = orphaned_target {
+        vol.retire_inode_number(vol.fs_tree_id(), ino);
         vol.note_orphan(vol.fs_tree_id(), ino);
     }
     Ok(())
@@ -10010,6 +10043,9 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         .as_ref()
         .filter(|target| target.inode_update.is_none())
         .map(|target| target.ino);
+    if let Some(ino) = destroyed_target {
+        vol.retire_inode_number(vol.fs_tree_id(), ino);
+    }
     if let Some(target) = target {
         target.append_edits(&mut edits);
     }
@@ -10020,6 +10056,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         vol.forget_dir_index(vol.fs_tree_id(), ino);
     }
     if let Some(ino) = orphaned_target {
+        vol.retire_inode_number(vol.fs_tree_id(), ino);
         vol.note_orphan(vol.fs_tree_id(), ino);
     }
     Ok(())

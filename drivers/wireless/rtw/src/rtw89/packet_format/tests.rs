@@ -195,6 +195,40 @@ kernel_test_in!(
     smoke_rtw89_b_packet_qos_tid_selects_ach_qsel_and_tid_indicate
 );
 
+/// The Null frame of a connection poll goes out as a management frame
+/// (`rtw89_core_get_tx_type`), and in no other form.
+fn smoke_rtw89_b_connection_poll_null_frame_descriptor() -> TestResult {
+    const AP: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    for (qos, words) in [(false, 12), (true, 13)] {
+        let null = narf_wireless::conn_monitor::null_frame(OWN, AP, qos);
+        let Ok((header, queue)) = transmit(&null, OWN, 0, 1, 0x1000, true) else {
+            return TestResult::Fail("a Null frame was refused");
+        };
+        let body0 = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        if queue != Queue::Management || (body0 >> 11) & 31 != words {
+            return TestResult::Fail("Null frame queue or header length");
+        }
+        // Power management, retry, the wrong length and foreign addresses.
+        for (index, value) in [(1, 0x11), (1, 9), (1, 0), (16, 6), (22, 1)] {
+            let mut bad = null.clone();
+            bad[index] = value;
+            if transmit(&bad, OWN, 0, 1, 0x1000, true).is_ok() {
+                return TestResult::Fail("another Null form was admitted");
+            }
+        }
+        let mut long = null.clone();
+        long.push(0);
+        if transmit(&long, OWN, 0, 1, 0x1000, true).is_ok() {
+            return TestResult::Fail("a Null frame with a body was admitted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89",
+    smoke_rtw89_b_connection_poll_null_frame_descriptor
+);
+
 fn smoke_rtw89_b_packet_txwd_ampdu_fields() -> TestResult {
     let mut qos = frame(100, false);
     qos[0] = 0x88;
