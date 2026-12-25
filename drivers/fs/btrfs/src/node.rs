@@ -301,8 +301,9 @@ impl<B: BlockDevice + 'static> Drop for ContentUpdate<'_, B> {
 /// Run the lock-free read `$body` against `$root`, the root `$node` samples,
 /// and retry it from the tree's current root if it failed
 /// ([`crate::volume::may_be_stale`]) while the root moved underneath it: a
-/// block of the sampled tree was freed and reused (Linux `verify_parent_transid` and a fresh search). A failure
-/// against an unchanged root is real corruption and is returned.
+/// block of the sampled tree was freed and reused (Linux
+/// `verify_parent_transid` and a fresh search). A failure against an unchanged
+/// root is real corruption and is returned.
 macro_rules! with_root_retry {
     ($node:expr, $vol:expr, |$root:ident| $body:expr) => {{
         // The sampled root stays pinned against reallocation while the body

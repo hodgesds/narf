@@ -379,7 +379,7 @@ after what it refers to; one that others refer to loses this tree's reference,
 and if this tree made it, its children are first moved from its owner's name to
 the block's (`FULL_BACKREF`), all the way down. Every freed block still passes
 the commit's audit. Between two steps the reaper holds nothing of the
-filesystem, so no step starts after the last unmount
+filesystem, so no step starts once the last unmount has written what is left
 (`btrfs_need_cleaner_sleep`). The last step deletes the root item, the orphan
 item and the qgroup. A mount for writing finds what is left by the orphan items
 (`btrfs_find_orphan_roots`) and goes on, from the first block that the tree
@@ -970,8 +970,11 @@ Every inode a name came or went of gets the number of its names as its link
 count, the highest inode number first (`fixup_inode_link_counts`). One left
 without a name becomes an orphan, which the mount evicts like any other; a
 directory left without one loses its entries first, and one that had moved out
-of it is counted after that. Names are bytes throughout. A step may use the
-global reserve, and no quota refuses it. All of it is one transaction, whose
+of it is counted after that. Names are bytes throughout. All of it is one
+transaction, which reserves nothing (`btrfs_recover_log_trees`): no quota and no
+bound on what the commit may need refuses a step, however long the log is, and
+only space that is really used up fails the mount
+(`smoke_btrfs_log_replay_many_extents_on_a_small_filesystem`). Its
 commit clears the pointer; the trees of a subvolume and its snapshot take part
 in it side by side, on one account of the references they change
 (`FsBatch::refs`). A log whose subvolume was deleted is skipped

@@ -300,9 +300,9 @@ struct DataSide {
 /// Stage one replay step into the open transaction. No space retry: a
 /// retry commits, and replay is one transaction (a commit drops the log,
 /// as `btrfs_commit_transaction` does), so running out of space fails the
-/// replay, as it does in Linux. Before that a step may borrow the global
-/// reserve (`btrfs_use_block_rsv`). No quota refuses one: Linux starts the
-/// replay's transaction with nothing reserved, and the commit counts what the
+/// replay, as it does in Linux. Only that does: Linux starts the replay's
+/// transaction with nothing reserved, so neither the bound on what the commit
+/// may need nor a quota refuses a step, and the commit counts what the
 /// subvolume has then.
 pub(super) async fn stage<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
@@ -322,7 +322,7 @@ async fn stage_data<B: BlockDevice + 'static>(
     let mut guard = batch_begin(vol).await?;
     let batch = guard.as_mut().ok_or(FsError::InvalidData)?;
     qgroup_begin_op(batch);
-    batch.op_reclaims = true;
+    batch.replays_log = true;
     let DataSide {
         dropped,
         added,

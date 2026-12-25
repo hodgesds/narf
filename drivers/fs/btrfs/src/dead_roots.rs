@@ -30,7 +30,7 @@ use crate::orphans::{ORPHAN_ITEM_KEY, ORPHAN_OBJECTID};
 use crate::out_of_line::boxed;
 use crate::volume::BtrfsVolume;
 use crate::write::drop_tree::{self, Step, UpdateAt};
-use crate::{btree, roots};
+use crate::{btree, roots, tree_checker};
 
 /// References one step of a drop may change ([`drop_tree::drop_step`]): what a
 /// commit takes in its stride. The second is for a filesystem without the
@@ -52,8 +52,8 @@ pub(crate) struct Pass {
 impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// `btrfs_find_orphan_roots`: the subvolumes whose deletion was not
     /// finished when the filesystem was last written, by the root tree's orphan
-    /// items. One of a subvolume that is gone is deleted. The caller holds the
-    /// transaction closed.
+    /// items. One of a subvolume that is gone is deleted, if there is room for
+    /// that. The caller holds the transaction closed.
     pub(crate) async fn find_dead_roots(&self) -> Result<(), FsError> {
         let (root_tree, _) = self.root_tree_root();
         let mut stale = Vec::new();
@@ -63,16 +63,25 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             let id = key.offset;
             match roots::find_root_item(self, root_tree, id).await? {
                 None => stale.push(id),
-                Some((_, item)) if format::le32(&item, roots::ROOT_ITEM_REFS)? == 0 => {
+                Some((_, item))
+                    if tree_checker::is_fstree(id)
+                        && format::le32(&item, roots::ROOT_ITEM_REFS)? == 0 =>
+                {
                     let (root, level, flags) = roots::decode_root(&item)?;
                     self.note_subvol_deleted(id, (root, level), flags);
                 }
-                // Not deleted: nothing to drop, and no sign of what is wrong.
+                // Not deleted, or no subvolume: nothing to drop, and no sign of
+                // what is wrong.
                 Some(_) => {}
             }
         }
         if !stale.is_empty() {
-            drop_tree::forget_orphan_roots(self, &stale).await?;
+            match drop_tree::forget_orphan_roots(self, &stale).await {
+                Ok(()) => {}
+                // It does no harm, and a later mount finds it again.
+                Err(FsError::NoSpace) if !self.transaction_aborted() => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

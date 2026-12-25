@@ -455,8 +455,6 @@ fn check_free_space(item: &Item<'_>, limits: &Limits) -> Check {
 
 /// `check_raid_stripe_extent`.
 fn check_raid_stripe(item: &Item<'_>, limits: &Limits) -> Check {
-    /// `sizeof(struct btrfs_raid_stride)`.
-    const STRIDE: usize = 16;
     ensure(
         limits.aligned(item.key.objectid),
         "a stripe extent between sectors",
@@ -464,9 +462,5 @@ fn check_raid_stripe(item: &Item<'_>, limits: &Limits) -> Check {
     ensure(
         limits.incompat & INCOMPAT_RAID_STRIPE_TREE != 0,
         "a stripe extent in a filesystem without them",
-    )?;
-    ensure(
-        !item.body.is_empty() && item.body.len() % STRIDE == 0,
-        "a stripe extent of another size",
     )
 }

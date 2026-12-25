@@ -1549,6 +1549,10 @@ pub(crate) struct FsBatch {
     /// The operation about to be staged only releases space (unlink, rmdir,
     /// eviction) and may borrow the global reserve. Consumed by staging.
     op_reclaims: bool,
+    /// The transaction is the replay of a log ([`log_replay`]) and reserves
+    /// nothing: nobody was told that any of it is done, and a commit that finds
+    /// no room fails the mount and leaves the log.
+    replays_log: bool,
     /// An operation borrowed the global reserve, or the batch's recorded
     /// load reached [`BATCH_LOAD_LIMIT`]: commit before accepting
     /// anything else.
@@ -1662,6 +1666,7 @@ async fn batch_begin<'a, B: BlockDevice + 'static>(
             alloc,
             geometry,
             op_reclaims: false,
+            replays_log: false,
             force_commit: false,
             dropped_data: Vec::new(),
             added_data: Vec::new(),
@@ -1979,8 +1984,8 @@ pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
 
 /// Drop the deleted subvolumes that nothing holds, a transaction at a time.
 /// Between two of them this holds nothing of the filesystem: once the last
-/// mount is gone the next one does not start (`btrfs_need_cleaner_sleep`), and
-/// a later mount goes on.
+/// mount is gone and what it left is written the next one does not start
+/// (`btrfs_need_cleaner_sleep`), and a later mount goes on.
 pub(crate) async fn drop_dead_roots<B: BlockDevice + 'static>(
     weak: &alloc::sync::Weak<crate::volume::VolCore<B>>,
 ) {
@@ -2242,8 +2247,10 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // The need is a bound on what the commit of the batch *with this
     // operation in it* allocates for its own edits, doubled, over the global
     // reserve ([`reserve`]). An operation that only releases space may
-    // borrow the global reserve, and the batch then commits at once.
-    {
+    // borrow the global reserve, and the batch then commits at once. The
+    // replay of a log is one transaction however long the log is, and Linux
+    // starts it with nothing reserved (`btrfs_recover_log_trees`).
+    if !batch.replays_log {
         let load = reserve::CommitLoad {
             new_data: (batch.new_data.len() + new_data.len() + batch.csum_load()) as u64,
             dropped_data: (batch.dropped_data.len() + dropped_data.len()) as u64,
@@ -4620,7 +4627,8 @@ fn normalize_cow_header(buf: &mut [u8], tree_id: u64) {
 /// moved the block's children off their `FULL_BACKREF` refs (Linux
 /// `update_ref_for_cow`'s `refs == 1` branch: `btrfs_inc_ref(cow)` then
 /// `btrfs_dec_ref(buf, full_backref)`) or dropped them with the block
-/// ([`drop_tree`]), which is the only way such a block becomes freeable. Pure: the unit of the refusal tests.
+/// ([`drop_tree`]), which is the only way such a block becomes freeable. Pure:
+/// the unit of the refusal tests.
 pub(crate) fn check_freeable_tree_block(
     body: &[u8],
     non_skinny: bool,

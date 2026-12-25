@@ -126,6 +126,8 @@ const DATA_RELOC_TREE_OBJECTID: u64 = (-9i64) as u64;
 const FREE_INO_OBJECTID: u64 = (-12i64) as u64;
 /// `BTRFS_HEADER_FLAG_WRITTEN`.
 const HEADER_FLAG_WRITTEN: u64 = 1;
+/// `BTRFS_HEADER_FLAG_RELOC`.
+const HEADER_FLAG_RELOC: u64 = 1 << 1;
 const HDR_FLAGS: usize = 56;
 const HDR_OWNER: usize = 88;
 /// `BTRFS_MAX_LEVEL`.
@@ -141,8 +143,9 @@ const DIR_ITEM_SIZE: usize = 30;
 pub(crate) fn check_block(buf: &[u8], limits: &Limits) -> Check {
     btree::check_node(buf, limits.sectorsize).map_err(|_| "a damaged structure")?;
     let short = |_| "a header that ends early";
+    let flags = le64(buf, HDR_FLAGS).map_err(short)?;
     ensure(
-        le64(buf, HDR_FLAGS).map_err(short)? & HEADER_FLAG_WRITTEN != 0,
+        flags & HEADER_FLAG_WRITTEN != 0,
         "a block without the written flag",
     )?;
     if btree::level(buf).map_err(short)? > 0 {
@@ -160,8 +163,9 @@ pub(crate) fn check_block(buf: &[u8], limits: &Limits) -> Check {
             format::FS_TREE_OBJECTID,
             DATA_RELOC_TREE_OBJECTID,
         ];
+        // A relocation tree has the owner of the subvolume it is made from.
         return ensure(
-            !never_empty.contains(&owner),
+            flags & HEADER_FLAG_RELOC != 0 || !never_empty.contains(&owner),
             "an empty leaf of a tree that is never empty",
         );
     }

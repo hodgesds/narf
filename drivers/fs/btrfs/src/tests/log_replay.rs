@@ -680,3 +680,67 @@ kernel_test_in!(
     "drivers/fs/btrfs/logreplay",
     smoke_btrfs_log_replay_goes_past_a_quota_limit
 );
+
+/// A log is replayed however many extents it brings, as long as there is room
+/// for the blocks they take: the bound on what the commit of as many may need,
+/// which one transaction of a mounted filesystem has to keep free, is more than
+/// this filesystem has.
+fn many_extents_on_a_small_filesystem() -> Outcome {
+    const EXTENTS: u64 = 192;
+    // `btrfs_file_extent_item`: the length of the extent decoded, its address
+    // and length, and the length of the part the file has.
+    const RAM_BYTES: usize = 8;
+    const DISK_BYTENR: usize = 21;
+    const DISK_NUM_BYTES: usize = 29;
+    const NUM_BYTES: usize = 45;
+    let (device, vol) = two_states(|root| create(root, "file").map(|_| ()))?;
+    let sector = u64::from(vol.sectorsize());
+    let file = done(poll_once(vol.root().lookup_async("file")), "lookup failed")?;
+    done(
+        poll_once(file.fallocate(0, 0, EXTENTS * sector)),
+        "fallocate failed",
+    )?;
+    sync(&vol)?;
+    // The log has an extent of its own for every sector.
+    let mut items = Items::new();
+    for (key, body) in logged(&vol, file.ino())? {
+        if key.item_type != format::EXTENT_DATA_KEY {
+            items.push((key, body));
+            continue;
+        }
+        let field = |at| format::le64(&body, at).map_err(|_| "extent item short");
+        let (start, len) = (field(DISK_BYTENR)?, field(DISK_NUM_BYTES)?);
+        for index in 0..len / sector {
+            let at = index * sector;
+            let mut one = body.clone();
+            for (field, value) in [
+                (RAM_BYTES, sector),
+                (DISK_BYTENR, start + at),
+                (DISK_NUM_BYTES, sector),
+                (NUM_BYTES, sector),
+            ] {
+                one[field..field + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            let key = BtrfsKey::new(key.objectid, key.item_type, key.offset + at);
+            items.push((key, one));
+        }
+    }
+    log(&device, items)?;
+    let after = replayed(&device)?;
+    let extents = logged(&after, file.ino())?
+        .iter()
+        .filter(|(key, _)| key.item_type == format::EXTENT_DATA_KEY)
+        .count();
+    if extents as u64 != EXTENTS {
+        return Err("the file does not have the extents of the log");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_log_replay_many_extents_on_a_small_filesystem() -> TestResult {
+    result(many_extents_on_a_small_filesystem())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/logreplay",
+    smoke_btrfs_log_replay_many_extents_on_a_small_filesystem
+);
