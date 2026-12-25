@@ -85,6 +85,7 @@ pub mod sync_wait;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 pub mod atime;
+pub mod block_node;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;
@@ -2590,6 +2591,13 @@ pub trait FileOps: Send + Sync {
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The limits of the block device that this file is a node of. `None`, the
+    /// default, for any other file, on which direct I/O has no alignment to
+    /// keep.
+    fn block_limits(&self) -> Option<block_node::BlockLimits> {
         None
     }
 

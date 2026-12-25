@@ -52,7 +52,7 @@ mod tests;
 /// ext, btrfs (`fsid`), LUKS1, and LUKS2 UUIDs use their canonical forms.
 pub fn discover_volume_uuid(dev: &dyn BlockDeviceSync) -> Option<String> {
     let lba_bytes = dev.lba_size() as usize;
-    if lba_bytes < 512 {
+    if !crate::is_valid_block_size(dev.lba_size()) {
         return None;
     }
 
@@ -155,7 +155,8 @@ pub const GPT_MIN_ENTRY_SIZE: u32 = 128;
 pub const GPT_MAX_ENTRY_ARRAY_BYTES: usize = 1 << 20;
 /// Bytes per partition-entry-array read. One 4 KiB page per request is
 /// within every NARF block driver's transfer limit; a device that rejects
-/// even that is retried one LBA at a time.
+/// even that is retried one LBA at a time, and one whose block is larger is
+/// read by the block.
 pub const GPT_ENTRY_READ_CHUNK_BYTES: usize = 4096;
 
 // ── MBR ────────────────────────────────────────────────────────────
@@ -699,11 +700,11 @@ struct PartitionTable {
 }
 
 fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
-    let lba_bytes = disk.lba_size() as usize;
-    // `blk_validate_block_size`: a buffer of one block follows.
-    if !lba_bytes.is_power_of_two() || !(512..=4096).contains(&lba_bytes) {
+    // A buffer of one block follows.
+    if !crate::is_valid_block_size(disk.lba_size()) {
         return Err(ScanError::Mbr(BlockIoError::DriverError));
     }
+    let lba_bytes = disk.lba_size() as usize;
     let mut sector0 = alloc::vec![0u8; lba_bytes];
     disk.read(0, 1, &mut sector0).map_err(ScanError::Mbr)?;
     let mbr = parse_mbr(&sector0).map_err(ScanError::MbrSignature)?;

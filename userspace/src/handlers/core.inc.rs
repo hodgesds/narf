@@ -5010,6 +5010,7 @@ pub mod linux_compat {
     pub const STATX_BASIC_STATS: u32 = 0x07ff;
     pub const STATX_BTIME: u32 = 0x0800;
     pub const STATX_MNT_ID: u32 = 0x1000;
+    pub const STATX_DIOALIGN: u32 = 0x2000;
 
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
@@ -5071,6 +5072,17 @@ pub fn __test_linux_stat_mtim(
     (out.st_mtim.tv_sec, out.st_mtim.tv_nsec)
 }
 
+/// `st_blksize`: the page size, but `io_min` for a block device
+/// (`bdev_statx`).
+#[inline(never)]
+fn stat_block_size<T: From<u16> + TryFrom<u32>>(kind: narf_filesystem::FileType, rdev: u64) -> T {
+    (kind == narf_filesystem::FileType::Block)
+        .then(|| narf_filesystem::block_node::limits_of(rdev))
+        .flatten()
+        .and_then(|limits| T::try_from(limits.io_min).ok())
+        .unwrap_or_else(|| T::from(4096u16))
+}
+
 fn linux_stat_from_fs(
     s: narf_filesystem::Stat,
     uid: u32,
@@ -5114,7 +5126,7 @@ fn linux_stat_from_fs(
         st_gid: gid_to_user(current_task_id(), gid),
         st_rdev: rdev,
         st_size: s.size as i64,
-        st_blksize: 4096,
+        st_blksize: stat_block_size(s.mode.file_type, rdev),
         st_blocks: s.blocks as i64,
         st_atim: timespec(atime),
         st_mtim: timespec(mtime),
@@ -10071,6 +10083,39 @@ pub(crate) fn swapfile_check(file: &dyn narf_filesystem::FileOps) -> Result<(), 
     Ok(())
 }
 
+/// `blkdev_dio_invalid`: an `O_DIRECT` transfer at `pos` of a block device
+/// starts at a logical block, moves whole blocks in every segment and has its
+/// memory aligned for the device, or it is -EINVAL. Only what lies on the
+/// device counts; a transfer past its end goes on to the answer for that.
+fn direct_io_check(
+    endpoint: &CopyFdEndpoint,
+    pos: u64,
+    segments: &[ImportedRwIovec],
+) -> Result<(), i64> {
+    if endpoint.status_flags & crate::fd::O_DIRECT == 0 {
+        return Ok(());
+    }
+    let Some(limits) = endpoint.ops.block_limits() else {
+        return Ok(());
+    };
+    let mut left = endpoint.ops.stat().size.saturating_sub(pos);
+    let aligned = |value: u64, to: u32| value % u64::from(to.max(1)) == 0;
+    if left != 0 && !aligned(pos, limits.logical) {
+        return Err(EINVAL);
+    }
+    for segment in segments {
+        let len = (segment.len as u64).min(left);
+        if len == 0 {
+            continue;
+        }
+        if !aligned(len, limits.logical) || !aligned(segment.base, limits.dma_align) {
+            return Err(EINVAL);
+        }
+        left -= len;
+    }
+    Ok(())
+}
+
 /// The inode flags `may_delete` looks at. `IS_SWAPFILE` refuses there just
 /// as `IS_IMMUTABLE` does.
 pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
@@ -14554,6 +14599,7 @@ fn transfer_iovecs_at(
         count
     };
     let start = off;
+    direct_io_check(endpoint, off, iovecs)?;
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
     'stage: for iovec in iovecs {

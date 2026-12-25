@@ -358,8 +358,9 @@ extern "C" fn mount(
     if rc != 0 {
         return fail(rc);
     }
+    // `sb_min_blocksize`: a disk's blocks may not be above a page.
     if !lba_size.is_power_of_two() || !(512..=4096).contains(&lba_size) {
-        return fail(EIO);
+        return fail(EINVAL);
     }
     let mut sector = [0u8; 4096];
     let mut done = 0usize;

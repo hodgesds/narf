@@ -286,7 +286,9 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
     // RLIMIT_FSIZE, as `generic_write_checks` applies it to the whole iov
     // run: the limit is a property of the file position, not of any one
     // iovec, so it shortens the total and the loop below stops early.
-    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+    let checked = swapfile_check(endpoint.ops.as_ref())
+        .and_then(|()| direct_io_check(&endpoint, offset, &iovecs));
+    if let Err(errno) = checked {
         ctx.set_return(errno_ret(errno));
         return;
     }

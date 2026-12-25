@@ -220,6 +220,8 @@ const BLOCKS: usize = 1024;
 #[derive(Default)]
 struct Drive {
     cdrom: bool,
+    /// Bytes per block of a disk; 0 for 512.
+    block: usize,
     /// The medium; empty for none.
     medium: Vec<u8>,
     /// A unit attention waits to be told.
@@ -290,7 +292,11 @@ impl Changer {
         if d.medium.is_empty() {
             return check(2, 0x3A, 0);
         }
-        let bs: usize = if d.cdrom { 2048 } else { 512 };
+        let bs: usize = match d.block {
+            _ if d.cdrom => 2048,
+            0 => 512,
+            n => n,
+        };
         match op {
             0x25 => {
                 let mut b = [0u8; 8];
@@ -392,9 +398,18 @@ fn medium(fill: u8, at: u8) -> Vec<u8> {
 }
 
 fn changer(cdrom: bool, medium: Vec<u8>) -> Option<(Arc<Changer>, Arc<ScsiDisk>)> {
+    changer_with_blocks(cdrom, 0, medium)
+}
+
+fn changer_with_blocks(
+    cdrom: bool,
+    block: usize,
+    medium: Vec<u8>,
+) -> Option<(Arc<Changer>, Arc<ScsiDisk>)> {
     let c = Arc::new(Changer {
         drive: IrqSafeSpinLock::new(Drive {
             cdrom,
+            block,
             medium,
             ..Default::default()
         }),
@@ -579,6 +594,38 @@ fn smoke_scsi_pass_through() -> TestResult {
     r
 }
 kernel_test_in!("drivers/storage/scsi", smoke_scsi_pass_through);
+
+/// The block sizes `sd_read_capacity` takes, and the ones it does not.
+fn smoke_scsi_large_blocks() -> TestResult {
+    if !dma_is_physical() {
+        return NEEDS_PHYSICAL;
+    }
+    for bs in [8192usize, 65536] {
+        let Some((c, d)) = changer_with_blocks(false, bs, alloc::vec![0xAA; 8 * bs]) else {
+            return TestResult::Fail("a disk with large blocks did not attach");
+        };
+        let b = ScsiBlock::new(Arc::clone(&d));
+        kt_assert_eq!((b.lba_size() as usize, b.capacity()), (bs, 8));
+        // Three blocks: more than one command where a block fills one.
+        let data: Vec<u8> = (0..3 * bs).map(|i| (i / 512 + i) as u8).collect();
+        let mut back = alloc::vec![0u8; 3 * bs];
+        kt_assert_eq!(b.write(2, 3, &data), Ok(()));
+        kt_assert_eq!(b.read(2, 3, &mut back), Ok(()));
+        kt_assert!(back == data);
+        {
+            let v = c.drive.lock();
+            kt_assert!(v.medium[2 * bs..5 * bs] == data[..]);
+            kt_assert!(v.medium[..2 * bs].iter().all(|&x| x == 0xAA));
+            kt_assert!(v.medium[5 * bs..].iter().all(|&x| x == 0xAA));
+        }
+        c.drive.lock().disk = None;
+    }
+    for bs in [256usize, 1536, 1 << 17] {
+        kt_assert!(changer_with_blocks(false, bs, alloc::vec![0; 8 * bs]).is_none());
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/scsi", smoke_scsi_large_blocks);
 
 fn smoke_scsi_swap_under_way() -> TestResult {
     if !dma_is_physical() {

@@ -75,9 +75,14 @@ pub(super) fn write_at(
     // why a single copy the size of the request is not an option.
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
     let append = appends(endpoint, 0);
     let _append_guard = lock_append(endpoint, append)?;
     let (mut offset, count) = begin_write_at(task, endpoint, offset, count, append)?;
+    direct_io_check(endpoint, offset, &[segment])?;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         // SAFETY: the complete source range passed validate_rw_user_range;
