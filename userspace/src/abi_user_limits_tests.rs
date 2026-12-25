@@ -251,6 +251,74 @@ fn smoke_abi_limits_inotify_per_user() -> TestResult {
 }
 kernel_test_in!("syscall_abi/limits", smoke_abi_limits_inotify_per_user);
 
+// ── epoll ───────────────────────────────────────────────────────────
+
+/// `fs.epoll.max_user_watches`: -ENOSPC over all epolls of the user who made
+/// them. What is removed or closed is free again.
+fn smoke_abi_limits_epoll_watches_per_user() -> TestResult {
+    use crate::ucounts::{Held, Ucounts};
+    use narf_filesystem::procfs::sys_fs::EPOLL_MAX_USER_WATCHES;
+    const UID: u32 = 61_104;
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    let result = with_setup(|| {
+        become_user(UID);
+        let open = |fd: Option<i64>| fd.filter(|&fd| fd >= 0).ok_or("no descriptor");
+        let epoll = || open(call(Syscall::EpollCreate.raw(), a0(0)));
+        let event = || open(call(Syscall::Eventfd.raw(), a1(0, 0)));
+        // EPOLLIN and no data, whatever the layout of the architecture.
+        let wanted = [1u32, 0, 0, 0];
+        let ctl = |epoll: i64, op: u64, fd: i64| {
+            call(
+                Syscall::EpollCtl.raw(),
+                a3(epoll as u64, op, fd as u64, wanted.as_ptr() as u64),
+            )
+        };
+        let epolls = [epoll()?, epoll()?];
+        let files = [event()?, event()?, event()?];
+        with_limit(&EPOLL_MAX_USER_WATCHES, 2, || {
+            if ctl(epolls[0], EPOLL_CTL_ADD, files[0]) != Some(0)
+                || ctl(epolls[1], EPOLL_CTL_ADD, files[1]) != Some(0)
+            {
+                return Err("epoll_ctl(ADD) failed");
+            }
+            if ctl(epolls[0], EPOLL_CTL_ADD, files[2]) != Some(ENOSPC) {
+                return Err("a third watch of two: want -ENOSPC");
+            }
+            if ctl(epolls[0], EPOLL_CTL_ADD, files[0]) != Some(EEXIST) {
+                return Err("a file that is watched already: want -EEXIST");
+            }
+            if ctl(epolls[0], EPOLL_CTL_DEL, files[0]) != Some(0)
+                || ctl(epolls[0], EPOLL_CTL_ADD, files[2]) != Some(0)
+            {
+                return Err("a removed watch still counted");
+            }
+            close(epolls[1]);
+            if ctl(epolls[0], EPOLL_CTL_ADD, files[0]) != Some(0) {
+                return Err("the watches of a closed epoll still counted");
+            }
+            close(files[2]);
+            if ctl(epolls[0], EPOLL_CTL_ADD, files[1]) != Some(0) {
+                return Err("the watch of a closed file still counted");
+            }
+            Ok(())
+        })?;
+        for fd in [epolls[0], files[0], files[1]] {
+            close(fd);
+        }
+        if Ucounts::of(0, UID, None).held(Held::EpollWatches) != 0 {
+            return Err("a watch counts after everything is closed");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/limits",
+    smoke_abi_limits_epoll_watches_per_user
+);
+
 /// The events that wait at the inotify instance `fd`, none of which has a name:
 /// their watch descriptors and masks.
 fn nameless_events(fd: i64) -> alloc::vec::Vec<(i64, u64)> {

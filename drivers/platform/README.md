@@ -62,6 +62,12 @@ event through `narf_console::register_panic_notifier`, and has Linux's
 `capability` and `events` attributes in sysfs. It is a credited derived work
 of Linux v6.8 `drivers/misc/pvpanic/`.
 
+`vmgenid` (`-device vmgenid`, ACPI `VM_Gen_Counter`, or a `microsoft,vmgenid`
+devicetree node) serves them too: when the
+hypervisor changes the ID, as it does for a machine restored from a snapshot, the
+random pool is seeded again, WireGuard drops the sessions it sends with, and
+user space gets a `change` uevent with `NEW_VMGENID=1`.
+
 Much of the crate is inherently x86-specific. The embedded
 controller reaches its registers through x86 I/O ports, the Intel
 management-engine and chipset features only appear on Intel PCHs, and

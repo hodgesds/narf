@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.1-rc5): net/unix/af_unix.c (unix_dgram_sendmsg,
 // unix_writable, unix_write_space, unix_dgram_peer_wake_me), net/core/sock.c
-// (sock_alloc_send_pskb, sock_wfree)
+// (sock_alloc_send_pskb, sock_wfree), mm/memcontrol.c (consume_stock,
+// refill_stock)
 // Linux kernel credits: see LICENSES.md.
 
 //! Room to send, for the sockets that put a message straight into the queue of
@@ -31,12 +32,14 @@
 //!   queue under the lock under which a sender finds it full and is added to
 //!   the [`SendWaiters`]. (AF_NETLINK looks once more after that instead.)
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::{POLL_OUT, POLL_WRNORM};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::perf_event::KernelCharge;
 
 pub(super) const WRITABLE: u32 = POLL_OUT | POLL_WRNORM;
 
@@ -121,8 +124,13 @@ impl SendRoom {
     }
 
     /// Charge a message of `truesize` that is about to be queued, if there is
-    /// room. A send must not fail after this.
-    pub(super) fn charge(self: &Arc<Self>, truesize: usize) -> Option<WmemCharge> {
+    /// room. A send must not fail after this. `memory` is what its cgroup has
+    /// been charged for it.
+    pub(super) fn charge(
+        self: &Arc<Self>,
+        truesize: usize,
+        memory: KernelCharge,
+    ) -> Option<WmemCharge> {
         let mut charged = false;
         self.update(false, |inner| {
             charged = inner.has_room();
@@ -133,7 +141,13 @@ impl SendRoom {
         charged.then(|| WmemCharge {
             room: self.clone(),
             truesize,
+            _memory: memory,
         })
+    }
+
+    /// `sk_wmem_alloc_get`.
+    pub(super) fn charged(&self) -> usize {
+        self.inner.lock().wmem
     }
 
     /// `unix_writable`: a quarter of `sk_sndbuf` is charged at most.
@@ -193,11 +207,91 @@ impl SendRoom {
 pub(crate) struct WmemCharge {
     room: Arc<SendRoom>,
     truesize: usize,
+    _memory: KernelCharge,
 }
 
 impl Drop for WmemCharge {
     fn drop(&mut self) {
         self.room.update(false, |inner| inner.wmem -= self.truesize);
+    }
+}
+
+/// The memory that the cgroups of the senders have been charged for what waits
+/// in one direction of a connected pair. It is charged in batches, so that few
+/// messages need a charge of their own, and is never less than what waits. The
+/// oldest batch is given back first, as messages are received.
+#[derive(Default)]
+pub(super) struct MemoryStock {
+    charges: VecDeque<(KernelCharge, usize)>,
+    /// Sum of `charges`.
+    bytes: usize,
+}
+
+/// What a [`MemoryStock`] has to be charged with: the bytes that it lacks, and
+/// how many to ask for.
+#[derive(Clone, Copy)]
+pub(super) struct MemoryNeed {
+    least: usize,
+    batch: usize,
+}
+
+impl MemoryNeed {
+    /// Charge the cgroup of the calling task. `None` if it may not have as
+    /// much. No lock may be held here, since this may give up page cache of the
+    /// cgroup.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn charge(self) -> Option<(KernelCharge, usize)> {
+        let charge = |bytes: usize| Some((KernelCharge::current(bytes as u64)?, bytes));
+        charge(self.batch).or_else(|| {
+            (self.least < self.batch)
+                .then(|| charge(self.least))
+                .flatten()
+        })
+    }
+}
+
+impl MemoryStock {
+    /// The first batch, which an empty queue keeps: a message of a page fits.
+    const KEPT: usize = 8192;
+    const BATCH: usize = 32 * 1024;
+
+    /// What is missing for `queued` bytes, for [`MemoryNeed::charge`] and then
+    /// [`Self::add`].
+    #[inline]
+    pub(super) fn need(&self, queued: usize) -> Option<MemoryNeed> {
+        let least = queued.saturating_sub(self.bytes);
+        (least != 0).then(|| MemoryNeed {
+            least,
+            batch: if self.bytes == 0 && least <= Self::KEPT {
+                Self::KEPT
+            } else {
+                least.next_multiple_of(Self::BATCH)
+            },
+        })
+    }
+
+    /// `false`, with nothing charged, if there is no memory to note it.
+    pub(super) fn add(&mut self, charge: (KernelCharge, usize)) -> bool {
+        if self.charges.try_reserve(1).is_err() {
+            return false;
+        }
+        self.bytes += charge.1;
+        self.charges.push_back(charge);
+        true
+    }
+
+    /// Give back what `queued` bytes do not need.
+    #[inline]
+    pub(super) fn trim(&mut self, queued: usize) {
+        while self.bytes > Self::KEPT {
+            let oldest = self.charges.front().map_or(0, |(_, bytes)| *bytes);
+            if oldest == 0 || self.bytes - oldest < queued {
+                break;
+            }
+            self.bytes -= oldest;
+            self.charges.pop_front();
+        }
     }
 }
 

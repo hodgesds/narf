@@ -269,6 +269,56 @@ fn smoke_wg_noise_bad_keys() -> TestResult {
 }
 kernel_test_in!("net/wireguard", smoke_wg_noise_bad_keys);
 
+/// Until the random pool is seeded no handshake message with a key of ours and no
+/// cookie reply is made; then they are.
+fn no_seed_no_key() -> Result<(), &'static str> {
+    let id_i = identity(&SI);
+    let id_r = identity(&SR);
+    let src = Endpoint::new(IpAddr::V4([192, 0, 2, 1]), 51820);
+    let messages = || {
+        let mut hs_i = Handshake::new(&id_i, &SR_PUB, Some(&PSK));
+        let init = hs_i.create_initiation(&id_i, INDEX_I, &TIMESTAMP).is_some();
+        let mut hs_r = Handshake::new(&id_r, &SI_PUB, Some(&PSK));
+        let consumed = begin_consume_initiation(&id_r, &INITIATION)
+            .is_some_and(|partial| hs_r.consume_initiation(partial, &INITIATION, NOW));
+        let resp = hs_r.create_response(INDEX_R).is_some();
+        let mut checker = CookieChecker::default();
+        checker.precompute_device_keys(Some(id_r.public()));
+        let reply = checker
+            .create_reply(&INITIATION, INDEX_I, &src, NOW)
+            .is_some();
+        (consumed, [init, resp, reply])
+    };
+    let without = crate::ip_output::with_random_hooks(
+        |buf| {
+            buf.fill(7);
+            false
+        },
+        || false,
+        messages,
+    );
+    if without != (true, [false; 3]) {
+        return Err("a message was made without a seed");
+    }
+    let with = crate::ip_output::with_random_hooks(
+        |buf| {
+            buf.fill(7);
+            true
+        },
+        || true,
+        messages,
+    );
+    if with != (true, [true; 3]) {
+        return Err("no message was made with a seed");
+    }
+    Ok(())
+}
+
+fn smoke_wg_keys_need_a_seeded_pool() -> TestResult {
+    no_seed_no_key().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/wireguard", smoke_wg_keys_need_a_seeded_pool);
+
 #[cfg(test)]
 mod host {
     #[test]

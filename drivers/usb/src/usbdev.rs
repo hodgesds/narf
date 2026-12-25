@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usb_quirks::flags as quirks;
-use crate::xhci::{PortSpeed, Xhci};
+use crate::xhci::{route_port, PortSpeed, Route, Xhci};
 
 /// Who holds an interface: a kernel class driver, or a usbfs open file
 /// (Linux `usb_driver_claim_interface` with usbfs's driver).
@@ -80,9 +80,8 @@ pub struct UsbDev {
     pub devnum: u8,
     /// xHCI root port the device's branch hangs off.
     pub root_port: u8,
-    /// xHCI route string (hub ports below the root port, one nibble
-    /// per tier).
-    pub route: u32,
+    /// The hub ports below the root port.
+    pub route: Route,
     /// Linux `devpath`: root-hub port, then hub ports (`2.3`).
     pub devpath: String,
     pub speed: PortSpeed,
@@ -140,12 +139,11 @@ impl UsbDev {
     /// the route string's deepest tier is the device's own port.
     pub fn hub_port(&self) -> Option<(u8, u8)> {
         let parent = self.parent_slot?;
-        let mut r = self.route & 0x000F_FFFF;
-        let mut port = 0u8;
-        while r & 0xf != 0 {
-            port = (r & 0xf) as u8;
-            r >>= 4;
-        }
+        let port = (0..5)
+            .map(|tier| route_port(self.route, tier))
+            .take_while(|port| *port != 0)
+            .last()
+            .unwrap_or(0);
         (port != 0).then_some((parent, port))
     }
 
@@ -419,16 +417,13 @@ pub fn rh_port(xhci: &Xhci, port: u8) -> u8 {
 
 /// `devpath` for a device on root-hub port `rh_port` with xHCI route
 /// string `route`: the root-hub port, then one `.port` per tier.
-pub fn devpath(rh_port: u8, route: u32) -> String {
+pub fn devpath(rh_port: u8, route: Route) -> String {
     let mut s = format!("{rh_port}");
-    let mut r = route & 0x000F_FFFF;
-    while r != 0 {
-        let nibble = r & 0xf;
-        if nibble == 0 {
-            break;
+    for tier in 0..5 {
+        match route_port(route, tier) {
+            0 => break,
+            port => s.push_str(&format!(".{port}")),
         }
-        s.push_str(&format!(".{nibble}"));
-        r >>= 4;
     }
     s
 }
@@ -630,7 +625,7 @@ pub async fn fetch_config(xhci: &Xhci, slot: u8, index: u8) -> Option<Vec<u8>> {
 #[derive(Copy, Clone, Debug)]
 pub struct Placement {
     pub root_port: u8,
-    pub route: u32,
+    pub route: Route,
     pub speed: PortSpeed,
     pub parent_slot: Option<u8>,
     /// (Rx, Tx) lanes of the device's link (`udev->rx_lanes` /
@@ -733,6 +728,8 @@ pub async fn register(
             alts: Vec::new(),
         }),
     });
+    // The decision is final before anyone can see the device.
+    crate::usb_authorization::confirm(&dev);
     DEVICES.lock().push(dev.clone());
     crate::usb_sysfs::publish_device(xhci, &dev);
     Some(dev)
@@ -858,7 +855,7 @@ pub struct UsbDevSpec {
     pub busnum: u8,
     pub devnum: u8,
     pub root_port: u8,
-    pub route: u32,
+    pub route: Route,
     pub devpath: String,
     pub speed: PortSpeed,
     pub descriptor: [u8; 18],

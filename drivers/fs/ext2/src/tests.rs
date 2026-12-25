@@ -2017,7 +2017,7 @@ fn build_ext4_extent_image_sized(file_data: &[u8], inode_size: u16) -> Vec<u8> {
     put_u32(
         &mut img,
         file_off + 28,
-        file_data.len().div_ceil(512) as u32,
+        (file_data.len().div_ceil(BS) * (BS / 512)) as u32,
     );
     if !file_data.is_empty() {
         write_extent_root(&mut img, file_off, file_blk as u32, 1, inode_size);
@@ -9170,6 +9170,349 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_set_times_reaches_the_disk);
+
+/// `chattr`: the flags of files and directories are on disk, with Linux's
+/// answers for those that an inode cannot have (`ext4_fileattr_set`), and what
+/// is made in a directory gets the ones it hands down (`EXT4_FL_INHERITED`).
+fn smoke_ext4_chattr_reaches_the_disk() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{
+        FileAttr, FileOps, FsError, FsInstance, FS_APPEND_FL, FS_DAX_FL, FS_DIRSYNC_FL,
+        FS_IMMUTABLE_FL, FS_NOATIME_FL, FS_NODUMP_FL, FS_SYNC_FL,
+    };
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const EXTENTS: u32 = crate::inode::I_FLAGS_EXTENTS;
+    const HANDED_DOWN: u32 = FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image(b"data"));
+    let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("ext4 fixture did not mount");
+    };
+    let set = |file: &dyn FileOps, flags: u32| {
+        poll_once(file.fileattr_set(FileAttr {
+            old_flags: file.inode_flags(),
+            ..FileAttr::from_flags(flags)
+        }))
+    };
+    let root = volume.root();
+    let Some(Ok(file)) = poll_once(root.lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    if file.inode_attrs().flags != Some(EXTENTS) {
+        return TestResult::Fail("a file does not show its extents flag");
+    }
+    let before = file.inode_attrs().ctime_ns;
+    // What a file cannot have, or nobody can set, is refused.
+    for (flags, want, why) in [
+        (
+            EXTENTS | FS_DIRSYNC_FL,
+            FsError::OperationNotSupported,
+            "a file took a directory's flag",
+        ),
+        (
+            EXTENTS | 0x0004_0000, // EXT4_HUGE_FILE_FL
+            FsError::OperationNotSupported,
+            "an invisible flag was accepted",
+        ),
+        (
+            EXTENTS | 0x4000_0000, // EXT4_CASEFOLD_FL
+            FsError::OperationNotSupported,
+            "casefold was accepted",
+        ),
+    ] {
+        if set(&*file, flags) != Some(Err(want)) || file.inode_flags() != EXTENTS {
+            return TestResult::Fail(why);
+        }
+    }
+    // `dax_compatible`: a file whose data is journaled has no DAX. Who may
+    // change that is CAP_SYS_RESOURCE.
+    let set_as = |capable: fn(u32) -> bool, flags: u32| {
+        let before = narf_filesystem::__test_swap_caller_capable_hook(Some(capable));
+        let done = set(&*file, flags);
+        narf_filesystem::__test_swap_caller_capable_hook(before);
+        done
+    };
+    if set(&*file, EXTENTS | FS_DAX_FL) != Some(Ok(()))
+        || file.inode_flags() != EXTENTS | FS_DAX_FL
+        || set_as(|_| true, EXTENTS | 0x4000) != Some(Err(FsError::OperationNotSupported))
+        || set_as(|_| false, EXTENTS | 0x4000) != Some(Err(FsError::OperationNotPermitted))
+        || set(&*file, EXTENTS) != Some(Ok(()))
+    {
+        return TestResult::Fail("DAX and data journaling do not exclude each other");
+    }
+    // A volume without the `project` feature has project 0 alone.
+    let project = FileAttr {
+        projid: 7,
+        old_flags: EXTENTS,
+        fsx: true,
+        ..FileAttr::from_flags(EXTENTS)
+    };
+    if poll_once(file.fileattr_set(project)) != Some(Err(FsError::OperationNotSupported)) {
+        return TestResult::Fail("a file got a project");
+    }
+    let immutable = EXTENTS | FS_IMMUTABLE_FL;
+    // The caller was checked against flags that the file no longer has.
+    let stale = FileAttr {
+        old_flags: immutable,
+        ..FileAttr::from_flags(EXTENTS | FS_NODUMP_FL)
+    };
+    if poll_once(file.fileattr_set(stale)) != Some(Err(FsError::TryAgain))
+        || file.inode_flags() != EXTENTS
+    {
+        return TestResult::Fail("chattr went by flags from before");
+    }
+    if set(&*file, immutable) != Some(Ok(())) || file.inode_flags() != immutable {
+        return TestResult::Fail("chattr +i failed");
+    }
+    if file.inode_attrs().ctime_ns <= before {
+        return TestResult::Fail("chattr did not move ctime");
+    }
+    // Through a descriptor from before.
+    if poll_once(file.write(0, b"x")) != Some(Err(FsError::OperationNotPermitted)) {
+        return TestResult::Fail("an immutable file was written");
+    }
+    // As after a check that `chattr +i` was too late for.
+    let refused = Some(Err(FsError::OperationNotPermitted));
+    if poll_once(file.truncate(0)) != refused
+        || poll_once(file.set_perms(0o600)) != refused
+        || poll_once(file.set_owners(1, 1)) != refused
+        || poll_once(file.set_times_async(None, Some(0))) != refused
+        || poll_once(file.set_xattr("user.a", b"b", 0)) != refused
+        || poll_once(root.unlink("data")) != refused
+        || poll_once(root.rename("data", "other")) != refused
+        || poll_once(root.link("data", "other")) != refused
+    {
+        return TestResult::Fail("an immutable file was changed");
+    }
+    // `ext4_ioctl_check_immutable`.
+    if set(&*file, immutable | FS_NODUMP_FL) != Some(Err(FsError::OperationNotPermitted))
+        || set(&*file, immutable) != Some(Ok(()))
+    {
+        return TestResult::Fail("the other flags of an immutable file are not frozen");
+    }
+
+    let Some(Ok(dir)) = poll_once(root.mkdir("dir")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let extents = dir.dir_inode_flags() & EXTENTS;
+    let flags = extents | HANDED_DOWN | FS_DIRSYNC_FL | FS_APPEND_FL;
+    let attr = FileAttr {
+        old_flags: dir.dir_inode_flags(),
+        ..FileAttr::from_flags(flags)
+    };
+    if poll_once(dir.dir_fileattr_set(attr)) != Some(Ok(()))
+        || dir.dir_inode_flags() != flags
+        || dir.inode_attrs().flags != Some(flags)
+    {
+        return TestResult::Fail("a directory did not take its flags");
+    }
+    if !matches!(poll_once(dir.create("f")), Some(Ok(_)))
+        || !matches!(poll_once(dir.mkdir("d")), Some(Ok(_)))
+        || !matches!(poll_once(dir.symlink("l", "data")), Some(Ok(_)))
+        || !matches!(poll_once(dir.create_socket("s", 0o600)), Some(Ok(_)))
+        || !matches!(poll_once(volume.sync_filesystem()), Some(Ok(())))
+    {
+        return TestResult::Fail("could not fill the directory");
+    }
+    if poll_once(dir.unlink("f")) != refused
+        || poll_once(dir.rmdir("d")) != refused
+        || poll_once(dir.rename("f", "g")) != refused
+    {
+        return TestResult::Fail("an append-only directory lost a name");
+    }
+    drop((file, dir, root, volume));
+
+    let Some(Ok(again)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount failed");
+    };
+    let root = again.root();
+    let (Some(Ok(file)), Some(Ok(dir))) = (
+        poll_once(root.lookup_async("data")),
+        poll_once(root.lookup_dir_async("dir")),
+    ) else {
+        return TestResult::Fail("lookup after the remount failed");
+    };
+    if file.inode_flags() != immutable || dir.dir_inode_flags() != flags {
+        return TestResult::Fail("the flags did not survive a remount");
+    }
+    for (name, want) in [
+        ("f", HANDED_DOWN),
+        ("d", HANDED_DOWN | FS_DIRSYNC_FL),
+        ("l", FS_NODUMP_FL | FS_NOATIME_FL),
+        ("s", FS_NODUMP_FL | FS_NOATIME_FL),
+    ] {
+        let Some(Ok(node)) = poll_once(dir.lookup_async(name)) else {
+            return TestResult::Fail("lookup of a new inode failed");
+        };
+        if node.inode_flags() & !EXTENTS != want {
+            return TestResult::Fail("a new inode has not the flags its directory hands down");
+        }
+    }
+    if set(&*file, EXTENTS) != Some(Ok(())) || poll_once(file.write(0, b"x")) != Some(Ok(1)) {
+        return TestResult::Fail("chattr -i did not make the file writable");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_chattr_reaches_the_disk);
+
+/// `chattr -e` gives a small file a block map, and `chattr +e` gives any file an
+/// extent tree, with its data where it was (`ext4_ind_migrate`,
+/// `ext4_ext_migrate`).
+fn smoke_ext4_chattr_moves_a_map() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileAttr, FileOps, FsError, FsInstance, FS_NODUMP_FL};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const EXTENTS: u32 = crate::inode::I_FLAGS_EXTENTS;
+    const BLOCK: u64 = 1024;
+    // In the inode, and below a single and a double indirect block, with a hole
+    // between any two but the first ones.
+    const WRITTEN: [u64; 9] = [0, 1, 3, 5, 7, 11, 40, 90, 300];
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image(b"data"));
+    let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) else {
+        return TestResult::Fail("ext4 fixture did not mount");
+    };
+    let set = |file: &dyn FileOps, flags: u32| {
+        poll_once(file.fileattr_set(FileAttr {
+            old_flags: file.inode_flags(),
+            ..FileAttr::from_flags(flags)
+        }))
+    };
+    let free = || match poll_once(volume.statfs()) {
+        Some(Ok(stat)) => stat.blocks_free,
+        _ => 0,
+    };
+    let holds = |file: &dyn FileOps| {
+        (0..=300u64).all(|at| {
+            let want = if WRITTEN.contains(&at) {
+                at as u8 + 1
+            } else {
+                0
+            };
+            let mut got = [0xffu8; BLOCK as usize];
+            poll_once(file.read(at * BLOCK, &mut got)) == Some(Ok(got.len()))
+                && got.iter().all(|&byte| byte == want)
+        })
+    };
+    let root = volume.root();
+    let (Some(Ok(small)), Some(Ok(big))) = (
+        poll_once(root.lookup_async("data")),
+        poll_once(root.create("big")),
+    ) else {
+        return TestResult::Fail("could not get the files");
+    };
+    // One extent, and none.
+    if set(&*small, 0) != Some(Ok(())) || set(&*big, 0) != Some(Ok(())) {
+        return TestResult::Fail("chattr -e failed");
+    }
+    if small.inode_flags() != 0 || big.inode_flags() != 0 {
+        return TestResult::Fail("chattr -e left the flag");
+    }
+    let mut got = [0u8; 4];
+    if poll_once(small.read(0, &mut got)) != Some(Ok(4)) || &got != b"data" {
+        return TestResult::Fail("chattr -e lost the data");
+    }
+    if set(&*small, EXTENTS) != Some(Ok(())) || small.inode_flags() != EXTENTS {
+        return TestResult::Fail("chattr +e of a small file failed");
+    }
+    for at in WRITTEN {
+        if poll_once(big.write(at * BLOCK, &[at as u8 + 1; BLOCK as usize]))
+            != Some(Ok(BLOCK as usize))
+        {
+            return TestResult::Fail("a write to the block map failed");
+        }
+    }
+    if poll_once(big.fsync(false)) != Some(Ok(())) || !holds(&*big) {
+        return TestResult::Fail("the block map does not hold the data");
+    }
+    // Three indirect blocks go, and one leaf comes.
+    let (before, blocks) = (free(), big.stat().blocks);
+    if set(&*big, EXTENTS | FS_NODUMP_FL) != Some(Ok(()))
+        || big.inode_flags() != EXTENTS | FS_NODUMP_FL
+        || free() != before + 2
+        || big.stat().blocks + 4 != blocks
+        || !holds(&*big)
+    {
+        return TestResult::Fail("chattr +e did not move the map");
+    }
+    // The other flags are set all the same.
+    if set(&*big, 0) != Some(Err(FsError::OperationNotSupported)) || big.inode_flags() != EXTENTS {
+        return TestResult::Fail("chattr -e took a map that the inode cannot hold");
+    }
+    if poll_once(big.write(2 * BLOCK, &[0; BLOCK as usize])) != Some(Ok(BLOCK as usize))
+        || !matches!(poll_once(volume.sync_filesystem()), Some(Ok(())))
+    {
+        return TestResult::Fail("a write to the extents failed");
+    }
+    drop((small, big, root));
+    let Some(Ok(again)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount failed");
+    };
+    match poll_once(again.root().lookup_async("big")) {
+        Some(Ok(big)) if big.inode_flags() == EXTENTS && holds(&*big) => TestResult::Pass,
+        _ => TestResult::Fail("the extents are not on the disk"),
+    }
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_chattr_moves_a_map);
+
+/// `chattr +i` writes the file's dirty pages first, and a store through a
+/// mapping from before is refused from then on (`ext4_page_mkwrite`).
+fn smoke_ext4_immutable_refuses_a_mapped_store() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{page_cache, FileAttr, FsInstance, FS_IMMUTABLE_FL};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image(b"data"));
+    let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("ext4 fixture did not mount");
+    };
+    let Some(Ok(file)) = poll_once(volume.root().lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let set = |flags: u32| {
+        let attr = FileAttr {
+            old_flags: file.inode_flags(),
+            ..FileAttr::from_flags(crate::inode::I_FLAGS_EXTENTS | flags)
+        };
+        poll_once(file.fileattr_set(attr)) == Some(Ok(()))
+    };
+    let Some(Ok(page)) = poll_once(file.mmap_fault_async(0)) else {
+        return TestResult::Fail("mmap fault failed");
+    };
+    let result = (|| {
+        if !page_cache::mapped_folio_write_fault(page) {
+            return Err("a store before chattr was not taken");
+        }
+        if !set(FS_IMMUTABLE_FL) {
+            return Err("chattr +i failed");
+        }
+        if page_cache::mapped_folio_write_enabled(page) != Some(false) {
+            return Err("chattr +i left a dirty page writable");
+        }
+        if page_cache::mapped_folio_write_fault(page) {
+            return Err("a store into an immutable file was taken");
+        }
+        if !set(0) || !page_cache::mapped_folio_write_fault(page) {
+            return Err("a store after chattr -i was not taken");
+        }
+        Ok(())
+    })();
+    page_cache::release_mapped_folio(page);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_immutable_refuses_a_mapped_store
+);
 
 /// An inode that an older kernel made in a large slot, without room for the
 /// `*_extra` words, gets it at its first change (`__ext4_mark_inode_dirty`),

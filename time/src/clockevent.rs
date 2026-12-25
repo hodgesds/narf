@@ -26,7 +26,7 @@
 //! local timer stops in deep C-states). Phase 6 of the bring-up plan
 //! lands per-CPU + broadcast on top of this trait.
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -122,9 +122,123 @@ pub fn register_local(dev: &'static dyn ClockEvent) {
     }
 }
 
+/// What a CPU remembers of its idle calls (`struct tick_sched`). Only the CPU
+/// itself writes its entry.
+#[repr(align(64))]
+struct TickSched {
+    last_tick: AtomicU64,
+    idle_calls: AtomicU64,
+    idle_sleeps: AtomicU64,
+    idle_entrytime: AtomicU64,
+    idle_waketime: AtomicU64,
+    last_jiffies: AtomicU64,
+    next_timer: AtomicU64,
+    idle_expires: AtomicU64,
+}
+
+static TICK_SCHED: [TickSched; narf_lib::percpu::MAX_CPUS] = [const {
+    TickSched {
+        last_tick: AtomicU64::new(0),
+        idle_calls: AtomicU64::new(0),
+        idle_sleeps: AtomicU64::new(0),
+        idle_entrytime: AtomicU64::new(0),
+        idle_waketime: AtomicU64::new(0),
+        last_jiffies: AtomicU64::new(0),
+        next_timer: AtomicU64::new(0),
+        idle_expires: AtomicU64::new(0),
+    }
+}; narf_lib::percpu::MAX_CPUS];
+
+/// The fields of a CPU's `struct tick_sched` that `/proc/timer_list` prints.
+/// Times are CLOCK_MONOTONIC in ns, [`crate::hrtimer::KTIME_MAX`] for never.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickSchedStats {
+    /// The tick can stop while the CPU is idle.
+    pub nohz: bool,
+    /// When the tick would have come next as it was last stopped.
+    pub last_tick: u64,
+    pub tick_stopped: bool,
+    pub idle_calls: u64,
+    /// Idle calls with the tick stopped.
+    pub idle_sleeps: u64,
+    pub idle_entrytime: u64,
+    /// When the CPU last left an idle call whose tick was stopped.
+    pub idle_waketime: u64,
+    /// The jiffies of the last idle call.
+    pub last_jiffies: u64,
+    /// The next timer as of the last idle call.
+    pub next_timer: u64,
+    /// The next timer as of the last idle call with the tick stopped.
+    pub idle_expires: u64,
+}
+
+/// The tick state of `cpu`.
+pub fn tick_sched_stats(cpu: usize) -> TickSchedStats {
+    let Some(ts) = TICK_SCHED.get(cpu) else {
+        return TickSchedStats::default();
+    };
+    let oneshot = LOCAL
+        .get(cpu)
+        .and_then(|slot| slot.get())
+        .is_some_and(|dev| dev.can_stop_idle_tick());
+    TickSchedStats {
+        nohz: oneshot && crate::nohz_idle_enabled(),
+        last_tick: ts.last_tick.load(Ordering::Relaxed),
+        tick_stopped: !crate::periodic_tick_wanted(cpu),
+        idle_calls: ts.idle_calls.load(Ordering::Relaxed),
+        idle_sleeps: ts.idle_sleeps.load(Ordering::Relaxed),
+        idle_entrytime: ts.idle_entrytime.load(Ordering::Relaxed),
+        idle_waketime: ts.idle_waketime.load(Ordering::Relaxed),
+        last_jiffies: ts.last_jiffies.load(Ordering::Relaxed),
+        next_timer: ts.next_timer.load(Ordering::Relaxed),
+        idle_expires: ts.idle_expires.load(Ordering::Relaxed),
+    }
+}
+
+/// A clockevent stops the tick of `cpu`, which would have come at `expires`,
+/// monotonic ns (`tick_nohz_stop_tick`: "ts->last_tick = ...").
+pub fn note_last_tick(cpu: usize, expires: u64) {
+    if let Some(ts) = TICK_SCHED.get(cpu) {
+        ts.last_tick.store(expires, Ordering::Relaxed);
+    }
+}
+
+/// `tick_nohz_idle_enter` and `tick_nohz_idle_stop_tick`'s bookkeeping, once
+/// the tick of this CPU, `cpu`, has stopped or goes on.
+fn note_idle_call(cpu: usize) {
+    let Some(ts) = TICK_SCHED.get(cpu) else {
+        return;
+    };
+    let count = |counter: &AtomicU64| {
+        counter.store(
+            counter.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+    };
+    let next = crate::hrtimer::next_event_ns_of(cpu)
+        .unwrap_or(crate::hrtimer::KTIME_MAX)
+        .min(crate::timer::next_timer_event_ns_local());
+    count(&ts.idle_calls);
+    ts.idle_entrytime
+        .store(crate::monotonic_ns(), Ordering::Relaxed);
+    ts.last_jiffies
+        .store(crate::timer::jiffies(), Ordering::Relaxed);
+    ts.next_timer.store(next, Ordering::Relaxed);
+    if !crate::periodic_tick_wanted(cpu) {
+        count(&ts.idle_sleeps);
+        ts.idle_expires.store(next, Ordering::Relaxed);
+    }
+}
+
 /// Prepare the current CPU's clockevent for idle. Unsupported backends retain
 /// their periodic tick. `budget_deadline` replaces the task execution deadline.
 pub fn set_idle_tick(stop_tick: bool, budget_deadline: Option<u64>) -> bool {
+    let supported = program_idle_tick(stop_tick, budget_deadline);
+    note_idle_call(narf_lib::percpu::current_cpu());
+    supported
+}
+
+fn program_idle_tick(stop_tick: bool, budget_deadline: Option<u64>) -> bool {
     let cpu = narf_lib::percpu::current_cpu();
     let dev = LOCAL.get(cpu).and_then(|slot| slot.get());
     // NOHZ idle only on a device that can stop its tick and program the
@@ -149,7 +263,11 @@ pub fn restart_local_tick() {
     let cpu = narf_lib::percpu::current_cpu();
     crate::timer_migration::tmigr_cpu_activate();
     if !crate::periodic_tick_wanted(cpu) {
-        set_idle_tick(false, None);
+        if let Some(ts) = TICK_SCHED.get(cpu) {
+            ts.idle_waketime
+                .store(crate::monotonic_ns(), Ordering::Relaxed);
+        }
+        program_idle_tick(false, None);
     }
 }
 

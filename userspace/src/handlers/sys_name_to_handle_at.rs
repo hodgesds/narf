@@ -155,9 +155,15 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok((-EOVERFLOW) as u64));
             return;
         }
+        let kernfs = walk_empty_path(task, a.arg0 as i64).is_ok_and(|p| has_kernfs_handle(&p));
+        let handle_type = if kernfs {
+            FILEID_KERNFS
+        } else {
+            NARF_HANDLE_TYPE
+        };
         let mut hdr = [0u8; 8];
         hdr[0..4].copy_from_slice(&8u32.to_ne_bytes());
-        hdr[4..8].copy_from_slice(&NARF_HANDLE_TYPE.to_ne_bytes());
+        hdr[4..8].copy_from_slice(&handle_type.to_ne_bytes());
         // SAFETY: copy_to_user validates the 8-byte header destination.
         let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
         // SAFETY: copy_to_user validates the 8-byte id destination.
@@ -225,6 +231,40 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
         return;
     }
     let cap = u32::from_ne_bytes(cap) as usize;
+    // `kernfs_encode_fh`: a handle on cgroupfs is the file's 64-bit id, however
+    // large the buffer is. Callers that ask with an empty one for the size and
+    // then read a cgroup's id depend on both.
+    if has_kernfs_handle(&path) {
+        const MAX_HANDLE_SZ: usize = 128;
+        const FILEID_INVALID: i32 = 0xff;
+        if cap > MAX_HANDLE_SZ {
+            ctx.set_return(SyscallReturn::ok((-EINVAL) as u64));
+            return;
+        }
+        // The header and the mount id are written even if the handle does not
+        // fit (`do_sys_name_to_handle`).
+        let fits = cap >= 8;
+        let handle_type = if fits { FILEID_KERNFS } else { FILEID_INVALID };
+        let mut handle = [0u8; 16];
+        handle[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        handle[4..8].copy_from_slice(&handle_type.to_ne_bytes());
+        handle[8..16].copy_from_slice(&path_ino.to_ne_bytes());
+        let len = if fits { 16 } else { 8 };
+        // SAFETY: copy_to_user validates the destination.
+        let mut written = unsafe { copy_to_user(a.arg2, &handle[..len]) }.is_ok();
+        if a.arg3 != 0 {
+            // SAFETY: copy_to_user validates the 4-byte destination.
+            written &= unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) }.is_ok();
+        }
+        ctx.set_return(if !written {
+            errno_ret(EFAULT)
+        } else if !fits {
+            errno_ret(EOVERFLOW)
+        } else {
+            SyscallReturn::ok(0)
+        });
+        return;
+    }
     // Inode-form handle: a caller advertising an exactly-8-byte f_handle
     // (e.g. systemd's cg_path_get_cgroupid, which reads a cgroup's id from a
     // single u64) expects the object's id, as Linux returns. Resolve the

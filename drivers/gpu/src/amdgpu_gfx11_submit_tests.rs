@@ -136,6 +136,9 @@ impl RingBackend for FixtureBackend {
         self.emitted.lock().push((ring, words.to_vec()));
         Ok(())
     }
+    fn force_completion(&self, ring: Ring, seq: u32) {
+        self.complete(ring, seq);
+    }
     fn completed(&self, ring: Ring) -> Option<u32> {
         if self.dark.load(Ordering::Acquire) {
             return None;
@@ -1148,6 +1151,981 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
 kernel_test_in!(
     "drivers/gpu/phoenix-client",
     phoenix_client_epochs_separate_recovery_and_require_real_fences
+);
+
+/// A client that hangs the GPU again and again gets it reset three times per
+/// boot at most. Then its queues are withdrawn without a reset.
+fn phoenix_automatic_recovery_is_budgeted_per_boot() -> TestResult {
+    use crate::amdgpu_navi22_tdr as tdr;
+    const CARD: u32 = 0x9d31_0834;
+    if crate::amdgpu::pci_device().is_some() {
+        return TestResult::Skip("a real GPU is bound; its recovery would run");
+    }
+    if !crate::amdgpu_platform::gpu_recovery_enabled() {
+        return TestResult::Skip("GPU recovery is disabled");
+    }
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let hang = |epoch| {
+        let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
+        engine.install_preamble(1).unwrap();
+        engine.publish().unwrap();
+        engine.jobs.lock().finish(FsError::Canceled);
+        run(engine.recover());
+        // No reset replaced the queues, so none is offered any more.
+        assert!(crate::amdgpu_cs::submitter(CARD).is_none());
+        assert_eq!(engine.jobs.lock().terminal, Some(FsError::NoDevice));
+    };
+    tdr::__reset_automatic_recoveries();
+    hang(20);
+    hang(21);
+    assert!(
+        tdr::claim_automatic_recovery(),
+        "each hang takes one recovery"
+    );
+    assert!(!tdr::claim_automatic_recovery());
+    hang(22);
+    tdr::__reset_automatic_recoveries();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_automatic_recovery_is_budgeted_per_boot
+);
+
+/// A mode 2 reset stops the jobs it cancels, so the address spaces that
+/// outlive it can be edited again and give their memory back. Without the
+/// reset such a job still holds both.
+fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
+    use crate::amdgpu_cs::Submitter;
+    const CARD: u32 = 0x9d31_0833;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let start = |epoch| {
+        let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
+        engine.install_preamble(1).unwrap();
+        engine.publish().unwrap();
+        engine
+    };
+    // What `AMDGPU_CS` does with a job on the GFX ring.
+    let submit = |engine: &Arc<Navi31Submitter>, vm: &VmState, health: &Arc<Health>| {
+        let submitter: Arc<dyn Submitter> = engine.clone();
+        let receipt = vm
+            .entity_receipt(health.timeline(0, false), health, &submitter)
+            .unwrap();
+        let ticket = run(engine.submit(vm, &gfx_submission(26, VA), health, &[])).unwrap();
+        receipt.record(ticket);
+        run(engine.clone().drain(0));
+        ticket
+    };
+    let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
+    let mut unmap = [0u8; 40];
+    unmap[0..4].copy_from_slice(&handle.to_le_bytes());
+    unmap[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_UNMAP.to_le_bytes());
+    unmap[16..24].copy_from_slice(&VA.to_le_bytes());
+    unmap[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+    let unmap = || {
+        crate::amdgpu_vm::dispatch(
+            0xc000_0000 | (0x64 << 8) | (0x40 + uapi::DRM_AMDGPU_GEM_VA),
+            unmap.as_ptr() as usize,
+            &vm,
+            &gem,
+            None,
+        )
+    };
+    let engine = start(12);
+    let (hung, survivor) = (Arc::new(Health::default()), Arc::new(Health::default()));
+    let lost = submit(&engine, &vm, &hung);
+    // A context that closed behind its last job.
+    let closed = Arc::new(Health::default());
+    let submitter: Arc<dyn Submitter> = engine.clone();
+    vm.entity_receipt(closed.timeline(0, false), &closed, &submitter)
+        .unwrap()
+        .record(lost);
+    drop((closed, submitter));
+    assert_eq!(vm.last_jobs(), [lost, lost]);
+    assert_eq!(unmap(), Err(FsError::Busy));
+    engine.jobs.lock().hang(0);
+    Navi31Submitter::withdraw_for_reset(CARD);
+    assert!(!engine.retired(lost));
+    let next = start(13);
+    assert!(next.retired(lost) && next.signalled(lost));
+    assert_eq!(next.error(lost), None);
+    // A ticket of a later lifetime is not one of the stopped jobs.
+    assert!(!next.retired(u64::from(ring_index(14, 0)) << 32 | 1));
+    assert_eq!(unmap(), Ok(0));
+    assert!(next.poll_clients());
+    assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
+    // The closed context is forgotten, though its own engine knows nothing.
+    submit(&next, &vm, &survivor);
+    assert_eq!(vm.last_jobs().len(), 2);
+    drop((vm, gem));
+    assert!(next.poll_clients());
+    assert_ne!(crate::amdgpu_cs::deferred(CARD), 0);
+    Navi31Submitter::withdraw_for_reset(CARD);
+    let last = start(14);
+    assert!(last.poll_clients());
+    assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_retires_the_jobs_of_the_queues_it_replaced
+);
+
+/// A mode 2 reset keeps VRAM (`amdgpu_ctx_query2`, `amdgpu_vm_generation`):
+/// a context without an unfinished job goes on with the new queues, and its
+/// submission and its address space's edits wait for them. Only the context
+/// that lost a job is refused.
+fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
+    use crate::amdgpu_cs::CsOpen;
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x9d31_0835;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let amd = |nr: u32| 0xc000_0000 | (0x64 << 8) | (0x40 + nr);
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let start = |epoch| {
+        let backend = Arc::new(FixtureBackend::new());
+        let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), epoch);
+        engine.install_preamble(1).unwrap();
+        engine.publish().unwrap();
+        (engine, backend)
+    };
+    let finish = |engine: &Arc<Navi31Submitter>, backend: &FixtureBackend, seq| {
+        run(engine.clone().drain(0));
+        backend.complete(Ring::Gfx, seq);
+        crate::amdgpu_fence_navi22::notify_all();
+        assert!(engine.poll_clients());
+    };
+    let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
+    let ctx = crate::amdgpu_ctx::CtxState::new();
+    let (idle, busy) = (ctx.alloc(0).unwrap(), ctx.alloc(0).unwrap());
+    let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let lists = crate::amdgpu_bo_list::BoListTable::new();
+    let open = CsOpen {
+        vm: &vm,
+        gem: &gem,
+        ctx: &ctx,
+        syncobjs: &syncobjs,
+        bo_lists: &lists,
+        files: None,
+    };
+    // One 16-byte GFX IB: drm_amdgpu_cs_chunk_ib, its chunk, the request.
+    let ib = [
+        0,
+        0,
+        VA as u32,
+        (VA >> 32) as u32,
+        16,
+        uapi::AMDGPU_HW_IP_GFX,
+        0,
+        0,
+    ];
+    let chunk = [
+        u64::from(uapi::AMDGPU_CHUNK_ID_IB) | 8 << 32,
+        ib.as_ptr() as u64,
+    ];
+    let chunks = [chunk.as_ptr() as u64];
+    let request = |id: u32| [u64::from(id), 1, chunks.as_ptr() as u64];
+    let cs = |request: &mut [u64; 3]| {
+        let request = request.as_mut_ptr() as usize;
+        crate::out_of_line::boxed!(crate::amdgpu_cs::dispatch_async(
+            CARD,
+            amd(uapi::DRM_AMDGPU_CS),
+            request,
+            &open,
+        ))
+    };
+    let mut unmap = [0u8; 40];
+    unmap[0..4].copy_from_slice(&handle.to_le_bytes());
+    unmap[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_UNMAP.to_le_bytes());
+    unmap[16..24].copy_from_slice(&VA.to_le_bytes());
+    unmap[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+
+    let (first, backend) = start(40);
+    assert_eq!(run(cs(&mut request(idle))), Ok(0));
+    finish(&first, &backend, 1);
+    assert_eq!(run(cs(&mut request(busy))), Ok(0));
+    run(first.clone().drain(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut edit = Box::pin(crate::out_of_line::boxed!(
+        crate::amdgpu_vm::dispatch_async(
+            amd(uapi::DRM_AMDGPU_GEM_VA),
+            unmap.as_ptr() as usize,
+            &vm,
+            &gem,
+            None,
+        )
+    ));
+    assert!(edit.as_mut().poll(&mut cx).is_pending());
+    // The watcher ends the ledger. Both calls wait for the next queues.
+    first.jobs.lock().hang(0);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(edit.as_mut().poll(&mut cx).is_pending());
+    let mut late = request(idle);
+    let mut submission = Box::pin(cs(&mut late));
+    assert!(submission.as_mut().poll(&mut cx).is_pending());
+    let gate = crate::amdgpu_gem::try_placement(CARD).unwrap();
+    Navi31Submitter::withdraw_for_reset(CARD);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(submission.as_mut().poll(&mut cx).is_pending());
+    crate::amdgpu_platform::count_phoenix_recovery(false);
+    let (second, backend) = start(41);
+    drop(gate);
+    assert_eq!(run(submission), Ok(0));
+    assert_eq!((late[0] >> 32) as u32, ring_index(41, 0));
+    finish(&second, &backend, 1);
+    assert_eq!(run(cs(&mut request(busy))), Err(FsError::TimedOut));
+    assert_eq!(run(edit), Some(Ok(0)));
+    // Both are told of the reset. Neither lost VRAM.
+    let query = |id, op| {
+        let mut words = [op, 0, id, 0];
+        crate::amdgpu_ctx::dispatch(
+            amd(uapi::DRM_AMDGPU_CTX),
+            words.as_mut_ptr() as usize,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        words
+    };
+    let reset = uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET;
+    let guilty = uapi::AMDGPU_CTX_QUERY2_FLAGS_GUILTY;
+    let fresh = ctx.alloc(0).unwrap();
+    for (id, flags) in [(idle, reset), (busy, reset | guilty), (fresh, 0)] {
+        assert_eq!(query(id, uapi::AMDGPU_CTX_OP_QUERY_STATE2)[0], flags);
+    }
+    for status in [uapi::AMDGPU_CTX_UNKNOWN_RESET, uapi::AMDGPU_CTX_NO_RESET] {
+        assert_eq!(query(idle, uapi::AMDGPU_CTX_OP_QUERY_STATE)[3], status);
+    }
+    // Without a reset to wait for, a card with no queues refuses at once.
+    Navi31Submitter::unregister(CARD);
+    assert_eq!(run(cs(&mut request(idle))), Err(FsError::Unsupported));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_keeps_contexts_without_unfinished_jobs
+);
+
+/// Interrupt vector `source` of GC's `ring_id`, charged to `pasid`.
+fn gc_event(source: u8, ring_id: u8, pasid: u16) -> crate::amdgpu_ih_phoenix::Event {
+    crate::amdgpu_ih_phoenix::Event {
+        ih_ring: 0,
+        vector: crate::amdgpu_ih_phoenix::Vector::decode([
+            0x0a | u32::from(source) << 8 | u32::from(ring_id) << 16 | 1 << 24,
+            0,
+            0,
+            u32::from(pasid),
+            0,
+            0,
+            0,
+            0,
+        ]),
+    }
+}
+
+/// Deliver `events` as the Phoenix interrupt service does, with VM faults
+/// answered by `status`.
+fn deliver(
+    engine: &Navi31Submitter,
+    events: &[crate::amdgpu_ih_phoenix::Event],
+    status: u32,
+) -> [bool; RING_IDS] {
+    let pumped = crate::amdgpu_phoenix_boot::route_events(events.iter(), |v| {
+        Ok((v.source == 0).then_some(crate::amdgpu_vmid::FaultInfo {
+            addr: 0x7000,
+            status,
+            vmhub: 0,
+        }))
+    })
+    .unwrap();
+    for ring in (0..RING_IDS).filter(|&ring| pumped.hung[ring]) {
+        engine.ring_fault(ring);
+    }
+    pumped.hung
+}
+
+/// `gmc_v11_0_process_interrupt` records and prints a page fault. The queues
+/// go on, and neither client's work is lost.
+fn phoenix_vm_fault_leaves_every_client_running() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0830;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let backend = Arc::new(FixtureBackend::new());
+    let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 9);
+    engine.install_preamble(1).unwrap();
+    engine.publish().unwrap();
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let (faulting, other) = (Arc::new(Health::default()), Arc::new(Health::default()));
+    let first = run(engine.submit(&vm, &gfx_submission(21, VA), &faulting, &[])).unwrap();
+    run(engine.clone().drain(0));
+    let pasid = crate::amdgpu_vmid::PasidHandle::alloc().unwrap();
+    let status = 0x0010_0111;
+    let hung = deliver(&engine, &[gc_event(0, 0, pasid.get())], status);
+    assert_eq!(hung, [false; RING_IDS]);
+    assert_eq!(crate::amdgpu_vmid::fault(pasid.get()).status, status);
+    let mut watched = [None; RING_IDS];
+    assert_eq!(engine.check_hang(&mut watched, 0), Verdict::Healthy);
+    let second = run(engine.submit(&vm, &gfx_submission(22, VA), &other, &[])).unwrap();
+    run(engine.clone().drain(0));
+    backend.complete(Ring::Gfx, 2);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(engine.poll_clients());
+    assert!(engine.retired(first) && engine.retired(second));
+    assert_eq!((engine.error(first), engine.error(second)), (None, None));
+    assert_eq!((faulting.error(), other.error()), (None, None));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_vm_fault_leaves_every_client_running
+);
+
+/// `drm_sched_fault`: an illegal opcode or register access hands the named
+/// ring's oldest job to the hang watcher without the job timeout. A ring with
+/// no job, and a queue no client uses, blame nobody.
+fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0831;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    // ME 1, pipe 0, queue 0 is the client compute ring.
+    const COMPUTE: u8 = 1 << 2;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), 10);
+    engine.install_preamble(1).unwrap();
+    engine.publish().unwrap();
+    let mut watched = [None; RING_IDS];
+    assert_eq!(
+        deliver(&engine, &[gc_event(183, 0, 0)], 0),
+        [true, false],
+        "an idle ring reports its fault"
+    );
+    assert_eq!(engine.check_hang(&mut watched, 0), Verdict::Healthy);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let (guilty, behind) = (Arc::new(Health::default()), Arc::new(Health::default()));
+    let ticket = run(engine.submit(&vm, &gfx_submission(23, VA), &guilty, &[])).unwrap();
+    let later = run(engine.submit(&vm, &gfx_submission(24, VA), &behind, &[])).unwrap();
+    run(engine.clone().drain(0));
+    // The fault before the job is spent; other rings' faults are not its.
+    let events = [gc_event(184, COMPUTE, 0), gc_event(183, 1 << 4, 0)];
+    assert_eq!(deliver(&engine, &events, 0), [false, true]);
+    assert_eq!(engine.check_hang(&mut watched, 0), Verdict::Healthy);
+    assert_eq!(deliver(&engine, &[gc_event(184, 0, 0)], 0), [true, false]);
+    let verdict = engine.check_hang(&mut watched, 1);
+    let Verdict::Hung {
+        ring: 0,
+        ticket: hung,
+        ..
+    } = verdict
+    else {
+        return TestResult::Fail("a CP fault waited for the job timeout");
+    };
+    assert_eq!(hung, ticket);
+    // The reset that follows keeps the blame and cancels the rest.
+    engine.jobs.lock().hang(0);
+    Navi31Submitter::withdraw_for_reset(CARD);
+    assert_eq!(engine.error(ticket), Some(FsError::TimedOut));
+    assert_eq!(engine.error(later), Some(FsError::Canceled));
+    assert_eq!(
+        (guilty.error(), behind.error()),
+        (Some(FsError::TimedOut), Some(FsError::Canceled))
+    );
+    assert_eq!(engine.check_hang(&mut watched, 2), Verdict::Gone);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_cp_fault_blames_the_faulting_rings_oldest_job
+);
+
+/// Faults on two rings reset two queues, one after the other: the second is
+/// not forgotten while the first is handled.
+fn phoenix_faults_on_two_rings_are_both_handled() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_083e;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, backend) = phoenix_engine(CARD, 58);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    run(engine.submit(&vm, &gfx_submission(26, VA), &health, &[])).unwrap();
+    let mut compute = gfx_submission(26, VA);
+    compute.ibs[0].ip_type = uapi::AMDGPU_HW_IP_COMPUTE;
+    let second = run(engine.submit(&vm, &compute, &health, &[])).unwrap();
+    run(engine.clone().drain(0));
+    run(engine.clone().drain(1));
+    let mut watched = [None; RING_IDS];
+    engine.ring_fault(0);
+    engine.ring_fault(1);
+    assert!(matches!(
+        engine.check_hang(&mut watched, 0),
+        Verdict::Hung { ring: 0, .. }
+    ));
+    backend.complete(Ring::Gfx, 1);
+    assert!(matches!(
+        engine.check_hang(&mut watched, 1),
+        Verdict::Hung { ring: 1, ticket, .. } if ticket == second
+    ));
+    assert_eq!(engine.check_hang(&mut watched, 2), Verdict::Healthy);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_faults_on_two_rings_are_both_handled
+);
+
+/// When the reset of a queue fails, its hung job is to blame. If that job
+/// finished meanwhile, the next one on the ring is not blamed in its place.
+fn phoenix_failed_queue_reset_blames_the_hung_job_only() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_083f;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    for finished in [false, true] {
+        let (engine, backend) = phoenix_engine(CARD, 59 + u64::from(finished));
+        let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+        let (hung, behind) = (Arc::new(Health::default()), Arc::new(Health::default()));
+        let ticket = run(engine.submit(&vm, &gfx_submission(27, VA), &hung, &[])).unwrap();
+        run(engine.submit(&vm, &gfx_submission(28, VA), &behind, &[])).unwrap();
+        run(engine.clone().drain(0));
+        if finished {
+            backend.complete(Ring::Gfx, 1);
+            assert!(engine.progress().is_some());
+        }
+        engine.give_up(0, ticket);
+        let blamed = (!finished).then_some(FsError::TimedOut);
+        assert_eq!(hung.error(), blamed);
+        assert_eq!(behind.error(), Some(FsError::Canceled));
+        Navi31Submitter::unregister(CARD);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_failed_queue_reset_blames_the_hung_job_only
+);
+
+/// A job still pending after Linux's job timeout of two seconds hangs its ring;
+/// a reset can also be asked for with no job to blame.
+fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0832;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let backend = Arc::new(FixtureBackend::new());
+    let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 11);
+    engine.install_preamble(1).unwrap();
+    engine.publish().unwrap();
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    run(engine.submit(&vm, &gfx_submission(25, VA), &health, &[])).unwrap();
+    run(engine.clone().drain(0));
+    let mut watched = [None; RING_IDS];
+    assert_eq!(engine.check_hang(&mut watched, 5), Verdict::Healthy);
+    assert_eq!(
+        engine.check_hang(&mut watched, 4 + 2_000_000_000),
+        Verdict::Healthy
+    );
+    assert!(matches!(
+        engine.check_hang(&mut watched, 5 + 2_000_000_000),
+        Verdict::Hung { ring: 0, .. }
+    ));
+    engine.request_reset();
+    assert_eq!(engine.check_hang(&mut watched, 6), Verdict::Reset);
+    // Asked for once, taken once.
+    backend.complete(Ring::Gfx, 1);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert_eq!(engine.check_hang(&mut watched, 7), Verdict::Healthy);
+    backend.go_dark();
+    crate::amdgpu_fence_navi22::notify_all();
+    assert_eq!(engine.check_hang(&mut watched, 8), Verdict::Gone);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests
+);
+
+/// A published Phoenix submitter and its backend.
+fn phoenix_engine(card: u32, epoch: u64) -> (Arc<Navi31Submitter>, Arc<FixtureBackend>) {
+    let gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
+    let backend = Arc::new(FixtureBackend::new());
+    let engine = Navi31Submitter::new_epoch(card, cfg, backend.clone(), epoch);
+    engine.install_preamble(1).unwrap();
+    engine.publish().unwrap();
+    (engine, backend)
+}
+
+/// What a queue reset emits for `frame` if its context is guilty: NOPs from
+/// the HDP flush up to the fence, which closes the frame with SWITCH_BUFFER.
+fn without_ibs(engine: &Navi31Submitter, frame: &[u32]) -> Vec<u32> {
+    let flush = engine.layout.hdp_flush.req;
+    let start = frame.iter().position(|&w| w == flush).unwrap() - 2;
+    let end = frame.len() - 10;
+    let mut frame = frame.to_vec();
+    frame[start..end].fill(crate::amdgpu_ring::NOP_DW);
+    frame
+}
+
+/// `amdgpu_ring_reset_helper_end`: after the reset of the hung job's queue the
+/// other context's job runs again, unchanged and behind the guilty one, whose
+/// frame does everything but its IBs. The job queued behind goes on, with a
+/// flush, and only the guilty context has an error.
+fn phoenix_queue_reset_reruns_the_jobs_of_other_contexts() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x9d31_0836;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, backend) = phoenix_engine(CARD, 50);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let (hung, other) = (Arc::new(Health::default()), Arc::new(Health::default()));
+    assert!(!engine.watched());
+    let submit =
+        |ctx_id, health| run(engine.submit(&vm, &gfx_submission(ctx_id, VA), health, &[])).unwrap();
+    let guilty = submit(30, &hung);
+    let innocent = submit(31, &other);
+    run(engine.clone().drain(0));
+    let queued = submit(31, &other);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut drain = Box::pin(engine.clone().drain(0));
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+    assert!(engine.watched());
+    let (_, vmid) = engine.jobs.lock().oldest(0).unwrap();
+    let flush = engine.layout.gc_base + gfxhub_regs(Gfx11Die::Phoenix).ptb_lo + 2 * u32::from(vmid);
+    let frames = |from: usize| -> Vec<Vec<u32>> {
+        let emitted = backend.emitted.lock();
+        emitted[from..].iter().map(|(_, w)| w.clone()).collect()
+    };
+    let first = frames(1);
+    assert_eq!(first.len(), 2);
+    assert!(first[0].contains(&flush) && !first[1].contains(&flush));
+
+    let resets = crate::amdgpu_ctx::recoveries();
+    engine.ring_fault(0);
+    assert!(run(engine.reset_ring(0, guilty, core::future::ready(true))));
+    assert_eq!(
+        frames(3),
+        [without_ibs(&engine, &first[0]), first[1].clone()]
+    );
+    assert_eq!(engine.error(guilty), Some(FsError::TimedOut));
+    assert_eq!(hung.error(), Some(FsError::TimedOut));
+    assert_eq!(engine.error(innocent), None);
+    assert_eq!(other.error(), None);
+    assert!(!engine.signalled(innocent) && !engine.retired(guilty));
+    // Clients are told of a reset that kept VRAM. The fault is dealt with.
+    assert_eq!(crate::amdgpu_ctx::recoveries(), resets + 1);
+    assert!(!other.lost_vram());
+    assert_eq!(
+        engine.check_hang(&mut [None; RING_IDS], 5),
+        Verdict::Healthy
+    );
+
+    backend.complete(Ring::Gfx, 2);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(engine.retired(guilty) && engine.retired(innocent));
+    assert_eq!(engine.error(guilty), Some(FsError::TimedOut));
+    assert_eq!(run(engine.wait(innocent, u64::MAX)), Ok(true));
+    run(drain);
+    assert!(backend.last_emitted(Ring::Gfx).contains(&flush));
+    backend.complete(Ring::Gfx, 3);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert_eq!(run(engine.wait(queued, u64::MAX)), Ok(true));
+    // A job that finished before its reset needs none.
+    assert!(run(engine.reset_ring(
+        0,
+        queued,
+        core::future::ready(false)
+    )));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_queue_reset_reruns_the_jobs_of_other_contexts
+);
+
+/// The guilty context's other jobs on the ring lose their IBs too. If the ring
+/// hangs again without them, the fences are written for it
+/// (`amdgpu_fence_driver_force_completion`) and new jobs run. A failed queue
+/// reset repeats nothing and leaves the jobs to the reset of the GPU.
+fn phoenix_queue_reset_cancels_its_context_and_gives_up_on_repeats() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0837;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, backend) = phoenix_engine(CARD, 51);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let submit = |ctx_id, health: &Arc<Health>| {
+        let ticket = run(engine.submit(&vm, &gfx_submission(ctx_id, VA), health, &[])).unwrap();
+        run(engine.clone().drain(0));
+        ticket
+    };
+    let hung = Arc::new(Health::default());
+    let (guilty, behind) = (submit(32, &hung), submit(32, &hung));
+    let first = backend.last_emitted(Ring::Gfx);
+    assert!(run(engine.reset_ring(0, guilty, core::future::ready(true))));
+    assert_eq!(
+        backend.last_emitted(Ring::Gfx),
+        without_ibs(&engine, &first)
+    );
+    let errors = [Some(FsError::TimedOut), Some(FsError::Canceled)];
+    assert_eq!([engine.error(guilty), engine.error(behind)], errors);
+    assert_eq!(backend.emitted_count(Ring::Gfx), 5);
+
+    assert!(run(engine.reset_ring(0, guilty, core::future::ready(true))));
+    assert_eq!(backend.emitted_count(Ring::Gfx), 5);
+    assert_eq!(backend.completed(Ring::Gfx), Some(2));
+    assert!(engine.retired(guilty) && engine.retired(behind));
+    assert_eq!([engine.error(guilty), engine.error(behind)], errors);
+
+    let next = submit(33, &Arc::new(Health::default()));
+    assert_eq!(backend.emitted_count(Ring::Gfx), 6);
+    assert!(!run(engine.reset_ring(0, next, core::future::ready(false))));
+    assert_eq!(backend.emitted_count(Ring::Gfx), 6);
+    assert_eq!(engine.error(next), None);
+    engine.jobs.lock().hang(0);
+    assert_eq!(engine.error(next), Some(FsError::TimedOut));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_queue_reset_cancels_its_context_and_gives_up_on_repeats
+);
+
+/// One open of a card, with a buffer mapped at `va` and one context.
+struct Client {
+    gem: crate::amdgpu_gem::GemState,
+    vm: VmState,
+    handle: u32,
+    ctx: crate::amdgpu_ctx::CtxState,
+    id: u32,
+    syncobjs: IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    lists: crate::amdgpu_bo_list::BoListTable,
+}
+impl Client {
+    fn new(card: u32, va: u64) -> Self {
+        let (gem, vm, handle) = client_space(card, va, 0x2000);
+        let ctx = crate::amdgpu_ctx::CtxState::new();
+        Self {
+            gem,
+            vm,
+            handle,
+            id: ctx.alloc(0).unwrap(),
+            ctx,
+            syncobjs: IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            lists: crate::amdgpu_bo_list::BoListTable::new(),
+        }
+    }
+    fn open(&self) -> crate::amdgpu_cs::CsOpen<'_> {
+        crate::amdgpu_cs::CsOpen {
+            vm: &self.vm,
+            gem: &self.gem,
+            ctx: &self.ctx,
+            syncobjs: &self.syncobjs,
+            bo_lists: &self.lists,
+            files: None,
+        }
+    }
+}
+/// An `AMDGPU_CS` of one 16-byte GFX IB: `drm_amdgpu_cs` and what it names.
+struct CsRequest {
+    words: Box<[u64; 3]>,
+    _chunks: Box<[u64; 1]>,
+    _chunk: Box<[u64; 2]>,
+    _ib: Box<[u32; 8]>,
+}
+impl CsRequest {
+    fn new(ctx_id: u32, va: u64) -> Self {
+        let gfx = uapi::AMDGPU_HW_IP_GFX;
+        let ib = Box::new([0, 0, va as u32, (va >> 32) as u32, 16, gfx, 0, 0]);
+        let id = u64::from(uapi::AMDGPU_CHUNK_ID_IB) | 8 << 32;
+        let chunk = Box::new([id, ib.as_ptr() as u64]);
+        let chunks = Box::new([chunk.as_ptr() as u64]);
+        Self {
+            words: Box::new([u64::from(ctx_id), 1, chunks.as_ptr() as u64]),
+            _chunks: chunks,
+            _chunk: chunk,
+            _ib: ib,
+        }
+    }
+    fn arg(&mut self) -> usize {
+        self.words.as_mut_ptr() as usize
+    }
+}
+const fn amd(nr: u32) -> u32 {
+    0xc000_0000 | (0x64 << 8) | (0x40 + nr)
+}
+
+/// The store of an ioctl's answer may have to wait for its page. Other clients
+/// and a GPU reset need the placement gate meanwhile, so neither `AMDGPU_CS`
+/// nor `GEM_CREATE` holds it there.
+fn phoenix_answers_are_stored_without_the_placement_gate() -> TestResult {
+    use crate::drm_ioctl_bridge::kernel_test_buffers::BeforeWrite;
+    const CARD: u32 = 0x9d31_0838;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    static FREE: AtomicU32 = AtomicU32::new(0);
+    fn probe() -> Result<(), FsError> {
+        if crate::amdgpu_gem::try_placement(CARD).is_some() {
+            FREE.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+    FREE.store(0, Ordering::Release);
+    let (_engine, _backend) = phoenix_engine(CARD, 52);
+    let client = Client::new(CARD, VA);
+    let mut request = CsRequest::new(client.id, VA);
+    let gem = crate::amdgpu_gem::GemState::for_card(CARD);
+    let create = amd(uapi::DRM_AMDGPU_GEM_CREATE);
+    let buffer = || [4096, 0, u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT), 0];
+    let _probe = BeforeWrite::new(probe);
+    let open = client.open();
+    let cs = crate::amdgpu_cs::dispatch_async(CARD, amd(uapi::DRM_AMDGPU_CS), request.arg(), &open);
+    assert_eq!(run(cs), Ok(0));
+    assert_eq!(FREE.load(Ordering::Acquire), 1);
+    let mut args = buffer();
+    let made = crate::amdgpu_gem::dispatch_async(create, args.as_mut_ptr() as usize, &gem);
+    assert_eq!(run(made), Some(Ok(0)));
+    assert_eq!(FREE.load(Ordering::Acquire), 2);
+    let mut args = buffer();
+    let made = crate::amdgpu_gem::dispatch(create, args.as_mut_ptr() as usize, &gem);
+    assert_eq!(made, Ok(0));
+    assert_eq!(FREE.load(Ordering::Acquire), 3);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_answers_are_stored_without_the_placement_gate
+);
+
+/// INFO answers from memory over a reset, as in Linux: the queues that are
+/// about to be replaced still name their rings and `accel_working` stays set.
+/// Without a next owner neither does.
+fn phoenix_info_keeps_answering_during_a_reset() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use crate::amdgpu_info::available_rings;
+    const CARD: u32 = 0x9d31_083c;
+    let ips = [
+        uapi::AMDGPU_HW_IP_GFX,
+        uapi::AMDGPU_HW_IP_COMPUTE,
+        uapi::AMDGPU_HW_IP_DMA,
+    ];
+    let rings = || ips.map(|ip| available_rings(Some(CARD), ip, 0));
+    let (engine, _backend) = phoenix_engine(CARD, 56);
+    assert!(ready(CARD));
+    assert_eq!(rings(), [1, 1, 0]);
+    engine.jobs.lock().finish(FsError::Canceled);
+    for _ in 0..2 {
+        assert!(ready(CARD));
+        assert_eq!(rings(), [1, 1, 0]);
+        let gfx = engine.ring_for(uapi::AMDGPU_HW_IP_GFX, 0, 0).unwrap();
+        assert_eq!(engine.max_ibs(gfx), MAX_IBS_GFX as u32);
+        Navi31Submitter::withdraw_for_reset(CARD);
+    }
+    assert!(crate::amdgpu_cs::resetting(CARD));
+    Navi31Submitter::unregister(CARD);
+    assert!(!ready(CARD) && !crate::amdgpu_cs::resetting(CARD));
+    assert_eq!(rings(), [0; 3]);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_info_keeps_answering_during_a_reset
+);
+
+/// GEM_WAIT_IDLE goes by the buffer's reservation whether or not queues run
+/// (`dma_resv_wait_timeout`): another driver's pending fence keeps it busy
+/// during and after a reset. A job that the reset ended does not.
+fn phoenix_wait_idle_sees_foreign_fences_during_a_reset() -> TestResult {
+    use narf_filesystem::dma_buf::DmaResvUsage;
+    struct Foreign(AtomicBool);
+    impl narf_filesystem::DrmFence for Foreign {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+    const CARD: u32 = 0x9d31_083d;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, _backend) = phoenix_engine(CARD, 57);
+    let client = Client::new(CARD, VA);
+    // drm_amdgpu_gem_wait_idle: the handle and an absolute timeout that is
+    // over. Out: whether the wait timed out.
+    let busy = || {
+        let mut args = [u64::from(client.handle), 0];
+        let arg = args.as_mut_ptr() as usize;
+        let open = client.open();
+        let idle = amd(uapi::DRM_AMDGPU_GEM_WAIT_IDLE);
+        run(crate::amdgpu_cs::dispatch_async(CARD, idle, arg, &open)).map(|_| args[0] as u32)
+    };
+    let object = client.gem.object(client.handle).unwrap();
+    assert_eq!(busy(), Ok(0));
+    let fence = Arc::new(Foreign(AtomicBool::new(false)));
+    object
+        .dma_buf()
+        .resv
+        .add_fence(fence.clone(), DmaResvUsage::Write);
+    assert_eq!(busy(), Ok(1));
+    engine.jobs.lock().finish(FsError::Canceled);
+    assert_eq!(busy(), Ok(1));
+    Navi31Submitter::withdraw_for_reset(CARD);
+    assert_eq!(busy(), Ok(1));
+    Navi31Submitter::unregister(CARD);
+    assert_eq!(busy(), Ok(1));
+    fence.0.store(true, Ordering::Release);
+    assert_eq!(busy(), Ok(0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_wait_idle_sees_foreign_fences_during_a_reset
+);
+
+/// A reset that lost VRAM after all (`vram_lost_counter`) ends every context
+/// from before it: QUERY_STATE2 adds VRAMLOST and no more jobs run.
+fn phoenix_reset_that_lost_vram_ends_all_contexts() -> TestResult {
+    const CARD: u32 = 0x9d31_083b;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (_engine, _backend) = phoenix_engine(CARD, 55);
+    let client = Client::new(CARD, VA);
+    crate::amdgpu_platform::count_phoenix_recovery(true);
+    let mut query = [uapi::AMDGPU_CTX_OP_QUERY_STATE2, 0, client.id, 0];
+    let arg = query.as_mut_ptr() as usize;
+    crate::amdgpu_ctx::dispatch(amd(uapi::DRM_AMDGPU_CTX), arg, &client.ctx, false).unwrap();
+    assert_eq!(
+        query[0],
+        uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET | uapi::AMDGPU_CTX_QUERY2_FLAGS_VRAMLOST
+    );
+    let submit = |id| {
+        let mut request = CsRequest::new(id, VA);
+        let (cs, arg) = (amd(uapi::DRM_AMDGPU_CS), request.arg());
+        run(crate::amdgpu_cs::dispatch_async(
+            CARD,
+            cs,
+            arg,
+            &client.open(),
+        ))
+    };
+    assert_eq!(submit(client.id), Err(FsError::Canceled));
+    assert_eq!(submit(client.ctx.alloc(0).unwrap()), Ok(0));
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_that_lost_vram_ends_all_contexts
+);
+
+/// `amdgpu_ctx_query2` tells a client that a reset still runs.
+fn context_query_reports_a_reset_in_progress() -> TestResult {
+    use crate::amdgpu_ctx::{CtxState, InReset};
+    let state = CtxState::default();
+    let id = state.alloc(0).unwrap();
+    let flags = || {
+        let mut query = [uapi::AMDGPU_CTX_OP_QUERY_STATE2, 0, id, 0];
+        let arg = query.as_mut_ptr() as usize;
+        crate::amdgpu_ctx::dispatch(amd(uapi::DRM_AMDGPU_CTX), arg, &state, false).map(|_| query[0])
+    };
+    assert_eq!(flags(), Ok(0));
+    let reset = InReset::begin();
+    assert_eq!(flags(), Ok(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET_IN_PROGRESS));
+    drop(reset);
+    assert_eq!(flags(), Ok(0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    context_query_reports_a_reset_in_progress
+);
+
+/// A submission is made again only if no job of it was queued. One whose
+/// answer cannot be stored fails with EFAULT, as in Linux, also if a reset
+/// begins just then.
+fn phoenix_reset_does_not_repeat_a_queued_submission() -> TestResult {
+    use crate::drm_ioctl_bridge::kernel_test_buffers::BeforeWrite;
+    use core::task::{Context, Poll, Waker};
+    const CARD: u32 = 0x9d31_083a;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    fn hang() -> Result<(), FsError> {
+        if let Some(engine) = current().filter(|engine| engine.card == CARD) {
+            engine.jobs.lock().finish(FsError::Canceled);
+        }
+        Err(FsError::BadAddress)
+    }
+    let (_engine, _backend) = phoenix_engine(CARD, 54);
+    let client = Client::new(CARD, VA);
+    let mut request = CsRequest::new(client.id, VA);
+    let open = client.open();
+    let hook = BeforeWrite::new(hang);
+    let mut cs = Box::pin(crate::amdgpu_cs::dispatch_async(
+        CARD,
+        amd(uapi::DRM_AMDGPU_CS),
+        request.arg(),
+        &open,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        cs.as_mut().poll(&mut cx),
+        Poll::Ready(Err(FsError::BadAddress))
+    );
+    drop(hook);
+    assert_eq!(client.vm.last_jobs().len(), 1);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_does_not_repeat_a_queued_submission
+);
+
+/// A submission that waits under the placement gate for another driver's
+/// fence lets go of the gate when a GPU reset needs it.
+fn phoenix_reset_ends_waits_under_the_placement_gate() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    struct Never;
+    impl narf_filesystem::DrmFence for Never {
+        fn is_signalled(&self) -> bool {
+            false
+        }
+        fn wait(&self, _: u64) -> bool {
+            false
+        }
+    }
+    const CARD: u32 = 0x9d31_0839;
+    let (engine, _backend) = phoenix_engine(CARD, 53);
+    let never = || alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>];
+    let now = narf_time::monotonic_ns();
+    let wait = |holds_gate| crate::amdgpu_cs::wait_kernel(CARD, never(), now, holds_gate);
+    let (mut held, mut free) = (Box::pin(wait(true)), Box::pin(wait(false)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    assert!(free.as_mut().poll(&mut cx).is_pending());
+    engine.jobs.lock().finish(FsError::Canceled);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert_eq!(
+        held.as_mut().poll(&mut cx),
+        Poll::Ready(Err(FsError::Canceled))
+    );
+    assert!(free.as_mut().poll(&mut cx).is_pending());
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_ends_waits_under_the_placement_gate
 );
 
 fn gfx11_submit_returns_at_once_while_throttle_blocked() -> TestResult {

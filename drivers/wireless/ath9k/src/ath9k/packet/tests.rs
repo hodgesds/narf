@@ -86,6 +86,8 @@ pub(in crate::ath9k) struct Model {
     pub(in crate::ath9k) ba_ssn: Cell<Option<u16>>,
     pub(in crate::ath9k) hold_pair: Cell<bool>,
     pub(in crate::ath9k) data_ack: Cell<bool>,
+    /// The access point is gone: it hears no frame and acknowledges none.
+    pub(in crate::ath9k) silent: Cell<bool>,
     pub(in crate::ath9k) retry_receive: Cell<bool>,
     bar_reply: RefCell<Option<Vec<u8>>>,
     pub(in crate::ath9k) cursor: Cell<u32>,
@@ -158,6 +160,7 @@ impl Model {
             ba_ssn: Cell::new(None),
             hold_pair: Cell::new(false),
             data_ack: Cell::new(true),
+            silent: Cell::new(false),
             retry_receive: Cell::new(true),
             bar_reply: RefCell::new(None),
             cursor: Cell::new(0),
@@ -685,7 +688,10 @@ impl Port for Arc<Model> {
                     if data && tail == 0 {
                         ack = self.data_ack.get();
                     }
-                    let received = if tail != 0 {
+                    let received = if self.silent.get() {
+                        ack = false;
+                        false
+                    } else if tail != 0 {
                         self.pair_received.get() & (1 << i) != 0
                     } else {
                         !data || observed[1] & 8 == 0 || self.retry_receive.get()

@@ -60,6 +60,7 @@ pub mod acpi_scan;
 pub mod buttons;
 pub mod ec;
 pub mod ec_events;
+pub mod ec_transaction;
 pub mod eval;
 pub mod gpe;
 pub mod irq_routing;

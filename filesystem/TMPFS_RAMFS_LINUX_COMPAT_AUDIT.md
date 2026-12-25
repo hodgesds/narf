@@ -104,8 +104,8 @@ Ramfs deliberately ignores unknown mount parameters, following
 leaves the slot empty), so it contributes no options to `/proc/mounts`.
 Tmpfs rejects options whose behavior NARF cannot honestly provide. NARF has
 no swap-backed shmem implementation, so every tmpfs behaves as `noswap`.
-`huge=never` and `mpol=default|local` describe current behavior; other THP
-and NUMA policies are rejected instead of silently lying.
+`huge=never` describes current behavior; other THP policies are rejected
+instead of silently lying. `mpol=` takes every NUMA policy that Linux does.
 
 ## Verification
 
