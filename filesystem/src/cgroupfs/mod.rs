@@ -2724,6 +2724,9 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
         return Ok(());
     }
     let parent = cg.parent.as_ref().ok_or(FsError::Unsupported)?;
+    // No task comes in, by a move or a `CLONE_INTO_CGROUP`, between the look
+    // for tasks and the switch.
+    let attach = Attach::lock();
     // A populated cgroup, or one distributing a domain controller, cannot
     // switch.
     if cg.populated()
@@ -2753,6 +2756,7 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
             .filter_map(|name| states.remove(name).map(|state| (name, state)))
             .collect()
     });
+    drop(attach);
     for (name, state) in removed {
         #[cfg(feature = "cgroup-memory")]
         if name == "memory" {
