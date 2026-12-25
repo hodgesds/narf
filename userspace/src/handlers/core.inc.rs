@@ -1721,6 +1721,8 @@ pub fn init_per_task_state() {
     crate::vlan_files::install();
     // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
     crate::txq_files::install();
+    // `net.vsock.*`.
+    crate::vsock_files::install();
     narf_filesystem::procfs::net::register_table(
         "net/unix",
         crate::socket::proc_sockets::render_unix,

@@ -45,6 +45,10 @@
 //! | `tcp_window_scaling`           | `net::tcp::options` (SYN + negotiate)  |
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
+//! | `net/core/{r,w}mem_default`    | a new userspace socket that is not TCP |
+//! | `net/core/{r,w}mem_max`        | `SO_RCVBUF`, `SO_SNDBUF`               |
+//! | `tcp_rmem[1]`, `tcp_wmem[1]`   | what a new TCP socket says is its `SO_RCVBUF`, `SO_SNDBUF` |
+//! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
@@ -94,10 +98,20 @@ use crate::FsError;
 // Consulted by `listen(2)` in `narf-net`; see the ICMP knobs below.
 pub use narf_lib::sysctl::ipv4::SOMAXCONN;
 static NETDEV_MAX_BACKLOG: AtomicU32 = AtomicU32::new(1000);
-static RMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
-static RMEM_MAX: AtomicU32 = AtomicU32::new(212992);
-static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
-static WMEM_MAX: AtomicU32 = AtomicU32::new(212992);
+/// `net.core.rmem_default` and `net.core.wmem_default` (`SK_RMEM_DEFAULT`,
+/// `SK_WMEM_DEFAULT`): `SO_RCVBUF` and `SO_SNDBUF` of a new socket, unless it
+/// is TCP ([`socket_buffer_defaults`]).
+pub static RMEM_DEFAULT: AtomicU32 = AtomicU32::new(212_992);
+pub static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212_992);
+/// `net.core.rmem_max` and `net.core.wmem_max`: what an unprivileged
+/// `SO_RCVBUF` and `SO_SNDBUF` may ask for. 4 MiB, as Linux since 6.18.
+pub static RMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
+pub static WMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
+/// `SOCK_MIN_RCVBUF` / `SOCK_MIN_SNDBUF` with the x86_64/arm64 skb size
+/// (`2048 + SKB_DATA_ALIGN(sizeof(struct sk_buff))`, and twice that): the
+/// least that a socket may have and that the four keys above take.
+pub const SOCK_MIN_RCVBUF: u32 = 2304;
+pub const SOCK_MIN_SNDBUF: u32 = 4608;
 /// `net.core.optmem_max`: the per-socket budget for option and ancillary
 /// memory (`sock_kmalloc`), 128 KiB by default as in Linux
 /// (`net/core/net_namespace.c`). Read through [`optmem_max`].
@@ -164,7 +178,10 @@ static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 // ephemeral port range
 pub static PORT_RANGE_LO: AtomicU32 = AtomicU32::new(32768);
 pub static PORT_RANGE_HI: AtomicU32 = AtomicU32::new(60999);
-static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(512);
+/// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
+/// AF_UNIX socket before a send has to. A socket keeps the value it was created
+/// with. systemd raises it to 512 before it opens any.
+pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(10);
 
 /// Active congestion-control algorithm name. Defaults to "cubic".
 /// Valid values: "cubic", "reno", "bbr" (subset of available).
@@ -300,17 +317,9 @@ fn write_uint_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Smallest socket buffers, the `extra1` of `net.core.{r,w}mem_*`: Linux's
-/// `SOCK_MIN_RCVBUF` and `SOCK_MIN_SNDBUF`.
-const SOCK_MIN_RCVBUF: u32 = 2304;
-const SOCK_MIN_SNDBUF: u32 = 4608;
-
-/// [`write_uint_atomic`] for a socket buffer size of at least `least`.
-fn write_sock_buffer(a: &'static AtomicU32, s: &str, least: u32) -> Result<(), FsError> {
-    if parse_u32(s)? < least {
-        return Err(FsError::InvalidData);
-    }
-    write_uint_atomic(a, s)
+/// `proc_dointvec_minmax` with `min` as `extra1` and no `extra2`.
+fn write_at_least(a: &'static AtomicU32, s: &str, min: u32) -> Result<(), FsError> {
+    write_u8_minmax(a, s, min, i32::MAX as u32)
 }
 
 /// A key Linux bounds to 0..=1 (`extra1 = SYSCTL_ZERO, extra2 = SYSCTL_ONE`).
@@ -339,6 +348,18 @@ pub fn rmem_default() -> usize {
 #[inline]
 pub fn wmem_default() -> usize {
     WMEM_DEFAULT.load(Ordering::Relaxed) as usize
+}
+
+/// `sk_sndbuf` and `sk_rcvbuf` of a new socket: `net.ipv4.tcp_wmem[1]` and
+/// `tcp_rmem[1]` for a TCP one (`tcp_init_sock`), `net.core.wmem_default` and
+/// `rmem_default` for any other (`sock_init_data`).
+pub fn socket_buffer_defaults(tcp: bool) -> (u32, u32) {
+    let (wmem, rmem) = if tcp {
+        (&TCP_WMEM_DEFAULT, &TCP_RMEM_DEFAULT)
+    } else {
+        (&WMEM_DEFAULT, &RMEM_DEFAULT)
+    };
+    (wmem.load(Ordering::Relaxed), rmem.load(Ordering::Relaxed))
 }
 
 /// True iff IP forwarding is globally enabled.
@@ -394,25 +415,25 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/core/rmem_default",
         read: || read_atomic(&RMEM_DEFAULT),
-        write: Some(|s| write_sock_buffer(&RMEM_DEFAULT, s, SOCK_MIN_RCVBUF)),
+        write: Some(|s| write_at_least(&RMEM_DEFAULT, s, SOCK_MIN_RCVBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/rmem_max",
         read: || read_atomic(&RMEM_MAX),
-        write: Some(|s| write_sock_buffer(&RMEM_MAX, s, SOCK_MIN_RCVBUF)),
+        write: Some(|s| write_at_least(&RMEM_MAX, s, SOCK_MIN_RCVBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/wmem_default",
         read: || read_atomic(&WMEM_DEFAULT),
-        write: Some(|s| write_sock_buffer(&WMEM_DEFAULT, s, SOCK_MIN_SNDBUF)),
+        write: Some(|s| write_at_least(&WMEM_DEFAULT, s, SOCK_MIN_SNDBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/wmem_max",
         read: || read_atomic(&WMEM_MAX),
-        write: Some(|s| write_sock_buffer(&WMEM_MAX, s, SOCK_MIN_SNDBUF)),
+        write: Some(|s| write_at_least(&WMEM_MAX, s, SOCK_MIN_SNDBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -755,7 +776,7 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/unix/max_dgram_qlen",
         read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),
-        write: Some(|s| write_atomic(&UNIX_MAX_DGRAM_QLEN, s)),
+        write: Some(|s| write_uint_atomic(&UNIX_MAX_DGRAM_QLEN, s)),
         perms: 0o644,
     });
 
@@ -1208,8 +1229,10 @@ fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
     let snap = lookup_registry(&["sys", "net", "unix", "max_dgram_qlen"]);
     match snap {
         Some(ProcNodeSnapshot::File(f)) => {
+            let saved = UNIX_MAX_DGRAM_QLEN.load(Ordering::Relaxed);
             let _ = f.write(b"1024\n");
             let v = f.read();
+            UNIX_MAX_DGRAM_QLEN.store(saved, Ordering::Relaxed);
             let s = core::str::from_utf8(&v).unwrap_or("").trim();
             if s == "1024" {
                 TestResult::Pass
@@ -1221,6 +1244,38 @@ fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_unix_max_dgram_qlen_rw);
+
+/// `net_core_table[]`: each socket buffer key takes what a socket may have at
+/// least, and no less.
+fn smoke_core_socket_buffer_keys_have_a_minimum() -> TestResult {
+    register_all();
+    for (name, value, min) in [
+        ("rmem_default", &RMEM_DEFAULT, SOCK_MIN_RCVBUF),
+        ("rmem_max", &RMEM_MAX, SOCK_MIN_RCVBUF),
+        ("wmem_default", &WMEM_DEFAULT, SOCK_MIN_SNDBUF),
+        ("wmem_max", &WMEM_MAX, SOCK_MIN_SNDBUF),
+    ] {
+        let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "core", name]) else {
+            return TestResult::Fail("a socket buffer key is missing");
+        };
+        let saved = value.load(Ordering::Relaxed);
+        let below = f.write(format!("{}\n", min - 1).as_bytes());
+        let kept = value.load(Ordering::Relaxed) == saved;
+        let least = f.write(format!("{min}\n").as_bytes());
+        let taken = value.swap(saved, Ordering::Relaxed) == min;
+        if !matches!(below, Err(FsError::InvalidData)) || !kept {
+            return TestResult::Fail("a value below the minimum was taken");
+        }
+        if least.is_err() || !taken {
+            return TestResult::Fail("the minimum was refused");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_core_socket_buffer_keys_have_a_minimum
+);
 
 // ── Per-interface net.ipv4.conf.<dev>.* ─────────────────────────────────
 //
