@@ -221,12 +221,7 @@ impl Identify<'_> {
     }
 
     fn logical_sector_size(&self) -> u32 {
-        let w106 = self.word(106);
-        if w106 & 0xc000 == 0x4000 && w106 & (1 << 12) != 0 {
-            (u32::from(self.word(117)) | (u32::from(self.word(118)) << 16)).saturating_mul(2)
-        } else {
-            512
-        }
+        crate::ata_id::identify_sector_bytes(self.0)
     }
 
     fn log2_per_physical_sector(&self) -> u8 {

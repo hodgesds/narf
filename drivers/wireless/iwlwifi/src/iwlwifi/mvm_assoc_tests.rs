@@ -8,9 +8,9 @@ use super::super::{auth::tests::authenticated_fixture, power::tests::retained_so
 use super::*;
 use alloc::vec;
 use core::{
-    cell::Cell,
     future::Future,
     pin::{pin, Pin},
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context as TaskContext, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -345,12 +345,12 @@ fn smoke_gen2_association_current_qualification_and_policy_each_wait() -> TestRe
                 let mut f = authenticated_fixture(false)?;
                 let owner = f.owner.as_mut().unwrap();
                 let source = retained_source(owner);
-                let permitted = Cell::new(true);
+                let permitted = AtomicBool::new(true);
                 {
                     let mut op = pin!(owner.associate_legacy_using(
                         b"net",
                         SecurityMode::Open,
-                        || if permitted.get() {
+                        || if permitted.load(Ordering::Relaxed) {
                             Ok(policy())
                         } else {
                             Err("test revoked policy")
@@ -360,7 +360,7 @@ fn smoke_gen2_association_current_qualification_and_policy_each_wait() -> TestRe
                     if revoke {
                         source.revoke();
                     } else {
-                        permitted.set(false);
+                        permitted.store(false, Ordering::Relaxed);
                     }
                     // A closing disable still runs without TX permission.
                     if stage == 3 {

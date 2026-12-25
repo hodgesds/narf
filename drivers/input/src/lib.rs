@@ -60,6 +60,7 @@ pub mod i8042_mouse;
 mod i8042_pm;
 pub mod iio_core;
 pub mod intel_ish;
+pub mod playstation;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse;
 #[cfg(target_arch = "x86_64")]

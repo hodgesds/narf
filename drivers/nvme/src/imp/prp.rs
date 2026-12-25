@@ -204,7 +204,7 @@ pub struct NamespaceFormat {
     /// Metadata bytes per block (LBAF.MS).
     pub metadata_bytes: u16,
     /// False when NARF must not issue block I/O to this namespace: an LBA
-    /// size outside 512..=4096, or per-block metadata (NARF never supplies a
+    /// size outside 512..=65536, or per-block metadata (NARF never supplies a
     /// metadata pointer). Linux treats both as a zero-capacity disk
     /// (`nvme_update_disk_info` / `nvme_init_integrity`).
     pub usable: bool,
@@ -235,7 +235,7 @@ pub fn decode_namespace_format(id_ns: &[u8]) -> NamespaceFormat {
     let lbaf = 128 + idx * 4;
     let ms = u16::from_le_bytes([id_ns[lbaf], id_ns[lbaf + 1]]);
     let lbads = id_ns[lbaf + 2] as u32;
-    if !(9..=NVME_CTRL_PAGE_SHIFT).contains(&lbads) {
+    if !(9..=16).contains(&lbads) {
         return NamespaceFormat { nsze, ..unusable };
     }
     NamespaceFormat {

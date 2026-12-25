@@ -96,7 +96,8 @@ fn run(level: PmTestLevel) -> (Result<(), SuspendError>, ParkExit, Vec<&'static 
     LOG.lock().clear();
     STEPS.store(0, SeqCst);
     pm_wakeup_clear();
-    let cap: Cap<Power, narf_capabilities::Invoke> = Cap::bootstrap();
+    let cap: Cap<Power, narf_capabilities::Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (result, exit) = __test_suspend_to_idle_bounded(&cap, 8);
     pm_wakeup_clear();
     pm_debug::__reset_for_test();
@@ -231,7 +232,8 @@ fn interrupted(
     AT_NOIRQ.store(u32::MAX, SeqCst);
     AT_EARLY.store(u32::MAX, SeqCst);
     pm_wakeup_clear();
-    let ran = sleep(&Cap::bootstrap());
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let ran = sleep(&cap);
     narf_interrupts::remove_handler(VECTOR, "s2idle-test", 0);
     narf_interrupts::dispatch::clear_hw_mask(VECTOR);
     pm_debug::__reset_for_test();

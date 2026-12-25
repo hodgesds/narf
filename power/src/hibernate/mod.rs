@@ -581,7 +581,8 @@ impl Secondary {
     fn stop_cpus() -> Result<Self, HibernateError> {
         use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
         let me = narf_lib::percpu::current_cpu() as u32;
-        let cap: Cap<CpuLifecycle, Invoke> = Cap::bootstrap();
+        let cap: Cap<CpuLifecycle, Invoke> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut cpus = alloc::vec::Vec::new();
         for cpu in 0..narf_lib::percpu::MAX_CPUS as u32 {
             if cpu == me || !narf_lib::smp::is_online(cpu) {

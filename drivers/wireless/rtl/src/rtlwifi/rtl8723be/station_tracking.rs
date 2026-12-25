@@ -41,7 +41,7 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                     Notice::Leisure(false) => self.leave_leisure().await,
                 }
             };
-            let mut future = core::pin::pin!(future);
+            let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
             let future = core::future::poll_fn(|cx| {
                 if qualified
                     && (environment.preparation_failed()

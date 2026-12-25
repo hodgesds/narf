@@ -284,7 +284,8 @@ impl Io for Fake {
 fn engine(io: Fake) -> Engine<Fake> {
     Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         state: State::Prepared,
         mode: Mode::OnInit,
         navi48: false,

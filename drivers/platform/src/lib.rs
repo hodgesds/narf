@@ -82,6 +82,8 @@ pub mod bcm2835_pwm;
 mod button_pm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
+#[cfg(target_arch = "x86_64")]
+mod creator;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
 /// on aarch64 platforms, where the embedded controller is reached
 /// through SoC-specific MMIO instead.

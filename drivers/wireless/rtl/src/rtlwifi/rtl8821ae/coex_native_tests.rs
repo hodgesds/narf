@@ -442,7 +442,7 @@ fn fixture_with_widths(
         logical: ae::powered_logical(0xf2, 2),
     };
     factory.logical[0xc3] = raw_c3;
-    let napc = Cap::bootstrap();
+    let napc = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let record = if wide {
         ae::napc_v2(
             &factory,
@@ -458,7 +458,8 @@ fn fixture_with_widths(
             .map_err(|_| "8821 NAPC fixture")?
             .with_fixture_source(napc),
     );
-    let image = Cap::bootstrap();
+    let image =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Inert selected-image header metadata only; no downloaded binary.
     let mut header = [0; 32];
     header[..2].copy_from_slice(&[1, 0x21]);
@@ -468,10 +469,12 @@ fn fixture_with_widths(
     let port = CoexPort {
         original: original.clone(),
         source: Arc::new(Sources {
-            pci: Cap::bootstrap(),
+            pci: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             image,
             napc,
-            joint: Cap::bootstrap(),
+            joint: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             identity: Identity::fixture_with_source(&header, image),
             base: base.clone(),
             program: OnceLock::new(),

@@ -7,7 +7,7 @@ use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use hevc_words as d;
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_hevc(
         &mut self,
         observer: &mut impl Observer,

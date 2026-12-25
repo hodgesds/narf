@@ -88,6 +88,7 @@ fn rtl_controls_reach_driver_and_reject_unsupported_features() -> TestResult {
         admin: None,
         init_net_admin: true,
         net_admin: true,
+        init_sys_admin: false,
         capable: true,
         portid: 0,
         ack_cookie: None,

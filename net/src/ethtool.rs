@@ -54,6 +54,30 @@ pub fn header_size(cmd: u32) -> Option<usize> {
     })
 }
 
+/// The counts of an `ethtool_ringparam`. `ethtool_set_ringparam`:
+/// `get_ringparam`'s maxima (via `ethtool_ringparam_get_cfg`) bound the
+/// request (-EINVAL).
+fn checked_rings(driver: &dyn nic::NicControl, b: &[u8]) -> nic::Result<nic::RingParam> {
+    let max = driver.ringparam()?;
+    let ring = nic::RingParam {
+        rx_pending: get(b, 20),
+        rx_mini_pending: get(b, 24),
+        rx_jumbo_pending: get(b, 28),
+        tx_pending: get(b, 32),
+    };
+    if ring.rx_pending > max.rx_max_pending
+        || ring.rx_mini_pending > max.rx_mini_max_pending
+        || ring.rx_jumbo_pending > max.rx_jumbo_max_pending
+        || ring.tx_pending > max.tx_max_pending
+    {
+        return Err(22);
+    }
+    Ok(ring)
+}
+
+/// `ethtool_coalesce.use_adaptive_rx_coalesce`: field 9 after the command.
+const ADAPTIVE_RX_AT: usize = 4 + 9 * 4;
+
 pub fn request_size(header: &[u8]) -> nic::Result<usize> {
     if header.len() < 4 {
         return Err(22);
@@ -565,6 +589,7 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                 put(b, 8, c.rx_max_frames);
                 put(b, 20, c.tx_usecs);
                 put(b, 24, c.tx_max_frames);
+                put(b, ADAPTIVE_RX_AT, u32::from(driver.adaptive_rx()));
                 return Ok(());
             }
             0x0f => {
@@ -580,12 +605,17 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                         return Err(95);
                     }
                 }
-                return driver.set_coalesce(nic::Coalesce {
+                driver.set_coalesce(nic::Coalesce {
                     rx_usecs: get(b, 4),
                     rx_max_frames: get(b, 8),
                     tx_usecs: get(b, 20),
                     tx_max_frames: get(b, 24),
-                });
+                })?;
+                let mask = driver.coalesce_supported().unwrap_or(0);
+                if mask & nic::ETHTOOL_COALESCE_USE_ADAPTIVE_RX != 0 {
+                    driver.set_adaptive_rx(get(b, ADAPTIVE_RX_AT) != 0)?;
+                }
+                return Ok(());
             }
             0x02 | 0x4d | 0x06 | 0x11 | 0x13 | 0x45 | 0x39 | 0x47 | 0x3d => {
                 return set_op(name, driver, cmd, b);
@@ -748,7 +778,7 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                     return Err(22);
                 }
                 let entries = n as usize;
-                b[16] = nic::ETH_RSS_HASH_TOP;
+                b[16] = driver.rss_hash_function();
                 b[17] = 0;
                 for i in 0..entries {
                     put(b, 24 + i * 4, u32::from(s.rss.indirection[i]));
@@ -876,22 +906,7 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
             driver.set_wol(wol)
         }
         0x11 => {
-            // `ethtool_set_ringparam`: `get_ringparam`'s maxima (via
-            // `ethtool_ringparam_get_cfg`) bound the request (-EINVAL).
-            let max = driver.ringparam()?;
-            let ring = nic::RingParam {
-                rx_pending: get(b, 20),
-                rx_mini_pending: get(b, 24),
-                rx_jumbo_pending: get(b, 28),
-                tx_pending: get(b, 32),
-            };
-            if ring.rx_pending > max.rx_max_pending
-                || ring.rx_mini_pending > max.rx_mini_max_pending
-                || ring.rx_jumbo_pending > max.rx_jumbo_max_pending
-                || ring.tx_pending > max.tx_max_pending
-            {
-                return Err(22);
-            }
+            let ring = checked_rings(driver, b)?;
             driver.set_ringparam(ring)
         }
         0x3d => {

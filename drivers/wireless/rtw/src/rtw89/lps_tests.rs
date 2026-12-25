@@ -98,8 +98,10 @@ impl Firmware {
     pub(in crate::rtw89) fn new() -> Self {
         Self {
             clock: 0,
-            device: Cap::bootstrap(),
-            program: Cap::bootstrap(),
+            device: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            program: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             packets: BTreeMap::new(),
             h2c: Vec::new(),
             line: None,

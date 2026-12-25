@@ -33,7 +33,7 @@ fn fixture() -> (AmdGpu, Vec<u32>, GenericFb, u64) {
 }
 fn phoenix_inherited_scanout_requires_exact_live_linear_surface() -> TestResult {
     let (mut gpu, mut words, fb, base) = fixture();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     assert_eq!(
         crate::amdgpu_platform::inherited_pipe(&gpu, cap, fb, base),
         Ok((2, 0x8000002000))
@@ -73,7 +73,7 @@ kernel_test_in!(
 );
 fn phoenix_native_flip_uses_dcn314_offsets_and_latch_proof() -> TestResult {
     let (gpu, mut words, _, _) = fixture();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: fixture exclusively owns bounded inert register memory.
     let mut flip = unsafe { Flip::new_phoenix(&gpu, cap, 2) }.unwrap();
     let base = 0x34c0;
@@ -100,7 +100,14 @@ fn phoenix_native_flip_uses_dcn314_offsets_and_latch_proof() -> TestResult {
     assert!(flip.program(0x8000200000).is_err());
     assert_eq!(words[h + 0x60a], before);
     // SAFETY: constructors validate the inert fixture and perform no I/O.
-    assert!(unsafe { Flip::new_phoenix(&gpu, Cap::bootstrap(), 4) }.is_err());
+    assert!(unsafe {
+        Flip::new_phoenix(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            4,
+        )
+    }
+    .is_err());
     TestResult::Pass
 }
 kernel_test_in!(
@@ -314,7 +321,8 @@ impl Scanout {
             .collect();
         let (gpu, mut words, _, _) = fixture();
         words[Self::CNTL] |= Self::NO_OUTSTANDING;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut scanout = Self {
             display: pipe(&gpu, cap, card),
             words,
@@ -703,8 +711,8 @@ fn phoenix_suspended_display_is_left_alone_until_the_resume() -> TestResult {
     words[Scanout::CNTL] |= Scanout::NO_OUTSTANDING;
     let frames = 0x34c0 + 0x1b4c + 2 * 0x80;
     let _stopped = Stopped;
-    narf_scheduler::block_on_spin(OWNER.lock()).current =
-        Some(pipe(&gpu, Cap::bootstrap(), 0xfefe_1909));
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    narf_scheduler::block_on_spin(OWNER.lock()).current = Some(pipe(&gpu, cap, 0xfefe_1909));
     // Only the test applies work.
     MAILBOX.lock().working = true;
     STATE.store(RUNNING, Ordering::Release);

@@ -40,7 +40,7 @@ use super::SECTOR_SIZE;
 /// Cap → DmaBuffer pair owned by an `Iso9660Volume`. Minted once at
 /// `mount()` via `narf_io::register_with_cap`; every sector read
 /// derives a `Read` cap from this `Write` cap (per memory:
-/// `Cap::bootstrap()` is forbidden in hot paths). Drop calls
+/// `Cap::bootstrap_with` is forbidden in hot paths). Drop calls
 /// `unregister`, releasing the registry slot and the underlying
 /// frame.
 #[derive(Debug)]
@@ -180,8 +180,11 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
         domain: DomainId,
         opts: crate::mount_opts::IsoOpts,
     ) -> Result<Arc<Self>, FsError> {
-        if device.logical_block_size() as usize != SECTOR_SIZE {
-            return Err(FsError::Unsupported);
+        match device.logical_block_size() as usize {
+            SECTOR_SIZE => {}
+            // The disk's blocks are above the volume's: EINVAL.
+            larger if larger > SECTOR_SIZE => return Err(FsError::InvalidData),
+            _ => return Err(FsError::Unsupported),
         }
 
         // Allocate + register the volume's per-mount scratch

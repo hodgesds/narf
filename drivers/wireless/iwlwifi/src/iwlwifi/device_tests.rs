@@ -341,7 +341,9 @@ fn smoke_iwl_publication_revocation_and_missing_authority_leave_endpoints_privat
             .as_ref()
             .unwrap()
             .__ring_ptr_for_test();
-        let authority = Cap::<narf_net::NetIface, Grant>::bootstrap();
+        let authority =
+            Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         if revoked {
             authority.revoke();
         }
@@ -362,7 +364,10 @@ fn smoke_iwl_publication_revocation_and_missing_authority_leave_endpoints_privat
             );
         }
         if device
-            .start_pumps_with_authority(Some(&Cap::bootstrap()))
+            .start_pumps_with_authority(Some(
+                &Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ))
             .is_ok()
         {
             return TestResult::Fail(
@@ -411,7 +416,8 @@ fn smoke_iwl_registry_revocation_after_staging_does_not_publish_endpoints() -> T
         return TestResult::Skip("iwlwifi fixture DMA allocation failed");
     };
     let device = fixture.device.as_ref().unwrap();
-    let authority = Cap::<narf_net::NetIface, Grant>::bootstrap();
+    let authority = Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let original_tx = device.state.try_lock().unwrap().tx[1]
         .as_ref()
         .unwrap()

@@ -47,7 +47,8 @@ fn smoke_msi_mask_bits_are_not_read_back() -> TestResult {
     };
     // SAFETY: the owned window outlives the scoped ECAM map.
     let _mapping = unsafe { crate::ecam::__test_windows(&[(cfg, window.cast(), 4096)]) };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let Ok(base) = narf_interrupts::vector::alloc_block_aligned(4, 4) else {
         return TestResult::Fail("no free vectors");
     };

@@ -221,7 +221,8 @@ fn smoke_power_suspend_phase_progression() -> TestResult {
     // Isolate from the boot's real devices: NVMe refuses system suspend.
     let _pm_registry = crate::device_pm::__test_isolate_registry();
     suspend::__test_reset();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     match suspend::suspend(&cap) {
         Err(SuspendError::NotImplemented) => {}
@@ -372,7 +373,8 @@ fn smoke_thermal_default_policy_drives_cooling_914() -> TestResult {
         }
     };
 
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut sub = match subscribe(&reg_r) {
         Ok(s) => s,
         Err(_) => {
@@ -694,7 +696,8 @@ fn smoke_s3_enter_refuses_without_arm() -> TestResult {
     // should refuse before ever touching the chipset. We exercise
     // the code path; either NotImplemented (no _S3_) or
     // NotImplemented (not armed) is acceptable here.
-    let cap: Cap<Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match suspend::s3_enter(&cap) {
         Err(suspend::SuspendError::NotImplemented) => TestResult::Pass,
         Err(suspend::SuspendError::AuthorityRevoked) => {
@@ -717,7 +720,8 @@ fn smoke_s3_arm_resume_refuses_without_s3() -> TestResult {
         use narf_capabilities::{Cap, Invoke};
 
         suspend::__test_reset();
-        let cap: Cap<Power, Invoke> = Cap::bootstrap();
+        let cap: Cap<Power, Invoke> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         match suspend::arm_s3_resume(&cap) {
             Err(suspend::SuspendError::NotImplemented) | Err(suspend::SuspendError::Aborted) => {}
             Err(suspend::SuspendError::AuthorityRevoked) => {
@@ -749,7 +753,8 @@ fn smoke_unarmed_sleep_states_touch_nothing() -> TestResult {
 
     let _pm_registry = s2idle_fixture_reset();
     crate::pm_debug::__reset_for_test();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let refused: Result<(), SuspendError> = Err(SuspendError::NotImplemented);
     if suspend::suspend(&cap) != refused
         || poll_once(suspend::suspend_async(&cap)) != Poll::Ready(refused)
@@ -789,7 +794,8 @@ fn smoke_s2idle_refuses_late_pm_test_levels() -> TestResult {
     let _pm_registry = s2idle_fixture_reset();
     pm_debug::__reset_for_test();
     let saved = suspend_stats::snapshot();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let refused: Result<(), SuspendError> = Err(SuspendError::UnsupportedTest);
     let mut all_refused = true;
     for armed in [false, true] {
@@ -887,7 +893,8 @@ fn s2idle_hook_record_phase() {
 /// refuses the state first.
 fn s2idle_hook_reenter() {
     use narf_capabilities::{Cap, Invoke};
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match crate::s2idle::__test_suspend_to_idle_bounded(&cap, 1).0 {
         Err(crate::SuspendError::AlreadySuspending) => {
             S2IDLE_HOOK_REENTRANT.store(1, core::sync::atomic::Ordering::SeqCst);
@@ -906,7 +913,8 @@ fn smoke_s2idle_unarmed_walks_phases() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
 
     let _pm_registry = s2idle_fixture_reset();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match crate::s2idle::__test_suspend_to_idle_bounded(&cap, 1).0 {
         Err(crate::SuspendError::NotImplemented) => {}
         _ => return TestResult::Fail("unarmed s2idle should surface NotImplemented"),
@@ -940,7 +948,8 @@ fn smoke_s2idle_wake_event_resumes() -> TestResult {
     let _pm_registry = s2idle_fixture_reset();
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_wake_on_third_step));
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (result, exit) = crate::s2idle::__test_suspend_to_idle_bounded(&cap, 16);
     if result.is_err() {
         return TestResult::Fail("armed s2idle with a wake event should return Ok");
@@ -976,7 +985,8 @@ fn smoke_s2idle_no_wake_stays_parked() -> TestResult {
     let _pm_registry = s2idle_fixture_reset();
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_record_phase));
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (result, exit) = crate::s2idle::__test_suspend_to_idle_bounded(&cap, 4);
     if result.is_err() {
         return TestResult::Fail("bounded s2idle park should unwind with Ok");
@@ -1050,7 +1060,8 @@ fn smoke_s2idle_event_during_the_suspend() -> TestResult {
     crate::device_pm::register_device_pm_ops("s2idle-event", alloc::sync::Arc::new(S2idleEvent));
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_record_phase));
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let suspend = |phase| {
         S2IDLE_EVENT_PHASE.store(phase, SeqCst);
         S2IDLE_HOOK_STEPS.store(0, SeqCst);
@@ -1084,7 +1095,8 @@ fn smoke_s2idle_revoked_cap_refused() -> TestResult {
 
     let _pm_registry = s2idle_fixture_reset();
     crate::s2idle::__test_arm_s2idle();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match crate::s2idle::suspend_to_idle(&cap) {
         Err(crate::SuspendError::AuthorityRevoked) => {}
@@ -1113,7 +1125,8 @@ fn smoke_s2idle_reentrant_request_refused() -> TestResult {
     let _pm_registry = s2idle_fixture_reset();
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_reenter));
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (result, exit) = crate::s2idle::__test_suspend_to_idle_bounded(&cap, 16);
     if result.is_err() || exit != crate::s2idle::ParkExit::WakeEvent {
         return TestResult::Fail("outer s2idle park should complete Ok via the wake");
@@ -1191,7 +1204,8 @@ fn smoke_s2idle_unsupported_on_aarch64() -> TestResult {
         );
     }
     crate::s2idle::__test_arm_s2idle();
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match crate::s2idle::suspend_to_idle(&cap) {
         Err(crate::SuspendError::NotImplemented) => {}
         _ => {
@@ -2226,12 +2240,14 @@ fn smoke_power_thermal_zone_transitions() -> TestResult {
     thermal::__test_reset();
     thermal::init();
 
-    let cap: Cap<Thermal, Grant> = Cap::bootstrap();
+    let cap: Cap<Thermal, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let id = match thermal::register_zone(&cap, "cpu0", 70_000, 95_000) {
         Ok(id) => id,
         Err(_) => return TestResult::Fail("register_zone failed"),
     };
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut sub = match thermal::subscribe(&reg_r) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("subscribe failed"),
@@ -3191,7 +3207,8 @@ fn smoke_arm_s3_resume_refuses_without_armed_real_sleep() -> TestResult {
     // this smoke pins.
     let _pm_registry = crate::device_pm::__test_isolate_registry();
     __test_reset();
-    let cap: Cap<Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match arm_s3_resume(&cap) {
         Err(SuspendError::NotImplemented) => TestResult::Pass,
         Err(_) | Ok(_) => TestResult::Fail("arm_s3_resume must refuse without REAL_SLEEP_ARMED"),
@@ -3566,7 +3583,8 @@ fn smoke_production_s3_sentinel_default_off_opt_in_flip() -> TestResult {
     }
 
     // Cap-gated opt-in flips the sentinel.
-    let cap: Cap<Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match enable_production_s3(&cap) {
         Ok(prev) => {
             if prev {
@@ -3593,7 +3611,8 @@ fn smoke_production_s3_sentinel_default_off_opt_in_flip() -> TestResult {
     }
 
     // Revoked cap is refused.
-    let cap2: Cap<Power, Invoke> = Cap::bootstrap();
+    let cap2: Cap<Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap2.revoke();
     if enable_production_s3(&cap2).is_ok() {
         return TestResult::Fail("revoked cap was accepted by enable");
@@ -3699,7 +3718,10 @@ fn suspend_busy_driver_aborts_and_rolls_back() -> TestResult {
         smoke_pm_record_a_suspend,
         smoke_pm_record_a_resume,
     );
-    let cap = narf_capabilities::Cap::<crate::Power, narf_capabilities::Invoke>::bootstrap();
+    let cap = narf_capabilities::Cap::<crate::Power, narf_capabilities::Invoke>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     // Past the entry, which refuses S3 where it is not armed.
     let outcome = suspend::claim_suspend_transition()
         .and_then(|()| suspend::suspend_devices_and_enter_claimed(&cap));

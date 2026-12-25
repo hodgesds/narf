@@ -919,7 +919,9 @@ impl MscDevice {
     pub(crate) fn disk_geometry(&self) -> Option<(u32, u64)> {
         match self.lba_bytes {
             0 => None,
-            size @ (512 | 1024 | 2048 | 4096) => Some((size, self.last_lba.wrapping_add(1))),
+            size if narf_block::is_valid_block_size(size) => {
+                Some((size, self.last_lba.wrapping_add(1)))
+            }
             _ => Some((512, 0)),
         }
     }
@@ -1080,15 +1082,26 @@ impl MscDevice {
             Err(e) => return Err(e),
         };
         let mut n = 0usize;
-        if !cbw_stalled {
-            match t.bulk_in(self.slot_id, self.bulk_in, out).await {
-                Ok(m) => n = m,
+        // One transfer for each DMA page; a short one ends the stage.
+        while !cbw_stalled && n < out.len() {
+            let end = out.len().min(n + MSC_DMA_PAGE_BYTES as usize);
+            match t
+                .bulk_in(self.slot_id, self.bulk_in, &mut out[n..end])
+                .await
+            {
+                Ok(m) => {
+                    n += m;
+                    if n < end {
+                        break;
+                    }
+                }
                 Err(e) if is_stall(&e) => {
                     // The classic BOT failure: the device stalls
                     // the data pipe instead of moving data. Clear
                     // the pipe; the status phase then reports the
                     // command's real outcome (and its sense).
                     self.clear_endpoint_halt(t, BotPipe::In).await;
+                    break;
                 }
                 Err(e) => return Err(e),
             }
@@ -1119,11 +1132,18 @@ impl MscDevice {
             Err(e) => return Err(e),
         };
         let mut n = 0usize;
-        if !cbw_stalled {
-            match t.bulk_out(self.slot_id, self.bulk_out, data).await {
-                Ok(m) => n = m,
+        while !cbw_stalled && n < data.len() {
+            let end = data.len().min(n + MSC_DMA_PAGE_BYTES as usize);
+            match t.bulk_out(self.slot_id, self.bulk_out, &data[n..end]).await {
+                Ok(m) => {
+                    n += m;
+                    if n < end {
+                        break;
+                    }
+                }
                 Err(e) if is_stall(&e) => {
                     self.clear_endpoint_halt(t, BotPipe::Out).await;
+                    break;
                 }
                 Err(e) => return Err(e),
             }
@@ -1733,7 +1753,7 @@ impl MscDevice {
     /// the LUN's attach-time capacity form. Returns the
     /// `lba_bytes`-sized data buffer. (SBC-3 READ(10) / READ(16).)
     pub async fn read_block<T: BotTransport>(&self, t: &T, lba: u64) -> Result<Vec<u8>, MscError> {
-        if self.lba_bytes == 0 || self.lba_bytes as usize > 4096 {
+        if !narf_block::is_valid_block_size(self.lba_bytes) {
             return Err(MscError::BadLength);
         }
         let (cb, cb_len) = self.read_cdb(lba, 1)?;
@@ -1766,9 +1786,10 @@ impl MscDevice {
 
     /// How many blocks one BOT command may carry for this LUN:
     /// the per-command cap, further bounded so the data stage
-    /// fits the xHCI endpoint's single-page DMA buffer.
+    /// fits the xHCI endpoint's single-page DMA buffer. One block
+    /// larger than that takes several transfers.
     fn bot_chunk_blocks(&self) -> u32 {
-        (MSC_DMA_PAGE_BYTES / self.lba_bytes.max(1)).min(u32::from(MSC_MAX_BLOCKS_PER_XFER))
+        (MSC_DMA_PAGE_BYTES / self.lba_bytes.max(1)).clamp(1, u32::from(MSC_MAX_BLOCKS_PER_XFER))
     }
 
     /// Multi-block READ. Reads `nblocks` consecutive blocks
@@ -2518,8 +2539,10 @@ impl ScsiTransport for UsbMscBlockDevice {
 
     fn max_transfer(&self) -> u32 {
         match self.transport_snapshot() {
-            // One transfer for each command.
-            Ok((_, dev)) if dev.uas.is_some() => 4096,
+            // One transfer for each command, of at least one block.
+            Ok((_, dev)) if dev.uas.is_some() => {
+                dev.lba_bytes.clamp(4096, narf_block::MAX_BLOCK_SIZE)
+            }
             // `max_sectors` of usb-storage's host, and `slave_configure`.
             Ok((xhci, dev))
                 if xhci
@@ -3388,7 +3411,8 @@ pub(crate) async fn flush_for_sleep(xhci: &Xhci) -> bool {
     true
 }
 
-/// Keep each BOT command within the xHCI endpoint's single-page DMA buffer.
+/// Keep each BOT command within the xHCI endpoint's single-page DMA buffer,
+/// or to one block where a block is larger.
 /// Filesystem requests (notably 16 KiB btrfs nodes) can span many commands.
 fn block_chunks(
     lba: u64,
@@ -3396,7 +3420,7 @@ fn block_chunks(
     lba_bytes: u32,
     cmd16: bool,
 ) -> Result<impl Iterator<Item = (u64, u16, core::ops::Range<usize>)>, narf_block::BlockIoError> {
-    if !lba_bytes.is_power_of_two() || !(512..=4096).contains(&lba_bytes) {
+    if !narf_block::is_valid_block_size(lba_bytes) {
         return Err(narf_block::BlockIoError::DriverError);
     }
     let end = lba
@@ -3413,7 +3437,7 @@ fn block_chunks(
     if end > max_end {
         return Err(narf_block::BlockIoError::OutOfRange);
     }
-    let max_blocks = (4096 / lba_bytes).min(MSC_MAX_BLOCKS_PER_XFER as u32) as usize;
+    let max_blocks = (4096 / lba_bytes).clamp(1, MSC_MAX_BLOCKS_PER_XFER as u32) as usize;
     Ok((0..n_blocks as usize)
         .step_by(max_blocks)
         .map(move |offset| {
@@ -3616,8 +3640,13 @@ mod block_tests {
         if chunks != [(top - 1, 1, 0..4096), (top, 1, 4096..8192)] {
             return TestResult::Fail("4K logical blocks exceeded the DMA buffer");
         }
+        // A block larger than the buffer is a command of its own.
+        let chunks: Vec<_> = block_chunks(7, 2, 65536, false).unwrap().collect();
+        if chunks != [(7, 1, 0..65536), (8, 1, 65536..131072)] {
+            return TestResult::Fail("64K logical blocks were not sent one by one");
+        }
         if block_chunks(u32::MAX as u64, 2, 512, false).is_ok()
-            || block_chunks(0, 1, 8192, false).is_ok()
+            || block_chunks(0, 1, 1 << 17, false).is_ok()
             || block_chunks(0, 1, 0, false).is_ok()
         {
             return TestResult::Fail("invalid BOT geometry or READ(10) range accepted");

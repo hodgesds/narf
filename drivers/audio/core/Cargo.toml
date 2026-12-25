@@ -19,6 +19,7 @@ path = "src/lib.rs"
 kernel-test = ["dep:narf-kernel-test"]
 
 [dependencies]
+narf-arch         = { path = "../../../arch" }
 narf-acpi         = { path = "../../../acpi" }
 narf-aml          = { path = "../../../aml" }
 narf-bus          = { path = "../../../bus" }
@@ -28,6 +29,7 @@ narf-interrupts   = { path = "../../../interrupts" }
 narf-io           = { path = "../../../io" }
 narf-lib          = { path = "../../../lib" }
 narf-memory       = { path = "../../../memory" }
+narf-power        = { path = "../../../power" }
 narf-scheduler    = { path = "../../../scheduler" }
 narf-time         = { path = "../../../time" }
 narf-kernel-test  = { path = "../../../verification/kernel-test", optional = true }

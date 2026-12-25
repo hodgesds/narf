@@ -42,7 +42,7 @@ pub(super) fn record<F: Fixture>(f: &F) -> Result<Vec<u8>, &'static str> {
 }
 fn fixture<F: Fixture>(protected: bool) -> Result<(F, Cap<FirmwareBlob, Read>), &'static str> {
     let f = F::make(protected, 255, true, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_ba(record(&f)?, cap)
         .map_err(|_| "distinct synthetic RX BA record")?;
     ht::join(&f)?;
@@ -861,7 +861,8 @@ pub(super) fn assets_and_fallback<F: Fixture>() -> Result<(), &'static str> {
     for fault in 0..7 {
         let f = F::make(false, 255, true, true)?;
         let mut b = record(&f)?;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         match fault {
             0 => b[0] ^= 1,
             1 => b[16] ^= 1,
@@ -893,8 +894,11 @@ pub(super) fn assets_and_fallback<F: Fixture>() -> Result<(), &'static str> {
     let mut limited = record(&f)?;
     limited[68] = 3;
     limited[69] = 1;
-    f.stage_ba(limited, Cap::bootstrap())
-        .map_err(|_| "bounded recipient record")?;
+    f.stage_ba(
+        limited,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .map_err(|_| "bounded recipient record")?;
     ht::join(&f)?;
     f.inject(&request(0, 11, 0, 64, 0), 0, 0);
     f.pump();
@@ -1088,7 +1092,7 @@ pub(super) fn unacknowledged<F: Fixture>() -> Result<(), &'static str> {
 }
 pub(super) fn pre_m4_denial<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(true, 255, true, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_ba(record(&f)?, cap)
         .map_err(|_| "pre-M4 R qualification")?;
     f.peer().lock().hold_m4 = true;

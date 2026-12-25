@@ -23,6 +23,7 @@ pub mod rpmb;
 pub mod satl;
 pub mod scsi_cmd;
 pub mod scsi_disk;
+pub mod scsi_scan;
 pub mod scsi_unit;
 pub mod sd_proto;
 pub mod ufs;

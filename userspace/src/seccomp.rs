@@ -288,11 +288,10 @@ impl Drop for SeccompFilter {
             listener.filter_unused();
         }
         let mut next = self.prev.take();
-        while let Some(f) = next {
-            match Arc::try_unwrap(f) {
-                Ok(mut owned) => next = owned.prev.take(),
-                Err(_) => break,
-            }
+        // `into_inner` hands the filter to exactly one of the tasks that let
+        // go of it at once, so nobody drops one that still has its parent.
+        while let Some(mut owned) = next.and_then(Arc::into_inner) {
+            next = owned.prev.take();
         }
     }
 }

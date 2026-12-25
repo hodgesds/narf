@@ -375,3 +375,90 @@ kernel_test_in!(
     "syscall_abi/ns-root",
     smoke_abi_ns_root_new_user_ns_wants_the_root
 );
+
+/// `setns` with a pidfd: `check_setns_flags`, then `validate_nsset`. The caller
+/// joins every namespace of the process that it names, or none of them.
+#[cfg(feature = "container")]
+fn smoke_abi_ns_root_setns_by_pidfd() -> TestResult {
+    use crate::namespaces::{current_uts_ns, setns_uts, CLONE_NEWUTS};
+    use core::sync::atomic::Ordering;
+    const OTHER: u64 = 0xC3B1;
+    const CLONE_FS: u64 = 0x200;
+    with_setup(|| {
+        // Another process, in the mount namespace of a pivot and a UTS namespace
+        // of its own.
+        crate::task::release_task(OTHER);
+        let other = crate::task::Task::new_registered(OTHER, OTHER);
+        crate::handlers::register_task_to_pid(OTHER, OTHER);
+        crate::handlers::register_pid_task_mapping(OTHER, OTHER);
+        let result = (|| {
+            pivot()?;
+            check(
+                call(Syscall::Unshare.raw(), a0(CLONE_NEWUTS)) == Some(0),
+                "could not unshare the UTS namespace",
+            )?;
+            let mnt = crate::handlers::current_mount_namespace().ok_or("no mount namespace")?;
+            crate::handlers::install_mount_namespace(OTHER, mnt);
+            let uts = current_uts_ns(FAKE_TASK);
+            setns_uts(OTHER, uts.clone());
+            // The caller goes back to the initial ones.
+            crate::handlers::__test_root_dir_reset();
+            crate::handlers::__test_cwd_reset();
+            crate::handlers::install_initial_mount_namespace(FAKE_TASK);
+            setns_uts(FAKE_TASK, crate::namespaces::current_uts_ns(0));
+            let outside =
+                || current_uts_ns(FAKE_TASK).id() != uts.id() && stat(c"/mark") == Some(ENOENT);
+            check(outside(), "the caller did not leave the namespaces")?;
+
+            let state = crate::pidfd::mint_for(OTHER, OTHER, true);
+            let entry = crate::fd::FdEntry {
+                ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state)),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            };
+            let fd = crate::fd::install(FAKE_TASK, entry).ok_or("could not install a pidfd")?;
+            let setns = |flags| call(Syscall::Setns.raw(), a1(u64::from(fd), flags));
+            check(
+                setns(0) == Some(EINVAL) && setns(CLONE_NEWUTS | CLONE_FS) == Some(EINVAL),
+                "setns took flags that name no namespace",
+            )?;
+            // Both are in the same user namespace.
+            check(
+                setns(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS) == Some(EINVAL) && outside(),
+                "a setns that failed joined one of the namespaces",
+            )?;
+            crate::handlers::__test_set_all_ids(OTHER, 1000, 1000);
+            // What the namespaces ask for, but not CAP_SYS_PTRACE.
+            let caps = 1u64 << crate::handlers::CAP_SYS_ADMIN;
+            crate::handlers::__test_set_caps(FAKE_TASK, caps, caps);
+            let powerless = setns(CLONE_NEWUTS);
+            crate::handlers::__test_caps_reset();
+            check(
+                powerless == Some(EPERM) && outside(),
+                "setns joined a process that the caller may not look into",
+            )?;
+            check(
+                setns(CLONE_NEWNS | CLONE_NEWUTS) == Some(0)
+                    && current_uts_ns(FAKE_TASK).id() == uts.id()
+                    && stat(c"/mark") == Some(0)
+                    && stat(c"mark") == Some(0),
+                "setns did not lead to the namespaces of the process",
+            )?;
+            other
+                .state
+                .store(crate::task::TASK_ZOMBIE, Ordering::Release);
+            check(
+                setns(CLONE_NEWUTS) == Some(ESRCH),
+                "setns found namespaces of a process that has exited",
+            )
+        })();
+        crate::pidfd::forget_pid(OTHER);
+        crate::handlers::install_initial_mount_namespace(OTHER);
+        crate::handlers::__test_forget_task_pid(OTHER);
+        crate::task::release_task(OTHER);
+        result
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("syscall_abi/ns-root", smoke_abi_ns_root_setns_by_pidfd);
