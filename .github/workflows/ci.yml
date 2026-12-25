@@ -297,6 +297,11 @@ jobs:
             gate "btrfs-host" "$RUN_BTRFS_HOST"
             gate "feature-check" "$RUN_FEATURE_MATRIX"
             gate "kernel-test" "$RUN_KERNEL_TEST"
+            if [ "$RUN_KERNEL_TEST" = "true" ] || [ "$RUN_GPU" = "true" ]; then
+              gate "stack-frame gate" true
+            else
+              gate "stack-frame gate" false
+            fi
             gate "kernel-test native-ring shard" "$RUN_NATIVE_RING"
             gate "kernel-test user-mode shard" "$RUN_USER_MODE"
             gate "xAPIC boot + apic-gapped shard" "$RUN_XAPIC"
@@ -901,6 +906,8 @@ jobs:
 
       - name: NVMe supervisor without a controller
         if: matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true'
+        env:
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: cargo narf test test --arch=x86_64 --hw-profile=minimal --subsystem drivers/nvme
 
       - name: Native-package UEFI boot (GRUB -> native NARF EFI)
@@ -952,6 +959,16 @@ jobs:
         env:
           NARF_QEMU_CPU: "max,-x2apic"
         run: cargo narf test boot-smoke --arch=x86_64
+
+      # Of the kernel-test image that "NVMe supervisor" built. Last, so that a
+      # finding does not skip a boot.
+      - name: Stack-frame verdict
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true' }}
+        env:
+          VERDICT: ${{ runner.temp }}/frame-gate.txt
+        run: |
+          cat "$VERDICT"
+          ! grep -q 'problem(s)' "$VERDICT"
 
   # The release image is the one configuration no CI job boots:
   # configs/release.toml selects twelve drivers as "m" (aqc1xx, e1000,
@@ -1439,8 +1456,12 @@ jobs:
       # (build/cargo-narf/src/dev/frame_budget.rs): compiler
       # .stack_sizes data vs build/frame-budget.txt, the recursion
       # census and the worst-path ceiling, enforced on both arches
-      # since the #4035 census.
+      # since the #4035 census. What it finds goes to a file that the
+      # `frame-gate` job turns into a failure, so that the kernel tests
+      # run on the image all the same.
       - name: Build kernel-test image (${{ matrix.arch }})
+        env:
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           # Memory use, to explain a runner that dies in this step.
           while sleep 60 > /dev/null 2>&1; do free -m | awk '/^Mem/ {m = $7} /^Swap/ {s = $3}
@@ -1456,6 +1477,38 @@ jobs:
           path: target/${{ matrix.arch }}-unknown-none/release/narf-frame
           if-no-files-found: error
           retention-days: 1
+
+      - name: Upload stack-frame verdict
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-gate-${{ matrix.arch }}
+          path: ${{ runner.temp }}/frame-gate.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Fails for what the stack-frame budget found in the kernel-test image.
+  # A job of its own: a failure of the build job would skip every job that
+  # boots the image. Without a verdict file the download fails it too.
+  frame-gate:
+    name: stack-frame gate / ${{ matrix.arch }}
+    needs: [changes, kernel-test-build]
+    if: ${{ !cancelled() && needs.kernel-test-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
+    steps:
+      - name: Download stack-frame verdict
+        uses: actions/download-artifact@v4
+        with:
+          name: frame-gate-${{ matrix.arch }}
+
+      - name: Stack-frame verdict
+        run: |
+          cat frame-gate.txt
+          ! grep -q 'problem(s)' frame-gate.txt
 
   kernel-test-groups:
     name: kernel-test group / ${{ matrix.arch }} / ${{ matrix.group.label }}
@@ -1999,11 +2052,21 @@ jobs:
         # Build (~40m) + guest cap (600s) + fixture staging.
         timeout-minutes: 70
         env:
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
           XTASK_QEMU_TIMEOUT_SECS: "600"
           NARF_QEMU_SMP: "6,sockets=2,cores=3"
         run: |
           cargo narf test test --arch=x86_64 --kernel-tests-only \
             --subsystem interrupts,scheduler/bridge,drivers/nvme/mq
+
+      # Also after failed tests: the two findings are separate.
+      - name: Stack-frame verdict
+        if: ${{ !cancelled() }}
+        env:
+          VERDICT: ${{ runner.temp }}/frame-gate.txt
+        run: |
+          cat "$VERDICT"
+          ! grep -q 'problem(s)' "$VERDICT"
 
   kernel-test-shard-native-ring:
     name: kernel-test (config shards) / ${{ matrix.arch }} / native-ring
@@ -2056,9 +2119,19 @@ jobs:
         timeout-minutes: 70
         env:
           XTASK_QEMU_TIMEOUT_SECS: "600"
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features native-ring \
             --subsystem abi,scheduler,userspace/authority --kernel-tests-only
+
+      # Also after failed tests: the two findings are separate.
+      - name: Stack-frame verdict
+        if: ${{ !cancelled() }}
+        env:
+          VERDICT: ${{ runner.temp }}/frame-gate.txt
+        run: |
+          cat "$VERDICT"
+          ! grep -q 'problem(s)' "$VERDICT"
 
   kernel-test-shard-user-mode:
     name: kernel-test (config shards) / ${{ matrix.arch }} / user-mode
@@ -2109,9 +2182,19 @@ jobs:
         timeout-minutes: 70
         env:
           XTASK_QEMU_TIMEOUT_SECS: "600"
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features user-mode-e2e \
             --subsystem verification,userspace --kernel-tests-only
+
+      # Also after failed tests: the two findings are separate.
+      - name: Stack-frame verdict
+        if: ${{ !cancelled() }}
+        env:
+          VERDICT: ${{ runner.temp }}/frame-gate.txt
+        run: |
+          cat "$VERDICT"
+          ! grep -q 'problem(s)' "$VERDICT"
 
   # ── GPU kernel tests, split out of the primary kernel-test job ──────
   # The `drivers/gpu` fixtures (DCN / VCN / navi register-model suites,
