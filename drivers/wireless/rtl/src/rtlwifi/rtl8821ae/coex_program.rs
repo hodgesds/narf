@@ -212,7 +212,7 @@ impl Program {
     pub(crate) fn base(&self) -> &Arc<Calibration> {
         &self.base
     }
-    pub(crate) async fn wait<F: core::future::Future<Output = Result<(), Error>> + Send>(
+    pub(crate) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
         &self,
         future: F,
     ) -> Result<(), Error> {

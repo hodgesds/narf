@@ -112,7 +112,7 @@ impl Authority {
             operation()
         }
     }
-    pub(super) async fn fence<T, E, F: core::future::Future<Output = Result<T, E>> + Send>(
+    pub(super) async fn fence<T, E, F: core::future::Future<Output = Result<T, E>>>(
         &self,
         future: F,
         map: fn(Error) -> E,

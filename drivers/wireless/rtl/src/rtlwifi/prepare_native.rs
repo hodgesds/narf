@@ -749,13 +749,8 @@ pub(super) async fn initialize_registered_on_channel(
         let prepared = allocate(firmware, 128)?;
         prepare_retained(&retained, prepared).await?;
         let mut storage = retained.lock().await;
-        crate::future_heap::build(|| {
-            storage
-                .as_mut()
-                .ok_or(Error::State)?
-                .configure_radio(profile)
-        })
-        .await?;
+        let prepared = storage.as_mut().ok_or(Error::State)?;
+        crate::future_heap::build(|| prepared.configure_radio(profile)).await?;
     } else if firmware.status().stage != super::firmware_transport::Stage::Ready {
         return Err(Error::State);
     }

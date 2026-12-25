@@ -503,7 +503,7 @@ impl State {
 }
 /// Every poll that may access RF/IQK/TXAGC repeats current host policy and
 /// encloses that actual poll in every retained source capability invocation.
-pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>> + Send>(
+pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>>>(
     grant: Arc<Grant>,
     antenna: Option<Arc<super::antenna::Grant>>,
     permission: Permission,

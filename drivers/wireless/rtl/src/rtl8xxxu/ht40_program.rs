@@ -45,7 +45,7 @@ impl Plan {
     }
     pub(in crate::rtl8xxxu) async fn fence<T>(
         &self,
-        future: impl Future<Output = Result<T, Error>> + Send,
+        future: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         let gains = self.qualification.gains()?;
         // Type-erased heap future (#4035): polling the caller's future
@@ -88,10 +88,7 @@ impl Program {
         }
         result
     }
-    async fn fence<T>(
-        &self,
-        future: impl Future<Output = Result<T, Error>> + Send,
-    ) -> Result<T, Error> {
+    async fn fence<T>(&self, future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
         // Type-erased heap future (#4035): polling the caller's future
         // inline inlined its whole state machine into this frame.
         let mut future = crate::future_heap::build(move || future);

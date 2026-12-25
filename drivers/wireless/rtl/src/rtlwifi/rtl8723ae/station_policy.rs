@@ -108,9 +108,7 @@ pub(super) fn recipe_for(profile: Profile) -> [u8; 32] {
     h.finalize()
 }
 impl Program {
-    pub(in crate::rtlwifi) async fn wait<
-        F: core::future::Future<Output = Result<(), Error>> + Send,
-    >(
+    pub(in crate::rtlwifi) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
         &self,
         grant: Grant,
         future: F,

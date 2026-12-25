@@ -930,7 +930,7 @@ pub fn flush_deactivations_for_test() {
 fn run_body(body: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
     let body: alloc::boxed::Box<dyn FnOnce() -> Result<(), &'static str>> =
         alloc::boxed::Box::new(body);
-    crate::handlers::with_kernel_buffers(move || body())
+    crate::handlers::with_kernel_buffers(body)
 }
 
 /// Mount a fresh MemFs (named `fs_name`) at `mount` with `seeds`, run

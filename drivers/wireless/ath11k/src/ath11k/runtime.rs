@@ -4108,7 +4108,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         restart: F,
     ) -> Result<Recovered, TransportError>
     where
-        F: for<'a> FnOnce(&'a mut Q) -> RestartFut<'a, Q> + Send,
+        F: for<'a> FnOnce(&'a mut Q) -> RestartFut<'a, Q>,
     {
         super::future_heap::build(|| self.rebuild_after_transport_reset(restart, true, false, 0))
             .await

@@ -353,7 +353,7 @@ impl Grant {
         })
     }
 }
-pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>> + Send>(
+pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>>>(
     grant: Arc<Grant>,
     permission: Permission,
     environment: &impl super::prepare::station::Environment,
@@ -425,7 +425,7 @@ impl Grant {
 /// No descriptor is retired or re-labelled. A native host receipt plus
 /// actual scheduler idle precedes all physical selection/training changes.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn quiesce<F: core::future::Future<Output = Result<(), Error>> + Send>(
+pub(super) async fn quiesce<F: core::future::Future<Output = Result<(), Error>>>(
     io: &impl Io,
     expected_rf: u32,
     gains: Gains,

@@ -241,9 +241,7 @@ impl Base {
 /// 8821AE analogue of `ht::wait` without 88EE grants: every poll of
 /// `future` runs inside the envelope's current authority after the current
 /// host policy re-derived exactly `grant`.
-pub(crate) async fn wait_rtl8821ae<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8821ae<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<envelope::Calibration>,
     grant: envelope::Permission,
     environment: &impl prepare::station::Environment,
@@ -276,9 +274,7 @@ pub(crate) async fn wait_rtl8821ae<
 /// 8192EE analogue of [`wait_rtl8821ae`]: every poll of `future` runs
 /// inside the `N92E` envelope's current authority after the current host
 /// policy re-derived exactly `grant` (same operating point).
-pub(crate) async fn wait_rtl8192ee<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8192ee<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<ee92::Calibration>,
     grant: ee92::Permission,
     environment: &impl prepare::station::Environment,
@@ -311,9 +307,7 @@ pub(crate) async fn wait_rtl8192ee<
 /// 8192CE / 8188CE analogue of [`wait_rtl8821ae`]: every poll of `future`
 /// runs inside the `N92C` envelope's current authority after the current host
 /// policy re-derived exactly `grant` (same operating point).
-pub(crate) async fn wait_rtl8192ce<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8192ce<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<ce92::Calibration>,
     grant: ce92::Permission,
     environment: &impl prepare::station::Environment,
@@ -346,9 +340,7 @@ pub(crate) async fn wait_rtl8192ce<
 /// 8192DE analogue of [`wait_rtl8821ae`]: every poll of `future` runs
 /// inside the `N92D` envelope's current authority after the current host
 /// policy re-derived exactly `grant` (same operating point).
-pub(crate) async fn wait_rtl8192de<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8192de<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<de92::Calibration>,
     grant: de92::Permission,
     environment: &impl prepare::station::Environment,
@@ -381,9 +373,7 @@ pub(crate) async fn wait_rtl8192de<
 /// 8723BE analogue of [`wait_rtl8821ae`]: every poll of `future` runs
 /// inside the `NAPC` envelope's current authority after the current host
 /// policy re-derived exactly `grant` (same operating point).
-pub(crate) async fn wait_rtl8723be<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8723be<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<be8723::Calibration>,
     grant: be8723::Permission,
     environment: &impl prepare::station::Environment,
@@ -416,9 +406,7 @@ pub(crate) async fn wait_rtl8723be<
 /// AE retains its original NAQR completion and separate NASR station program.
 /// Its actual current selected policy and the station's host policy must both
 /// derive the exact programmed grant before each resumed poll.
-pub(crate) async fn wait_rtl8723ae<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
->(
+pub(crate) async fn wait_rtl8723ae<F: core::future::Future<Output = Result<(), prepare::Error>>>(
     base: Arc<super::rtl8723ae::station_policy::Program>,
     grant: super::rtl8723ae::station_policy::Grant,
     environment: &impl prepare::station::Environment,
@@ -449,7 +437,7 @@ pub(crate) async fn wait_rtl8723ae<
 /// Full BE NBTH authority accompanies every resumed station poll, not only
 /// the thermal callback. The original permission must remain exact/current.
 pub(crate) async fn wait_rtl8723be_tracking<
-    F: core::future::Future<Output = Result<(), prepare::Error>> + Send,
+    F: core::future::Future<Output = Result<(), prepare::Error>>,
 >(
     grant: Arc<super::rtl8723be::tracking::Grant>,
     permission: be8723::Permission,

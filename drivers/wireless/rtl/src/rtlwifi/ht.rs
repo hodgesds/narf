@@ -436,7 +436,7 @@ pub(crate) mod tests;
 /// Every poll of a retained native command earns the same current sources
 /// and policy. A credit/mailbox wait cannot resume into an unqualified write.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn wait<F: core::future::Future<Output = Result<(), Error>> + Send>(
+pub(super) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
     base: Arc<Calibration>,
     ht: Option<Arc<Grant>>,
     protection: Option<Arc<super::protection::Grant>>,

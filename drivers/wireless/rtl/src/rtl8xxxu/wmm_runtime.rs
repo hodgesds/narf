@@ -171,7 +171,7 @@ impl Proof {
                 ))
             })?
     }
-    pub(super) async fn fence<T, E, F: Future<Output = Result<T, E>> + Send>(
+    pub(super) async fn fence<T, E, F: Future<Output = Result<T, E>>>(
         &self,
         operation: F,
         map: fn(Error) -> E,

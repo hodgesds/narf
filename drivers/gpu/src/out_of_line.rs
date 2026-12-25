@@ -36,26 +36,46 @@ macro_rules! boxed {
 pub(crate) use boxed;
 
 /// See [`boxed!`].
+/// `F` is retained only as a phantom marker so this type is
+/// `Send`/`Sync` exactly when the erased future is — the same auto
+/// traits `Pin<Box<F>>` had before type erasure (#4035).
 #[must_use = "futures do nothing unless awaited"]
-pub(crate) struct OutOfLine<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
+pub(crate) struct OutOfLine<'a, T, F = ()>(Erased<'a, T>, core::marker::PhantomData<F>);
+
+struct Erased<'a, T>(Pin<Box<dyn Future<Output = T> + 'a>>);
+
+// SAFETY: `Erased` is private and reachable only through `OutOfLine`,
+// whose `PhantomData<F>` gates `Send`/`Sync` on the erased future `F`
+// itself. Polling needs `&mut OutOfLine` and dropping needs ownership,
+// so `&OutOfLine` cannot touch the future.
+unsafe impl<T> Send for Erased<'_, T> {}
+unsafe impl<T> Sync for Erased<'_, T> {}
+// The erased future is heap-pinned behind the box, so moving an
+// `OutOfLine` never moves it, whatever `F`'s own `Unpin` is.
+impl<T, F> Unpin for OutOfLine<'_, T, F> {}
 
 impl<'a, T> OutOfLine<'a, T> {
     /// `make`'s future, built in this frame (not the caller's) into a fresh
     /// allocation.
     #[inline(never)]
-    pub(crate) fn build<F: Future<Output = T> + Send + 'a>(make: impl FnOnce() -> F) -> Self {
+    pub(crate) fn build<F: Future<Output = T> + 'a>(
+        make: impl FnOnce() -> F,
+    ) -> OutOfLine<'a, T, F> {
         let mut slot = Box::<F>::new_uninit();
         slot.write(make());
         // SAFETY: `slot` was initialised by the `write` just above.
-        Self(Box::into_pin(unsafe { slot.assume_init() }))
+        OutOfLine(
+            Erased(Box::into_pin(unsafe { slot.assume_init() })),
+            core::marker::PhantomData,
+        )
     }
 }
 
-impl<T> Future for OutOfLine<'_, T> {
+impl<T, F> Future for OutOfLine<'_, T, F> {
     type Output = T;
 
     #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        self.0.as_mut().poll(cx)
+        self.0 .0.as_mut().poll(cx)
     }
 }

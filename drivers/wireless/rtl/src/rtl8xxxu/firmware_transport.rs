@@ -255,7 +255,7 @@ impl Executable {
     }
     pub(super) async fn fence<T>(
         &self,
-        future: impl core::future::Future<Output = Result<T, Error>> + Send,
+        future: impl core::future::Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         // Type-erased heap future (#4035): polling the caller's future
         // inline inlined its whole state machine into this frame.

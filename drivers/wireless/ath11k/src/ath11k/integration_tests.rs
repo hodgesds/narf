@@ -90,9 +90,9 @@ macro_rules! run {
 }
 
 #[inline(never)]
-fn heap_future<'a, F: Future + Send + 'a>(
+fn heap_future<'a, F: Future + 'a>(
     build: impl FnOnce() -> F,
-) -> core::pin::Pin<alloc::boxed::Box<super::future_heap::HeapFuture<'a, F::Output>>> {
+) -> core::pin::Pin<alloc::boxed::Box<super::future_heap::HeapFuture<'a, F::Output, F>>> {
     // Retain the explicit poll boundary as well as heap storage. Otherwise
     // LTO inlines the large native async poll into the fixture driver.
     alloc::boxed::Box::pin(super::future_heap::build(build))
