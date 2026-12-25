@@ -38,6 +38,8 @@ pub mod namespace;
 pub mod nat;
 pub mod rules;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tcp_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
 /// `enum nf_ip_hook_priorities` (`include/uapi/linux/netfilter_ipv4.h`).
@@ -225,14 +227,20 @@ pub struct PktCtx<'a> {
     /// The netfilter state of a namespace other than the initial one, once
     /// it was looked up.
     netfilter: Option<Option<alloc::sync::Arc<namespace::NetfilterNamespace>>>,
-    /// Optional conntrack entry id assigned by the conntrack hook.
-    /// Downstream hooks (NAT) read this to find the mapping.
-    pub conntrack_id: Option<u64>,
+    /// `skb->_nfct`: the flow that tracking found the packet to be of. Later
+    /// hooks and rules go by it, whatever the packet's addresses are by then;
+    /// without one the packet is invalid.
+    pub(crate) ct: Option<conntrack::CtRef>,
+    /// The same of an IPv6 packet.
+    pub(crate) ct6: Option<conntrack::CtRef<[u8; 16]>>,
     /// Packet mark (`skb->mark`; SO_MARK on the sending socket,
     /// matched by nft `meta mark` and fwmark policy routing).
     pub mark: u32,
     /// `CHECKSUM_UNNECESSARY`: the transport checksum is known to be right.
     pub csum_unnecessary: bool,
+    /// `CHECKSUM_PARTIAL`: the device will finish the transport checksum, whose
+    /// field has the sum of the pseudo-header alone.
+    pub csum_partial: bool,
     /// `IPCB(skb)->frag_max_size`: the packet was reassembled on its way, and
     /// this was the length of its largest fragment. 0 for any other.
     pub frag_max_size: usize,
@@ -256,9 +264,11 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Mut(packet),
             netfilter: None,
-            conntrack_id: None,
+            ct: None,
+            ct6: None,
             mark: 0,
             csum_unnecessary: false,
+            csum_partial: false,
             frag_max_size: 0,
         }
     }
@@ -282,9 +292,11 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Ref(packet),
             netfilter: None,
-            conntrack_id: None,
+            ct: None,
+            ct6: None,
             mark: 0,
             csum_unnecessary: false,
+            csum_partial: false,
             frag_max_size: 0,
         }
     }
@@ -307,6 +319,28 @@ impl<'a> PktCtx<'a> {
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
         self
+    }
+
+    /// The packet comes from an earlier hook point, where it was found to be of
+    /// `ct`.
+    #[inline]
+    pub(crate) fn with_conntrack(mut self, ct: Option<conntrack::CtRef>) -> Self {
+        self.ct = ct;
+        self
+    }
+
+    /// The id of the flow that the packet is of.
+    pub fn conntrack_id(&self) -> Option<u64> {
+        let ipv6 = || self.ct6.as_ref().map(conntrack::CtRef::id);
+        self.ct.as_ref().map(conntrack::CtRef::id).or_else(ipv6)
+    }
+
+    /// Whether the hooks at each of `points` in turn let the packet go on.
+    fn passes(&mut self, points: &[HookPoint]) -> bool {
+        points.iter().all(|point| {
+            self.hook = *point;
+            nf_dispatch(self) == Verdict::Accept
+        })
     }
 
     /// Go on with the datagram that the packet was the last fragment of.
@@ -557,6 +591,19 @@ pub trait Address: Copy + Ord + core::fmt::Debug {
     /// The tuple of the packet's flow, which a later fragment does not show.
     /// `None` when the packet is cut short.
     fn tuple(packet: &[u8]) -> Option<Tuple<Self>>;
+
+    /// The packet without the padding of the link behind it.
+    fn datagram(packet: &[u8]) -> &[u8];
+
+    /// Whether the packet is a part of a datagram that does not show its flow.
+    fn is_part(packet: &[u8]) -> bool;
+
+    /// The checksum over `body`, all that is behind the IP headers of a packet
+    /// with `tuple`: 0 when the one in it is right (`nf_checksum`).
+    fn checksum(tuple: &Tuple<Self>, body: &[u8]) -> u16;
+
+    /// The flow of the packet in `ctx`.
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef<Self>>;
 }
 
 impl Address for [u8; 4] {
@@ -573,6 +620,28 @@ impl Address for [u8; 4] {
 
     fn tuple(packet: &[u8]) -> Option<Tuple> {
         parse_tuple_ipv4(packet)
+    }
+
+    fn datagram(packet: &[u8]) -> &[u8] {
+        ipv4_datagram(packet)
+    }
+
+    /// `ipv4_conntrack_local`: any fragment, as those that are to be
+    /// reassembled were (`IP_NODEFRAG`).
+    fn is_part(packet: &[u8]) -> bool {
+        crate::ip_fragment::is_fragment(packet)
+    }
+
+    fn checksum(tuple: &Tuple, body: &[u8]) -> u16 {
+        if tuple.proto == IPPROTO_ICMP {
+            return crate::pkt::ip_checksum(body);
+        }
+        let Tuple { src_ip, dst_ip, .. } = *tuple;
+        crate::pkt_tcp::ipv4_pseudo_checksum_proto(src_ip, dst_ip, tuple.proto, body)
+    }
+
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef> {
+        &mut ctx.ct
     }
 }
 
@@ -607,6 +676,30 @@ impl Address for [u8; 16] {
             dst_port,
             proto,
         })
+    }
+
+    fn datagram(packet: &[u8]) -> &[u8] {
+        match packet {
+            [_, _, _, _, high, low, ..] => match usize::from(u16::from_be_bytes([*high, *low])) {
+                // A jumbogram.
+                0 => packet,
+                len => packet.get(..40 + len).unwrap_or(packet),
+            },
+            _ => packet,
+        }
+    }
+
+    /// `ipv6_skip_exthdr` tells of a fragment behind the first one alone.
+    fn is_part(packet: &[u8]) -> bool {
+        Self::transport(packet).is_some_and(|(_, _, later_fragment)| later_fragment)
+    }
+
+    fn checksum(tuple: &Tuple<Self>, body: &[u8]) -> u16 {
+        crate::pkt_ipv6::pseudo_checksum(tuple.src_ip, tuple.dst_ip, tuple.proto, body)
+    }
+
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef<Self>> {
+        &mut ctx.ct6
     }
 }
 
@@ -650,7 +743,8 @@ pub fn ipv6_transport(packet: &[u8], skip_auth: bool) -> Option<(u8, usize, bool
 }
 
 /// `NF_HOOK` for an IPv6 packet, its header first, at each of `points` in
-/// turn. False when a hook does not let it go on.
+/// turn. False when a hook does not let it go on. Its checksums need not be
+/// right: this host made it.
 pub(crate) fn ipv6_passes(
     net_ns_id: u64,
     points: &[HookPoint],
@@ -658,14 +752,33 @@ pub(crate) fn ipv6_passes(
     iface_out: &str,
     packet: &[u8],
 ) -> bool {
+    ipv6_hooks(net_ns_id, points, iface_in, iface_out, packet, true, None).is_some()
+}
+
+/// [`ipv6_passes`] for a packet that earlier points found to be of the flow
+/// `ct`, if any, or that comes from the wire, its transport checksum known to
+/// be right if `csum_unnecessary`. `None` when a hook does not let it go on, or
+/// else its flow, for the points after these.
+pub(crate) fn ipv6_hooks(
+    net_ns_id: u64,
+    points: &[HookPoint],
+    iface_in: &str,
+    iface_out: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+    ct: Option<conntrack::CtRef<[u8; 16]>>,
+) -> Option<Option<conntrack::CtRef<[u8; 16]>>> {
     if !filter::meets_ipv6(net_ns_id) {
-        return true;
+        return Some(ct);
     }
-    points.iter().all(|point| {
-        let mut ctx =
-            PktCtx::new_ipv6_ref(*point, iface_in, iface_out, packet).with_net_ns(net_ns_id);
-        nf_dispatch(&mut ctx) == Verdict::Accept
-    })
+    let first = *points.first()?;
+    let mut ctx = PktCtx::new_ipv6_ref(first, iface_in, iface_out, packet).with_net_ns(net_ns_id);
+    ctx.csum_unnecessary = csum_unnecessary;
+    ctx.ct6 = ct;
+    if first == HookPoint::PreRouting && iface_in == "lo" {
+        ctx.ct6 = conntrack::looped6(net_ns_id, packet);
+    }
+    ctx.passes(points).then_some(ctx.ct6)
 }
 
 /// [`ipv6_passes`] for an IPv4 packet. Its checksums need not be right: it is
@@ -677,11 +790,15 @@ pub(crate) fn ipv4_passes(
     iface_out: &str,
     packet: &[u8],
 ) -> bool {
-    points.iter().all(|point| {
-        let mut ctx =
-            PktCtx::new_ipv4_ref(*point, iface_in, iface_out, packet).with_net_ns(net_ns_id);
-        nf_dispatch(&mut ctx) == Verdict::Accept
-    })
+    let Some(first) = points.first() else {
+        return true;
+    };
+    let mut ctx = PktCtx::new_ipv4_ref(*first, iface_in, iface_out, packet).with_net_ns(net_ns_id);
+    ctx.csum_unnecessary = true;
+    if *first == HookPoint::PreRouting && iface_in == "lo" {
+        ctx.ct = conntrack::looped(net_ns_id, packet);
+    }
+    ctx.passes(points)
 }
 
 /// Where a packet that this host sends meets the hooks.
@@ -737,18 +854,28 @@ pub fn ipv4_is_later_fragment(packet: &[u8]) -> bool {
     packet.len() >= 8 && u16::from_be_bytes([packet[6], packet[7]]) & 0x1FFF != 0
 }
 
+/// The IPv4 datagram at the beginning of `packet`: what comes after its total
+/// length is padding of the link (`ip_rcv_core` trims it). A datagram too long
+/// for that field says 0 there.
+pub fn ipv4_datagram(packet: &[u8]) -> &[u8] {
+    match packet {
+        [_, _, high, low, ..] => match usize::from(u16::from_be_bytes([*high, *low])) {
+            0 => packet,
+            len => packet.get(..len).unwrap_or(packet),
+        },
+        _ => packet,
+    }
+}
+
 /// Extract the 5-tuple from an IPv4 packet, locating the L4 header via
 /// the IHL. For ICMP the "src/dst port" fields are repurposed:
 /// `src_port = (type<<8)|code`, `dst_port = id`. A non-first fragment has
 /// no L4 header, so its ports are reported as 0 rather than read out of
-/// payload bytes. Returns `None` if the packet is too short or its header
-/// length is malformed.
+/// payload bytes, and a protocol without ports has the ports 0. Returns `None`
+/// if the packet is too short or its header length is malformed.
 pub fn parse_tuple_ipv4(packet: &[u8]) -> Option<Tuple> {
     let ihl = ipv4_l4_offset(packet)?;
     let later_fragment = ipv4_is_later_fragment(packet);
-    if !later_fragment && packet.len() < ihl + 4 {
-        return None;
-    }
     let proto = packet[IPV4_OFF_PROTO];
     let src_ip = [
         packet[IPV4_OFF_SRC],
@@ -774,6 +901,9 @@ pub fn parse_tuple_ipv4(packet: &[u8]) -> Option<Tuple> {
     let l4 = &packet[ihl..];
     match L4Proto::from_u8(proto) {
         L4Proto::Tcp | L4Proto::Udp => {
+            if l4.len() < 4 {
+                return None;
+            }
             let src_port = u16::from_be_bytes([l4[L4_OFF_SPORT], l4[L4_OFF_SPORT + 1]]);
             let dst_port = u16::from_be_bytes([l4[L4_OFF_DPORT], l4[L4_OFF_DPORT + 1]]);
             Some(Tuple {
