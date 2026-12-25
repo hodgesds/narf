@@ -928,7 +928,7 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
         }
     }
     for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
-        let Some((node, at)) = choose(&mut routes, &dst, &mut false) else {
+        let Some((node, at)) = choose(&mut routes, &dst, None, &mut false) else {
             continue;
         };
         let from = &routes.items(node)[at].route;
@@ -1007,7 +1007,7 @@ mod silent_router_tests {
             (SINCE + ROUTER_PROBE_NS + 1, false),
         ] {
             let mut ask = false;
-            let found = find_rr_leaf(&mut routes, now, Some(&mut ask));
+            let found = find_rr_leaf(&mut routes, None, now, Some(&mut ask));
             if found.is_some() {
                 return TestResult::Fail("a silent router counted as one that answers");
             }
@@ -1015,7 +1015,7 @@ mod silent_router_tests {
                 return TestResult::Fail("a silent router is not asked again once a minute");
             }
         }
-        if find_rr_leaf(&mut routes, SINCE, None) != Some(0) {
+        if find_rr_leaf(&mut routes, None, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");
         }
         TestResult::Pass
