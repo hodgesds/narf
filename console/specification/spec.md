@@ -210,6 +210,9 @@ pub fn vt::set_select_ops(ops: &'static VtSelectOps);
 pub fn vt::select_ops() -> Option<&'static VtSelectOps>;
 pub fn vt::kmsg_vt() -> u32;                      // where kernel messages go; 0: foreground
 pub fn vt::set_kmsg_vt(vt: u32);                  // TIOCL_SETKMSGREDIRECT
+pub fn vt::blanked() -> bool;                     // the console shows an empty screen
+pub fn vt::set_blanked(on: bool);                 // from the next draw on
+pub fn vt::redraw();
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's

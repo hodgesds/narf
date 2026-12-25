@@ -160,7 +160,7 @@ as many columns and rows as there is room for. `console::cursor::blink()` turns 
 cursor of the shown VT on or off and says for how many milliseconds, `None` while none
 blinks: a VT in graphics mode or without its framebuffer has no timer. The console shows
 a selection (`narf_console::vt::VtSelectOps`), and forgets it with the next output, switch
-or change of size. Between `console::set_painting(false)` and
+or change of size. While `narf_console::vt::blanked()`, nothing but the background is drawn. Between `console::set_painting(false)` and
 `set_painting(true)`, while a display driver has the pixels, the console goes on
 keeping the text and touches no pixel; `repaint_installed` then paints what was
 written meanwhile. `set_reserved` fits every screen, and a newly

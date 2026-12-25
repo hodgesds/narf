@@ -17,7 +17,7 @@ impl FbConsole {
     fn blinks(&self) -> Option<u16> {
         const CUR_SW: u32 = 0x10;
         let shape = self.shown()?.vc.cursor_shape();
-        let may = self.painting && vt::cursor_may_blink();
+        let may = self.painting && vt::cursor_may_blink() && !vt::blanked();
         shape
             .filter(|(kind, _)| may && kind & CUR_SW == 0)
             .map(|(_, ms)| ms)

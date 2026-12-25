@@ -295,8 +295,6 @@ fn keyboard_device_ioctl(cmd: u32, arg: usize) -> Result<u64, FsError> {
 /// `tioclinux`: what the byte at `arg` says.
 ///
 /// The console keeps no lines to scroll back to, as fbcon.
-///
-/// LINUX-GAP: TIOCL_BLANKSCREEN is -EINVAL, and the screen is never blank.
 fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     if !is_callers_ctty(port) && !crate::caller_capable(CAP_SYS_ADMIN) {
         return Err(FsError::OperationNotPermitted);
@@ -342,8 +340,16 @@ fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
         17 => narf_console::vt::kmsg_vt() as u8,
         // TIOCL_GETFGCONSOLE counts from 0.
         12 => return Ok(u64::from(crate::vt::active_vt() - 1)),
-        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN.
-        4 | 15 => return Ok(0),
+        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKSCREEN, TIOCL_BLANKEDSCREEN.
+        4 => {
+            crate::vt_blank::unblank();
+            return Ok(0);
+        }
+        14 => {
+            crate::vt_blank::blank_until_asked();
+            return Ok(0);
+        }
+        15 => return Ok(u64::from(crate::vt_blank::blanked())),
         // TIOCL_GETBRACKETEDPASTE, of the VT of the file.
         16 => return Ok(port.vt().map_or(0, |vt| u64::from(vt_modes(vt).1))),
         _ => return Err(FsError::InvalidData),

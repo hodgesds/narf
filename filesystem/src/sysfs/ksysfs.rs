@@ -77,6 +77,16 @@ fn add_panic_params() {
     );
 }
 
+/// `core_param(consoleblank, blankinterval, int, 0444)`.
+fn add_console_params() {
+    add_core_param_rw(
+        "consoleblank",
+        0o444,
+        || format!("{}\n", crate::vt_blank::interval()),
+        |_| Err(FsError::PermissionDenied),
+    );
+}
+
 /// `address_bits_show`: `sizeof(void *) * 8`.
 fn address_bits() -> String {
     format!("{}\n", core::mem::size_of::<*const u8>() * 8)
@@ -139,6 +149,7 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
         int_text(gp_mode::normal_after_boot())
     });
     add_panic_params();
+    add_console_params();
     super::kernel_irq::populate(kernel);
     #[cfg(feature = "cgroup")]
     {

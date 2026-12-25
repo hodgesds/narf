@@ -70,6 +70,7 @@ pub(crate) fn select_ioctl(port: &TtyPort, arg: usize) -> Result<(), FsError> {
 
 /// `vc_selection`: `ends` are columns and rows that count from 1.
 pub(crate) fn select(port: &TtyPort, mode: u16, ends: [(u16, u16); 2]) -> Result<(), FsError> {
+    crate::vt_blank::poke();
     let vt = crate::vt::active_vt();
     let (Some(ops), Some(text)) = (select_ops(), narf_console::vt_text(vt)) else {
         return Err(FsError::InvalidData);
@@ -246,6 +247,7 @@ pub(crate) struct Paste {
 
 impl Paste {
     pub(crate) fn new(vt: u32) -> Self {
+        crate::vt_blank::poke();
         let mut text = Vec::new();
         if let Some(selected) = SELECTED.lock().as_ref() {
             let brackets = select_ops().is_some_and(|ops| (ops.modes)(vt).1);

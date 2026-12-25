@@ -601,7 +601,7 @@ pub fn repaint_installed(_vt: u32) {
         // A smaller grid (`VT_RESIZE`) does not cover all that was drawn over.
         c.progress.margins = Some(0);
         // The header band above the text region was drawn over too.
-        if c.header_px > 0 {
+        if c.header_px > 0 && !narf_console::vt::blanked() {
             let height = TOP_PX_OFFSET + c.header_px;
             crate::splash::repaint_pinned(&mut c.fb, height);
         }
@@ -680,7 +680,8 @@ fn lock_for_print() -> (Option<Installed>, bool) {
 
 /// Hook for `narf-console` / kernel-log fan-out (`vt_console_print`): put `bytes` on the
 /// screen of the VT that shows kernel messages, in memory. The caller has them drawn
-/// ([`draw`]) once it holds no lock. Only a dying CPU draws here.
+/// ([`draw`]) once it holds no lock. Only a dying CPU draws here, and shows a screen that
+/// was blank (`unblank_screen`).
 pub fn print(bytes: &[u8]) {
     let (mut g, dying) = lock_for_print();
     let Some(c) = g.as_deref_mut().and_then(Option::as_mut) else {
@@ -688,6 +689,7 @@ pub fn print(bytes: &[u8]) {
     };
     if dying {
         c.print(c.kmsg_target(), bytes);
+        narf_console::vt::set_blanked(false);
         // In graphics mode too: the report comes first.
         if narf_console::vt::has_framebuffer() {
             c.draw_all();
@@ -734,6 +736,7 @@ pub fn draw() {
             c.progress.margins = Some(0);
         }
         c.show_cursor();
+        c.blank_bands();
     }
     draw_changed();
 }

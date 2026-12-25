@@ -32,6 +32,10 @@ pub(super) struct Progress {
     pub(super) margins: Option<u32>,
     /// The colors that the cells were drawn with.
     palette: Palette,
+    /// Nothing was drawn but the background (`fbcon_blanked`), of the text and of the
+    /// bands around it.
+    blank: bool,
+    blank_bands: bool,
 }
 
 /// How a cell is drawn: its glyph, the hardware's colors of the character and the
@@ -118,6 +122,11 @@ impl FbConsole {
             screen.drawn.fill(NOTHING);
             changed = 0..screen.vc.size().1;
         }
+        let blank = narf_console::vt::blanked();
+        if progress.blank != blank {
+            progress.blank = blank;
+            changed = 0..screen.vc.size().1;
+        }
         let Screen { vc, drawn } = screen;
         let (cols, rows) = vc.size();
         let mut note = |rows: Range<u32>| {
@@ -131,7 +140,7 @@ impl FbConsole {
         if !changed.is_empty() {
             note(changed);
         }
-        let shape = vc.cursor_shape().filter(|_| progress.cursor_on);
+        let shape = vc.cursor_shape().filter(|_| progress.cursor_on && !blank);
         let cursor = shape.map(|_| vc.here());
         if progress.cursor != cursor {
             for at in [progress.cursor, cursor].into_iter().flatten() {
@@ -147,7 +156,12 @@ impl FbConsole {
             let row = progress.rows.start;
             for col in 0..cols {
                 let at = (row * cols + col) as usize;
-                let mut cell = vc.cells()[at];
+                // `fbcon_generic_blank`: a space in black on black.
+                let mut cell = if blank {
+                    u16::from(b' ')
+                } else {
+                    vc.cells()[at]
+                };
                 let mut under = 0;
                 if let Some((shape, _)) = shape.filter(|_| cursor == Some(at)) {
                     cell = soft_cursor(shape, cell);
@@ -171,6 +185,26 @@ impl FbConsole {
         }
         progress.rows = 0..0;
         false
+    }
+
+    /// Clear the header and the footer when the screen goes blank, and paint the header
+    /// again afterwards. The footer's painter does that itself.
+    pub(super) fn blank_bands(&mut self) {
+        let blank = narf_console::vt::blanked();
+        if !self.painting || self.progress.blank_bands == blank {
+            return;
+        }
+        self.progress.blank_bands = blank;
+        let (width, top, bg) = (self.fb.width, self.text_top(), self.background());
+        if blank && self.header_px > 0 {
+            self.fb.fill_rect(0, 0, width, top, bg);
+        } else if self.header_px > 0 {
+            crate::splash::repaint_pinned(&mut self.fb, top);
+        }
+        if blank {
+            let bottom = top + self.text_height();
+            self.fb.fill_rect(0, bottom, width, self.footer_px, bg);
+        }
     }
 
     /// `fbcon_clear_margins`: the part of the text region that the grid leaves free, from

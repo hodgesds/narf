@@ -373,3 +373,20 @@ pub fn kmsg_vt() -> u32 {
 pub fn set_kmsg_vt(vt: u32) {
     KMSG_VT.store(vt, Ordering::Release);
 }
+
+/// `console_blanked`: the console shows an empty screen.
+static BLANKED: AtomicBool = AtomicBool::new(false);
+
+pub fn blanked() -> bool {
+    BLANKED.load(Ordering::Acquire)
+}
+
+/// `con_blank`: the console shows an empty screen or the text from the next draw on.
+pub fn set_blanked(on: bool) {
+    BLANKED.store(on, Ordering::Release);
+}
+
+/// Have the console draw what changed. Called with no lock held.
+pub fn redraw() {
+    crate::draw_vt();
+}

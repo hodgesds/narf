@@ -7041,6 +7041,8 @@ fn boot_userspace_init() {
     // Alt+Fn, and ^C on a console, act when the key arrives.
     let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
     narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
+    let blank = narf_filesystem::vt_blank::spawn_task();
+    narf_userspace::handlers::set_proc_comm(blank.raw(), "consoleblank");
     let cursor = narf_fb::vt_cursor::spawn();
     narf_userspace::handlers::set_proc_comm(cursor.raw(), "fbcon_cursor");
     // Install the process OOM policy so the kswapd pump can kill the

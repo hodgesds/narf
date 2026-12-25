@@ -1926,7 +1926,9 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
 for the state of the console, selects text on the VT in the foreground, pastes it, and
 says where kernel messages go. A paste waits for room in the input of its tty
-(`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
+(`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. The screen goes blank
+`consoleblank=` seconds after the last key, or for a program, until a key or a program
+shows the text again (`vt_blank::spawn_task`); `VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
 about the font of the VT and its Unicode map, and `GIO_CMAP`, `GIO_SCRNMAP`, `GIO_UNISCRNMAP`
 and their `PIO_` counterparts about the colors and the screen map of all VTs
 (`narf_console::vt::VtFontOps`); `ENOSYS` where that needs a framebuffer console and there is
@@ -1937,7 +1939,7 @@ that the screen has no room for (`vt::resize_all`); it is the VT's `winsize` the
 (`console_tty::vt_size_changed`). `TIOCSWINSZ` on a VT does the same for that VT alone
 (`console_tty::set_winsize`). `/sys/class/graphics/fbcon` (`sysfs::populate_fbcon`) says
 whether the cursor of the text console blinks.
-`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+`VT_WAITEVENT` waits for a switch, a blank screen or a change of the size, whatever made it
 (`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
 as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and

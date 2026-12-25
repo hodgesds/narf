@@ -1091,6 +1091,7 @@ pub(crate) fn deliver_keys(active: u32) {
         let Some(k) = narf_input::pop_key() else {
             break;
         };
+        crate::vt_blank::ask_poke();
         if let Some(act) = crate::vt::press_key(active, &k, &mut typed) {
             ACT_KEYS.lock().push((active, act));
         }
@@ -1161,11 +1162,10 @@ pub fn vt_event(vt: u32, event: narf_console::vt::VtEvent) {
                 _ => acts.push((vt, ActKey::Switch(to))),
             }
         }
-        // There is no speaker, and the screen is never blank.
-        VtEvent::Bell { .. }
-        | VtEvent::BlankAfter(_)
-        | VtEvent::PowerDownAfter(_)
-        | VtEvent::Unblank => return,
+        VtEvent::BlankAfter(seconds) => crate::vt_blank::set_interval(seconds),
+        VtEvent::Unblank => crate::vt_blank::ask_poke(),
+        // There is no speaker, and nothing powers the monitor down.
+        VtEvent::Bell { .. } | VtEvent::PowerDownAfter(_) => return,
     }
     narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_IN);
 }
@@ -1191,6 +1191,7 @@ pub fn keyboard_work() {
         }
     }
     crate::vt::show_lamps();
+    crate::vt_blank::poke_if_asked();
     let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
     let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),

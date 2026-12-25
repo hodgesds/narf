@@ -469,3 +469,25 @@ kernel_test_in!(
     "graphics/console",
     smoke_console_selection_goes_with_the_next_output
 );
+
+/// A blank screen is the background alone, and the text is on it again afterwards.
+fn smoke_console_blank_screen_shows_no_text() -> TestResult {
+    use narf_console::vt::{blanked, set_blanked};
+    let before = blanked();
+    set_blanked(false);
+    let mut pixels = blank();
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    con.write_bytes(b"AB\nCD");
+    set_blanked(true);
+    con.write_bytes(b"\nEF");
+    let empty = pixels == picture(b"", Pixel32::WHITE);
+    set_blanked(false);
+    con.draw_all();
+    let text = pixels == picture(b"AB\nCD\nEF", Pixel32::WHITE);
+    set_blanked(before);
+    if !empty || !text {
+        return TestResult::Fail("blanking is not about the whole text, or not undone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_blank_screen_shows_no_text);

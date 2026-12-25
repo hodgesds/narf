@@ -209,6 +209,7 @@ fn notify_switch(old: u32, target: u32) {
     if show_active() {
         narf_console::fb_release_from_user();
     }
+    crate::vt_blank::mode_changed(target);
     crate::sysfs::notify_tty_active();
     ACTIVE_CHANGED.notify(1);
     post_event(VT_EVENT_SWITCH, old, target);
@@ -349,6 +350,8 @@ pub fn release_display(vt: u32, response: u64) -> Result<(), ()> {
 
 /// `VT_WAITEVENT`'s events (`include/uapi/linux/vt.h`).
 const VT_EVENT_SWITCH: u32 = 0x01;
+pub(crate) const VT_EVENT_BLANK: u32 = 0x02;
+pub(crate) const VT_EVENT_UNBLANK: u32 = 0x04;
 const VT_EVENT_RESIZE: u32 = 0x08;
 const VT_MAX_EVENT: u32 = 0x0F;
 
@@ -363,7 +366,7 @@ static EVENT_POSTED: Readiness = Readiness::new(0);
 
 /// `vt_event_post`. A wait that has not ended yet has the last event that it is
 /// for. Runs under no VT lock.
-fn post_event(event: u32, old: u32, new: u32) {
+pub(crate) fn post_event(event: u32, old: u32, new: u32) {
     let mut wake = false;
     for (mask, got) in EVENT_WAITS.lock().values_mut() {
         if *mask & event != 0 {
@@ -415,8 +418,7 @@ impl Drop for WaitEvent {
 }
 
 /// `VT_WAITEVENT`: sleep until one of the events in `mask` comes, or a signal
-/// (`EINTR`). A bit that is no event is `EINVAL`. The screen is never blanked, so
-/// `VT_EVENT_BLANK` and `VT_EVENT_UNBLANK` do not come.
+/// (`EINTR`). A bit that is no event is `EINVAL`.
 pub(crate) async fn wait_event(mask: u32) -> Result<VtEvent, crate::FsError> {
     if mask & !VT_MAX_EVENT != 0 {
         return Err(crate::FsError::InvalidData);
@@ -582,6 +584,7 @@ pub fn set_kd_mode(vt: u32, mode: u32) -> Result<(), ()> {
         }
     }
     show_active();
+    crate::vt_blank::mode_changed(vt);
     if !graphics {
         narf_console::notify_vt_switch(vt);
     }
@@ -682,6 +685,7 @@ pub fn __reset_for_test() {
     s.pending = None;
     s.owners.clear();
     drop(s);
+    crate::vt_blank::__reset_for_test();
     DONT_SWITCH.store(false, Ordering::Release);
     show_active();
     *KBD.lock() = Kbd::new();

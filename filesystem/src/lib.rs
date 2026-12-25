@@ -156,6 +156,7 @@ mod tmpfs_mpol;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod vt_blank;
 mod vt_select;
 mod vt_select_tests;
 pub mod write_count;
