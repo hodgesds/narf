@@ -64,6 +64,8 @@ Qualcomm (QCA) variant. Further class drivers cover CCID smart-card
 readers (with T=0 and T=1 protocol handling), fingerprint-reader
 transports and the WBDI biometric wrapper, Xbox gamepads (xpad), and
 USB-to-serial bridge chips (FTDI, CP210x, PL2303, CH341) exposed as TTYs.
+HID interfaces that no class driver claims are raw HID devices; PlayStation
+controllers among them are handed to `narf_input_driver::playstation`.
 
 Host-controller and class code is written from the public USB
 specifications; since NARF's relicense to GPL-2.0-or-later, explicitly

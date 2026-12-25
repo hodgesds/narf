@@ -1679,6 +1679,9 @@ also consult upstream Linux GPL sources.
   - `UsbHidTransport` is `usbhid_output_report` (interrupt OUT, a
     leading 0 ID not sent but counted) and `usbhid_raw_request`
     (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted).
+    Interrupt-OUT reports go one at a time: the endpoint has one buffer.
+  - A device that `narf_input_driver::playstation::handles` is also given to
+    that driver (`HidDevice::bind`), beside its hidraw node.
   - Raw-bound devices stay out of idle suspend.
   - The boot-keyboard binding also registers its interface
     (`register_binder_interface`) and tees every report, so a
