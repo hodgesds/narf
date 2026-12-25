@@ -288,10 +288,15 @@ supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
-(a second listener on the chain is `EBUSY`). The listener serves
+(a second listener on the chain is `EBUSY`). When the last descriptor of the
+listener is closed, the calls that wait for its answer and all later ones end
+with `ENOSYS`, and the chain may get another listener. When no task has the
+filter any more, the listener polls `POLLHUP` and a receive is `ENOENT`. The
+listener serves
 `SECCOMP_IOCTL_NOTIF_RECV`, `SECCOMP_IOCTL_NOTIF_SEND`, and
 `SECCOMP_IOCTL_NOTIF_ID_VALID`: received records use the 80-byte
-`seccomp_notif` layout, IDs are unique per listener and stale after a response,
+`seccomp_notif` layout, which has to be zero before, name the task by its number
+in the receiver's pid namespace (0 if it has none there), IDs are unique per listener and stale after a response,
 and a response either emulates a return or uses `CONTINUE` to dispatch the
 original syscall. Forked tasks share the filter's listener and therefore feed
 one notification stream. A tracer which opted into `PTRACE_O_TRACESECCOMP`
