@@ -31,6 +31,9 @@
 //! - JPEG: `amdgpu_jpeg_dec_parse_cs` on a kernel copy of each IB (PACKETJ
 //!   type 0/3 to the JPEG register window outside the atomic range, or the
 //!   NOP), executed from the copy at VMID 0 with data at the client's VMID.
+//!   Stricter than Linux: every register that is not the decoder's (fence,
+//!   ring, IB, VMID and memory addresses, the encoder) is refused as well
+//!   (`check_jpeg_ib`).
 //! - encode: nothing (Linux has no parser for the VCN 3.0 encode rings).
 //!
 //! The decoder reads messages in place, as Linux does: a client that
@@ -197,6 +200,48 @@ pub fn parse_jpeg_ib(ib: &[u32]) -> Result<(), MsgError> {
             6 if packet == PACKETJ_NOP => {}
             _ => return Err(MsgError::JpegPacket),
         }
+    }
+    Ok(())
+}
+
+/// JPEG 2.0/3.0 registers a client IB never writes, although Linux's
+/// `amdgpu_jpeg_dec_parse_cs` lets them through: the IB runs as a kernel copy
+/// at VMID 0, and these hold what the kernel's own frame programs around it
+/// (jpeg_v2_0.h) or what every client's jobs share. RDNA4 has the same rule
+/// for its offsets (`amdgpu_jpeg_navi48::validate_ib`).
+///
+/// Above the decoder's own block (0x4000..=0x403f) everything is the kernel's
+/// but the six registers Mesa's decoder (`radeon_vcn_dec_jpeg.c`,
+/// `send_cmd_*_direct`) writes there: the IB's condition registers
+/// (UVD_JRBC_IB_COND_RD_TIMER/REF_DATA, 0x408e/0x408f) and the bitstream and
+/// target addresses (UVD_LMI_JPEG_READ/WRITE_64BIT_BAR, 0x40e0..=0x40e3),
+/// which the decoder accesses at the client's VMID.
+const JPEG_KERNEL_REGS: [core::ops::RangeInclusive<u32>; 5] = [
+    // JPEG_DEC_GFX10_ADDR_CONFIG: set once, by the kernel, for every client.
+    0x4026..=0x4026, // linux: n/a (mmJPEG_DEC_GFX10_ADDR_CONFIG)
+    // UVD_JPEG_GPCOM_CMD/DATA0/DATA1: the fence write and the trap.
+    0x4029..=0x402b, // linux: mmUVD_JPEG_GPCOM_CMD_INTERNAL_OFFSET
+    // The encoder, then UVD_JRBC_*: ring pointers and control, IB_SIZE,
+    // RB_REF_DATA, RB_COND_RD_TIMER, STATUS.
+    0x4040..=0x408d, // linux: n/a (up to the JRBC block's IB condition pair)
+    // Preemption, RB_SIZE, the LMI VMIDs and controls.
+    0x4090..=0x40df, // linux: n/a (LMI block around mmUVD_LMI_JRBC_IB_VMID_INTERNAL_OFFSET)
+    // Ring, IB and memory addresses, the memory interface, interrupts and
+    // clocks, to the end of the window.
+    0x40e4..=JPEG_REG_END, // linux: n/a (LMI block from mmUVD_LMI_JRBC_IB_64BIT_BAR_LOW on)
+];
+
+/// [`parse_jpeg_ib`] for a JPEG 2.0/3.0 ring, less [`JPEG_KERNEL_REGS`].
+pub fn check_jpeg_ib(ib: &[u32]) -> Result<(), MsgError> {
+    parse_jpeg_ib(ib)?;
+    let kernel = |packet: u32| {
+        packet != PACKETJ_NOP
+            && JPEG_KERNEL_REGS
+                .iter()
+                .any(|regs| regs.contains(&(packet & 0x3ffff)))
+    };
+    if ib.chunks(2).any(|pair| kernel(pair[0])) {
+        return Err(MsgError::JpegPacket);
     }
     Ok(())
 }
@@ -511,7 +556,7 @@ pub async fn submit(
             }
             for ib in &ibs {
                 let words = read_words(vm, ib.va, ib.dwords)?;
-                parse_jpeg_ib(&words).map_err(|_| FsError::InvalidData)?;
+                check_jpeg_ib(&words).map_err(|_| FsError::InvalidData)?;
                 copies.push(words);
             }
         }

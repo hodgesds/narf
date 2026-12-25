@@ -372,12 +372,19 @@ static IFACE_COUNTERS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IPV6_IFADDR_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IPV6_ROUTE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CONNTRACK_HOOK: AtomicUsize = AtomicUsize::new(0);
+static CONNTRACK_COUNT: OnceLock<fn(u64) -> usize> = OnceLock::new();
 static SNMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IGMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IGMP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static TCP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static UDP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static RAW6_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what `/proc/sys/net/netfilter/nf_conntrack_count` shows for a
+/// network namespace.
+pub fn install_conntrack_count(count: fn(u64) -> usize) {
+    let _ = CONNTRACK_COUNT.set(count);
+}
 
 /// Install the per-subsystem snapshot hooks. Called by the net
 /// crate's init path before `register_all()` exposes the files.
@@ -1180,20 +1187,33 @@ fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+fn render_nf_conntrack_count(namespace: u64) -> Vec<u8> {
+    let count = CONNTRACK_COUNT.get().map_or(0, |count| count(namespace));
+    alloc::format!("{count}\n").into_bytes()
+}
+
 // ── Public registration ─────────────────────────────────────────
 
 /// Selection retained until the last reference to the open table is dropped.
 #[derive(Debug)]
 pub enum TableNamespace {
     Initial,
-    Private(Arc<dyn crate::NsObject>),
+    /// A namespace, and the host's ids of the root its files belong to.
+    Private(Arc<dyn crate::NsObject>, (u32, u32)),
 }
 
 impl TableNamespace {
     fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
-            Self::Private(namespace) => namespace.ns_id(),
+            Self::Private(namespace, _) => namespace.ns_id(),
+        }
+    }
+
+    fn root(&self) -> (u32, u32) {
+        match self {
+            Self::Initial => (0, 0),
+            Self::Private(_, root) => *root,
         }
     }
 }
@@ -1221,13 +1241,22 @@ pub(super) fn callers_net_ns_id() -> Option<u64> {
 #[derive(Debug)]
 struct NetworkTable(fn(u64) -> Vec<u8>);
 
-impl ProcFile for NetworkTable {
-    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
-        Some(Arc::new(OpenNetworkTable {
+impl NetworkTable {
+    /// The table of `target`'s namespace, as a file with the mode `perms`.
+    fn open(&self, target: Option<u64>, perms: u16) -> Option<OpenNetworkTable> {
+        Some(OpenNetworkTable {
             namespace: resolve_namespace(target)?,
             render: self.0,
             contents: IrqSafeSpinLock::new(None),
-        }))
+            perms,
+            owners: (0, 0),
+        })
+    }
+}
+
+impl ProcFile for NetworkTable {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        Some(Arc::new(self.open(target, 0o444)?))
     }
 
     fn read(&self) -> Vec<u8> {
@@ -1240,9 +1269,19 @@ struct OpenNetworkTable {
     namespace: TableNamespace,
     render: fn(u64) -> Vec<u8>,
     contents: IrqSafeSpinLock<Option<Vec<u8>>>,
+    perms: u16,
+    owners: (u32, u32),
 }
 
 impl ProcFile for OpenNetworkTable {
+    fn perms(&self) -> u16 {
+        self.perms
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        self.owners
+    }
+
     fn read(&self) -> Vec<u8> {
         (self.render)(self.namespace.id())
     }
@@ -1277,7 +1316,7 @@ struct PrivateNetworkTable(NetworkTable);
 
 impl ProcFile for PrivateNetworkTable {
     fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
-        self.0.net_view(target)
+        Some(Arc::new(self.0.open(target, self.perms())?))
     }
 
     fn read(&self) -> Vec<u8> {
@@ -1292,6 +1331,27 @@ impl ProcFile for PrivateNetworkTable {
 /// [`register_table`] for a mode-0600 table.
 pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
     register_proc(path, Arc::new(PrivateNetworkTable(NetworkTable(render))));
+}
+
+/// `/proc/net/nf_conntrack` (`nf_conntrack_standalone_init_proc`): 0440, and
+/// the network namespace's own root has it.
+#[derive(Debug)]
+struct ConntrackTable;
+
+impl ProcFile for ConntrackTable {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        let mut table = NetworkTable(render_nf_conntrack).open(target, self.perms())?;
+        table.owners = table.namespace.root();
+        Some(Arc::new(table))
+    }
+
+    fn read(&self) -> Vec<u8> {
+        NetworkTable(render_nf_conntrack).read()
+    }
+
+    fn perms(&self) -> u16 {
+        0o440
+    }
 }
 
 /// A per-device network table rendered by name (e.g.
@@ -1355,7 +1415,11 @@ pub fn register_all() {
     register_table("net/snmp6", render_snmp6);
     register_table("net/sockstat", render_sockstat);
     register_table("net/sockstat6", render_sockstat6);
-    register_table("net/nf_conntrack", render_nf_conntrack);
+    register_proc("net/nf_conntrack", Arc::new(ConntrackTable));
+    register_table(
+        "sys/net/netfilter/nf_conntrack_count",
+        render_nf_conntrack_count,
+    );
 }
 
 // ── Tests ───────────────────────────────────────────────────────
@@ -1970,6 +2034,31 @@ fn smoke_proc_net_device_file_stays_in_its_namespace() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/net",
     smoke_proc_net_device_file_stays_in_its_namespace
+);
+
+/// A table looked up in `/proc/net` has the mode it was registered with.
+fn smoke_network_tables_keep_their_mode() -> TestResult {
+    use crate::DirOps;
+    fn nothing(_: u64) -> Vec<u8> {
+        Vec::new()
+    }
+    register_all();
+    register_private_table("net/private_smoke", nothing);
+    let dir = crate::procfs::ProcDynamicDir {
+        path_components: alloc::vec![String::from("net")],
+    };
+    let modes = ["tcp", "nf_conntrack", "private_smoke"]
+        .map(|name| dir.lookup(name).map(|file| file.stat().mode.perms));
+    let _ = crate::procfs::unregister_proc("net/private_smoke");
+    if modes == [Some(0o444), Some(0o440), Some(0o600)] {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("a network table shows another mode than its own")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_network_tables_keep_their_mode
 );
 
 fn smoke_subsystem_can_unregister_file() -> TestResult {

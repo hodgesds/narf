@@ -516,8 +516,9 @@ impl<B: Backend> Session<B> {
                 }
                 None
             }
+            // `mt7921_mac_tx_free` frees a GO's frame whatever its TX status.
             Some(PendingOwner::Go) => {
-                self.credit_go(completion.status);
+                self.retire_go_completion(completion);
                 None
             }
             _ => Some(completion),

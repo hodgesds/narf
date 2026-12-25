@@ -186,6 +186,7 @@ fn cs_kernel_dependency_wait_refuses_terminal_card() -> TestResult {
         CARD,
         alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>],
         narf_time::monotonic_ns(),
+        false,
     ));
     assert_eq!(result, Err(FsError::NoDevice));
     drop(guard);
@@ -194,6 +195,87 @@ fn cs_kernel_dependency_wait_refuses_terminal_card() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi48-transfer",
     cs_kernel_dependency_wait_refuses_terminal_card
+);
+
+/// A killed task does not wait for the end of a GPU reset: neither for the
+/// placement gate, which the reset holds, nor for the engine that replaces the
+/// ended one. It leaves the gate as it was.
+fn cs_kill_ends_the_wait_for_a_reset() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::killable::{replace_kill_hooks, KillHooks};
+
+    static KILLED: AtomicBool = AtomicBool::new(false);
+    static HOOKS: KillHooks = KillHooks {
+        current: || 0x5165,
+        pending: |_| KILLED.load(Ordering::Acquire),
+        interrupted: |_| KILLED.load(Ordering::Acquire),
+        freezing: || false,
+        interruptible: |_| {},
+        arm: |_, _| {},
+        disarm: |_| {},
+        owner: || 0,
+    };
+    struct Resetting;
+    impl Submitter for Resetting {
+        fn submit<'a>(
+            &'a self,
+            _: &'a VmState,
+            _: &'a Submission,
+            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
+            Box::pin(async { Err(FsError::Canceled) })
+        }
+        fn signalled(&self, _: u64) -> bool {
+            true
+        }
+        fn ring_for(&self, _: u32, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn resetting(&self) -> bool {
+            true
+        }
+        fn wait(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+    const CARD: u32 = 0xfeed_0420;
+    let interrupted = || Poll::Ready(Some(FsError::Interrupted));
+    let mut cx = Context::from_waker(Waker::noop());
+    let previous = replace_kill_hooks(Some(&HOOKS));
+    KILLED.store(false, Ordering::Release);
+
+    let gate = crate::amdgpu_gem::try_placement(CARD).unwrap();
+    let mut wait = Box::pin(lock_serving(CARD));
+    let queued = wait.as_mut().poll(&mut cx).is_pending();
+    KILLED.store(true, Ordering::Release);
+    let behind_gate = wait.as_mut().poll(&mut cx).map(Result::err);
+    drop((wait, gate));
+
+    KILLED.store(false, Ordering::Release);
+    register_submitter(CARD, Arc::new(Resetting));
+    let mut wait = Box::pin(lock_serving(CARD));
+    let napping = wait.as_mut().poll(&mut cx).is_pending();
+    KILLED.store(true, Ordering::Release);
+    let behind_engine = wait.as_mut().poll(&mut cx).map(Result::err);
+    drop(wait);
+
+    KILLED.store(false, Ordering::Release);
+    replace_kill_hooks(previous);
+    unregister_submitter(CARD);
+    assert!(queued && napping);
+    assert_eq!(behind_gate, interrupted());
+    assert_eq!(behind_engine, interrupted());
+    assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_kill_ends_the_wait_for_a_reset
 );
 
 fn cs_admission_rechecks_kernel_fences_after_releasing_placement() -> TestResult {

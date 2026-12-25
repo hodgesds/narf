@@ -120,10 +120,10 @@ pub use address_space::{
     install_shared_frame_hooks, install_shared_page_write_hooks, max_map_count, pagemap,
     set_max_map_count, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
-    Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
+    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
+    NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
+    RemoteBuf, SharedMremapMode, StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -256,11 +256,14 @@ pub use heap_backend::{
     HeapError, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
-    active as mempolicy_active, alloc_frame_policied, clear_active as mempolicy_clear,
-    interleave_auto, interleave_node_at, interleave_weight, set_active as mempolicy_set,
-    set_interleave_auto, set_interleave_bandwidth, set_interleave_weight, Mempolicy, MPOL_BIND,
-    MPOL_DEFAULT, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY,
-    MPOL_WEIGHTED_INTERLEAVE,
+    active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
+    alloc_new_mapping_frame, alloc_private_file_frame, alloc_shared_anonymous_frame,
+    clear_active as mempolicy_clear, install_policy_hook, install_stack_growth_hook,
+    interleave_auto, interleave_node_at, interleave_weight, nearest_node, request_cache_room,
+    set_active as mempolicy_set, set_interleave_auto, set_interleave_bandwidth,
+    set_interleave_weight, shared_policy_possible, Mempolicy, PolicyOf, RangePolicy, SharedPolicy,
+    SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT, MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES,
+    MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{

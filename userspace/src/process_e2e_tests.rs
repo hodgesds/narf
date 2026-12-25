@@ -5694,6 +5694,44 @@ fn smoke_process_coredump_e2e() -> TestResult {
         }
     }
 
+    // 5d. THIRD NEGATIVE CONTROL: a directory in the name that is not there.
+    // `filp_open` fails and there is no core, not one at the root of the file
+    // system either.
+    {
+        let set =
+            narf_filesystem::procfs::sys_kernel::set_core_pattern("no-such-dir/core-elsewhere");
+        // SAFETY: the child task is not enqueued-running in this stubbed
+        // test context, so no other CPU touches its uctx.
+        let state = unsafe { &*child_task.uctx.state.get() };
+        let dumped = crate::coredump::write_coredump(child_task_raw, 11, state, None);
+        let restored = narf_filesystem::procfs::sys_kernel::set_core_pattern("core");
+        let wrote = ["/core-elsewhere", "/core_test/core-elsewhere"]
+            .iter()
+            .any(|path| {
+                crate::handlers::resolve_parent_dir_async(path)
+                    .is_some_and(|(dir, leaf)| dir.lookup(&leaf).is_some())
+            });
+        if set.is_err() || restored.is_err() || wrote || dumped {
+            crate::task::release_task(child_task_raw);
+            teardown_process_state();
+            *PROC_PARENT_AS.lock() = None;
+            return TestResult::Fail("core file written although its directory is missing");
+        }
+    }
+
+    // 5e. The status of a process that left no core does not say that it did.
+    {
+        use crate::handlers::{encode_signaled_status, take_pending_termination};
+        crate::handlers::stage_pending_termination(child_pid, encode_signaled_status(11, true));
+        crate::handlers::stage_no_core(child_pid);
+        if take_pending_termination(child_pid) != Some(encode_signaled_status(11, false)) {
+            crate::task::release_task(child_task_raw);
+            teardown_process_state();
+            *PROC_PARENT_AS.lock() = None;
+            return TestResult::Fail("the wait status says that there is a core without one");
+        }
+    }
+
     // 6. Force termination with core_dumped = true
     crate::user_task::install_current(
         &child_task.uctx as *const crate::user_task::UserTaskCtx

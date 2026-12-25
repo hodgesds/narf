@@ -345,7 +345,28 @@ impl UbifsNode {
             mtime_ns: ts_ns(self.inode.mtime),
             has_times: true,
             tracked: true,
+            flags: Some(self.flags()),
+            // `ubifs_getattr`.
+            statx_flags: narf_filesystem::FS_APPEND_FL
+                | narf_filesystem::FS_COMPR_FL
+                | narf_filesystem::FS_ENCRYPT_FL
+                | narf_filesystem::FS_IMMUTABLE_FL,
         }
+    }
+
+    /// `ubifs2ioctl`.
+    fn flags(&self) -> u32 {
+        [
+            (UBIFS_COMPR_FL, narf_filesystem::FS_COMPR_FL),
+            (UBIFS_SYNC_FL, narf_filesystem::FS_SYNC_FL),
+            (UBIFS_IMMUTABLE_FL, narf_filesystem::FS_IMMUTABLE_FL),
+            (UBIFS_APPEND_FL, narf_filesystem::FS_APPEND_FL),
+            (UBIFS_DIRSYNC_FL, narf_filesystem::FS_DIRSYNC_FL),
+            (UBIFS_CRYPT_FL, narf_filesystem::FS_ENCRYPT_FL),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| self.inode.flags & flag != 0)
+        .fold(0, |out, (_, flag)| out | flag)
     }
 
     /// `ubifs_xattr_get`. LINUX-GAP: no ACL or security-label handlers,
@@ -389,6 +410,10 @@ impl UbifsNode {
 }
 
 impl FileOps for UbifsNode {
+    fn inode_flags(&self) -> u32 {
+        self.flags()
+    }
+
     fn owners(&self) -> (u32, u32) {
         (self.inode.uid, self.inode.gid)
     }
@@ -500,6 +525,10 @@ impl FileOps for UbifsNode {
 }
 
 impl DirOps for UbifsNode {
+    fn dir_inode_flags(&self) -> u32 {
+        self.flags()
+    }
+
     fn ino(&self) -> u64 {
         u64::from(self.inode.inum)
     }

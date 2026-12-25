@@ -534,7 +534,7 @@ nl80211 resolves wiphy ↔ netdev by name, so the two form one `wlan0`.
 |4 CONNECT_RESULT|802.11 status u16 (0 = success), reserved u16, BSSID[6], reserved u16, frequency u32|empty; success raises carrier|
 |5 DISCONNECTED|reason u16, locally generated u8, reserved u8|empty; drops carrier, reports unsolicited loss to nl80211|
 |20 AP_RESULT|seq u64, op u8 (the completed AP event 0x13..0x1e), status i32, ack u8|empty; completes the matching in-flight AP operation (seq + op must match, else refused)|
-|21 AP_EVENT|kind u8 (0 = management, 1 = control), management: frequency u32, signal i16, present u8, frame len u16, frame; control: peer MAC[6], ethertype u16, unencrypted u8, PDU len u16, PDU|empty; a native AP receive event, filtered by the module's frame registrations (management) or control port (control)|
+|21 AP_EVENT|kind u8 (0 = management, 1 = control, 2 = packet loss), management: frequency u32, signal i16, present u8, frame len u16, frame; control: peer MAC[6], ethertype u16, unencrypted u8, PDU len u16, PDU; packet loss: peer MAC[6], reserved[2], packets u32|empty; a native AP receive event, filtered by the module's frame registrations (management) or control port (control), or a station of the AP that did not acknowledge the last `packets` frames|
 
 `flags` are the module's SME offloads: `PSK_OFFLOAD = 1` (4-way handshake
 from a PMK), `SAE_OFFLOAD = 2` (WPA3-SAE from a password),

@@ -4904,6 +4904,58 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_rdonly_stays_read_only
 );
 
+/// `migrate_folio_add`: `mbind(MPOL_MF_MOVE)` takes the page of a segment that
+/// has one mapping, and only `MPOL_MF_MOVE_ALL` one with more. The local policy
+/// has no nodes, so that each page counts as misplaced, and the target is the
+/// node it is on: nothing has to be free on another one.
+fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
+    const MPOL_LOCAL: u64 = 4;
+    const MPOL_MF_STRICT: u64 = 1;
+    const MPOL_MF_MOVE: u64 = 2;
+    const MPOL_MF_MOVE_ALL: u64 = 4;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .ok_or("setup: shmat failed")
+            };
+            let first = attach()? as u64;
+            let local = |flags| {
+                call(
+                    Syscall::Mbind.raw(),
+                    SyscallArgs {
+                        arg0: first,
+                        arg1: 4096,
+                        arg2: MPOL_LOCAL,
+                        arg3: 0,
+                        arg4: 0,
+                        arg5: MPOL_MF_STRICT | flags,
+                    },
+                )
+            };
+            let alone = local(MPOL_MF_MOVE);
+            let second = attach()? as u64;
+            let shared = [local(MPOL_MF_MOVE), local(MPOL_MF_MOVE_ALL)];
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if alone != Some(0) {
+                return Err("MPOL_MF_MOVE did not take a page with one mapping");
+            }
+            if shared != [Some(EIO), Some(0)] {
+                return Err("a page with two mappings must need MPOL_MF_MOVE_ALL");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_mbind_moves_segment_pages);
+
 /// `folio_migrate_mapping` refuses a page with more references than the
 /// mappings it is about to move: `move_pages` leaves a segment's page alone
 /// while a fork's child that has no task yet maps it. With every mapping at
@@ -4988,6 +5040,115 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
 kernel_test_in!(
     "syscall_abi/shmat",
     smoke_abi_ipc_shm_page_moves_only_with_every_mapping
+);
+
+/// `get_futex_key` of a word in a segment: the segment and the offset in it. It is
+/// one futex through every attachment, and it stays the same one when the page
+/// moves.
+fn smoke_abi_ipc_shm_futex_goes_by_segment_and_offset() -> TestResult {
+    use crate::handlers::get_futex_key;
+
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+            };
+            let first = attach().ok_or("setup: shmat failed")?;
+            let mut second = None;
+            let verdict = (|| -> Result<(), &'static str> {
+                let key = |addr| get_futex_key(false, addr).map_err(|_| "no futex key");
+                let word = key(first + 0x1008)?;
+                if key(first + 8)? == word || key(first + 0x100c)? == word {
+                    return Err("two words of a segment are one futex");
+                }
+                let old = space
+                    .lookup(VirtAddr::new(first))
+                    .and_then(|region| region.phys.get(1).map(|phys| phys.raw()))
+                    .ok_or("the attachment has no second page")?;
+                let new = narf_memory::alloc_frame().map_err(|_| "setup: no frame")?;
+                narf_memory::with_shared_mapping_transaction(|| {
+                    let spaces = [Arc::clone(space)];
+                    crate::handlers::move_registry_frame(vtable, &spaces, old, new)
+                })
+                .map_err(|_| "the segment's page did not move")?;
+                if key(first + 0x1008)? != word {
+                    return Err("a futex is another one after its page moved");
+                }
+                let base = *second.insert(attach().ok_or("the second shmat failed")?);
+                if key(base + 0x1008)? != word || key(base + 8)? == word {
+                    return Err("two attachments of a segment do not share its futexes");
+                }
+                Ok(())
+            })();
+            for base in [Some(first), second].into_iter().flatten() {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            verdict
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_futex_goes_by_segment_and_offset
+);
+
+/// `CLONE_CHILD_CLEARTID` on a word in a segment: the exit of a child with its
+/// own memory wakes the futex that the parent waits on.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ipc_shm_clear_child_tid_is_the_parents_futex() -> TestResult {
+    use crate::handlers::{__test_take_clear_child_tid_key, futex_shared_key_in, pid_to_task_raw};
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const SIGCHLD: u64 = 17;
+
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            narf_scheduler::__reset_queues_for_test();
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            // struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal.
+            let mut args = [0u64; 11];
+            args[0] = CLONE_CHILD_CLEARTID;
+            args[2] = base + 0x108;
+            args[4] = SIGCHLD;
+            let size = core::mem::size_of_val(&args) as u64;
+            let cloned = call(Syscall::Clone3.raw(), a1(args.as_ptr() as u64, size));
+            let waited_on = futex_shared_key_in(space, base + 0x108, false).ok();
+            let mut woken = None;
+            if let Some(pid) = cloned.filter(|pid| *pid > 0) {
+                // The child never ran: end it here.
+                let pid = pid as u64;
+                let child = pid_to_task_raw(pid).unwrap_or(pid);
+                woken = __test_take_clear_child_tid_key(child);
+                crate::handlers::shm_process_exit(pid, child);
+                #[cfg(feature = "container")]
+                crate::namespaces::release_task(child);
+                let _ = crate::task::release_task(child);
+                narf_scheduler::__reset_queues_for_test();
+            }
+            let _ = call(Syscall::Shmdt.raw(), a0(base));
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if woken.is_none() || woken != waited_on {
+                return Err("the child's exit does not wake the parent's futex");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_clear_child_tid_is_the_parents_futex
 );
 
 fn smoke_abi_ipc_mremap_fixed_detaches_destination_shm() -> TestResult {
@@ -5189,6 +5350,79 @@ fn smoke_abi_ipc_shm_address_space_teardown_closes_attachments() -> TestResult {
 kernel_test_in!(
     "syscall_abi/shmat",
     smoke_abi_ipc_shm_address_space_teardown_closes_attachments
+);
+
+/// `dup_mmap` -> `shm_open`: the child of a plain `fork` has its parent's
+/// attachments, and they are counted: they stay when the parent detaches, and
+/// go with the child's exit. One under `MADV_DONTFORK` stays with the parent.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ipc_shm_fork_child_inherits_attachments() -> TestResult {
+    const MADV_DONTFORK: u64 = 10;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            narf_scheduler::__reset_queues_for_test();
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            // shmid64_ds::shm_nattch
+            let attached = || {
+                let mut stat = [0u8; 112];
+                call(
+                    Syscall::Shmctl.raw(),
+                    a2(id, IPC_STAT, stat.as_mut_ptr() as u64),
+                )
+                .filter(|ret| *ret == 0)
+                .map(|_| u64::from_ne_bytes(stat[88..96].try_into().unwrap()))
+            };
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+            };
+            let base = attach().ok_or("setup: shmat failed")?;
+            let own = attach().ok_or("setup: the second shmat failed")?;
+            let marked = call(Syscall::Madvise.raw(), a2(own, 4096, MADV_DONTFORK));
+            let forked_pid = call(Syscall::Fork.raw(), a0(0)).filter(|pid| *pid > 0);
+            let forked = attached();
+            let _ = call(Syscall::Shmdt.raw(), a0(own));
+            let detached = call(Syscall::Shmdt.raw(), a0(base));
+            let Some(pid) = forked_pid else {
+                let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+                return Err("fork failed");
+            };
+            let pid = pid as u64;
+            let kept = attached();
+
+            // The child never ran: end it here, attachments first as in its exit.
+            let child = crate::handlers::pid_to_task_raw(pid).unwrap_or(pid);
+            crate::handlers::shm_process_exit(pid, child);
+            let left = attached();
+            #[cfg(feature = "container")]
+            crate::namespaces::release_task(child);
+            let _ = crate::task::release_task(child);
+            narf_scheduler::__reset_queues_for_test();
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+
+            if marked != Some(0) {
+                return Err("setup: madvise failed");
+            }
+            if forked != Some(3) {
+                return Err("fork did not count exactly the child's attachment");
+            }
+            if detached != Some(0) || kept != Some(1) {
+                return Err("the child's attachment went with its parent's");
+            }
+            if left != Some(0) {
+                return Err("the child's attachment did not go with its exit");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_fork_child_inherits_attachments
 );
 
 // ── Shmctl ──────────────────────────────────────────────────────────

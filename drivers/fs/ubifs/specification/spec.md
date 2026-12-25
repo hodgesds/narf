@@ -31,10 +31,12 @@ and a remount to read-write, is `EROFS`.
 The mount follows `ubifs_fill_super` and `mount_ubifs`:
 
 - The UBI volume's LEB size, minimal I/O unit (raised to 8) and maximal
-  write size are checked as `init_constants_early` does. An empty volume
+  write size are checked as `init_constants_early` does, and the LEB size must
+  be a multiple of 8. An empty volume
   holds nothing to mount read-only (`EROFS`, as Linux's "can't format
   empty UBI volume: read-only").
-- The superblock is checked as `validate_sb` does. A format newer than 5
+- The superblock is checked as `validate_sb` does, except that an index node
+  of the full fan-out must be smaller than a LEB, not only fit it. A format newer than 5
   mounts only if its read-only compatibility version is 0. Unknown feature
   flags and authentication are `EINVAL`, and so is encryption on a format
   older than 5 (format 5 has the double hash encrypted names need). When the volume is
@@ -46,7 +48,8 @@ The mount follows `ubifs_fill_super` and `mount_ubifs`:
   checked as `validate_master` does.
 - The index is read whole from the root the master node names, each index
   node checked as `read_znode` does. Keys must not go down; equal keys only
-  for names whose hashes collide.
+  for names whose hashes collide. The nodes it names must fit the main area
+  together (`EINVAL`), which bounds the memory it takes.
 - The journal is replayed from the log head: each log LEB's commit-start
   and reference nodes, then each bud's nodes from the reference's offset,
   applied in sequence-number order (inodes, data, directory and
@@ -76,8 +79,9 @@ Nothing is written to the volume.
   CRC is checked, and its data must decompress to the size it records.
   A zstd frame may ask for any window: a node's data is never more than 4 KiB,
   so the decoder keeps no more than 128 KiB. A frame that states or yields
-  more data than a node holds, or yields another size than it states, is
-  refused (`EINVAL`).
+  more data than a node holds, yields another size than it states, or has a
+  block whose sequences or whose literals come to more than its window or
+  128 KiB, whichever is smaller, is refused (`EINVAL`).
 - Symlink targets and device numbers (4- or 8-byte, as Linux encodes them)
   come from the inode's inline data. Inodes are checked as
   `validate_inode` and `ubifs_iget` do.
