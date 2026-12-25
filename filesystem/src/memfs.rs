@@ -27,12 +27,13 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::posix_acl::{
@@ -666,6 +667,10 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
+    /// Held over a rename between two directories, from the look at how they
+    /// stand to each other to the move: Linux's `s_vfs_rename_mutex`. Nothing
+    /// else changes a [`MemDir::parent`].
+    rename_lock: Mutex<()>,
     /// `sbinfo->mpol`: the policy that a new regular file starts with.
     mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
     /// True for a superblock minted by [`new_anon_file`] — an inode that
@@ -737,6 +742,7 @@ impl MemSuper {
             used_ispace: AtomicU64::new(0),
             quota_active: core::sync::atomic::AtomicBool::new(usrquota || grpquota),
             quotas: IrqSafeSpinLock::new(QuotaState { usr, grp }),
+            rename_lock: Mutex::new(()),
             mpol: IrqSafeSpinLock::new(None),
         })
     }
@@ -3481,6 +3487,8 @@ struct DirMap {
     by_offset: BTreeMap<u64, String>,
     /// Where the next offset search starts (`offset_ctx::next_offset`).
     next_offset: u64,
+    /// `IS_DEADDIR`: the directory was removed, and takes no more names.
+    dead: bool,
 }
 
 impl DirMap {
@@ -3489,6 +3497,7 @@ impl DirMap {
             by_name: BTreeMap::new(),
             by_offset: BTreeMap::new(),
             next_offset: DIR_OFFSET_MIN,
+            dead: false,
         }
     }
 
@@ -3504,17 +3513,9 @@ impl DirMap {
         self.by_name.len()
     }
 
-    fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
-    }
-
     /// `(name, entry)` in name order.
     fn iter(&self) -> impl Iterator<Item = (&String, &Entry)> {
         self.by_name.iter().map(|(name, slot)| (name, &slot.entry))
-    }
-
-    fn values(&self) -> impl Iterator<Item = &Entry> {
-        self.by_name.values().map(|slot| &slot.entry)
     }
 
     /// Whether `name` can be linked: it already is (and keeps its offset), or
@@ -3524,12 +3525,31 @@ impl DirMap {
             || (self.by_offset.len() as u64) < DIR_OFFSET_MAX - DIR_OFFSET_MIN + 1
     }
 
+    /// `may_create`'s `IS_DEADDIR`, then [`Self::has_room_for`]: whether `name`
+    /// can be linked.
+    fn check_room(&self, name: &str) -> Result<(), FsError> {
+        if self.dead {
+            return Err(FsError::NotFound);
+        }
+        if !self.has_room_for(name) {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
+    }
+
+    /// `vfs_rmdir`: a directory without names is dead from here on.
+    fn kill(&mut self) -> Result<(), FsError> {
+        if !self.by_name.is_empty() {
+            return Err(FsError::Busy);
+        }
+        self.dead = true;
+        Ok(())
+    }
+
     /// `mtree_alloc_cyclic` over `DIR_OFFSET_MIN..=DIR_OFFSET_MAX` from
     /// `next_offset`.
     fn alloc_offset(&mut self) -> Result<u64, FsError> {
-        if !self.has_room_for("") {
-            return Err(FsError::NoSpace);
-        }
+        self.check_room("")?;
         let mut offset = self.next_offset.clamp(DIR_OFFSET_MIN, DIR_OFFSET_MAX);
         // At least one offset is free, so this ends within one lap.
         while self.by_offset.contains_key(&offset) {
@@ -3549,8 +3569,7 @@ impl DirMap {
 
     /// Link `entry` under `name`, returning the entry it replaces. A name
     /// already linked keeps its offset; a new one takes the next free offset
-    /// (`FsError::NoSpace` when none is left, which [`Self::has_room_for`]
-    /// answers ahead of time).
+    /// ([`Self::check_room`] answers ahead of time whether there is one).
     fn insert(&mut self, name: String, entry: Entry) -> Result<Option<Entry>, FsError> {
         if let Some(slot) = self.by_name.get_mut(&name) {
             return Ok(Some(core::mem::replace(&mut slot.entry, entry)));
@@ -3635,6 +3654,12 @@ struct MemDir {
     superblock: Arc<MemSuper>,
     _inode_lease: InodeLease,
     entries: IrqSafeSpinLock<DirMap>,
+    /// This directory, for the [`Self::parent`] of its children.
+    this: Weak<MemDir>,
+    /// The directory it was made in or moved to last (`d_parent`); none for
+    /// the root. Changed under both parents' `entries` and
+    /// [`MemSuper::rename_lock`].
+    parent: IrqSafeSpinLock<Weak<MemDir>>,
     /// Directory permission bits (low 12). Defaults to 0o777; `chmod(2)`
     /// on the directory updates it so `stat` reflects the real mode —
     /// dbus/systemd require `XDG_RUNTIME_DIR` to not be group/other-
@@ -3761,33 +3786,44 @@ impl MemDir {
         }
     }
 
-    fn contains_dir(&self, needle: *const MemDir) -> bool {
-        if core::ptr::eq(self, needle) {
-            return true;
+    /// The subdirectory of this directory that `dir` is or is below:
+    /// `lock_rename`'s trap. The caller holds [`MemSuper::rename_lock`], so it
+    /// stays the answer.
+    fn child_towards(&self, dir: &MemDir) -> Option<*const MemDir> {
+        let mut at = dir.this.upgrade()?;
+        loop {
+            let up = at.parent.lock().upgrade()?;
+            if core::ptr::eq(&*up, self) {
+                return Some(Arc::as_ptr(&at));
+            }
+            at = up;
         }
-        let children: Vec<Arc<MemDir>> = self
-            .entries
-            .lock()
-            .values()
-            .filter_map(|entry| match entry {
-                Entry::Dir(dir) => Some(Arc::clone(dir)),
-                _ => None,
-            })
-            .collect();
-        children.iter().any(|dir| dir.contains_dir(needle))
     }
 
+    fn is_entry_of(entry: &Entry, dir: Option<*const MemDir>) -> bool {
+        matches!(entry, Entry::Dir(d) if dir == Some(Arc::as_ptr(d)))
+    }
+
+    /// `entry` now has its name in this directory.
+    fn adopt(&self, entry: &Entry) {
+        if let Entry::Dir(dir) = entry {
+            *dir.parent.lock() = Weak::clone(&self.this);
+        }
+    }
+
+    /// Whether `source` may take the place of `destination`. An empty directory
+    /// that gives up its place takes no more names, so this is the last look
+    /// before the move.
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
-            (Entry::Dir(_), Entry::Dir(dir)) if !dir.entries.lock().is_empty() => {
-                Err(FsError::Busy)
-            }
-            (Entry::Dir(_), Entry::Dir(_)) => Ok(()),
+            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
             (Entry::Dir(_), _) | (_, Entry::Dir(_)) => Err(FsError::InvalidPath),
             _ => Ok(()),
         }
     }
 
+    /// `shmem_rename2`. Between two directories the caller holds
+    /// [`MemSuper::rename_lock`].
     fn rename_entry(
         &self,
         old_name: &str,
@@ -3832,21 +3868,6 @@ impl MemDir {
             _destination_path_mutation = Some(crate::begin_path_mutation(destination, &[new_name]));
         }
 
-        let moving_dir = self
-            .entries
-            .lock()
-            .get(old_name)
-            .and_then(|entry| match entry {
-                Entry::Dir(dir) => Some(Arc::clone(dir)),
-                _ => None,
-            });
-        if moving_dir
-            .as_ref()
-            .is_some_and(|dir| dir.contains_dir(destination as *const MemDir))
-        {
-            return Err(FsError::InvalidPath);
-        }
-
         // Every check runs before the maps change, so a refused rename
         // leaves each name at the readdir offset it held (`DirMap`).
         if core::ptr::eq(self, destination) {
@@ -3869,9 +3890,7 @@ impl MemDir {
             }
             // `shmem_rename2`'s `simple_offset_add(new_dentry)`: a new name
             // needs an offset before anything moves.
-            if !entries.has_room_for(new_name) {
-                return Err(FsError::NoSpace);
-            }
+            entries.check_room(new_name)?;
             let source = entries.remove(old_name).ok_or(FsError::NotFound)?;
             // A replaced destination loses its name — for a file that is a
             // link count going down (and possibly to zero), for a directory
@@ -3894,6 +3913,10 @@ impl MemDir {
             return Ok(());
         }
 
+        // `lock_rename`: which name on either side is a directory that holds
+        // the other side.
+        let above_destination = self.child_towards(destination);
+        let above_source = destination.child_towards(self);
         let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
         let (mut first, mut second) = if self_first {
             (self.entries.lock(), destination.entries.lock())
@@ -3913,11 +3936,16 @@ impl MemDir {
             ) else {
                 return Err(FsError::NotFound);
             };
+            if Self::is_entry_of(old, above_destination) || Self::is_entry_of(new, above_source) {
+                return Err(FsError::InvalidPath);
+            }
             // Each entry changes parent, so a directory on either side
             // moves its `..` link with it.
             let old_is_dir = Self::entry_is_dir(old);
             let new_is_dir = Self::entry_is_dir(new);
             core::mem::swap(old, new);
+            self.adopt(old);
+            destination.adopt(new);
             drop(first);
             drop(second);
             if old_is_dir {
@@ -3935,15 +3963,20 @@ impl MemDir {
             return Err(FsError::Busy);
         }
         let source = source_entries.get(old_name).ok_or(FsError::NotFound)?;
+        if Self::is_entry_of(source, above_destination) {
+            return Err(FsError::InvalidPath);
+        }
         if let Some(target) = destination_entries.get(new_name) {
+            if Self::is_entry_of(target, above_source) {
+                return Err(FsError::Busy);
+            }
             Self::validate_replacement(source, target)?;
         }
-        if !destination_entries.has_room_for(new_name) {
-            return Err(FsError::NoSpace);
-        }
+        destination_entries.check_room(new_name)?;
         let source = source_entries.remove(old_name).ok_or(FsError::NotFound)?;
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
+        destination.adopt(&source);
         if let Some(replaced) = destination_entries.insert(new_name.to_string(), source)? {
             Self::adjust_entry_nlink(&replaced, -1);
             if Self::entry_is_dir(&replaced) {
@@ -4235,11 +4268,14 @@ impl DirOps for MemDir {
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let d = Arc::new(MemDir {
+            let lease = self.superblock.reserve_inode(uid, gid)?;
+            let d = Arc::new_cyclic(|this| MemDir {
                 ino: alloc_ino(),
                 superblock: Arc::clone(&self.superblock),
-                _inode_lease: self.superblock.reserve_inode(uid, gid)?,
+                _inode_lease: lease,
                 entries: IrqSafeSpinLock::new(DirMap::new()),
+                this: Weak::clone(this),
+                parent: IrqSafeSpinLock::new(Weak::clone(&self.this)),
                 perms: AtomicU32::new(u32::from(perms & 0o7777)),
                 uid: AtomicU32::new(uid),
                 gid: AtomicU32::new(gid),
@@ -4352,9 +4388,7 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
-                    if !d.entries.lock().is_empty() {
-                        return Err(FsError::Busy);
-                    }
+                    d.entries.lock().kill()?;
                     g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);
@@ -4421,6 +4455,10 @@ impl DirOps for MemDir {
                 .as_any()
                 .and_then(|value| value.downcast_ref::<MemDir>())
                 .ok_or(FsError::InvalidPath)?;
+            if core::ptr::eq(self, destination) {
+                return self.rename_entry(old_name, self, new_name, flags);
+            }
+            let _tree = self.superblock.rename_lock.lock().await;
             self.rename_entry(old_name, destination, new_name, flags)
         })
     }
@@ -4442,9 +4480,7 @@ impl DirOps for MemDir {
             // AT_SYMLINK_FOLLOW). Directories can't be hard-linked
             // (Linux: EPERM).
             let aliased = Self::clone_linkable(g.get(old_name).ok_or(FsError::NotFound)?)?;
-            if !g.has_room_for(new_name) {
-                return Err(FsError::NoSpace);
-            }
+            g.check_room(new_name)?;
             Self::adjust_entry_nlink(&aliased, 1);
             g.insert(new_name.to_string(), aliased)?;
             drop(g);
@@ -4480,9 +4516,7 @@ impl DirOps for MemDir {
                     return Err(FsError::Busy);
                 }
                 let linked = Self::clone_linkable(first.get(old_name).ok_or(FsError::NotFound)?)?;
-                if !first.has_room_for(new_name) {
-                    return Err(FsError::NoSpace);
-                }
+                first.check_room(new_name)?;
                 Self::adjust_entry_nlink(&linked, 1);
                 first.insert(new_name.to_string(), linked)?;
                 drop(first);
@@ -4503,9 +4537,7 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-            if !target.has_room_for(new_name) {
-                return Err(FsError::NoSpace);
-            }
+            target.check_room(new_name)?;
             Self::adjust_entry_nlink(&linked, 1);
             target.insert(new_name.to_string(), linked)?;
             drop(first);
@@ -4573,9 +4605,7 @@ impl DirOps for MemDir {
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
             let entry = Entry::Node(Arc::clone(&node));
-            if !g.has_room_for(name) {
-                return Err(FsError::NoSpace);
-            }
+            g.check_room(name)?;
             // `linkat(AT_EMPTY_PATH)` on an O_TMPFILE fd is what gives the
             // inode its first name: Linux's `shmem_tmpfile` leaves
             // `i_nlink == 0` and `vfs_link` -> `inc_nlink` raises it here.
@@ -4734,11 +4764,14 @@ impl MemFs {
             grpquota,
             quota_limits,
         );
-        let root = Arc::new(MemDir {
+        let lease = superblock.reserve_inode(0, 0)?;
+        let root = Arc::new_cyclic(|this| MemDir {
             ino: alloc_ino(),
             superblock: Arc::clone(&superblock),
-            _inode_lease: superblock.reserve_inode(0, 0)?,
+            _inode_lease: lease,
             entries: IrqSafeSpinLock::new(DirMap::new()),
+            this: Weak::clone(this),
+            parent: IrqSafeSpinLock::new(Weak::new()),
             perms: AtomicU32::new(root_mode as u32),
             uid: AtomicU32::new(root_uid),
             gid: AtomicU32::new(root_gid),
