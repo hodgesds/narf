@@ -55,5 +55,6 @@ pub mod sync;
 pub mod sysctl;
 pub mod tracepoint;
 pub mod zeroed;
+pub mod zstd;
 
 mod tests;

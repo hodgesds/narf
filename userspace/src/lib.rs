@@ -65,6 +65,7 @@ pub mod errno;
 mod exec_lock;
 pub mod fd;
 mod file_caps;
+mod fork_signals;
 mod futex_pi;
 pub mod futex_policy;
 mod group_exec;
@@ -179,6 +180,7 @@ mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_alt_proto_tests;
 mod abi_async_tests;
+mod abi_atime_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 #[cfg(feature = "cgroup")]
@@ -186,6 +188,8 @@ mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
 mod abi_btrfs_subvol_tests;
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+mod abi_cgroup_cpuset_tests;
 #[cfg(feature = "cgroup")]
 mod abi_cgroup_permission_tests;
 mod abi_close_tests;
@@ -244,6 +248,7 @@ mod abi_net_caps_tests;
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
+mod abi_nft_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;

@@ -3364,10 +3364,26 @@ pub fn __test_parse_pptt_body(body: &[u8]) -> u32 {
 
 pub const MAX_IORT_SMMUS: usize = 8;
 pub const MAX_IORT_ITS: usize = 8;
+pub const MAX_IORT_ID_MAPPINGS: usize = 64;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct IortSmmuv3 {
     pub base: u64,
+    pub flags: u32,
+    /// Node identifier ID mappings reference as `output_ref`.
+    pub identifier: u32,
+}
+
+/// One IORT ID mapping (ACPI IORT §2.1.5): input IDs
+/// `[input_base, input_base + id_count)` of the owning node map to
+/// output IDs starting at `output_base` on the node named by
+/// `output_ref` (an SMMUv3 node for DMA masters: RID -> StreamID).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct IortIdMapping {
+    pub input_base: u32,
+    pub id_count: u32,
+    pub output_base: u32,
+    pub output_ref: u32,
     pub flags: u32,
 }
 
@@ -3379,16 +3395,30 @@ pub struct IortIts {
 struct IortTables {
     smmus: [IortSmmuv3; MAX_IORT_SMMUS],
     its: [IortIts; MAX_IORT_ITS],
+    mappings: [IortIdMapping; MAX_IORT_ID_MAPPINGS],
     n_smmus: usize,
     n_its: usize,
+    n_mappings: usize,
 }
 
 impl IortTables {
     const EMPTY: Self = Self {
-        smmus: [IortSmmuv3 { base: 0, flags: 0 }; MAX_IORT_SMMUS],
+        smmus: [IortSmmuv3 {
+            base: 0,
+            flags: 0,
+            identifier: 0,
+        }; MAX_IORT_SMMUS],
         its: [IortIts { its_id: 0 }; MAX_IORT_ITS],
+        mappings: [IortIdMapping {
+            input_base: 0,
+            id_count: 0,
+            output_base: 0,
+            output_ref: 0,
+            flags: 0,
+        }; MAX_IORT_ID_MAPPINGS],
         n_smmus: 0,
         n_its: 0,
+        n_mappings: 0,
     };
 }
 
@@ -3428,6 +3458,30 @@ fn parse_iort_body(body: &[u8]) -> u32 {
         }
         let entry = &body[cur..cur + len];
 
+        // ID mappings hang off every node header (num @8, offset
+        // @12, 20-byte entries); collect them regardless of node
+        // type so RootComplex/NamedComponent RID->SID maps survive.
+        if entry.len() >= 16 {
+            let rd32 =
+                |o: usize| u32::from_le_bytes([entry[o], entry[o + 1], entry[o + 2], entry[o + 3]]);
+            let (num, off) = (rd32(8) as usize, rd32(12) as usize);
+            for i in 0..num {
+                let m = off + i * 20;
+                if m + 20 > entry.len() || tables.n_mappings >= MAX_IORT_ID_MAPPINGS {
+                    break;
+                }
+                let j = tables.n_mappings;
+                tables.mappings[j] = IortIdMapping {
+                    input_base: rd32(m),
+                    id_count: rd32(m + 4),
+                    output_base: rd32(m + 8),
+                    output_ref: rd32(m + 12),
+                    flags: rd32(m + 16),
+                };
+                tables.n_mappings = j + 1;
+            }
+        }
+
         match kind {
             0 if entry.len() >= 20 => {
                 // ITS group: header (16 B) + ITS-id count (4 B) + ids[]
@@ -3461,7 +3515,12 @@ fn parse_iort_body(body: &[u8]) -> u32 {
                 let flags = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
                 if tables.n_smmus < MAX_IORT_SMMUS {
                     let i = tables.n_smmus;
-                    tables.smmus[i] = IortSmmuv3 { base, flags };
+                    let identifier = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+                    tables.smmus[i] = IortSmmuv3 {
+                        base,
+                        flags,
+                        identifier,
+                    };
                     tables.n_smmus = i + 1;
                     count += 1;
                 }
@@ -3518,6 +3577,13 @@ pub fn copy_iort_smmuv3(out: &mut [IortSmmuv3]) -> usize {
     let t = IORT_DATA.lock();
     let n = t.n_smmus.min(out.len());
     out[..n].copy_from_slice(&t.smmus[..n]);
+    n
+}
+
+pub fn copy_iort_id_mappings(out: &mut [IortIdMapping]) -> usize {
+    let t = IORT_DATA.lock();
+    let n = t.n_mappings.min(out.len());
+    out[..n].copy_from_slice(&t.mappings[..n]);
     n
 }
 

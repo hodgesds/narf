@@ -172,6 +172,8 @@ pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
+    /// The mount that the descriptor was opened on takes no changes.
+    mount_read_only: bool,
     /// Non-zero once the driver asked for an interruptible restart
     /// ([`narf_filesystem::IoctlContext::restart_after`]): the
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
@@ -185,6 +187,7 @@ impl DeviceIoctlContext {
         Self {
             nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
             writable: crate::fd::opened_for_writing(status_flags),
+            mount_read_only: false,
             restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
             restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
         }
@@ -192,6 +195,12 @@ impl DeviceIoctlContext {
 }
 
 impl narf_filesystem::IoctlContext for DeviceIoctlContext {
+    fn want_write(&self) -> Result<(), narf_filesystem::FsError> {
+        if self.mount_read_only {
+            return Err(narf_filesystem::FsError::ReadOnly);
+        }
+        Ok(())
+    }
     fn read_u64_acquire(&self, address: u64) -> Result<u64, narf_filesystem::FsError> {
         validate_user_range(address, 8).map_err(|_| narf_filesystem::FsError::BadAddress)?;
         if address & 7 != 0 {
@@ -247,7 +256,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             // Per page: MAX_USER_COPY bounds copies, not pinned ranges.
             validate_user_range(va, 4096).map_err(|_| FsError::BadAddress)?;
             let at = narf_memory::VirtAddr::new(va);
-            let region = space.lookup(at).ok_or(FsError::BadAddress)?;
+            let region = space.mapping_at(at).ok_or(FsError::BadAddress)?;
             if !region.perms.contains(RegionPerms::READ) {
                 return Err(FsError::BadAddress);
             }
@@ -255,8 +264,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
                 return Err(FsError::OperationNotPermitted);
             }
             // Fault a lazy page in through a guarded user access first.
-            let index = ((va - region.base.as_u64()) / 4096) as usize;
-            if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+            if space
+                .page_backing(at)
+                .is_none_or(|(_, phys)| phys.raw() == 0)
+            {
                 self.read(va, &mut [0])?;
             }
             let pin = if writable {
@@ -313,6 +324,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn euid(&self) -> Option<u32> {
         Some(read_uidgid(current_task_id()).euid)
     }
+    fn uid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).uid)
+    }
     fn in_egroup(&self, gid: u32) -> bool {
         let task = current_task_id();
         read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
@@ -336,18 +350,21 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-        self.file_opened(number).map(|(file, _)| file)
+        self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
         &self,
         number: i32,
-    ) -> Result<(Arc<dyn narf_filesystem::FileOps>, bool), narf_filesystem::FsError> {
+    ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
         // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
             let flags = t.status_flags(number as u32)?;
             let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0)
-                .then(|| (entry.ops.clone(), crate::fd::opened_for_writing(flags)))
+            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+                file: entry.ops.clone(),
+                writable: crate::fd::opened_for_writing(flags),
+                description: t.description(number as u32).map(|file| file as _),
+            })
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1335,8 +1352,13 @@ fn fuse_backing_open(
     if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
         return Err(EISDIR);
     }
-    let (readable, writable) = (backing.readable(), backing.writable());
-    conn.register_backing(backing.ops, readable, writable)
+    let readable = backing.readable();
+    let opened = narf_filesystem::OpenedFile {
+        writable: backing.writable(),
+        file: backing.ops,
+        description: Some(backing.description),
+    };
+    conn.register_backing(opened, readable)
         .map_err(|error| match error {
             FsError::Unsupported => EPERM,
             FsError::SymlinkLoop => ELOOP,
@@ -1347,6 +1369,8 @@ fn fuse_backing_open(
 
 /// `BTRFS_IOCTL_MAGIC`, the type of every btrfs ioctl.
 const BTRFS_IOCTL_MAGIC: u32 = 0x94;
+/// `'f'`, the type of `FS_IOC_*`.
+const FS_IOCTL_MAGIC: u32 = 0x66;
 const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940e;
 const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
 const BTRFS_IOC_SUBVOL_SETFLAGS: u32 = 0x4008_941a;
@@ -1376,8 +1400,8 @@ fn btrfs_ioctl_target(file: Option<&crate::fd::OpenFileDescription>) -> BtrfsIoc
     }
 }
 
-/// `mnt_want_write_file` for a btrfs ioctl. The error is a positive errno.
-fn btrfs_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
+/// `mnt_want_write_file` for an ioctl. The error is a positive errno.
+fn file_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
     file.map_or(Ok(()), |file| {
         mnt_want_write_file(file).map_err(|errno| -errno)
     })
@@ -1441,11 +1465,11 @@ fn btrfs_ioctl_permission(
             if !inode_owner_or_capable(task, uid, gid) {
                 return Err(EPERM);
             }
-            btrfs_want_write(file)
+            file_want_write(file)
         }
         BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
             let dir = ops.as_dir().ok_or(ENOTDIR)?;
-            btrfs_want_write(file)?;
+            file_want_write(file)?;
             may_create_in(&*dir, task).map_err(|errno| -errno)
         }
         BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
@@ -1456,7 +1480,7 @@ fn btrfs_ioctl_permission(
             let name_offset = if v2 { 56 } else { 8 };
             let raw_name = input.get(name_offset..).ok_or(EINVAL)?;
             let by_id = v2 && flags & BTRFS_SUBVOL_SPEC_BY_ID != 0;
-            btrfs_want_write(file)?;
+            file_want_write(file)?;
             let dir = ops.as_dir().ok_or(ENOTDIR)?;
             let admin = task_capable(task, CAP_SYS_ADMIN);
             if by_id {
@@ -1510,7 +1534,7 @@ fn btrfs_ioctl_permission(
             return Ok(Some(victim.dcache_identity().1));
         }
         // Those that change quotas.
-        _ => btrfs_want_write(file),
+        _ => file_want_write(file),
     };
     allowed.map(|()| None)
 }
@@ -1576,7 +1600,7 @@ fn btrfs_snapshot_permission(
         BtrfsIoctlTarget::Server => return Ok(()),
         BtrfsIoctlTarget::Other => return Err(EOPNOTSUPP),
     }
-    btrfs_want_write(file)?;
+    file_want_write(file)?;
     let (uid, gid) = source.dir_owners();
     if !inode_owner_or_capable(task, uid, gid) {
         return Err(EPERM);
@@ -1603,9 +1627,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         let no_device_ioctl = t
             .description(fd)
             .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
-        // A btrfs ioctl and `chattr`'s go by the mount that this very file was
-        // opened on.
-        let file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC
+        // One that changes a filesystem goes by the mount that this very file
+        // was opened on.
+        let file = if matches!((cmd >> 8) & 0xff, BTRFS_IOCTL_MAGIC | FS_IOCTL_MAGIC)
             || super::handler_sys_file_attr::is_fileattr_ioctl(cmd)
         {
             t.description(fd)
@@ -2402,6 +2426,21 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(ESRCH));
                 return;
             };
+            if arg != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            // `pidfd_ioctl`: a task without an `nsproxy`.
+            if target_task != task && crate::task::task_has_exited(target_task) {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            }
+            // It mirrors `proc_ns_get_link`: a namespace of another process
+            // takes ptrace access to it.
+            if !may_follow_proc_fd(task, target_task, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
                 let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
@@ -2420,7 +2459,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 return;
             }
-            // `pidfd_ioctl`: a task without an `nsproxy`.
+            // It exited meanwhile.
             if flavour.is_some() && crate::task::task_has_exited(target_task) {
                 ctx.set_return(errno_ret(ESRCH));
                 return;
@@ -2568,7 +2607,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let ioctl_context = DeviceIoctlContext::new(status_flags);
+    let mut ioctl_context = DeviceIoctlContext::new(status_flags);
+    ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the
@@ -2955,6 +2995,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::StreamSuspended) => ctx.set_return(errno_ret(86)),
         Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(28)),
         Err(narf_filesystem::FsError::NoDeviceAddress) => ctx.set_return(errno_ret(6)),
+        // EMLINK, EADDRNOTAVAIL and EOPNOTSUPP: a device ioctl
+        // (`bond_do_ioctl`). EOPNOTSUPP is also VHOST_SET_FEATURES with a bit
+        // that was not offered and VHOST_SET_MEM_TABLE with padding set.
+        Err(narf_filesystem::FsError::TooManyLinks) => ctx.set_return(errno_ret(31)),
+        Err(narf_filesystem::FsError::AddressNotAvailable) => ctx.set_return(errno_ret(99)),
+        Err(narf_filesystem::FsError::OperationNotSupported) => {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+        }
         Err(narf_filesystem::FsError::TransferTimedOut) => ctx.set_return(errno_ret(110)),
         Err(narf_filesystem::FsError::OutOfRange) => ctx.set_return(errno_ret(34)),
         Err(narf_filesystem::FsError::NotATty) => ctx.set_return(errno_ret(ENOTTY)),
@@ -2987,13 +3035,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // arm it would fold into the blanket -EINVAL below.
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
-        }
-        // VHOST_SET_FEATURES with a bit that was not offered, and
-        // VHOST_SET_MEM_TABLE with padding set.
-        Err(narf_filesystem::FsError::OperationNotSupported)
-            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
-        {
-            ctx.set_return(errno_ret(EOPNOTSUPP));
         }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(
@@ -3210,6 +3251,7 @@ mod pin_tests {
                 let context = DeviceIoctlContext {
                     nonblocking: false,
                     writable: true,
+                    mount_read_only: false,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
                     restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
                 };

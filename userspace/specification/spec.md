@@ -414,8 +414,9 @@ socket's next receive reports `ENOBUFS`, once until everything queued before
 was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
 handled one after the other, up to the first with an invalid `nlmsg_len`. A dump
 is made at once, charged to the memory cgroup of the task that asks for it, and
-queued as the socket is read: it goes on while half of `SO_RCVBUF` is free, to
-its end, and until then another request for a dump is `EBUSY`. A dump whose
+queued as the socket is read, or for `NETLINK_NETFILTER` made part by part as it
+is read: it goes on while half of `SO_RCVBUF` is free, to its end, and until
+then another request for a dump is `EBUSY`. A dump whose
 first message finds no room is answered with `ENOBUFS` and goes on later in the
 same way. A dump ends with `NLMSG_DONE` and is not acknowledged as well. A
 datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
@@ -908,6 +909,10 @@ it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
 past the end is SIGBUS. Seals are looked at and the file is changed under one
 lock, which `F_ADD_SEALS` takes too. `fallocate` follows `shmem_fallocate`:
 punching a hole under a write seal and growing under `F_SEAL_GROW` are `EPERM`.
+`F_SEAL_WRITE` is `EBUSY` while a shared mapping may write the file, now or after
+an `mprotect` (`FileOps::mmap_map_writable` counts them), and from it on none can
+be made. `F_SEAL_EXEC` on an executable memfd adds the shrink, grow and write
+seals. `MFD_NOEXEC_SEAL` allows sealing and sets `F_SEAL_EXEC`, as in Linux.
 
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
@@ -1148,13 +1153,13 @@ mutually exclusive `MS_ASYNC|MS_SYNC` combination. Only `MS_SYNC` initiates
 shared-file writeback; `MS_ASYNC`, zero flags, and `MS_INVALIDATE` alone do
 not. Invalidation still reports `EBUSY` for locked mappings before reporting
 holes as `ENOMEM`. `madvise(MADV_POPULATE_READ|MADV_POPULATE_WRITE)` installs
-the whole range through the bulk fault API and returns 0 only if every page
-was populated: segments are processed per VMA in address order, the first
-error in that order is returned, and pages installed before a failure stay
-installed. A segment the caller may not populate this way (insufficient
-access permission, or a device mapping) fails with `EINVAL`; a hole, an
-unpopulatable page, or a range extending past a file's EOF fails with
-`ENOMEM` — `madvise` never raises the `SIGBUS` a touch past EOF would.
+the whole range through the bulk fault API, 512 pages at a time, and returns 0
+only if every page was populated. The first page that cannot be populated ends
+the call, and pages installed before it stay installed. A segment the caller
+may not populate this way (insufficient access permission, or a device mapping)
+is `EINVAL`, a hole `ENOMEM`, and a page whose access would be a signal (past a
+file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
+swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `madvise(2)` accepts unimplemented performance-only hints
@@ -1454,7 +1459,11 @@ lock, leaving subscription metadata to control operations and delivery.
 Cold fallback and forwarded-deadline
 indexes are keyed by both registration identity and subscription id, so delayed
 cleanup cannot remove a replacement that reused the same numeric fd.
-`poll(2)` and `ppoll(2)` likewise report `POLLERR`, `POLLHUP`, and
+`poll(2)` and `ppoll(2)` take up to RLIMIT_NOFILE entries (`EINVAL` above, asked
+once as the call starts) and resolve them 64 at a time; only a poll that blocks
+holds all its files at once (`ENOMEM` if it cannot). A `pollfd` array that
+cannot be written is `EFAULT`, whatever else the call found, and a call that a
+signal ends writes `revents` 0. They likewise report `POLLERR`, `POLLHUP`, and
 `POLLNVAL` without requiring those bits in the requested event mask.
 `select(2)` and `pselect6(2)` use Linux's distinct fd-set mapping: hangup and
 error make a requested read set ready, error makes a requested write set
@@ -2434,6 +2443,10 @@ count only when that mount — for a descriptor's own file, the one it was opene
 on — is in the caller's mount namespace and its superblock belongs to the
 caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
 the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+With `AT_EXECVE_CHECK` it only answers whether the caller may execute the file
+(0 or the errno), without a look at what the file holds. With
+`AT_SYMLINK_NOFOLLOW` a path that names a symlink, one of procfs too, is `ELOOP`;
+a descriptor of a symlink itself always is.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
@@ -2705,6 +2718,11 @@ write permission on that file and on the one of the common ancestor with the
 caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
+What a task killed during its `fork` or `clone` was making, and what was being
+made in a cgroup when `cgroup.kill` was written, is killed before it runs.
+`fork` and `clone` first let the caller take its pending signals, and are made
+again afterwards (`ERESTARTNOINTR`). A signal that goes to a process group or to
+everybody while one of the processes forks reaches the child too.
 On both architectures, each user task enters and resumes EL0/CPL3 with a
 dedicated scheduler-owned kernel stack. Timer preemption retains the complete
 trap continuation, FP/SIMD image, address space, and TLS value; a TLS value of
@@ -2751,6 +2769,9 @@ views and IRQ access use the authoritative locked rows; allocation failure
 disables the optional view without failing the futex operation. Retired views
 cannot retain mapped-file or device lifetimes. VMA backing/guard validation and
 private-futex keying remain independent of this optional lookup view.
+A word in System V shared memory is keyed by the segment and the offset in it,
+through every attachment: `move_pages` may give the segment's page another frame,
+and the futex stays the same one.
 
 Classic `FUTEX_WAIT` returns `EAGAIN` when the user word no longer equals the
 expected value; a stale wait is never reported as a successful wake.
@@ -3147,6 +3168,16 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+`fchmod`, `fchown`, `futimens`, `FS_IOC_SETFLAGS`, `FS_IOC_SET_ENCRYPTION_POLICY`
+and `file_setattr` on a descriptor are `EROFS` when the mount it was opened on is
+read-only by now (`mnt_want_write_file`), as they are by path. A policy that is
+wrong or an inode of somebody else comes first, and an id without a mapping
+(`EINVAL`) last, for `fchownat` too.
+With `fs.protected_hardlinks` (0 at boot, as in Linux) `link(2)` gives another
+user's file a name only when it is an ordinary file without set-user-ID or
+executable set-group-ID that the caller may read and write (`may_linkat`,
+`EPERM`).
+
 The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
 and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
 under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
@@ -3157,6 +3188,10 @@ the files in it.
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
 relaxation for a caller privileged over the mount is not offered.
+Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
+(`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
+the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
+is gone or has exited and `EINVAL` for an argument that is not 0.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
@@ -4671,6 +4706,20 @@ only a live `NetfilterAdminHandle` whose immutable namespace id equals the
 socket creator's network namespace. It rejects other netlink protocols,
 cross-namespace replay, revoked handles, and insufficient operation rights;
 no raw capability slot crosses the Linux socket ABI.
+A socket without such a handle goes by capabilities: each datagram needs
+CAP_NET_ADMIN over the socket's network namespace from its opener and its
+sender, listings included, and is one `EPERM` otherwise (`nfnetlink_rcv`,
+`netlink_net_capable`).
+
+A UDP datagram to an address of the host itself goes from socket to socket
+without a packet on `lo`, but meets the netfilter hooks that the packet would
+(`udp_passes_loopback` of `narf-net`): dropped on its way out, the send is
+`EPERM`; dropped on its way in, it is lost and the send succeeds.
+
+A TCP connect to a listener of the same host joins the two sockets only when the
+netfilter hooks let the handshake through as it would pass `lo`
+(`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
+answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
 
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.

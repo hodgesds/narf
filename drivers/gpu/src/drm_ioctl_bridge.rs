@@ -1316,6 +1316,7 @@ fn wait_virtgpu_render_sync(arg: usize, state: &VirtGpuRenderState) -> Result<u6
 /// reference held in the card's global mode state.
 pub fn dispatch_virtgpu_render_for_card(
     card_index: u32,
+    open_id: u64,
     cmd: u32,
     arg: usize,
     state: &VirtGpuRenderState,
@@ -1325,7 +1326,7 @@ pub fn dispatch_virtgpu_render_for_card(
     if cmd == drm_uapi::DRM_IOCTL_VIRTGPU_RESOURCE_CREATE
         || nr == drm_uapi::DRM_VIRTGPU_NR_RESOURCE_CREATE_BLOB
     {
-        register_card_virtgpu_resource(card_index, arg, state, nr)?;
+        register_card_virtgpu_resource(card_index, open_id, arg, state, nr)?;
     }
     Ok(result)
 }
@@ -1336,6 +1337,7 @@ pub fn dispatch_virtgpu_render_for_card(
 /// so mirror the new binding into the card table before returning to userspace.
 fn register_card_virtgpu_resource(
     card_index: u32,
+    open_id: u64,
     arg: usize,
     state: &VirtGpuRenderState,
     nr: u32,
@@ -1367,9 +1369,10 @@ fn register_card_virtgpu_resource(
     if handle != old_handle {
         state.rename_handle(old_handle, handle)?;
     }
-    if let Err(_error) = mode_state
-        .lock()
-        .register_virtgpu_import(handle, Arc::clone(&resource))
+    if let Err(_error) =
+        mode_state
+            .lock()
+            .register_virtgpu_import(open_id, handle, Arc::clone(&resource))
     {
         if let Some((resource, attached)) = state.take(handle) {
             release_virtgpu_resource(state.ctx_id, resource, attached);
@@ -1824,7 +1827,7 @@ fn dispatch_virtgpu_render_inner(
             release_virtgpu_resource(state.ctx_id, resource, attached);
             if let Some(index) = card_index {
                 if let Some(mode_state) = crate::drm_registry::mode_state(index) {
-                    mode_state.lock().remove_virtgpu_import(handle);
+                    mode_state.lock().close_virtgpu_handle(handle);
                 }
             }
             Ok(0)
@@ -2567,44 +2570,44 @@ fn dispatch_card_for_file_inner(
         IoctlCmd::ModeGetFb => handle_getfb(&mode_state, arg, false),
         IoctlCmd::ModeGetFb2 => handle_getfb(&mode_state, arg, true),
         IoctlCmd::ModeRmFb => {
-            // drm_mode_rmfb: a framebuffer not on this file's list is ENOENT.
+            // The number is read once, and what it names is looked up, found to
+            // be the caller's and removed under one lock.
             // SAFETY: `arg` is the user drm_mode_rmfb pointer (a u32 fb id).
-            let rm_id = u32::from_le_bytes(unsafe { copy_in(arg, 4)? }[..4].try_into().unwrap());
-            if mode_state
-                .lock()
-                .framebuffer(rm_id)
+            let request = unsafe { copy_in(arg, 4)? };
+            let fb_id = u32::from_le_bytes(request[..4].try_into().unwrap());
+            let mut card = mode_state.lock();
+            // drm_mode_rmfb: a framebuffer not on this file's list is ENOENT.
+            if card
+                .framebuffer(fb_id)
                 .is_ok_and(|fb| fb.owner().is_some_and(|o| o != open_id))
             {
                 return Err(FsError::NotFound);
             }
-            // SAFETY: `arg` is the user drm_mode_rmfb pointer (a u32 fb id).
             #[cfg(feature = "amdgpu")]
-            let fb_id = u32::from_le_bytes(unsafe { copy_in(arg, 4)? }[..4].try_into().unwrap());
-            #[cfg(feature = "amdgpu")]
-            let shown: Vec<u32> = mode_state
-                .lock()
+            let shown: Vec<u32> = card
                 .crtcs
                 .iter()
                 .filter(|c| c.primary_fb == Some(fb_id))
                 .map(|c| c.id)
                 .collect();
             #[cfg(feature = "amdgpu")]
-            let overlaid: Vec<u32> = mode_state
-                .lock()
+            let overlaid: Vec<u32> = card
                 .native_planes
                 .iter()
                 .filter(|p| p.is_overlay() && p.fb_id == Some(fb_id))
                 .filter_map(|p| p.crtc_id)
                 .collect();
             #[cfg(feature = "amdgpu")]
-            let cursors: Vec<u32> = mode_state
-                .lock()
+            let cursors: Vec<u32> = card
                 .native_planes
                 .iter()
                 .filter(|p| p.is_cursor() && p.fb_id == Some(fb_id))
                 .filter_map(|p| p.crtc_id)
                 .collect();
-            let result = handle_generic(&mode_state, cmd, arg, &ctx, open_id);
+            let result = dispatch(&mut card, drm_uapi::ioc_nr(cmd), &request, &ctx)
+                .map(|_| 0)
+                .map_err(map_err);
+            drop(card);
             #[cfg(feature = "amdgpu")]
             if result.is_ok() && crate::drm_registry::driver_name(card_index) == Some("amdgpu") {
                 for crtc_id in shown {
@@ -6343,6 +6346,8 @@ fn atomic_commit(
     let mut max_bpc_requests: Vec<(u32, u8)> = Vec::new();
     // Native connector content protection changes, likewise.
     let mut protection_requests: Vec<(u32, u8, u8)> = Vec::new();
+    // The dumb buffers this commit shows, held until they are copied.
+    let mut shown_dumb: Vec<DumbPin> = Vec::new();
     let presentation = {
         let mut card = mode_state.lock();
         if let Some(a) = admission {
@@ -7270,6 +7275,14 @@ fn atomic_commit(
                     }
                 }
             }
+            for &(_, fb_id) in &active_planes {
+                let handle = card.framebuffer(fb_id).map(|fb| fb.gem_handle);
+                shown_dumb.extend(
+                    handle
+                        .ok()
+                        .and_then(|h| DumbPin::take(mode_state, &mut card, h)),
+                );
+            }
             // A display with native planes presents every plane this
             // commit updates together (`drm_native_planes`).
             #[cfg(feature = "amdgpu")]
@@ -8047,6 +8060,43 @@ pub(crate) fn release_dumb_backing_ref(card_index: u32, gem_handle: u32) {
     }
 }
 
+/// A reference on a card-table dumb buffer for as long as its pages are
+/// read, as the atomic state holds the framebuffer and its GEM object until
+/// `commit_tail` is done (`drm_atomic_set_fb_for_plane`). Taken in the lock
+/// section that reads the buffer's address.
+///
+/// Dropping it takes the card lock: declare it before the lock guard, so
+/// that every early return drops the guard first.
+pub(crate) struct DumbPin {
+    mode: ModeState,
+    handle: u32,
+}
+
+impl DumbPin {
+    /// Hold the dumb buffer `handle` of `card`, the locked state of `mode`.
+    /// `None` when the handle names no dumb buffer.
+    pub(crate) fn take(
+        mode: &ModeState,
+        card: &mut crate::drm::card::Card,
+        handle: u32,
+    ) -> Option<Self> {
+        card.retain_dumb_backing(handle)?;
+        Some(Self {
+            mode: mode.clone(),
+            handle,
+        })
+    }
+}
+
+impl Drop for DumbPin {
+    fn drop(&mut self) {
+        let freed = self.mode.lock().remove_dumb_backing(self.handle);
+        if let Some((phys, order)) = freed {
+            free_backing_pages(phys, order);
+        }
+    }
+}
+
 // ── Present-path telemetry ────────────────────────────────────────────
 //
 // A compositor that runs but shows nothing is indistinguishable, from the
@@ -8426,6 +8476,8 @@ fn handle_setcrtc_decoded(
     let gem_frame: Option<crate::drm::card::PlaneFrame>;
     // An Intel GEM framebuffer, presented through the scanout copy.
     let intel: Option<IntelFrame>;
+    // A dumb framebuffer's buffer, held until it is copied.
+    let _shown_dumb: Option<DumbPin>;
     {
         let mut card = mode_state.lock();
         if let Some(a) = admission {
@@ -8655,6 +8707,7 @@ fn handle_setcrtc_decoded(
             .flatten();
         intel = intel_frame(fb);
         virgl_resource = card.virtgpu_import(gem_handle).cloned();
+        _shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
     }
 
     let (log, n) = should_log(&SETCRTC_N);
@@ -8731,8 +8784,9 @@ fn handle_dirty_fb(
     let cmd = crate::drm::fb_cmd::DirtyCmd::decode(&raw).ok_or(FsError::InvalidData)?;
     // drm_mode_dirtyfb_ioctl: the framebuffer lookup (-ENOENT) precedes the
     // clip checks (-EINVAL) and the clip copy (-EFAULT).
-    let (crtcs, frame, intel) = {
-        let card = mode_state.lock();
+    // The dumb buffer is held until its rows are copied.
+    let (crtcs, frame, intel, _shown_dumb) = {
+        let mut card = mode_state.lock();
         let fb = card.framebuffer(cmd.fb_id).map_err(|_| FsError::NotFound)?;
         let crtcs: Vec<u32> = card
             .crtcs
@@ -8746,7 +8800,9 @@ fn handle_dirty_fb(
             card.dumb_backing(fb.gem_handle)
                 .map(|b| fb_frame(fb, b.phys))
         };
-        (crtcs, frame, intel_frame(fb))
+        let (intel, gem_handle) = (intel_frame(fb), fb.gem_handle);
+        let shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
+        (crtcs, frame, intel, shown_dumb)
     };
     cmd.validate().map_err(|()| FsError::InvalidData)?;
     let clips = if cmd.num_clips == 0 {
@@ -8858,6 +8914,8 @@ fn handle_page_flip_decoded(
     // A GEM framebuffer, pinned for scanout in place.
     let gem_frame: Option<crate::drm::card::PlaneFrame>;
     let intel: Option<IntelFrame>;
+    // A dumb framebuffer's buffer, held until it is copied.
+    let _shown_dumb: Option<DumbPin>;
     let mut flip_ticket = None;
     {
         let mut card = mode_state.lock();
@@ -8971,6 +9029,7 @@ fn handle_page_flip_decoded(
             .map(|f| crate::drm::card::PlaneFrame { placement, ..f });
         intel = intel_frame(fb);
         virgl_resource = card.virtgpu_import(gem_handle).cloned();
+        _shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
 
         // Reserve Linux's per-file event space before changing the CRTC, so an
         // ENOMEM failure leaves scanout state untouched.
@@ -9705,6 +9764,11 @@ fn blit_to_scanout(card_index: u32, src_phys: u64, src_pitch: u32, src_w: u32, s
     blit_dumb_rows(card_index, src_phys, src_pitch, src_w, src_h, 0..src_h);
 }
 
+/// The references on the last dumb buffer [`blit_dumb_rows`] copied from,
+/// while it was copied.
+#[cfg(feature = "kernel-test")]
+pub(crate) static COPIED_DUMB_REFS: AtomicU32 = AtomicU32::new(0);
+
 /// [`blit_to_scanout`] for source rows `rows` only: simpledrm's damage-clipped
 /// update (`drm_fb_blit` over the plane's damage), which a DIRTYFB with clip
 /// rectangles asks for. Other rows of the scanout are left as they are.
@@ -9716,6 +9780,12 @@ fn blit_dumb_rows(
     src_h: u32,
     rows: core::ops::Range<u32>,
 ) {
+    #[cfg(feature = "kernel-test")]
+    if let Some(mode) = crate::drm_registry::mode_state(card_index) {
+        let card = mode.lock();
+        let source = card.dumb_backings.iter().find(|b| b.phys == src_phys);
+        COPIED_DUMB_REFS.store(source.map_or(0, |b| b.refcount), Ordering::Relaxed);
+    }
     blit_row_range_to_scanout(
         card_index,
         src_w,
@@ -9867,10 +9937,11 @@ pub(crate) fn dumb_frames(
     Ok(frames)
 }
 
-/// Whether ioctl `nr` is an ADDFB or ADDFB2 (request `arg`) of a dumb buffer
-/// open `open_id` holds no handle to. drm_gem_fb_create looks the handle up
-/// in the calling file's table, so that is ENOENT.
-fn fb_of_unheld_dumb(card: &crate::drm::card::Card, nr: u32, arg: &[u8], open_id: u64) -> bool {
+/// Whether ioctl `nr` is an ADDFB or ADDFB2 (request `arg`) of a dumb buffer or
+/// a virtio-gpu resource open `open_id` holds no handle to. drm_gem_fb_create
+/// and virtio_gpu_user_framebuffer_create look the handle up in the calling
+/// file's table, so that is ENOENT.
+fn fb_of_unheld_buffer(card: &crate::drm::card::Card, nr: u32, arg: &[u8], open_id: u64) -> bool {
     // drm_mode_fb_cmd::handle, drm_mode_fb_cmd2::handles[0].
     let at = match IoctlCmd::from_raw(nr) {
         IoctlCmd::ModeAddFb => 24,
@@ -9884,7 +9955,8 @@ fn fb_of_unheld_dumb(card: &crate::drm::card::Card, nr: u32, arg: &[u8], open_id
     else {
         return false;
     };
-    card.dumb_backing(handle).is_some() && !card.holds_dumb_handle(open_id, handle)
+    (card.dumb_backing(handle).is_some() && !card.holds_dumb_handle(open_id, handle))
+        || card.virtgpu_import_unheld_by(open_id, handle)
 }
 
 /// Fallback: hand any other DRM_IOCTL_* number to the generic
@@ -9917,10 +9989,16 @@ fn handle_generic(
     };
     let result = {
         let mut card = mode_state.lock();
-        if !ctx.is_render_client() && fb_of_unheld_dumb(&card, nr, &in_bytes, open_id) {
+        if !ctx.is_render_client() && fb_of_unheld_buffer(&card, nr, &in_bytes, open_id) {
             return Err(FsError::NotFound);
         }
-        dispatch(&mut card, nr, &in_bytes, ctx).map_err(map_err)?
+        let result = dispatch(&mut card, nr, &in_bytes, ctx).map_err(map_err)?;
+        // On the caller's fb list (drm_framebuffer_init's filp_head) before
+        // anyone else can name it.
+        if let crate::drm::ioctl::DrmIoctlResult::AddFb2(fb_id) = &result {
+            card.set_fb_creator(*fb_id, open_id);
+        }
+        result
     };
     // Serialise the out-payload back to the user buffer for the ioctls
     // that carry one. GEM_CLOSE / RMFB / SyncObj have none → return 0.
@@ -9935,8 +10013,6 @@ fn handle_generic(
         }
         // fb_id is the first __u32 of both drm_mode_fb_cmd and fb_cmd2.
         crate::drm::ioctl::DrmIoctlResult::AddFb2(fb_id) if arg != 0 => {
-            // On the caller's fb list (drm_framebuffer_init's filp_head).
-            mode_state.lock().set_fb_creator(fb_id, open_id);
             // SAFETY: `arg` is the validated user framebuffer request pointer.
             unsafe { copy_out(arg, &fb_id.to_le_bytes())? };
         }

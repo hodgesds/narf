@@ -244,7 +244,7 @@ impl Mt76Iface {
             .control
             .as_ref()
             .is_some_and(|(control, _)| control.no_preauth);
-        proto >= 0x600 && proto != 0x888e && (proto != 0x88c7 || no_preauth)
+        proto != 0x888e && (proto != 0x88c7 || no_preauth)
     }
     fn ap_receive_current(&self, epoch: u64) -> Result<bool, WirelessError> {
         if !self.ap_host_current()
@@ -316,6 +316,9 @@ impl Mt76Iface {
                         let _ = source.control_received(peer, ethertype, &pdu, unencrypted);
                     }
                 }
+            }
+            ApEvent::PacketLoss { peer, packets } => {
+                narf_wireless::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
             }
         }
         Ok(())

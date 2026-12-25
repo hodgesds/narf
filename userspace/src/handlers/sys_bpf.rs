@@ -713,6 +713,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             }
             p
         }
+        Err(narf_bpf::LoadError::NoMemory) => return -ENOMEM,
         Err(narf_bpf::LoadError::AuthorityRevoked) => {
             return log
                 .emit("program load authority was revoked\n")
@@ -743,7 +744,10 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             flags: crate::fd::FD_CLOEXEC,
             status_flags: 0,
         }) {
-        Some(n) => n as i64,
+        Some(n) => {
+            super::note_bpf_opener(task, n);
+            n as i64
+        }
         None => -EMFILE,
     }
 }

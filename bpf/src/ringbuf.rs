@@ -133,15 +133,13 @@ impl RingBuf {
     /// Create a ring buffer whose data area is `attr.max_entries` bytes.
     ///
     /// The caller ([`crate::map::BpfMap::create`]) has already validated that
-    /// `max_entries` is a non-zero power of two and a page multiple. The frames
-    /// are allocated here, and the buddy allocator is the ring's cgroup
-    /// accountant — the map layer takes no separate footprint charge for a ring
-    /// (see `footprint_bytes`).
+    /// `max_entries` is a non-zero power of two and a page multiple, and has
+    /// charged the frames that are allocated here (see `footprint_bytes`).
     ///
     /// # Errors
     ///
     /// [`MapError::NoMemory`] if either the control pages or the data block
-    /// cannot be allocated (including a `memory.max` denial).
+    /// cannot be allocated.
     pub fn new(attr: MapAttr) -> Result<Self, MapError> {
         let data_size = u64::from(attr.max_entries);
         // data_size is a page-multiple power of two, so its page count is a

@@ -209,6 +209,35 @@ kernel_test_in!(
     gart_navi22_binds_snooped_system_pages_and_unbinds_after_ack
 );
 
+/// The user fences' window is the table's last 510 entries and the addresses
+/// that they translate. It does not stop a restart, and ends with the GART.
+fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
+    use crate::amdgpu_gart::tests::{place, Flushes};
+    let window = |engine: &Engine<Fake>| {
+        let gart = engine.gart.as_ref()?;
+        let table = gart.window(Arc::new(Flushes::default()))?;
+        Some((place(&table), gart.info()?))
+    };
+    let (_pool, mut engine) = ready(0);
+    let Some((first, info)) = window(&engine) else {
+        return TestResult::Fail("an enabled GART has no window");
+    };
+    let page = GART_SIZE / 4096 - 510;
+    let entries = bar(physical(info.table)) + page * 8;
+    if first != (entries, 510 * 8, info.start + page * 4096) {
+        return TestResult::Fail("the window is not the end of the GART");
+    }
+    // SAFETY: the engine and its registers are fakes; nothing runs on it.
+    if unsafe { engine.rearm() }.is_err() || window(&engine).is_some() {
+        return TestResult::Fail("the window stops a restart, or outlives the GART");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi22",
+    gart_navi22_window_is_the_end_of_the_gart
+);
+
 fn gart_navi22_timeout_cancel_and_order_fail_closed() -> TestResult {
     // GART before hubs, bind before GART, and foreign handles are refused.
     let (_pool, mut early) = fixture_sized(BYTES + GART_BYTES);
