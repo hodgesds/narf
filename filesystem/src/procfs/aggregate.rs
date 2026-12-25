@@ -722,7 +722,7 @@ fn gen_vmstat() -> Vec<u8> {
         narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize
     );
     let _ = writeln!(s, "nr_anon_pages 0");
-    let _ = writeln!(s, "nr_mapped 0");
+    let _ = writeln!(s, "nr_mapped {}", node_stat(NodeStat::FileMapped));
     // The filesystem page cache's counters (`crate::writeback`); the
     // mapped-file fallback cache above this crate keeps its own.
     let _ = writeln!(s, "nr_file_pages {}", node_stat(NodeStat::FilePages));
@@ -830,108 +830,140 @@ fn gen_vmstat() -> Vec<u8> {
 
 // ── /proc/zoneinfo ───────────────────────────────────────────────────
 //
-// Linux: mm/vmstat.c zoneinfo_show
-// NARF uses SRAT-derived NUMA topology.
+// Linux: mm/vmstat.c zoneinfo_show_print
+// NARF uses SRAT-derived NUMA topology. Its zones are DMA32 and Normal.
+
+/// The part of a node with a page-cache counter in it, in Linux's order: the ones
+/// that are kept for each node. Everything in the caches is on the inactive list:
+/// their CLOCK has one ring for a node.
+fn zoneinfo_node_stats(s: &mut String, node: usize) {
+    let on_node = |item: NodeStat| crate::writeback::node_page_state_on(Some(node), item);
+    let _ = writeln!(s, "\n  per-node stats");
+    // Slab frames are kept system-wide: all of it shows on node 0, matching
+    // vmstat's nr_slab_unreclaimable instead of contradicting it with a per-node
+    // 0 (#3705).
+    let slab = if node == 0 {
+        narf_memory::slab::frames_held() as u64
+    } else {
+        0
+    };
+    let file = on_node(NodeStat::FilePages);
+    for (name, value) in [
+        ("nr_inactive_anon", 0),
+        ("nr_active_anon", 0),
+        ("nr_inactive_file", file),
+        ("nr_active_file", 0),
+        ("nr_unevictable", 0),
+        ("nr_slab_reclaimable", 0),
+        ("nr_slab_unreclaimable", slab),
+        ("nr_isolated_anon", 0),
+        ("nr_isolated_file", 0),
+        ("workingset_nodes", 0),
+        ("nr_anon_pages", 0),
+        ("nr_mapped", on_node(NodeStat::FileMapped)),
+        ("nr_file_pages", file),
+        ("nr_dirty", on_node(NodeStat::FileDirty)),
+        ("nr_writeback", on_node(NodeStat::Writeback)),
+        ("nr_writeback_temp", 0),
+        ("nr_shmem", 0),
+        ("nr_shmem_hugepages", 0),
+        ("nr_shmem_pmdmapped", 0),
+        ("nr_file_hugepages", 0),
+        ("nr_file_pmdmapped", 0),
+        ("nr_anon_transparent_hugepages", 0),
+        ("nr_vmscan_write", 0),
+        ("nr_vmscan_immediate_reclaim", 0),
+        ("nr_dirtied", on_node(NodeStat::Dirtied)),
+        ("nr_written", on_node(NodeStat::Written)),
+    ] {
+        let _ = writeln!(s, "      {name:<12} {value}");
+    }
+}
 
 fn gen_zoneinfo() -> Vec<u8> {
+    use narf_memory::reclaim;
+
     let mut s = String::new();
-    let numa_aware = narf_memory::is_numa_aware();
-    let max_nodes = if numa_aware {
+    let max_nodes = if narf_memory::is_numa_aware() {
         narf_memory::FRAME_MAX_NUMA_NODES
     } else {
         1
     };
+    let blocks = narf_memory::memory_blocks();
+    // The first page above 4 GiB, where DMA32 ends.
+    let normal_start = (1u64 << 32) / narf_memory::PAGE_SIZE;
 
     for node in 0..max_nodes {
-        let total = narf_memory::node_total(node);
-        if total == 0 && node > 0 {
+        if narf_memory::node_total(node) == 0 && node > 0 {
             // Skip empty NUMA nodes (not yet online).
             continue;
         }
-        let node_free = narf_memory::node_free(node);
         let nv = narf_memory::numa_node_stats(node);
-        let _ = writeln!(s, "Node {}, zone   Normal", node);
-        let _ = writeln!(s, "  per-node stats");
-        let _ = writeln!(s, "      nr_inactive_anon 0");
-        let _ = writeln!(s, "      nr_active_anon 0");
-        let _ = writeln!(s, "      nr_inactive_file 0");
-        let _ = writeln!(s, "      nr_active_file 0");
-        let _ = writeln!(s, "      nr_unevictable 0");
-        let _ = writeln!(s, "      nr_slab_reclaimable 0");
-        // Slab frames are kept system-wide (like the file-cache
-        // counters below): all of it shows on node 0, matching
-        // vmstat's nr_slab_unreclaimable instead of contradicting
-        // it with a per-node 0 (#3705).
-        let _ = writeln!(
-            s,
-            "      nr_slab_unreclaimable {}",
-            if node == 0 {
-                narf_memory::slab::frames_held()
+        let mut first_populated = true;
+        for (zone, name) in [
+            (narf_memory::Zone::Dma32, "DMA32"),
+            (narf_memory::Zone::Normal, "Normal"),
+        ] {
+            let managed = narf_memory::frame::node_zone_total(node, zone);
+            let free = narf_memory::frame::node_zone_free(node, zone);
+            let _ = write!(s, "Node {node}, zone {name:>8}");
+            if managed != 0 && first_populated {
+                first_populated = false;
+                zoneinfo_node_stats(&mut s, node);
+            } else {
+                let _ = writeln!(s);
+            }
+            let _ = writeln!(s, "  pages free     {free}");
+            let _ = writeln!(s, "        boost    0");
+            // The shares of the node, which wake its kswapd and refuse a page.
+            for (mark, pages) in [
+                ("min", reclaim::watermark_min_node_zone(node, zone)),
+                ("low", reclaim::watermark_low_node_zone(node, zone)),
+                ("high", reclaim::watermark_high_node_zone(node, zone)),
+            ] {
+                let _ = writeln!(s, "        {mark:<8} {pages}");
+            }
+            let first_page = blocks
+                .iter()
+                .filter(|block| block.node == node)
+                .map(|block| (block.start / narf_memory::PAGE_SIZE).max(1))
+                .find(|page| (*page >= normal_start) == (zone == narf_memory::Zone::Normal));
+            for size in ["spanned", "present", "managed"] {
+                let _ = writeln!(s, "        {size:<8} {managed}");
+            }
+            let _ = writeln!(s, "        cma      0");
+            // What a request for Normal leaves of DMA32.
+            let kept = if zone == narf_memory::Zone::Dma32 {
+                reclaim::lowmem_reserve_pages()
             } else {
                 0
+            };
+            let _ = writeln!(s, "        protection: (0, {kept})");
+            if managed == 0 {
+                continue;
             }
-        );
-        let _ = writeln!(s, "      nr_isolated_anon 0");
-        let _ = writeln!(s, "      nr_isolated_file 0");
-        let _ = writeln!(s, "      workingset_nodes 0");
-        let _ = writeln!(s, "      nr_anon_pages 0");
-        let _ = writeln!(s, "      nr_mapped 0");
-        // Kept system-wide, not per node: all of it shows on node 0.
-        let on_node = |item: NodeStat| if node == 0 { node_stat(item) } else { 0 };
-        let _ = writeln!(s, "      nr_file_pages {}", on_node(NodeStat::FilePages));
-        let _ = writeln!(s, "      nr_dirty {}", on_node(NodeStat::FileDirty));
-        let _ = writeln!(s, "      nr_writeback {}", on_node(NodeStat::Writeback));
-        let _ = writeln!(s, "      nr_writeback_temp 0");
-        let _ = writeln!(s, "      nr_shmem 0");
-        let _ = writeln!(s, "      nr_shmem_hugepages 0");
-        let _ = writeln!(s, "      nr_shmem_pmdmapped 0");
-        let _ = writeln!(s, "      nr_file_hugepages 0");
-        let _ = writeln!(s, "      nr_file_pmdmapped 0");
-        let _ = writeln!(s, "      nr_anon_transparent_hugepages 0");
-        let _ = writeln!(s, "      nr_vmscan_write 0");
-        let _ = writeln!(s, "      nr_vmscan_immediate_reclaim 0");
-        let _ = writeln!(s, "      nr_dirtied {}", on_node(NodeStat::Dirtied));
-        let _ = writeln!(s, "      nr_written {}", on_node(NodeStat::Written));
-        let _ = writeln!(s, "      numa_hit {}", nv.numa_hit);
-        let _ = writeln!(s, "      numa_miss {}", nv.numa_miss);
-        let _ = writeln!(s, "      numa_foreign {}", nv.numa_foreign);
-        let _ = writeln!(s, "      numa_interleave {}", nv.interleave_hit);
-        let _ = writeln!(s, "      numa_local {}", nv.local_node);
-        let _ = writeln!(s, "      numa_other {}", nv.other_node);
-        // Per-zone fields
-        let _ = writeln!(s, "  pages free     {}", node_free);
-        // Per-node watermark shares from reclaim (the same
-        // numbers the kswapd low-watermark gate reads), not 0.
-        let _ = writeln!(
-            s,
-            "        min      {}",
-            narf_memory::reclaim::watermark_min_node(node)
-        );
-        let _ = writeln!(
-            s,
-            "        low      {}",
-            narf_memory::reclaim::watermark_low_node(node)
-        );
-        let _ = writeln!(
-            s,
-            "        high     {}",
-            narf_memory::reclaim::watermark_high_node(node)
-        );
-        let _ = writeln!(s, "        spanned  {}", total);
-        let _ = writeln!(s, "        present  {}", total);
-        let _ = writeln!(s, "        managed  {}", total);
-        let _ = writeln!(s, "  pagesets");
-        let ncpus = cpu_count().max(1) as usize;
-        for cpu in 0..ncpus {
-            let _ = writeln!(s, "    cpu: {}", cpu);
-            let _ = writeln!(s, "              count: 0");
-            let _ = writeln!(s, "              high:  0");
-            let _ = writeln!(s, "              batch: 1");
-            let _ = writeln!(s, "  vm stats threshold: 0");
+            for (name, value) in [
+                ("nr_free_pages", free as u64),
+                ("numa_hit", nv.numa_hit),
+                ("numa_miss", nv.numa_miss),
+                ("numa_foreign", nv.numa_foreign),
+                ("numa_interleave", nv.interleave_hit),
+                ("numa_local", nv.local_node),
+                ("numa_other", nv.other_node),
+            ] {
+                let _ = writeln!(s, "      {name:<12} {value}");
+            }
+            let _ = write!(s, "  pagesets");
+            for cpu in 0..cpu_count().max(1) {
+                let _ = write!(
+                    s,
+                    "\n    cpu: {cpu}\n              count: 0\n              high:  0\n              \
+                     batch: 1\n  vm stats threshold: 0"
+                );
+            }
+            let _ = writeln!(s, "\n  node_unreclaimable:  0");
+            let _ = writeln!(s, "  start_pfn:           {}", first_page.unwrap_or(0));
         }
-        let _ = writeln!(s, "  all_unreclaimable: 0");
-        let _ = writeln!(s, "  start_pfn:         0");
-        let _ = writeln!(s, "  inactive_ratio:    1");
     }
     s.into_bytes()
 }
@@ -1930,9 +1962,16 @@ fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
     let Ok(zone_text) = core::str::from_utf8(&zone_bytes) else {
         return TestResult::Fail("zoneinfo is not valid UTF-8");
     };
-    let low = narf_memory::reclaim::watermark_low_node(0);
-    let low_line = alloc::format!("        low      {low}");
-    if !zone_text.lines().any(|line| line == low_line) {
+    let low: Option<u64> = zone_text
+        .split("Node ")
+        .filter(|zone| zone.starts_with("0, "))
+        .map(|zone| {
+            zone.lines()
+                .find_map(|line| line.strip_prefix("        low      "))
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .sum();
+    if low != Some(narf_memory::reclaim::watermark_low_node(0)) {
         return TestResult::Fail("zoneinfo low watermark is not the per-node share");
     }
     TestResult::Pass

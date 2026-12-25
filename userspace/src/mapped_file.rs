@@ -5710,7 +5710,7 @@ pub(crate) fn cached_page_state_for_test(
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    writeback::reclaim_mapped(target)
+    writeback::reclaim_mapped(u64::MAX, target)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.

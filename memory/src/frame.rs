@@ -9360,6 +9360,15 @@ pub fn node_for_phys(addr: u64) -> usize {
     phys_to_node(addr)
 }
 
+/// Where the block of memory after the one of `addr` begins. Nodes change at such
+/// blocks, so a walk for the pages of one node goes on there after a page of
+/// another.
+pub const fn next_memory_block(addr: u64) -> u64 {
+    (addr / MEMORY_BLOCK_SIZE)
+        .saturating_add(1)
+        .saturating_mul(MEMORY_BLOCK_SIZE)
+}
+
 /// Register boot-identified RAM independently of allocator donation.
 ///
 /// # Safety

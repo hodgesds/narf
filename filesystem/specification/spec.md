@@ -2248,7 +2248,12 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` uses stable per-node managed totals and live NUMA events.
+`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
+managed totals, free pages and shares of the watermarks, and live NUMA events.
+The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
+`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
+`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
+for a node takes the pages that lie on it alone.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

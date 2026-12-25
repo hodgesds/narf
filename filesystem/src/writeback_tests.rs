@@ -1164,7 +1164,7 @@ fn smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean() -> TestResult 
     // Other pages may be mapped too: go on from this one.
     let offered = || {
         let mut pages = [page_cache::MappedPage::default(); 1];
-        let (found, next) = page_cache::mapped_clean_pages(phys, &mut pages);
+        let (found, next) = page_cache::mapped_clean_pages(u64::MAX, phys, &mut pages);
         (found == 1 && pages[0].phys == phys && next == phys + 4096)
             .then_some((pages[0].anchor, pages[0].offset))
     };
