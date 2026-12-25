@@ -44,7 +44,8 @@ explicit in V3):
 |       | data zones                   |
 
 The superblock starts at byte offset **1024** (so on a 512-byte
-device it is sector 2; on a 1024-byte/4096-byte device, block 1).
+device it is sector 2; on a 1024-byte device, block 1). A named mount of
+a device whose blocks are above 1024 bytes is `EINVAL`.
 Root inode is **inode #1** (NOT 2 — that's ext2; MINIX uses 1).
 
 ## 3. Public interface and superblock fields

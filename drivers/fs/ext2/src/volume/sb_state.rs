@@ -28,13 +28,13 @@
 use core::sync::atomic::Ordering;
 
 use narf_block::BlockDevice;
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, PAGE_SIZE};
 
 use super::super::htree::hash_version;
 use super::super::mount_opts::{ErrorsPolicy, PolicyOptions};
 use super::super::superblock::{
     compat, incompat, ro_compat, Superblock, EXT2_ERROR_FS, EXT2_FLAGS_SIGNED_HASH,
-    EXT2_FLAGS_UNSIGNED_HASH, EXT2_VALID_FS,
+    EXT2_FLAGS_UNSIGNED_HASH, EXT2_VALID_FS, MAX_LOG_BLOCK_SIZE,
 };
 use super::{metadata_csum, Ext2Volume};
 
@@ -600,6 +600,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         } else {
             site.errno
         };
+        // `fsnotify_sb_error`, ahead of `ext4_handle_error`.
+        narf_filesystem::watch::tell_error(&narf_filesystem::watch::FilesystemError {
+            inodes: narf_filesystem::FsInstance::inode_identity(self),
+            inode: (site.ino != 0).then_some(narf_filesystem::InodeKey {
+                dev: 0,
+                space: 0,
+                ino: u64::from(site.ino),
+            }),
+            errno: errno as i32,
+        });
         let code = errno_to_code(errno);
         // `ext4_handle_error`: an error that does not let the filesystem
         // continue aborts the journal before the error is recorded, so the
@@ -669,6 +679,42 @@ fn put_func(b: &mut [u8], at: usize, func: &str) {
 
 pub(crate) fn uuid_string(sb: &Superblock) -> alloc::string::String {
     narf_block::partition::format_uuid_bytes(&sb.uuid).to_ascii_lowercase()
+}
+
+/// What `ext4_fill_super` asks of the block size: no less than a logical
+/// block of the device (`sb_set_blocksize`), and above a page none of the
+/// features that Linux keeps to smaller blocks.
+pub(crate) fn check_block_size(sb: &Superblock, device_block: usize) -> Result<(), FsError> {
+    use core::fmt::Write as _;
+    if sb.log_block_size > MAX_LOG_BLOCK_SIZE {
+        // The geometry check says so.
+        return Ok(());
+    }
+    let size = sb.block_size() as usize;
+    if size < device_block {
+        let _ = writeln!(
+            narf_console::Writer,
+            "EXT4-fs ({}): bad block size {size}",
+            uuid_string(sb)
+        );
+        return Err(FsError::InvalidData);
+    }
+    let feature = if sb.feature_ro_compat & ro_compat::VERITY != 0 {
+        "verity"
+    } else if sb.feature_incompat & incompat::ENCRYPT != 0 {
+        "encrypt"
+    } else {
+        return Ok(());
+    };
+    if size > PAGE_SIZE {
+        let _ = writeln!(
+            narf_console::Writer,
+            "EXT4-fs ({}): bs({size}) > ps({PAGE_SIZE}) unsupported for {feature}",
+            uuid_string(sb)
+        );
+        return Err(FsError::InvalidData);
+    }
+    Ok(())
 }
 
 /// Log a refused read-write mount, in the form the btrfs gate uses, and

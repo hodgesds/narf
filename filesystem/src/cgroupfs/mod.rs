@@ -759,27 +759,7 @@ impl Cgroup {
         self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
     }
 
-    /// This cgroup's path below `top`: `""` for `top` itself, otherwise
-    /// `/a/b`. `None` if it is not in that subtree.
-    fn path_below(&self, top: &Cgroup) -> Option<String> {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut cur = self;
-        while !core::ptr::eq(cur, top) {
-            parts.push(&cur.name);
-            cur = cur.parent.as_deref()?;
-        }
-        let mut path = String::new();
-        for part in parts.iter().rev() {
-            path.push('/');
-            path.push_str(part);
-        }
-        Some(path)
-    }
-
     /// Absolute path of this cgroup's directory under `/sys/fs/cgroup`.
-    ///
-    /// Built by walking to the root, since inotify watches are keyed by
-    /// PATH and systemd registers one per cgroup directory.
     fn abs_path(&self) -> String {
         let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
         let mut cur = Some(self);
@@ -801,17 +781,26 @@ impl Cgroup {
     /// transitioned, then walk up so an ancestor watching `events` also
     /// signals when a descendant empties.
     fn notify_events(&self) {
-        // Looked up at the first transition, for the whole walk.
-        let mut mounts = None;
         let mut cur = Some(self);
         while let Some(cg) = cur {
-            cg.publish_events(&mut mounts);
+            cg.publish_events();
             cur = cg.parent.as_deref();
         }
     }
 
+    /// `kernfs_notify`: the kernel changed what the file `name` of this cgroup
+    /// says.
+    fn file_changed(&self, name: &'static str) {
+        crate::notify_modify(&crate::ModifiedFile {
+            inodes: crate::shared_inodes::CGROUP2,
+            dir: self.ino,
+            ino: self.attr_ino(name),
+            name,
+        });
+    }
+
     /// [`Self::notify_events`] for this cgroup alone.
-    fn publish_events(&self, mounts: &mut Option<Vec<CgroupMount>>) {
+    fn publish_events(&self) {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
         if now != was {
@@ -838,25 +827,8 @@ impl Cgroup {
             // Fired for ancestors too (this walks up), because systemd
             // watches each cgroup directory it manages, not just the leaf.
             //
-            // inotify watches are keyed by the watcher's host-view path, so
-            // the event goes out under EVERY place the hierarchy is mounted,
-            // in any mount namespace, by the name the file has in that mount.
-            // An installed-root boot runs systemd chrooted at /mnt, where it
-            // watches /mnt/sys/fs/cgroup/<unit>/cgroup.events; an event
-            // published only under /sys/fs/cgroup never matched, so systemd
-            // missed every scope emptying and sat out the stop timeout
-            // (session-c1.scope: "A stop job is running ... (10s / 10s)" at
-            // every power-off, with its cgroup long empty).
-            for mount in mounts.get_or_insert_with(cgroup_mounts).iter() {
-                if let Some(rel) = self.path_below(&mount.top) {
-                    crate::notify_modify(&crate::ModifiedFile {
-                        path: &format!("{}{rel}/cgroup.events", mount.point),
-                        superblock: mount.superblock,
-                        dir: self.ino,
-                        ino: self.attr_ino("cgroup.events"),
-                    });
-                }
-            }
+            // Told by inode, which is one in every mount of the hierarchy.
+            self.file_changed("cgroup.events");
             if CGEVT_TRACE.load(Ordering::Relaxed) {
                 use core::fmt::Write as _;
                 let _ = writeln!(
@@ -869,52 +841,6 @@ impl Cgroup {
             }
         }
     }
-}
-
-/// A mount of the cgroup2 hierarchy.
-struct CgroupMount {
-    /// Its path, in some mount namespace.
-    point: String,
-    /// [`crate::FsInstance::backing_identity`] of what is mounted; 0 for the
-    /// place that is not registered.
-    superblock: usize,
-    /// The cgroup at its root.
-    top: Arc<Cgroup>,
-}
-
-/// Every mount of the cgroup2 hierarchy, in any mount namespace: at
-/// `/sys/fs/cgroup`, or e.g. `/mnt/sys/fs/cgroup` for a chrooted distro PID 1
-/// or a container that made its root of a directory. The canonical
-/// `/sys/fs/cgroup` always counts as one: in early boot and in model tests it
-/// is not registered.
-fn cgroup_mounts() -> Vec<CgroupMount> {
-    let mut mounts: Vec<CgroupMount> = crate::mounts_of_type("cgroup2")
-        .into_iter()
-        .filter_map(|(path, fs)| {
-            Some(CgroupMount {
-                point: String::from(path.trim_end_matches('/')),
-                superblock: fs.backing_identity(),
-                top: cgroup_of_dir(&*fs.root())?,
-            })
-        })
-        .collect();
-    let top = root();
-    let registered =
-        |mount: &CgroupMount| mount.point == "/sys/fs/cgroup" && mount.top.ino == top.ino;
-    if !mounts.iter().any(registered) {
-        mounts.push(CgroupMount {
-            point: String::from("/sys/fs/cgroup"),
-            superblock: 0,
-            top,
-        });
-    }
-    mounts.sort_unstable_by(|a, b| {
-        (&a.point, a.top.ino, a.superblock).cmp(&(&b.point, b.top.ino, b.superblock))
-    });
-    mounts.dedup_by(|a, b| {
-        a.point == b.point && a.top.ino == b.top.ino && a.superblock == b.superblock
-    });
-    mounts
 }
 
 // ── Global tree + reverse index ─────────────────────────────────────

@@ -42,7 +42,7 @@ multipath / fabrics (defer).
   dword-aligned offset; `prp_list_pages_needed`, `max_transfer_bytes(mdts,
   mpsmin)` (MDTS in CAP.MPSMIN units, clamped to `NVME_HOST_MAX_TRANSFER` =
   2 MiB), `host_page_supported(mpsmin)` and `decode_namespace_format(id_ns)`
-  (FLBAS index incl. bits 6:5, LBA size 512..=4096, metadata ⇒ unusable).
+  (FLBAS index incl. bits 6:5, LBA size 512..=65536, metadata ⇒ unusable).
 - `Controller::max_transfer_bytes()`, `Controller::is_dead()`,
   `Controller::nvm_io_at(opcode, lba, n_blocks, buf, offset)`;
   `read_lba` / `write_lba` accept any contiguous buffer up to the max

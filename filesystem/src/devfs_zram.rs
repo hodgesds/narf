@@ -26,7 +26,6 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -120,8 +119,10 @@ pub fn device_number(name: &str) -> Option<(u32, u32)> {
 
 /// The `/dev` node of the device called `name`.
 pub fn lookup_zram_file(name: &str) -> Option<Arc<dyn FileOps>> {
+    let device = by_name(name)?;
     Some(Arc::new(ZramFile {
-        device: by_name(name)?,
+        node: crate::block_node::BlockNode::of(device.name),
+        device,
         counted_open: false,
     }))
 }
@@ -413,6 +414,8 @@ pub struct ZramFile {
     device: Arc<ZramDevice>,
     /// This is an open of the device, which counts until it is dropped.
     counted_open: bool,
+    /// Keeps what [`ZramFile::block_file`] shares while this is open.
+    node: Arc<crate::block_node::BlockNode>,
 }
 
 impl core::fmt::Debug for ZramFile {
@@ -436,10 +439,7 @@ impl ZramFile {
         // The registry's entry, for the queue settings and the statistics.
         let dev: Arc<dyn BlockDeviceSync> = narf_block::find_block_device(self.device.name)
             .unwrap_or_else(|| self.device.clone() as Arc<dyn BlockDeviceSync>);
-        let mut file = crate::devfs_block::BlockFile::from_dev(dev);
-        file.rdev = self.rdev();
-        file.name = Some(self.device.name.to_string());
-        file
+        crate::devfs_block::BlockFile::named(dev, self.device.name, self.rdev())
     }
 }
 
@@ -480,6 +480,10 @@ impl FileOps for ZramFile {
         self.block_file().swap_device()
     }
 
+    fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        self.block_file().block_limits()
+    }
+
     fn poll_readiness(&self) -> u32 {
         crate::POLL_IN | crate::POLL_OUT
     }
@@ -500,6 +504,7 @@ impl FileOps for ZramFile {
         Ok(Some(Arc::new(ZramFile {
             device: self.device.clone(),
             counted_open: true,
+            node: self.node.clone(),
         })))
     }
 

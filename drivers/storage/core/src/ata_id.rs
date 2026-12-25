@@ -58,22 +58,24 @@ pub struct AtaFeatures {
 /// WRITE SAME/UNMAP length (`ata_scsiop_inq_b0`: 65535 × 64 sectors).
 const ATA_MAX_TRIM_RNUM: u32 = 64;
 
-/// The disk's medium topology as Linux derives it through libata's SCSI
+/// The medium topology of a disk with logical sectors of `sector_bytes`
+/// (at most 64 KiB) as Linux derives it through libata's SCSI
 /// translation and `sd` (READ CAPACITY(16) bytes 13–15, VPD B0/B1):
 /// physical sector size and alignment from words 106/209, rotation from
 /// word 217 (`sd_read_block_characteristics`: only a reported rate of 1
-/// clears `BLK_FEAT_ROTATIONAL`), and a TRIM reach of 65535 × 64 sectors.
-pub fn ata_topology(f: &AtaFeatures) -> narf_block::BlockTopology {
-    let physical = 512u32 << f.log2_per_physical.min(15);
+/// clears `BLK_FEAT_ROTATIONAL`), and a TRIM reach of 65535 × 64 logical
+/// sectors.
+pub fn ata_topology(f: &AtaFeatures, sector_bytes: u32) -> narf_block::BlockTopology {
     narf_block::BlockTopology {
-        physical_block_size: physical,
-        alignment_offset: u32::from(f.lowest_aligned_lba) * 512,
+        physical_block_size: sector_bytes << f.log2_per_physical.min(15),
+        alignment_offset: u32::from(f.lowest_aligned_lba) * sector_bytes,
         rotational: f.rotation_rate != 1,
         // `sd.c` sets `BLK_FEAT_ADD_RANDOM` with `BLK_FEAT_ROTATIONAL`
         // and clears both for a reported rate of 1.
         add_random: f.rotation_rate != 1,
         max_discard_sectors: if f.trim {
-            u32::from(u16::MAX) * ATA_MAX_TRIM_RNUM
+            // In 512-byte sectors.
+            u32::from(u16::MAX) * ATA_MAX_TRIM_RNUM * (sector_bytes / 512)
         } else {
             0
         },
@@ -222,6 +224,19 @@ pub fn identify_n_sectors(id: &[u8; 512]) -> u64 {
         lba48
     } else {
         identify_lba28_capacity(id) as u64
+    }
+}
+
+/// Bytes of a logical sector (libata `ata_id_logical_sector_size`): words
+/// 117–118 count 16-bit words, if word 106 with its validity signature
+/// says so in bit 12; 512 otherwise. What the disk says, whether or not a
+/// block layer can use it.
+pub fn identify_sector_bytes(id: &[u8; 512]) -> u32 {
+    let word = |n: usize| u16::from_le_bytes([id[2 * n], id[2 * n + 1]]);
+    if word(106) & 0xD000 == 0x5000 {
+        ((u32::from(word(118)) << 16) | u32::from(word(117))).saturating_mul(2)
+    } else {
+        512
     }
 }
 

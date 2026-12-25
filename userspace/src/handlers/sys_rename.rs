@@ -253,6 +253,15 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
     None
 }
 
+/// Whether both names, which are on one mount, are of the same inode.
+fn are_one_file(one: &RenameSide, other: &RenameSide) -> bool {
+    let (Some(one), Some(other)) = (&one.node, &other.node) else {
+        return false;
+    };
+    let inode = one.inode_key();
+    inode.ino != 0 && inode == other.inode_key()
+}
+
 /// `path_inode_flags` from the probe. A symlink is asked through the
 /// file-shaped resolver, which finds the link itself for a path whose walk is
 /// checked; anything else answers from the probed node directly.
@@ -366,7 +375,7 @@ fn rename_impl(
     if let Err(errno) = crate::landlock::path_refer(task, old_name, new_name, action) {
         return -errno;
     }
-    if old_path == new_path {
+    if old_path == new_path || are_one_file(&old_side, &new_side) {
         // `vfs_rename`: `if (source == target) return 0;`
         return 0;
     }
@@ -438,7 +447,19 @@ fn rename_impl(
         return -EBUSY;
     }
 
+    // What `fsnotify_move` says of the one name becoming the other, if anybody
+    // wants to know.
+    let watched = |from: &RenameSide, to: &RenameSide, replaces: bool| {
+        crate::fsnotify::hooks::renaming(
+            old_path,
+            (&*from.parent, &from.leaf),
+            (&*to.parent, &to.leaf),
+            replaces,
+        )
+    };
     if exchange {
+        let there = watched(&old_side, &new_side, false);
+        let back = watched(&new_side, &old_side, false);
         // The parents are already in hand (same-mount was established by
         // the EXDEV check above).
         let outcome = poll_blocking(old_side.parent.rename_to(
@@ -456,11 +477,14 @@ fn rename_impl(
                 {
                     return rename_errno(error) as i64;
                 }
-                let new_is_dir = new_kind == Some(true);
-                crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
-                crate::mqueue::notify_moved(new_path, old_path, new_is_dir);
                 // `d_exchange`: open files under either name follow it.
-                crate::fd::names::exchanged(&open_file_name(old_path), &open_file_name(new_path));
+                crate::fd::names::exchanged(
+                    (&open_file_name(old_path), &old_side.parent),
+                    (&open_file_name(new_path), &new_side.parent),
+                );
+                for renaming in [there, back].into_iter().flatten() {
+                    renaming.done();
+                }
                 0
             }
             // A filesystem that cannot exchange answers EINVAL, as Linux's
@@ -470,6 +494,7 @@ fn rename_impl(
         };
     }
 
+    let renaming = watched(&old_side, &new_side, new_kind.is_some());
     // Both paths must split into the same parent directory for
     // `DirOps::rename`; a differing parent goes through `cross_dir_rename`.
     // RENAME_NOREPLACE was checked above with nothing locked, so a name
@@ -488,13 +513,15 @@ fn rename_impl(
         // config or cache is never written.
         let ret = cross_dir_rename(old_path, &old_side, new_path, &new_side, noreplace);
         if ret == 0 {
-            crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
             crate::fd::names::renamed(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
                 old_is_dir,
                 &new_side.parent,
             );
+            if let Some(renaming) = renaming {
+                renaming.done();
+            }
         }
         return ret;
     }
@@ -518,8 +545,6 @@ fn rename_impl(
             if let Err(error) = dirsync_parent(old_path, &*old_side.parent) {
                 return rename_errno(error) as i64;
             }
-            // inotify: paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie.
-            crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
             // `d_move`: the files open at the old name, and below it when a
             // directory moved, now read the new one; a file the rename
             // replaced reads `(deleted)`.
@@ -529,6 +554,9 @@ fn rename_impl(
                 old_is_dir,
                 &new_side.parent,
             );
+            if let Some(renaming) = renaming {
+                renaming.done();
+            }
             0
         }
         // Report the filesystem's ACTUAL error. systemd's

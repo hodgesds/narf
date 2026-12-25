@@ -141,7 +141,7 @@ pub enum NvmeError {
     /// [`Controller::reset_recover`]).
     IdentityChanged,
     /// The namespace's LBA format cannot be used for block I/O (LBA
-    /// size outside 512..=4096 bytes, or per-block metadata).
+    /// size outside 512..=65536 bytes, or per-block metadata).
     NamespaceUnusable,
     /// The controller's request gate did not come free: whoever holds it
     /// made no progress for [`GATE_STALL_FAIL_MS`] while this caller
@@ -4976,7 +4976,7 @@ impl BlockDevice for NvmeBlockDevice {
         with_controller(|c| c.lba_bytes).unwrap_or(512)
     }
     fn physical_block_size(&self) -> u32 {
-        4096
+        self.logical_block_size().max(4096)
     }
     fn capacity_blocks(&self) -> u64 {
         with_controller(|c| if c.ns_usable { c.nsze } else { 0 }).unwrap_or(0)
@@ -5767,13 +5767,14 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 /// command that times out can never leave the device DMA-ing into a
 /// recycled page (audit #2: pre-fix every read/write call did
 /// `alloc_coherent(4096)` and dropped the result at function end). If the
-/// 128 KiB contiguous allocation fails the scratch falls back to one page;
-/// transfers are then split per page. The caller holds `slot`'s gate,
-/// which is what serialises the contents.
+/// 128 KiB contiguous allocation fails the scratch falls back to one block of
+/// the largest size, then to one page; transfers are then split to that size.
+/// The caller holds `slot`'s gate, which is what serialises the contents.
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
     let mut g = slot.scratch.lock();
     if g.is_none() {
         *g = alloc_coherent(NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_0)
+            .or_else(|_| alloc_coherent(narf_block::MAX_BLOCK_SIZE as usize, DomainId::DRIVER_0))
             .or_else(|_| alloc_coherent(PAGE_SIZE as usize, DomainId::DRIVER_0))
             .ok()
             .map(|b| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(b)));
@@ -5790,9 +5791,9 @@ fn map_nvme_sync_err(e: NvmeError) -> narf_block::BlockIoError {
 }
 
 /// Blocks per command for the sync scratch path: bounded by the scratch
-/// size and the controller's maximum transfer, never zero (the scratch
-/// and the max transfer are both at least one 4 KiB page, and the LBA
-/// size is at most 4 KiB for a usable namespace).
+/// size and the controller's maximum transfer, never zero. One block may
+/// be larger than a one-page scratch or a small maximum transfer: the
+/// caller checks the first, the command builder refuses the second.
 fn nvme_sync_chunk_blocks(scratch: usize, max_transfer: u32, lba_bytes: u32) -> u32 {
     let bytes = core::cmp::min(scratch, max_transfer as usize);
     core::cmp::max(1, bytes / lba_bytes.max(1) as usize) as u32
@@ -5867,6 +5868,10 @@ fn sync_io(
     run_with_replay(slot, ctrl, what, |ctrl| {
         let chunk =
             nvme_sync_chunk_blocks(buf.len(), ctrl.max_transfer_bytes(), ns.lba_bytes) as usize;
+        if chunk * lba_bytes > buf.len() {
+            // Only the one-page fallback scratch holds less than a block.
+            return Err(NvmeError::OutOfDmaMemory);
+        }
         let mut done = 0usize;
         while done < n_blocks as usize {
             let n = core::cmp::min(chunk, n_blocks as usize - done);

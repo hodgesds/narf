@@ -524,9 +524,12 @@ fn smoke_fs_fuse_open_passes_the_flags_on() -> TestResult {
             changed.get() == (through, 9),
             "a new size did not come through the open file and its caller",
         )?;
+        // A watch keeps the inode, and not the open file.
+        let watched = crate::HeldInode::of_file(Arc::clone(&file));
         drop(file);
         serve_queued(&conn, &server);
         check(released.get() == O_WRONLY, "FUSE_RELEASE got other flags")?;
+        drop(watched);
 
         // A server that takes the umask off itself gets all of the mode.
         for (dont_mask, mode) in [(true, 0o666), (false, 0)] {

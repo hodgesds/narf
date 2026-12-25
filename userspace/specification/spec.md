@@ -312,23 +312,55 @@ such a task can make therefore has the one number that Linux gives it on that
 architecture. A filter that names a private number to allow it does not get it
 back.
 
-An inotify watch and a fanotify mark tell of what is used at the path they were
-made on, in any mount namespace, if it is on the mount that the caller had there,
-on a namespace copy of that mount, or on another mount of the superblock and the
-very inode that the path led to for the caller. That another filesystem or
-another part of the same one has the path elsewhere does not concern them. An
-open file is used on the mount that it was opened on. What a mount shows at its
-mountpoint alone, such as a file that is bound to itself, is in the directory above
-the mount if the same object is there without it, and a watch on that directory is
-told. What the kernel changes in `cgroup.events` is told by superblock and inode.
-A rename tells the two directories (`IN_MOVED_FROM`, `IN_MOVED_TO`, with one
-cookie) and what was moved (`IN_MOVE_SELF`).
-LINUX-GAP: a use of the object by another path does not reach them, and a use of
-another object that took the path on the same mount does. The last close of a
-file on another mount reaches a watch on its directory only if the dentry cache
-leads to that directory. Two mounts that `mount(2)` made of devtmpfs, sysfs,
-securityfs or cgroup2 are two superblocks, so a watch on one is not told of a use
-by the other.
+**File notification** (`fsnotify`). An inotify watch and a fanotify mark are on an
+object and never on a path: on an inode (`object::Inode`: `SuperActive::inode_identity`
+and `InodeKey`), or for fanotify also on a mount, a superblock or a mount namespace.
+So a watch follows its file through renames, and is told of what is done by every
+hard link, bind mount and descriptor, in every mount namespace. It ends
+- with its inode (`IN_DELETE_SELF`, `IN_IGNORED`): after the last name and the last
+  close, whichever comes last, or when a rename replaces the last name;
+- with the last mount of its filesystem (`IN_UNMOUNT`, `IN_IGNORED`), once
+  `narf_filesystem::watch` says that the superblock is gone;
+- after its first event with `IN_ONESHOT`, with `inotify_rm_watch`, or with its group.
+
+A file on no mount, as a pipe or a socket that a `/proc/<pid>/fd` link leads to, is
+known by its device and inode number. An inode without a number is known by the object
+that is kept for it; its key has a number that stands for that (`InodeKey::stand_in`). A
+mark holds its inode, and with it this object. An evictable one does not, and ends with
+the object. A device node that `mknod` made is the inode of the filesystem it is on,
+whatever device it opens.
+What an event is about besides its inode comes from the name of the open file
+(`fd::names`): its directory, its name there, and its mount. Open files learn their
+directory once somebody watches a directory; before that nobody asks.
+
+`fsnotify::hooks` is what the system calls say, in Linux's order: an open that
+creates is `CREATE`, `OPEN` and, with `O_TRUNC`, `MODIFY`; an exec `OPEN | OPEN_EXEC`
+for the program, each script and the ELF interpreter; `unlink` `ATTRIB` for the inode,
+`DELETE_SELF` if it is gone, and then `DELETE`; `link` `ATTRIB` and `CREATE`; `rename`
+`RENAME`, `MOVED_FROM`, `MOVED_TO` (one cookie), `ATTRIB` of what it replaces,
+`MOVE_SELF`, and the end of what it replaced. A change of both times is `ATTRIB`, of
+one `ACCESS` or `MODIFY`; a truncation that takes a set-user-ID bit is one event with
+`MODIFY | ATTRIB`. `sendfile`, `copy_file_range`, `splice`, `tee`, `vmsplice` and
+asynchronous I/O tell of both files. `O_PATH` opens and the descriptors that fanotify
+hands out (`FMODE_NONOTIFY`) tell nobody. A rename of one name of a file to another
+name of it does nothing and tells nobody.
+What the kernel changes in `cgroup.events` is told by superblock and inode.
+A mapping holds the open file (`MappingOwner::file`, `vma->vm_file`), so `CLOSE_*`, and
+`DELETE_SELF` for a file that is removed, come with the last descriptor or mapping,
+whichever goes last; the segments of the ELF interpreter hold its open file as well.
+An unmap closes it with no lock held (`mapped_file::release_retired`, §3.2).
+LINUX-GAP: a node that the kernel itself makes or removes in devtmpfs is told to nobody
+(`CREATE`, `DELETE`). The root of a bind mount goes by the name that it had when it was
+bound, also after a rename by another path.
+
+*Cost.* `mark::interested` is one relaxed load, and all that a call does while nobody
+in the system wants such an event. If somebody does, `mark::maybe_marked` tells an
+object without marks by one more load for each of file, directory, mount and
+superblock, without a lock, and `FileName::is_watched_for` asks the mask of one that may
+have some. The marks of an object are a slice that a change replaces,
+so telling them holds no lock. Queues take their memory outside their locks and hold
+`max_queued_events` and one that says that others were lost.
+
 A fanotify event has the pid of the process that caused it, or with
 `FAN_REPORT_TID` the tid of the thread, in the reader's PID namespace. In a group
 made without CAP_SYS_ADMIN it is 0 for a process other than the reader.
@@ -344,14 +376,8 @@ value above `INT_MAX` is `EINVAL`; other inotify-specific ioctl numbers are
 `ENOTTY`. Generic `FIONBIO` remains the VFS-wide nonblocking flag operation.
 A user has at most `fs.inotify.max_user_instances` instances
 (`inotify_init1` is `EMFILE`) and, in all of them, `max_user_watches` watches
-(`inotify_add_watch` of another file is `ENOSPC`). A file that no name leads to is
-watched by its inode (`mqueue::nameless_key`), and `IN_MODIFY` and `IN_ATTRIB` are
-what is reported of it. A watch ends when the last
-name of its file or directory is removed, with `IN_DELETE_SELF` if it asked for
-that, or after the first event with `IN_ONESHOT`; `IN_IGNORED` is its last event.
-LINUX-GAP: a watch or a fanotify mark is on a path. It ends also if the file is
-still open, and stays with the path when the file is renamed, replaced by a
-rename or unmounted.
+(`inotify_add_watch` of another file is `ENOSPC`). An event that says what the last
+one that waits says (watch, mask and name) is not queued again.
 
 `SocketFile::delegate_netlink_admin` accepts route and generic netlink
 sockets in the delegated interface's namespace. Generic-family requests
@@ -815,6 +841,12 @@ Dup, fork and descriptor transfer share it; a later overmount or detach does
 not reclassify an older descriptor by its pathname. Anonymous/O_TMPFILE
 inodes are not mount roots.
 
+For a block device `STATX_DIOALIGN` reports the logical block and the memory
+alignment that an `O_DIRECT` transfer has to keep, and the block size is the
+disk's `io_min`. Direct reads and writes of a block device that start or end
+inside a logical block, in any segment, or whose memory is not aligned, are
+`EINVAL`.
+
 Linux `statx(2)` returns a stable `STATX_MNT_ID` whenever the resolved path
 has a covering NARF mount, even when the request mask names only basic fields.
 This is a deliberately useful Linux-permitted superset: service managers use
@@ -1277,10 +1309,7 @@ state when that destination has no outgoing peer.
 AF_UNIX stream clients may bind a local pathname or abstract address before
 `connect(2)`; binding does not put the socket into listening state. Connected
 pathname binds materialize their socket inode before publishing the endpoint
-and emit `IN_CREATE` on the containing directory. Inotify watches are keyed by
-the resolved filesystem path after applying the task root, so a mutation made
-through a chroot reaches a watch established through that same chroot.
-Connected
+and emit `IN_CREATE` on the containing directory. Connected
 stream receive operations honor `MSG_PEEK` without consuming queued bytes.
 Connected AF_UNIX ancillary sends use the same recorded-reader targeting and
 readiness-generation guard as ordinary data sends, with broadcast fallback
@@ -1659,21 +1688,34 @@ allocating a payload staging vector. Fanotify removes a selected event on a copy
 reserves its object-fd numbers invisibly and publishes those fds only after the
 complete metadata copy succeeds; EFAULT therefore cannot leak an object fd.
 
-A fanotify event's descriptor is of the object that was marked, taken when
-`fanotify_mark` found it in the caller's mount namespace and allowed it to be
-read; no path is looked up again. A mark holds that inode without keeping its
-superblock active, so an unmount goes ahead and later events of the mark carry
-no descriptor. Only regular files and directories get one. A group made with
-`FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
-make, always reads `FAN_NOFD`; the information records Linux appends are not
-implemented.
+A fanotify event keeps the file that it is about, and where that is, until it is
+read. Its descriptor is opened then, by the reader, with its credentials and the
+`event_f_flags` of the group: Landlock, a read-only mount, a running program
+(`ETXTBSY`) and a directory opened for writing (`EISDIR`) refuse it, which fails the
+read, or is the errno in the place of the descriptor with `FAN_REPORT_FD_ERROR`. It has
+the name of the file and tells nobody of what is done by it.
+A group made with `FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged
+caller can make, reads `FAN_NOFD` and information records instead: the handle that
+`name_to_handle_at` gives (`file_handle`) for the inode, for its directory with the
+name, for both places of `FAN_RENAME`, for the inode of `FAN_FS_ERROR` with the errno
+and the count, or the unique id of a mount. `FAN_REPORT_PIDFD` adds a pidfd and a
+pre-content event its range.
+Whether the reads and writes of a file are asked about is settled when it is opened
+(`FMODE_NONOTIFY_PERM`). A permission event (`Listener::wait_for_answer`) holds its
+caller until the group answers, the group ends (which allows it) or the caller is killed
+(`EINTR`); the freezer freezes a caller that waits. One that does not get to a reader
+with a descriptor is denied, and one that finds the queue full is not asked.
+`FAN_PRE_ACCESS` is asked before reads, writes, truncations and mappings on ext4, btrfs
+and xfs alone, as `SB_I_ALLOW_HSM` is.
+LINUX-GAP: there is no audit log, so `FAN_AUDIT` is accepted from a group with
+`FAN_ENABLE_AUDIT` and logs nothing.
 A user has at most `fs.fanotify.max_user_groups` groups (`fanotify_init` is
 `EMFILE`) and, in all of them, `max_user_marks` marks (`fanotify_mark` is
 `ENOSPC`), not counting the marks of a group made with `FAN_UNLIMITED_MARKS`.
 A queue holds the `max_queued_events` of the time the group was made and one
 `FAN_Q_OVERFLOW` event, without a descriptor and with pid 0, for all that come
-after them; `FAN_UNLIMITED_QUEUE` has no limit. A mark goes with the last name
-of what it is on, after a `FAN_DELETE_SELF` event if it asked for that.
+after them; `FAN_UNLIMITED_QUEUE` has no limit. An event that is about the same as one
+of the last 128 that wait, by the same process, joins it.
 
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
@@ -2110,9 +2152,9 @@ therefore remains a deliverable `EPOLLIN` edge.
 Anonymous pipes advance readable and writable tokens on empty-to-nonempty,
 full-to-space, and peer-close transitions. Timerfd advances its readable token
 when an armed deadline creates the first pending expiration.
-Inotify advances its readable token only when its event queue changes from
-empty to nonempty, preserving a drain/refill edge without retriggering merely
-because another event joined an already-readable queue.
+Inotify and fanotify wake for every event that is queued, and not for one that
+joins an event that waits, as `fsnotify_insert_event` does: that is an edge for an
+`EPOLLET` consumer each time.
 Signalfd uses a per-task pending-set generation that advances only when the
 set changes from empty to nonempty, including the allocation-free IRQ raise
 path.
@@ -3157,8 +3199,9 @@ file as on one with a name: its mode, the flags of the mount that it was opened 
 Landlock's rules for the directory that it is or was in count. A call that needs a name
 (`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
 interpreter) is `ENOENT`. A mount on a file that has one on it already goes on top
-of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A handle with the inode number is made for such a file
-(`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
+of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A
+handle is made for such a file as for any other (`name_to_handle_at`), if it is on a
+mount.
 A link is known by the directory it is in. What only has the form of one, in a root
 whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),
 also in the middle of a path, and a link in a procfs mounted elsewhere is one all the
@@ -3218,9 +3261,18 @@ under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one ove
 `MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
 mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
 the files in it.
+Any other handle (`file_handle::FileHandle`) is the inode number and what tells the
+inode from others with that number, as `FILEID_INO64_GEN` or, where that has no room
+for it, a type of NARF's own. It names the inode whatever path it was made by, and is
+what fanotify and `fdinfo` report. A filesystem whose files Linux cannot find by a
+handle (`file_handle::can_decode`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
+otherwise). `open_by_handle_at` finds the inode on the mount of `mount_fd` and is
+`ESTALE` if it is not there. LINUX-GAP: a filesystem cannot be asked for an inode by
+number, so the last 1024 places of inodes with a handle, the open files, and then all
+of the mount are looked through. A file without a name is found while it is open on that
+mount, and is opened again as one that a `/proc/<pid>/fd` link leads to.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
-namespace, except for a namespace handle, which has nsfs's own rule. A file
-handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+namespace, except for a namespace handle, which has nsfs's own rule. Linux's
 relaxation for a caller privileged over the mount is not offered.
 Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
 (`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
@@ -3318,9 +3370,9 @@ only a file.
 
 A regular file is not written to and run at once (`inode->i_writecount`): the second
 of the two is `ETXTBSY`. Each open description that was opened for writing holds a
-`narf_filesystem::write_count::WriteCount` (`fd::get_write_access`), and so does each
-mapping made from one, until the last of them is gone; `truncate(2)` and an `O_TRUNC`
-open take one while they last. The open description of a running program holds the
+`narf_filesystem::write_count::WriteCount` (`fd::get_write_access`), and each mapping
+made from one holds the description, until the last of them is gone; `truncate(2)` and
+an `O_TRUNC` open take one while they last. The open description of a running program holds the
 opposite (`fd::deny_write_access`). `execve` takes it for the program, for a `#!`
 script until its interpreter was opened, and for the ELF interpreter until that was
 loaded; `finit_module` takes it for the module. A `fork` shares it with the
@@ -3428,8 +3480,7 @@ checked, and look the name up in them once more. A file that lost its name, or
 never had one, keeps the directory it was in (`fd::names` follows that
 directory when it moves) and is opened again or executed through its
 descriptor with the rights from there; once the directory is removed no rule
-applies. A file that does not say where it is, like the object of a fanotify
-event, cannot be opened again. What `fsmount` and `open_tree` return is an
+applies. A file that does not say where it is cannot be opened again. What `fsmount` and `open_tree` return is an
 `O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
 file rules may not mount, unmount, remount, move a mount or pivot the root
 (`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
@@ -4369,8 +4420,9 @@ irrelevant. It mirrors `MAP_FIXED` region splitting and is released by
 after leaf invalidation. An operation only puts the owner rows it takes off
 aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
 driver's buffer, a perf ring) after it released them and before it returns
-(`mapped_file::release_retired`). An `exec` leaves the unmapping of the old image
-to a worker, unless it maps something that a driver takes back. This
+(`mapped_file::release_retired`). `munmap` and `mremap` make the room for them
+before they change memory (`ENOMEM`). An `exec` leaves the unmapping of the old
+image to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.
 
@@ -5613,8 +5665,8 @@ internally under `in_compat_syscall()` and NARF's does not yet:
   EINVAL); sysinfo (116, `compat_sysinfo` rescaled through `mem_unit`).
 - Split offsets: truncate / ftruncate (92/93, `compat_off_t`); the
   `sys_ia32_*` forms of truncate64, ftruncate64, fallocate, fadvise64,
-  fadvise64_64, readahead and sync_file_range (193/194/324/250/272/225/314,
-  each 64-bit value as two registers).
+  fadvise64_64, readahead and sync_file_range (193/194/324/250/272/225/314)
+  and `compat_sys_fanotify_mark` (339), each 64-bit value as two registers.
 - Vectored and offset I/O: preadv / pwritev / preadv2 / pwritev2
   (333/334/378/379, `compat_iovec`s and a split offset); sendfile (187, a
   `compat_off_t`).

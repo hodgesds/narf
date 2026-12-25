@@ -5820,16 +5820,16 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_fs_path_dual_write);
 //
 // name_to_handle_at: arg0=dirfd (AT_FDCWD), arg1=NUL-term path,
 // arg2=handle buffer whose first u32 is the caller's f_handle capacity,
-// arg3=mount_id out ptr. On success it writes an 8-byte header + the path
-// bytes into the buffer and returns 0. open_by_handle_at then reads that
-// buffer back and re-opens the stored path, returning a fresh fd.
+// arg3=mount_id out ptr. On success it writes an 8-byte header + what names the
+// inode into the buffer and returns 0. open_by_handle_at then reads that
+// buffer back and opens the inode, returning a fresh fd.
 
 fn smoke_abi_fsx_name_to_handle_at_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
         let path = b"/abi/f\0";
         // Buffer: first 4 bytes = capacity, rest = room for header+path.
         let mut hbuf = [0u8; 64];
-        let cap: u32 = 56; // > path.len() ("/abi/f" = 6)
+        let cap: u32 = 56;
         hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = a3(
@@ -5861,8 +5861,8 @@ fn smoke_abi_fsx_name_to_handle_at_empty_path_mount_id_pos() -> TestResult {
             _ => return Err("O_PATH open for AT_EMPTY_PATH setup failed"),
         };
         let empty = b"\0";
-        let mut hbuf = [0u8; 16];
-        hbuf[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        let mut hbuf = [0u8; 40];
+        hbuf[0..4].copy_from_slice(&32u32.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = SyscallArgs {
             arg0: fd,
@@ -6035,22 +6035,72 @@ fn smoke_abi_fsx_name_to_handle_at_cgroup_dir_id() -> TestResult {
 #[cfg(feature = "cgroup")]
 kernel_test_in!("syscall_abi", smoke_abi_fsx_name_to_handle_at_cgroup_dir_id);
 
+/// A handle is of the inode: it is the same by every name, it opens the file after a
+/// rename and after its last name is removed, on the mount that is asked, and it is stale
+/// once the file is gone.
 fn smoke_abi_fsx_open_by_handle_at_pos() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"hi")], || {
-        // First mint a real handle for /abi/f.
-        let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
-            return Err("name_to_handle_at setup failed");
+    let handle_of = |path: &core::ffi::CStr| {
+        let mut handle = [0u8; 64];
+        handle[0..4].copy_from_slice(&56u32.to_ne_bytes());
+        let args = a3(
+            AT_FDCWD,
+            path.as_ptr() as u64,
+            handle.as_mut_ptr() as u64,
+            0,
+        );
+        (call(Syscall::NameToHandleAt.raw(), args) == Some(0)).then_some(handle)
+    };
+    let files: &[(&str, &[u8])] = &[("f", b"hi"), ("g", b"other")];
+    with_memfs("/abi", "abi", files, || {
+        let handle = handle_of(c"/abi/f").ok_or("name_to_handle_at setup failed")?;
+        if handle_of(c"/abi/g") == Some(handle) {
+            return Err("two files have one handle");
         }
-        // open_by_handle_at(mount_fd, handle, flags) — re-open the path.
-        let oargs = a2(0, hbuf.as_ptr() as u64, 0);
-        match call(Syscall::OpenByHandleAt.raw(), oargs) {
-            Some(v) if v >= 0 => Ok(()),
-            _ => Err("open_by_handle_at of a fresh handle should return an fd"),
+        let mount = call_open(c"/abi".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening the mount failed")? as u64;
+        let open = || {
+            call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(mount, handle.as_ptr() as u64, 0),
+            )
+        };
+        if call_rename(c"/abi/f".as_ptr() as u64, c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("rename failed");
         }
+        if handle_of(c"/abi/moved") != Some(handle) {
+            return Err("a file has another handle after a rename");
+        }
+        let close = |fd: u64| {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        };
+        let open_the_file = || {
+            let fd = open()
+                .filter(|fd| *fd >= 0)
+                .ok_or("open_by_handle_at of a file that is there should return an fd")?;
+            let mut data = [0u8; 8];
+            let read = call(
+                Syscall::Read.raw(),
+                a2(fd as u64, data.as_mut_ptr() as u64, data.len() as u64),
+            );
+            if read != Some(2) || &data[..2] != b"hi" {
+                return Err("open_by_handle_at opened another file");
+            }
+            Ok(fd as u64)
+        };
+        let first = open_the_file()?;
+        if call_unlink(c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("unlink failed");
+        }
+        // Without a name it is there for as long as somebody has it open.
+        let second = open_the_file()?;
+        close(first);
+        close(open_the_file()?);
+        close(second);
+        if open() != Some(ESTALE) {
+            return Err("the handle of a file that is gone must be -ESTALE");
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_open_by_handle_at_pos);

@@ -257,6 +257,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
 - `register_fs_type(FileSystemType)` registers a contextual constructor.
 - `register_fstype(name, FsBuilder)` adapts the existing source/options
   callback; `register_block_fstype` also records the block-device requirement.
+- `check_disk_blocks(dev, most, complaint)` refuses (`InvalidData`, `EINVAL`)
+  a disk whose logical blocks are above the `most` bytes that a type takes,
+  with the line that Linux prints then on the console.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
 - `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
@@ -846,7 +849,17 @@ where files on it are still open.
 
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
-short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
+short count when a later chunk fails. A write of a part of a logical block
+reads the block first; the writes of one device that meet in a block take
+turns, whatever node they come through, so neither undoes the other.
+`FileOps::block_limits() -> Option<block_node::BlockLimits>` gives the logical
+block, `io_min` and the memory alignment of the disk behind a block node (`None`
+for any other file), and `block_node::limits_of(rdev)` the same for a device
+number. `BLKBSZGET` reports a block size of up to a page that the size of the
+device allows, or what `BLKBSZSET` set since the device was first opened.
+`block_node::BlockClaims` is what makes the writes take turns, for a
+filesystem that writes parts of blocks as well.
+`efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
 read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
 the same function before it writes or erases a record.
@@ -1190,10 +1203,24 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   `space` is a btrfs subvolume, or what tells a file from an earlier one with
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
-  cannot name its inodes. Landlock rules are kept by this key.
+  cannot name its inodes. Landlock rules are kept by this key. Programs see it
+  in file handles, so what the kernel alone knows an inode by, as the address of
+  an object, is in a key as `InodeKey::stand_in` makes of it, a keyed hash that
+  is another after each boot.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
   (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
+  `WriteCount::is_written` says whether an inode is open for writing.
+- `watch` tells the one `Watcher` that `watch::watch` installs of what happens to mounts
+  and filesystems as a whole: `mounts` of every mount that came to a mount namespace,
+  left it or was moved in it (`MountChange`, collected under the mount table's lock if
+  `wants_changes` says that somebody has a use for them, and told without it), `gone` of
+  an `inode_identity` that no active superblock shows any more, while the inodes that
+  are held are there still, and `error` of what a filesystem reports by
+  `watch::tell_error` (`FilesystemError`). Until somebody watches nothing is collected.
+- `MountView::superblock` and `MountView::filesystem` are the superblock and the
+  filesystem object of the mount; `WeakMountView::is_gone` says that it is mounted nowhere
+  and no open file is on it.
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -1703,6 +1730,10 @@ task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
 been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
 takes only a file that gives the device the same number of sectors.
+`LOOP_SET_BLOCK_SIZE` takes any logical block of the block layer (512 to 65536,
+0 for the default) while nothing has claimed the disk (`EBUSY`), and reads its
+partitions again; `LO_FLAGS_DIRECT_IO` needs blocks no smaller than those of the
+disk that backs the device.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -2108,11 +2139,10 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
-of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
-`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
-inode numbers of the directory and the file) and queues the event for watches at
-that path that are on that filesystem and inode.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
+boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
+the inode numbers of the directory and the file, and the file's name) once for all
+mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
@@ -2632,6 +2662,7 @@ pub trait FsInstance {
     fn magic(&self) -> u64; // default: super_magic::for_fs_type(self.fs_type())
     fn statfs_fsid(&self) -> Option<u64>; // default None: the encoded st_dev
     fn root_parent_ino(&self) -> FsFuture<'_, u64>; // default NotFound: own parent
+    fn root_parent(&self) -> FsFuture<'_, Arc<dyn DirOps>>; // the directory above it
     fn statfs(&self) -> impl Future<Output = Result<FsStat, FsError>>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
 }
@@ -2806,7 +2837,8 @@ ext2, UDF and 9p still answer with the trait default.
 labelled MemFs `tmpfs`). `FileSystemType::listed` is false for the aliases
 mount(2) accepts beside a Linux type; `/proc/filesystems` leaves them out.
 `root_parent_ino` is `parent_ino(mnt_root)`: a bind of a subdirectory
-reports the directory above it in the source filesystem.
+reports the directory above it in the source filesystem. `root_parent` is that
+directory, also for a mount of a single file.
 A request on a disconnected FUSE connection is `NotConnected`
 (ENOTCONN), and a daemon's error reply maps to the FsError of that errno.
 
@@ -4077,7 +4109,9 @@ matching Linux's connection-level timeout behavior.
   `O_NOCTTY`, and `O_TRUNC` only with `FUSE_ATOMIC_O_TRUNC`; then no `FUSE_SETATTR`
   for the size follows. An `execve(2)` adds `__FMODE_EXEC` (0x20). The kernel's own
   use of a file that nobody opened (the layers of an overlay) opens it when it is
-  first read or written.
+  first read or written. Who keeps the inode of an open file, like a watch or an
+  event that nobody has read, does not keep the server's file open
+  (`FileOps::unopened`, `DirOps::unopened`, used by `HeldInode::of_file`).
 - `DirOps::create_served` makes files and nodes with the mode that the caller
   gave: `FUSE_CREATE` with the flags of the open, `FUSE_TMPFILE`, `FUSE_MKNOD`. The
   umask is off the mode unless the server negotiated `FUSE_DONT_MASK`, and beside

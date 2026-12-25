@@ -182,7 +182,7 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
                     ctx.set_return(errno_ret(errno));
                     return;
                 }
-                crate::mqueue::notify_create(&path, true);
+                crate::fsnotify::hooks::created(&path, true);
             }
             ctx.set_return(SyscallReturn::ok(0));
         }

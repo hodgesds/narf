@@ -206,8 +206,11 @@ impl<B: BlockDevice + 'static> UdfVolume<B> {
         domain: DomainId,
         opts: crate::mount_opts::UdfOpts,
     ) -> Result<Arc<Self>, FsError> {
-        if device.logical_block_size() as usize != SECTOR_SIZE {
-            return Err(FsError::Unsupported);
+        match device.logical_block_size() as usize {
+            SECTOR_SIZE => {}
+            // The disk's blocks are above the volume's: EINVAL.
+            larger if larger > SECTOR_SIZE => return Err(FsError::InvalidData),
+            _ => return Err(FsError::Unsupported),
         }
 
         // Allocate + register the per-volume scratch buffer. Mints

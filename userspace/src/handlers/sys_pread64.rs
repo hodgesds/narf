@@ -75,6 +75,7 @@ pub(super) fn read_at(
     // on the uncapped count), then `f_op->read`, which is -EISDIR for a
     // directory even when count == 0.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
+    endpoint.may_read(Some(offset), requested)?;
     if endpoint.ops.as_dir().is_some() {
         return Err(EISDIR);
     }
@@ -88,6 +89,11 @@ pub(super) fn read_at(
     if count == 0 {
         return Ok(0);
     }
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
+    direct_io_check(endpoint, offset, &[segment])?;
 
     // Stage the transfer in bounded chunks, exactly as `sys_read` does.
     // `validate_rw_user_range` deliberately skips NARF's generic 16-MiB
@@ -163,5 +169,8 @@ pub(super) fn read_at(
     // non-sequential `read` does.
     handler_sys_read::note_read_for_readahead(endpoint, read_start, total);
     endpoint.description.accessed(&*endpoint.ops);
+    if total != 0 {
+        endpoint.accessed();
+    }
     Ok(total)
 }

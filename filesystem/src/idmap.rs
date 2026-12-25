@@ -428,6 +428,10 @@ impl DirOps for IdmappedDir {
         Some(Box::pin(async move { Ok(self.dir(opened.await?)) }))
     }
 
+    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+        Some(self.dir(self.inner.unopened()?))
+    }
+
     fn positioned(&self) -> bool {
         self.inner.positioned()
     }
@@ -1124,6 +1128,10 @@ impl FileOps for IdmappedFile {
         self.inner.swap_device()
     }
 
+    fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        self.inner.block_limits()
+    }
+
     fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
         self.inner.pin_blocks()
     }
@@ -1501,6 +1509,10 @@ impl FileOps for IdmappedFile {
         self.inner.truncated_by_open()
     }
 
+    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+        Some(self.map.file(self.inner.unopened()?))
+    }
+
     fn status_flags_changed(&self, flags: u32, mask: u32) {
         self.inner.status_flags_changed(flags, mask)
     }
@@ -1809,6 +1821,9 @@ impl FsInstance for IdmappedFs {
 
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         self.inner.root_parent_ino()
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.inner.root_parent()
     }
 
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {

@@ -96,7 +96,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
     let task = current_task_id();
     let mut refused = None;
     let mut removed_from = None;
-    let mut last_name = None;
+    let mut watched = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
         // `may_lookup`, ahead of the victim's lookup.
         if !parent.admits_caller() {
@@ -137,7 +137,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             return (was_socket, Some(Err(narf_filesystem::FsError::NotFound)));
         }
         removed_from = Some(alloc::sync::Arc::clone(&parent));
-        last_name = crate::mqueue::last_name(path, fs, &*parent, leaf);
+        watched = crate::fsnotify::hooks::victim(fs, &*parent, leaf);
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -151,9 +151,11 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
     }
     match outcome {
         Some((_, Some(Ok(())))) => {
-            crate::mqueue::notify_delete(path, false, last_name);
             // `d_delete`: a file still open under this name reads `(deleted)`.
             crate::fd::names::unlinked(&open_file_name(path), removed_from.as_ref());
+            if let Some(watched) = watched {
+                watched.removed();
+            }
             ctx.set_return(SyscallReturn::ok(0));
         }
         // The address was freed even if no filesystem node backed the path

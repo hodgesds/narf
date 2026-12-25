@@ -3256,6 +3256,11 @@ impl FileOps for FuseFile {
         self.known_handle().is_some_and(|handle| handle.truncated)
     }
 
+    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+        self.known_handle()?;
+        Some(Arc::new(FuseFile::new(Arc::clone(&self.inode), None)))
+    }
+
     fn status_flags_changed(&self, flags: u32, mask: u32) {
         if let Some(handle) = self.known_handle() {
             handle.set_flags(flags, mask);
@@ -4457,6 +4462,11 @@ impl DirOps for FuseDir {
                 open: Some(Arc::new(open)),
             }) as Arc<dyn DirOps>)
         }))
+    }
+
+    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+        self.open.as_ref()?;
+        Some(self.dir_of(Arc::clone(&self.inode)))
     }
 
     /// `fuse_dir_open`: `nonseekable_open` with FOPEN_NONSEEKABLE and FOPEN_STREAM.
