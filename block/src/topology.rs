@@ -79,6 +79,10 @@ pub struct BlockTopology {
     /// Removable medium (`GENHD_FL_REMOVABLE`): SD/MMC slots, USB sticks
     /// that report RMB.
     pub removable: bool,
+    /// The disk is plugged in from outside the machine (USB, an SD card
+    /// slot), whether or not its medium is removable. A filesystem does not
+    /// let such a disk speak for an internal one.
+    pub external: bool,
     /// For a partition window: its first sector on the whole disk, in
     /// 512-byte sectors (Linux `bd_start_sect`, the `start` attribute).
     /// 0 for a whole device.

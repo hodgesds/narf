@@ -190,6 +190,8 @@ const HBA_BOHC: u64 = 0x28;
 // CAP bits (AHCI 1.3.1 §3.1.1).
 /// CAP.NP — number of ports, zero-based (bits 4:0).
 const CAP_NP_MASK: u32 = 0x1F;
+/// CAP.SXS — supports external SATA ports.
+const CAP_SXS: u32 = 1 << 5;
 /// CAP.SSS — supports staggered spin-up.
 const CAP_SSS: u32 = 1 << 27;
 /// CAP.S64A — supports 64-bit addressing.
@@ -267,6 +269,8 @@ const CMD_SUD: u32 = 1 << 1; // Spin-Up Device
 const CMD_FRE: u32 = 1 << 4; // FIS Receive Enable
 const CMD_FR: u32 = 1 << 14; // FIS Receive Running
 const CMD_CR: u32 = 1 << 15; // Command List Running
+/// PxCMD.ESP — the port's connector is outside the machine.
+const CMD_ESP: u32 = 1 << 21;
 /// PxCMD.ICC — Interface Communication Control (bits 31:28).
 const CMD_ICC_MASK: u32 = 0xF << 28;
 /// ICC = 1: Active.
@@ -4111,9 +4115,16 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         self.disk().map(|d| d.features.trim).unwrap_or(false)
     }
     fn topology(&self) -> narf_block::BlockTopology {
-        self.disk().map_or_else(Default::default, |d| {
-            ata_topology(&d.features, d.sector_bytes)
-        })
+        // `ahci_mark_external_port`, but not for a hot-plug capable port
+        // (PxCMD.HPCP), which internal bays have too.
+        let external = self.ahci.cap & CAP_SXS != 0
+            && !self.ahci.is_suspended()
+            && Abar(&self.ahci.mmio).read32(port_off(self.port) + PORT_CMD) & CMD_ESP != 0;
+        self.disk()
+            .map_or_else(Default::default, |d| narf_block::BlockTopology {
+                external,
+                ..ata_topology(&d.features, d.sector_bytes)
+            })
     }
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
         if n_blocks == 0 {
@@ -5315,7 +5326,13 @@ pub fn plan_publication(
             PlannedPublication {
                 identity: narf_block::DiskIdentity {
                     transport: "ata",
-                    bus_path: alloc::string::String::from(bus_path),
+                    // udev `path_id`: each disk of a controller has its own
+                    // path. A controller without a PCI address gives none.
+                    bus_path: if bus_path.is_empty() {
+                        alloc::string::String::new()
+                    } else {
+                        alloc::format!("{bus_path}-ata-{}", u32::from(disk.port) + 1)
+                    },
                     controller: name.clone(),
                     model: disk.model.clone(),
                     serial: disk.serial.clone(),

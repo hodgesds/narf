@@ -152,6 +152,8 @@ pub struct BlockFile {
     pub name: Option<String>,
     /// What this node has in common with the others of its device.
     node: Arc<BlockNode>,
+    /// An open description of the node has the device open.
+    _opener: Option<narf_block::Opener>,
 }
 
 impl core::fmt::Debug for BlockFile {
@@ -234,6 +236,7 @@ impl BlockFile {
             rdev: 0,
             name: None,
             node: BlockNode::unnamed(),
+            _opener: None,
         }
     }
 
@@ -671,6 +674,21 @@ impl BlockFile {
 }
 
 impl FileOps for BlockFile {
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        let opener = self.dev.open()?;
+        Some(Arc::new(BlockFile {
+            dev: Arc::clone(&self.dev),
+            start_lba: self.start_lba,
+            lba_count: self.lba_count,
+            block_size: self.block_size,
+            perms: self.perms,
+            rdev: self.rdev,
+            name: self.name.clone(),
+            node: Arc::clone(&self.node),
+            _opener: Some(opener),
+        }))
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let result = self.read_sync(offset, buf);
         Box::pin(async move { result })

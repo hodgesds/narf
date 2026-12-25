@@ -47,37 +47,49 @@ pub(crate) fn sys_kill(ctx: &mut dyn TrapContext) {
             // for tasks INVISIBLE in the caller's pid namespace, so it signals
             // only processes visible there. Without the ns filter a
             // containerized kill(-1) broadcasts to the entire host.
-            let targets: alloc::vec::Vec<(u64, u64)> = pid_task_snapshot()
-                .into_iter()
-                .filter(|&(process, task)| {
-                    if same_thread_group(task, caller) {
-                        return false;
-                    }
-                    #[cfg(feature = "container")]
-                    {
-                        // Visible in the caller's ns and not init.
-                        crate::pid_ns::ns_visible_inner(caller, process)
-                            .is_some_and(|inner| inner > 1)
-                    }
-                    #[cfg(not(feature = "container"))]
-                    {
-                        process != 1
-                    }
-                })
-                .collect();
+            let (send, mut everybody) = GroupSend::begin(|being_made| {
+                let mut everybody = pid_task_snapshot();
+                everybody.retain(|&(_, task)| !being_made(task));
+                everybody
+            });
+            // The list may be long, and no fork waits for this.
+            everybody.retain(|&(process, task)| {
+                if same_thread_group(task, caller) {
+                    return false;
+                }
+                #[cfg(feature = "container")]
+                {
+                    // Visible in the caller's ns and not init.
+                    crate::pid_ns::ns_visible_inner(caller, process).is_some_and(|inner| inner > 1)
+                }
+                #[cfg(not(feature = "container"))]
+                {
+                    process != 1
+                }
+            });
+            let mut targets: alloc::vec::Vec<u64> =
+                everybody.into_iter().map(|(_, task)| task).collect();
             if targets.is_empty() {
                 // `ret = count ? retval : -ESRCH;`
                 Err(ESRCH)
             } else {
                 let mut result = Ok(());
-                for (_, task) in targets {
+                let mut next = 0;
+                while let Some(&task) = targets.get(next) {
+                    next += 1;
                     match kill_process_of(task, signum) {
                         // `if (err != -EPERM) retval = err;`: those it may not
                         // signal are passed over, even if that is all of them.
                         Err(EPERM) => {}
                         // It was released since the snapshot.
                         Err(ESRCH) => {}
-                        sent => result = sent,
+                        sent => {
+                            if sent.is_ok() {
+                                // Children made after the list was taken.
+                                targets.extend(send.sent(process_state_key(task), signum));
+                            }
+                            result = sent;
+                        }
                     }
                 }
                 result

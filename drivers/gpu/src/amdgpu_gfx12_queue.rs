@@ -130,9 +130,12 @@ pub struct Job {
     /// A second, 64-bit fence the ring writes once the IBs complete: its
     /// GPU address and value. The packet runs in VMID 0, so the address is
     /// one of the kernel's address space (Linux's `job->uf_addr`), never
-    /// one a client chose. Client jobs carry `None`: `amdgpu_cs::UserFence`
-    /// stores theirs when the job retires.
+    /// one a client chose. It comes before the job's own fence, so that a
+    /// job whose fence is seen writes nothing more.
     pub user_fence: Option<(u64, u64)>,
+    /// Flush VMID 0 first, then write this 64-bit value at this address
+    /// (`amdgpu_gart`).
+    pub gart_flush: Option<(u64, u64)>,
 }
 /// Two fully validated GC12 slots, still invisible to both consumers.
 /// OWNER must exclude every queue publisher/reset between preparation and
@@ -175,6 +178,7 @@ impl Job {
             ctx_switch: true,
             mem_sync: false,
             user_fence: None,
+            gart_flush: None,
         })
     }
     fn ibs(&self) -> &[(u64, u32)] {
@@ -182,13 +186,14 @@ impl Job {
     }
 }
 /// gfx_v12_0's frame for one job on the graphics ring, as amdgpu_vm_flush
-/// and amdgpu_ib_schedule emit it: when `job.flush`, a pipeline sync (wait
+/// and amdgpu_ib_schedule emit it: when `job.gart_flush`, a flush of VMID 0;
+/// when `job.flush`, a pipeline sync (wait
 /// for the ring's fence to reach `seq - 1`) and the VM flush
 /// (gmc_v12_0_emit_flush_gpu_tlb on the GFX hub through the ring's engine,
 /// then PFP_SYNC_ME); when `job.map_pasid`, the PASID mapping (gmc_v12_0_emit_pasid_mapping: IH_VMID_0_LUT + vmid at OSSSYS
 /// base `oss`); when `job.mem_sync`, ACQUIRE_MEM; on the graphics ring,
 /// CONTEXT_CONTROL (reloading state when `job.ctx_switch`); the IBs under
-/// the job's VMID, and an interrupting RELEASE_MEM
+/// the job's VMID, a RELEASE_MEM of `job.user_fence`, and an interrupting one
 /// of `seq` to `fence`, NOP-padded to the 256-dword slot.
 ///
 /// On the compute pipe, as gfx_v12_0's compute ring functions: register
@@ -220,6 +225,18 @@ fn job_packets(
     let mut words = [0u32; 256];
     let mut b = Pm4Builder::new(&mut words);
     let built: Result<usize, crate::amdgpu_pm4::Pm4Error> = (|| {
+        if let Some((address, value)) = job.gart_flush {
+            let hub = &crate::amdgpu_vmhub_regs::GFXHUB_V12_0;
+            let eng = hub.eng_distance * pipe.engine();
+            b.reg_write_reg_wait(
+                gc + hub.inv_eng0_req + eng,
+                gc + hub.inv_eng0_ack + eng,
+                crate::amdgpu_vmhub_regs::invalidate_req(0, 0),
+                1,
+                gfx,
+            )?;
+            b.release_mem_fence(address, value, true, false)?;
+        }
         if job.flush {
             // amdgpu_vm_flush's pipeline sync: the ring's previous job must
             // finish before the context moves (gfx_v12_0_ring_emit_pipeline_sync
@@ -273,14 +290,12 @@ fn job_packets(
                 b.indirect_buffer_valid(at, dwords, job.vmid)?;
             }
         }
-        b.release_mem_fence(fence, u64::from(seq), false, true)?;
         if let Some((address, ticket)) = job.user_fence {
-            // The job's own fence first, then the user fence: a client
-            // polling the slot sees the ticket only after the IBs ran.
             // One 64-bit RELEASE_MEM, no interrupt — a polling reader
             // never sees a torn value.
             b.release_mem_fence(address, ticket, true, false)?;
         }
+        b.release_mem_fence(fence, u64::from(seq), false, true)?;
         let used = b.words().len();
         b.nop(256 - used - 1)?;
         // Only the frame and the NOP header need writing; the NOP count

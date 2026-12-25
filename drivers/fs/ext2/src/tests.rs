@@ -9171,6 +9171,128 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_set_times_reaches_the_disk);
 
+/// A read moves the access time of a file, a directory and a symlink, and
+/// nothing else. It is in the inode at once and on the disk after a sync,
+/// and stays as it is with `chattr +A` and on a read-only volume.
+fn smoke_ext4_access_time_reaches_the_disk() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{atime, mnt_flags, wall_ns, FileAttr, FsInstance, WallNs, FS_NOATIME_FL};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const NAMES: [&str; 3] = ["data", "dir", "link"];
+    let old = wall_ns(1_600_000_000, 5);
+    for inode_size in [128, 256] {
+        let device =
+            RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"data", inode_size));
+        let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0))
+        else {
+            return TestResult::Fail("ext4 fixture did not mount");
+        };
+        let root = volume.root();
+        if !matches!(poll_once(root.mkdir("dir")), Some(Ok(_)))
+            || !matches!(poll_once(root.symlink("link", "data")), Some(Ok(_)))
+        {
+            return TestResult::Fail("could not make a directory and a symlink");
+        }
+        let mut stored: [WallNs; 3] = [0; 3];
+        for (name, stored) in NAMES.into_iter().zip(&mut stored) {
+            let Some(Ok(node)) = poll_once(root.lookup_async(name)) else {
+                return TestResult::Fail("lookup failed");
+            };
+            if !matches!(
+                poll_once(node.set_times_async(Some(old), Some(old))),
+                Some(Ok(()))
+            ) {
+                return TestResult::Fail("could not set the times");
+            }
+            let before = node.inode_attrs();
+            atime::touch_atime(&*node, mnt_flags::NOATIME, || true);
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || false);
+            volume.__test_set_frozen(true);
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || true);
+            node.update_atime();
+            volume.__test_set_frozen(false);
+            if node.inode_attrs().atime_ns != before.atime_ns {
+                return TestResult::Fail("the access time moved where the mount keeps it");
+            }
+            atime::touch_atime(&*node, mnt_flags::RELATIME, || true);
+            let after = node.inode_attrs();
+            // `ctime` is from just before, and in whole seconds at 128 bytes.
+            if after.atime_ns < before.ctime_ns || after.atime_ns == before.atime_ns {
+                return TestResult::Fail("a read did not move the access time");
+            }
+            if (after.mtime_ns, after.ctime_ns) != (before.mtime_ns, before.ctime_ns) {
+                return TestResult::Fail("a read moved mtime or ctime");
+            }
+            *stored = after.atime_ns;
+        }
+        // By its `DirOps`, as getdents does.
+        let Some(Ok(dir)) = poll_once(root.lookup_dir_async("dir")) else {
+            return TestResult::Fail("lookup_dir failed");
+        };
+        if !matches!(
+            poll_once(dir.set_dir_times_async(Some(old), Some(old))),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("could not set the times of a directory");
+        }
+        atime::touch_dir_atime(&*dir, mnt_flags::NODIRATIME, || true);
+        let kept = dir.inode_attrs().atime_ns;
+        atime::touch_dir_atime(&*dir, mnt_flags::RELATIME, || true);
+        stored[1] = dir.inode_attrs().atime_ns;
+        if stored[1] == kept {
+            return TestResult::Fail("a listing did not move the access time");
+        }
+        if !matches!(poll_once(volume.sync_filesystem()), Some(Ok(()))) {
+            return TestResult::Fail("sync failed");
+        }
+        drop((dir, root, volume));
+        let Some(Ok(again)) = poll_once(Ext2Volume::mount_read_only(
+            device.clone(),
+            DomainId::DRIVER_0,
+        )) else {
+            return TestResult::Fail("remount failed");
+        };
+        for (name, stored) in NAMES.into_iter().zip(stored) {
+            let Some(Ok(node)) = poll_once(again.root().lookup_async(name)) else {
+                return TestResult::Fail("lookup after the remount failed");
+            };
+            atime::touch_atime(&*node, 0, || true);
+            if node.inode_attrs().atime_ns != stored {
+                return TestResult::Fail("the access time did not survive a remount");
+            }
+        }
+        drop(again);
+        let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+            return TestResult::Fail("mounting for chattr failed");
+        };
+        for name in ["data", "dir"] {
+            let Some(Ok(node)) = poll_once(volume.root().lookup_async(name)) else {
+                return TestResult::Fail("lookup for chattr failed");
+            };
+            let attr = FileAttr {
+                old_flags: node.inode_flags(),
+                ..FileAttr::from_flags(node.inode_flags() | FS_NOATIME_FL)
+            };
+            if !matches!(poll_once(node.fileattr_set(attr)), Some(Ok(()))) {
+                return TestResult::Fail("chattr +A failed");
+            }
+            let kept = node.inode_attrs().atime_ns;
+            if node.atime_needs_update(true) || node.atime_needs_update(false) {
+                return TestResult::Fail("chattr +A does not keep the access time");
+            }
+            atime::touch_atime(&*node, 0, || true);
+            if node.inode_attrs().atime_ns != kept {
+                return TestResult::Fail("a read moved the access time with chattr +A");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_access_time_reaches_the_disk);
+
 /// `chattr`: the flags of files and directories are on disk, with Linux's
 /// answers for those that an inode cannot have (`ext4_fileattr_set`), and what
 /// is made in a directory gets the ones it hands down (`EXT4_FL_INHERITED`).
@@ -11813,7 +11935,9 @@ fn smoke_ext4_damage_is_judged_after_a_map_change() -> TestResult {
     let mut cx = Context::from_waker(&waker);
     let mut byte = [0];
     let mut read = file.read(0, &mut byte);
-    let change = volume.map_change(file.ino() as u32);
+    let Some(change) = poll_once(volume.map_change(file.ino() as u32)) else {
+        return TestResult::Fail("a change waited for a read without a turn");
+    };
     if read.as_mut().poll(&mut cx).is_ready() || recorded() {
         return TestResult::Fail("the read did not wait for the change");
     }
@@ -11837,6 +11961,63 @@ fn smoke_ext4_damage_is_judged_after_a_map_change() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_damage_is_judged_after_a_map_change
+);
+
+/// A read that changes to block maps keep overlapping gets its turn: after
+/// `MAP_READ_TRIES` tries the next change waits until the read is done, and
+/// then goes on.
+fn smoke_ext4_read_gets_its_turn_among_map_changes() -> TestResult {
+    use crate::volume::map_seq::{MapError, MAP_READ_TRIES};
+    use crate::volume::Ext2Volume;
+    use core::future::Future;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    let device = narf_block::ram::RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let Some(Ok(file)) = poll_once(volume.root().lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let ino = file.ino() as u32;
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut byte = [0];
+    let mut read = file.read(0, &mut byte);
+    for _ in 0..MAP_READ_TRIES {
+        let Some(change) = poll_once(volume.map_move(ino)) else {
+            return TestResult::Fail("a change waited for a read without a turn");
+        };
+        if read.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a read did not wait for a change that moves blocks");
+        }
+        drop(change);
+    }
+    let mut next = core::pin::pin!(volume.map_move(ino));
+    if next.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a change overlapped a read that has its turn");
+    }
+    if !matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(1))) {
+        return TestResult::Fail("the read did not finish in its turn");
+    }
+    if next.as_mut().poll(&mut cx).is_pending() {
+        return TestResult::Fail("the change did not go on after the read");
+    }
+    // A change to one file is nothing to a read of another.
+    let mut look = volume.map_read(ino);
+    look.begin();
+    drop(poll_once(volume.map_move(ino + 64)));
+    let done = poll_once(volume.map_read_done(&mut look, Ok::<(), MapError>(())));
+    if !matches!(done, Some(Ok(Some(())))) {
+        return TestResult::Fail("a change to another file made a read go again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_read_gets_its_turn_among_map_changes
 );
 
 /// A look at the block map before every single write of a change to it: what

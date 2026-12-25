@@ -337,6 +337,8 @@ struct SwapDevice {
     /// Ascending and without gaps.
     extents: Vec<Extent>,
     pages: u64,
+    /// The area has its device open (`claim_swapfile`).
+    _opener: Option<narf_block::Opener>,
 }
 
 impl SwapDevice {
@@ -347,6 +349,7 @@ impl SwapDevice {
         }
         Ok(Self {
             blocks_per_page: (PAGE / block) as u64,
+            _opener: dev.open(),
             dev,
             extents: Vec::new(),
             pages: 0,

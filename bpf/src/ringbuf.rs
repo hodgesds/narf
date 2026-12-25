@@ -53,6 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, PtrKind, TypeKey, TypeKind, ValidityDomain};
+use narf_lib::deferred_wake::{self, Work};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{alloc_pages_on, free_pages, PhysFrame};
 
@@ -123,19 +124,22 @@ pub struct RingBuf {
     producer_lock: IrqSafeSpinLock<()>,
 }
 
+/// `bpf_ringbuf_notify`.
+fn wake_readers() {
+    narf_net::readiness::notify(0);
+}
+
 impl RingBuf {
     /// Create a ring buffer whose data area is `attr.max_entries` bytes.
     ///
     /// The caller ([`crate::map::BpfMap::create`]) has already validated that
-    /// `max_entries` is a non-zero power of two and a page multiple. The frames
-    /// are allocated here, and the buddy allocator is the ring's cgroup
-    /// accountant — the map layer takes no separate footprint charge for a ring
-    /// (see `footprint_bytes`).
+    /// `max_entries` is a non-zero power of two and a page multiple, and has
+    /// charged the frames that are allocated here (see `footprint_bytes`).
     ///
     /// # Errors
     ///
     /// [`MapError::NoMemory`] if either the control pages or the data block
-    /// cannot be allocated (including a `memory.max` denial).
+    /// cannot be allocated.
     pub fn new(attr: MapAttr) -> Result<Self, MapError> {
         let data_size = u64::from(attr.max_entries);
         // data_size is a page-multiple power of two, so its page count is a
@@ -285,7 +289,14 @@ impl RingBuf {
             // Publish: the consumer's `Acquire` load pairs with this store.
             self.producer().store(ppos + need, Ordering::Release);
         }
-        narf_net::readiness::notify(0);
+        // bpf_ringbuf_commit: "irq_work_queue(&rb->work)". A program may run
+        // where nobody can be woken, under a run queue's lock for one.
+        if narf_arch::interrupts_enabled() {
+            wake_readers();
+        } else {
+            deferred_wake::set_work(Work::BpfRecords, wake_readers);
+            deferred_wake::raise_work(Work::BpfRecords);
+        }
         Ok(())
     }
 

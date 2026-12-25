@@ -128,6 +128,13 @@ A device without `BlockFeature::Discard` fails the ioctl with
   its offsets would change meaning as it grows), and names whose 63-bit
   positions are equal are returned again by a read resumed between them
   (Linux keeps the rest of the chain in the open file, `extra_fname`).
+- A page of a file is filled, and a block looked up for a mapping, without a
+  lock (Linux holds the inode's `i_data_sem` shared): a change to the block
+  map marks its inode while it runs, and a read of that inode's map that it
+  overlapped is made again.
+  After `MAP_READ_TRIES` (3) such tries the next change waits for the read,
+  so changes never keep a reader waiting for good (`Ext2Volume::map_read`,
+  `volume/map_seq.rs`).
 - The per-volume DMA scratch pool is a bounded async resource. Exhaustion
   registers the filesystem task's waker; returning a buffer wakes one waiter.
   Dropping a waiting future removes its own registration.

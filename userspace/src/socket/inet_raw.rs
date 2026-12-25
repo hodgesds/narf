@@ -52,6 +52,7 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::MsgSize)
             }
             Err(IcmpError2::InvalidHeader) => SocketOpResult::Err(SockError::InvalidArg),
+            Err(IcmpError2::NotPermitted) => SocketOpResult::Err(SockError::PermDenied),
             Err(IcmpError2::NetworkUnreachable | IcmpError2::NoInterface) => {
                 SocketOpResult::Err(SockError::NetUnreach)
             }

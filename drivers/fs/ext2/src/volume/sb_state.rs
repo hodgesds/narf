@@ -245,6 +245,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.frozen.load(Ordering::Acquire)
     }
 
+    /// Run `update`, which sets an access time, unless the volume is read-only
+    /// or on the way there.
+    pub(crate) fn with_access_time_write(&self, update: impl FnOnce()) {
+        let _write = self.access_times.lock();
+        if !self.is_read_only() && !self.is_frozen() {
+            update();
+        }
+    }
+
     /// Test hook: freeze/thaw without a remount, so a test can pin that
     /// the freeze refuses new writers while sync still completes.
     #[doc(hidden)]
@@ -471,6 +480,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::Busy);
         }
         self.frozen.store(true, Ordering::Release);
+        // The access times that were on the way are for the sync below.
+        drop(self.access_times.lock());
         let result = async {
             {
                 let _update = self.inode_update_lock.lock().await;

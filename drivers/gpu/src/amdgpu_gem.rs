@@ -65,7 +65,7 @@
 //! CPU mappings wait for the fill's KERNEL fence. Shared handles and PRIME
 //! exports retain identity, while address leases pin backing. The
 //! async move path rebinds their VMs under card admission exclusion. CPU
-//! mappings, deferred CPU fence writes and invisible VRAM still pin
+//! mappings, the rings' user-fence writes and invisible VRAM still pin
 //! placement. Allocation or copy failure preserves the source.
 //! GEM_SET_PLACEMENT records the normal-domain preference; eligible buffers
 //! apply it on lookup or CS validation. GEM_WAIT_IDLE is handled by
@@ -265,6 +265,7 @@ pub(crate) fn hidden_destination(card: u32, object: &GemObject) -> Result<GemPla
         backing: Backing::Unmapped {
             _held: Arc::new(held),
         },
+        gart: crate::amdgpu_gart::Entry::default(),
     })
 }
 
@@ -677,7 +678,7 @@ pub struct GemObject {
 }
 
 /// One address-stable backing generation. Retain an Arc while raw CPU frames,
-/// GPU PTEs, or deferred CPU fence writes can still access its addresses.
+/// GPU PTEs, or a ring's user-fence write can still access its addresses.
 /// Sharing a GEM object or dma-buf name does not itself acquire an address lease.
 #[derive(Debug)]
 pub struct GemPlacement {
@@ -694,6 +695,8 @@ pub struct GemPlacement {
     /// Rounded up to a page, as `bo_size` is reported back.
     pub byte_len: u64,
     backing: Backing,
+    /// Where the card's VMID 0 reaches a one-page buffer in system memory.
+    gart: crate::amdgpu_gart::Entry,
 }
 
 /// A CPU mapping retains both GEM identity and its address-stable backing.
@@ -831,7 +834,7 @@ impl GemObject {
         }
     }
     /// Refuse CPU/deferred/unregistered leases before asynchronous copying,
-    /// not only at commit: a deferred CPU writer could race staging reads.
+    /// not only at commit: a ring's user-fence write could race the copy.
     pub(crate) fn check_transfer_source(
         &self,
         source: &Arc<GemPlacement>,
@@ -1157,6 +1160,9 @@ impl GemPlacement {
             _ => None,
         }
     }
+    pub(crate) fn gart_entry(&self) -> &crate::amdgpu_gart::Entry {
+        &self.gart
+    }
     pub(crate) fn new_system(byte_len: u64) -> Result<Self, FsError> {
         if byte_len == 0 || byte_len % PAGE_SIZE != 0 {
             return Err(FsError::InvalidData);
@@ -1169,6 +1175,7 @@ impl GemPlacement {
             system: true,
             byte_len,
             backing: Backing::System(chunks),
+            gart: crate::amdgpu_gart::Entry::default(),
         };
         if let Backing::System(chunks) = &placement.backing {
             for &(at, order) in chunks {
@@ -1310,6 +1317,7 @@ impl GemPlacement {
                 backing: Backing::Vram {
                     _held: Arc::new(reservation),
                 },
+                gart: crate::amdgpu_gart::Entry::default(),
             })
         } else {
             let Backing::Vram { _held } = &self.backing else {
@@ -1546,14 +1554,39 @@ impl GemPlacement {
     }
 }
 
+/// Return `backing` to its allocator. The other kinds go with their owners.
+fn free_backing(backing: &Backing, byte_len: u64) {
+    if let Backing::System(chunks) = backing {
+        free_chunks(chunks);
+        GTT_USED.fetch_sub(byte_len, Ordering::Relaxed);
+    }
+}
+
+/// The backing of a placement that is gone, kept until VMID 0 has no
+/// translation of it left (`amdgpu_gart::release`).
+struct Unbound {
+    backing: Backing,
+    byte_len: u64,
+}
+impl Drop for Unbound {
+    fn drop(&mut self) {
+        free_backing(&self.backing, self.byte_len);
+    }
+}
+
 impl Drop for GemPlacement {
     fn drop(&mut self) {
-        // Address leases outlive CPU/GPU mappings and deferred user-fence
+        // Address leases outlive CPU/GPU mappings and the ring's user-fence
         // writes; the last lease returns this backing to its allocator.
-        if let Backing::System(chunks) = &self.backing {
-            free_chunks(chunks);
-            GTT_USED.fetch_sub(self.byte_len, Ordering::Relaxed);
-        }
+        let Some(binding) = self.gart.take() else {
+            free_backing(&self.backing, self.byte_len);
+            return;
+        };
+        let unbound = Unbound {
+            backing: core::mem::replace(&mut self.backing, Backing::System(Vec::new())),
+            byte_len: self.byte_len,
+        };
+        crate::amdgpu_gart::release(&binding, alloc::boxed::Box::new(unbound));
     }
 }
 
@@ -2446,6 +2479,7 @@ impl GemState {
                     frames,
                     _lease: lease,
                 },
+                gart: crate::amdgpu_gart::Entry::default(),
             })),
             byte_len,
             alignment: PAGE_SIZE,
@@ -2620,6 +2654,7 @@ impl GemState {
                 system: false,
                 byte_len,
                 backing: Backing::Vram { _held: reservation },
+                gart: crate::amdgpu_gart::Entry::default(),
             })),
             byte_len,
             // bp.byte_align 0: GEM_OP reports a page alignment of 0.
@@ -3004,6 +3039,7 @@ fn place_vram(
                 backing: Backing::Unmapped {
                     _held: reservation.clone(),
                 },
+                gart: crate::amdgpu_gart::Entry::default(),
             },
         );
         // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3043,6 +3079,7 @@ fn place_vram(
             backing: Backing::Vram {
                 _held: reservation.clone(),
             },
+            gart: crate::amdgpu_gart::Entry::default(),
         },
     );
     // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3157,6 +3194,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
             system: true,
             byte_len: size,
             backing: Backing::User(pins),
+            gart: crate::amdgpu_gart::Entry::default(),
         })),
         byte_len: size,
         alignment: PAGE_SIZE,

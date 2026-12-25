@@ -38,6 +38,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use crate::sync::IrqSafeSpinLock;
+use crate::tracepoint;
 
 /// Monotonic identifier for a parked `LockFuture`. Distinguishes
 /// our entry in `waiters` from other futures that happen to clone
@@ -120,6 +121,7 @@ impl<T: ?Sized> Mutex<T> {
             waiter_id: None,
             site: core::panic::Location::caller(),
             blocked: crate::hung_task::BlockedWait::new(),
+            traced: false,
         }
     }
 
@@ -238,6 +240,22 @@ pub struct LockFuture<'a, T: ?Sized> {
     /// `TASK_UNINTERRUPTIBLE` in `__mutex_lock_common`), from the first
     /// `Pending` until the lock is taken or the future is dropped.
     blocked: crate::hung_task::BlockedWait,
+    /// `lock:contention_begin` told of this wait.
+    traced: bool,
+}
+
+impl<T: ?Sized> LockFuture<'_, T> {
+    /// The address that names the lock in its events.
+    fn lock_address(&self) -> usize {
+        core::ptr::from_ref(self.mutex).cast::<()>() as usize
+    }
+
+    /// `trace_contention_end`: the wait is over, with the lock (0) or without.
+    fn trace_end(&mut self, ret: i32) {
+        if core::mem::take(&mut self.traced) {
+            tracepoint::contention_end(self.lock_address(), ret);
+        }
+    }
 }
 
 impl<T: ?Sized> fmt::Debug for LockFuture<'_, T> {
@@ -265,6 +283,7 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
                 inner.waiters.retain(|(wid, _)| *wid != id);
             }
             drop(inner);
+            this.trace_end(0);
             this.blocked.wake();
             return Poll::Ready(MutexGuard { mutex: this.mutex });
         }
@@ -274,6 +293,7 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
             inner.granted = None;
             this.waiter_id = None;
             drop(inner);
+            this.trace_end(0);
             this.blocked.wake();
             return Poll::Ready(MutexGuard { mutex: this.mutex });
         }
@@ -308,6 +328,10 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
             }
         }
         drop(inner);
+        if !this.traced && tracepoint::contention_enabled() {
+            this.traced = true;
+            tracepoint::contention_begin(this.lock_address(), tracepoint::LCB_F_MUTEX);
+        }
         note_wait_site(this.site);
         let waiter = this.waiter_id.map_or(0, |WaiterId(id)| id);
         if let Some(slot) = WAIT_WAITER.get(crate::percpu::current_cpu()) {
@@ -325,6 +349,10 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
 
 impl<T: ?Sized> Drop for LockFuture<'_, T> {
     fn drop(&mut self) {
+        // Linux ends a wait that a signal cut short with its error.
+        const EINTR: i32 = 4;
+        self.trace_end(-EINTR);
+
         // Cancelled before completion — clean our entry out so we
         // don't burn a wake on a dead future. If we were already
         // popped (about to be Ready) we have to wake the next

@@ -1443,6 +1443,25 @@ pub unsafe fn unmap_kernel_pages(
     removed
 }
 
+/// Unmap `pages` kernel leaves from `base`, whose owner has its own list of
+/// the frames and frees them once this returns. One barrier pair and one run
+/// of broadcast `TLBI`s for each page table's worth. Returns leaves removed.
+///
+/// # Safety
+/// As the x86_64 `unmap_kernel_range`.
+pub unsafe fn unmap_kernel_range(root: PhysAddr, base: VirtAddr, pages: u64) -> u64 {
+    let mut removed = 0;
+    let mut done = 0u64;
+    while done < pages {
+        let n = (pages - done).min(512);
+        let chunk = VirtAddr::new(base.as_u64() + done * 4096);
+        // SAFETY: forwarded caller contract.
+        removed += unsafe { unmap_4kb_range(root, chunk, n) }.unwrap_or(0);
+        done += n;
+    }
+    removed
+}
+
 /// True when `e` is a valid TABLE descriptor rather than a block or an
 /// invalid entry. Bit 1 distinguishes the two at L1/L2; at L0 with a 4 KiB
 /// granule and a 48-bit VA every valid entry is a table per the ARM ARM.
