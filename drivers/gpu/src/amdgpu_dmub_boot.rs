@@ -1546,9 +1546,10 @@ impl Loader {
         Ok(())
     }
     /// `psp_suspend` ahead of a mode 2 reset: DMUB stopped, then the TMR
-    /// quarantined and the PSP ring stopped while the RLC and CP may still run from
-    /// the TMR, as Linux's suspend before the reset does. A later `boot`
-    /// loads the graphics set again.
+    /// released and the PSP ring stopped while the RLC and CP may still run from
+    /// the TMR, as Linux's suspend before the reset does. A later `boot` loads
+    /// the graphics set again. It sets the TMR up in the same memory if
+    /// [`Self::confirm_reset`] said that the reset was done.
     ///
     /// # Safety
     /// The caller resets every engine running from the TMR (mode 2) before
@@ -1567,6 +1568,12 @@ impl Loader {
             unsafe { psp.stop_for_reset().await }.map_err(Error::Psp)?;
         }
         Ok(())
+    }
+    /// The reset that [`Self::stop_for_reset`] prepared is done.
+    pub(crate) fn confirm_reset(&mut self) {
+        if let Some(psp) = self.psp.as_mut() {
+            psp.confirm_reset();
+        }
     }
     pub async fn enable_notifications(&mut self) -> Result<(), Error> {
         let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
