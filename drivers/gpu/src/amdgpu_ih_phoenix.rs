@@ -68,8 +68,6 @@ const CONTROL_STABLE: [u32; 2] = [0x7f7f_f33f, 0x7f5d_f23f];
 const CONTROL_PROGRAM: [u32; 2] = [0x7f73_013f, 0x7f51_023f];
 const POINTER_OFFSET: u32 = 0x3fffc;
 const WPTR_STATUS: u32 = 0xc0001; // LEFT_NONE, MAY_OVERFLOW, RB_OVERFLOW
-/// Consecutive overflowed drains tolerated before the ring is declared lost.
-const OVERFLOW_STREAK: u8 = 4;
 
 /// `IH_RB_CNTL` fields (`osssys_6_0_0_sh_mask.h`).
 const CNTL_RB_ENABLE: u32 = 0x1;
@@ -343,14 +341,20 @@ fn pointer(io: &mut impl Io, l: Layout, ring: usize) -> Result<(u32, bool), Erro
 }
 /// `ih_v6_0_get_wptr`'s overflow recovery: resume at the oldest vector not yet
 /// overwritten (WPTR + 32) and pulse WPTR_OVERFLOW_CLEAR so the next overflow
-/// is detected. Returns the new ring0 read offset and write offset.
+/// is detected. Returns the new ring0 read offset and write offset. An
+/// overflow that is already back is the next drain's to recover.
 fn recover(io: &mut impl Io, l: Layout, end: u32) -> Result<(u32, u32), Error> {
+    static LIMIT: crate::ratelimit::RateLimit = crate::ratelimit::RateLimit::new();
     clear_overflow(io, l, 0)?;
-    // Still overflowing right after the clear is a storm: fail closed.
-    match pointer(io, l, 0)? {
-        (_, true) => Err(Error::Overflow(0)),
-        (now, false) => Ok(((end + 32) & (SIZES[0] - 1), now)),
+    let start = (end + 32) & (SIZES[0] - 1);
+    if LIMIT.allow() {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: IH ring buffer overflow (wptr {end:#x}, resuming at {start:#x})"
+        );
     }
+    Ok((start, pointer(io, l, 0)?.0))
 }
 /// `force_update_wptr_for_self_int`: arm or disarm the self-interrupt
 /// timer Linux's `ih_v6_0_irq_init` leaves enabled (threshold 0, timeout
@@ -378,7 +382,6 @@ struct Engine<I: Io> {
     consumed: [u64; 2],
     host_interrupts: bool,
     overflows: u64,
-    streak: u8,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> Result<T, Error>) -> Result<T, Error> {
@@ -536,6 +539,26 @@ impl<I: Io> Engine<I> {
             host_interrupts: self.host_interrupts,
         }
     }
+    fn disable(&mut self) -> Result<(), Error> {
+        if !matches!(self.state, State::Ready | State::Failed(_)) {
+            return Err(Error::Busy);
+        }
+        let l = self.layout;
+        let result = self.access(|io| {
+            update(io, l.at(CNTL[0]), CNTL_RB_ENABLE, 0)?;
+            update(io, l.at(CNTL[1]), CNTL_RB_ENABLE, 0)
+        });
+        match result {
+            Ok(()) => {
+                self.state = State::Prepared;
+                Ok(())
+            }
+            Err(e) => {
+                self.state = State::Failed(e);
+                Err(e)
+            }
+        }
+    }
     fn drain(&mut self) -> Result<Batch, Error> {
         if self.state != State::Ready {
             return Err(Error::Busy);
@@ -544,7 +567,7 @@ impl<I: Io> Engine<I> {
         let map = self.memory.mapping();
         let mut next = self.rptr;
         let mut counts = [0u64; 2];
-        let (start, streak) = (self.rptr, self.streak);
+        let start = self.rptr;
         let result = self.access(|io| {
             let mut batch = Batch {
                 entries: [None; 32],
@@ -568,9 +591,6 @@ impl<I: Io> Engine<I> {
                 }
             }
             if overflow {
-                if streak >= OVERFLOW_STREAK {
-                    return Err(Error::Overflow(0));
-                }
                 (next[0], end0) = recover(io, l, end0)?;
                 ends[0] = end0;
                 batch.lost = true;
@@ -600,9 +620,6 @@ impl<I: Io> Engine<I> {
             // consume a torn/overwritten vector; ring1 entries stay unread.
             let (now, raced) = pointer(io, l, 0)?;
             if raced {
-                if streak + u8::from(batch.lost) >= OVERFLOW_STREAK {
-                    return Err(Error::Overflow(0));
-                }
                 batch.entries = [None; 32];
                 counts = [0; 2];
                 (next[0], _) = recover(io, l, now)?;
@@ -629,9 +646,6 @@ impl<I: Io> Engine<I> {
                 }
                 if batch.lost {
                     self.overflows = self.overflows.saturating_add(1);
-                    self.streak = self.streak.saturating_add(1);
-                } else {
-                    self.streak = 0;
                 }
                 Ok(batch)
             }
@@ -677,7 +691,6 @@ impl Rings {
             consumed: [0; 2],
             host_interrupts: false,
             overflows: 0,
-            streak: 0,
         }))
     }
     /// # Safety
@@ -715,34 +728,18 @@ impl Rings {
     /// `ih_v6_0_toggle_ring_interrupts` off, both rings: clear RB_ENABLE so
     /// no new vector is delivered while the coordinator resets the ASIC.
     /// The state returns to Prepared, so [`Self::initialize`] can re-run it
-    /// after the reset; the ring reservations are retained.
+    /// after the reset; the ring reservations are retained. A ring that
+    /// failed is disabled as well: a reset is what brings it back.
     pub fn disable(&mut self) -> Result<(), Error> {
-        if self.0.state != State::Ready {
-            return Err(Error::Busy);
-        }
-        let l = self.0.layout;
-        let result = self.0.access(|io| {
-            update(io, l.at(CNTL[0]), CNTL_RB_ENABLE, 0)?;
-            update(io, l.at(CNTL[1]), CNTL_RB_ENABLE, 0)
-        });
-        match result {
-            Ok(()) => {
-                self.0.state = State::Prepared;
-                Ok(())
-            }
-            Err(e) => {
-                self.0.state = State::Failed(e);
-                Err(e)
-            }
-        }
+        self.0.disable()
     }
     pub fn report(&self) -> Option<Report> {
         (self.0.state == State::Ready).then(|| self.0.report())
     }
     /// Drain both rings with a bounded budget; no source is treated as a fence
     /// without separate validation by its owning engine. A ring0 overflow is
-    /// recovered as Linux does and reported through `Batch::lost`; repeated
-    /// overflow, ring1 overflow and every other inconsistency fail closed.
+    /// recovered as Linux does, however often it repeats, and reported through
+    /// `Batch::lost`; ring1 overflow and every other inconsistency fail closed.
     pub fn drain(&mut self) -> Result<Batch, Error> {
         self.0.drain()
     }

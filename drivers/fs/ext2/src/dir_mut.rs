@@ -1033,6 +1033,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let _change = self.dir_change(parent_inode_no);
         let (phys, mut blockbuf, off, inode, file_type) =
             self.dir_locate(parent_inode_no, parent_inode, name).await?;
+        self.authoritative_inode(inode).await?.check_removable()?;
         splice::delete_entry(&mut blockbuf, off).map_err(|_| FsError::Corrupted)?;
         self.write_directory_block(parent_inode_no, parent_inode, phys, &mut blockbuf)
             .await?;
@@ -1228,6 +1229,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        parent_inode.check_not_immutable()?;
         self.check_name_free(parent_inode_no, &parent_inode, name)
             .await?;
         let now = self.current_time();
@@ -1239,7 +1241,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_inode.gid = gid;
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
-        self.stamp_new_inode(&mut new_inode, now);
+        self.stamp_new_inode(&mut new_inode, &parent_inode, now);
         if crypt_ctx.is_some() {
             new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
         }
@@ -1324,6 +1326,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        parent.check_not_immutable()?;
         // `filename_create`'s EEXIST precedes `ext4_mkdir`'s EMLINK.
         self.check_name_free(parent_inode_no, &parent, name).await?;
         // `ext4_mkdir`: a parent at its link limit takes no subdirectory.
@@ -1337,7 +1340,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_inode.gid = attrs.gid;
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
-        self.stamp_new_inode(&mut new_inode, now);
+        self.stamp_new_inode(&mut new_inode, &parent, now);
         // Allocate the first data block to hold "." and "..": through an
         // extent tree on an ext4 volume (`ext4_new_inode` gives directories
         // one), otherwise as the block map's first direct pointer.
@@ -1447,6 +1450,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // `may_delete`, now that nothing can change the flags. `dir_delete`
+        // asks the file.
+        parent_inode.check_removable()?;
         let (target_ino, _ft) = self
             .dir_delete(parent_inode_no, &mut parent_inode, name)
             .await?;
@@ -1501,6 +1507,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !target.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        parent_inode.check_removable()?;
+        target.check_removable()?;
         // Empty check.
         if !self.dir_is_empty(target_ino, &target).await? {
             return Err(FsError::Busy);
@@ -1553,6 +1561,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if target.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        // "A link to an append-only or immutable file cannot be created."
+        parent_inode.check_not_immutable()?;
+        target.check_removable()?;
         // `vfs_link`: ENOENT for an inode whose last name is gone.
         if target.links_count == 0 {
             return Err(FsError::NotFound);
@@ -1670,6 +1681,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             return Err(FsError::InvalidPath);
         }
+        old_parent.check_removable()?;
+        target.check_removable()?;
+        new_parent_probe.check_not_immutable()?;
         // An existing destination is REPLACED, not rejected. POSIX and
         // Linux both require plain rename(2) to swap the name atomically;
         // only renameat2(RENAME_NOREPLACE) refuses.
@@ -1692,6 +1706,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     return Ok(());
                 }
                 let victim_inode = self.authoritative_inode(victim_ino).await?;
+                new_parent_probe.check_removable()?;
+                victim_inode.check_removable()?;
                 // `ext4_rename`: a directory may only be replaced when it is
                 // empty (`ext4_empty_dir` → -ENOTEMPTY, which `rename_errno`
                 // maps from `Busy`). Checked before any dirent changes so a
@@ -1946,6 +1962,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
         }
+        parent_inode.check_not_immutable()?;
         // `filename_create`'s EEXIST precedes `ext4_symlink`'s checks.
         self.check_name_free(parent_inode_no, &parent_inode, name)
             .await?;
@@ -1981,7 +1998,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
-        self.stamp_new_inode(&mut new_inode, now);
+        self.stamp_new_inode(&mut new_inode, &parent_inode, now);
         new_inode.size = target.len() as u64;
         // The data block of a slow symlink, for rollback.
         let mut slow_block: Option<u64> = None;

@@ -35,6 +35,7 @@ extern crate alloc;
 pub mod dir;
 pub mod dir_mut;
 pub mod extent;
+mod fileattr;
 pub mod fitrim;
 pub mod group_desc;
 pub mod htree;

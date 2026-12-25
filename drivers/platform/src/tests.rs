@@ -206,7 +206,7 @@ kernel_test_in!("drivers/platform/ec", smoke_acpi_ec_discovery);
 ///
 /// `ec::probed_ec` reads the EC's address under the `GLOBAL_EC` lock,
 /// releases the lock, and hands out a `&'static AcpiEc` used for whole
-/// EC transactions — which is what lets the up-to-200 ms IBF/OBF waits
+/// EC transactions — which is what lets the waits for the EC
 /// run with interrupts enabled instead of masking them machine-wide.
 /// That is only sound because `init` installs the EC exactly once and
 /// nothing ever stores `None` back. A later "re-init the EC on resume"
@@ -307,6 +307,7 @@ fn fx_name_byte(seg: &[u8; 4], value: u8) -> alloc::vec::Vec<u8> {
 }
 
 /// Name(seg, 0) via ZeroOp.
+#[cfg(feature = "kernel-test")]
 fn fx_name_zero(seg: &[u8; 4]) -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut v = Vec::new();
@@ -351,9 +352,11 @@ fn fx_zone98() -> alloc::vec::Vec<u8> {
 /// ThermalZone(TZ99) { TMPV, _TMP, SETT, _CRT=3732, _AC0=3332 } —
 /// deliberately NO _PSV: the bridge maps warn ← _AC0 (60.05 C),
 /// the retired platform duplicate would have used _CRT − 10 C
-/// (90.05 C), so the Warm step at 70.05 C distinguishes them.
+/// (90.05 C), so the Warm step at 70.05 C distinguishes them. _AL0 binds
+/// the zone to FAN9.
 /// Plus Device(FAN9) { _HID="PNP0C0B", FANL=0xFF, FONS=0, _FIF,
 /// _ON, _OFF, _FSL } with observable actuation state.
+#[cfg(feature = "kernel-test")]
 fn fx_zone99_fan9() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut zone = Vec::new();
@@ -367,6 +370,11 @@ fn fx_zone99_fan9() -> alloc::vec::Vec<u8> {
     zone.extend_from_slice(&fx_method(b"SETT", 1, &sett));
     zone.extend_from_slice(&fx_name_word(b"_CRT", 3732));
     zone.extend_from_slice(&fx_name_word(b"_AC0", 3332));
+    // Name(_AL0, Package { \FAN9 })
+    zone.push(0x08);
+    zone.extend_from_slice(b"_AL0");
+    zone.extend_from_slice(&[0x12, 7, 1]);
+    zone.extend_from_slice(b"\\FAN9");
     let mut blob = fx_wrap(0x85, b"TZ99", &zone);
 
     let mut fan = Vec::new();
@@ -489,6 +497,7 @@ fn smoke_acpi_thermal_discovery() -> TestResult {
 }
 kernel_test_in!("drivers/platform/thermal", smoke_acpi_thermal_discovery);
 
+#[cfg(feature = "kernel-test")]
 fn smoke_thermal_loop_end_to_end() -> TestResult {
     use narf_power::thermal::ThermalState;
 
@@ -507,9 +516,13 @@ fn smoke_thermal_loop_end_to_end() -> TestResult {
         return TestResult::Fail("thermal-registry must not sit at Stage::Subsys");
     }
 
-    ensure_thermal_registry();
+    // A registry without the level an earlier smoke asked of all devices.
+    narf_power::thermal::__test_reset();
+    narf_power::thermal::init();
 
     // (2) Fixture namespace: TZ99 + FAN9 (see fx_zone99_fan9).
+    // SAFETY: serialized smoke; the scope restores the live namespace.
+    let _namespace = unsafe { narf_aml::__test_namespace_scope() };
     let blob = fx_zone99_fan9();
     if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("fixture zone/fan parse failed");
@@ -539,10 +552,10 @@ fn smoke_thermal_loop_end_to_end() -> TestResult {
     // retired duplicate's _CRT − 10 C warn (90.05 C) it would stay
     // Normal and the fan would never move — this step pins the
     // unification (#910), not just the loop.
-    // StepPolicy Warm → level 128; the fixture fan is fine-grained
-    // (§11.3.1.1), so AcpiFan maps that to _ON plus _FSL with the
-    // percentage ceil(128 * 100 / 255) = 51 (§11.3.1.3). The _FIF
-    // declares no StepSize, so no quantisation applies.
+    // The fixture fan is fine-grained (§11.3.1.1) and its _FIF declares no
+    // StepSize: it has 100 states of one percent, and each reading above
+    // _AC0 takes it one further (step_wise). AcpiFan maps that to _ON plus
+    // _FSL with the percentage (§11.3.1.3).
     if narf_aml::eval::evaluate_method("\\TZ99.SETT", &[narf_aml::Value::Integer(3432)]).is_err() {
         return TestResult::Fail("fixture SETT method failed");
     }
@@ -554,33 +567,38 @@ fn smoke_thermal_loop_end_to_end() -> TestResult {
     if fx_name_int("\\FAN9.FONS") != Some(1) {
         return TestResult::Fail("Warm crossing did not turn the fan on (_ON)");
     }
-    if fx_name_int("\\FAN9.FANL") != Some(51) {
-        return TestResult::Fail("Warm crossing drove wrong _FSL level (want 51% for level 128)");
-    }
-
-    // (5) Critical crossing: 3832 deciK = 110.05 C ≥ _CRT.
-    // StepPolicy Critical → level 255 → _FSL 100 (percentage max).
-    if narf_aml::eval::evaluate_method("\\TZ99.SETT", &[narf_aml::Value::Integer(3832)]).is_err() {
-        return TestResult::Fail("fixture SETT method failed");
-    }
+    let first = fx_name_int("\\FAN9.FANL");
     let _ = narf_power::acpi_thermal::sample_all();
-    match snap_zone("\\TZ99") {
-        Some((110_050, ThermalState::Critical)) => {}
-        _ => return TestResult::Fail("110.05 C did not classify Critical"),
-    }
-    if fx_name_int("\\FAN9.FANL") != Some(100) {
-        return TestResult::Fail(
-            "Critical crossing drove wrong _FSL level (want 100% for level 255)",
-        );
+    let second = fx_name_int("\\FAN9.FANL");
+    // The monitor may have read the zone as well.
+    if !first.is_some_and(|l| (1..100).contains(&l)) || second <= first {
+        return TestResult::Fail("each reading above _AC0 must take the fan a step up");
     }
 
-    // (6) Back to Normal: 3132 deciK = 40.05 C. Level 0 → _OFF.
+    // (5) Critical crossing: 3832 deciK = 110.05 C ≥ _CRT. The machine is
+    // asked to shut down; the worker that would do it is held.
+    use narf_power::orderly;
+    orderly::__hold_worker_for_test(true);
+    orderly::__reset_for_test();
+    let hot =
+        narf_aml::eval::evaluate_method("\\TZ99.SETT", &[narf_aml::Value::Integer(3832)]).is_ok();
+    let _ = narf_power::acpi_thermal::sample_all();
+    let critical = snap_zone("\\TZ99");
+    let asked = orderly::pending();
+
+    // (6) Back to Normal: 3132 deciK = 40.05 C. State 0 → _OFF.
     // Leaves the fixture in the Normal band so the lingering poll
     // task idles at level 0.
-    if narf_aml::eval::evaluate_method("\\TZ99.SETT", &[narf_aml::Value::Integer(3132)]).is_err() {
-        return TestResult::Fail("fixture SETT method failed");
-    }
+    let _ = narf_aml::eval::evaluate_method("\\TZ99.SETT", &[narf_aml::Value::Integer(3132)]);
     let _ = narf_power::acpi_thermal::sample_all();
+    orderly::__reset_for_test();
+    orderly::__hold_worker_for_test(false);
+    if !hot || critical != Some((110_050, ThermalState::Critical)) {
+        return TestResult::Fail("110.05 C did not classify Critical");
+    }
+    if asked != Some(orderly::OrderlyReason::HwProtection) {
+        return TestResult::Fail("reaching _CRT did not ask for a protection shutdown");
+    }
     match snap_zone("\\TZ99") {
         Some((40_050, ThermalState::Normal)) => {}
         _ => return TestResult::Fail("return to 40.05 C did not classify Normal"),
@@ -590,18 +608,18 @@ fn smoke_thermal_loop_end_to_end() -> TestResult {
     }
     TestResult::Pass
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!("drivers/platform/thermal", smoke_thermal_loop_end_to_end);
 
-// ── #911: vendor fan CoolingDevice fixtures ──────────────────────
+// ── Vendor fan controls ──────────────────────────────────────────
 //
 // The vendor laptop fan controls (ThinkPad HFSP EC field, ASUS fan
-// boost) are CoolingDevices as of this lane; these fixtures drive
-// them through the real governor (registry + StepPolicy) and
-// observe the vendor wire writes in fixture firmware, in the
-// fx_zone99_fan9 idiom: the expected values are the vendor
-// protocols' own (thinkpad_acpi.c fan levels 0..=7 + full-speed;
-// asus-wmi.c DEVID_FAN_BOOST 0x00110018 with mode values
-// 0/1/2 via DEVS 0x53564544), never what the wrapper computes.
+// boost) are no cooling devices, as in Linux: a hot zone leaves the
+// fan to the embedded controller. These fixtures observe the vendor
+// wire writes in fixture firmware, in the fx_zone99_fan9 idiom: the
+// expected values are the vendor protocols' own (thinkpad_acpi.c fan
+// levels 0..=7 + full-speed; asus-wmi.c DEVID_FAN_BOOST 0x00110018
+// with mode values 0/1/2 via DEVS 0x53564544).
 
 /// Absolute path of the ThinkPad fan-level EC field, and its byte
 /// offset inside the EC window (`dsdt.dsl:5201`).
@@ -614,7 +632,7 @@ fn fx_hfsp_level() -> Option<u64> {
     narf_aml::oregion::read_field(THINKPAD_HFSP_PATH).ok()
 }
 
-fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
+fn smoke_thinkpad_fan_is_left_to_the_ec() -> TestResult {
     use narf_aml::oregion::{
         register_field, register_region, FieldInfo, OpRegionInfo, RegionSpace,
     };
@@ -657,8 +675,7 @@ fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
         index_field: None,
         bank_field: None,
     });
-    // The field and the fan stay registered, and a later thermal event writes
-    // the level again: the frame is never freed.
+    // The field stays registered: the frame is never freed.
     if fx_hfsp_level() != Some(0xAA) {
         return TestResult::Fail("fixture HFSP sentinel missing");
     }
@@ -671,40 +688,36 @@ fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
         {
             break 'steps TestResult::Fail("install_active_cooling rejected a live cap");
         }
-        // The production registration path (thinkpad_acpi::init calls
-        // this once an HKEY device is found).
-        crate::fan::register_thinkpad_fan();
         let zone = match narf_power::thermal::register_zone(&cap, "TZTP", 70_000, 90_000) {
             Ok(id) => id,
             Err(_) => break 'steps TestResult::Fail("register_zone rejected a live cap"),
         };
 
-        // No crossing yet → no actuation.
-        let _ = narf_power::thermal::record_temp(zone, 40_000);
+        // Warm, critical, normal: the EC goes on controlling the fan.
+        for milli_c in [75_000, 95_000, 50_000] {
+            let _ = narf_power::thermal::record_temp(zone, milli_c);
+        }
         if fx_hfsp_level() != Some(0xAA) {
-            break 'steps TestResult::Fail("HFSP written before any crossing");
+            break 'steps TestResult::Fail("a thermal zone took the fan from the EC");
         }
-        // Warm → StepPolicy 128 → ThinkPad ladder L5 on the wire.
-        let _ = narf_power::thermal::record_temp(zone, 75_000);
-        if fx_hfsp_level() != Some(5) {
-            break 'steps TestResult::Fail("Warm crossing did not write HFSP level 5");
-        }
-        // Critical → 255 → FullSpeed (255 on the wire).
-        let _ = narf_power::thermal::record_temp(zone, 95_000);
-        if fx_hfsp_level() != Some(255) {
-            break 'steps TestResult::Fail("Critical crossing did not write HFSP full-speed");
-        }
-        // Normal → 0 → Auto (0 on the wire: firmware control).
-        let _ = narf_power::thermal::record_temp(zone, 50_000);
-        if fx_hfsp_level() != Some(0) {
-            break 'steps TestResult::Fail("Normal crossing did not write HFSP auto");
+        // The control itself: a level, full speed, and back to the firmware.
+        use crate::thinkpad_acpi::{set_fan_level, FanLevel};
+        for (level, wire) in [
+            (FanLevel::L5, 5),
+            (FanLevel::FullSpeed, 255),
+            (FanLevel::Auto, 0),
+        ] {
+            set_fan_level(level);
+            if fx_hfsp_level() != Some(wire) {
+                break 'steps TestResult::Fail("set_fan_level wrote the wrong HFSP value");
+            }
         }
         TestResult::Pass
     }
 }
 kernel_test_in!(
     "drivers/platform/thermal",
-    smoke_thinkpad_fan_governor_drives_hfsp
+    smoke_thinkpad_fan_is_left_to_the_ec
 );
 
 /// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC/LSTZ (sentinel 0xEE)
@@ -759,7 +772,7 @@ fn fx_atk9() -> alloc::vec::Vec<u8> {
     fx_wrap(0x82, b"ATK9", &inside)
 }
 
-fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
+fn smoke_asus_fan_boost_mode_on_the_wire() -> TestResult {
     let blob = fx_atk9();
     if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("fixture ATK9 parse failed");
@@ -773,30 +786,13 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
         return TestResult::Fail("fixture ATK9 sentinel missing");
     }
     crate::asus_wmi::__test_reset();
-    ensure_thermal_registry();
-    let cap = narf_power::bootstrap_thermal_authority();
-    if narf_power::thermal::install_active_cooling(&cap, narf_power::thermal::StepPolicy).is_err() {
-        return TestResult::Fail("install_active_cooling rejected a live cap");
-    }
-    // The production registration path (asus_wmi::init calls this
-    // when the ASUS WMI GUID is present).
-    crate::fan::register_asus_fan();
-    let zone = match narf_power::thermal::register_zone(&cap, "TZAS", 70_000, 90_000) {
-        Ok(id) => id,
-        Err(_) => return TestResult::Fail("register_zone rejected a live cap"),
-    };
-
-    // No crossing yet → no actuation.
-    let _ = narf_power::thermal::record_temp(zone, 40_000);
-    if fx_name_int("\\ATK9.LSTD") != Some(0xEE) {
-        return TestResult::Fail("fan boost written before any crossing");
-    }
-    // Warm → StepPolicy 128 → Normal: a DEVS call (method id
-    // 0x53564544) whose bios_args carry ASUS_WMI_DEVID_FAN_BOOST_MODE
-    // (0x00110018) in arg0, ctrl 0 in arg1 and zeros after them
-    // (asus_wmi_set_devstate → asus_wmi_evaluate_method3). The fixture
-    // reads them through CreateDWordField(Arg2, ...), as WMNB does.
-    let _ = narf_power::thermal::record_temp(zone, 75_000);
+    // A DEVS call (method id 0x53564544) whose bios_args carry
+    // ASUS_WMI_DEVID_FAN_BOOST_MODE (0x00110018) in arg0, ctrl 0 in arg1
+    // and zeros after them (asus_wmi_set_devstate →
+    // asus_wmi_evaluate_method3). The fixture reads them through
+    // CreateDWordField(Arg2, ...), as WMNB does.
+    use crate::asus_wmi::{set_fan_boost_mode, FanBoostMode};
+    let _ = set_fan_boost_mode(FanBoostMode::Normal);
     if fx_name_int("\\ATK9.LSTM") != Some(u64::from(crate::asus_wmi::METHODID_DEVS)) {
         return TestResult::Fail("fan boost write did not use DEVS (0x53564544)");
     }
@@ -807,23 +803,21 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
         return TestResult::Fail("bios_args arg2..arg4 must be zero");
     }
     if fx_name_int("\\ATK9.LSTC") != Some(0) {
-        return TestResult::Fail("Warm crossing did not set fan boost Normal");
+        return TestResult::Fail("Normal must be ctrl 0");
     }
-    // Critical → 255 → Overboost (ctrl 1).
-    let _ = narf_power::thermal::record_temp(zone, 95_000);
+    let _ = set_fan_boost_mode(FanBoostMode::Overboost);
     if fx_name_int("\\ATK9.LSTC") != Some(1) {
-        return TestResult::Fail("Critical crossing did not set fan boost Overboost");
+        return TestResult::Fail("Overboost must be ctrl 1");
     }
-    // Normal → 0 → Silent (ctrl 2).
-    let _ = narf_power::thermal::record_temp(zone, 50_000);
+    let _ = set_fan_boost_mode(FanBoostMode::Silent);
     if fx_name_int("\\ATK9.LSTC") != Some(2) {
-        return TestResult::Fail("Normal crossing did not set fan boost Silent");
+        return TestResult::Fail("Silent must be ctrl 2");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/platform/thermal",
-    smoke_asus_fan_governor_drives_fan_boost
+    smoke_asus_fan_boost_mode_on_the_wire
 );
 
 fn smoke_ec_sci_dispatch_notifies_subscribers() -> TestResult {

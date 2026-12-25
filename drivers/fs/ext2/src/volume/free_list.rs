@@ -47,6 +47,11 @@ impl FreeList {
         self.runs.push((start, len));
     }
 
+    /// The first block of each run, and how many it has.
+    pub(crate) fn into_runs(self) -> Vec<(u64, u64)> {
+        self.runs
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.runs.is_empty()
     }
