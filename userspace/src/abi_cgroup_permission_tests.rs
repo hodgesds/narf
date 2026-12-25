@@ -83,8 +83,11 @@ fn as_delegatee(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
             for path in [BASE, OTHER, USER] {
                 mkdir(path)?;
             }
-            if call_chown(USER.as_ptr() as u64, UID, UID) != Some(0) {
-                return Err("chown of a test cgroup failed");
+            // As systemd's `cg_set_access` delegates one.
+            for path in [USER, USER_PROCS] {
+                if call_chown(path.as_ptr() as u64, UID, UID) != Some(0) {
+                    return Err("chown of a test cgroup failed");
+                }
             }
             drop_to_unprivileged_uid()?;
             mkdir(USER_A)?;
@@ -95,6 +98,27 @@ fn as_delegatee(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
         result
     })
 }
+
+/// The owner of a delegated cgroup writes the limits of what they make in it,
+/// and not those of the cgroup itself, which are its maker's.
+fn smoke_abi_cgroup_limits_stay_with_their_maker() -> TestResult {
+    as_delegatee(|| {
+        let depth_of = |path: &CStr| call_open(path.as_ptr() as u64, u64::from(O_WRONLY));
+        if depth_of(c"/sys/fs/cgroup/t_cgperm/user/cgroup.max.depth") != Some(EACCES) {
+            return Err("who a cgroup is delegated to may write its limit");
+        }
+        let own = depth_of(c"/sys/fs/cgroup/t_cgperm/user/a/cgroup.max.depth")
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("the maker of a cgroup may not write its limit")?;
+        close(own);
+        close(open(USER_PROCS, O_WRONLY)?);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/cgroup",
+    smoke_abi_cgroup_limits_stay_with_their_maker
+);
 
 fn smoke_abi_cgroup_move_needs_the_common_ancestor() -> TestResult {
     as_delegatee(|| {

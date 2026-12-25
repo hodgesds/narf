@@ -55,10 +55,10 @@
 //!
 //! ## Loss handling
 //!
-//! - Fast retransmit on 3 duplicate ACKs: ssthresh ← cwnd/2,
-//!   cwnd ← ssthresh + 3 * MSS, retransmit. Enter fast recovery.
-//! - On RTO: ssthresh ← max(FlightSize/2, 2*MSS), cwnd ← 1 MSS,
-//!   reset cubic epoch.
+//! `tcp::recovery` moves the window; the algorithm says where to
+//! ([`CongestionControl::recalc_ssthresh`]): half of it for NewReno, 717/1024
+//! of it for CUBIC (`cubictcp_recalc_ssthresh`). An RTO also resets the cubic
+//! epoch.
 //!
 //! ## BBR v1 (Linux `net/ipv4/tcp_bbr.c`)
 //!
@@ -290,6 +290,35 @@ impl CcState {
         self.mss = mss.max(536);
     }
 
+    /// The path takes segments of `mss` bytes only. Linux counts the windows
+    /// in segments and leaves them alone: "we do not increase amount of _data_
+    /// in network, but units changed and effective cwnd/ssthresh really reduced
+    /// now" (`tcp_simple_retransmit`). In bytes that is the same share of each.
+    pub fn shrink_mss(&mut self, mss: u32) {
+        let old = self.mss;
+        self.set_mss(mss);
+        let new = self.mss;
+        for bytes in [
+            &mut self.cwnd,
+            &mut self.ssthresh,
+            &mut self.w_max,
+            &mut self.bytes_acked_in_window,
+            &mut self.bbr.prior_cwnd,
+            &mut self.bbr.round_cwnd,
+        ] {
+            *bytes = rescale_window(*bytes, old, new);
+        }
+        self.cwnd = self.cwnd.max(new);
+    }
+
+    /// `icsk_ca_ops->set_state(TCP_CA_Loss)` without a reduction of the window:
+    /// CUBIC's curve starts from the window as it is (`bictcp_reset`), and BBR
+    /// looks for the full bandwidth again (`bbr_set_state`).
+    pub fn loss_state_entered(&mut self, now_cycles: u64, cycles_per_ms: u64) {
+        self.start_epoch(self.cwnd, 0, now_cycles, cycles_per_ms);
+        self.bbr.full_bw_bps = 0;
+    }
+
     /// Record a duplicate-ACK. Returns true on the *third* dup-ACK,
     /// which the caller treats as the fast-retransmit trigger.
     pub fn on_dup_ack(&mut self) -> bool {
@@ -337,11 +366,17 @@ impl CcState {
     /// `w_max` doubles as "cwnd at last loss" for any later swap to
     /// CUBIC.
     pub fn note_loss_epoch(&mut self, now_cycles: u64, cycles_per_ms: u64) {
-        self.w_max = self.cwnd;
         // K = cbrt(W_max * (1 - beta_cubic) / C); beta_cubic = 0.7.
         // K_ms ≈ cbrt(W_max * 0.3 / 0.4) * 1000.
         // Approx in fixed-point: factor = W_max * 3 / 4 (≈ 0.75).
-        let factor = (self.w_max as u64).saturating_mul(3) / 4;
+        let factor = (self.cwnd as u64).saturating_mul(3) / 4;
+        self.start_epoch(self.cwnd, factor, now_cycles, cycles_per_ms);
+    }
+
+    /// A CUBIC epoch begins that reaches `w_max` after the cube root of
+    /// `factor`, which is the distance there over C.
+    fn start_epoch(&mut self, w_max: u32, factor: u64, now_cycles: u64, cycles_per_ms: u64) {
+        self.w_max = w_max;
         // Cube root via Newton's method.
         let mut x = 1u64.max(factor / 1000);
         for _ in 0..6 {
@@ -440,6 +475,21 @@ pub trait CongestionControl: Send + Sync + 'static {
     /// `cwnd ← MSS`, exit recovery.
     fn on_rto(&self, state: &mut CcState, in_flight: u32, now_cycles: u64, cycles_per_ms: u64);
 
+    /// `icsk_ca_ops->ssthresh`: set the slow-start threshold a window
+    /// reduction ends at, from the window as it is now. The caller moves the
+    /// window there (`tcp_init_cwnd_reduction`, `tcp_enter_loss`).
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        state.note_loss_epoch(now_cycles, cycles_per_ms);
+        state.ssthresh = core::cmp::max(state.cwnd / 2, 2 * state.mss);
+    }
+
+    /// Whether the algorithm sets the window itself in every state
+    /// (`icsk_ca_ops->cong_control`, BBR), so that a congestion event does
+    /// not reduce it.
+    fn has_cong_control(&self) -> bool {
+        false
+    }
+
     /// Snapshot the current congestion window.
     fn cwnd(&self, state: &CcState) -> u32 {
         state.cwnd
@@ -532,8 +582,9 @@ impl Cubic {
         let dt_ms = (t_ms as i64) - (state.k_ms as i64);
         let dt3 = dt_ms.saturating_mul(dt_ms).saturating_mul(dt_ms);
         // Time is in ms, but the CUBIC reference uses seconds. Divide
-        // the cube by 1e9 (ms^3 → s^3). Saturating to keep finite.
-        let increment_bytes = (C_NUM * dt3 / C_DEN) / 1_000_000_000;
+        // the cube by 1e9 (ms^3 → s^3). Saturating to keep finite, the
+        // product too: it no longer fits 22 minutes after the last loss.
+        let increment_bytes = dt3.saturating_mul(C_NUM) / C_DEN / 1_000_000_000;
         let target = (state.w_max as i64).saturating_add(increment_bytes);
         let target = target.clamp(state.mss as i64, u32::MAX as i64) as u32;
 
@@ -547,13 +598,37 @@ impl Cubic {
             state.cwnd
         };
 
-        state.cwnd = core::cmp::max(target, reno_target);
+        // `bictcp_update`: "The maximum rate of cwnd increase CUBIC allows is
+        // 1 packet per 2 packets ACKed, meaning cwnd grows at 1.5x per RTT."
+        let most = state.cwnd.saturating_add(bytes_acked / 2);
+        state.cwnd = core::cmp::max(target, reno_target).min(most);
     }
 }
+
+/// `beta` of `tcp_cubic.c`, in 1024ths (`BICTCP_BETA_SCALE`).
+const CUBIC_BETA: u64 = 717;
+const CUBIC_BETA_SCALE: u64 = 1024;
 
 impl CongestionControl for Cubic {
     fn name(&self) -> &'static str {
         "cubic"
+    }
+
+    /// `cubictcp_recalc_ssthresh`. "Wmax and fast convergence": a window that
+    /// did not get back to the last maximum aims lower than itself, and so
+    /// leaves room to a newer flow.
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        let cwnd = u64::from(state.cwnd);
+        let reduced = cwnd * CUBIC_BETA / CUBIC_BETA_SCALE;
+        if state.cwnd < state.w_max {
+            let w_max = cwnd * (CUBIC_BETA_SCALE + CUBIC_BETA) / (2 * CUBIC_BETA_SCALE);
+            // C is 0.4.
+            let factor = w_max.saturating_sub(reduced) * 10 / 4;
+            state.start_epoch(w_max as u32, factor, now_cycles, cycles_per_ms);
+        } else {
+            state.note_loss_epoch(now_cycles, cycles_per_ms);
+        }
+        state.ssthresh = core::cmp::max(reduced as u32, 2 * state.mss);
     }
 
     fn on_ack(&self, state: &mut CcState, acked_bytes: u32, now_cycles: u64) {
@@ -578,8 +653,7 @@ impl CongestionControl for Cubic {
                 now_cycles,
                 cycles_per_ms,
             } => {
-                state.note_loss_epoch(now_cycles, cycles_per_ms);
-                state.ssthresh = core::cmp::max(state.cwnd / 2, 2 * state.mss);
+                self.recalc_ssthresh(state, now_cycles, cycles_per_ms);
                 state.cwnd = state.ssthresh.saturating_add(3 * state.mss);
                 state.in_recovery = true;
                 state.recover_point = snd_nxt;
@@ -840,6 +914,16 @@ impl CongestionControl for Bbr {
         state.ssthresh = state.cwnd;
     }
 
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        // `bbr_ssthresh` keeps the window.
+        state.note_loss_epoch(now_cycles, cycles_per_ms);
+        state.ssthresh = state.cwnd;
+    }
+
+    fn has_cong_control(&self) -> bool {
+        true
+    }
+
     fn pacing_rate(&self, state: &CcState) -> Option<u64> {
         if state.bbr.bw_bps == 0 {
             return None;
@@ -903,6 +987,16 @@ pub fn default_cc() -> Box<dyn CongestionControl> {
 }
 
 // ── Sequence-space helpers ─────────────────────────────────────────
+
+/// `bytes` of window in segments of `old` bytes, for as many of `new` bytes. A
+/// threshold that is not set (`TCP_INFINITE_SSTHRESH`) stays so.
+pub(crate) fn rescale_window(bytes: u32, old: u32, new: u32) -> u32 {
+    if bytes == u32::MAX {
+        return bytes;
+    }
+    let scaled = u64::from(bytes) * u64::from(new) / u64::from(old.max(1));
+    scaled.min(u64::from(u32::MAX)) as u32
+}
 
 /// 32-bit sequence-space compare: `a >= b` modulo 2^32.
 #[inline]
@@ -1017,6 +1111,38 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_grows_after_loss);
+
+    /// `cubictcp_recalc_ssthresh`: 717/1024 of the window, and fast
+    /// convergence after a window that stayed below the last maximum.
+    fn cubic_backs_off_by_717_of_1024() -> narf_kernel_test::TestResult {
+        let mut s = CcState::new(1000);
+        s.cwnd = 100_000;
+        Cubic.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!((s.ssthresh, s.w_max, s.cwnd), (70_019, 100_000, 100_000));
+        s.cwnd = s.ssthresh;
+        Cubic.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!((s.ssthresh, s.w_max), (49_026, 59_522));
+        // NewReno halves.
+        s.cwnd = 100_000;
+        Reno.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!(s.ssthresh, 50_000);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_backs_off_by_717_of_1024);
+
+    /// The curve is far above the window three hours after the last loss. An
+    /// ACK opens the window by half of what it acknowledges, no more.
+    fn cubic_growth_is_bounded_by_the_ack() -> narf_kernel_test::TestResult {
+        const MS: u64 = 1_000_000;
+        let mut s = CcState::new(1000);
+        s.cwnd = 10_000;
+        Cubic.recalc_ssthresh(&mut s, 0, MS);
+        s.cwnd = s.ssthresh;
+        Cubic.on_ack(&mut s, 1000, 3 * 3_600 * 1_000 * MS);
+        narf_kernel_test::kt_assert_eq!(s.cwnd, 7_001 + 500);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_growth_is_bounded_by_the_ack);
 
     fn seq_compare_handles_wrap() -> narf_kernel_test::TestResult {
         narf_kernel_test::kt_assert!(seq_lt(0xFFFFFFF0, 0x00000010));

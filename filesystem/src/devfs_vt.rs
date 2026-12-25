@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::console_tty::{is_callers_ctty, vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_input::evdev::{DeviceNode, EventType, KeymapSelector, ROUTER};
 
 pub(crate) const KDGETLED: u32 = 0x4B31;
 pub(crate) const KDSETLED: u32 = 0x4B32;
@@ -49,6 +50,9 @@ pub(crate) const KDGKBSENT: u32 = 0x4B48;
 pub(crate) const KDSKBSENT: u32 = 0x4B49;
 pub(crate) const KDGKBDIACR: u32 = 0x4B4A;
 pub(crate) const KDSKBDIACR: u32 = 0x4B4B;
+const KDGETKEYCODE: u32 = 0x4B4C;
+const KDSETKEYCODE: u32 = 0x4B4D;
+const KDKBDREP: u32 = 0x4B52;
 pub(crate) const KDGKBMETA: u32 = 0x4B62;
 pub(crate) const KDSKBMETA: u32 = 0x4B63;
 pub(crate) const KDGKBLED: u32 = 0x4B64;
@@ -57,6 +61,10 @@ pub(crate) const KDFONTOP: u32 = 0x4B72;
 pub(crate) const KDGKBDIACRUC: u32 = 0x4BFA;
 pub(crate) const KDSKBDIACRUC: u32 = 0x4BFB;
 
+/// `VT_RESIZE`, `VT_RESIZEX`, `VT_WAITEVENT`.
+const VT_RESIZE: u32 = 0x5609;
+const VT_RESIZEX: u32 = 0x560A;
+pub(crate) const VT_WAITEVENT: u32 = 0x560E;
 /// `VT_GETHIFONTMASK`, `VT_SETACTIVATE`, `VT_GETCONSIZECSRPOS`.
 const VT_GETHIFONTMASK: u32 = 0x560D;
 const VT_SETACTIVATE: u32 = 0x560F;
@@ -100,7 +108,7 @@ fn conv_uni_to_8bit(uni: u32) -> u8 {
 fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64, FsError> {
     match cmd {
         // `kd_mksound` on a machine without a speaker.
-        KIOCSOUND | KDMKTONE | VT_SETACTIVATE if !vt_perm(port) => {
+        KIOCSOUND | KDMKTONE | VT_SETACTIVATE | VT_RESIZE | VT_RESIZEX if !vt_perm(port) => {
             Err(FsError::OperationNotPermitted)
         }
         KIOCSOUND | KDMKTONE => Ok(0),
@@ -127,6 +135,23 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
                 .map(|()| 0)
                 .map_err(|()| FsError::InvalidData)
         }
+        // `struct vt_sizes { __u16 v_rows, v_cols, v_scrollsize; }`, of which the
+        // last is not read.
+        VT_RESIZE => {
+            let mut raw = [0u8; 4];
+            // SAFETY: `arg` is the caller's `struct vt_sizes *`.
+            unsafe { copy_in(arg, &mut raw)? };
+            let [rows, cols] = [0, 2].map(|at| u16::from_ne_bytes([raw[at], raw[at + 1]]));
+            crate::vt::resize(cols, rows).map(|()| 0)
+        }
+        VT_RESIZEX => {
+            let mut raw = [0u8; 12];
+            // SAFETY: `arg` is the caller's `struct vt_consize *`.
+            unsafe { copy_in(arg, &mut raw)? };
+            let field = |i: usize| u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]]);
+            let (cols, rows) = consize([0, 1, 2, 3, 4, 5].map(field))?;
+            crate::vt::resize(cols, rows).map(|()| 0)
+        }
         // Fonts have at most 256 characters.
         VT_GETHIFONTMASK => {
             // SAFETY: `arg` is the caller's `unsigned short *`.
@@ -151,9 +176,136 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             Ok(0)
         }
         TIOCLINUX => tioclinux(port, arg),
+        KDGETKEYCODE | KDSETKEYCODE | KDKBDREP => keyboard_device_ioctl(cmd, arg),
         // "This could be easily finished."
         KDMAPDISP | KDUNMAPDISP => Err(FsError::InvalidData),
         _ => Err(FsError::Unsupported),
+    }
+}
+
+/// `vt_resizex`: the columns and rows that a `struct vt_consize` asks for, which has
+/// rows, columns, the lines of the screen and of a character, and the pixel columns
+/// of both. The framebuffer console knows its screen and its font, so the lines and
+/// pixels only have to agree with the rest.
+fn consize(raw: [u16; 6]) -> Result<(u16, u16), FsError> {
+    let [rows, cols, lines, char_lines, width, char_width] = raw;
+    let agree = |asked: u16, whole: u16, part: u16| {
+        let fits = whole / part;
+        if asked != fits && asked != 0 {
+            return Err(FsError::InvalidData);
+        }
+        Ok(fits)
+    };
+    let rows = if char_lines != 0 {
+        agree(rows, lines, char_lines)?
+    } else {
+        rows
+    };
+    let cols = if width != 0 && char_width != 0 {
+        agree(cols, width, char_width)?
+    } else {
+        cols
+    };
+    if char_lines > 32 {
+        return Err(FsError::InvalidData);
+    }
+    Ok((cols, rows))
+}
+
+/// `VT_WAITEVENT`: `struct vt_event { unsigned int event, oldev, newev, pad[4]; }`.
+pub(crate) async fn wait_event_ioctl(arg: usize) -> Result<u64, FsError> {
+    let mut raw = [0u8; 28];
+    // SAFETY: `arg` is the caller's `struct vt_event *`.
+    unsafe { copy_in(arg, &mut raw)? };
+    let mask = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let event = crate::vt::wait_event(mask).await?;
+    for (field, value) in raw.chunks_exact_mut(4).zip(event) {
+        field.copy_from_slice(&value.to_ne_bytes());
+    }
+    // SAFETY: the same structure.
+    unsafe { copy_out(arg, &raw)? };
+    Ok(0)
+}
+
+/// `kbd_match`: the devices that type on a VT, or beep.
+fn keyboards() -> impl Iterator<Item = Arc<DeviceNode>> {
+    /// `BTN_MISC`, the first code that is no key's.
+    const BTN_MISC: u16 = 0x100;
+    /// `KEY_BRL_DOT1` to `KEY_BRL_DOT10`.
+    const BRAILLE: core::ops::RangeInclusive<u16> = 0x1f1..=0x1fa;
+    ROUTER.nodes().into_iter().filter(|node| {
+        node.caps.evbit & (1 << (EventType::Snd as u16)) != 0
+            || (0..BTN_MISC)
+                .chain(BRAILLE)
+                .any(|code| node.caps.keybit.get(code))
+    })
+}
+
+/// `KDGETKEYCODE` and `KDSETKEYCODE` (`struct kbkeycode { unsigned int scancode,
+/// keycode; }`): the first keyboard that knows the scancode answers. `KDKBDREP`
+/// (`struct kbd_repeat { int delay, period; }`): set the values that are more than 0
+/// on every keyboard that repeats, and answer with those of the last.
+fn keyboard_device_ioctl(cmd: u32, arg: usize) -> Result<u64, FsError> {
+    if cmd == KDKBDREP && !crate::caller_capable(CAP_SYS_TTY_CONFIG) {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let mut raw = [0u8; 8];
+    // SAFETY: `arg` is the caller's structure of two 32-bit numbers.
+    unsafe { copy_in(arg, &mut raw)? };
+    let number = |at: usize| u32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+    let (first, second) = (number(0), number(4));
+    let by_scancode = KeymapSelector::Scancode(first);
+    match cmd {
+        KDGETKEYCODE => {
+            // `-ENODEV` without a keyboard, `-EINVAL` if none has the scancode.
+            let mut error = FsError::NoDevice;
+            for node in keyboards() {
+                if let Some((_, entry)) = node.keymap_entry(by_scancode) {
+                    let keycode = u32::from(entry.keycode).to_ne_bytes();
+                    // SAFETY: the second field of the same structure.
+                    unsafe { copy_out(arg.wrapping_add(4), &keycode)? };
+                    return Ok(0);
+                }
+                error = FsError::InvalidData;
+            }
+            Err(error)
+        }
+        KDSETKEYCODE => {
+            // Having the terminal is not enough (`vt_k_ioctl`).
+            if !crate::caller_capable(CAP_SYS_TTY_CONFIG) {
+                return Err(FsError::OperationNotPermitted);
+            }
+            let keycode = u16::try_from(second).unwrap_or(u16::MAX);
+            let mut error = FsError::NoDevice;
+            for node in keyboards() {
+                if node.set_keycode(by_scancode, keycode) {
+                    return Ok(0);
+                }
+                error = FsError::InvalidData;
+            }
+            Err(error)
+        }
+        _ => {
+            let set = |new: u32, old: u32| if (new as i32) > 0 { new } else { old };
+            let mut now = [0u32; 2];
+            for node in keyboards() {
+                if node.caps.evbit & (1 << (EventType::Rep as u16)) == 0 {
+                    continue;
+                }
+                // The rate of one that a client has to itself is that client's.
+                if !node.is_grabbed() {
+                    let [delay, period] = node.rep();
+                    node.set_rep(set(first, delay), set(second, period));
+                }
+                now = node.rep();
+            }
+            let mut raw = [0u8; 8];
+            raw[..4].copy_from_slice(&now[0].to_ne_bytes());
+            raw[4..].copy_from_slice(&now[1].to_ne_bytes());
+            // SAFETY: the caller's structure again.
+            unsafe { copy_out(arg, &raw)? };
+            Ok(0)
+        }
     }
 }
 

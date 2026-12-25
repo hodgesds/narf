@@ -84,13 +84,7 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
             t.cong.ssthresh / mss
         },
         sndq_size: (write_seq.wrapping_sub(t.snd_una) as i32).max(0) as u32,
-        ca_state: if t.rto_count > 0 {
-            4
-        } else if t.cong.in_recovery {
-            3
-        } else {
-            0
-        },
+        ca_state: t.loss.ca_state as u8,
         srtt_us: (t.rtt.srtt_ns / 1_000).min(u64::from(u32::MAX)) as u32,
         bytes_notsent: (write_seq.wrapping_sub(t.snd_nxt) as i32).max(0) as u32,
         ..TcpOptStats::default()
