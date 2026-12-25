@@ -4537,6 +4537,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-abi",
+ "narf-acpi",
  "narf-arch",
  "narf-block",
  "narf-boot",
@@ -4544,6 +4545,7 @@ dependencies = [
  "narf-bpf-btf",
  "narf-bpf-isa",
  "narf-bpf-verifier",
+ "narf-bus",
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
@@ -4564,6 +4566,7 @@ dependencies = [
  "narf-initramfs",
  "narf-input",
  "narf-interrupts",
+ "narf-io",
  "narf-ipc",
  "narf-kernel-test",
  "narf-lib",

@@ -56,22 +56,15 @@ const CMD_SW_SUSPEND: u64 = 0xd000_fce2;
 /// unmounted or remounted read-only; the kernel only shuts the devices down
 /// (`kernel_restart` / `kernel_power_off` → `device_shutdown`).
 ///
-/// `LINUX_REBOOT_CMD_KEXEC` (#4274): the execute core
-/// (`narf_boot::kexec_execute`: staging ledger, AP-park and
-/// DMA/MSI/IOMMU quiesce accounting, firmware verdict,
-/// sequencer) is merged, but the seams that park CPUs, write
-/// config space, tear down IOMMUs and jump are not wired, and
-/// no image can be staged yet (`kexec_load` refuses
-/// `ExecuteNotYet` by name). Execute therefore refuses by
-/// the same name here — `-ENOSYS`, logged — rather than
-/// `-EINVAL` as if the command were unknown: `kexec-tools`
-/// and systemd-shutdown can tell "understood, not yet" from
-/// a garbage command. Authority is already settled above:
+/// `LINUX_REBOOT_CMD_KEXEC` (#4274): executes the staged
+/// image through `sys_kexec::kexec_execute` — driver
+/// shutdown, PCI DMA/MSI park, IOMMU teardown, AP INIT park,
+/// purgatory copy + jump. Authority is settled above:
 /// CAP_SYS_BOOT first, magics second, and `reboot_pid_ns`
 /// has answered child-namespace callers with `-EINVAL`
 /// before this match, so a container can never reach the
 /// host kexec path (initial-namespace authority, #4274.2).
-/// No jump is claimed; QEMU/P14s validation remains owed.
+/// With nothing staged the execute path answers `-ENOSYS`.
 ///
 /// LINUX-GAP: `LINUX_REBOOT_CMD_SW_SUSPEND` is -EINVAL, as on
 /// a Linux built without CONFIG_HIBERNATION: NARF has no
@@ -150,13 +143,13 @@ pub(crate) fn sys_reboot(ctx: &mut dyn TrapContext) {
             narf_power::system::power_off();
         }
         CMD_KEXEC => {
-            use core::fmt::Write;
-            let _ = writeln!(
-                narf_console::Writer,
-                "kexec: refused by name: {}",
-                narf_boot::kexec::Refusal::ExecuteNotYet.name()
-            );
-            ctx.set_return(errno_ret(ENOSYS));
+            // Authority settled above (CAP_SYS_BOOT, magics,
+            // initial pid namespace via reboot_pid_ns); the
+            // execute path parks APs/devices, tears down the
+            // IOMMU and jumps through purgatory, or aborts
+            // before AP parking with an errno (#4274).
+            let errno = super::kexec_execute();
+            ctx.set_return(errno_ret(errno));
         }
         // LINUX-GAP: SW_SUSPEND is -EINVAL (see module docs).
         CMD_SW_SUSPEND => ctx.set_return(errno_ret(EINVAL)),

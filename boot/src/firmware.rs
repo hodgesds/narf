@@ -371,6 +371,12 @@ pub const ACPI_TABLE_GUID: [u8; 16] = [
     0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
 ];
 
+/// GUIDs of the recorded entries, re-exported for the kexec
+/// loader rebuilding a config-tables array for the next kernel.
+pub const TPM_LOG_GUID: [u8; 16] = narf_efi::tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0;
+pub const TPM_FINAL_LOG_GUID: [u8; 16] = narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0;
+pub const MEMATTR_GUID: [u8; 16] = narf_efi::memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID;
+
 /// The configuration-table entries Linux's `efi_config_parse_tables`
 /// keeps in `struct efi` for consumers that run after
 /// `SetVirtualAddressMap`. Firmware converts the system table's

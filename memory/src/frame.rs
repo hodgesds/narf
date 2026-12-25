@@ -1199,6 +1199,15 @@ struct HotplugRange {
 
 static HOTPLUG_RANGES: IrqSafeSpinLock<Vec<HotplugRange>> = IrqSafeSpinLock::new(Vec::new());
 static BOOT_MEMORY_RANGES: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Boot usable-RAM ranges `(start, len)` as donated to the
+/// allocator — the e820 usable entries a kexec loader stamps
+/// into the next kernel's zero page (#4274). Reserved/NVS
+/// ranges are not recorded here; the loader adds the low
+/// reserved hole itself.
+pub fn boot_memory_ranges() -> Vec<(u64, u64)> {
+    BOOT_MEMORY_RANGES.lock().clone()
+}
 /// Known RAM, including kernel/ACPI ranges never donated to the allocator.
 static BOOT_KNOWN_RAM: IrqSafeSpinLock<Vec<(u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
 static BOOT_KNOWN_RAM_SET: AtomicBool = AtomicBool::new(false);

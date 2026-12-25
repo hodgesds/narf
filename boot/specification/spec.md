@@ -174,6 +174,17 @@ pub struct KexecFirmware {
 }
 pub fn kexec_firmware() -> Option<KexecFirmware>; // None off kexec
 
+// kexec execute (#4274): narf_boot::kexec_purgatory builds the
+// purgatory page (copy list + entry jump, %rsi = zero page) and
+// its identity page tables; narf_boot::kexec_state publishes the
+// staged-image bit behind /sys/kernel/kexec_loaded. Staging
+// ownership, AP INIT parking, DMA/MSI park, IOMMU teardown and
+// the jump live in the userspace syscall surface
+// (kexec_load/kexec_file_load/reboot LINUX_REBOOT_CMD_KEXEC).
+pub mod kexec_purgatory { /* CopyEntry, build_purgatory,
+                             build_identity_tables */ }
+pub mod kexec_state { pub fn kexec_loaded() -> bool; }
+
 // One configuration-table entry by GUID (first match), for the
 // parse_raw lookups that keep a table (ESRT, BGRT, MAT):
 pub fn find_efi_config_table(efi_system_table: u64, guid: &[u8; 16],
