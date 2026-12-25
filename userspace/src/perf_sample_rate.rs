@@ -118,7 +118,7 @@ impl Meter {
 }
 
 /// The event that has a counter of a CPU.
-struct CounterEvent {
+pub(super) struct CounterEvent {
     /// Its id, 0 for none.
     id: AtomicU64,
     /// The id of its group's leader.
@@ -375,16 +375,30 @@ fn adjust(cpu: usize, slot: usize, frequency: u64, nsec: u64, count: u64) {
 }
 
 /// `__perf_event_overflow` up to the sample, for the counter `slot` of this
-/// CPU, `cpu`, whose period ended at `now` and which counts on in the next.
-/// Throttles its group when it had `max_samples_per_tick` overflows in this
-/// tick, moves the period of an event with a frequency, and stops an event
-/// whose `PERF_EVENT_IOC_REFRESH` budget this overflow used up.
+/// CPU, `cpu`, whose period ended at `now` and which counts on in the next:
+/// [`account`], and an event whose `PERF_EVENT_IOC_REFRESH` budget this overflow
+/// used up stops.
 ///
 /// Returns whether the budget ended, for the sample, which even an overflow
 /// that throttles has; `None` when no event has the counter. For the overflow
 /// handler, with the counters standing still where the PMU can do that.
 /// NMI-safe.
 pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
+    let event = account(cpu, slot, now)?;
+    let spent = take_from_budget(&event.limit);
+    if spent {
+        event.spent.store(true, Ordering::Relaxed);
+        counter::stop_slot(slot);
+    }
+    Some(spent)
+}
+
+/// `__perf_event_account_interrupt` for the counter `slot` of this CPU, `cpu`,
+/// at `now`: throttles its group when it had `max_samples_per_tick` overflows in
+/// this tick, and moves the period of an event with a frequency. By itself for
+/// an overflow that has no sample. Returns what is kept for the counter's event,
+/// `None` when it has none. Where [`overflow`] is.
+pub(super) fn account(cpu: usize, slot: usize, now: u64) -> Option<&'static CounterEvent> {
     let Some((rate, event)) = cpu_rate(cpu).and_then(|rate| Some((rate, rate.counters.get(slot)?)))
     else {
         counter::stop_slot(slot);
@@ -407,12 +421,7 @@ pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
             adjust(cpu, slot, frequency, delta, count);
         }
     }
-    let spent = take_from_budget(&event.limit);
-    if spent {
-        event.spent.store(true, Ordering::Relaxed);
-        counter::stop_slot(slot);
-    }
-    Some(spent)
+    Some(event)
 }
 
 /// When the tick that comes at `now` was due, after one due at `last`: a whole
@@ -451,10 +460,16 @@ pub(super) fn tick(cpu: usize, now: u64) {
             if frequency == 0 || event.id.load(Ordering::Acquire) == 0 {
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
+            let held = counter::hold_slot(slot);
             let count = counter::slot_count(cpu, slot);
             let delta = count.wrapping_sub(event.count_stamp.swap(count, Ordering::Relaxed)) as i64;
             if delta > 0 {
                 adjust(cpu, slot, frequency, TICK_NSEC, delta as u64);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if held {
+                counter::start_slot(slot);
             }
         }
         counter::enable_all(control);
@@ -773,9 +788,14 @@ pub(super) struct TraceMeter {
     frequency: u64,
     /// `freq_time_stamp`.
     time_stamp: u64,
-    /// The tick of the last hit, and the hits in it.
+    /// The tick of the last hit, and what was counted in it.
     tick: u64,
     hits: u64,
+    /// `hwc->interrupts`: the overflows in the tick `overflow_tick`.
+    overflows: u64,
+    overflow_tick: u64,
+    /// `hwc->interrupts == MAX_INTERRUPTS`.
+    throttled: bool,
 }
 
 impl TraceMeter {
@@ -791,6 +811,9 @@ impl TraceMeter {
             time_stamp: 0,
             tick: 0,
             hits: 0,
+            overflows: 0,
+            overflow_tick: 0,
+            throttled: false,
         }
     }
 
@@ -816,22 +839,23 @@ impl TraceMeter {
         over
     }
 
-    /// `perf_swevent_event` for one hit at `now`. `every`: the event samples its
-    /// period and has no frequency, and so samples each hit with the period 1.
-    /// Returns how many samples the hit makes and the period they have.
-    pub(super) fn hit(&mut self, now: u64, every: bool) -> (u64, u64) {
+    /// `perf_swevent_event` for a hit at `now` that counts `nr`. `every`: the
+    /// event samples its period and has no frequency, and so samples each hit
+    /// with the period `nr`. Returns how many samples the hit makes and the
+    /// period they have.
+    pub(super) fn hit(&mut self, now: u64, nr: u64, every: bool) -> (u64, u64) {
         if self.period == 0 {
             return (0, 0);
         }
-        self.tick(now);
+        self.tick(now, nr);
         if every && self.frequency == 0 {
-            return (1, 1);
+            return (1, nr);
         }
         let reported = self.last_period;
-        if self.period == 1 && self.frequency == 0 {
+        if nr == 1 && self.period == 1 && self.frequency == 0 {
             return (1, reported);
         }
-        self.left = self.left.wrapping_add(1);
+        self.left = self.left.wrapping_add_unsigned(nr);
         if self.left < 0 {
             return (0, reported);
         }
@@ -845,9 +869,39 @@ impl TraceMeter {
         (over, reported)
     }
 
+    /// `perf_adjust_freq_unthr_events`: whether the event is still throttled at
+    /// `now`, and whether it has just stopped being so.
+    pub(super) fn throttled(&mut self, now: u64) -> (bool, bool) {
+        let over = self.throttled && now / TICK_NSEC != self.overflow_tick;
+        if over {
+            self.throttled = false;
+        }
+        (self.throttled, over)
+    }
+
+    /// `perf_swevent_overflow` and `__perf_event_account_interrupt`: how many of
+    /// a hit's `over` overflows make a sample, with no more than `max` in a
+    /// tick, and whether that throttles the event. The first of a hit is never
+    /// held back.
+    pub(super) fn admit(&mut self, now: u64, over: u64, max: u64) -> (u64, bool) {
+        if over == 0 {
+            return (0, false);
+        }
+        let tick = now / TICK_NSEC;
+        if tick != self.overflow_tick {
+            self.overflow_tick = tick;
+            self.overflows = 0;
+        }
+        let last = max.saturating_sub(self.overflows).max(2);
+        let samples = over.min(last);
+        self.overflows = self.overflows.saturating_add(samples);
+        self.throttled = over >= last;
+        (samples, self.throttled)
+    }
+
     /// `perf_adjust_freq_unthr_events`, once the first hit of a new tick shows
     /// how many the last one with any had.
-    fn tick(&mut self, now: u64) {
+    fn tick(&mut self, now: u64, nr: u64) {
         if self.frequency == 0 {
             return;
         }
@@ -859,7 +913,7 @@ impl TraceMeter {
                 self.adjust(TICK_NSEC, hits);
             }
         }
-        self.hits += 1;
+        self.hits = self.hits.saturating_add(nr);
     }
 
     fn adjust(&mut self, nsec: u64, count: u64) {
@@ -954,7 +1008,7 @@ fn smoke_perf_trace_periods_match_linux() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let samples = |meter: &mut TraceMeter, hits: u64, every: bool| {
         (0..hits)
-            .map(|hit| meter.hit(hit, every).0)
+            .map(|hit| meter.hit(hit, 1, every).0)
             .fold(0, u64::wrapping_add)
     };
     if samples(&mut TraceMeter::new(0, 0), 10, false) != 0 {
@@ -965,27 +1019,45 @@ fn smoke_perf_trace_periods_match_linux() -> narf_kernel_test::TestResult {
     }
     let mut third = TraceMeter::new(3, 0);
     if samples(&mut third, 2, false) != 0
-        || third.hit(0, false) != (1, 3)
+        || third.hit(0, 1, false) != (1, 3)
         || samples(&mut third, 2, false) != 0
-        || third.hit(0, false) != (1, 3)
+        || third.hit(0, 1, false) != (1, 3)
     {
         return TestResult::Fail("a period of 3 did not sample every third hit");
     }
-    if TraceMeter::new(3, 0).hit(0, true) != (1, 1) {
+    if TraceMeter::new(3, 0).hit(0, 1, true) != (1, 1)
+        || TraceMeter::new(1, 0).hit(0, 70, true) != (1, 70)
+    {
         return TestResult::Fail("an event that reports its period did not sample every hit");
+    }
+    // The first hit finds the whole period to go.
+    if TraceMeter::new(10, 0).hit(0, 35, false) != (3, 10) {
+        return TestResult::Fail("a hit that counts more did not end as many periods");
     }
     // A new period starts with an overflow, as `period_left` 0 has it.
     third.set(5);
-    if third.hit(0, false).0 == 0 || samples(&mut third, 100, false) != 20 {
+    if third.hit(0, 1, false).0 == 0 || samples(&mut third, 100, false) != 20 {
         return TestResult::Fail("a new period of a tracepoint event did not take effect");
     }
     // 100 000 hits a second, 1000 samples a second wanted.
     let mut meter = TraceMeter::new(0, 1_000);
     for hit in 0..100_000u64 {
-        let _ = meter.hit(hit * 10_000, false);
+        let _ = meter.hit(hit * 10_000, 1, false);
     }
     if !(80..=120).contains(&meter.period) {
         return TestResult::Fail("a tracepoint event did not reach its frequency");
+    }
+    // At most 10 overflows in a tick, but the first of each hit.
+    let mut meter = TraceMeter::new(1, 0);
+    if meter.admit(0, 4, 10) != (4, false)
+        || meter.admit(1, 1, 10) != (1, false)
+        || meter.admit(2, 1_000, 10) != (5, true)
+        || meter.throttled(3) != (true, false)
+        || meter.throttled(TICK_NSEC) != (false, true)
+        || meter.throttled(TICK_NSEC) != (false, false)
+        || meter.admit(TICK_NSEC, 1, 1) != (1, false)
+    {
+        return TestResult::Fail("a tracepoint event was not throttled as in Linux");
     }
     TestResult::Pass
 }

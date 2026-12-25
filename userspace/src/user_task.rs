@@ -666,6 +666,11 @@ pub struct UserTaskCtx {
     /// (the frame takes `syscall_parked_restarting` before it runs again).
     #[cfg(target_arch = "aarch64")]
     pub ptrace_reissue_pc: AtomicU64,
+    /// The system call that the task is in, plus 1, if its entry made a
+    /// tracepoint event and its exit did not yet (`crate::task_events`).
+    pub(crate) traced_call: AtomicU32,
+    /// The same of the task that made this one, for the child's own return.
+    pub(crate) traced_fork: AtomicU32,
     /// Scheduler-owned wake handle retained for this task's lifetime.
     ///
     /// Wait-specific registries still provide precise readiness routing, but
@@ -1230,6 +1235,8 @@ impl UserTaskCtx {
             syscall_restart_kind: AtomicU32::new(SYSCALL_RESTART_SYS),
             #[cfg(target_arch = "aarch64")]
             ptrace_reissue_pc: AtomicU64::new(0),
+            traced_call: AtomicU32::new(0),
+            traced_fork: AtomicU32::new(0),
             scheduler_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             signal_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),
@@ -2706,6 +2713,7 @@ pub fn register_process_exit_observer(o: ExitObserver) {
 /// `signal->live`). Must be called EXACTLY ONCE per task exit, or the
 /// count under/over-shoots.
 pub fn notify_task_exited(pid: u64, tid: u64) {
+    crate::task_events::exiting(pid, tid);
     let thread = THREAD_EXIT_OBSERVERS.lock().clone();
     for o in thread.iter() {
         o(pid, tid);
@@ -2716,6 +2724,10 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         .then(|| crate::group_exec::of(tid))
         .flatten();
     if !group_dead {
+        // `exit_notify`: a leader waits for the other threads.
+        if crate::handlers::pid_to_task_raw(pid) == Some(tid) {
+            crate::task_events::became_zombie(tid);
+        }
         // Linux `exit_mm` for a thread whose group lives on: its user
         // reference goes in its own context, after the thread observers'
         // last user-memory access (clear_child_tid). The group's last
@@ -4080,6 +4092,7 @@ impl core::future::Future for UserTaskFuture {
         // task's mm. Taking the slot makes a fault one-shot as well: put_user
         // failure does not make clone fail and is not retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        crate::task_events::fork_returned(&this.task.uctx);
         // The segment state the task starts with (`UserProcess::segs`: empty
         // for a fresh image, the parent's for fork/clone): TLS descriptors
         // and DS/ES/FS/GS, before the FS/GS bases below since a selector load
@@ -4748,6 +4761,7 @@ impl core::future::Future for UserTaskFuture {
         // Linux schedule_tail performs this only after switching to the new
         // task's mm. Faults are ignored and the slot is never retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        crate::task_events::fork_returned(&this.task.uctx);
 
         // Program an explicit per-task TPIDR_EL0 after activating the task AS.
         // `process.fs_base` now carries a kernel-staged variant-I thread

@@ -515,6 +515,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         clone_flags,
         17, /* SIGCHLD */
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), clone_flags);
     // Publish the wait before making the child runnable. It closes the
     // child-exec/exit-before-parent-parks race exactly as the clone3 vfork
     // path does. The release side receives the outer ProcessId from both the

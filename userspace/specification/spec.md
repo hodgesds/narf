@@ -28,6 +28,9 @@ applications above NARF.
 A pending interruptible DRM ioctl can arm a completion future against the
 stackful caller's waker before parking. The syscall releases the registration
 after wake, timeout or interruption and rechecks the original request.
+An ioctl whose driver answers `FsError::Restart` (`-ERESTARTSYS`: a signal or
+the freezer ended its wait before anything was done) runs again from its
+original arguments, or returns `EINTR` after a handler without `SA_RESTART`.
 A polled sync_file with a pending leaf shares one completion watch among its
 poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
@@ -3529,7 +3532,8 @@ the PMU's (0), and `EINVAL` for a period or config that it cannot have. Then the
 clock, the cgroup, the right to profile the task (`EACCES`), a CPU that is off
 (`ENODEV`), the group (`EINVAL`) and the size of its reads (`E2BIG`). Of the
 paranoid levels, `perf_allow_kernel` and `perf_allow_cpu` answer `EACCES` and
-`perf_allow_tracepoint`, for a tracepoint's raw samples, `EPERM`. No NARF PMU has an AUX area: `aux_output` and
+`perf_allow_tracepoint`, for the raw samples of a tracepoint other than a task's
+system calls, `EPERM`. No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
@@ -3765,8 +3769,7 @@ involved, those of the running address space, are only tried, in the clock and
 PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
 address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
-the allocating global I/O-waiter wake hook. Tracepoint producers, including
-loss-only publications, wake the same task. A release/acquire CPU mask limits
+the allocating global I/O-waiter wake hook. A release/acquire CPU mask limits
 its drain to queues with published work and preserves arrivals racing a drain.
 Ordinary syscall dispatch does not scan perf queues. The consumer retains event
 references under the registry lock, then releases it before record encoding,
@@ -3775,8 +3778,8 @@ readiness callbacks, refresh expiry or reference destruction. It emits
 poll/epoll readers.
 If that IRQ ring is full, or no buffer is free, loss is aggregated by the event
 ID active on each overflowed physical counter, so later counter reuse cannot
-transfer loss to a different event; 256 events, and as many tracepoints, can lose records on one
-CPU between two drains and have each loss counted. Staged samples are written
+transfer loss to a different event; 256 events can lose records on one CPU
+between two drains and have each loss counted. Staged samples are written
 oldest first, to the event that took them even if it was disabled or its task
 has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
 of an event that is on, and the close of an event's descriptor have them in the
@@ -3789,11 +3792,21 @@ events and every other file, with what a wait in `poll`, `select` or
 `epoll_wait` held, before it is a zombie. From that step on
 `perf_event_open` on the thread is `ESRCH` (`TASK_TOMBSTONE`): the exit marks the
 task and then looks for its events, and an open publishes its event and then
-reads the mark.
-A tracepoint record names no event. It is for each event of that tracepoint that
-was enabled when the record was made: a task's event if it tracks the task, a
-system-wide one if the record was made on its CPU, and a cgroup event if, on its
-CPU, the task was in its cgroup then or is in one below it.
+reads the mark. No tracepoint that the thread hits after that step counts for
+its own events.
+A tracepoint hit counts in the events it is for right where it happens
+(`perf_trace.rs`, `perf_tp_event`): the events of its CPU, a cgroup's only while
+the task is in that cgroup or one below it, and those of the running task; the
+events of the task that a wakeup is about count too, and make no sample. A hit
+can come with a run queue locked. So it masks interrupts, allocates nothing,
+wakes nobody, and finds its events in lists that never change and that a writer
+frees only once no hit can look at them. A hit within a hit on the same CPU is
+dropped (`perf_swevent_get_recursion_context`). Samples are staged in a ring of
+512 KiB per CPU. A task writes them to the events' rings 10 ms after the first
+one, or the CPU itself does when its ring is a quarter full and it holds no lock
+any more (`deferred_wake::Work::TraceRecords`, or the exit of a system call).
+Reading the samples makes no reason to read again. A sample that finds the ring
+full is counted as lost for its event.
 What one CPU does to a counter of another (`perf_cross_cpu.rs`: a read, a
 disable, a close, and the check of an event at open) goes there with
 `narf_lib::smp_call`, Linux `smp_call_function_single`, in both x2APIC and
@@ -3874,10 +3887,7 @@ that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_SET_BPF` gives a tracepoint event one program for as long as it is
 open: `EEXIST` for a second one, `EBADF` for a number that is no descriptor (-1
-too), `EINVAL` for what is no program of a type for tracing. `PERF_EVENT_IOC_QUERY_BPF`
-lists the ids of the programs on the event's tracepoint. `PERF_EVENT_IOC_SET_FILTER`
-reads its string and is `EOPNOTSUPP` for a tracepoint, whose fields NARF does not
-describe, and `EINVAL` for any other event, since no PMU has address filters.
+too), `EINVAL` for what is no program of a type for tracing.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits (`event_limit`) and enables the event;
 each hardware overflow or admitted timer sample consumes one credit. The
@@ -4021,7 +4031,8 @@ form the CPU context of their CPU: they hold no counter from open, are scheduled
 by that CPU, and multiplex like task events, whether they count or sample.
 Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
 CPU, armed when a context on it has a waiting flexible group and ticking every
-`PERF_CPU_HRTIMER` (1000/HZ = 1 ms) while one does. Each tick schedules the
+`perf_event_mux_interval_ms` of its core PMU (`PERF_CPU_HRTIMER`, 1000/HZ = 1 ms,
+unless changed) while one does. Each tick schedules the
 flexible groups of the CPU context and of the task context switched in there
 out, moves the first to the tail (`rotate_ctx`) and schedules them in again,
 independently of user-mode returns, so a task running in the kernel also
@@ -4063,8 +4074,10 @@ runs again (`perf_hotplug.rs`, which the kernel calls through
 secondary CPU is in a suspend to RAM or to disk, also ends its own events and
 those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
 and their group for good, keep their count, and count nothing if they are
-enabled again. An event of a task counts again as soon as its task runs, there
-or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
+enabled again. An event of a PMU that several CPUs share, and with it its group,
+goes on at another online one of those, if there is one, with the count and the
+times it has (`perf_pmu_migrate_context`). An event of a task counts again as
+soon as its task runs, there or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
 CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
 aarch64 the PMU of a CPU that runs again is reset before any event gets a
 counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
@@ -4096,6 +4109,79 @@ Sampling events carry the exact hardware `period_left` across rotation
 and migration; the first overflow after resume reports that shortened period,
 then reloads the configured full period.
 
+Other PMUs register with `narf_lib::perf_pmu` once all CPUs are up
+(`perf_pmus.rs`, `register_perf_pmus`), and `perf_event_open` finds them by
+`attr.type` as `perf_init_event` does; a type that no PMU has is `ENOENT`.
+`cpu_clock` and `task_clock` are there on every machine, each with the one
+software event of its name.
+An event of such a PMU gets its count from a counter that the CPU's scheduling
+pass gives it (`extra_sched_in`), like a counting core event. The open refuses
+what the PMU's `event_init` does, then for every PMU alike: `exclude_*` that the
+PMU cannot honour and an uncore event of a task or a cgroup (`EINVAL`), sampling
+without an interrupt (`EOPNOTSUPP`), and a group with events of two PMUs that
+compete for counters (`EINVAL`); events of a PMU in the software context join any
+group. An exclusive group excludes only others of its own PMU.
+
+`ibs_fetch` and `ibs_op` (`amd/ibs.c`) exist on an AMD CPU whose CPUID has IBS and
+whose firmware gave it an interrupt, with the formats and caps of its
+capabilities. Each CPU has one unit of each kind and each unit one event at a
+time, so events wait for turns on it like others for counters, and a group can
+have one of each. They always sample: without a period the event's own MaxCnt is
+one. The unit's NMI goes through the same steps as a counter's overflow, so that
+frequency, throttle and `PERF_EVENT_IOC_REFRESH` apply. What the unit says of the
+sampled instruction goes with the staged sample (`perf_pmu_sample.rs`): its exact
+address, which decides the mode of the sample and carries
+`PERF_RECORD_MISC_EXACT_IP`, while the call chain stays that of the interrupt; its
+memory access for `ADDR`, `PHYS_ADDR`, `DATA_SRC`, `WEIGHT` and `WEIGHT_STRUCT`; and
+the registers of `struct perf_ibs_data` for `RAW`, the physical address blanked for
+an opener that may not see the kernel. Of a sample by another PMU these say what
+`perf_prepare_sample` gives them, `PERF_MEM_NA` for the data source. An op unit
+that knows the linear but not the physical address leaves `PHYS_ADDR` 0.
+A sample that `swfilt`, `ldlat` or `fetchlat` leaves out counts towards the throttle
+and not as a sample.
+
+`PERF_SAMPLE_BRANCH_STACK` needs a CPU PMU that records branches, which among the
+supported ones AMD's from Zen 4 on is (`amd/lbr.c`); any other event with it is
+`EOPNOTSUPP`. `branch_sample_type` goes through `perf_copy_attr`: an undefined bit or
+no branch kind is `EINVAL`, the event's privilege levels apply if it names none,
+and branches of the kernel need `perf_allow_kernel` (`EACCES`). Transactions, the
+call-stack mode and leaving out flags or cycles are `EOPNOTSUPP` on AMD. The
+overflow interrupt reads and filters the records before the sample is staged; the
+record has the last branch first, at most `sample_max_stack` of them, after an index
+of 0 with `PERF_SAMPLE_BRANCH_HW_INDEX`. A branch whose instruction cannot be read
+at that moment is left out, and so are those from kernel modules and compiled BPF
+programs.
+
+On x86_64 there is also `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`,
+`smi`, `ptsc`, `irperf` and `cpu_thermal_margin` those that the machine has. It
+does not sample and takes no `exclude_*`. The thermal margin's count is what the
+register shows at the last look, not a sum.
+
+`power` (`rapl.c`) has the energy counters of the package or die that the CPU's
+model has, `power_core` on AMD that of each core. Their events are of a CPU, do not
+sample (`EINVAL`), take no `exclude_*`, and count 2^-32 J. `cpumask` names one online
+CPU for each package, die or core. The registers have 32 bits and no interrupt, so
+a timer of each CPU with such an event looks at them at the interval of
+`rapl_timer_ms`, and at least once a minute.
+
+`amd_df`, `amd_l3` (before family 17h `amd_nb` and `amd_l2`) and `amd_umc_<n>`
+(`amd/uncore.c`) have the counters of AMD's data fabric, of each last cache, and
+with PerfMonV2 of each memory controller in use, as CPUID counts them. An event is
+of a CPU, does not sample and takes no `exclude_*`; it is counted by the first
+online CPU that reaches the same counters, whichever was asked for (`event->cpu`).
+A CPU that does not reach the controller is `ENODEV`, a group with more events than
+the PMU has counters `EINVAL`. The timer that `power` has looks at these too, and
+sets a memory controller's counter back before it reaches its end. Groups of
+different PMUs do not wait for each other's counters. When the CPU that counts is
+unplugged, its events go to another one that reaches the same counters
+(`amd_uncore_ctx_move`), as do those of `power` and `cstate_*`
+(`perf_event_clear_cpumask`).
+
+`cstate_core`, `cstate_pkg` (`cstate_die` with several dies in a package) and
+`cstate_module` (`intel/cstate.c`) have the idle-state residencies that an Intel CPU
+of the model counts, on the machine itself and not under a hypervisor. The rules
+are those of `power`.
+
 On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
 non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic
 type) on a hybrid one. `perf_event_open` routes `PERF_TYPE_HARDWARE` and
@@ -4107,7 +4193,12 @@ family), and reports resolution failures as `ENOENT`, `EINVAL` or
 (`x86_pmu_event_init`); a group mixing hardware events of two PMUs is
 `EINVAL`; an event the counter layer cannot place even on an idle PMU of its
 type is `EINVAL` (`validate_event`, checked on a CPU of that PMU; a busy PMU
-is not an error); `precise_ip` is `EOPNOTSUPP` (no PEBS). A topdown metric
+is not an error). `precise_ip` of a core event is `EOPNOTSUPP` without IBS (NARF
+has no PEBS); with it, cycles and micro-ops at the levels 1 and 2 become events of
+`ibs_op`, others `ENOENT` (`forward_event_to_ibs`). Software events and the arm64
+PMU take any level and sample as ever. The slots and metric events are those of
+`cpu_core`, and of `cpu` on an Ice Lake, Sapphire Rapids or Granite Rapids whose
+IA32_PERF_CAPABILITIES has PERF_METRICS. A topdown metric
 event must not sample and needs a non-sampling `slots` group leader
 (`EINVAL`, `intel_pmu_hw_config`). A topdown group reads TOPDOWN.SLOTS and
 PERF_METRICS once per fold and adds each event's value relative to the saved
@@ -4150,20 +4241,45 @@ the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
 Linux's line about it. `perf_event_open` refuses a frequency above the limit
 with `EINVAL`. `PERF_SAMPLE_PERIOD` reports the period
 that caused that overflow, not the next adaptive period.
-`PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
-dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
-per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
-oversize/full-queue events increment the matching event's loss count. Upstream
-perf discovers this source as `narf_trace` and selects it with `id=<config>`.
+`PERF_TYPE_TRACEPOINT` takes in `config` the id that tracefs gives an event of
+`narf_lib::tracepoint` (another id below 0x1_0000 is `EINVAL`), or one of
+`narf-tracing`'s typed events and named probes, whose ids are above and which
+the perf tool finds as the PMU `narf_trace`. `PERF_SAMPLE_RAW` holds the record
+as the event's `format` file describes it.
 Which hits make a sample follows `perf_swevent_event`: none for an event
 without a period, each one (with the period 1) for an event that samples its
-period and has no frequency, else every `sample_period`th.
-Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
-NARF does not patch a probe merely because an event fd was opened.
+period and has no frequency, else every `sample_period`th. More than
+`max_samples_per_tick` in a tick throttle the event.
+`perf_trace_event_perm` decides who may open one: a caller without `CAP_PERFMON`
+gets `EPERM` for `PERF_SAMPLE_RAW` while `kernel.perf_event_paranoid` is above
+-1, except for the system call events of a task.
+`task_events.rs` makes the events of this layer. A system call from user mode
+makes `raw_syscalls:sys_enter` and `syscalls:sys_enter_*` after syscall user
+dispatch, ptrace and seccomp let it through, and the exit events before the
+tracer's exit stop, also when it was skipped. A call that slept and is entered
+again to go on is the same call; one that a signal ends returns `-ERESTARTSYS` or
+its siblings, and what follows is another call. A new task returns 0 from the
+call that made it, and a new program 0 from `execve`. Calls by `int 0x80` have the
+raw events alone. `signal:signal_generate` tells what became of each signal that
+is sent (`TRACE_SIGNAL_*`), and `signal:signal_deliver` which action is taken.
+`task:task_newtask`, `task:task_rename` and `sched:sched_process_fork`, `_exec`,
+`_wait`, `_exit` and `_free` follow a task's life. All pids are of the first pid
+namespace.
+`PERF_EVENT_IOC_SET_FILTER` takes the filter language of
+`kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, since no
+PMU has address filters, `EEXIST` for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's
+tracepoint: a hit is counted and sampled only if bit 0 is set in what each of
+the tracepoint's programs returns for it.
+`PERF_EVENT_IOC_QUERY_BPF` lists the programs' ids. A tracepoint event in a group
+is on only while the group's leader is. What each task of an event that children
+inherit has counted is kept with the place where its hits find the event, until
+the task leaves the event (`trace::untrack`).
+Linux's kprobe and uprobe PMUs do not exist here, as in a kernel without
+`CONFIG_KPROBE_EVENTS` and `CONFIG_UPROBE_EVENTS`.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
 queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`, and
 `TRAP_PERF_FLAG_ASYNC` in `si_perf_flags` if the task has SIGTRAP blocked
-(`send_sig_perf`). Cgroup, filter, and BPF features fail explicitly.
+(`send_sig_perf`).
 `exclude_guest` is accepted because NARF never executes nested guest context.
 The adapter must not synthesize plausible values for an unavailable hardware
 event. The audited command matrix and remaining gaps live in
