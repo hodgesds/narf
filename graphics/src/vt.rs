@@ -11,3 +11,5 @@ pub mod ucs;
 mod ucs_table;
 mod ucs_tests;
 pub mod unimap;
+pub mod vc;
+mod vc_tests;

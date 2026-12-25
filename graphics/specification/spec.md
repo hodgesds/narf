@@ -133,6 +133,12 @@ which two make one (`ucs.c`), after Unicode 16.0.
 `Font::built_in()` has the 8x8 glyphs of code page 437, `Font::new` and `export`
 take and give the layout of `KDFONTOP`. `Framebuffer::draw_glyph` draws one.
 
+`vt::vc::Vc` is the screen of one virtual terminal (`struct vc_data`): cells of a glyph
+and an attribute, the character of each, cursor, modes, tab stops, palette, font and
+map. It draws nothing, allocates only in `new`, `resize`, `refit_newest` and `set_font`,
+and tells whoever draws which rows changed (`take_dirty`). `Vc::print` writes the text of
+a kernel message.
+
 `console::repaint_installed(vt)` puts the character grid of the VT in the
 foreground (`narf_console::shown_vt`) on the installed framebuffer console and
 redraws its whole text region from it (`FbConsole::repaint_all`), or paints
