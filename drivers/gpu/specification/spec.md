@@ -5122,8 +5122,9 @@ to GTT and promotion of NO_CPU_ACCESS GTT buffers back into invisible VRAM.
 `UnmappedHeap::transfer` optionally supplies `VramTransfer::read/write`; the
 coordinator retains old GPU leases until the entire private copy completes,
 then commits backing and rebinds PTEs without awaiting. Errors or cancellation
-preserve the original placement. The native SDMA5.2 worker uses a reserved
-1 MiB BAR window, ordered clears/copies and real current-generation fences.
+preserve the original placement. The native SDMA5.2 worker uses a 1 MiB
+stage (`amdgpu_gart::Stage`: system memory in the GART, or a BAR window where the
+GART has no such range), ordered clears/copies and real current-generation fences.
 Each queued copy retains its allocations independently of its waiting task
 and attaches a KERNEL reservation fence to the source BO. Stage reuse waits
 for the previous copy even after cancellation. Upload staging is refreshed
@@ -9622,8 +9623,10 @@ This discovery API does not train a link or program a scanout mode.
 
 `unsafe amdgpu_gmc_navi48::Gmc::new` validates GC12.0.0/12.0.1/MMHUB4.1/NBIO banks
 and the pool's BAR0/GPU mapping. `initialize().await` requires retained
-firmware and trained VRAM with both hubs idle. It creates a flat VMID0 table
-mapping only two owned VRAM pages in a 2 MiB aperture above physical VRAM.
+firmware and trained VRAM with both hubs idle. It creates VMID0's
+flat table for a GART of `amdgpu_gart::size(512 MiB)`, from the first 4 GiB
+boundary above VRAM on. Bring-up maps two owned VRAM pages; the rest is
+`amdgpu_gart`'s. `amdgpu_gmc_navi31` (GFX11) does the same.
 Page-table and fault-default backing also lives in the owned pool; no host
 DMA or user VMIDs are enabled. Both hubs must agree on framebuffer geometry.
 Programming uses the GC12 fault-response fields, disables fault interrupts,
@@ -12745,22 +12748,23 @@ consumer uses these translations; this stage alone does not prove GPU access.
 
 ### Navi 22 GART and per-client GPUVM
 
-`Gmc::prepare_gart()` reserves the 1 MiB VRAM GART table plus one shared
+`Gmc::prepare_gart()` reserves the VRAM GART table (1 MiB for 512 MiB) plus one shared
 all-invalid user root page (no I/O). `unsafe enable_gart().await` requires a
 `Ready` hub owner and no running queues: it zeroes the table, carries the two
 boot `Aperture` pages into GART pages 0/1, and repoints VMID0 on both hubs at a
-512 MiB GART (`gmc_v10_0_mc_init` size) starting at the boot aperture, which
+GART of the `gmc_v10_0_mc_init` size (512 MiB, 1 GiB on Raphael and Rembrandt, or
+`amdgpu.gartsize`) starting at the boot aperture, which
 `Gmc::initialize` already placed at Linux's `amdgpu_gmc_gart_location`
-BEST_FIT start (MC 0 below this board's 0x80_0000_0000 FB); the range may not
-cross 4 GiB, overlap the FB or reach the MC hole. The FB end is
+BEST_FIT start (MC 0 below this board's 0x80_0000_0000 FB); the range is 4 GiB
+aligned and may not overlap the FB or reach the MC hole. The FB end is
 `fb_start + MEMSIZE`; `FB_LOCATION_TOP` is not consulted and an inherited
 VMID0 context is reprogrammed (contexts 1–15 must be off). It then applies
 `setup_vmid_config` to contexts 1–15 (`CONTEXT1_CNTL` 0x555407: depth 3, block
 size 9, no retry, all default-page faults; table range 0..`max_pfn`-1) with
 their base on the empty root, and invalidates VMID0. `gart()` returns
-`GartInfo { start, size, table }` only after success. The GART's last 510
-pages belong to `amdgpu_gart` (`Gmc::gart_window()`); `bind_gtt` never takes
-them.
+`GartInfo { start, size, table }` only after success. The GART's pages
+from 1024 on belong to `amdgpu_gart` (`Gmc::gart_window()`); `bind_gtt` has the
+ones between the boot aperture and there.
 
 `bind_gtt(DmaBuffer, writable).await -> Gtt` maps one pinned contiguous system
 buffer (page aligned, below the 44-bit DMA mask) after the boot pages with
@@ -15387,17 +15391,24 @@ fence (EINVAL). `Submission::fence_buffer` holds the exact placement, through
 `amdgpu_gart` gives the address, which is one of VMID 0's and never a
 client's. A buffer in VRAM is written at its frame-buffer address
 (`amdgpu_bo_gpu_offset`), so also where the CPU does not reach. A buffer in
-system memory gets an entry in the card's window, 510 entries of VMID 0's page
-table that no client VMID's tables hold: `Gmc::gart_window()` is what the 2 MiB
-flat table of Navi48 and GFX11 leaves free, and the end of the GART on RDNA2.
-`attach` hands a card its window each time the queues start, with every entry
-cleared, and `detach` takes it back when they are withdrawn. `writes`, called
-for each job as it is put on its ring, returns the frame's `RingWrites`:
+system memory gets an entry in the card's window, the part of the GART that the
+bring-up leaves free (`Gmc::gart_window()`). No client VMID's tables hold it.
+The GART has the size of its generation (`amdgpu_gart::size`): 512 MiB, or 1 GiB
+on Raphael and Rembrandt, unless the boot argument `amdgpu.gartsize` gives 32 MiB
+or more. Its table lies in VRAM. Ranges of the window are given out from the
+smallest free one that is long enough (`DRM_MM_INSERT_BEST`). `attach` hands a
+card its window each time the queues start, with every client's entry cleared,
+and `detach` takes it back when they are withdrawn. `Range` is memory of the
+driver's own with entries of the window for as long as it lives, at the same
+address across a restart of the queues; the stage of buffer moves (`Stage`) is
+one. SDMA jobs of the kernel start with `kernel_flush` when entries changed since
+the last proven flush. `writes`, called for each job as it is put on its ring,
+returns the frame's `RingWrites`:
 
 - The entry is `page | gart_pte_flags` and stays with its page for later jobs.
-  It is cleared when the page is freed. When all are taken, the one unused for
-  longest is given away, never one that a job on the hardware uses. A job for
-  which none is left waits for one on Navi48, up to its emission deadline, and
+  It is cleared when the page is freed. Clients' fences have 4,096 at most: then
+  the one unused for longest is given away, never one that a job on the hardware
+  uses. A job for which none is left waits for one on Navi48, up to its emission deadline, and
   then ends with an error.
 - The rings flush VMID 0. A job that uses an entry which changed since the last
   proven flush, or that finds freed pages waiting, first invalidates VMID 0

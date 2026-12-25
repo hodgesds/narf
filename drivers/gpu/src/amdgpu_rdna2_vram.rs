@@ -87,7 +87,7 @@ pub(crate) struct Engine {
 }
 struct Binding {
     card: u32,
-    stage: crate::amdgpu_vram::Reservation,
+    stage: crate::amdgpu_gart::Stage,
     access: narf_lib::mutex::Mutex<()>,
     last: IrqSafeSpinLock<Option<Arc<dyn DrmFence>>>,
 }
@@ -97,17 +97,16 @@ pub(crate) fn publish(
     card: u32,
     boot: &crate::amdgpu_navi22_boot::ColdBoot,
 ) -> Result<(), FsError> {
-    let mut binding = BINDING.lock();
-    if let Some(bound) = binding.as_ref() {
-        if bound.card != card {
+    // The caller holds the platform's owner: nobody else binds a card.
+    let bound = BINDING.lock().as_ref().map(|bound| bound.card);
+    if let Some(bound) = bound {
+        if bound != card {
             return Err(FsError::NoDevice);
         }
     } else {
-        let mut stage = boot
-            .reserve_transfer_stage()
-            .map_err(|_| FsError::NoSpace)?;
-        stage.publish();
-        *binding = Some(Arc::new(Binding {
+        let stage = crate::amdgpu_gart::Stage::new(card, || boot.reserve_transfer_stage().ok())
+            .ok_or(FsError::NoSpace)?;
+        *BINDING.lock() = Some(Arc::new(Binding {
             card,
             stage,
             access: narf_lib::mutex::Mutex::new(()),
@@ -259,7 +258,7 @@ pub(crate) fn clearer() -> Arc<dyn crate::amdgpu_gem::VramClear> {
     Arc::new(Clearer(engine()))
 }
 
-/// Copy a VRAM BO through the kernel's reserved BAR window into private
+/// Copy a VRAM BO through the kernel's stage into private
 /// System backing: hidden VRAM past the BAR, or visible VRAM the caller
 /// chose to move through the engine instead of the CPU. Caller holds card
 /// placement admission throughout.
@@ -278,10 +277,9 @@ async fn readback(
         .ok_or(FsError::Unsupported)?;
     let _stage = binding.access.lock().await;
     await_last(&binding).await?;
-    let map = binding.stage.mapping();
     let mut offset = 0;
     while offset < source.byte_len {
-        let bytes = (source.byte_len - offset).min(map.len);
+        let bytes = (source.byte_len - offset).min(binding.stage.size());
         let epoch = crate::amdgpu_fence_navi22::generation();
         // The queued request owns the source independently of this future.
         // Abandoning a wait cannot return memory still reached by SDMA.
@@ -317,7 +315,7 @@ async fn readback(
                 // SAFETY: stage admission excludes reuse; OWNER excludes reset,
                 // the current-generation SDMA fence completed and HDP was
                 // invalidated. Both ranges are bounded and privately retained.
-                unsafe { destination.read_staging(offset, map.virt as *const u8, bytes as usize) }
+                unsafe { destination.read_staging(offset, binding.stage.cpu(), bytes as usize) }
             })?;
         }
         offset += bytes;
@@ -483,7 +481,7 @@ async fn run(
     let _power = crate::amdgpu_navi22_gfxoff::Reference::acquire()
         .await
         .map_err(|_| FsError::NoDevice)?;
-    let (reader, epoch, seq) = loop {
+    let (reader, epoch, seq, card) = loop {
         let observed = crate::amdgpu_fence_navi22::change_sequence();
         let result = {
             let (_gc, mut owner) = crate::amdgpu_navi22_platform::gc_owner().await?;
@@ -493,26 +491,26 @@ async fn run(
             let boot = owner.as_mut().ok_or(FsError::NoDevice)?;
             let reader = boot.client_fence_reader().ok_or(FsError::NoDevice)?;
             let epoch = crate::amdgpu_fence_navi22::generation();
+            let binding = BINDING.lock().as_ref().cloned().ok_or(FsError::NoDevice)?;
             if let Some((source, offset)) = upload {
-                let binding = BINDING.lock().as_ref().cloned().ok_or(FsError::NoDevice)?;
-                let map = binding.stage.mapping();
                 let KernelOp::Copy { src, bytes, .. } = op else {
                     return Err(FsError::InvalidData);
                 };
-                if src != binding.stage.address() || bytes > map.len {
+                if src != binding.stage.address() || bytes > binding.stage.size() {
                     return Err(FsError::InvalidData);
                 }
                 boot.access_vram(|| {
                     // SAFETY: source is retained and its move fence excludes user
                     // jobs. FIFO stage ownership excludes readers until completion;
                     // OWNER excludes reset while this CPU preparation runs.
-                    unsafe { source.write_staging(*offset, map.virt as *mut u8, bytes as usize) }
+                    unsafe { source.write_staging(*offset, binding.stage.cpu(), bytes as usize) }
                 })?;
             }
+            let flush = crate::amdgpu_gart::kernel_flush(binding.card);
             // SAFETY: callers queue only their owned allocator ranges. The
             // front remains retained/ordered until its real fence completes.
-            match unsafe { boot.submit_vram(&[op]) } {
-                Ok(seq) => Some(Ok((reader, epoch, seq))),
+            match unsafe { boot.submit_vram(&[op], flush) } {
+                Ok(seq) => Some(Ok((reader, epoch, seq, binding.card))),
                 Err(crate::amdgpu_navi22_boot::Error::Queues(
                     crate::amdgpu_cp_navi22::Error::Busy,
                 )) => None,
@@ -542,6 +540,7 @@ async fn run(
             return Err(FsError::NoDevice);
         }
         if crate::amdgpu_fence_navi22::signaled(done, seq) {
+            crate::amdgpu_gart::settle(card);
             return Ok(());
         }
         // Retain power and request ownership while a submitted job can still

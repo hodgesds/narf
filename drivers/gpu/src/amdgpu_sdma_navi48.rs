@@ -383,14 +383,29 @@ pub fn copy_dcc_word(copy_flags: u32) -> u32 {
 /// Bytes one SDMA7 fill or copy packet moves (`fill_max_bytes`,
 /// `copy_max_bytes`).
 pub const MAX_PACKET_BYTES: u64 = 1 << 30;
-/// A kernel job's slot: each op as sdma_v7_0_emit_fill_buffer (CONSTANT_FILL
-/// with COMPRESS, dword fill) or sdma_v7_0_emit_copy_buffer (COPY_LINEAR
+/// `gart_flush`: a flush of VMID 0 through the ring's own engine, then its
+/// report. `gc` is the GC block's dword base.
+fn gart_flush_words(slot: &mut Slot, gc: u32, (address, value): (u64, u64)) -> Result<(), Error> {
+    let hub = &crate::amdgpu_vmhub_regs::GFXHUB_V12_0;
+    let eng = hub.eng_distance * INV_ENGINE;
+    slot.reg_write_reg_wait(
+        gc + hub.inv_eng0_req + eng,
+        gc + hub.inv_eng0_ack + eng,
+        crate::amdgpu_vmhub_regs::invalidate_req(0, 0),
+        1,
+    )?;
+    slot.fence_64(address, value)
+}
+/// A kernel job's slot: `gart_flush`, if any, then each op as
+/// sdma_v7_0_emit_fill_buffer (CONSTANT_FILL with COMPRESS, dword fill) or sdma_v7_0_emit_copy_buffer (COPY_LINEAR
 /// with CPV, TMZ from its copy flags, its DCC word `copy_dcc_word`) in
 /// packets of at most 1 GiB, then the uncached fence.
 /// Refused (`Invalid`) when an op is empty or misaligned or the packets
 /// overflow the slot.
 fn kernel_words(
     ops: &[KernelOp],
+    gc: u32,
+    gart_flush: Option<(u64, u64)>,
     fence: u64,
     seq: u32,
 ) -> Result<[u32; JOB_DWORDS as usize], Error> {
@@ -398,6 +413,9 @@ fn kernel_words(
         words: [0; JOB_DWORDS as usize],
         pos: 0,
     };
+    if let Some(flush) = gart_flush {
+        gart_flush_words(&mut slot, gc, flush)?;
+    }
     for &op in ops {
         match op {
             KernelOp::Fill { dst, bytes, value } => {
@@ -497,16 +515,8 @@ fn job_words(
         pos: 0,
     };
     let vmid = u32::from(job.vmid);
-    if let Some((address, value)) = job.gart_flush {
-        let hub = &crate::amdgpu_vmhub_regs::GFXHUB_V12_0;
-        let eng = hub.eng_distance * INV_ENGINE;
-        slot.reg_write_reg_wait(
-            gc + hub.inv_eng0_req + eng,
-            gc + hub.inv_eng0_ack + eng,
-            crate::amdgpu_vmhub_regs::invalidate_req(0, 0),
-            1,
-        )?;
-        slot.fence_64(address, value)?;
+    if let Some(flush) = job.gart_flush {
+        gart_flush_words(&mut slot, gc, flush)?;
     }
     if job.flush {
         slot.push(&[
@@ -743,8 +753,13 @@ impl<I: Io> Engine<I> {
         })
     }
     /// Queue one kernel job (see `kernel_words`) like a client job.
-    fn submit_kernel(&mut self, ops: &[KernelOp]) -> Result<u32, Error> {
-        self.submit_slot(|fence, seq| kernel_words(ops, fence, seq))
+    fn submit_kernel(
+        &mut self,
+        ops: &[KernelOp],
+        gart_flush: Option<(u64, u64)>,
+    ) -> Result<u32, Error> {
+        let gc = (self.layout.gc / 4) as u32;
+        self.submit_slot(|fence, seq| kernel_words(ops, gc, gart_flush, fence, seq))
     }
     /// Write the slot `build` makes for the next sequence and its fence
     /// address into the ring, after both proofs, if the ring has room.
@@ -1041,8 +1056,12 @@ impl Sdma {
     /// Every address the ops name is VRAM (or translated memory) the caller
     /// owns and no one else uses until `completed_job` passes the returned
     /// sequence, and no one else writes this ring.
-    pub unsafe fn submit_kernel(&mut self, ops: &[KernelOp]) -> Result<u32, Error> {
-        self.engine.submit_kernel(ops)
+    pub unsafe fn submit_kernel(
+        &mut self,
+        ops: &[KernelOp],
+        gart_flush: Option<(u64, u64)>,
+    ) -> Result<u32, Error> {
+        self.engine.submit_kernel(ops, gart_flush)
     }
     /// The last client job sequence SDMA0 completed.
     /// Reset the hung ring (see `Engine::reset_ring`).

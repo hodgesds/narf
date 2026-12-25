@@ -257,7 +257,7 @@ fn gmc_navi22_preflight_refuses_active_hubs_bad_geometry_and_revocation() -> Tes
         ([0x800, 0xffff00], 12 << 30, 0x8_0000_4000),
         ([0x800, 0x100], 0, 0x8_0000_4000),
     ] {
-        if Geometry::new(fields, size, address).is_ok() {
+        if Geometry::new(fields, size, address, GART_SIZE).is_ok() {
             return TestResult::Fail("GMC bounds/overflow accepted");
         }
     }

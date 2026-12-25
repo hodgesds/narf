@@ -2228,6 +2228,7 @@ impl ColdBoot {
     pub(crate) unsafe fn submit_vram(
         &mut self,
         ops: &[crate::amdgpu_navi22_submit::KernelOp],
+        gart_flush: Option<(u64, u64)>,
     ) -> Result<u32, Error> {
         if !self.queues_verified() {
             return Err(Error::Busy);
@@ -2238,7 +2239,7 @@ impl ColdBoot {
             .as_mut()
             .ok_or(Error::Invalid)?
             .sdma
-            .submit_kernel(ops)
+            .submit_kernel(ops, gart_flush)
             .map_err(Error::Queues)
     }
     /// A VRAM heap for clients, as Navi48's `publish_client_vram`: all of

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Navi48 VMID0 bring-up for an owned VRAM-only test aperture.
+//! Navi48 VMID0 bring-up: the GART's address range and its table in VRAM, with
+//! the driver's two test pages in it (`amdgpu_gart` fills the rest).
 //! Linux gfxhub_v12_0.c / mmhub_v4_1_0.c / gmc_v12_0.c. No system-memory PTEs,
 //! host DMA, user VMIDs, fault IRQs, clock gating or implicit recovery.
 use crate::{
@@ -21,11 +22,13 @@ mod display;
 #[path = "amdgpu_gmc_navi48_handoff.rs"]
 mod handoff;
 pub(crate) use display::DisplayContext;
-// PT, default page, source page, destination page, then the empty root
-// directory every idle client context points at.
-const BYTES: u64 = 20480;
-const EMPTY_ROOT: u64 = 16384;
-const APERTURE_SIZE: u64 = 2 << 20; // 512 flat PTEs; only two are present
+/// `gmc_v12_0_mc_init`'s default (`amdgpu_gart_size == -1`).
+pub const GART_SIZE: u64 = 512 << 20;
+// Default page, the empty root directory every idle client context points at,
+// source page, destination page, then the GART's table.
+const EMPTY_ROOT: u64 = 4096;
+const TABLE: u64 = 16384;
+const FOUR_GB: u64 = 1 << 32;
 const LIMIT: u64 = 1 << 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +115,7 @@ impl Io for Mmio {
         unsafe { self.0.write32(address, value) };
     }
     fn memory(&mut self, map: MmioRegion, offset: u64, value: u32) {
-        // SAFETY: initialize bounds every write to its owned BYTES allocation,
+        // SAFETY: initialize bounds every write to its owned allocation,
         // before publication and inside live authority.
         unsafe { map.write32(offset, value) };
     }
@@ -152,7 +155,7 @@ struct Geometry {
     aperture: Aperture,
 }
 impl Geometry {
-    fn new(fields: [u32; 3], bytes: u64, allocation: u64) -> Result<Self, Error> {
+    fn new(fields: [u32; 3], bytes: u64, allocation: u64, gart: u64) -> Result<Self, Error> {
         if fields.contains(&u32::MAX) {
             return Err(Error::DeviceGone);
         }
@@ -160,14 +163,17 @@ impl Geometry {
         let end = top.checked_add(1 << 24).ok_or(Error::Invalid)?;
         if end.checked_sub(base) != Some(bytes)
             || allocation < base
-            || allocation.checked_add(BYTES).is_none_or(|v| v > end)
+            || allocation
+                .checked_add(TABLE + crate::amdgpu_gart::table_size(gart))
+                .is_none_or(|v| v > end)
             || allocation % 4096 != 0
         {
             return Err(Error::Invalid);
         }
-        let start =
-            end.checked_add(APERTURE_SIZE - 1).ok_or(Error::Invalid)? & !(APERTURE_SIZE - 1);
-        if start.checked_add(APERTURE_SIZE).is_none_or(|v| v > LIMIT)
+        // As `amdgpu_gmc_gart_location`, outside VRAM and 4 GiB aligned: the
+        // first such address past it.
+        let start = end.checked_add(FOUR_GB - 1).ok_or(Error::Invalid)? & !(FOUR_GB - 1);
+        if start.checked_add(gart).is_none_or(|v| v > LIMIT)
             || offset.checked_add(bytes).is_none_or(|v| v > LIMIT)
         {
             return Err(Error::Invalid);
@@ -178,7 +184,7 @@ impl Geometry {
             offset,
             aperture: Aperture {
                 start,
-                size: APERTURE_SIZE,
+                size: gart,
                 source: start,
                 destination: start + 4096,
             },
@@ -220,7 +226,7 @@ fn program<I: Io>(
     address: u64,
 ) -> Result<(), Error> {
     let write = |io: &mut I, reg, value| io.write(base + u64::from(reg) * 4, value);
-    pair(io, base, r.pt_base, g.physical(address) | 1); // valid VRAM PDE, byte address
+    pair(io, base, r.pt_base, g.physical(address + TABLE) | 1); // valid VRAM PDE, byte address
     pair(io, base, r.pt_start, g.aperture.start >> 12);
     pair(
         io,
@@ -233,7 +239,7 @@ fn program<I: Io>(
     write(io, r.agp_top, 0);
     write(io, r.sys_low, (g.fb >> 18) as u32);
     write(io, r.sys_high, ((g.end - 1) >> 18) as u32);
-    let scratch = g.physical(address + 4096);
+    let scratch = g.physical(address);
     write(io, r.sys_default_lo, (scratch >> 12) as u32);
     write(io, r.sys_default_hi, (scratch >> 44) as u32);
     write(io, r.fault_lo, (scratch >> 12) as u32);
@@ -268,6 +274,8 @@ struct Engine<I: Io> {
     layout: Layout,
     memory: Reservation,
     vram_size: u64,
+    /// `gmc.gart_size`.
+    gart_size: u64,
     state: State,
     aperture: Option<Aperture>,
     geometry: Option<Geometry>,
@@ -317,8 +325,8 @@ impl<I: Io> Engine<I> {
             let pte = g.physical(self.memory.address() + 8192) | 0x71; // V/R/W/X, NC
             let layout = self.layout;
             self.access(|io| {
-                io.memory(map, 0, pte as u32);
-                io.memory(map, 4, (pte >> 32) as u32);
+                io.memory(map, TABLE, pte as u32);
+                io.memory(map, TABLE + 4, (pte >> 32) as u32);
                 flush(io, layout.nbio)?;
                 io.write(layout.bases[0] + u64::from(GFX.inv_req) * 4, 0xf80001);
                 Ok(())
@@ -335,6 +343,7 @@ impl<I: Io> Engine<I> {
         let layout = self.layout;
         let address = self.memory.address();
         let size = self.vram_size;
+        let gart = self.gart_size;
         let geometry = self.access(|io| {
             if checked(io.read(layout.nbio + 0x12d * 4))? != 0x7f000 {
                 return Err(Error::Invalid);
@@ -347,6 +356,7 @@ impl<I: Io> Engine<I> {
                 ],
                 size,
                 address,
+                gart,
             )?;
             if u64::from(checked(io.read(layout.bases[1] + 0x4c7 * 4))? & 0xffffff) << 24
                 != g.offset
@@ -372,13 +382,14 @@ impl<I: Io> Engine<I> {
         })?;
         let map = self.memory.mapping();
         self.access(|io| {
-            for offset in (0..BYTES).step_by(4) {
+            for offset in (0..TABLE + crate::amdgpu_gart::table_size(gart)).step_by(4) {
                 io.memory(map, offset, 0);
             }
             for (index, offset) in [8192, 12288].into_iter().enumerate() {
                 let pte = geometry.physical(address + offset) | 0x61; // V/R/W, NC VRAM
-                io.memory(map, index as u64 * 8, pte as u32);
-                io.memory(map, index as u64 * 8 + 4, (pte >> 32) as u32);
+                let entry = TABLE + index as u64 * 8;
+                io.memory(map, entry, pte as u32);
+                io.memory(map, entry + 4, (pte >> 32) as u32);
             }
             flush(io, layout.nbio)?;
             Ok(())
@@ -578,13 +589,17 @@ impl Gmc {
                 crate::amdgpu_psp_ring::Error::DeviceGone => Error::DeviceGone,
                 _ => Error::Invalid,
             })?;
+        let gart_size = crate::amdgpu_gart::size(GART_SIZE);
         Ok(Self {
             engine: Engine {
                 io: Mmio(gpu.regs),
                 authority,
                 layout,
-                memory: pool.reserve(BYTES).map_err(|_| Error::Allocation)?,
+                memory: pool
+                    .reserve(TABLE + crate::amdgpu_gart::table_size(gart_size))
+                    .map_err(|_| Error::Allocation)?,
                 vram_size: gpu.vram.size,
+                gart_size,
                 state: State::Prepared,
                 aperture: None,
                 geometry: None,
@@ -639,14 +654,16 @@ impl Gmc {
             return None;
         }
         let first = 2;
-        // SAFETY: the table is the first page of the published backing, which
-        // stays until the queues are withdrawn (`amdgpu_gart::detach`). Only
-        // its first two entries are this owner's.
+        let aperture = self.aperture()?;
+        // SAFETY: the table is the end of the published backing, which stays
+        // until the queues are withdrawn (`amdgpu_gart::detach`).
+        // `initialize` zeroed it, and only its first two entries are this
+        // owner's.
         unsafe {
             crate::amdgpu_gart::Table::new(
                 self.engine.memory.mapping(),
-                first,
-                self.aperture()?.start + first * 4096,
+                TABLE / 8 + first..TABLE / 8 + aperture.size / 4096,
+                aperture.start + first * 4096,
                 crate::amdgpu_vm::PteFormat::Gfx12,
                 alloc::sync::Arc::new(self.hdp_flusher()),
             )

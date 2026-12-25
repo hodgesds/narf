@@ -465,6 +465,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     if let Some(seed) = boot.power_seed().await {
         crate::amdgpu_navi48_power::start(seed);
     }
+    attach_gart(boot);
     register_submitter(
         boot,
         [const { crate::amdgpu_ring_watch::RingWatch::new() }; RINGS],
@@ -487,12 +488,18 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     Ok(report)
 }
 
+/// Before any queue takes a job, the kernel's included.
+fn attach_gart(boot: &boot::ColdBoot) {
+    if let Some(card) = boot::ColdBoot::drm_card() {
+        crate::amdgpu_gart::attach(card, boot.gart_window());
+    }
+}
+
 fn register_submitter(
     boot: &boot::ColdBoot,
     watches: [crate::amdgpu_ring_watch::RingWatch; RINGS],
 ) {
     if let (Some(card), Some(fence)) = (boot::ColdBoot::drm_card(), boot.client_fence_reader()) {
-        crate::amdgpu_gart::attach(card, boot.gart_window());
         let submitter = Arc::new(Submitter {
             card,
             generation: *READ_GENERATION.lock(),
@@ -1357,6 +1364,7 @@ async unsafe fn restart(
     let done = core::array::from_fn(|i| watches[i].progress(0, 0));
     RECOVERIES.fetch_add(1, Ordering::AcqRel);
     boot.republish_client_vram();
+    attach_gart(boot);
     publish_clearer(boot);
     if let Some(card) = boot::ColdBoot::drm_card() {
         // Reset stopped every emitted job. The successor also remembers
@@ -2783,9 +2791,10 @@ fn publish_clearer(boot: &mut boot::ColdBoot) {
         });
         let clearer = VramClearer::new(progress);
         *CLEARER.lock() = Some(clearer.clone());
-        let mover = boot
-            .reserve_transfer_stage()
-            .ok()
+        let mover = boot::ColdBoot::drm_card()
+            .and_then(|card| {
+                crate::amdgpu_gart::Stage::new(card, || boot.reserve_transfer_stage().ok())
+            })
             .map(|stage| transfer::mover(clearer.clone(), stage));
         // GFX12 DCC buffers move through SDMA0 whether or not the card has
         // VRAM past the BAR (and while suspend withdraws the heap). Visible
@@ -3138,6 +3147,11 @@ impl VramClearer {
     /// or backing drop occurs while the IRQ-safe queue lock is held.
     fn retire_completed(&self, completed: u32) {
         let retired = self.0.state.lock().take_completed(completed);
+        if !retired.is_empty() {
+            if let Some(card) = boot::ColdBoot::drm_card() {
+                crate::amdgpu_gart::settle(card);
+            }
+        }
         drop(retired);
     }
     /// Under OWNER, before this generation ends: record the clears SDMA0
@@ -3231,6 +3245,7 @@ impl VramClearer {
                 }
                 _ => Ok(()),
             });
+            let flush = boot::ColdBoot::drm_card().and_then(crate::amdgpu_gart::kernel_flush);
             let result = match owner.as_mut() {
                 Some(_) if staged.is_err() => Err(crate::amdgpu_sdma_navi48::Error::Invalid),
                 // SAFETY: OWNER serializes SDMA0's ring; each range is a
@@ -3238,7 +3253,7 @@ impl VramClearer {
                 // before this job's fence (its KERNEL fence), or the
                 // transfer's private stage.
                 Some(boot) if (self.0.progress)().is_some() => unsafe {
-                    boot.submit_client_sdma_kernel(&ops)
+                    boot.submit_client_sdma_kernel(&ops, flush)
                 },
                 _ => Err(crate::amdgpu_sdma_navi48::Error::DeviceGone),
             };
