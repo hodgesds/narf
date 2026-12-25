@@ -140,6 +140,14 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.route_localnet`, seeding new devices.
     pub static ROUTE_LOCALNET_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.ipv4.conf.all.log_martians`: log packets with impossible
+    /// addresses. On for a device when this or its own value is
+    /// (`IN_DEV_ORCONF`). Linux default 0.
+    pub static LOG_MARTIANS_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.log_martians`, seeding new devices.
+    pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
     fn count_rp_filter_devices(g: &[DevConf]) {
         let n = g.iter().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
@@ -167,6 +175,7 @@ pub mod ipv4 {
         rp_filter: u32,
         accept_local: u32,
         route_localnet: u32,
+        log_martians: u32,
     }
 
     impl DevConf {
@@ -179,6 +188,7 @@ pub mod ipv4 {
                 rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
+                log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
             }
         }
     }
@@ -474,6 +484,32 @@ pub mod ipv4 {
         }
     }
 
+    /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
+    pub fn log_martians(iface: &str) -> bool {
+        LOG_MARTIANS_ALL.load(Ordering::Relaxed) != 0 || device_log_martians_value(iface) != 0
+    }
+
+    /// The raw per-interface `log_martians` value, as procfs prints it.
+    pub fn device_log_martians_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.iter().find(|d| d.name == iface) {
+            Some(d) => d.log_martians,
+            None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.log_martians`.
+    pub fn set_device_log_martians(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.iter_mut().find(|d| d.name == iface) {
+            Some(d) => d.log_martians = v,
+            None => g.push(DevConf {
+                log_martians: v,
+                ..DevConf::new(iface)
+            }),
+        }
+    }
+
     /// Drop an interface's settings when it goes away.
     pub fn forget_device_conf(iface: &str) {
         let mut g = DEV_CONF.lock();
@@ -515,6 +551,8 @@ pub mod ipv4 {
         ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         DEV_CONF.lock().clear();
         RP_FILTER_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);

@@ -1963,7 +1963,9 @@ for IPv4 a group, the limited broadcast, an address of the namespace's own
 (`fib_validate_source`, whatever `rp_filter` is; `conf/<dev>/accept_local`
 admits it) and 0.0.0.0, except to the limited broadcast, to 224.0.0.0/24 and
 for IGMP, and drop the destination 0.0.0.0 from any other source; for IPv6 a group, and a destination group of scope 0 or, away from
-`lo`, 1. Packet taps still see them.
+`lo`, 1. Packet taps still see them. IPv4 drops, `rp_filter`'s among them, are
+counted in `ip_local::MARTIAN_SOURCES` and `MARTIAN_DESTINATIONS` and, with
+`conf/<dev>/log_martians`, logged under `net_ratelimit`, except for groups.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
