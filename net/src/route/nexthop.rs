@@ -11,7 +11,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{key, Fib, FibAlias, Flow4, ROUTE_TABLE};
+use super::{
+    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE, TABLE_MAIN,
+};
 use crate::arp_cache;
 use crate::iface::NetIfaceSnapshot;
 use crate::ipv4::Ipv4Addr;
@@ -157,6 +159,35 @@ pub(crate) fn recheck_device(read: &NetIfaceSnapshot) {
         carrier_changed(dev.net_ns_id, &dev.name, now.1);
         noted = now;
     }
+}
+
+/// `fib_check_nh_v4_gw`: the route to `gateway` for a new route of `table` and
+/// `scope`: one to a destination on the link, or for a route to the link itself
+/// one to this host. The table is asked first, then the rules' tables.
+pub(crate) fn gateway_route(
+    net_ns_id: u64,
+    gateway: Ipv4Addr,
+    oif: Option<&str>,
+    table: u8,
+    scope: Scope,
+) -> Option<Route> {
+    let flow = Flow4 {
+        oif,
+        onlink: true,
+        any_carrier: true,
+        ..Flow4::to(net_ns_id, gateway)
+    };
+    let own = || {
+        let fib = ROUTE_TABLE.of(net_ns_id);
+        let fib = fib.lock();
+        let table = fib.table(table)?;
+        let (node, at) = table_lookup(table, &flow)?;
+        Some(table.items(node)[at].route.clone())
+    };
+    let found = if table == TABLE_MAIN { None } else { own() };
+    found
+        .or_else(|| lookup_raw(&flow).map(|alias| alias.route))
+        .filter(|route| scope == Scope::Universe || route.scope == Scope::Host)
 }
 
 /// `fib_select_default`: of the default routes as good as the one at

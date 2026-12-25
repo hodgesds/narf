@@ -1403,7 +1403,12 @@ an existing address is `EEXIST` under `NLM_F_EXCL` or without
 are one entry, whatever device they go out of (`fib_table_insert`): under
 `NLM_F_EXCL` another is `EEXIST`, `NLM_F_REPLACE` puts it in the place of the
 first, `NLM_F_APPEND` behind them, no flag before them, and the very same route
-twice is `EEXIST`. A new IPv4 route needs `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
+twice is `EEXIST`. The device of a new route has to be up (`ENETDOWN`) and its
+gateway on the link of that device by another route (`fib_check_nh`: `ENETUNREACH`,
+or `EHOSTUNREACH` for IPv6), but for a link-local one and with `RTNH_F_ONLINK`;
+a request without `RTA_OIF` is for the device that the gateway is reached through,
+or a delete for the first route that it names. A new IPv4 route needs
+`NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
 `NLM_F_EXCL` (`neigh_add`). Deleting a missing route returns `ESRCH`

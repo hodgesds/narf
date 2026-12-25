@@ -21,8 +21,8 @@
 //! - `net/ipv4/fib_trie.c` `fib_table_lookup()` — performs LPM over the
 //!   level-compressed trie. Here each node has two children.
 //! - `net/core/fib_rules.c` `fib_rules_lookup()` — the order of the tables.
-//! - `net/ipv4/fib_semantics.c` `fib_check_nh()` — validates nexthop
-//!   reachability; we do a lighter version (just prefix check).
+//! - `net/ipv4/fib_semantics.c` `fib_check_nh()` — whether the next hop of a
+//!   route that a request adds can be reached (`netlink_route::next_hop`).
 //! - `net/ipv4/route.c` `ip_route_output_key_hash_rcu()` (around line 2780)
 //!   calls `inet_select_addr` for source selection — our `src_for` mirrors
 //!   that sequence.
@@ -58,8 +58,8 @@ use crate::prefix_trie::{At, PrefixTrie};
 mod nexthop;
 
 pub(crate) use nexthop::{
-    address_added, carrier_changed, device_down, gateway_changed, gateways_forgotten,
-    recheck_device,
+    address_added, carrier_changed, device_down, gateway_changed, gateway_route,
+    gateways_forgotten, recheck_device,
 };
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -145,6 +145,8 @@ pub struct FibAlias {
     /// The gateway does not answer (NUD_FAILED). Kept for a default route that
     /// is not the only one.
     pub(crate) silent: bool,
+    /// RTNH_F_ONLINK: the gateway was not looked for among the routes.
+    pub(crate) onlink: bool,
     /// `fa_default`: which of the default routes was taken last.
     pub(crate) default_at: i32,
 }
@@ -156,6 +158,7 @@ impl From<Route> for FibAlias {
             tos: 0,
             linkdown: false,
             silent: false,
+            onlink: false,
             default_at: -1,
         }
     }
@@ -171,7 +174,8 @@ impl FibAlias {
     /// `fib_find_info`: whether both lead to the same place in the same way.
     fn same_info(&self, other: &Self) -> bool {
         let (a, b) = (&self.route, &other.route);
-        a.gateway == b.gateway
+        self.onlink == other.onlink
+            && a.gateway == b.gateway
             && a.iface == b.iface
             && a.src_hint == b.src_hint
             && a.metric == b.metric
@@ -195,7 +199,7 @@ impl FibAlias {
     /// What `fib_table_lookup` asks of a route of the longest prefix.
     fn serves(&self, flow: &Flow4<'_>) -> bool {
         self.serves_tos(flow.tos)
-            && !self.unusable()
+            && (flow.any_carrier || !self.unusable())
             && (!flow.onlink || self.route.scope >= Scope::Link)
             && flow.oif.is_none_or(|name| self.route.iface == name)
     }
@@ -217,6 +221,8 @@ pub(crate) struct Flow4<'a> {
     /// `flowi4_scope` is RT_SCOPE_LINK (SO_DONTROUTE): only a route to a
     /// destination on the link will do.
     pub(crate) onlink: bool,
+    /// Whether carrier does not count (`FIB_LOOKUP_IGNORE_LINKSTATE`).
+    pub(crate) any_carrier: bool,
     /// A packet that is forwarded: `ip_mkroute_input` takes the first default
     /// route whatever its gateway does.
     pub(crate) input: bool,
@@ -232,6 +238,7 @@ impl Flow4<'_> {
             mark: 0,
             tos: 0,
             onlink: false,
+            any_carrier: false,
             input: false,
         }
     }
@@ -486,6 +493,22 @@ pub fn route_delete_matching_in(
         table.remove(node, at);
     }
     found.is_some()
+}
+
+/// The device of the route that [`route_delete_matching_in`] would remove.
+pub(crate) fn device_of_in(
+    net_ns_id: u64,
+    dst: Ipv4Net,
+    table: u8,
+    m: RouteMatch<'_>,
+) -> Option<String> {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let fib = fib.lock();
+    let table = fib.table(table)?;
+    let node = table.find(key(dst.addr), dst.prefix_len)?;
+    let mut held = table.items(node).iter();
+    let found = held.find(|a| a.route.dst == dst && m.matches(a))?;
+    Some(found.route.iface.clone())
 }
 
 /// Snapshot of all routes (cheapest debug / test tool).

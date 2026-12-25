@@ -196,6 +196,8 @@ fn smoke_rtnl_delroute_scope_nowhere_matches() -> TestResult {
     let Some((admin, ifindex)) = rtnl_admin("errno-rt5", 6) else {
         return TestResult::Fail("test interface has no rtnetlink ifindex");
     };
+    // `fib_check_nh`: only a device that is up gets a route.
+    crate::iface::set_link_state("errno-rt5", true);
     let mut body = rtmsg(AF_INET, 24, Some(&[203, 0, 113, 0]), ifindex);
     body[6] = 255;
     let create = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
@@ -284,6 +286,8 @@ fn smoke_rtnl_newroute_create_flag_per_family() -> TestResult {
     let Some((admin, ifindex)) = rtnl_admin("errno-rt3", 4) else {
         return TestResult::Fail("test interface has no rtnetlink ifindex");
     };
+    // `fib_check_nh`: only a device that is up gets a route.
+    crate::iface::set_link_state("errno-rt3", true);
     let v4 = nlmsg(
         RTM_NEWROUTE,
         NLM_F_REQUEST | NLM_F_ACK,

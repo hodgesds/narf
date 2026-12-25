@@ -52,7 +52,8 @@ use crate::prefix_trie::{At, PrefixTrie};
 mod change;
 
 pub(crate) use change::{
-    delete_in, insert_in, list_groups_in, own_prefix_route_in, Flow6, RouteKey,
+    delete_in, device_of_in, gateway_device_in, insert_in, list_groups_in, own_prefix_route_in,
+    Flow6, RouteKey,
 };
 
 /// Next-hop classification.

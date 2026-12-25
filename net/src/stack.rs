@@ -168,6 +168,8 @@ pub struct AdminIpv4Route {
     pub protocol: u8,
     /// `rtm_tos`: the type of service the route is for, 0 for any.
     pub tos: u8,
+    /// RTNH_F_ONLINK: the gateway is on the link whatever the routes say.
+    pub onlink: bool,
 }
 
 /// The attributes an RTM_DELROUTE names an IPv4 route of an interface by
@@ -183,6 +185,29 @@ pub struct AdminIpv4RouteKey {
     pub protocol: u8,
     pub scope: Option<u8>,
     pub preferred_src: Option<[u8; 4]>,
+}
+
+impl AdminIpv4RouteKey {
+    pub(crate) fn prefix(&self) -> crate::route::Ipv4Net {
+        crate::route::Ipv4Net {
+            addr: crate::ipv4::Ipv4Addr(self.dst),
+            prefix_len: self.prefix_len,
+        }
+    }
+
+    /// What it asks of the routes to [`Self::prefix`] out of `iface`, or of any
+    /// device.
+    pub(crate) fn of_device<'a>(&self, iface: Option<&'a str>) -> crate::route::RouteMatch<'a> {
+        crate::route::RouteMatch {
+            iface,
+            metric: self.metric,
+            gateway: self.gateway.map(crate::ipv4::Ipv4Addr),
+            protocol: self.protocol,
+            tos: self.tos,
+            scope: self.scope,
+            preferred_src: self.preferred_src.map(crate::ipv4::Ipv4Addr),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -458,6 +483,7 @@ impl AdminHandle {
             tos: route.tos,
             // `fib_check_nh`.
             linkdown: iface.no_carrier(),
+            onlink: route.onlink,
             ..new.into()
         };
         crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)?;
@@ -475,20 +501,9 @@ impl AdminHandle {
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         Ok(crate::route::route_delete_matching_in(
             iface.net_ns_id,
-            crate::route::Ipv4Net {
-                addr: crate::ipv4::Ipv4Addr(key.dst),
-                prefix_len: key.prefix_len,
-            },
+            key.prefix(),
             key.table,
-            crate::route::RouteMatch {
-                iface: Some(&self.iface_name),
-                metric: key.metric,
-                gateway: key.gateway.map(crate::ipv4::Ipv4Addr),
-                protocol: key.protocol,
-                tos: key.tos,
-                scope: key.scope,
-                preferred_src: key.preferred_src.map(crate::ipv4::Ipv4Addr),
-            },
+            key.of_device(Some(&self.iface_name)),
         ))
     }
 
@@ -547,7 +562,7 @@ impl AdminHandle {
         let which = crate::ipv6::route::RouteKey {
             prefix: key.dst,
             prefix_len: key.prefix_len,
-            iface: &self.iface_name,
+            iface: Some(&self.iface_name),
             gateway: key.gateway,
             metric: key.metric,
             protocol: key.protocol,

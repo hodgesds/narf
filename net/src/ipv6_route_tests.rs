@@ -261,7 +261,7 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
         let mut which = RouteKey {
             prefix: first.prefix,
             prefix_len: 32,
-            iface: DEVS[0],
+            iface: Some(DEVS[0]),
             gateway: first.gateway,
             metric: 0,
             protocol: 0,
@@ -273,7 +273,7 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
         if delete_in(NS, &which, true) {
             return Err("a delete took a route out of another device");
         }
-        which.iface = DEVS[1];
+        which.iface = Some(DEVS[1]);
         if !delete_in(NS, &which, true) || list_all_in(NS).iter().any(|r| r.iface != "fib6m4") {
             return Err("a delete left a sibling, or took an advertised route");
         }

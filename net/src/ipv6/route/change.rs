@@ -10,10 +10,12 @@
 //! advertisement gave, are siblings (`rt6_qualify_for_ecmp`): each packet takes
 //! one of them by a hash of its flow, and rtnetlink shows them as one route.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use narf_lib::errno::{EEXIST, ENOENT, EPERM};
+use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
@@ -24,12 +26,25 @@ use crate::prefix_trie::At;
 pub(crate) struct RouteKey<'a> {
     pub(crate) prefix: [u8; 16],
     pub(crate) prefix_len: u8,
-    pub(crate) iface: &'a str,
+    /// `None` is any.
+    pub(crate) iface: Option<&'a str>,
     pub(crate) gateway: Option<[u8; 16]>,
     /// 0 is any.
     pub(crate) metric: u32,
     /// 0 (RTPROT_UNSPEC) is any.
     pub(crate) protocol: u8,
+}
+
+impl RouteKey<'_> {
+    /// The place of the first route of `held` that this names.
+    fn first(&self, held: &[NamespacedRoute]) -> Option<usize> {
+        held.iter().map(|r| &r.route).position(|r| {
+            self.iface.is_none_or(|iface| r.iface == iface)
+                && self.gateway.is_none_or(|gw| r.gateway == Some(gw))
+                && (self.metric == 0 || r.metric == self.metric)
+                && (self.protocol == 0 || r.protocol == self.protocol)
+        })
+    }
 }
 
 impl NamespacedRoute {
@@ -131,25 +146,52 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
         return false;
     };
     let held = g.items(node);
-    let first = held.iter().position(|r| {
-        r.route.iface == which.iface
-            && which.gateway.is_none_or(|gw| r.route.gateway == Some(gw))
-            && (which.metric == 0 || r.route.metric == which.metric)
-            && (which.protocol == 0 || r.route.protocol == which.protocol)
-    });
-    let Some(first) = first else {
+    let Some(first) = which.first(held) else {
         return false;
     };
     let siblings = which.gateway.is_none() && held[first].shares();
     let equals = of_metric(held, held[first].route.metric);
     g.retain_at(node, |i, r| {
         let sibling = siblings && equals.contains(&i) && r.shares();
-        let goes = i == first || (sibling && (any_iface || r.route.iface == which.iface));
+        let goes =
+            i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
     drop(g);
     forget_orphaned_redirects();
     true
+}
+
+/// The device of the first route that `which` names.
+pub(crate) fn device_of_in(net_ns_id: u64, which: &RouteKey<'_>) -> Option<String> {
+    let routes = ROUTES.of(net_ns_id);
+    let g = routes.lock();
+    let held = g.items(g.find(key(&which.prefix), which.prefix_len)?);
+    Some(held[which.first(held)?].route.iface.clone())
+}
+
+/// `ip6_route_check_nh`: the device of the route to `gateway`, out of `oif` if
+/// that is given; `None` when there is none, or it leads through a gateway too.
+pub(crate) fn gateway_device_in(
+    net_ns_id: u64,
+    gateway: &[u8; 16],
+    oif: Option<&str>,
+) -> Option<String> {
+    let now = monotonic_ns();
+    let routes = ROUTES.of(net_ns_id);
+    let g = routes.lock();
+    let mut up = g.longest(key(gateway));
+    while let Some(node) = up {
+        let found = g.items(node).iter().map(|r| &r.route).find(|r| {
+            (r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
+                && oif.is_none_or(|oif| r.iface == oif)
+        });
+        if let Some(r) = found {
+            return r.gateway.is_none().then(|| r.iface.clone());
+        }
+        up = g.shorter(node);
+    }
+    None
 }
 
 /// The kernel's own route to the prefix of an address: the address is valid

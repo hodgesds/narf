@@ -764,6 +764,7 @@ fn ipv6_ra_and_requested_routes_keep_protocol_metric_and_pref() -> narf_kernel_t
     body.extend_from_slice(&0u32.to_ne_bytes());
     push_rtattr(&mut body, RTA_DST, &prefix);
     push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
+    crate::iface::set_link_state(name, true);
     let request = frame_message(
         RTM_NEWROUTE,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
@@ -1422,6 +1423,7 @@ fn delegated_admin_can_add_and_delete_ipv4_route() -> narf_kernel_test::TestResu
 
     let name = "rtnl-route-admin0";
     crate::iface::register(name, [0x02, 0, 0, 0, 2, 1], discard);
+    crate::iface::set_link_state(name, true);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
     let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
@@ -1645,6 +1647,7 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     narf_kernel_test::kt_assert_eq!(addr_events.len(), 1);
     narf_kernel_test::kt_assert_eq!(addr_events[0].0, 1u32 << (9 - 1));
 
+    crate::iface::set_link_state(name, true);
     let route_request = |kind| {
         let mut body = vec![
             AF_INET6,
@@ -2517,6 +2520,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
         crate::create_network_namespace(NET);
         let before = host();
         let oif = make()?.to_ne_bytes();
+        crate::iface::set_link_state(DEV, true);
         let route = |family: u8, len: u8, dst: &[u8]| {
             let mut body = vec![
                 family,
@@ -2650,6 +2654,7 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
         };
         (ops.newlink)(&req, None).map_err(|_| "dummy newlink")?;
         let oif = crate::iface::ifindex_of(DEV).ok_or("no dummy")?;
+        crate::iface::set_link_state(DEV, true);
         let mut body = vec![AF_INET, 24, 0, 0, 0, 4, 253, 1, 0, 0, 0, 0];
         push_rtattr(&mut body, RTA_DST, &[192, 0, 2, 0]);
         push_rtattr(&mut body, RTA_OIF, &oif.to_ne_bytes());
@@ -2667,6 +2672,145 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
     }
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", rule_and_table_requests_do_as_in_linux);
+
+/// `fib_check_nh`, `fib6_nh_init`: the gateway of a new route has to be on the
+/// link of a device that is up, which is the route's device when the request
+/// names none. A delete that names no device takes the first route it fits.
+fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
+    const NET: u64 = 0x6e73_6e68;
+    const DEV: &str = "nsnh0";
+    const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    const ONLINK: u32 = 4;
+    const ENETDOWN: i32 = 100;
+    const EHOSTUNREACH: i32 = 113;
+    const NEAR: [u8; 4] = [192, 0, 2, 9];
+    const FAR: [u8; 4] = [198, 51, 100, 1];
+    let v6 = |net: u8, host: u8| {
+        let mut a = [0u8; 16];
+        a[..6].copy_from_slice(&[0x20, 1, 0xd, 0xb8, 0, net]);
+        a[15] = host;
+        a
+    };
+    let mut router = [0u8; 16];
+    router[0] = 0xfe;
+    router[1] = 0x80;
+    router[15] = 9;
+    // A route to 10.0.0.0/8 or 2001:db8:9::/48.
+    let body = |family: u8, flags: u32, gateway: Option<&[u8]>, oif: Option<u32>| {
+        let (len, dst) = match family {
+            AF_INET => (8, vec![10, 0, 0, 0]),
+            _ => (48, v6(9, 0).to_vec()),
+        };
+        let mut body = vec![family, len, 0, 0, crate::route::TABLE_MAIN, 4, 0, 1];
+        body.extend_from_slice(&flags.to_ne_bytes());
+        push_rtattr(&mut body, RTA_DST, &dst);
+        if let Some(gateway) = gateway {
+            push_rtattr(&mut body, RTA_GATEWAY, gateway);
+        }
+        if let Some(oif) = oif {
+            push_rtattr(&mut body, RTA_OIF, &oif.to_ne_bytes());
+        }
+        body
+    };
+    let add = |body: &[u8]| request_in(NET, RTM_NEWROUTE, CREATE, body);
+    let del = |body: &[u8]| request_in(NET, RTM_DELROUTE, 0, body);
+    let held = || {
+        let v4 = crate::route::route_list_in(NET);
+        let v4 = v4.iter().filter(|r| r.dst.prefix_len == 8);
+        let v6 = crate::ipv6::route::list_all_in(NET);
+        let v6 = v6.iter().filter(|r| r.prefix_len == 48);
+        (
+            v4.map(|r| r.iface == DEV).collect::<Vec<bool>>(),
+            v6.map(|r| r.iface == DEV).collect::<Vec<bool>>(),
+        )
+    };
+    let result = (|| {
+        crate::create_network_namespace(NET);
+        let ops = link_ops::rtnl_link_ops_get("dummy").ok_or("dummy kind")?;
+        let req = link_ops::LinkReq {
+            ifname: Some(DEV),
+            net_ns_id: NET,
+            ..link_ops::LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map_err(|_| "dummy newlink")?;
+        let oif = crate::iface::ifindex_of(DEV);
+        let down = [
+            add(&body(AF_INET, 0, None, oif)),
+            add(&body(AF_INET, ONLINK, Some(&FAR), oif)),
+            add(&body(AF_INET6, 0, None, oif)),
+        ];
+        if down != [-ENETDOWN; 3] {
+            return Err("a route out of a device that is down was added");
+        }
+        crate::iface::set_link_state(DEV, true);
+        crate::iface::add_addr(DEV, [192, 0, 2, 1], 24);
+        crate::ipv6::route::add_in(
+            NET,
+            crate::ipv6::route::Route {
+                prefix: v6(1, 0),
+                prefix_len: 64,
+                gateway: None,
+                iface: alloc::string::String::from(DEV),
+                metric: 256,
+                valid_deadline_ns: 0,
+                protocol: crate::ipv6::route::RTPROT_KERNEL,
+                pref: crate::ipv6::route::PREF_MEDIUM,
+            },
+        );
+        let refused = [
+            add(&body(AF_INET, 0, None, None)),
+            add(&body(AF_INET, 0, Some(&FAR), None)),
+            add(&body(AF_INET, 0, Some(&FAR), oif)),
+            add(&body(AF_INET, ONLINK, Some(&FAR), None)),
+            add(&body(AF_INET6, 0, None, None)),
+            add(&body(AF_INET6, 0, Some(&v6(2, 9)), oif)),
+            add(&body(AF_INET6, 0, Some(&router), None)),
+        ];
+        let errnos = [
+            -ENODEV,
+            -ENETUNREACH,
+            -ENETUNREACH,
+            -ENODEV,
+            -ENODEV,
+            -EHOSTUNREACH,
+            -EINVAL,
+        ];
+        if refused != errnos || held() != (vec![], vec![]) {
+            return Err("a next hop that cannot be reached is not refused as in Linux");
+        }
+        for (family, near) in [(AF_INET, &NEAR[..]), (AF_INET6, &v6(1, 9)[..])] {
+            if add(&body(family, 0, Some(near), None)) != 0 {
+                return Err("a gateway on the link does not give the device");
+            }
+        }
+        if held() != (vec![true], vec![true]) {
+            return Err("the routes are not out of the gateway's device");
+        }
+        let gone = [
+            del(&body(AF_INET, 0, None, None)),
+            del(&body(AF_INET6, 0, None, None)),
+            del(&body(AF_INET, 0, None, None)),
+            del(&body(AF_INET6, 0, None, None)),
+        ];
+        if gone != [0, 0, -ESRCH, -ESRCH] || held() != (vec![], vec![]) {
+            return Err("a delete without a device does not take the route it fits");
+        }
+        let given = [
+            add(&body(AF_INET, ONLINK, Some(&FAR), oif)),
+            add(&body(AF_INET6, 0, Some(&router), oif)),
+        ];
+        if given != [0, 0] {
+            return Err("onlink, or a link-local router with its device, was refused");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NET);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", the_gateway_of_a_new_route_is_looked_up);
 
 /// The initial namespace's devices come first in the registry, whatever order
 /// they and those of another namespace were made in.

@@ -662,6 +662,7 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     }); // rtm_type
         // `fib_nexthop_info`: rtm_flags.
     const RTNH_F_DEAD: u32 = 1;
+    const RTNH_F_ONLINK: u32 = 4;
     const RTNH_F_LINKDOWN: u32 = 16;
     let mut rtm_flags = 0;
     if alias.unusable() {
@@ -669,6 +670,9 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     }
     if alias.linkdown {
         rtm_flags |= RTNH_F_LINKDOWN;
+    }
+    if alias.onlink {
+        rtm_flags |= RTNH_F_ONLINK;
     }
     body.extend_from_slice(&rtm_flags.to_ne_bytes());
 
@@ -3290,13 +3294,24 @@ fn apply_mutation(
             } else {
                 table
             };
-            let oif = find_attr(request, 12, RTA_OIF).ok_or(EINVAL)?;
-            if oif.len() != 4 {
-                return Err(EINVAL);
-            }
-            let ifindex = u32::from_ne_bytes(oif.try_into().map_err(|_| EINVAL)?);
-            let iface_name = iface_name_for_index_in(authority.net_ns_id, ifindex).ok_or(ENODEV)?;
-            let admin = authority.for_iface(&iface_name)?;
+            // A request that names no device is for the one the gateway is
+            // reached through, or a delete for that of the first route it names.
+            let oif = match find_attr(request, 12, RTA_OIF) {
+                Some(raw) if raw.len() == 4 => {
+                    u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?)
+                }
+                Some(_) => return Err(EINVAL),
+                None => 0,
+            };
+            let named = match oif {
+                0 => None,
+                oif => {
+                    let name = iface_name_for_index_in(authority.net_ns_id, oif).ok_or(ENODEV)?;
+                    Some(authority.for_iface(&name)?)
+                }
+            };
+            let oif = named.as_ref().map(|admin| admin.iface_name());
+            let onlink = next_hop::wants_onlink(request);
             if family == AF_INET6 {
                 if table != crate::route::TABLE_MAIN {
                     return Err(EOPNOTSUPP);
@@ -3333,6 +3348,21 @@ fn apply_mutation(
                         metric,
                         protocol,
                     };
+                    let admin = match &named {
+                        Some(admin) => admin.clone(),
+                        None => {
+                            let which = crate::ipv6::route::RouteKey {
+                                prefix: dst,
+                                prefix_len,
+                                iface: None,
+                                gateway,
+                                metric,
+                                protocol,
+                            };
+                            let dev = crate::ipv6::route::device_of_in(authority.net_ns_id, &which);
+                            authority.for_iface(&dev.ok_or(ESRCH)?)?
+                        }
+                    };
                     return match admin.del_ipv6_route(key, authority.net_admin) {
                         Ok(true) => Ok(()),
                         // `ip6_route_del`: `int err = -ESRCH;`.
@@ -3346,7 +3376,9 @@ fn apply_mutation(
                     Some(p @ (crate::ipv6::route::PREF_LOW | crate::ipv6::route::PREF_HIGH)) => p,
                     _ => crate::ipv6::route::PREF_MEDIUM,
                 };
-                return admin
+                let dev = next_hop::check6(authority.net_ns_id, gateway, oif, onlink, msg)?;
+                return authority
+                    .for_iface(&dev)?
                     .add_ipv6_route(
                         crate::AdminIpv6Route {
                             dst,
@@ -3411,7 +3443,7 @@ fn apply_mutation(
                 if rt_type != 0 && rt_type != held_type {
                     return Err(ESRCH);
                 }
-                return match admin.del_ipv4_route(crate::AdminIpv4RouteKey {
+                let key = crate::AdminIpv4RouteKey {
                     dst,
                     prefix_len,
                     table,
@@ -3421,7 +3453,20 @@ fn apply_mutation(
                     protocol,
                     scope: (scope != 255).then_some(scope),
                     preferred_src,
-                }) {
+                };
+                let admin = match &named {
+                    Some(admin) => admin.clone(),
+                    None => {
+                        let dev = crate::route::device_of_in(
+                            authority.net_ns_id,
+                            key.prefix(),
+                            table,
+                            key.of_device(None),
+                        );
+                        authority.for_iface(&dev.ok_or(ESRCH)?)?
+                    }
+                };
+                return match admin.del_ipv4_route(key) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(ESRCH),
                     Err(error) => Err(admin_errno(error)),
@@ -3437,7 +3482,10 @@ fn apply_mutation(
                 254 => crate::route::Scope::Host,
                 _ => return Err(EINVAL),
             };
-            admin
+            let dev =
+                next_hop::check4(authority.net_ns_id, table, scope, gateway, oif, onlink, msg)?;
+            authority
+                .for_iface(&dev)?
                 .add_ipv4_route(
                     crate::AdminIpv4Route {
                         dst,
@@ -3449,6 +3497,7 @@ fn apply_mutation(
                         table,
                         protocol,
                         tos,
+                        onlink,
                     },
                     hdr.flags,
                     authority.net_admin,
@@ -4092,6 +4141,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+mod next_hop;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 
