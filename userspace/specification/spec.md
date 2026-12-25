@@ -1433,6 +1433,10 @@ watches (`EINVAL`, Linux `reverse_path_check`); any number may watch a file
 directly. The check and the registration are one step under one lock, whichever
 descriptor tables the epolls come from, so a wakeup always ends and visits a
 bounded number of nested epolls. An event wakes the epolls above once.
+The epolls of one user watch at most `fs.epoll.max_user_watches` files in all
+(`ENOSPC`, after `EEXIST` and before the number of chains), by default as many as
+take 4% of the memory at Linux's `EP_ITEM_COST`. They count for the real uid that
+made the epoll, whatever its user namespace.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
