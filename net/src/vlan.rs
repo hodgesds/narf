@@ -410,17 +410,6 @@ fn vlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
     Ok(())
 }
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// `vlan_dev_set_ingress_priority`.
 fn set_ingress_priority(v: &mut Vlan, skb_prio: u32, vlan_prio: u32) {
     v.ingress_priority_map[(vlan_prio & 0x7) as usize] = skb_prio;
@@ -612,22 +601,14 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         Some(mtu) if mtu > max_mtu => return Err(EINVAL),
         Some(mtu) => mtu,
     };
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        // `snprintf(ifname, IFNAMSIZ, "%s%%d", ops->kind)`.
-        None => String::from("vlan%d"),
-    };
+    // `snprintf(ifname, IFNAMSIZ, "%s%%d", ops->kind)`.
+    let pattern = req.ifname.unwrap_or("vlan%d");
     let name_user = req.ifname.is_some();
     register_vlan_device_common(
         &real,
         proto,
         vid,
-        &pattern,
+        pattern,
         req.address,
         mtu,
         name_user,
@@ -652,11 +633,6 @@ fn register_vlan_device_common(
     data: &VlanData,
     ifindex: u32,
 ) -> Result<String, i32> {
-    // `register_netdevice` → `dev_get_valid_name`: a name with no `%` that
-    // exists is -EEXIST.
-    if !pattern.contains('%') && iface::lookup(pattern).is_some() {
-        return Err(EEXIST);
-    }
     // NETDEV_REGISTER → `vlan_proc_add_dev` refuses the name "config".
     if pattern == "config" {
         return Err(EINVAL);

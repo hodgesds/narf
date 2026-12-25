@@ -55,7 +55,6 @@ pub use sysfs::{
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EEXIST: i32 = 17;
 const EBUSY: i32 = 16;
 const ELOOP: i32 = 40;
 const EOPNOTSUPP: i32 = 95;
@@ -381,16 +380,6 @@ fn valid_ether_addr(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
 }
 
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 fn random_mac(id: u64) -> [u8; 6] {
     let mut mac = [0u8; 6];
     if narf_crypto::try_fill_random_bytes(&mut mac).is_err() {
@@ -534,21 +523,10 @@ fn bridge_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
 fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     port::ensure_notifier();
     let parsed = data.map(parse_data).transpose()?.is_some();
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        None => String::from("br%d"),
-    };
-    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = req.ifname.unwrap_or("bridge%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
-    let name = iface::try_register_with_context(&pattern, mac, id, bridge_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(pattern, mac, id, bridge_xmit_ctx, req.ifindex)?;
     iface::set_send_info(&name, id, bridge_hard_start_xmit);
     if req.net_ns_id != 0 {
         if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {

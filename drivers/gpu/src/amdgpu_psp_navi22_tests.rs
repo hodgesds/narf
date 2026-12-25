@@ -29,6 +29,7 @@ fn session_with_pool(mapping: narf_bus::MmioRegion, address: u64) -> (Pool, Sess
             pool,
             payload: None,
             tmr: None,
+            kept_tmr: None,
             tmr_ready: false,
             smc_state: SmcState::Absent,
             smc_resident: false,

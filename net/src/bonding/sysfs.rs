@@ -15,10 +15,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::options::{bond_opt_set, opt_by_name, opt_val_name, Input, Opt};
 use super::proc::link_status;
 use super::{
-    ad, bond_by_name, bond_destroy, bond_newlink, bond_of_ifindex, bonds_in, dev_valid_name,
-    netdev_event, BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
+    ad, bond_by_name, bond_destroy, bond_newlink, bond_of_ifindex, bonds_in, netdev_event,
+    BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
 };
-use crate::iface;
+use crate::iface::{self, dev_valid_name};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::LinkReq;
 use crate::rtnl::rtnl_lock;

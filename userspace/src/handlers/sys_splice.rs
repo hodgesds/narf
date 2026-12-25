@@ -268,6 +268,10 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             }
             ctx.set_return(errno_ret(EPIPE));
         }
+        // Nothing was moved.
+        Err(CopyFdError::Fs(narf_filesystem::FsError::Restart)) => {
+            handler_sys_read::restart_read(ctx);
+        }
         Err(CopyFdError::Fs(error)) => {
             ctx.set_return(errno_ret(copy_fs_errno(error)));
         }
