@@ -387,6 +387,7 @@ pub fn client_added(client: &Arc<I2cClient>) {
         .unwrap_or_else(|| format!("i2c:{kind}"));
     let shown = format!("{modalias}\n");
     kobject_add_attr(&dir, "modalias", move || shown.clone());
+    let modalias = narf_filesystem::uevent::uevent_value(&modalias);
     kobject_add_uevent_attr(&dir, format!("MODALIAS={modalias}\n"));
     dir.add_symlink("subsystem", rel_link(&path, "/sys/bus/i2c"));
     bus_devices().add_symlink(name, rel_link("/sys/bus/i2c/devices", &path));

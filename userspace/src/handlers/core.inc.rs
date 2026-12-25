@@ -3149,7 +3149,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::BadChecksum => 74, // EBADMSG
                         narf_filesystem::FsError::NameTooLong => 36, // ENAMETOOLONG
                         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-                        narf_filesystem::FsError::Interrupted => 4, // EINTR
+                        narf_filesystem::FsError::Interrupted
+                        | narf_filesystem::FsError::Restart => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::NoSpace => 28,
@@ -3400,7 +3401,9 @@ fn open_impl_reserved(
         }
     }
 
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+    // `do_open` asks for nothing of a file that this open has made, so one that
+    // starts out immutable (`efivarfs`) can be filled.
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3627,11 +3630,20 @@ pub(crate) fn may_open_inode(
         return Err(EACCES);
     }
     match served_dir(ops) {
-        Some(dir) => dir_inode_permission(&*dir, || {
+        Some(dir) => dir_inode_permission(&*dir, may_write, || {
             mode_permits_open(task, ops, want_r, may_write).is_ok()
         })
         .map_err(copy_fs_errno),
-        None => mode_permits_open(task, ops, want_r, may_write),
+        // `inode_permission`: "Nobody gets write access to an immutable file",
+        // before its mode. What the mode allows is refused later
+        // ([`inode_flags_refuse_open`]).
+        None => mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
+            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                EPERM
+            } else {
+                errno
+            }
+        }),
     }
 }
 
@@ -3755,6 +3767,8 @@ fn truncate_on_open(
     match outcome.ok_or(EINTR)? {
         Some(Ok(())) => {
             file_remove_privs(ops.as_ref(), task);
+            let sb_flags = active.as_ref().map_or(0, |sb| sb.sb_flags());
+            XattrTarget::File(ops.clone()).sync_if_asked(sb_flags)?;
             Ok(true)
         }
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
@@ -4692,23 +4706,19 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
     }
 }
 
-/// The node that a filesystem made, `None` for one that could not, or the
-/// errno where it says that the caller may not or that the name was taken
-/// since it was looked up.
+/// The node that a filesystem made, `None` for one that has no such nodes, or
+/// the errno it refuses with: EEXIST for a name that was taken since it was
+/// looked up.
 fn made_or_refused(
     made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
 ) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
     match made {
         Some(Ok(node)) => Ok(Some(node)),
-        Some(Err(
-            error @ (narf_filesystem::FsError::PermissionDenied
-            | narf_filesystem::FsError::OperationNotPermitted
-            | narf_filesystem::FsError::Overflow),
-        )) => Err(copy_fs_errno(error)),
         Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
             Err(EEXIST)
         }
-        _ => Ok(None),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(None),
+        Some(Err(error)) => Err(copy_fs_errno(error)),
     }
 }
 
@@ -4732,6 +4742,15 @@ fn mknod_create(
     }
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
+    // `inode_init_owner` and `posix_acl_create`, for every type: a setgid
+    // parent hands down its group.
+    let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
+    // `vfs_mknod` makes a regular file through `->create`, as open(2) does.
+    let create = || {
+        let (perms, uid, gid) = (inherited.mode, inherited.uid, inherited.gid);
+        made_or_refused(poll_blocking(parent.create_with_attrs(&leaf, perms, uid, gid)))
+    };
+    let is_device_or_fifo = fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO;
     // The created node handle, so the requested mode can be persisted below.
     let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if fmt == S_IFCHR
         || fmt == S_IFBLK
@@ -4748,7 +4767,7 @@ fn mknod_create(
             narf_filesystem::FileType::Special
         };
         match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
-            Ok(None) => made_or_refused(poll_blocking(parent.create(&leaf))),
+            Ok(None) => create(),
             made => made,
         }
     } else if fmt == S_IFIFO {
@@ -4764,7 +4783,7 @@ fn mknod_create(
             0,
         )))
     } else {
-        made_or_refused(poll_blocking(parent.create(&leaf)))
+        create()
     };
     match node {
         Err(errno) => errno_ret(errno),
@@ -4778,13 +4797,11 @@ fn mknod_create(
             // (`st_mode & 0777 == 0600`) it created it with; and the DAC open
             // check needs the owner set so the non-root creator can reopen its
             // own 0600 pipe.
-            // `shmem_mknod` -> `shmem_get_inode` -> `inode_init_owner`: a
-            // setgid parent hands down its group. A device node or FIFO in
-            // a shared group directory has to land in that group like
-            // anything else.
-            let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
-            let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
-            let _ = poll_blocking(n.set_perms(inherited.mode));
+            // A regular file was born with both.
+            if is_device_or_fifo {
+                let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
+                let _ = poll_blocking(n.set_perms(inherited.mode));
+            }
             if let Some(blob) = inherited.access.as_ref() {
                 let _ = poll_blocking(n.set_xattr(
                     narf_filesystem::AclType::Access.xattr_name(),
@@ -5104,6 +5121,11 @@ pub mod linux_compat {
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
     pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+    pub const STATX_ATTR_AUTOMOUNT: u64 = 0x0000_1000;
+    pub const STATX_ATTR_DAX: u64 = 0x0020_0000;
+
+    // The attributes that are `chattr` flags have the same bits as those,
+    // `FS_*_FL`: compressed, immutable, append-only, no dump and encrypted.
 
     // ── Flag bits (fcntl.h AT_*) ─────────────────────────────────
     pub const AT_FDCWD: i32 = -100;
@@ -5730,6 +5752,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
+        // The new name, longer than the filesystem has room for.
+        FsError::NameTooLong => -ENAMETOOLONG,
         // "everything else → EPERM", per the doc comment above.
         _ => -EPERM,
     };
@@ -6102,7 +6126,7 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Ok(key);
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
-        dir_inode_permission(&*dir, || {
+        dir_inode_permission(&*dir, true, || {
             let (uid, gid) = dir.dir_owners();
             node_permission(task, None, dir.dir_mode(), uid, gid, true, write).is_ok()
         })
@@ -6523,6 +6547,7 @@ fn link_impl(
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::NameTooLong
                 | narf_filesystem::FsError::PermissionDenied
                 | narf_filesystem::FsError::OperationNotPermitted
                 | narf_filesystem::FsError::Overflow
@@ -7093,6 +7118,21 @@ impl CopyFdEndpoint {
     }
 }
 
+/// The lock that keeps the end of a regular file in place for a write with
+/// `O_APPEND`; `None` for any other write. The error is a positive errno.
+fn append_write_guard(
+    endpoint: &CopyFdEndpoint,
+) -> Result<Option<narf_lib::mutex::MutexGuard<'static, ()>>, i64> {
+    if !endpoint.append()
+        || endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File
+    {
+        return Ok(None);
+    }
+    poll_blocking(endpoint.description.append_lock().lock())
+        .map(Some)
+        .ok_or(EIO)
+}
+
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
     match error {
         narf_filesystem::FsError::NotFound => 2,
@@ -7147,7 +7187,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::BadChecksum => EBADMSG,
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-        narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::Interrupted | narf_filesystem::FsError::Restart => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
@@ -7902,7 +7942,8 @@ fn copy_fd_to_fd(
     if total != 0 && !output.ops.is_stream() {
         let sync =
             crate::killable_wait::WriteSync::of_description(output.description.status_flags())
-                .with_sb_flags(output.description.sb_flags());
+                .with_sb_flags(output.description.sb_flags())
+                .with_inode_flags(output.ops.inode_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = output_start.saturating_add(total as u64 - 1);
             match poll_blocking(output.ops.fsync_range(
@@ -9879,6 +9920,7 @@ pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
 fn path_inode_flags(path: &str) -> u32 {
     resolve_file_absolute_ext(path, true)
         .map(|file| file.inode_flags())
+        .or_else(|| resolve_dir_absolute(path).map(|dir| dir.dir_inode_flags()))
         .unwrap_or(0)
 }
 
@@ -10833,6 +10875,14 @@ pub(crate) struct HeldXattr {
     opened: Option<fd::Description>,
 }
 
+/// The superblock flags of the inode that an xattr call is about.
+fn xattr_sb_flags(path: &str, held: Option<&HeldXattr>) -> u64 {
+    match held.and_then(|held| held.opened.as_deref()) {
+        Some(opened) => opened.sb_flags(),
+        None => sync_flags_at(path),
+    }
+}
+
 /// `mnt_want_write` or, for a descriptor, `mnt_want_write_file`.
 fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
     match held.and_then(|held| held.opened.as_deref()) {
@@ -10854,6 +10904,60 @@ impl XattrTarget {
         match self {
             Self::File(file) => file.admits_caller(),
             Self::Dir(dir) => dir.admits_caller(),
+        }
+    }
+
+    /// The `FS_*_FL` flags that the VFS enforces.
+    fn inode_flags(&self) -> u32 {
+        match self {
+            Self::File(file) => file.inode_flags(),
+            Self::Dir(dir) => dir.dir_inode_flags(),
+        }
+    }
+
+    /// `->fileattr_get`, which only regular files and directories have.
+    /// `None` if the wait was given up, here and below.
+    fn fileattr_get(
+        &self,
+        fsx: bool,
+    ) -> Option<Result<narf_filesystem::FileAttr, narf_filesystem::FsError>> {
+        match self {
+            _ if !self.user_xattr_capable() => Some(Err(narf_filesystem::FsError::Unsupported)),
+            Self::File(file) => poll_blocking(file.fileattr_get(fsx)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_get(fsx)),
+        }
+    }
+
+    /// `->fileattr_set`.
+    fn fileattr_set(
+        &self,
+        attr: narf_filesystem::FileAttr,
+    ) -> Option<Result<(), narf_filesystem::FsError>> {
+        match self {
+            Self::File(file) => poll_blocking(file.fileattr_set(attr)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_set(attr)),
+        }
+    }
+
+    /// `if (IS_SYNC(inode)) ext4_handle_sync(handle);`, for a change that is
+    /// not a write: `chattr +S`, or a superblock with the flags `sb_flags`,
+    /// wants it on the disk before the call returns. The error is a positive
+    /// errno.
+    pub(crate) fn sync_if_asked(&self, sb_flags: u64) -> Result<(), i64> {
+        if sb_flags & narf_filesystem::sb_flags::SYNCHRONOUS == 0
+            && self.inode_flags() & narf_filesystem::FS_SYNC_FL == 0
+        {
+            return Ok(());
+        }
+        let synced = match self {
+            Self::File(file) => poll_blocking(file.fsync(false)),
+            Self::Dir(dir) => poll_blocking(dir.fsync(false)),
+        };
+        match synced {
+            // Nothing to make durable.
+            Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+            Some(Err(error)) => Err(copy_fs_errno(error)),
+            None => Err(EIO),
         }
     }
 
@@ -11064,10 +11168,7 @@ fn xattr_permission_check(
     // attribute on a read-only filesystem or on an immutable /
     // append-only inode".
     if write {
-        let iflags = match target {
-            Some(XattrTarget::File(file)) => file.inode_flags(),
-            _ => 0,
-        };
+        let iflags = target.map_or(0, XattrTarget::inode_flags);
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
             return Err(XE_PERM);
         }
@@ -11285,6 +11386,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
     let target = held
         .map(|held| held.target)
@@ -11319,7 +11421,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
         return;
     }
-    let stored = match target {
+    let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.set_xattr(&name, &value, flags as u32)),
         None => None,
@@ -11330,7 +11432,8 @@ fn xattr_set_core(
             // behind would resurrect through the read fallback the
             // moment the real value is removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // `XATTR_REPLACE` of a side-tabled value the real store does
@@ -11564,6 +11667,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     let target = held
         .map(|held| held.target)
         .or_else(|| xattr_target(&path));
@@ -11576,7 +11680,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let removed = match target {
+    let removed = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.remove_xattr(&name)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.remove_xattr(&name)),
         None => None,
@@ -11586,7 +11690,8 @@ fn xattr_remove_core(
             // Clear any side entry too, or the read fallback would
             // resurrect the value just removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // The real store does not hold it, but the side table may
@@ -11701,10 +11806,7 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
     if !forced {
         target.attr_permission()?;
     }
-    let iflags = match target {
-        XattrTarget::File(file) => file.inode_flags(),
-        XattrTarget::Dir(_) => 0,
-    };
+    let iflags = target.inode_flags();
     let (uid, gid, perms, is_dir) = target.meta();
     if !touch {
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
@@ -12054,8 +12156,8 @@ pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(), i64> {
 
 const MPOL_PREFERRED_MANY: u32 = 5;
 const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
-const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
-const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+const MPOL_F_RELATIVE_NODES: u32 = narf_memory::MPOL_F_RELATIVE_NODES;
+const MPOL_F_STATIC_NODES: u32 = narf_memory::MPOL_F_STATIC_NODES;
 const MPOL_F_NUMA_BALANCING: u32 = 1 << 13;
 const MPOL_MODE_FLAGS: u32 = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING;
 
@@ -12125,6 +12227,23 @@ impl StoredPolicy {
         nodemask: 0,
         home_node: u32::MAX,
     };
+
+    /// The form a shared-memory file keeps it in.
+    fn to_range(self) -> narf_memory::RangePolicy {
+        narf_memory::RangePolicy {
+            mode: self.mode,
+            nodemask: self.nodemask,
+            home_node: self.home_node,
+        }
+    }
+
+    fn from_range(policy: narf_memory::RangePolicy) -> Self {
+        Self {
+            mode: policy.mode,
+            nodemask: policy.nodemask,
+            home_node: policy.home_node,
+        }
+    }
 }
 
 /// Per-task default policy (set_mempolicy).
@@ -12164,6 +12283,7 @@ static CUSTOM_MEMPOLICY_POSSIBLE: core::sync::atomic::AtomicBool =
 #[inline]
 fn custom_mempolicy_possible() -> bool {
     CUSTOM_MEMPOLICY_POSSIBLE.load(core::sync::atomic::Ordering::Acquire)
+        || narf_memory::shared_policy_possible()
 }
 
 /// Linux keeps `il_prev`/`il_weight` in task state. NARF stores the equivalent
@@ -12248,23 +12368,97 @@ fn task_interleave_index(task: u64, advance: bool) -> u64 {
     current
 }
 
+/// Linux `sanitize_mpol_flags`: the mode and its flags, judged before the
+/// node mask is read.
 fn mpol_mode_valid(mode: u32) -> bool {
-    matches!(mode & !MPOL_MODE_FLAGS, 0..=MPOL_WEIGHTED_INTERLEAVE)
+    let base = mode & !MPOL_MODE_FLAGS;
+    let both = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES;
+    base <= MPOL_WEIGHTED_INTERLEAVE
+        && mode & both != both
+        && (mode & MPOL_F_NUMA_BALANCING == 0
+            || matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY))
 }
 
+/// `cpuset_mems_allowed(task)`: the nodes with memory `task` may use.
+fn online_mems_allowed(task: u64) -> u64 {
+    let online = numa_node_count().min(MAX_NUMNODES);
+    narf_scheduler::task_mems_allowed(task) & ((1u64 << online) - 1)
+}
+
+/// Linux `MAX_NUMNODES`: the node ids a mask may name. An id below it that
+/// has no memory is not an error by itself; the policy leaves it out
+/// (`mpol_set_nodemask`).
+const MAX_NUMNODES: u32 = narf_memory::FRAME_MAX_NUMA_NODES as u32;
+
+/// Linux `get_nodes`: read a user node mask of `maxnode - 1` bits (user space
+/// passes one more than it has). A mask may be far larger than the kernel's,
+/// up to a page, as long as every id the kernel does not have is clear.
+fn mpol_get_nodes(nmask: u64, maxnode: u64) -> Result<u64, i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits == 0 || nmask == 0 {
+        return Ok(0);
+    }
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let mut nodes = 0u64;
+    // From the end, as Linux checks the part beyond its own mask first.
+    for word in (0..words).rev() {
+        let mut bytes = [0u8; 8];
+        // SAFETY: copy_from_user validates the user word it reads.
+        if unsafe { copy_from_user(&mut bytes, nmask.wrapping_add(word * 8)) }.is_err() {
+            return Err(EFAULT);
+        }
+        nodes = u64::from_ne_bytes(bytes);
+        if word == words - 1 && bits % 64 != 0 {
+            nodes &= (1u64 << (bits % 64)) - 1;
+        }
+        let known = if word == 0 {
+            (1u64 << MAX_NUMNODES) - 1
+        } else {
+            0
+        };
+        if nodes & !known != 0 {
+            return Err(EINVAL);
+        }
+    }
+    Ok(nodes)
+}
+
+/// Write a node mask into a user mask of `maxnode - 1` bits, in whole words, and
+/// clear the words beyond the kernel's own.
+fn mpol_put_nodes(mask: u64, nodes: u64, maxnode: u64) -> Result<(), i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let clear = [0u8; 64];
+    let mut word = 1;
+    while word < words {
+        let run = (words - word).min(8);
+        // SAFETY: copy_to_user validates the user range it writes.
+        if unsafe { copy_to_user(mask.wrapping_add(word * 8), &clear[..run as usize * 8]) }.is_err()
+        {
+            return Err(EFAULT);
+        }
+        word += run;
+    }
+    // SAFETY: copy_to_user validates the user word it writes.
+    if words != 0 && unsafe { copy_to_user(mask, &nodes.to_ne_bytes()) }.is_err() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// The checks of Linux `mpol_new` for a mode [`mpol_mode_valid`] accepted.
 fn mpol_policy_shape_valid(mode: u32, nodemask: u64) -> bool {
     let flags = mode & MPOL_MODE_FLAGS;
-    if flags == (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) {
-        return false;
-    }
-    let base = mode & !MPOL_MODE_FLAGS;
-    if flags & MPOL_F_NUMA_BALANCING != 0
-        && !matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY)
-    {
-        return false;
-    }
-    match base {
-        narf_memory::MPOL_DEFAULT | narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
+    match mode & !MPOL_MODE_FLAGS {
+        // The default policy ignores the mode flags.
+        narf_memory::MPOL_DEFAULT => nodemask == 0,
+        narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
         narf_memory::MPOL_PREFERRED => nodemask != 0 || flags == 0,
         narf_memory::MPOL_BIND
         | narf_memory::MPOL_INTERLEAVE
@@ -12287,8 +12481,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     }
     let task = current_task_id();
     let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
-    let targets = mpol_effective_nodemask(policy, allowed);
+    let targets = mpol_effective_nodemask(policy, online_mems_allowed(task));
     let cpu = narf_lib::percpu::current_cpu() as u32;
     let local = numa_node_for_cpu(cpu) as usize;
     let node = || {
@@ -12844,6 +13037,12 @@ pub fn __test_io_accounting_reset() {
     });
 }
 
+/// Test accessor: the node of the page at physical address `phys`.
+#[doc(hidden)]
+pub fn __test_node_of_phys(phys: u64) -> u32 {
+    numa_node_for_phys(phys)
+}
+
 /// Test accessor: the interleave cursor stored for `task`, if any.
 #[doc(hidden)]
 pub fn __test_interleave_index(task: u64) -> Option<u64> {
@@ -12943,6 +13142,26 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
     map.insert(child_task, inherited);
 }
 
+/// `pol->mode`: a `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL`
+/// (`mpol_new`).
+fn mpol_mode(policy: StoredPolicy) -> u32 {
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    }
+}
+
+/// `pol->nodes`: what the policy makes of the user's mask within `allowed`,
+/// one node for `MPOL_PREFERRED` (`mpol_new_preferred`).
+fn mpol_nodes(policy: StoredPolicy, allowed: u64) -> u64 {
+    let nodes = mpol_effective_nodemask(policy, allowed);
+    if mpol_mode(policy) == narf_memory::MPOL_PREFERRED {
+        nodes & nodes.wrapping_neg()
+    } else {
+        nodes
+    }
+}
+
 /// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
 /// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
 /// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
@@ -12959,10 +13178,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
-        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
-        mode => mode,
-    };
+    let mode = mpol_mode;
     let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
     if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
         return false;
@@ -12970,14 +13186,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
         return false;
     }
-    let nodes = |policy: StoredPolicy| {
-        let nodes = mpol_effective_nodemask(policy, allowed);
-        if mode(policy) == narf_memory::MPOL_PREFERRED {
-            nodes & nodes.wrapping_neg()
-        } else {
-            nodes
-        }
-    };
+    let nodes = |policy: StoredPolicy| mpol_nodes(policy, allowed);
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
@@ -13096,6 +13305,21 @@ pub(crate) fn mremap_mbind_ranges(
     ranges.sort_by_key(|&(start, _, _)| start);
 }
 
+/// A stack grew from `bottom` down to `new_bottom`: the policy of its lowest VMA
+/// grows with it (`expand_downwards` only moves `vm_start`).
+fn mbind_stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let ranges = table.as_mut().and_then(|spaces| spaces.get_mut(&space));
+    let lowest = ranges.and_then(|ranges| ranges.iter_mut().find(|range| range.0 == bottom));
+    if let Some((start, len, _)) = lowest {
+        *start = new_bottom;
+        *len += bottom - new_bottom;
+    }
+}
+
 /// Retire an address space's `mbind` range policies. Called from the same
 /// teardown that retires its file-backed VMA ownership and its `mseal`
 /// seals — range policies die with the mm, not with the thread that
@@ -13115,16 +13339,33 @@ fn resolve_policy(task: u64, va: u64) -> StoredPolicy {
     if !custom_mempolicy_possible() {
         return StoredPolicy::DEFAULT;
     }
-    // Range policies belong to the address space, not the calling thread, so
-    // a CLONE_VM sibling resolves the same binding the `mbind` caller set.
-    let scope = mbind_scope();
-    if let Some(ranges) = MBIND_TABLE.lock().as_ref().and_then(|m| m.get(&scope)) {
-        for &(start, len, pol) in ranges.iter() {
-            if va >= start && va < start.saturating_add(len) {
-                return pol;
-            }
-        }
+    vma_policy(va).unwrap_or_else(|| task_policy(task))
+}
+
+/// The policy of the VMA at `va` (`__get_vma_policy`), `None` when it has
+/// none of its own. Range policies belong to the address space, not the
+/// calling thread, so a CLONE_VM sibling resolves the same binding the
+/// `mbind` caller set.
+fn vma_policy(va: u64) -> Option<StoredPolicy> {
+    vma_policy_in(mbind_scope(), va)
+}
+
+/// [`vma_policy`] in the address space `scope`. For shared memory the file has
+/// the policy, whoever set it (`vm_ops->get_policy`), and the mapping's own is
+/// not looked at.
+fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
+    if let Some(shared) = crate::mapped_file::shared_policy_at(scope, va) {
+        return shared.map(StoredPolicy::from_range);
     }
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, va))
+}
+
+/// `current->mempolicy` of `task`, the default policy when it has none.
+fn task_policy(task: u64) -> StoredPolicy {
     MEMPOLICY_TABLE
         .lock()
         .as_ref()
@@ -13199,30 +13440,104 @@ fn futex_mpol_node(va: u64) -> i32 {
 /// before `demand_alloc_page`. Returns nothing; the slot is cleared by
 /// `clear_mempolicy_for_fault` afterward.
 pub fn publish_mempolicy_for_fault(va: u64) {
-    let task = current_task_id();
-    let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
-    let mode = policy.mode & !MPOL_MODE_FLAGS;
-    let interleave_index = if matches!(
-        mode,
-        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-    ) {
-        // `get_vma_policy`: a fault picks its node by the page's place in the
-        // mapping (for anonymous memory, its page number), so the pattern
-        // does not depend on which page is touched first or how often. The
-        // task's own position is for hugetlb mappings, which are filled at
-        // mmap time in one go.
-        va >> 12
+    let space = if custom_mempolicy_possible() {
+        mbind_scope()
     } else {
+        // No address space has a range policy.
         0
     };
-    narf_memory::mempolicy_set(narf_memory::Mempolicy {
+    narf_memory::mempolicy_set(allocation_policy(narf_memory::PolicyOf::Mapping {
+        space,
+        va,
+    }));
+}
+
+/// The memory policy an allocation for the current task follows, within its
+/// `cpuset.mems`: [`narf_memory::Mempolicy::DEFAULT`] when neither applies.
+/// Never called with one of the policy tables locked.
+fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
+    use narf_memory::PolicyOf;
+    let task = current_task_id();
+    let policy = if !custom_mempolicy_possible() {
+        StoredPolicy::DEFAULT
+    } else {
+        let own = match of {
+            PolicyOf::Mapping { space, va } => vma_policy_in(space, va),
+            PolicyOf::File { file, .. } => file.map(StoredPolicy::from_range),
+            PolicyOf::Task => None,
+        };
+        own.unwrap_or_else(|| task_policy(task))
+    };
+    let mode = policy.mode & !MPOL_MODE_FLAGS;
+    let interleaves = matches!(
         mode,
-        nodemask: mpol_effective_nodemask(policy, allowed),
-        allowed,
+        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
+    );
+    narf_memory::Mempolicy {
+        mode,
+        nodemask: if policy.nodemask == 0 {
+            0
+        } else {
+            mpol_effective_nodemask(policy, online_mems_allowed(task))
+        },
+        allowed: narf_scheduler::task_mems_allowed(task),
         home_node: policy.home_node,
-        interleave_index,
-    });
+        interleave_index: match of {
+            _ if !interleaves => 0,
+            // `get_vma_policy`: a fault picks its node by the page's place in
+            // the mapping, so the pattern does not depend on which page is
+            // touched first or how often.
+            PolicyOf::Mapping { space, va } => {
+                crate::mapped_file::interleave_position(space, va).unwrap_or(va >> 12)
+            }
+            PolicyOf::File { position, .. } => position,
+            PolicyOf::Task => task_interleave_index(task, true),
+        },
+    }
+}
+
+/// Give the memory crate the task's policies, for the pages it allocates
+/// outside a fault's published one. Called at boot, and by the calls that
+/// make a policy.
+pub fn install_mempolicy_hooks() {
+    narf_memory::install_policy_hook(allocation_policy);
+    narf_memory::install_stack_growth_hook(mbind_stack_grew);
+    narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
+}
+
+/// `mm/mempolicy.c::init_nodemask_of_mempolicy` for the calling task: the
+/// nodes `nr_hugepages_mempolicy` writes resize on, or `None` for the default
+/// policy (which resizes on every node with memory).
+fn hugetlb_policy_nodes() -> Option<u64> {
+    let task = current_task_id();
+    let policy = MEMPOLICY_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&task).copied())?;
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_LOCAL => Some(1u64 << narf_memory::frame::local_node()),
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => {
+            Some(1u64 << narf_memory::frame::local_node())
+        }
+        narf_memory::MPOL_PREFERRED
+        | narf_memory::MPOL_PREFERRED_MANY
+        | narf_memory::MPOL_BIND
+        | narf_memory::MPOL_INTERLEAVE
+        | narf_memory::MPOL_WEIGHTED_INTERLEAVE => Some(policy.nodemask),
+        _ => None,
+    }
+}
+
+/// The place of the page at `va` in its mapping: `vm_pgoff` counts from the
+/// file's start for a file, and is the page number for anonymous memory. A page
+/// of a System V segment is counted as `shmget` counted it.
+fn mapping_page_index(va: u64) -> u64 {
+    crate::mapped_file::interleave_position(mbind_scope(), va)
+        .or_else(|| {
+            let phys = mapped_phys(current_address_space()?.as_ref(), va)?;
+            (shmem_vtable()?.frame_position)(phys)
+        })
+        .unwrap_or(va >> 12)
 }
 
 /// Clear the per-CPU active mempolicy after a fault is serviced.
@@ -13711,6 +14026,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     let rwf = if v2 { a.arg5 } else { 0 };
     let total = match transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf) {
         Ok(total) => total,
+        Err(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+            return;
+        }
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -13728,7 +14047,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
 /// `count` bytes, the length of `iovecs`, through a descriptor whose access
 /// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
 /// or PWRITEV is the same transfer, so it runs here too. The result is the
-/// bytes moved or a positive errno.
+/// bytes moved or a positive errno; `ERESTARTSYS` is the caller's to act on.
 fn transfer_iovecs_at(
     task: u64,
     endpoint: &CopyFdEndpoint,
@@ -13742,9 +14061,18 @@ fn transfer_iovecs_at(
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
-    let mut off = pos;
+    // As in `handler_sys_pwrite64::write_at`.
+    let _append_guard = if is_write {
+        append_write_guard(endpoint)?
+    } else {
+        None
+    };
+    let mut off = match _append_guard {
+        Some(_) => endpoint.ops.stat().size,
+        None => pos,
+    };
     let mut total = 0usize;
-    // RLIMIT_FSIZE, against the explicit offset. The limit bounds the whole
+    // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole
     // transfer rather than any one iovec, so it becomes a budget on the
     // staged list below: entries past it are dropped and the one straddling
     // it is trimmed, which is how `generic_write_checks` shortening `count`
@@ -13796,6 +14124,7 @@ fn transfer_iovecs_at(
                 endpoint.description.status_flags(),
             )
             .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags())
             .with_rwf(rwf);
             match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
@@ -13850,6 +14179,9 @@ fn transfer_iovecs_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
                 return Err(EAGAIN);
+            }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {
@@ -14049,6 +14381,9 @@ pub struct ShmemSyscallVtable {
     pub pid_of: fn(handle: u64) -> u64,
     /// True only for registry-owned movable RAM, never device/DMA mappings.
     pub owns_frame: fn(phys: u64) -> bool,
+    /// The place in an interleave cycle of a page of a handle: the handle plus
+    /// the page's index. `None` for an unnamed object's page.
+    pub frame_position: fn(phys: u64) -> Option<u64>,
     /// True when SHM_LOCK has made this registry frame unevictable.
     pub frame_locked: fn(phys: u64) -> bool,
     /// Charge and lock a whole handle, enforcing the caller's per-user limit.
@@ -22295,11 +22630,18 @@ pub(crate) const CAP_FOWNER: u32 = 3;
 ///             if (err == -EACCES && !refreshed)  fuse_perm_getattr(), again;
 ///     }
 /// ```
+///
+/// `write` is `mask & MAY_WRITE`: "Nobody gets write access to an immutable
+/// file."
 fn dir_inode_permission(
     dir: &dyn narf_filesystem::DirOps,
+    write: bool,
     permitted: impl Fn() -> bool,
 ) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::ModeCheck;
+    if write && dir.dir_inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+        return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
     if !dir.admits_caller() {
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
@@ -22521,7 +22863,7 @@ fn dir_write_access(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits_write(dir, task))?;
+    dir_inode_permission(dir, true, || dir_mode_permits_write(dir, task))?;
     // Whoever decides, nobody writes to a directory with an owner that the
     // mount does not map (`HAS_UNMAPPED_ID`).
     if narf_filesystem::has_unmapped_id(dir.dir_owners()) {
@@ -22589,10 +22931,13 @@ fn sticky_permits_removal(dir_uid: u32, victim_uid: u32, victim_gid: u32, task: 
 ///
 /// The two failures are deliberately different errnos, as Linux's are: the
 /// permission check is -EACCES, the sticky refusal is -EPERM.
+///
+/// `victim` is what [`entry_owner`] says of the name. An append-only directory
+/// loses no names, and neither goes a victim that is immutable, append-only or
+/// a swap file: this is what makes `chattr +i` survive an `rm -f` by root.
 pub(crate) fn may_delete_in(
     dir: &dyn narf_filesystem::DirOps,
-    victim_uid: u32,
-    victim_gid: u32,
+    (victim_uid, victim_gid, victim_flags): (u32, u32, u32),
     task: u64,
 ) -> Result<(), i64> {
     // "Inode writeback is not safe when the uid or gid are invalid."
@@ -22600,6 +22945,11 @@ pub(crate) fn may_delete_in(
         return Err(-EOVERFLOW);
     }
     dir_write_access(dir, task).map_err(|error| -copy_fs_errno(error))?;
+    if dir.dir_inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+        || victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
+    {
+        return Err(-EPERM);
+    }
     let (dir_uid, _) = dir.dir_owners();
     // Where a server decides there is no sticky bit
     // (`fuse_change_attributes_common`).
@@ -22624,10 +22974,7 @@ pub(crate) fn may_delete_in(
 ///
 /// The flags ride along so `unlink` can enforce the privileged-victim
 /// refusal from this same leaf lookup (#2901 D4) instead of a second
-/// full VFS walk (`path_inode_flags`). A directory-only victim has no
-/// flag word to read (`DirOps` carries none) and reports 0 — the same
-/// answer the walk probe gave there, since the full-path resolve fails
-/// for dir-only entries. Note the flags are the LINK's own: the old
+/// full VFS walk (`path_inode_flags`). Note the flags are the LINK's own: the old
 /// probe followed the final symlink and read the target's flags, so a
 /// symlink naming an immutable file was refused; Linux's `may_delete`
 /// checks the victim dentry's inode, so the link's flags are the
@@ -22644,7 +22991,7 @@ pub(crate) fn entry_owner(
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
-        return Ok(Some((uid, gid, 0)));
+        return Ok(Some((uid, gid, sub.dir_inode_flags())));
     }
     match poll_blocking(dir.lookup_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(file) => {
@@ -22658,7 +23005,7 @@ pub(crate) fn entry_owner(
     match poll_blocking(dir.lookup_dir_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(sub) => {
             let (uid, gid) = sub.dir_owners();
-            Ok(Some((uid, gid, 0)))
+            Ok(Some((uid, gid, sub.dir_inode_flags())))
         }
         Err(FsError::NotFound) => Ok(None),
         Err(error) if error.stops_lookup() || dir.mode_check() != ModeCheck::Vfs => {
@@ -22727,7 +23074,9 @@ fn dir_permitted(
     request: narf_filesystem::AccessRequest,
     creds: PtraceCreds,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits(dir, task, request, creds))
+    dir_inode_permission(dir, request.write, || {
+        dir_mode_permits(dir, task, request, creds)
+    })
 }
 
 /// Whether the mode and the ACL of `dir` allow `request`.
@@ -22742,7 +23091,8 @@ fn dir_mode_permits(
     // Every open asks this of every directory on its way, so where the mode
     // alone decides it does so here: see [`dir_mode_permits_write`]. The owner is
     // never subject to an ACL.
-    let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
+    let (read, write) = (u16::from(request.read), u16::from(request.write));
+    let wanted = read * 0o4 + write * 0o2 + u16::from(request.exec);
     let others = wanted * 0o11;
     let real_ids = creds == PtraceCreds::Access;
     let caller = if real_ids {
@@ -22853,6 +23203,12 @@ fn node_permission(
 ) -> Result<(), i64> {
     if file.is_some_and(|file| !file.admits_caller()) {
         return Err(EACCES);
+    }
+    // "Nobody gets write access to an immutable file."
+    if request.write
+        && file.is_some_and(|f| f.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0)
+    {
+        return Err(EPERM);
     }
     let acl = match file {
         Some(file) if !is_dir => match poll_blocking(narf_filesystem::acl_of_file(

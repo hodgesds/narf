@@ -3524,7 +3524,7 @@ pub(crate) fn looked_up_permission(
     let file = if is_dir {
         if let Some(dir) = resolve_dir_absolute(&found.path) {
             let permitted = || check(None, dir.dir_mode(), dir.dir_owners()).is_ok();
-            return dir_inode_permission(&*dir, permitted).map_err(copy_fs_errno);
+            return dir_inode_permission(&*dir, request.write, permitted).map_err(copy_fs_errno);
         }
         None
     } else {
@@ -4164,6 +4164,21 @@ impl narf_filesystem::FileOps for DirFdFile {
     }
     fn owners(&self) -> (u32, u32) {
         self.dir.dir_owners()
+    }
+    fn inode_flags(&self) -> u32 {
+        self.dir.dir_inode_flags()
+    }
+    fn fileattr_get<'a>(
+        &'a self,
+        fsx: bool,
+    ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FileAttr> {
+        self.dir.dir_fileattr_get(fsx)
+    }
+    fn fileattr_set<'a>(
+        &'a self,
+        attr: narf_filesystem::FileAttr,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.dir_fileattr_set(attr)
     }
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_owners_async(uid, gid)
@@ -7602,6 +7617,15 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     Ok(())
 }
 
+/// The superblock flags of what `path` leads to, or 0 while no superblock has
+/// ever carried a sync flag.
+pub(crate) fn sync_flags_at(path: &str) -> u64 {
+    if !narf_filesystem::sb_flags::any_sync() {
+        return 0;
+    }
+    current_fs_arc_at(path).map_or(0, |fs| narf_filesystem::sb_flags::of(&fs))
+}
+
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
 /// unlink, rename, link, mkdir, rmdir, symlink, mknod) on a filesystem
 /// mounted `MS_DIRSYNC` — or `MS_SYNC`, whose synchronous-I/O promise
@@ -7617,6 +7641,9 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
 /// name may already be changed, but reporting success would promise a
 /// durability the device did not confirm.
 ///
+/// `chattr +S` and `+D` ask for the same of one directory (`S_SYNC`,
+/// `S_DIRSYNC`).
+///
 /// Returns immediately when no superblock has ever carried a sync flag,
 /// so an ordinary system never pays the mount-table walk.
 pub(crate) fn dirsync_parent(
@@ -7624,13 +7651,10 @@ pub(crate) fn dirsync_parent(
     parent: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::sb_flags;
-    if !sb_flags::any_sync() {
-        return Ok(());
-    }
-    let Some(fs) = current_fs_arc_at(path) else {
-        return Ok(());
-    };
-    if sb_flags::of(&fs) & (sb_flags::DIRSYNC | sb_flags::SYNCHRONOUS) == 0 {
+    let sync = narf_filesystem::FS_SYNC_FL | narf_filesystem::FS_DIRSYNC_FL;
+    if parent.dir_inode_flags() & sync == 0
+        && sync_flags_at(path) & (sb_flags::DIRSYNC | sb_flags::SYNCHRONOUS) == 0
+    {
         return Ok(());
     }
     match poll_blocking(parent.fsync(false)) {
@@ -12894,10 +12918,13 @@ pub fn proc_task_info(
                 let end = base + r.len;
                 let prot = r.perms.prot_only();
                 let (numa_policy, numa_nodemask) = if detail.is_some() {
-                    let policy = resolve_policy(tid, base);
+                    // `show_numa_map`: the mapping's policy in the process
+                    // shown, else that task's.
+                    let policy =
+                        vma_policy_in(as_arc.identity(), base).unwrap_or_else(|| task_policy(tid));
                     (
                         policy.mode,
-                        mpol_effective_nodemask(policy, narf_scheduler::task_mems_allowed(tid)),
+                        mpol_effective_nodemask(policy, online_mems_allowed(tid)),
                     )
                 } else {
                     (0, 0)
@@ -16948,6 +16975,10 @@ pub(crate) fn restart_interrupted_syscall(ctx: &mut dyn TrapContext, kind: u32) 
                 .syscall_parked_restarting
                 .store(true, Ordering::Release);
             (*uctx).syscall_restart_kind.store(kind, Ordering::Release);
+            // Another call blocks now, so no signal is kept for the last
+            // `rt_sigtimedwait` any more. Kept, it would end this wait and
+            // not be delivered, and the call would run again for ever.
+            (*uctx).sigwait_reserve.store(0, Ordering::Release);
         }
     }
 }
@@ -22006,7 +22037,7 @@ mod aio {
     use narf_lib::sync::IrqSafeSpinLock;
 
     // ── errno constants (negated on return, Linux convention) ────────
-    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM};
+    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, ENOMEM};
 
     // ── Linux <uapi/linux/aio_abi.h> opcodes ─────────────────────────
     const IOCB_CMD_PREAD: u16 = 0;
@@ -22409,6 +22440,9 @@ mod aio {
         };
         match moved {
             Ok(moved) => moved as i64,
+            // `aio_rw_done`: other requests of the call may be done, so it
+            // cannot be run again.
+            Err(narf_lib::errno::ERESTARTSYS) => EINTR,
             Err(errno) => -errno,
         }
     }
@@ -22984,6 +23018,7 @@ mod handler_sys_lstat_linux;
 mod handler_sys_madvise;
 #[path = "sys_mbind.rs"]
 mod handler_sys_mbind;
+pub(crate) use handler_sys_mbind::in_vma_transaction;
 #[path = "sys_membarrier.rs"]
 mod handler_sys_membarrier;
 #[path = "sys_memfd_create.rs"]
@@ -23018,7 +23053,9 @@ pub(crate) use handler_sys_mount::mount_point_of;
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]
 mod handler_sys_move_pages;
-pub(crate) use handler_sys_move_pages::move_registry_frame;
+pub(crate) use handler_sys_move_pages::{
+    migrate_registry_shared_page, move_registry_frame, registry_page_mappings,
+};
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]

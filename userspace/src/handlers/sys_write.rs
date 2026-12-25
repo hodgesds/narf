@@ -272,13 +272,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     }
 
-    // `inode_permission`'s "Nobody gets write access to an immutable
-    // file", and the append-only half: the data may grow but never be
-    // rewritten, so only an O_APPEND write is allowed through.
-    if immutable_check(endpoint.ops.inode_flags(), true, endpoint.append()).is_err() {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
+    // An immutable file is not opened for writing. Whether a descriptor from
+    // before still writes is up to the filesystem (`ext4_write_checks`).
     // `vfs_write` -> `file_remove_privs`: a write strips the set-user-ID
     // bit (and set-group-ID, when it is a privilege rather than the
     // mandatory-locking marker). Without this, anyone who can write a
@@ -400,7 +395,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             let sync = crate::killable_wait::WriteSync::of_description(
                 endpoint.description.status_flags(),
             )
-            .with_sb_flags(endpoint.description.sb_flags());
+            .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags());
             match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {

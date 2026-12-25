@@ -35,11 +35,10 @@
 //! caller: check the fail bits (master-fail lockout / NIST fail)
 //! and restart the block at most once per read, drain FIFO words
 //! while the count is nonzero, and stop when the buffer fills or
-//! a caller-supplied spin budget runs out. Linux waits up to a
-//! second of idle time with sleeps; NARF's entropy consumers are
-//! fail-closed and must not park unboundedly in a driver, so the
-//! budget is a parameter and exhaustion returns what was read
-//! (possibly zero) rather than blocking.
+//! a caller-supplied spin budget runs out; exhaustion returns what
+//! was read (possibly zero). A waiting read through the hwrng core
+//! sleeps for more words, up to a second of idle time, as Linux's
+//! does.
 //!
 //! ## Trust: through the hwrng core
 //!
@@ -58,6 +57,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -311,11 +311,36 @@ impl<I: Mmio32> Rng200<I> {
         }
         done
     }
+
+    /// [`Self::hwrng_read`], asleep while the FIFO is empty (Linux
+    /// `iproc_rng200_read`'s `usleep_range`).
+    async fn hwrng_read_sleeping(&self, out: &mut [u8], wait: bool) -> usize {
+        let mut done = self.read(out, 0);
+        while wait && done < out.len() {
+            if !narf_crypto::hwrng::sleep_until_ready(&mut || self.ready(), MAX_IDLE_MS).await {
+                break;
+            }
+            let n = self.read(&mut out[done..], 0);
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        done
+    }
 }
 
 impl<I: Mmio32> narf_crypto::hwrng::HwRng for Rng200<I> {
     fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
         Ok(self.hwrng_read(buf, wait))
+    }
+
+    fn read_sleeping<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+        wait: bool,
+    ) -> narf_crypto::hwrng::HwRngRead<'a> {
+        Box::pin(async move { Ok(self.hwrng_read_sleeping(buf, wait).await) })
     }
 
     fn init(&self) -> Result<(), narf_crypto::hwrng::HwRngError> {
