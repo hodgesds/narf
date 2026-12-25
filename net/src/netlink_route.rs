@@ -393,6 +393,13 @@ fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
     bytes
 }
 
+/// The number of the master of the device `name` (`netdev_master_upper_dev_get`).
+fn master_ifindex(name: &str) -> Option<u32> {
+    let dev = crate::iface::uid_of(name)?;
+    let master = crate::netdev_adj::netdev_master_upper_dev_get(dev)?;
+    crate::iface::lookup_uid(master).map(|master| master.ifindex)
+}
+
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
 fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
@@ -437,7 +444,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
-    if let Some(master) = crate::netdev_adj::netdev_master_upper_dev_get(link.ifindex) {
+    if let Some(master) = master_ifindex(&link.name) {
         push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
     }
     // `rtnl_fill_link_netnsid` + `rtnl_link_fill` for a device of a link
@@ -2633,8 +2640,8 @@ fn rtnl_newlink_create(
 fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
     let dev = crate::iface::lookup(name).ok_or(ENODEV)?;
-    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.ifindex) {
-        if upper == master {
+    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.uid) {
+        if crate::iface::lookup_uid(upper).is_some_and(|upper| upper.ifindex == master) {
             return Ok(());
         }
         if let Some(bond) = crate::bonding::bond_of_slave(name) {

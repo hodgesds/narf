@@ -655,7 +655,7 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
     // `netdev_is_rx_handler_busy`: another master, MACsec or MACVLAN.
     if iface::netdev_rx_handler(slave_name).is_some()
         || crate::macvlan::is_macvlan_port(slave.ifindex)
-        || crate::netdev_adj::netdev_master_upper_dev_get(slave.ifindex).is_some()
+        || crate::netdev_adj::netdev_master_upper_dev_get(slave.uid).is_some()
     {
         link_ops::set_extack("Device is in use and cannot be enslaved");
         return Err(EBUSY);

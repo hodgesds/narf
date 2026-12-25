@@ -600,11 +600,11 @@ fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyE
     }
     // Don't allow if an upper device already has a program
     // (`netdev_for_each_upper_dev_rcu`).
-    let uppers = crate::iface::ifindex_of(iface)
+    let uppers = crate::iface::uid_of(iface)
         .map(crate::netdev_adj::netdev_upper_devs)
         .unwrap_or_default();
     for upper in uppers {
-        let Some(upper) = crate::iface::lookup_ifindex(upper) else {
+        let Some(upper) = crate::iface::lookup_uid(upper) else {
             continue;
         };
         if dev_xdp_prog_count(&upper.name) > 0 {

@@ -4255,7 +4255,7 @@ pub fn set_max_pacing_rate(id: u32, rate: u64) -> Result<(), ()> {
 fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     if !t.is_ipv6 {
         if let Some(egress) = &t.egress {
-            return iface::by_index_in(t.net_ns_id, egress.dev.ifindex);
+            return iface::lookup_uid(egress.dev.uid).filter(|dev| dev.net_ns_id == t.net_ns_id);
         }
         if t.oif != 0 {
             return iface::by_index_in(t.net_ns_id, t.oif);
@@ -5951,7 +5951,7 @@ fn unsend(t: &mut Tcb, marked: &Marked) {
 /// queue its frames actually use.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
-    ifindex: u32,
+    dev: crate::iface::DevUid,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
@@ -5962,7 +5962,7 @@ fn tx_binding(
         }
         tcb_skb_info(&t)
     };
-    let queue = crate::xps::netdev_pick_tx(ifindex, driver, frame, info);
+    let queue = crate::xps::netdev_pick_tx(dev, driver, frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
     let id = t.id;
@@ -6017,7 +6017,7 @@ fn send_data_queued(
         csum_off,
         urgent_ptr,
     );
-    let bind = tx_binding(arc, egress.dev.ifindex, driver, frame.bytes());
+    let bind = tx_binding(arc, egress.dev.uid, driver, frame.bytes());
     let result = emit_tcb_frame_on(
         arc,
         &egress.dev,

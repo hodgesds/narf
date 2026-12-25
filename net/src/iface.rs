@@ -25,6 +25,8 @@ pub use crate::txq::TxSkbInfo;
 pub(crate) mod admin;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
+#[path = "iface_index.rs"]
+mod index;
 #[path = "iface_monitor.rs"]
 mod monitor;
 #[path = "iface_names.rs"]
@@ -32,6 +34,7 @@ mod names;
 #[path = "iface_rename.rs"]
 mod rename;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
+pub use index::{lookup_port, lookup_uid, port_of, redirect_port, uid_of, DevUid};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
@@ -278,6 +281,9 @@ pub struct NetIfaceEntry {
     /// rest take the next unused number and keep it for their lifetime, so
     /// unregistering one device never renumbers another.
     pub ifindex: u32,
+    /// The kernel's own number of the device: unique in the machine and the same
+    /// for as long as the device is registered.
+    pub uid: DevUid,
     /// What `ETHTOOL_GDRVINFO` reports: the driver's Linux name (`e1000`,
     /// `virtio_net`), its version string if it sets one (else the kernel
     /// release is reported), and the parent device's name (the PCI address).
@@ -1649,6 +1655,10 @@ fn register_inner(
     } else {
         alloc_ifindex(v)
     };
+    let uid = match old.as_ref() {
+        Some(old) => old.uid,
+        None => DevUid::new(v),
+    };
     // `register_netdevice`: a new device is down (no IFF_UP) and has no
     // address; userspace (NetworkManager, `ip`) or the boot-time IP
     // autoconfiguration brings it up and configures it. NARF's `lo` is the
@@ -1751,6 +1761,7 @@ fn register_inner(
         open_stop_target: None,
         net_ns_id,
         ifindex,
+        uid,
         driver: driver_info.as_ref().map_or("", |(driver, _, _)| *driver),
         driver_version: driver_info.as_ref().and_then(|(_, version, _)| *version),
         fw_version: None,
@@ -1915,9 +1926,9 @@ fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
 
 /// The RPS and XPS state of a gone device's queues.
 #[inline(never)]
-fn forget_queues(ifindex: u32) {
-    crate::rps::remove_device(ifindex.into());
-    crate::xps::netdev_xps_release(ifindex);
+fn forget_queues(dev: DevUid) {
+    crate::rps::remove_device(dev);
+    crate::xps::netdev_xps_release(dev);
 }
 
 /// `unregister_netdevice_many_notify`: an up device is closed first
@@ -1933,7 +1944,7 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
     nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
     // The notifiers unlinked the device's upper / lower devices
     // (Linux WARNs on any left); drop whatever remains.
-    crate::netdev_adj::netdev_unregistered(dev.ifindex);
+    crate::netdev_adj::netdev_unregistered(dev.uid);
 }
 
 /// Remove a registered interface by name. Any snapshots copied before this
@@ -1949,7 +1960,7 @@ pub fn unregister(name: &str) -> bool {
     };
     // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
     // state of the device's RX queues goes with it.
-    forget_queues(old.ifindex);
+    forget_queues(old.uid);
     crate::macsec::netdev_unregister(&old);
     forget_configuration(name);
     forget_device(name);
@@ -2704,7 +2715,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
     let loopback = NAMESPACE_LOOPBACKS.lock().remove(&net_ns_id);
     if let Some(mut lo) = loopback {
         lo.entry.retire_native().notify();
-        crate::rps::remove_device(crate::rps::queue_dev(net_ns_id, LOOPBACK_IFINDEX));
+        crate::rps::remove_device(lo.entry.uid);
         net_sysfs_notify(NetSysfsEvent::Removed(&sysfs_key(net_ns_id, "lo")));
     }
     let _capture = monitor::PUBLISH.lock();
@@ -2844,11 +2855,12 @@ pub(crate) fn create_namespace_loopback(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    let uid = DevUid::new(IFACES.lock().as_deref().unwrap_or(&[]));
     NAMESPACE_LOOPBACKS
         .lock()
         .entry(net_ns_id)
         .or_insert_with(|| NamespaceLoopbackEntry {
-            entry: namespace_loopback_entry(net_ns_id),
+            entry: namespace_loopback_entry(net_ns_id, uid),
             ipv4: Vec::new(),
         });
     net_sysfs_notify(NetSysfsEvent::Added(&sysfs_key(net_ns_id, "lo")));
@@ -2995,7 +3007,7 @@ fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
 
 /// The registry entry of `net_ns_id`'s `lo` as `register_netdevice` leaves
 /// a freshly set-up loopback device.
-fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
+fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
     NetIfaceEntry {
         name: String::from("lo"),
         ifname: Arc::from("lo"),
@@ -3021,6 +3033,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         open_stop_target: None,
         net_ns_id,
         ifindex: LOOPBACK_IFINDEX,
+        uid,
         driver: "",
         driver_version: None,
         fw_version: None,
@@ -3198,6 +3211,9 @@ pub struct NetIfaceSnapshot {
     pub link_up: bool,
     pub net_ns_id: u64,
     pub ifindex: u32,
+    /// The kernel's own number of the device ([`NetIfaceEntry::uid`]), for
+    /// [`lookup_uid`] and everything else that is kept for a device.
+    pub uid: DevUid,
     /// `dev->promiscuity != 0` (`IFF_PROMISC` in `dev->flags`).
     pub promisc: bool,
     /// `dev->allmulti != 0` (`IFF_ALLMULTI` in `dev->flags`).
@@ -3497,7 +3513,7 @@ impl NetIfaceSnapshot {
             Some(driver) => {
                 let probe = crate::rss::flow_probe_ipv4(src, dst, proto, src_port, dst_port);
                 pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
-                    self.ifindex,
+                    self.uid,
                     driver.as_ref(),
                     &probe,
                     info,
@@ -3530,7 +3546,7 @@ impl NetIfaceSnapshot {
                     dst_port,
                 );
                 pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
-                    self.ifindex,
+                    self.uid,
                     driver.as_ref(),
                     &probe,
                     info,
@@ -3935,7 +3951,7 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
-        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.uid, driver.as_ref(), skb.bytes(), info);
         let Some(txq) = driver.tx_queue(q) else {
             // No such queue: the hooks pick their own.
             return self.hook_xmit(skb, meta, protocol, origin.get());
@@ -4160,7 +4176,7 @@ impl NetIfaceSnapshot {
         info: TxSkbInfo,
     ) -> Result<(), ()> {
         let len = skb.bytes().len();
-        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.uid, driver.as_ref(), skb.bytes(), info);
         let result = match driver.tx_queue(q) {
             Some(txq) if txq.is_stopped() => {
                 if let TxSkb::Owned(frame) = skb {
@@ -4352,7 +4368,7 @@ impl NetIfaceSnapshot {
                 let selected =
                     match self.tx_backpressure.as_ref() {
                         Some(driver) => pools.acquire_pool_on(usize::from(
-                            crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), probe, info),
+                            crate::xps::netdev_pick_tx(self.uid, driver.as_ref(), probe, info),
                         )),
                         None => pools.acquire_pool(),
                     };
@@ -4425,6 +4441,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         link_up: entry.link_up,
         net_ns_id: entry.net_ns_id,
         ifindex: entry.ifindex,
+        uid: entry.uid,
         promisc: entry.promiscuity != 0,
         allmulti: entry.allmulti != 0,
         name_assign_type: entry.name_assign_type,
@@ -4670,7 +4687,7 @@ fn configure(
         (None, None) => true,
         _ => false,
     };
-    if !same_owner || entry.ifindex != proposed.ifindex {
+    if !same_owner || entry.uid != proposed.uid {
         return Err(ENODEV);
     }
     if rx_mode {

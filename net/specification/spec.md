@@ -747,8 +747,28 @@ NUL. `try_register_with_context` makes the device in the network namespace
 `net_ns_id`: no other one, the initial one included, sees it, hears of it by
 `NETDEV_REGISTER` or gets an event. Sysfs has the devices of every namespace, each
 in the view of its own (`snapshot_for_sysfs`, `snapshot_by_sysfs_key`). It calls them
-by `sysfs_key`, the key but for the `lo` of a namespace. `rps::queue_dev` tells the
-receive queues of that `lo` from those of the others.
+by `sysfs_key`, the key but for the `lo` of a namespace.
+
+```rust
+/// Unique over all namespaces, never reused while the device exists.
+pub struct DevUid(/* u32 */);
+impl DevUid {
+    pub const NONE: Self;
+    pub const fn raw(self) -> u32;
+    pub const fn from_raw(raw: u32) -> Self;
+    pub const fn port(self) -> u32;
+}
+pub fn lookup_uid(uid: DevUid) -> Option<NetIfaceSnapshot>;
+pub fn uid_of(key: &str) -> Option<DevUid>;
+pub fn by_index_in(net_ns_id: u64, ifindex: u32) -> Option<NetIfaceSnapshot>;
+pub fn lookup_port(port: u32) -> Option<NetIfaceSnapshot>;
+pub fn port_of(key: &str) -> Option<u32>;
+pub fn redirect_port(key: &str, ifindex: u32) -> u32;
+```
+
+What the kernel keeps for a device, or about one, has the device's `DevUid` (`NetIfaceSnapshot::uid`), which is its
+`struct net_device *`: it stays the same for as long as the device exists, and no
+program sees it.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -1842,7 +1862,7 @@ wait on hardware under it; a waiter yields its stackful task
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core
 (`macsec::dev::rtnl_lock`) uses it.
 
-`netdev_adj` is Linux's `dev->adj_list`, keyed by ifindex:
+`netdev_adj` is Linux's `dev->adj_list`, keyed by `DevUid`:
 `netdev_upper_dev_link(dev, upper)` / `netdev_master_upper_dev_link` /
 `netdev_upper_dev_unlink` take the two `NetIfaceSnapshot`s and run under
 `rtnl_lock`, with `__netdev_upper_dev_link`'s errnos (-EBUSY self or loop,
@@ -1851,7 +1871,7 @@ an upper already reachable, -EEXIST / -EBUSY for a second master) and
 NETDEV_PRECHANGEUPPER / NETDEV_CHANGEUPPER carrying `ChangeUpperInfo {
 upper_dev, master, linking }` (either refuses a link; the second rolls it
 back; unlink notifies both and cannot fail). The master link is first on the
-upper list; a repeated insert counts `ref_nr`. Queries by ifindex:
+upper list; a repeated insert counts `ref_nr`. Queries by `DevUid`:
 `netdev_has_upper_dev` (= `_all_rcu`, the whole upper stack, as Linux's
 implementation), `netdev_has_any_upper_dev`, `netdev_has_any_lower_dev`,
 `netdev_master_upper_dev_get`, `netdev_upper_devs` / `netdev_lower_devs`
@@ -3241,7 +3261,7 @@ receiving CPU, so a backlog carries merged frames.
   switching CPU only once the old CPU's `input_queue_head` passed the
   flow's `last_qtail`); else `map[reciprocal_scale(hash, len)]`; an offline
   CPU → no steering.
-- `rps::store_rps_map(ifindex, queue, text)` / `show_rps_map`:
+- `rps::store_rps_map(uid, queue, text)` / `show_rps_map`:
   `bitmap_parse` over `nr_cpu_ids` bits (`EINVAL` bad characters,
   `EOVERFLOW` a chunk over 32 bits or bits past `nr_cpu_ids`), the online
   CPUs of the mask, an empty mask removes the map; read as `%*pb`.
@@ -3275,7 +3295,7 @@ receiving CPU, so a backlog carries merged frames.
 - `rps_default_mask` per namespace (`rps::show_rps_default_mask(ns)` /
   `store_rps_default_mask(ns, text)`, `rps_default_mask_sysctl`; no
   isolated CPUs, so `rps_cpumask_housekeeping` keeps the mask):
-  `rps::rx_queue_default_mask(ns, ifindex, queue)` gives a queue created
+  `rps::rx_queue_default_mask(ns, uid, queue)` gives a queue created
   afterwards the mask as its map when it is not empty
   (`rx_queue_add_kobject` → `rx_queue_default_mask`; sysfs calls it for
   every `queues/rx-<n>` it creates).
@@ -3297,14 +3317,14 @@ reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
 
 - Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver registers
   `rps::RxFlowSteer` (`rx_cpu_rmap_lookup` = `cpu_rmap_lookup_index`,
-  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(ifindex, ..)`.
+  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(uid, ..)`.
   When RFS switches a flow to a CPU (`set_rps_cpu`) for a frame with a
   recorded queue on a device with `NETIF_F_NTUPLE` active, and the CPU's
   queue differs and has a flow table whose entry for the hash holds no
   active filter of another flow (`rps_flow_is_active`: fewer than `10 <<
   log` packets processed since), the driver is asked to steer the flow
   there; on success the entry of that queue's table takes the filter id
-  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
+  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(uid,
   rxq, flow_id, filter_id)` tells a driver whether a filter may go.
 
 - UDP: `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb` save the frame's

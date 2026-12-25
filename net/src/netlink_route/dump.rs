@@ -949,7 +949,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         // `link_master_filtered`: -1 selects devices without a master,
         // another index the devices whose master it is.
         if master_idx != 0 {
-            let master = crate::netdev_adj::netdev_master_upper_dev_get(link.ifindex);
+            let master = super::master_ifindex(&link.name);
             let filtered = if master_idx == -1 {
                 master.is_some()
             } else {

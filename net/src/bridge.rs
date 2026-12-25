@@ -624,7 +624,7 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         return Err(EINVAL);
     }
     if bridge_of_port(port_name).is_some()
-        || crate::netdev_adj::netdev_master_upper_dev_get(port.ifindex).is_some()
+        || crate::netdev_adj::netdev_master_upper_dev_get(port.uid).is_some()
     {
         link_ops::set_extack("bridge: port already has a master");
         return Err(EBUSY);

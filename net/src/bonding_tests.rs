@@ -244,7 +244,7 @@ fn smoke_bond_create_enslave_release() -> TestResult {
         // Master adjacency is visible to dumps.
         let s0 = iface::lookup(S0).ok_or("s0 gone")?;
         let bond = iface::lookup(BOND).ok_or("bond gone")?;
-        if crate::netdev_adj::netdev_master_upper_dev_get(s0.ifindex) != Some(bond.ifindex) {
+        if crate::netdev_adj::netdev_master_upper_dev_get(s0.uid) != Some(bond.uid) {
             return Err("slave master adjacency missing");
         }
         if bonding::enslave(BOND, S0) != Err(16) {
@@ -269,7 +269,7 @@ fn smoke_bond_create_enslave_release() -> TestResult {
             return Err("releasing a device that is no slave not -EINVAL");
         }
         let s1 = iface::lookup(S1).ok_or("s1 gone")?;
-        if crate::netdev_adj::netdev_master_upper_dev_get(s1.ifindex).is_some() {
+        if crate::netdev_adj::netdev_master_upper_dev_get(s1.uid).is_some() {
             return Err("released slave still has a master");
         }
         // Without a slave the bond gets a random address again.
