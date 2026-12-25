@@ -178,7 +178,8 @@ the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
 (`CAP_SYS_ADMIN`, once, ≤ 128 bytes); options are `EBUSY` once a keyed
 operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
 when an address is requested); accepted before the key, it answers `ENOKEY`
-until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
+until the parent is keyed, unless the key of the hash is optional (`blake2b-*`,
+`blake2s-*`, `crc32`, `crc32c`). Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
 none of its input, so its message may be of any length. Cipher
@@ -4911,7 +4912,8 @@ local addresses of that namespace only: any other destination is
 set of names for all namespaces whose `net.vsock.ns_mode` is "global", and one
 of its own for each "local" one. A new namespace gets the `child_ns_mode` of the
 one it was made from, which can be set once (`EBUSY`), and to "global" from a
-"global" one only (`EPERM`). AF_VSOCK ports below 1024 need
+"global" one only (`EPERM`); it is written in the namespace itself, a `net.*`
+sysctl like `ip_local_port_range`. AF_VSOCK ports below 1024 need
 CAP_NET_BIND_SERVICE (`EACCES`).
 
 What waits at a receiver is limited. An MPTCP stream holds half of the
