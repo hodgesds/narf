@@ -1701,7 +1701,7 @@ fn route(
         }
         Operation::Scan(_) | Operation::ScanFlagged(..) => {}
     }
-    narf_scheduler::spawn(async move {
+    crate::wiphy_work::spawn(iface.wiphy_id(), async move {
         let _guard = guard;
         execute(iface, admin, namespace, index, operation).await;
     });
@@ -3523,6 +3523,11 @@ async fn current_mlme<F: core::future::Future>(
     }
 }
 
+/// [`run_mlme`] as a task, in its place among the requests of the radio.
+fn spawn_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
+    crate::wiphy_work::spawn(iface.wiphy_id(), run_mlme(iface, ns, index, exec));
+}
+
 async fn run_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
     if !current_link(iface.as_ref(), ns, index) {
         return;
@@ -3776,12 +3781,7 @@ fn mlme_handle(
             if matches!(iface.current_iftype(), 3 | 9) && iface.ap_control_generation().is_some() {
                 return ap_async::defer_frame(iface, admin, deferred, ns, index, cookie, request);
             }
-            narf_scheduler::spawn(run_mlme(
-                iface,
-                ns,
-                index,
-                MlmeExec::MgmtTx { cookie, request },
-            ));
+            spawn_mlme(iface, ns, index, MlmeExec::MgmtTx { cookie, request });
             // Return the cookie synchronously, as cfg80211's nl80211_tx_mgmt does.
             let mut attrs = Vec::new();
             push_attr(&mut attrs, 88, &cookie.to_ne_bytes());
@@ -3794,12 +3794,7 @@ fn mlme_handle(
             reject_unknown(&attrs, &[3, 6, 52, 72, 76])?;
             let bssid = require_peer(&attrs)?;
             let status = u16_attr(&attrs, 72)?.ok_or(EINVAL)?;
-            narf_scheduler::spawn(run_mlme(
-                iface,
-                ns,
-                index,
-                MlmeExec::ExternalAuth { bssid, status },
-            ));
+            spawn_mlme(iface, ns, index, MlmeExec::ExternalAuth { bssid, status });
             Ok(Vec::new())
         }
         AUTHENTICATE | ASSOCIATE | DEAUTHENTICATE | DISASSOCIATE => {
@@ -3916,7 +3911,7 @@ fn sme_command(
                 auth_data: auth_data.unwrap_or(&[]).to_vec(),
                 ie: attr(attrs, 42).unwrap_or(&[]).to_vec(),
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, MlmeExec::Authenticate(request)));
+            spawn_mlme(iface, ns, index, MlmeExec::Authenticate(request));
             Ok(Vec::new())
         }
         ASSOCIATE => {
@@ -3984,7 +3979,7 @@ fn sme_command(
                 control_port: port,
                 privacy: !matches!(bss.security, crate::scan::BssSecurity::Open),
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, MlmeExec::Associate(request)));
+            spawn_mlme(iface, ns, index, MlmeExec::Associate(request));
             Ok(Vec::new())
         }
         _ => {
@@ -4017,7 +4012,7 @@ fn sme_command(
                 }
                 MlmeExec::Disassociate { peer, reason }
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, exec));
+            spawn_mlme(iface, ns, index, exec);
             Ok(Vec::new())
         }
     }
