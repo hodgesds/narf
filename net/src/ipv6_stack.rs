@@ -1729,7 +1729,7 @@ fn icmp6_neighbor(
         by: tx.by,
         src: source,
         proto: NEXT_HEADER_ICMPV6,
-        hash: quoted.map(crate::ipv6::route::Flow6::hash_of),
+        packet: quoted,
         ..Default::default()
     };
     match crate::ipv6::route::lookup_flow_in(net_ns_id, destination, Some(iface_name), &flow) {

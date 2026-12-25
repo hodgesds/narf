@@ -134,6 +134,7 @@ pub mod macvlan;
 #[cfg(any(test, feature = "kernel-test"))]
 mod macvlan_tests;
 pub mod mqtt;
+mod multipath;
 pub mod napi;
 pub mod native_emission;
 pub mod netdev_adj;

@@ -243,9 +243,12 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
                 return Err("the packets of one flow went different ways");
             }
             // An error about a packet of the flow, which is for its sender.
-            let back = Flow6 { src: dst, ..flow };
+            let mut about = [0u8; 40];
+            about[0] = 0x60;
+            about[8..24].copy_from_slice(&dst);
+            about[24..].copy_from_slice(&flow.src);
             let error = Flow6 {
-                hash: Some(back.multipath_hash(&flow.src)),
+                packet: Some(&about),
                 ..Flow6::default()
             };
             if way(&error) != Some(at) {

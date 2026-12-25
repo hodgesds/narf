@@ -3168,7 +3168,7 @@ pub fn connect6_start_in(
         let local_port = pick_local_port6(net_ns_id, local_addr, remote_addr, remote_port)
             .ok_or(errno::EADDRNOTAVAIL as i32)?;
         // The route that the segments are going to take, by this port too.
-        if crate::ipv6::route::has_rules_in(net_ns_id) {
+        if crate::ipv6::route::ports_count_in(net_ns_id) {
             (iface_name, neighbor) = route(local_port)?;
         }
         // An unknown neighbour is asked for when the SYN is sent, which waits

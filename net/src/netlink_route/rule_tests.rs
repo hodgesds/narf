@@ -687,8 +687,7 @@ kernel_test_in!(
 
 /// An IPv6 packet that comes in is looked up by its device, its addresses, flow
 /// label and traffic class, and by the protocol and ports behind its extension
-/// headers. A fragment has no ports, and an ICMPv6 error goes the way of the
-/// packet it is about.
+/// headers. A fragment has no ports.
 fn a_received_ipv6_packet_is_looked_up_by_its_headers() -> TestResult {
     use crate::ipv6::route::Flow6;
     let mut packet = [0u8; 40 + 8 + 40 + 8];
@@ -708,18 +707,10 @@ fn a_received_ipv6_packet_is_looked_up_by_its_headers() -> TestResult {
     if seen(&Flow6::received("rulein0", &packet)) != (0x20, 0x0001_2345, 0xb8, 17, 0, 0) {
         return TestResult::Fail("a fragment has ports");
     }
-    // An error that quotes a packet from 0x40.. to 0x50..
     packet[6] = 58;
-    packet[40] = 1;
-    packet[48..].fill(0);
-    packet[48] = 0x60;
-    packet[54] = 17;
-    packet[56] = 0x40;
-    packet[72] = 0x50;
-    let about = Flow6::hash_of(&packet[48..]);
-    let error = Flow6::received("rulein0", &packet);
-    if error.hash != Some(about) || error.src[0] != 0x20 || error.proto != 58 {
-        return TestResult::Fail("an error does not go the way of the packet it is about");
+    let flow = Flow6::received("rulein0", &packet);
+    if (flow.src[0], flow.proto, flow.packet) != (0x20, 58, Some(&packet[..])) {
+        return TestResult::Fail("an error is not looked up as what it is");
     }
     TestResult::Pass
 }

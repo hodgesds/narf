@@ -122,6 +122,39 @@ pub mod conntrack {
     }
 }
 
+/// `net.{ipv4,ipv6}.fib_multipath_*`: which of the next hops of a route a packet
+/// takes, `narf-net` decides by them.
+pub mod multipath {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `net.ipv4.fib_multipath_hash_seed`, for IPv6 too: what the hashes of flows
+    /// start from, so that hosts with one seed hash alike. Linux default 0: a
+    /// random number of this boot.
+    pub static HASH_SEED: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_policy`: the hash of a flow is that of its
+    /// addresses, flow label and protocol (0), of its addresses, protocol and
+    /// ports (1), as 0 but of what a tunnel carries (2), or of
+    /// [`IPV6_HASH_FIELDS`] (3). Linux default 0.
+    pub static IPV6_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_fields`.
+    pub static IPV6_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `FIB_MULTIPATH_HASH_FIELD_DEFAULT_MASK`: the addresses and the protocol.
+    const DEFAULT_FIELDS: u32 = 0x7;
+    /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
+    pub const ALL_FIELDS: u32 = 0xfff;
+
+    /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`.
+    pub fn ipv6_hash_policy() -> (u32, u32) {
+        (
+            IPV6_HASH_POLICY.load(Ordering::Relaxed),
+            IPV6_HASH_FIELDS.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::collections::BTreeMap;

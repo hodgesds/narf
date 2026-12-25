@@ -665,10 +665,10 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
     f(&mut tables.rules)
 }
 
-/// Whether namespace `net_ns_id` has other rules than the default ones, so that
-/// more than the destination may count.
-pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
-    ROUTES.of(net_ns_id).lock().rules.is_changed()
+/// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
+/// or where a route has several next hops.
+pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
+    crate::multipath::ports_count() || ROUTES.of(net_ns_id).lock().rules.is_changed()
 }
 
 /// The rules of namespace `net_ns_id` in their order, the default ones too.

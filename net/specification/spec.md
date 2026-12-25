@@ -1517,8 +1517,13 @@ preference; a route that has expired, or whose router does not answer, leaves it
 to the next and to shorter prefixes. Routes are listed with each prefix after
 those within it, so the default route is last (`fib6_walk`). Routes of one
 prefix and metric through gateways are siblings: each packet takes one by a hash
-of its addresses, flow label and protocol, an ICMPv6 error by those of the packet
-it is about (`fib6_select_path`), RTM_GETROUTE shows them as one route with
+of its flow (`fib6_select_path`, `multipath`): `net.ipv6.fib_multipath_hash_policy`
+0 takes the addresses, flow label and protocol, 1 the addresses, protocol and
+ports, 2 as 0 what a tunnel (IP in IP, GRE) carries, and 3 what
+`net.ipv6.fib_multipath_hash_fields` names; an ICMPv6 error goes by the packet it
+is about. Both directions of a flow have one hash, which starts from
+`net.ipv4.fib_multipath_hash_seed`, or from a random number of this boot where
+that is 0. RTM_GETROUTE shows them as one route with
 RTA_MULTIPATH, NLM_F_REPLACE replaces them all, and RTM_DELROUTE without a
 gateway removes them all. Under `NLM_F_EXCL` a route of the same prefix and
 metric is `EEXIST`, and one to the same next hop always (`fib6_add_rt2node`). A

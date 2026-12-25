@@ -19,9 +19,10 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES};
 use crate::fib_rules::{RuleFlow, THIS_HOST};
+use crate::multipath::Keys;
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::prefix_trie::At;
-use crate::route::{ports_of, refusal, RouteBy, TABLE_MAIN};
+use crate::route::{refusal, RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
 #[derive(Copy, Clone, Debug)]
@@ -295,9 +296,9 @@ pub struct Flow6<'a> {
     pub proto: u8,
     pub sport: u16,
     pub dport: u16,
-    /// `mp_hash`, where another flow gives it: an ICMPv6 error goes the way of
-    /// the packet it is about ([`Self::hash_of`]).
-    pub hash: Option<u32>,
+    /// The packet itself if it came in, and for an ICMPv6 error from here the
+    /// one that it is about: that goes the way of its flow (`mp_hash`).
+    pub packet: Option<&'a [u8]>,
 }
 
 impl<'a> Flow6<'a> {
@@ -325,75 +326,38 @@ impl<'a> Flow6<'a> {
         }
     }
 
-    /// Of `packet`, whose IPv6 header is whole (`ip6_route_input`,
-    /// `fib6_rules_early_flow_dissect`).
-    fn of_packet(packet: &[u8]) -> Self {
-        let l4 = crate::ipv6_stack::skip_extension_headers(packet[6], &packet[40..]);
-        let (proto, segment) = match l4 {
-            // The dissector looks for no ports in a fragment, not even the first.
-            Some(l4) if l4.fragmented => (l4.proto, None),
-            Some(l4) => (l4.proto, packet.get(40 + l4.offset..)),
-            None => (packet[6], packet.get(40..)),
-        };
-        let (sport, dport) = ports_of(proto, segment.unwrap_or(&[]));
+    /// `packet`, whose IPv6 header is whole, as it came in from `iface`
+    /// (`ip6_route_input`, `fib6_rules_early_flow_dissect`).
+    pub(crate) fn received(iface: &'a str, packet: &'a [u8]) -> Self {
+        let keys = Keys::dissect(packet).map_or_else(Keys::default, |(keys, _)| keys);
         Self {
             by: RouteBy {
                 tos: (packet[0] << 4) | (packet[1] >> 4),
                 ..RouteBy::default()
             },
-            src: address_at(packet, 8),
-            label: u32::from_be_bytes([0, packet[1] & 0x0f, packet[2], packet[3]]),
-            proto,
-            sport,
-            dport,
-            ..Self::default()
-        }
-    }
-
-    /// `packet`, whose IPv6 header is whole, as it came in from `iface`. An
-    /// ICMPv6 error is of the flow of the packet it is about, so that it comes to
-    /// the router that has to hear of it (`ip6_multipath_l3_keys`).
-    pub(crate) fn received(iface: &'a str, packet: &[u8]) -> Self {
-        // `icmpv6_is_err`: types 1 to 4, with the packet after eight bytes.
-        let inner = packet
-            .get(48..)
-            .filter(|inner| inner.len() >= 40 && packet[6] == 58 && matches!(packet[40], 1..=4));
-        Self {
             iif: iface,
-            hash: inner.map(Self::hash_of),
-            ..Self::of_packet(packet)
+            src: keys.src.to_be_bytes(),
+            label: keys.label,
+            proto: keys.proto,
+            sport: keys.sport,
+            dport: keys.dport,
+            packet: Some(packet),
         }
     }
 
-    /// The hash of the flow of `packet`, whose IPv6 header is whole.
-    pub(crate) fn hash_of(packet: &[u8]) -> u32 {
-        Self::of_packet(packet).multipath_hash(&address_at(packet, 24))
+    /// `rt6_multipath_hash`, for the packets to `dst`.
+    pub(super) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
+        let own = Keys {
+            v6: true,
+            src: key(&self.src),
+            dst: key(dst),
+            label: self.label,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+        };
+        crate::multipath::hash(&own, self.packet)
     }
-
-    /// `rt6_multipath_hash` with `fib_multipath_hash_policy` 0: by the
-    /// addresses, the flow label and the protocol.
-    pub(crate) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
-        if let Some(hash) = self.hash {
-            return hash;
-        }
-        let (src, dst) = (key(&self.src), key(dst));
-        // `__flow_hash_consistentify`: both directions of a flow are one.
-        let (src, dst) = (src.min(dst), src.max(dst));
-        let words = [
-            (src >> 64) as u64,
-            src as u64,
-            (dst >> 64) as u64,
-            dst as u64,
-            (u64::from(self.label) << 8) | u64::from(self.proto),
-        ];
-        (crate::ip_output::siphash24(&crate::rps::HASHRND.get(), &words) as u32) >> 1
-    }
-}
-
-fn address_at(packet: &[u8], at: usize) -> [u8; 16] {
-    let mut a = [0u8; 16];
-    a.copy_from_slice(&packet[at..at + 16]);
-    a
 }
 
 /// A route as rtnetlink shows it.
