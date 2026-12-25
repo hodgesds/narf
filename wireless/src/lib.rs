@@ -23,6 +23,7 @@ pub mod association;
 #[cfg(feature = "kernel")]
 pub mod caps;
 pub mod ccmp;
+pub mod conn_monitor;
 pub mod cqm;
 pub mod dfs_csa;
 pub mod eapol;

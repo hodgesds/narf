@@ -37,6 +37,11 @@ pub(in crate::ath9k) struct Owner {
     need_poll: bool,
     cab: bool,
     polls: u8,
+    /// mac80211 polls the access point (`IEEE80211_STA_CONNECTION_POLL`).
+    polling: bool,
+    /// A poll woke the station and no beacon came since. Data goes out, as it
+    /// does in Linux until the next sleep notice.
+    woken: bool,
 }
 impl Owner {
     pub fn new(grant: Arc<Grant>, epoch: u64) -> Self {
@@ -55,7 +60,30 @@ impl Owner {
             need_poll: false,
             cab: false,
             polls: 0,
+            polling: false,
+            woken: false,
         }
+    }
+    /// `ieee80211_recalc_ps`: `ieee80211_powersave_allowed` refuses power save
+    /// for as long as the access point is polled.
+    pub fn connection_poll(&mut self, polling: bool) {
+        self.polling = polling;
+    }
+    /// The Null frame of a poll goes out without the PM bit, so the access
+    /// point takes the station as awake. Power save needs a new notice and,
+    /// like after switching it on, a fresh beacon for the timers.
+    pub fn awake_sent(&mut self) {
+        self.announced = Some(false);
+        self.woken = true;
+        self.awake();
+    }
+    fn awake(&mut self) {
+        self.tim = None;
+        self.poll_wait = None;
+        self.poll_data = None;
+        self.need_poll = false;
+        self.beacon_wait = false;
+        self.cab = false;
     }
     pub fn desired(&self) -> bool {
         self.desired
@@ -69,7 +97,8 @@ impl Owner {
         self.announced != Some(false)
     }
     pub fn data_ready(&self) -> bool {
-        self.pending.is_none() && (self.announced == Some(self.desired) || self.retry.is_some())
+        self.pending.is_none()
+            && (self.announced == Some(self.desired) || self.retry.is_some() || self.woken)
     }
     pub fn active(&self) -> bool {
         self.desired || self.announced != Some(false) || self.pending.is_some()
@@ -101,6 +130,7 @@ impl Owner {
             return None;
         }
         self.tim = Some(tim);
+        self.woken = false;
         self.beacon_wait = false;
         self.polls = 0;
         self.need_poll = tim.unicast;
@@ -155,7 +185,7 @@ impl Owner {
     pub fn next(&mut self, now: u64, epoch: u64) -> Result<Option<Action>, Error> {
         self.tick(now)?;
         self.key_epoch(epoch);
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.polling {
             return Ok(None);
         }
         if self.retry.is_some_and(|at| now >= at) {
@@ -239,12 +269,7 @@ impl Owner {
                 // Off disarms the actual timers. A later enable must wait
                 // for a fresh current beacon and reprogram those timers,
                 // rather than reuse stale TIM facts from the prior doze.
-                self.tim = None;
-                self.poll_wait = None;
-                self.poll_data = None;
-                self.need_poll = false;
-                self.beacon_wait = false;
-                self.cab = false;
+                self.awake();
             }
             return Ok(Some(enabled));
         }
@@ -257,6 +282,7 @@ impl Owner {
     }
     pub fn quiet(&self) -> bool {
         self.desired
+            && !self.polling
             && self.announced == Some(true)
             && self.tim.is_some()
             && self.pending.is_none()

@@ -525,11 +525,13 @@ pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
 ///   facade's `virtio-blk-module-only` suppression leaves the
 ///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (10 keys): every other net key (`bnxt`, `cxgb4`,
+/// NOT valid `"m"` (12 keys): every other net key (`bnxt`, `cxgb4`,
 /// `e100`, `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
-/// `smartpqi`, `vmd` — tracker #3944 remainder) plus `ata_piix` and
+/// `smartpqi`, `vmd` — remainder #3955) plus `ata_piix` and
 /// `pvscsi`, built in only (the SCSI disk layer under them has no
-/// block KABI path yet); `e100` has no module form yet either.
+/// block KABI path yet), and the gpu keys (`amdgpu`, `intel`),
+/// registration-only until the datapath KABI (#3976); `e100` has
+/// no module form yet either. Census: `modules/CONVERSION_CENSUS.md`.
 /// The others split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
