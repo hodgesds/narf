@@ -2,47 +2,47 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+//! Inherited-state reset audit and probe policy (#4268).
+//!
+//! Enumeration parks inherited bus mastering and MSI/MSI-X/PME
+//! delivery (#4158), but parking is not a reset: a function the
+//! previous kernel (Linux, across kexec) left armed may still
+//! hold programmed rings, queues and firmware state. No driver
+//! may adopt that state. For the reset-first classes — storage
+//! (0x01), network (0x02), display (0x03) — a function observed
+//! armed at enumeration may only be probed by a driver with a
+//! reset declaration:
+//!
+//! * [`ResetDeclaration::DriverResets`] — the driver's probe
+//!   resets the function before programming it (NVMe's
+//!   controller reset);
+//! * [`ResetDeclaration::BusResetRequired`] — the bus runs
+//!   `pci_reset_function` (FLR/AF-FLR/PM/bus, in method order)
+//!   and re-parks mastering/interrupts before probe;
+//! * [`ResetDeclaration::NoDma`] — the driver never enables
+//!   mastering, so inherited rings cannot be adopted.
+//!
+//! An undeclared driver is refused for that function (the next
+//! candidate is tried); on a clean firmware boot nothing was
+//! armed, so undeclared drivers probe as before and the audit
+//! records them as undeclared-clean rather than breaking boot.
+//! The same gate applies on re-probe: the armed evidence is
+//! retained, so a detach/rebind cycle cannot launder inherited
+//! state into an adopt-by-accident probe.
+//!
+//! Every enumerated PCIe function gets an [`AuditRecord`]:
+//! inherited armed state, park result, DMA-drain verdict
+//! (PCIe Transactions Pending after mastering clears), the
+//! binding driver and its declaration, probe count and the
+//! policy verdict. [`audit_snapshot`] / [`audit_counts`] expose
+//! it for diagnostics and the kexec quiesce path.
+
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
 use crate::device::BusDevice;
-
-/// Inherited-state reset audit and probe policy (#4268).
-///
-/// Enumeration parks inherited bus mastering and MSI/MSI-X/PME
-/// delivery (#4158), but parking is not a reset: a function the
-/// previous kernel (Linux, across kexec) left armed may still
-/// hold programmed rings, queues and firmware state. No driver
-/// may adopt that state. For the reset-first classes — storage
-/// (0x01), network (0x02), display (0x03) — a function observed
-/// armed at enumeration may only be probed by a driver with a
-/// reset declaration:
-///
-/// * [`ResetDeclaration::DriverResets`] — the driver's probe
-///   resets the function before programming it (NVMe's
-///   controller reset);
-/// * [`ResetDeclaration::BusResetRequired`] — the bus runs
-///   `pci_reset_function` (FLR/AF-FLR/PM/bus, in method order)
-///   and re-parks mastering/interrupts before probe;
-/// * [`ResetDeclaration::NoDma`] — the driver never enables
-///   mastering, so inherited rings cannot be adopted.
-///
-/// An undeclared driver is refused for that function (the next
-/// candidate is tried); on a clean firmware boot nothing was
-/// armed, so undeclared drivers probe as before and the audit
-/// records them as undeclared-clean rather than breaking boot.
-/// The same gate applies on re-probe: the armed evidence is
-/// retained, so a detach/rebind cycle cannot launder inherited
-/// state into an adopt-by-accident probe.
-///
-/// Every enumerated PCIe function gets an [`AuditRecord`]:
-/// inherited armed state, park result, DMA-drain verdict
-/// (PCIe Transactions Pending after mastering clears), the
-/// binding driver and its declaration, probe count and the
-/// policy verdict. [`audit_snapshot`] / [`audit_counts`] expose
-/// it for diagnostics and the kexec quiesce path.
 
 /// A driver's reset posture toward inherited device state.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -112,7 +112,7 @@ impl AuditRecord {
 
 /// Reset-first base classes: storage, network, display.
 pub fn reset_first_class(class: u32) -> bool {
-    matches!((class >> 16) & 0xff, 0x01 | 0x02 | 0x03)
+    matches!((class >> 16) & 0xff, 0x01..=0x03)
 }
 
 static DECLARATIONS: IrqSafeSpinLock<Vec<(&'static str, ResetDeclaration)>> =
