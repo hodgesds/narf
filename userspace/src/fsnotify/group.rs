@@ -13,9 +13,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::inotify;
 use super::mark::{self, Mark};
 use super::object::Object;
+use super::{fanotify, inotify};
 
 /// `enum fsnotify_group_prio`: who is told first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,6 +28,7 @@ pub(crate) enum Priority {
 /// What kind of group it is, and what that kind keeps.
 pub(crate) enum Kind {
     Inotify(inotify::Instance),
+    Fanotify(fanotify::Listener),
 }
 
 /// `struct fsnotify_group`.
@@ -77,9 +78,13 @@ impl Group {
 
     /// `ops->freeing_mark`: `mark` has just ended.
     pub(crate) fn freeing(&self, mark: &Mark) {
-        let Kind::Inotify(instance) = &self.kind;
-        if instance.freeing(mark) {
-            self.wake();
+        match &self.kind {
+            Kind::Inotify(instance) => {
+                if instance.freeing(mark) {
+                    self.wake();
+                }
+            }
+            Kind::Fanotify(_) => {}
         }
     }
 
@@ -90,8 +95,10 @@ impl Group {
 
     /// `fsnotify_destroy_group`: the last descriptor is closed.
     pub(crate) fn close(&self) {
-        let Kind::Inotify(instance) = &self.kind;
-        drop(instance.queue.close());
+        match &self.kind {
+            Kind::Inotify(instance) => drop(instance.queue.close()),
+            Kind::Fanotify(listener) => listener.close(),
+        }
         for mark in self.all_marks() {
             mark::destroy(&mark);
         }

@@ -244,8 +244,10 @@ impl Drop for InotifyFile {
 
 impl InotifyFile {
     fn instance(&self) -> &Instance {
-        let Kind::Inotify(instance) = &self.group.kind;
-        instance
+        match &self.group.kind {
+            Kind::Inotify(instance) => instance,
+            Kind::Fanotify(_) => unreachable!("an inotify file has an inotify group"),
+        }
     }
 }
 

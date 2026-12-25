@@ -9,10 +9,11 @@
 //! A mark is on an object and never on a path ([`object`]). The filesystem calls
 //! say what they did through [`hooks`], and [`tell`] hands it to the marks of the
 //! inode, of the directory it is in, of the mount and of the filesystem, one group
-//! after the other ([`mark`], [`group`]). [`inotify`] turns it into what its
-//! readers get.
+//! after the other ([`mark`], [`group`]). [`inotify`] and [`fanotify`] turn it into
+//! what their readers get.
 
 pub(crate) mod bits;
+pub(crate) mod fanotify;
 pub(crate) mod group;
 pub(crate) mod hooks;
 pub(crate) mod inotify;
@@ -182,9 +183,13 @@ fn tell_group(event: &Event<'_>, hit: &Hit<'_>) -> Result<(), i64> {
     let Some(group) = group else {
         return Ok(());
     };
-    let Kind::Inotify(instance) = &group.kind;
-    instance.handle(group, event, hit);
-    Ok(())
+    match &group.kind {
+        Kind::Inotify(instance) => {
+            instance.handle(group, event, hit);
+            Ok(())
+        }
+        Kind::Fanotify(listener) => listener.handle(group, event, hit),
+    }
 }
 
 /// `__fsnotify_parent`: `event` is about the inode of a file or a directory that
