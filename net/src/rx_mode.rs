@@ -38,6 +38,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use crate::iface::{self, DevUid};
 use crate::rtnl::{rtnl_trylock, wait_for};
 
+const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 
 /// The devices whose mode is still to be passed on, each once.
@@ -79,6 +80,46 @@ pub(crate) fn note_result(result: &mut Result<(), i32>, step: Result<(), i32>) {
 pub(crate) fn retry_busy(mut step: impl FnMut() -> Result<(), i32>) -> Result<(), i32> {
     let done = || Some(step()).filter(|r| *r != Err(EBUSY));
     wait_for(100, done).unwrap_or(Err(EBUSY))
+}
+
+/// `dev_uc_sync` / `dev_mc_sync` and their counterparts: bring what an upper
+/// device has on the address lists of lower device `ifindex` from `have` to
+/// `want`, both `(address, unicast)`. `have` follows every step that worked.
+/// The result is as [`note_result`] says.
+pub(crate) fn push_addrs(
+    net_ns_id: u64,
+    ifindex: u32,
+    have: &mut Vec<([u8; 6], bool)>,
+    want: &[([u8; 6], bool)],
+) -> Result<(), i32> {
+    let mut result = Ok(());
+    let mut kept = Vec::with_capacity(want.len());
+    for (addr, unicast) in core::mem::take(have) {
+        if want.contains(&(addr, unicast)) {
+            kept.push((addr, unicast));
+            continue;
+        }
+        match iface::dev_hw_addr_del(net_ns_id, ifindex, addr, unicast) {
+            // The device's lists were flushed (a namespace move).
+            Ok(()) | Err(ENOENT) => {}
+            r => {
+                kept.push((addr, unicast));
+                note_result(&mut result, r);
+            }
+        }
+    }
+    for (addr, unicast) in want {
+        if kept.contains(&(*addr, *unicast)) {
+            continue;
+        }
+        let r = iface::dev_hw_addr_add(net_ns_id, ifindex, *addr, *unicast);
+        if r.is_ok() {
+            kept.push((*addr, *unicast));
+        }
+        note_result(&mut result, r);
+    }
+    *have = kept;
+    result
 }
 
 fn schedule(delay: u64) {

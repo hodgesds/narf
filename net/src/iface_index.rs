@@ -34,7 +34,7 @@ const PORT_UID: u32 = 1 << 31;
 /// The kernel's own number of a device: unique in the machine over all network
 /// namespaces, and the same for as long as the device exists, wherever it moves.
 /// No program ever sees it or gives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DevUid(u32);
 
 impl DevUid {

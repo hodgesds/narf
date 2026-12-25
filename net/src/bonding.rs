@@ -13,8 +13,8 @@
 //! slave, carrier), `xmit` (its transmit and receive paths), `hash` (its
 //! transmit hash), `monitor` (its works), `options` (`bond_options.c`),
 //! `netlink` (`bond_netlink.c`), `sysfs` (`bond_sysfs.c`), `proc`
-//! (`bond_procfs.c`), `ad` (the LACPDU codec of `bond_3ad.c`) and `alb`
-//! (the load accounting of `bond_alb.c`).
+//! (`bond_procfs.c`), `ad` (`bond_3ad.c`: LACP), `arp` (`bond_main.c`: the
+//! ARP and NS monitor) and `alb` (`bond_alb.c`: balance-tlb, balance-alb).
 //!
 //! # Locking
 //!
@@ -43,15 +43,6 @@
 //! The MTU and the address are set with rtnl taken before the transaction
 //! starts (`DeviceControl::configures_under_rtnl`).
 //!
-//! # What is not here yet
-//!
-//! 802.3ad spreads its traffic by hash over every slave that is up, but does
-//! not negotiate; `balance-tlb` and `balance-alb` pick the
-//! least loaded slave per frame, and `balance-alb` does not balance received
-//! traffic. ARP monitoring and the LACP settings without a state machine
-//! behind them are checked as Linux checks them, then refused
-//! (-EOPNOTSUPP), never stored and ignored.
-//!
 //! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does, but NARF's IPv4
 //! stack sends no IGMP reports, so no frame follows from it.
 
@@ -59,7 +50,9 @@ extern crate alloc;
 
 mod ad;
 mod alb;
+mod arp;
 mod hash;
+mod ioctl;
 mod main;
 mod monitor;
 mod netlink;
@@ -79,7 +72,7 @@ use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
-use crate::netlink_route::link_ops::{LinkReq, RtnlLinkOps};
+use crate::netlink_route::link_ops::{LinkReq, RtnlLinkOps, RtnlSlaveOps};
 use crate::rtnl::rtnl_lock;
 
 pub use ad::{
@@ -87,17 +80,21 @@ pub use ad::{
     LACP_STATE_AGGREGATION, LACP_STATE_COLLECTING, LACP_STATE_DEFAULTED, LACP_STATE_DISTRIBUTING,
     LACP_STATE_EXPIRED, LACP_STATE_SYNC, LACP_STATE_TIMEOUT,
 };
+pub use ioctl::*;
 pub use main::{enslave, release_slave};
 pub use netlink::*;
 pub use proc::{install_proc_hooks, proc_dev_show};
 pub use sysfs::{
-    bonding_sysfs_show, bonding_sysfs_store, masters_show, masters_store, BOND_SYSFS_ATTRS,
+    bonding_slave_sysfs_show, bonding_sysfs_show, bonding_sysfs_store, install_slave_sysfs_hook,
+    masters_show, masters_store, BOND_SLAVE_SYSFS_ATTRS, BOND_SYSFS_ATTRS,
 };
 
 #[cfg(any(test, feature = "kernel-test"))]
+pub use arp::__advance_arp_clock_for_test;
+#[cfg(any(test, feature = "kernel-test"))]
 pub use monitor::{
-    __free_workqueues_for_test, __mii_monitor_for_test, __set_manual_works_for_test,
-    __works_pending_for_test,
+    __ad_work_for_test, __alb_monitor_for_test, __arp_monitor_for_test, __free_workqueues_for_test,
+    __mii_monitor_for_test, __set_manual_works_for_test, __works_pending_for_test,
 };
 
 /// `enum bond_mode` (include/uapi/linux/if_bonding.h).
@@ -130,7 +127,7 @@ const BOND_FOM_FOLLOW: u8 = 2;
 const BOND_PRI_RESELECT_BETTER: u8 = 1;
 const BOND_PRI_RESELECT_FAILURE: u8 = 2;
 
-/// `BOND_MAX_ARP_TARGETS`.
+/// `BOND_MAX_ARP_TARGETS` and `BOND_MAX_NS_TARGETS`.
 const BOND_MAX_ARP_TARGETS: usize = 16;
 /// `BOND_DEFAULT_MIIMON`.
 const BOND_DEFAULT_MIIMON: u32 = 100;
@@ -164,6 +161,7 @@ struct BondParams {
     arp_validate: u32,
     arp_all_targets: u32,
     arp_targets: Vec<[u8; 4]>,
+    ns_targets: Vec<[u8; 16]>,
     fail_over_mac: u8,
     /// `updelay`, `downdelay` and `peer_notif_delay` in `miimon` intervals.
     updelay: u32,
@@ -201,6 +199,7 @@ impl BondParams {
             arp_validate: 0,
             arp_all_targets: 0,
             arp_targets: Vec::new(),
+            ns_targets: Vec::new(),
             fail_over_mac: BOND_FOM_NONE,
             updelay: 0,
             downdelay: 0,
@@ -282,6 +281,13 @@ struct Slave {
     backup: bool,
     /// Received frames are not the bond's (`bond_is_slave_inactive`).
     inactive: bool,
+    /// The 802.3ad port does not collect (`bond_is_slave_rx_disabled`).
+    rx_disabled: bool,
+    /// The role or `rx_disabled` changed and listeners were not told yet.
+    should_notify: bool,
+    should_notify_rx: bool,
+    /// The same for `link`.
+    should_notify_link: bool,
     /// `None` is `SPEED_UNKNOWN` / `DUPLEX_UNKNOWN`.
     speed: Option<u32>,
     duplex: Option<LinkDuplex>,
@@ -292,8 +298,13 @@ struct Slave {
     rx: RxMode,
     /// The VLAN ids, `(protocol, id)`, the bond holds on the device.
     vids: Vec<(u16, u16)>,
-    /// Bytes sent through this slave (balance-tlb / balance-alb).
-    tx_bytes: u64,
+    /// `tlb_info.load`: bytes per second its peers got (balance-tlb,
+    /// balance-alb).
+    tlb_load: u64,
+    /// The port and aggregator of an 802.3ad bond's slave (`ad_info`).
+    ad: ad::AdSlave,
+    /// When something was last sent and received (the ARP monitor).
+    arp: arp::Times,
 }
 
 /// What `BondDev::state` guards.
@@ -305,6 +316,8 @@ struct BondState {
     curr_active: DevUid,
     primary: DevUid,
     force_primary: bool,
+    /// `current_arp_slave`: the slave that probes while none is active.
+    curr_arp_slave: DevUid,
     /// `ndo_open` ran and `ndo_stop` did not since.
     open: bool,
     rr_tx_counter: u32,
@@ -318,6 +331,10 @@ struct BondState {
     /// `bond_sync_rx_mode` runs; it was called again meanwhile.
     rx_syncing: bool,
     rx_changed: bool,
+    /// `ad_info`: 802.3ad.
+    ad: ad::AdBond,
+    /// `alb_info`: balance-tlb and balance-alb.
+    alb: alb::Alb,
 }
 
 impl BondState {
@@ -353,6 +370,9 @@ struct BondDev {
     /// `bond->wq`, ordered: one work of this bond at a time.
     wq: &'static Workqueue,
     mii_work: DelayedWork,
+    arp_work: DelayedWork,
+    alb_work: DelayedWork,
+    ad_work: DelayedWork,
     mcast_work: DelayedWork,
 }
 
@@ -422,6 +442,21 @@ pub fn bond_of_slave(name: &str) -> Option<String> {
         return None;
     }
     bond_of_uid(iface::uid_of(name)?).map(|b| b.name.clone())
+}
+
+/// `IFF_MASTER` of a bond (`bond_setup`) and `IFF_SLAVE` of a slave
+/// (`bond_enslave`) in `dev->flags`.
+pub fn dev_flags(name: &str, uid: DevUid) -> u32 {
+    const IFF_MASTER: u32 = 0x400;
+    const IFF_SLAVE: u32 = 0x800;
+    let mut flags = 0;
+    if is_bond_master(name) {
+        flags |= IFF_MASTER;
+    }
+    if bond_of_uid(uid).is_some() {
+        flags |= IFF_SLAVE;
+    }
+    flags
 }
 
 /// `(mode, miimon, active slave, slaves)` of a bond.
@@ -524,6 +559,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             curr_active: DevUid::NONE,
             primary: DevUid::NONE,
             force_primary: false,
+            curr_arp_slave: DevUid::NONE,
             open: false,
             rr_tx_counter: 0,
             usable: Vec::new(),
@@ -532,9 +568,14 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             rx_mode: RxMode::default(),
             rx_syncing: false,
             rx_changed: false,
+            ad: ad::AdBond::default(),
+            alb: alb::Alb::default(),
         }),
         wq: monitor::alloc_workqueue(),
         mii_work: monitor::mii_work(),
+        arp_work: monitor::arp_work(),
+        alb_work: monitor::alb_work(),
+        ad_work: monitor::ad_work(),
         mcast_work: monitor::mcast_work(),
     });
     {
@@ -619,6 +660,19 @@ pub static BOND_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     fill_info: netlink::bond_fill_info,
     get_iflink: |_| None,
     get_link_net: |_| None,
+};
+
+/// The slaves' side of `bond_link_ops`.
+pub static BOND_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
+    kind: "bond",
+    slave_changelink: netlink::bond_slave_changelink,
+    fill_slave_info: netlink::bond_fill_slave_info,
+    admin_info: &[
+        IFLA_BOND_AD_ACTOR_SYS_PRIO,
+        IFLA_BOND_AD_USER_PORT_KEY,
+        IFLA_BOND_AD_ACTOR_SYSTEM,
+    ],
+    fill_linkxstats: netlink::bond_fill_linkxstats,
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {
