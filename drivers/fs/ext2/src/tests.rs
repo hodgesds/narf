@@ -4042,6 +4042,46 @@ kernel_test_in!(
     smoke_ext4_extent_grow_on_full_volume_is_enospc
 );
 
+/// `ext4_mknod` and `ext4_mkdir` after `inode_init_owner`: a FIFO, a socket and
+/// a directory have their owner and mode from the beginning, and a FIFO is one
+/// buffer for all who open it.
+fn smoke_ext2_new_nodes_are_born_with_owner_and_mode() -> TestResult {
+    use narf_filesystem::{FileType, FsError, NewDirAttrs};
+
+    let Some(root) = mount_root(build_ext2_image(b"data")) else {
+        return TestResult::Fail("mount failed");
+    };
+    for (name, kind) in [("fifo", FileType::Fifo), ("sock", FileType::Socket)] {
+        match poll_once(root.mknod_with_attrs(name, kind, 0, 0o620, 70_000, 80_000)) {
+            Some(Ok(node))
+                if node.stat().mode.file_type == kind
+                    && node.stat().mode.perms == 0o620
+                    && node.owners() == (70_000, 80_000)
+                    && node.fifo_shared().is_some() == (kind == FileType::Fifo) => {}
+            _ => return TestResult::Fail("the new node has another type, owner or mode"),
+        }
+    }
+    let attrs = NewDirAttrs {
+        perms: 0o2700,
+        uid: 70_000,
+        gid: 80_000,
+    };
+    match poll_once(root.mkdir_with_attrs("own", attrs)) {
+        Some(Ok(dir)) if dir.dir_owners() == (70_000, 80_000) && dir.dir_mode() == 0o2700 => {}
+        _ => return TestResult::Fail("the new directory has another owner or mode"),
+    }
+    // Device nodes are not made here.
+    let device = root.mknod("null", FileType::Special, 0x103);
+    if !matches!(poll_once(device), Some(Err(FsError::Unsupported))) {
+        return TestResult::Fail("a device node was made");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_new_nodes_are_born_with_owner_and_mode
+);
+
 // ── ext4 extended attributes and POSIX ACLs ─────────────────────────
 //
 // The driver had no xattr store: every set answered `Unsupported`, so the
@@ -5582,6 +5622,35 @@ fn smoke_ext2_rename_to_moves_directories_across_dirs() -> TestResult {
     }
     if ino(a_ino, b"y").is_none() || ino(b_ino, b"z").is_none() {
         return TestResult::Fail("a refused rename changed a directory");
+    }
+
+    // 4. A directory does not move below itself, straight or further down,
+    // also when it is not the root's child.
+    let Some(Ok(keep)) = poll_once(z.lookup_dir_async("keep")) else {
+        return TestResult::Fail("lookup b/z/keep failed");
+    };
+    for (from, name, into) in [(&root, "b", &b), (&root, "b", &keep), (&b, "z", &keep)] {
+        if poll_once(from.rename_to(name, &**into, "loop", 0)) != Some(Err(FsError::InvalidPath)) {
+            return TestResult::Fail("a directory moved below itself");
+        }
+    }
+    if ino(root_ino, b"b") != Some(b_ino) || links(b_ino) != Some(5) {
+        return TestResult::Fail("a refused rename below itself changed the tree");
+    }
+    // Beside itself it does.
+    if poll_once(z.rename_to("keep", &*a, "keep", 0)) != Some(Ok(())) {
+        return TestResult::Fail("moving b/z/keep to a/keep failed");
+    }
+
+    // 5. A removed directory takes no name.
+    if !matches!(poll_once(b.rmdir("z")), Some(Ok(()))) {
+        return TestResult::Fail("rmdir b/z failed");
+    }
+    if !matches!(poll_once(a.rename_to("y", &*z, "y", 0)), Some(Err(_))) {
+        return TestResult::Fail("a directory moved into a removed one");
+    }
+    if ino(a_ino, b"y").is_none() {
+        return TestResult::Fail("a refused rename removed a name");
     }
     TestResult::Pass
 }

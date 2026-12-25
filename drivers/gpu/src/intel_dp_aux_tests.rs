@@ -304,3 +304,30 @@ fn smoke_intel_dp_aux_channels() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/intel_dp_aux", smoke_intel_dp_aux_channels);
+
+/// A worker whose owner was refused (suspended) forgets the force it waited
+/// for, never the one a transfer on another CPU took after the resume.
+fn smoke_vdd_worker_keeps_a_newer_force() -> TestResult {
+    if VDD.lock().is_some() {
+        return TestResult::Skip("a real panel's VDD is forced");
+    }
+    *VDD.lock() = Some(Vdd {
+        _power: crate::intel_gpu_dc_states::DcRef::none(crate::intel_gpu_dc_states::DcUser::Aux),
+        off_at: 100,
+    });
+    vdd_forget_due(99);
+    let kept = VDD.lock().is_some();
+    vdd_forget_due(100);
+    let left = VDD.lock().take();
+    if !kept {
+        return TestResult::Fail("a force that is not due belongs to a newer transfer");
+    }
+    if left.is_some() {
+        return TestResult::Fail("a due force is forgotten with its power reference");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_dp_aux",
+    smoke_vdd_worker_keeps_a_newer_force
+);

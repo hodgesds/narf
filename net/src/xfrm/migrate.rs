@@ -216,14 +216,11 @@ fn policy_find(
 /// protocol, old addresses and (when given) reqid, and the request's
 /// `if_id` when that is set.
 fn state_find(n: &NetXfrm, m: &UserMigrate, if_id: u32) -> Option<Arc<XfrmState>> {
-    n.states().into_iter().rev().find(|x| {
+    n.state_find_byaddr(&m.old_daddr, &m.old_saddr, m.old_family, |x| {
         x.mode == m.mode
             && x.proto == m.proto
             && (m.reqid == 0 || x.reqid == m.reqid)
             && (if_id == 0 || x.if_id() == if_id)
-            && x.family == m.old_family
-            && addr_equal(&x.daddr, &m.old_daddr, m.old_family)
-            && addr_equal(&x.saddr, &m.old_saddr, m.old_family)
     })
 }
 

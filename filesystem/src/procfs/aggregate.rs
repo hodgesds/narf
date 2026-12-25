@@ -1391,15 +1391,23 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "{} hidraw", crate::hidraw::HIDRAW_MAJOR);
     let _ = writeln!(s);
     let _ = writeln!(s, "Block devices:");
-    let _ = writeln!(s, "  1 ramdisk");
-    let _ = writeln!(s, "  7 loop");
-    let _ = writeln!(s, "  8 sd");
-    let _ = writeln!(s, " 11 sr");
-    let _ = writeln!(s, " 65 sd");
-    let _ = writeln!(s, "{} zram", crate::devfs_zram::ZRAM_MAJOR);
-    let _ = writeln!(s, "252 virtblk");
-    let _ = writeln!(s, "253 device-mapper");
-    let _ = writeln!(s, "259 blkext");
+    let mut block = alloc::vec![
+        (1, "ramdisk"),
+        (7, "loop"),
+        (8, "sd"),
+        (11, "sr"),
+        (65, "sd"),
+        (crate::devfs_zram::ZRAM_MAJOR, "zram"),
+        (252, "virtblk"),
+        (253, "device-mapper"),
+        (259, "blkext"),
+    ];
+    let registered = crate::devfs_block::block_majors();
+    block.extend(registered.iter().map(|m| (m.major, m.name)));
+    block.sort_by_key(|(major, _)| *major);
+    for (major, name) in block {
+        let _ = writeln!(s, "{major:>3} {name}");
+    }
     s.into_bytes()
 }
 

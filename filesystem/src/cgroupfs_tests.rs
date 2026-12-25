@@ -993,6 +993,212 @@ kernel_test_in!(
     smoke_cgroup_pids_fork_is_counted_before_it_joins
 );
 
+/// A controller that is turned on for cgroups with tasks takes the tasks over
+/// (`cgroup_update_dfl_csses`), and one that is turned off leaves them to the
+/// levels above, with the limits there.
+#[cfg(all(feature = "cgroup-pids", feature = "cgroup-cpu"))]
+fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
+    use crate::cgroupfs::{fork_thread_inherit, thread_becomes_leader, thread_exited};
+
+    const PID: u64 = 4_100_000_031;
+    const THREAD: u64 = 4_100_000_032;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let weight = |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).map(|cfg| cfg.weight);
+    let limited =
+        |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).is_some_and(|cfg| cfg.quota != 0);
+    with_root_controller("pids", "t_take_over", |top| {
+        let root = root_dir();
+        let result = (|| {
+            let err = |what: &'static str| move |()| what;
+            write_attr(&root, "cgroup.subtree_control", b"+cpu")
+                .map_err(err("enabling cpu in the root failed"))?;
+            write_attr(top, "cpu.weight", b"200").map_err(err("setting cpu.weight failed"))?;
+            write_attr(top, "cpu.max", b"50000 100000").map_err(err("setting cpu.max failed"))?;
+            let Some(Ok(child)) = poll_once(top.mkdir("c")) else {
+                return Err("mkdir of the child failed");
+            };
+            let Some(Ok(leaf)) = poll_once(child.mkdir("leaf")) else {
+                return Err("mkdir of the leaf failed");
+            };
+            attach_pid(&leaf, PID).map_err(err("attaching the pid failed"))?;
+            fork_thread_inherit(PID, PID, THREAD);
+            for _ in 0..2 {
+                write_attr(top, "cgroup.subtree_control", b"+pids +cpu")
+                    .map_err(err("enabling the controllers failed"))?;
+                let count = |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current");
+                if count(&child).unwrap_or_default().trim() != "2"
+                    || count(top).unwrap_or_default().trim() != "2"
+                {
+                    return Err("pids.current misses tasks that were there before");
+                }
+                write_attr(&child, "cpu.weight", b"50")
+                    .map_err(err("setting the weight failed"))?;
+                if [PID, THREAD].map(weight) != [Some(100); 2] {
+                    return Err("a new cpu.weight does not reach tasks that were there before");
+                }
+                write_attr(top, "cgroup.subtree_control", b"-pids -cpu")
+                    .map_err(err("disabling the controllers failed"))?;
+                if [PID, THREAD].map(weight) != [Some(200); 2]
+                    || ![PID, THREAD].into_iter().all(limited)
+                {
+                    return Err("the levels above lost tasks with the controller");
+                }
+                if count(top).unwrap_or_default().trim() != "2" {
+                    return Err("pids.current of the level above changed");
+                }
+            }
+            thread_becomes_leader(THREAD, PID);
+            if weight(PID) != Some(200) || weight(THREAD).is_some() {
+                return Err("an exec by a thread left its settings with the old id");
+            }
+            thread_exited(THREAD);
+            task_exited(PID);
+            if weight(PID).is_some() || weight(THREAD).is_some() {
+                return Err("an exited task left its limits behind");
+            }
+            if read_attr(top, "pids.current").unwrap_or_default().trim() != "0" {
+                return Err("the exits did not take the counts back");
+            }
+            Ok(())
+        })();
+        thread_exited(THREAD);
+        task_exited(PID);
+        if let Some(child) = top.lookup_dir("c") {
+            let _ = poll_once(child.rmdir("leaf"));
+        }
+        let _ = poll_once(top.rmdir("c"));
+        let _ = write_attr(&root, "cgroup.subtree_control", b"-cpu");
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(msg),
+        }
+    })
+}
+#[cfg(all(feature = "cgroup-pids", feature = "cgroup-cpu"))]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_controllers_take_over_the_tasks
+);
+
+/// A task that was being forked while `cpu` was turned off for its cgroup has the
+/// limits of the levels above, whichever of the two ends first.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_fork_meets_a_controller_that_goes() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const PID: u64 = 4_100_371_103;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let limited =
+        || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
+    for level_goes_first in [true, false] {
+        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let level = controller.new_state(Some(top.clone()));
+        let written = top.write("cpu.max", b"50000 100000").is_ok();
+        // The fork saw both levels, and the one that goes does not know of it.
+        level.on_attach(PID);
+        top.on_attach(PID);
+        if level_goes_first {
+            drop(level);
+            top.post_fork(PID);
+        } else {
+            top.post_fork(PID);
+            drop(level);
+        }
+        let held = limited();
+        top.on_detach(PID);
+        if !written || !held {
+            return TestResult::Fail("a forked task lost the limits of the levels above");
+        }
+        if limited() {
+            return TestResult::Fail("a task that went left its limit behind");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_cpu_fork_meets_a_controller_that_goes
+);
+
+/// A task that is moved has the limits of the cgroup that it leaves until it has
+/// those of the next one, and one that exits has none.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_move_keeps_a_limit() -> TestResult {
+    use crate::cgroupfs::with_chain_states;
+
+    const PID: u64 = 4_100_371_105;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    let limited =
+        || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
+    with_root_controller("cpu", "t_cpu_move", |cg| {
+        let ready = write_attr(cg, "cpu.max", b"50000 100000").is_ok()
+            && attach_pid(cg, PID).is_ok()
+            && limited();
+        // The first half of a move, and the way back.
+        with_chain_states(PID, "cpu", |state| state.on_detach(PID));
+        let held = limited();
+        with_chain_states(PID, "cpu", |state| state.on_attach(PID));
+        task_exited(PID);
+        if !ready {
+            return TestResult::Fail("the cgroup with a limit could not be set up");
+        }
+        if !held {
+            return TestResult::Fail("a task that is being moved has no limit");
+        }
+        if limited() {
+            return TestResult::Fail("an exited task left its limit behind");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_move_keeps_a_limit);
+
+/// A task that is moved while its fork ends has the settings of the cgroup that
+/// it is in, whichever of the two looks last, and none of the one it left.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_fork_meets_a_move() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const PID: u64 = 4_100_371_104;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let weight = || narf_scheduler::cgroup_cpu_config_for_key(PID).map(|config| config.weight);
+    for fork_looks_first in [true, false] {
+        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let from = controller.new_state(Some(top.clone()));
+        let to = controller.new_state(Some(top.clone()));
+        let set =
+            from.write("cpu.weight", b"200").is_ok() && to.write("cpu.weight", b"300").is_ok();
+        if fork_looks_first {
+            from.post_fork(PID);
+            to.on_attach(PID);
+        } else {
+            to.on_attach(PID);
+            from.post_fork(PID);
+            from.on_detach(PID);
+        }
+        to.post_fork(PID);
+        let arrived = weight();
+        let written = from.write("cpu.weight", b"400").is_ok();
+        let kept = weight();
+        to.on_detach(PID);
+        if !set || !written || arrived != Some(300) {
+            return TestResult::Fail("a moved task does not have the weight of its cgroup");
+        }
+        if kept != Some(300) {
+            return TestResult::Fail("the cgroup that a task left still reaches it");
+        }
+        if weight().is_some() {
+            return TestResult::Fail("a task that went left its weight behind");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_fork_meets_a_move);
+
 /// `cgroup.kill` reaches a child that is not in the cgroup yet: the fork sees
 /// the write, at this level or above, until it has ended.
 fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
@@ -4208,13 +4414,13 @@ fn smoke_cgroup_post_fork_freezes() -> TestResult {
             return Err("mkdir failed");
         };
         attach_pid(&dir, PID).map_err(|()| "attaching the process failed")?;
-        post_fork(PID, PID);
+        post_fork(PID);
         if !take_freeze_calls().is_empty() {
             return Err("a task whose cgroup is not frozen was told to freeze");
         }
         write_attr(&dir, "cgroup.freeze", b"1").map_err(|()| "cgroup.freeze failed")?;
         let _ = take_freeze_calls();
-        post_fork(PID, PID);
+        post_fork(PID);
         if take_freeze_calls() != [(PID, true)] {
             return Err("a new task did not freeze with its cgroup");
         }

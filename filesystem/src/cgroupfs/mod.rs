@@ -149,8 +149,13 @@ static NEXT_CGROUP_INO: core::sync::atomic::AtomicU64 =
 static NEXT_CGROUP_ATTR_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x3000_0000);
 
-/// Linux `cgroup_mutex`: one change of the tree at a time, so that a limit of the
-/// hierarchy is compared with what the `mkdir` before has counted.
+/// Linux `cgroup_mutex`: one change at a time of the tree, of where tasks are and
+/// of which controllers a level has. A limit of the hierarchy is compared with
+/// what the `mkdir` before has counted, and a level that gets a controller has
+/// the same tasks until it has taken them over. Forks and exits do not wait for
+/// it: what must not come next to them holds [`Attach`] as well, which is taken
+/// after this. The settings of `cpu` and `cpuset`, for which Linux has
+/// `cfs_constraints_mutex` and `cpuset_mutex`, are written under it as well.
 static CGROUP_MUTEX: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 /// Runtime toggle for the `CGEVT` populated-transition trace (kernel cmdline
@@ -1361,7 +1366,8 @@ fn vet_migration_dst(dst: &Arc<Cgroup>) -> Result<(), FsError> {
 
 /// Move process `pid` and all its threads into `dst`; if that fails the process
 /// stays put. The `cgroup.procs`-write path. `judge` decides whether the process
-/// may come out of the cgroup it is in, and it comes out of no other.
+/// may come out of the cgroup it is in, and it comes out of no other. A write
+/// holds [`CGROUP_MUTEX`].
 fn place(
     pid: u64,
     dst: &Arc<Cgroup>,
@@ -1651,30 +1657,34 @@ pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || cgroup_of(parent_pid));
 }
 
-/// Linux `cgroup_post_fork`: the thread `tid` of the process `tgid` (`tid ==
-/// tgid` for a leader) is in its cgroup, its ids are published and it has not run
-/// yet. Its placement came before that, when no controller and no freezer could
-/// reach the task, so what they do to the tasks of the cgroup reaches it now.
-/// Neither a move nor a write to `cgroup.freeze` comes in between.
-pub fn post_fork(tid: u64, tgid: u64) {
+/// Linux `cgroup_post_fork`: the thread `tid` is in its cgroup, its ids are
+/// published and it has not run yet. Its placement came before that, when neither
+/// the scheduler nor the freezer could reach the task, so what they do to the
+/// tasks of the cgroup reaches it now. Nothing that holds [`Attach`] comes in
+/// between, and what came after the placement has found the task there.
+pub fn post_fork(tid: u64) {
     let _change = Change::begin();
-    #[cfg(feature = "cgroup-cpuset")]
-    {
-        // A cgroup without the controller is in the cpuset of the nearest one
-        // above it that has it.
-        let mut level = Some(thread_cgroup_of(tid, tgid));
-        while let Some(cg) = level {
-            if let Some(state) = snapshot_ctrl_state(&cg, "cpuset") {
-                state.post_fork(tid);
-                break;
-            }
-            level = cg.parent.clone();
-        }
-    }
-    if thread_cgroup_of(tid, tgid).effective_frozen() {
+    let Some(cgroup) = placement(tid) else {
+        return;
+    };
+    settle(tid, &cgroup);
+    if cgroup.effective_frozen() {
         let hook = *FREEZE_HOOK.lock();
         if let Some(freeze) = hook {
             freeze(tid, true);
+        }
+    }
+}
+
+/// The thread `tid`, which is in `cgroup`, has the `cpu` and `cpuset` settings of
+/// the moment: a write to those files waits for no [`Change`]. A cgroup without the
+/// controller leaves its tasks to the nearest one above it that has it.
+fn settle(tid: u64, cgroup: &Arc<Cgroup>) {
+    let chain = charge_chain(cgroup);
+    for name in ["cpu", "cpuset"] {
+        let nearest = chain.iter().find_map(|cg| snapshot_ctrl_state(cg, name));
+        if let Some(state) = nearest {
+            state.post_fork(tid);
         }
     }
 }
@@ -1887,7 +1897,8 @@ pub fn attach_thread_by_path(
 
 /// The kernel's own move of the process `pid` into the cgroup at `path`
 /// (cgroupfs-relative, e.g. `/system.slice/foo.service`; `""` or `"/"` = the
-/// root cgroup): nobody's permission is asked.
+/// root cgroup): nobody's permission is asked. For a time when nobody else
+/// changes the hierarchy.
 pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
     let cur = cgroup_by_path(path).ok_or(FsError::NotFound)?;
     place(pid, &cur, |_| Ok(()))
@@ -1899,16 +1910,17 @@ pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
 /// leader before. Here the leader's id goes there, and `tid` counts no more.
 pub fn thread_becomes_leader(tid: u64, pid: u64) {
     let _change = Change::begin();
-    let Some(cgroup) = THREAD_CGROUP.lock().get(&tid).cloned() else {
+    let Some(cgroup) = THREAD_CGROUP.lock().remove(&tid) else {
         return;
     };
-    // One of the two is counted at any time, and the cgroup is not empty.
+    // As in an exit, it has no place any more when the levels hear of it. One of
+    // the two is counted at any time, and the cgroup is not empty.
     detach_chain(&cgroup, tid);
     let src = task_cgroup(pid);
     let moved = move_process(pid, src.as_ref(), &cgroup, false);
     debug_assert!(moved.is_ok(), "nothing else moves the process now");
+    settle(pid, &cgroup);
     THREAD_TGID.lock().remove(&tid);
-    drop(THREAD_CGROUP.lock().remove(&tid));
     cgroup.forget(&cgroup.threads, tid);
     cgroup.notify_events();
 }
@@ -2782,10 +2794,27 @@ fn vet_subtree_control_enable(cg: &Arc<Cgroup>, enable: &[&'static str]) -> Resu
     Ok(())
 }
 
+/// Every thread in `top` and below it.
+fn subtree_tids(top: &Arc<Cgroup>) -> Vec<u64> {
+    let mut tids = Vec::new();
+    cgroup_tids(top, &mut tids);
+    for below in top.descendants() {
+        cgroup_tids(&below, &mut tids);
+    }
+    tids
+}
+
+/// Where the thread `tid` is; `None` once it has exited.
+fn placement(tid: u64) -> Option<Arc<Cgroup>> {
+    // One lock at a time.
+    let own = { THREAD_CGROUP.lock().get(&tid).cloned() };
+    own.or_else(|| TASK_CGROUP.lock().get(&tid).cloned())
+}
+
 /// Parse and apply a `cgroup.subtree_control` write: `+ctrl`/`-ctrl`
 /// tokens. A controller can only be enabled if it is available to this
 /// cgroup (in `cgroup.controllers`). Toggling propagates the controller
-/// state onto/off existing children, and the tasks below follow
+/// state onto/off existing children, with the tasks that they have
 /// (`cgroup_update_dfl_csses`): from then on the controller counts and governs
 /// them where its nearest state is now.
 fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
@@ -2825,7 +2854,9 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     }
 
     let maker = Mover::current().fsids();
-    // No task comes, goes or is being made meanwhile, nor is any moved.
+    // No task comes, goes or is being made meanwhile, nor is any moved: each
+    // state hears of each task once. The controllers' callbacks run with no lock
+    // of the tree held.
     let _attach = Attach::lock();
     let newly_enabled: Vec<&'static str> = {
         let enabled = cg.enabled.lock();
@@ -2837,111 +2868,74 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     };
     vet_subtree_control_enable(cg, &newly_enabled)?;
 
-    // `children` before `enabled`, as `mkdir` takes them.
-    let children = cg.children.lock();
-    let enabled = cg.enabled.lock();
-    // Linux refuses to withdraw a controller while a child still delegates
-    // it to its own descendants. Otherwise that child would advertise an
-    // enabled controller which is no longer available from its parent.
-    for (&name, &enable) in &changes {
-        if !enable
-            && enabled.contains(name)
-            && children
-                .values()
-                .any(|child| child.enabled.lock().contains(name))
-        {
-            return Err(FsError::Busy);
+    let (mut on, mut off) = (Vec::new(), Vec::new());
+    // `children` before `enabled`, as `mkdir` takes them. A child that is made
+    // from here on starts with what `enabled` says.
+    let below: Vec<Arc<Cgroup>> = {
+        let children = cg.children.lock();
+        let mut enabled = cg.enabled.lock();
+        // Linux refuses to withdraw a controller while a child still delegates
+        // it to its own descendants. Otherwise that child would advertise an
+        // enabled controller which is no longer available from its parent.
+        for (&name, &enable) in &changes {
+            if !enable
+                && enabled.contains(name)
+                && children
+                    .values()
+                    .any(|child| child.enabled.lock().contains(name))
+            {
+                return Err(FsError::Busy);
+            }
         }
-    }
-    let changed: Vec<&'static str> = changes
-        .iter()
-        .filter(|&(name, &enable)| enable != enabled.contains(name))
-        .map(|(&name, _)| name)
-        .collect();
-    drop((enabled, children));
-
-    // A controller's callbacks run with no lock of the tree held. No other write
-    // to a `cgroup.subtree_control` comes in between.
-    let tasks = if changed.is_empty() {
-        Vec::new()
-    } else {
-        tasks_below(cg)
+        for (name, enable) in changes {
+            if enable && enabled.insert(name) {
+                on.push(name);
+            } else if !enable && enabled.remove(name) {
+                off.push(name);
+            }
+        }
+        children.values().cloned().collect()
     };
-    for_each_state_of(&tasks, &changed, |state, id| state.on_detach(id));
 
-    let children = cg.children.lock();
-    let mut enabled = cg.enabled.lock();
-    for (name, enable) in changes {
-        if enable && enabled.insert(name) {
-            if let Some(ctrl) = controller::find(name) {
-                let parent_cs = cg.ctrl_state.lock().get(name).cloned();
-                for child in children.values() {
-                    // A threaded child only takes threaded controllers (the
-                    // mixable root can distribute both kinds).
-                    if child.is_threaded() && !is_threaded_controller(name) {
-                        continue;
-                    }
-                    let state = ctrl.new_state(parent_cs.clone());
-                    child.add_files(state.files(), maker);
-                    mutate_ctrl_state(child, |states| {
-                        states.entry(name).or_insert(state);
-                    });
-                }
+    for name in on {
+        let Some(ctrl) = controller::find(name) else {
+            continue;
+        };
+        let parent_cs = snapshot_ctrl_state(cg, name);
+        for child in &below {
+            // A threaded child only takes threaded controllers (the mixable
+            // root can distribute both kinds).
+            if child.is_threaded() && !is_threaded_controller(name) {
+                continue;
             }
-        } else if !enable && enabled.remove(name) {
-            for child in children.values() {
-                let removed = mutate_ctrl_state(child, |states| states.remove(name));
-                // Pages still charged to the child's memory cgroup keep
-                // uncharging it (and its ancestors) until they are freed.
-                #[cfg(feature = "cgroup-memory")]
-                if let Some(state) = removed.filter(|_| name == "memory") {
-                    memory::offline_memcg(&state);
-                }
-                #[cfg(not(feature = "cgroup-memory"))]
-                drop(removed);
+            let state = ctrl.new_state(parent_cs.clone());
+            child.add_files(state.files(), maker);
+            mutate_ctrl_state(child, |states| {
+                states.entry(name).or_insert_with(|| state.clone());
+            });
+            for tid in subtree_tids(child) {
+                state.on_enable(tid);
             }
         }
     }
-    drop((enabled, children));
-    for_each_state_of(&tasks, &changed, |state, id| state.on_attach(id));
+    for name in off {
+        for child in &below {
+            let Some(state) = mutate_ctrl_state(child, |states| states.remove(name)) else {
+                continue;
+            };
+            // Pages still charged to the child's memory cgroup keep
+            // uncharging it (and its ancestors) until they are freed.
+            #[cfg(feature = "cgroup-memory")]
+            if name == "memory" {
+                memory::offline_memcg(&state);
+            }
+            // The levels above have the tasks alone from now on.
+            for tid in subtree_tids(child) {
+                state.on_disable(tid);
+            }
+        }
+    }
     Ok(())
-}
-
-/// The cgroups below `cg` that have tasks, each with their Linux ids.
-fn tasks_below(cg: &Arc<Cgroup>) -> Vec<(Arc<Cgroup>, Vec<u64>)> {
-    let mut tasks = Vec::new();
-    for below in cg.descendants() {
-        let mut ids = Vec::new();
-        cgroup_tids(&below, &mut ids);
-        if !ids.is_empty() {
-            tasks.push((below, ids));
-        }
-    }
-    tasks
-}
-
-/// Call `f` for each of `tasks` with the state that each controller in `names`
-/// has on every level of the task's chain, from its cgroup up.
-fn for_each_state_of(
-    tasks: &[(Arc<Cgroup>, Vec<u64>)],
-    names: &[&'static str],
-    f: impl Fn(&dyn ControllerState, u64),
-) {
-    for (cg, ids) in tasks {
-        let mut states = Vec::new();
-        for level in charge_chain(cg) {
-            states.extend(
-                names
-                    .iter()
-                    .filter_map(|&name| snapshot_ctrl_state(&level, name)),
-            );
-        }
-        for &id in ids {
-            for state in &states {
-                f(&**state, id);
-            }
-        }
-    }
 }
 
 // ── Freeze / kill (delegated to the signal subsystem) ───────────────
@@ -3302,29 +3296,26 @@ impl FileOps for CgroupAttrFile {
             FileKind::Ctrl(_, file) => file,
             FileKind::CpuStatBase => "cpu.stat",
         };
-        let current;
-        let opener = match &self.opener {
-            Some(opener) => opener,
-            None => {
-                current = Mover::current();
-                &current
-            }
-        };
-        if let Err(e) = root_flags::check_file_write(opener.ns(), &self.cg, name) {
-            return Box::pin(async move { Err(e) });
-        }
-        let r = match &self.kind {
-            FileKind::Core(f) => store_core(&self.cg, *f, buf, opener),
-            FileKind::Ctrl(ctrl, file) => {
-                let st = snapshot_ctrl_state(&self.cg, ctrl);
-                match st {
-                    Some(s) => s.write(file, buf).map(|()| buf.len()),
-                    None => Err(FsError::NotFound),
+        let opener = self.opener.clone().unwrap_or_else(Mover::current);
+        Box::pin(async move {
+            root_flags::check_file_write(opener.ns(), &self.cg, name)?;
+            // The other controllers keep their settings consistent themselves.
+            let _one_at_a_time = match &self.kind {
+                FileKind::Core(_) | FileKind::Ctrl("cpu" | "cpuset", _) => {
+                    Some(CGROUP_MUTEX.lock().await)
                 }
+                _ => None,
+            };
+            match &self.kind {
+                FileKind::Core(f) => store_core(&self.cg, *f, buf, &opener),
+                FileKind::Ctrl(ctrl, file) => {
+                    let state = snapshot_ctrl_state(&self.cg, ctrl).ok_or(FsError::NotFound)?;
+                    state.write(file, buf)?;
+                    Ok(buf.len())
+                }
+                FileKind::CpuStatBase => Err(FsError::ReadOnly),
             }
-            FileKind::CpuStatBase => Err(FsError::ReadOnly),
-        };
-        Box::pin(async move { r })
+        })
     }
 
     fn stat(&self) -> Stat {

@@ -681,6 +681,9 @@ struct Slot {
     /// clock hand sweeps past. An entry survives an eviction pass iff
     /// it was referenced since the last sweep (second chance).
     referenced: bool,
+    /// The number of this folio's entry in [`Inner::clock`], or of the one it
+    /// gets once it is filled.
+    queued: u64,
 }
 
 impl Slot {
@@ -690,22 +693,19 @@ impl Slot {
             SlotState::Filling { pages, .. } => *pages,
         }
     }
-
-    /// Whether a resident folio is here and lies on `node`.
-    fn is_on(&self, node: usize) -> bool {
-        matches!(&self.state, SlotState::Resident { folio, .. } if folio.node() == node)
-    }
 }
 
 /// The CLOCK rings of the resident keys, one for each NUMA node, as Linux has a
 /// `lruvec` for each: reclaim for a node passes over the pages of that node alone.
 ///
-/// A key whose folio is gone, or lies on another node now, is stale in its ring and
-/// goes when the hand reaches it.
+/// An entry is a key and the number that its slot had when it was queued
+/// ([`Slot::queued`]). If the slot has another one now, or is gone, so is that
+/// folio: the entry is stale and goes when the hand reaches it, or before
+/// ([`Inner::drop_stale_entries`]). So a folio has one entry, on its own node.
 #[derive(Debug)]
 struct Rings {
     /// By node, up to the highest one that had a folio here.
-    nodes: Vec<VecDeque<PageKey>>,
+    nodes: Vec<VecDeque<(PageKey, u64)>>,
     /// The node that an eviction without a node in mind looks at next.
     next: usize,
 }
@@ -718,11 +718,16 @@ impl Rings {
         }
     }
 
-    fn push(&mut self, node: usize, key: PageKey) {
+    fn push(&mut self, node: usize, key: PageKey, queued: u64) {
         if self.nodes.len() <= node {
             self.nodes.resize_with(node + 1, VecDeque::new);
         }
-        self.nodes[node].push_back(key);
+        self.nodes[node].push_back((key, queued));
+    }
+
+    /// The entries of all nodes, stale ones included.
+    fn len(&self) -> usize {
+        self.nodes.iter().map(VecDeque::len).sum()
     }
 
     /// The rings to look at for `node`; `None` for all.
@@ -764,6 +769,30 @@ struct Untagged {
 }
 
 impl Inner {
+    /// `removed` folios just left the index, and their entries are still in the
+    /// rings. Drop stale entries once there are more of them than live ones, with
+    /// about as much work as the removal took, so that the rings do not outgrow
+    /// the index. Each ring gets its share of the work by its length.
+    fn drop_stale_entries(&mut self, removed: usize) {
+        const SPARE: usize = 64;
+        let entries = self.clock.len();
+        if entries <= 2 * self.folios.len() + SPARE {
+            return;
+        }
+        let looks = entries.min(2 * removed + SPARE);
+        for ring in &mut self.clock.nodes {
+            for _ in 0..(ring.len() * looks).div_ceil(entries) {
+                let Some((key, queued)) = ring.pop_front() else {
+                    break;
+                };
+                let slot = self.folios.get(&key);
+                if slot.is_some_and(|slot| slot.queued == queued) {
+                    ring.push_back((key, queued));
+                }
+            }
+        }
+    }
+
     /// The resident slot at `key` left the index: drop its tags. Returns
     /// whether it was dirty (a cancelled writeback) and the tasks waiting
     /// for its writeback, which the caller wakes once the lock is dropped.
@@ -1236,6 +1265,7 @@ impl PageCache {
                                     waiters: Vec::new(),
                                 },
                                 referenced: false,
+                                queued: ticket,
                             },
                         );
                         break ticket;
@@ -1314,7 +1344,7 @@ impl PageCache {
                 SlotState::Filling { waiters, .. } => waiters,
                 SlotState::Resident { .. } => unreachable!("checked above"),
             };
-            g.clock.push(node, head);
+            g.clock.push(node, head, ticket);
             g.resident_pages = g.resident_pages.saturating_add(page_count);
             writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
             self.enforce_limits(&mut g, page_count);
@@ -1407,21 +1437,28 @@ impl PageCache {
                 if let Some(old) = &untagged.0 {
                     writeback::node_stat_mod(old.node(), NodeStat::FilePages, -(old_pages as i64));
                     if old.node() != node {
-                        g.clock.push(node, key);
+                        // Its entry is in the other ring, and stale from now on.
+                        let queued = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+                        if let Some(slot) = g.folios.get_mut(&key) {
+                            slot.queued = queued;
+                        }
+                        g.clock.push(node, key, queued);
                     }
                 }
                 writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
                 replaced = Some((old_pages, untagged));
             }
             None => {
+                let queued = self.next_ticket.fetch_add(1, Ordering::Relaxed);
                 g.folios.insert(
                     key,
                     Slot {
                         state: fresh,
                         referenced: false,
+                        queued,
                     },
                 );
-                g.clock.push(node, key);
+                g.clock.push(node, key, queued);
                 g.resident_pages = g.resident_pages.saturating_add(page_count);
                 writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
             }
@@ -1536,26 +1573,25 @@ impl PageCache {
         let ring = &mut inner.clock.nodes[node];
         let scan = ring.len().min(MAX_SCAN);
         let mut victim = None;
-        let mut fallback_clean: Option<PageKey> = None;
+        let mut fallback_clean: Option<(PageKey, u64)> = None;
         for _ in 0..scan {
-            let Some(k) = ring.pop_front() else {
+            let Some((k, queued)) = ring.pop_front() else {
                 break;
             };
-            match inner.folios.get_mut(&k) {
-                // Stale queue entry (removed, refilled on another node, or
-                // replaced by a ticket whose eventual publish requeues the
-                // key) — drop it.
+            let slot = inner.folios.get_mut(&k);
+            match slot.filter(|slot| slot.queued == queued) {
+                // Stale queue entry (removed, or replaced by a later folio or
+                // ticket with an entry of its own) — drop it.
                 None => {}
-                Some(slot) if !slot.is_on(node) => {}
                 Some(slot) if !Self::evictable(slot, max_pages) => {
-                    ring.push_back(k); // not currently evictable — keep
+                    ring.push_back((k, queued)); // not currently evictable — keep
                 }
                 Some(slot) if slot.referenced => {
                     // Second chance: clear the bit, requeue, remember it
                     // as a clean fallback if the window yields no cold page.
                     slot.referenced = false;
-                    fallback_clean.get_or_insert(k);
-                    ring.push_back(k);
+                    fallback_clean.get_or_insert((k, queued));
+                    ring.push_back((k, queued));
                 }
                 Some(_) => {
                     victim = Some(k); // cold + clean → evict
@@ -1566,8 +1602,8 @@ impl PageCache {
         if victim.is_none() {
             // No cold clean page in the window: evict the first clean one seen
             // (it was requeued, so pull it back out).
-            if let Some(k) = fallback_clean {
-                if let Some(pos) = ring.iter().position(|&q| q == k) {
+            if let Some((k, queued)) = fallback_clean {
+                if let Some(pos) = ring.iter().position(|&q| q == (k, queued)) {
                     ring.remove(pos);
                 }
                 victim = Some(k);
@@ -2112,11 +2148,10 @@ impl PageCache {
                 }
                 wake.extend(untagged.waiters);
             }
+            g.drop_stale_entries(removed.len());
         }
         // Frames return to the buddy (when last referenced) outside the lock.
         drop(removed);
-        // The CLOCK queue keeps the removed keys; eviction drops a key whose
-        // folio is gone when it reaches it.
         for w in wake {
             w.wake();
         }
@@ -2189,6 +2224,7 @@ impl PageCache {
                 }
                 wake.extend(untagged.waiters);
             }
+            g.drop_stale_entries(removed.len());
         }
         if cancelled_pages > 0 {
             // Charge the cancellation to the removing task, outside the
@@ -2258,6 +2294,7 @@ impl PageCache {
                     removed.push(folio);
                 }
             }
+            g.drop_stale_entries(removed.len());
         }
         // Frames return to the buddy outside the lock.
         drop(removed);
@@ -2288,6 +2325,12 @@ impl PageCache {
         for w in wake {
             w.wake();
         }
+    }
+
+    /// Entries of the CLOCK rings, stale ones included.
+    #[doc(hidden)]
+    pub fn __clock_len_for_test(&self) -> usize {
+        self.inner.lock().clock.len()
     }
 
     /// Number of clean (evictable) resident pages — what this cache can
@@ -2357,11 +2400,13 @@ impl PageCache {
             });
             for _ in 0..CHUNK.min(*scan) {
                 *scan -= 1;
-                let Some(key) = g.clock.nodes.get_mut(node).and_then(VecDeque::pop_front) else {
+                let entry = g.clock.nodes.get_mut(node).and_then(VecDeque::pop_front);
+                let Some((key, queued)) = entry else {
                     *scan = 0;
                     break;
                 };
-                let Some(slot) = g.folios.get_mut(&key) else {
+                let slot = g.folios.get_mut(&key);
+                let Some(slot) = slot.filter(|slot| slot.queued == queued) else {
                     continue; // stale, as in `evict_one_cold_clean`
                 };
                 let SlotState::Resident {
@@ -2373,9 +2418,6 @@ impl PageCache {
                 else {
                     continue;
                 };
-                if folio.node() != node {
-                    continue;
-                }
                 let within = |folio: &CacheFolio| {
                     memcg == 0
                         || narf_memory::memcg::frame_within(folio.frame.start_address(), memcg)
@@ -2393,7 +2435,7 @@ impl PageCache {
                     }
                     continue;
                 }
-                g.clock.push(node, key);
+                g.clock.push(node, key, queued);
             }
         }
         FileReclaimed { freed, dirty }

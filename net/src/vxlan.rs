@@ -684,11 +684,11 @@ fn vxlan_hard_start_xmit(
     payload.extend_from_slice(&header);
     payload.extend_from_slice(frame);
     // Source port: hash of inner MACs into the configured range
-    // (default 32768..=60999, `vxlan_src_port`).
-    let (lo, hi) = if dev.params.src_port_min != 0 {
+    // (default `ip_local_port_range`, `udp_flow_src_port`).
+    let (lo, hi) = if dev.params.src_port_min < dev.params.src_port_max {
         (dev.params.src_port_min, dev.params.src_port_max)
     } else {
-        (32768, 60999)
+        crate::local_ports::range(dev.net_ns_id)
     };
     let hash = u32::from(frame[5]) ^ (u32::from(frame[11]) << 8);
     let src_port = lo + (hash % u32::from(hi - lo + 1)) as u16;

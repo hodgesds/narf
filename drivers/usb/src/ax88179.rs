@@ -871,12 +871,12 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     // exists — otherwise the BMSR poll is the carrier source).
     sample_link(&device, idx).await;
     let pump_dev = device.clone();
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(device.controller_id(), async move {
         rx_pump(pump_dev, idx).await;
     });
     if int_dci.is_some() {
         let status_dev = device.clone();
-        narf_scheduler::spawn(async move {
+        crate::giveback::spawn_giveback(device.controller_id(), async move {
             status_task(status_dev, idx).await;
         });
     }
@@ -951,7 +951,8 @@ const MATCHES: &[UsbClassMatch] = &[UsbClassMatch::vid_pid(0x0B95, 0x1790)];
 fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbProbeError> {
     // The registry probe is synchronous, but bind needs async
     // control transfers — spawn it (xpad precedent, same as r8152).
-    narf_scheduler::spawn_stackful(async move {
+    let key = (device.controller_id(), device.slot_id());
+    crate::class_registry::spawn_probe(key, async move {
         use core::fmt::Write;
         if bind(device).await.is_err() {
             let _ = writeln!(

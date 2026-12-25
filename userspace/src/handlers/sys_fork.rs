@@ -531,7 +531,6 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     cgroup_post_fork(
         child_tid.raw(),
         child_pid.raw(),
-        child_pid.raw(),
         Some(cgroup_fork),
     );
     // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child

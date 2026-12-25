@@ -1384,6 +1384,8 @@ pub struct TcpmPort {
     /// AttachedSrc once. Used by the Alt-Mode hook to decide whether
     /// the partner is ready for VDM.
     contract_announced: AtomicU8,
+    /// See [`Self::lock_work`].
+    work: narf_lib::mutex::Mutex<()>,
 }
 
 impl TcpmPort {
@@ -1409,7 +1411,17 @@ impl TcpmPort {
             state: AtomicU8::new(PortState::Unattached as u8),
             label,
             contract_announced: AtomicU8::new(0),
+            work: narf_lib::mutex::Mutex::new(()),
         }
+    }
+
+    /// Hold the port for one step of the port, the cable or an
+    /// alternate-mode task: they run on any CPU and share the chip, whose
+    /// operations take several register accesses, its receive FIFO, and the
+    /// port state that decides whose message is next. Linux runs all of
+    /// them on the port's one `kthread_worker`, under `port->lock`.
+    pub async fn lock_work(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
+        self.work.lock().await
     }
 
     pub fn state(&self) -> PortState {
@@ -1891,6 +1903,37 @@ pub(crate) mod tests {
         "drivers/usbpd/tcpm",
         smoke_tcpmport_classifies_source_when_sees_rd
     );
+
+    /// The port, cable and alternate-mode tasks run on any CPU, and only one
+    /// of them is in a step of the port.
+    fn smoke_tcpmport_one_step_at_a_time() -> TestResult {
+        use core::future::Future;
+        use core::task::{Context, Waker};
+        let port = TcpmPort::new(
+            Arc::new(FakeChip::new(CcStatus {
+                cc1: CcState::Open,
+                cc2: CcState::Open,
+            })),
+            SinkPolicy::default(),
+            SourcePolicy::default(),
+            alloc::string::String::from("test"),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = core::pin::pin!(port.lock_work());
+        let core::task::Poll::Ready(held) = first.as_mut().poll(&mut cx) else {
+            return TestResult::Fail("a free port did not let a step begin");
+        };
+        let mut second = core::pin::pin!(port.lock_work());
+        if second.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("two steps of one port ran at once");
+        }
+        drop(held);
+        if second.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("the next step did not follow the first");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usbpd/tcpm", smoke_tcpmport_one_step_at_a_time);
 
     fn smoke_tcpmport_classifies_sink_when_sees_rp() -> TestResult {
         let chip = Arc::new(FakeChip::new(CcStatus {
