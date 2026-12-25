@@ -152,13 +152,13 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     .lock()
                     .as_ref()
                     .and_then(|m| m.get(&scope))
-                    .and_then(|ranges| mbind_policy_at(ranges, at));
+                    .and_then(|ranges| ranges.at(at));
                 !mpol_equal(current, new_policy, allowed)
             });
         let end = refused.map_or(end, |cut| cut.base.max(addr));
         Ok((end, refused.map(|_| EINVAL)))
     };
-    let bind = |end: u64| {
+    let bind = |end: u64| -> Result<(), i64> {
         if addr < end {
             // Publish possibility before the table mutation. Readers may take the
             // slow path before this binding is visible, but cannot skip it after
@@ -166,14 +166,14 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
             let mut g = MBIND_TABLE.lock();
             let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-            let ranges = map.entry(scope).or_default();
-            mbind_remove_range(ranges, addr, end);
-            if let Some(policy) = new_policy {
+            let ranges = map.entry(scope).or_insert_with(MbindRanges::new);
+            match new_policy {
+                Some(policy) => ranges.set(addr, end, policy).map_err(|_| ENOMEM)?,
                 // MPOL_DEFAULT removes the range binding (Linux semantics).
-                ranges.push((addr, end - addr, policy));
+                None => ranges.remove(addr, end),
             }
-            ranges.sort_by_key(|&(start, _, _)| start);
         }
+        Ok(())
     };
     // Asked and bound under the VMA transaction, as Linux does both under
     // `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into the range's
@@ -183,7 +183,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         let files =
             crate::mapped_file::shared_policy_files(scope, addr, end).map_err(|_| ENOMEM)?;
         if files.is_empty() {
-            bind(end);
+            bind(end)?;
         }
         Ok((end, stopped, files))
     });
@@ -202,7 +202,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         }
         in_vma_transaction(space.as_deref(), || -> Result<_, i64> {
             let (mapped, refused) = check(false)?;
-            bind(end.min(mapped));
+            bind(end.min(mapped))?;
             Ok(stopped.or(refused))
         })
     });

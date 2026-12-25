@@ -137,7 +137,9 @@ fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) ->
     body.extend_from_slice(&record.remote_port.to_be_bytes());
     body.extend_from_slice(&record.local_addr);
     body.extend_from_slice(&record.remote_addr);
-    body.extend_from_slice(&0u32.to_ne_bytes()); // idiag_if
+    // `idiag_if`: the device a TCP socket is bound to.
+    let idiag_if = record.tcb.map_or(0, crate::tcp::core::bound_device);
+    body.extend_from_slice(&idiag_if.to_ne_bytes());
     body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
     body.extend_from_slice(&INET_DIAG_NOCOOKIE.to_ne_bytes());
     body.extend_from_slice(&0u32.to_ne_bytes()); // idiag_expires
