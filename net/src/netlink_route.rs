@@ -155,6 +155,7 @@ const INFINITY_LIFE_TIME: u32 = 0xFFFF_FFFF;
 
 pub const RTA_DST: u16 = 1;
 pub const RTA_SRC: u16 = 2;
+const RTA_IIF: u16 = 3;
 pub const RTA_OIF: u16 = 4;
 pub const RTA_GATEWAY: u16 = 5;
 pub const RTA_PRIORITY: u16 = 6;
@@ -1388,8 +1389,20 @@ fn build_get_for(
             // `flowi4_oif = nla_get_u32(tb[RTA_OIF])`; `flowi4_saddr` from RTA_SRC.
             let oif = attr4(RTA_OIF).map_or(0, u32::from_ne_bytes);
             let src = attr4(RTA_SRC);
-            // `flowi4_dscp` from rtm_tos.
-            let tos = req.get(NLMSG_HDRLEN + 3).copied().unwrap_or(0) & 0xfc;
+            let ask = match asked_flow(req, &tb, src, nets) {
+                Ok(sent) => RouteQuery {
+                    dst: dst.0,
+                    src,
+                    oif,
+                    iif: attr4(RTA_IIF).map_or(0, u32::from_ne_bytes),
+                    flags: rtm_flags,
+                    sent,
+                },
+                Err(errno) => {
+                    out.push(build_error(errno, seq, pid, req));
+                    return out;
+                }
+            };
             if rtm_flags & RTM_F_FIB_MATCH != 0 {
                 // `fib_dump_info` of the FIB entry the lookup matched.
                 let bound = links.iter().find(|link| link.ifindex == oif && oif != 0);
@@ -1399,8 +1412,7 @@ fn build_get_for(
                 }
                 if let Some(alias) = crate::route::lookup_raw(&crate::route::Flow4 {
                     oif: bound.map(|link| link.name.as_str()),
-                    tos,
-                    ..crate::route::Flow4::to(net_ns_id, dst)
+                    ..crate::route::Flow4::sent(net_ns_id, dst.0, &ask.sent)
                 }) {
                     if let Some(link) = links.iter().find(|link| link.name == alias.route.iface) {
                         let mut message = build_newroute(&alias, link.ifindex, seq, pid);
@@ -1421,7 +1433,7 @@ fn build_get_for(
                 }
                 return out;
             }
-            match getroute_output(net_ns_id, &links, dst, oif, src, tos) {
+            match getroute(net_ns_id, &links, &ask, nets) {
                 Ok(route) => out.push(build_cloned_route(&route, seq, pid)),
                 Err(errno) => out.push(build_error(errno, seq, pid, req)),
             }
@@ -1448,24 +1460,120 @@ struct ClonedRoute {
     prefsrc: [u8; 4],
     gateway: Option<[u8; 4]>,
     oif: u32,
+    /// The device that the packets came in from, for an input route.
+    iif: Option<u32>,
     table: u32,
     rtn_type: u8,
     tos: u8,
+    mark: u32,
+    /// As the reader numbers it.
+    uid: Option<u32>,
 }
 
-/// The output lookup behind `inet_rtm_getroute` (no RTA_IIF): a local
+/// What an RTM_GETROUTE asks for.
+struct RouteQuery {
+    dst: [u8; 4],
+    src: Option<[u8; 4]>,
+    oif: u32,
+    iif: u32,
+    /// `rtm_flags`.
+    flags: u32,
+    sent: crate::route::SocketFlow,
+}
+
+/// `INVALID_UID`: that of packets which came in, unless the request names one, and
+/// of a user that the sender's namespace has not. It is not shown.
+const NO_USER: u32 = u32::MAX;
+
+/// `inet_rtm_getroute`: the packets that the request asks the route of.
+fn asked_flow(
+    req: &[u8],
+    tb: &dump::Tb,
+    src: Option<[u8; 4]>,
+    nets: Option<&dyn link_ops::LinkNets>,
+) -> Result<crate::route::SocketFlow, i32> {
+    const RTA_MARK: usize = 16;
+    const RTA_UID: usize = 25;
+    const RTA_IP_PROTO: usize = 27;
+    const RTA_SPORT: usize = 28;
+    const RTA_DPORT: usize = 29;
+    let raw = |kind: usize| tb[kind].and_then(|(at, len)| req.get(at..at + len));
+    let word = |kind: usize| {
+        let raw = raw(kind)?.get(..4)?;
+        Some(u32::from_ne_bytes(raw.try_into().ok()?))
+    };
+    // Ports are in network byte order.
+    let port = |kind: usize| match raw(kind) {
+        Some([a, b, ..]) => u16::from_be_bytes([*a, *b]),
+        _ => 0,
+    };
+    // `rtm_getroute_parse_ip_proto`.
+    let proto = raw(RTA_IP_PROTO).and_then(|raw| raw.first().copied());
+    if proto.is_some_and(|proto| !matches!(proto, 1 | 6 | 17)) {
+        return Err(EOPNOTSUPP);
+    }
+    let arrived = word(usize::from(RTA_IIF)).is_some_and(|iif| iif != 0);
+    let uid = match (word(RTA_UID), nets) {
+        (Some(uid), Some(nets)) => nets.uid_from_user(uid)?.unwrap_or(NO_USER),
+        (Some(uid), None) => uid,
+        (None, _) if arrived => NO_USER,
+        (None, nets) => nets.map_or(0, |nets| nets.sender_uid()),
+    };
+    Ok(crate::route::SocketFlow {
+        by: crate::route::RouteBy {
+            mark: word(RTA_MARK).unwrap_or(0),
+            uid,
+            // `flowi4_dscp` from rtm_tos.
+            tos: req.get(NLMSG_HDRLEN + 3).copied().unwrap_or(0) & 0xfc,
+        },
+        src: src.unwrap_or([0; 4]),
+        // Linux looks up a request without one as UDP.
+        proto: proto.unwrap_or(crate::pkt::IP_PROTO_UDP),
+        sport: port(RTA_SPORT),
+        dport: port(RTA_DPORT),
+    })
+}
+
+/// The lookup behind `inet_rtm_getroute`: with RTA_IIF that of a packet which
+/// came in there, which a host that does not forward leads nowhere
+/// (`EHOSTUNREACH`), else that of one from here. A local
 /// destination is an RTN_LOCAL route through lo in the local table; with
 /// RTA_OIF only that device's routes count, and without one the destination
 /// is on-link there (`route_lookup_oif_in`); an unknown oif is -ENODEV and no
 /// route -ENETUNREACH.
-fn getroute_output(
+fn getroute(
     net_ns_id: u64,
     links: &[LinkInfo],
-    dst: crate::ipv4::Ipv4Addr,
-    oif: u32,
-    src: Option<[u8; 4]>,
-    tos: u8,
+    ask: &RouteQuery,
+    nets: Option<&dyn link_ops::LinkNets>,
 ) -> Result<ClonedRoute, i32> {
+    const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+    let (dst, src, oif) = (crate::ipv4::Ipv4Addr(ask.dst), ask.src, ask.oif);
+    let by = ask.sent.by;
+    let tos = by.tos;
+    let from = match ask.iif {
+        0 => None,
+        iif => {
+            let link = links.iter().find(|link| link.ifindex == iif);
+            Some(link.ok_or(ENODEV)?.name.as_str())
+        }
+    };
+    let uid = nets
+        .filter(|_| by.uid != NO_USER)
+        .map(|nets| nets.uid_to_user(by.uid));
+    let shown = ClonedRoute {
+        dst: dst.0,
+        src,
+        prefsrc: src.unwrap_or([0; 4]),
+        gateway: None,
+        oif: 1,
+        iif: from.map(|_| ask.iif),
+        table: crate::route::TABLE_LOCAL,
+        rtn_type: RTN_LOCAL,
+        tos,
+        mark: by.mark,
+        uid,
+    };
     // `ip_route_output_key_hash_rcu`: no destination is the loopback address
     // (`fl4->daddr = fl4->saddr = htonl(INADDR_LOOPBACK)`), a local route.
     if dst.0 == [0; 4] || crate::iface::is_local_addr_in(net_ns_id, dst.0) {
@@ -1475,15 +1583,12 @@ fn getroute_output(
             dst.0
         };
         return Ok(ClonedRoute {
-            dst: dst.0,
-            src,
             prefsrc: src.unwrap_or(local),
-            gateway: None,
-            oif: 1,
-            table: crate::route::TABLE_LOCAL,
-            rtn_type: RTN_LOCAL,
-            tos,
+            ..shown
         });
+    }
+    if from.is_some_and(|dev| !narf_lib::sysctl::ipv4::device_forwarding(dev)) {
+        return Err(narf_lib::errno::EHOSTUNREACH as i32);
     }
     let bound = match oif {
         0 => None,
@@ -1492,35 +1597,42 @@ fn getroute_output(
             Some(link.ok_or(ENODEV)?.name.as_str())
         }
     };
-    let result = crate::route::route_lookup_flow(&crate::route::Flow4 {
+    let mut flow = crate::route::Flow4 {
         oif: bound,
-        tos,
-        ..crate::route::Flow4::to(net_ns_id, dst)
-    })
-    .ok_or(ENETUNREACH)?;
+        ..crate::route::Flow4::sent(net_ns_id, dst.0, &ask.sent)
+    };
+    if let Some(dev) = from {
+        // `ip_route_input_rcu`.
+        flow.iif = dev;
+        flow.input = true;
+        flow.uid = 0;
+    }
+    let result = crate::route::route_output(&flow).map_err(crate::route::no_route_errno)?;
+    let table = match ask.flags & RTM_F_LOOKUP_TABLE {
+        0 => crate::route::TABLE_MAIN,
+        // None for a destination that is only taken to be on the link.
+        _ => crate::route::lookup_raw(&flow).map_or(0, |alias| alias.route.table),
+    };
     let oif = links
         .iter()
         .find(|link| link.name == result.iface)
         .map(|link| link.ifindex)
         .ok_or(ENODEV)?;
     Ok(ClonedRoute {
-        dst: dst.0,
-        src,
         prefsrc: src.unwrap_or(result.src.0),
         gateway: result.gateway.map(|g| g.0),
         oif,
-        table: crate::route::TABLE_MAIN,
+        table,
         rtn_type: RTN_UNICAST,
-        tos,
+        ..shown
     })
 }
 
 /// `rt_fill_info` for an output route: rtm_dst_len 32, RTPROT_UNSPEC,
 /// RT_SCOPE_UNIVERSE, RTM_F_CLONED; RTA_TABLE, RTA_DST, [RTA_SRC], RTA_OIF,
-/// RTA_PREFSRC (unless the query fixed the source), [RTA_GATEWAY] and
-/// RTA_CACHEINFO, in that order.
-// LINUX-GAP: RTA_UID (the requester's uid) is not reported; the netlink
-// request path does not carry the sender's credentials here.
+/// RTA_PREFSRC (unless the query fixed the source, or for an input route),
+/// [RTA_GATEWAY], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
+/// order.
 fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     const RTA_CACHEINFO: u16 = 12;
     const RTM_F_CLONED: u32 = 0x200;
@@ -1540,11 +1652,22 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, RTA_SRC, &src);
     }
     push_rtattr(&mut body, RTA_OIF, &route.oif.to_ne_bytes());
-    if route.src.is_none() {
+    if route.src.is_none() && route.iif.is_none() {
         push_rtattr(&mut body, RTA_PREFSRC, &route.prefsrc);
     }
     if let Some(gateway) = route.gateway {
         push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+    }
+    const RTA_MARK: u16 = 16;
+    const RTA_UID: u16 = 25;
+    if route.mark != 0 {
+        push_rtattr(&mut body, RTA_MARK, &route.mark.to_ne_bytes());
+    }
+    if let Some(uid) = route.uid {
+        push_rtattr(&mut body, RTA_UID, &uid.to_ne_bytes());
+    }
+    if let Some(iif) = route.iif {
+        push_rtattr(&mut body, RTA_IIF, &iif.to_ne_bytes());
     }
     // `rtnl_put_cacheinfo`: struct rta_cacheinfo, nothing expiring.
     push_rtattr(&mut body, RTA_CACHEINFO, &[0u8; 32]);

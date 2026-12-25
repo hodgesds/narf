@@ -175,6 +175,14 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.accept_local`, seeding new devices.
     pub static ACCEPT_LOCAL_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.ipv4.conf.all.src_valid_mark`: the way back that `rp_filter` asks
+    /// for is looked up with the packet's mark. On for a device when this or its
+    /// own value is (`IN_DEV_ORCONF`). Linux default 0.
+    pub static SRC_VALID_MARK_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.src_valid_mark`, seeding new devices.
+    pub static SRC_VALID_MARK_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
     /// `net.ipv4.conf.all.route_localnet`: 127.0.0.0/8 is not martian on a
     /// device other than `lo`. On for a device when this or its own value is
     /// (`IN_DEV_ORCONF`). Linux default 0.
@@ -238,6 +246,7 @@ pub mod ipv4 {
         send_redirects: u32,
         rp_filter: u32,
         accept_local: u32,
+        src_valid_mark: u32,
         route_localnet: u32,
         log_martians: u32,
         ignore_linkdown: u32,
@@ -251,6 +260,7 @@ pub mod ipv4 {
                 send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
                 rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+                src_valid_mark: SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
                 log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
                 ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
@@ -567,6 +577,35 @@ pub mod ipv4 {
         }
     }
 
+    /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
+    pub fn src_valid_mark(iface: &str) -> bool {
+        SRC_VALID_MARK_ALL.load(Ordering::Relaxed) != 0 || device_src_valid_mark_value(iface) != 0
+    }
+
+    /// The raw per-interface `src_valid_mark` value, as procfs prints it.
+    pub fn device_src_valid_mark_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.src_valid_mark,
+            None => SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.src_valid_mark`.
+    pub fn set_device_src_valid_mark(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.src_valid_mark = v,
+            None => {
+                let conf = DevConf {
+                    src_valid_mark: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+    }
+
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
     pub fn route_localnet(iface: &str) -> bool {
         ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
@@ -664,6 +703,8 @@ pub mod ipv4 {
         RP_FILTER_DEFAULT.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_ALL.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_ALL.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_DEFAULT.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);

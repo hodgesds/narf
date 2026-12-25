@@ -105,8 +105,13 @@ pub fn fragsize(pmtudisc: i32, dev_mtu: u32) -> u32 {
 /// A local destination routes through `lo` (`ip_route_output_key_hash_rcu`
 /// picks the loopback device for an RTN_LOCAL route whatever the bound
 /// device); otherwise the socket's bound device (`flowi4_oif`) or the route
-/// to `dst`. `None` when no interface would carry it.
-pub fn route_dev_mtu_in(net_ns_id: u64, dst: [u8; 4], bound_ifindex: u32) -> Option<u32> {
+/// of the datagrams `sent` to `dst`. `None` when no interface would carry it.
+pub fn route_dev_mtu_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    bound_ifindex: u32,
+    sent: &crate::route::SocketFlow,
+) -> Option<u32> {
     if dst[0] == 127 || crate::iface::is_local_addr_in(net_ns_id, dst) {
         // A namespace without a registered `lo` still has Linux's 64 KiB
         // loopback (`loopback_setup`).
@@ -118,7 +123,8 @@ pub fn route_dev_mtu_in(net_ns_id: u64, dst: [u8; 4], bound_ifindex: u32) -> Opt
             .find(|i| crate::iface::ifindex_of(&i.name) == Some(bound_ifindex))
             .map(|i| i.mtu);
     }
-    crate::iface::for_dst_in(net_ns_id, dst).map(|i| i.mtu)
+    let route = crate::iface::output_route_in(net_ns_id, dst, 0, sent);
+    route.ok().map(|route| route.mtu)
 }
 
 /// Why [`append_check`] refused a datagram.

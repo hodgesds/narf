@@ -78,7 +78,7 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, None, 0)
+    try_forward_from(net_ns_id, iface_in, packet, 0, None, 0)
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -86,13 +86,15 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
 /// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default). A datagram that was reassembled
+/// `ip_forward_update_priority` default). `mark` is the packet's (`skb->mark`),
+/// which the rules may ask for. A datagram that was reassembled
 /// here has the length of its largest fragment as `frag_max_size`, any other
 /// 0.
 pub fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
+    mark: u32,
     rx_queue: Option<u16>,
     frag_max_size: usize,
 ) -> bool {
@@ -157,20 +159,13 @@ pub fn try_forward_from(
     }
 
     // ── Route ──
-    let flow = route::Flow4 {
-        tos: packet[1],
-        input: true,
-        ..route::Flow4::to(net_ns_id, dst)
-    };
-    let route = match route::route_lookup_flow(&flow) {
-        Some(r) => r,
-        None => {
-            if icmp_ok {
-                send_icmp_error(
-                    net_ns_id,
-                    src,
-                    build_error(ICMP_DEST_UNREACHABLE, DUR_NET_UNREACHABLE, 0, packet),
-                );
+    let flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    let route = match route::route_output(&flow) {
+        Ok(route) => route,
+        Err(why) => {
+            if let Some(code) = unreachable_code(route::no_route_errno(why)).filter(|_| icmp_ok) {
+                let error = build_error(ICMP_DEST_UNREACHABLE, code, 0, packet);
+                send_icmp_error(net_ns_id, src, error);
             }
             return true;
         }
@@ -299,6 +294,22 @@ pub fn try_forward_from(
     true
 }
 
+/// `ip_error`: the code of the Destination Unreachable for a packet whose route
+/// says `errno`; none for one that is to go without a word.
+fn unreachable_code(errno: i32) -> Option<u8> {
+    use narf_lib::errno::{EACCES, EHOSTUNREACH, ENETUNREACH};
+    /// `ICMP_PKT_FILTERED`.
+    const PKT_FILTERED: u8 = 13;
+    /// `ICMP_HOST_UNREACH`.
+    const HOST_UNREACHABLE: u8 = 1;
+    match i64::from(errno) {
+        ENETUNREACH => Some(DUR_NET_UNREACHABLE),
+        EHOSTUNREACH => Some(HOST_UNREACHABLE),
+        EACCES => Some(PKT_FILTERED),
+        _ => None,
+    }
+}
+
 /// True iff an ICMP error may be sent about `packet` (header length `ihl`).
 ///
 /// RFC 1122 §3.2.2 / RFC 1812 §4.3.2.7: an ICMP error MUST NOT be sent in
@@ -420,8 +431,23 @@ fn send_icmp_error_with(
     src_override: Option<[u8; 4]>,
     icmp_body: Vec<u8>,
 ) {
-    let (egress, nexthop, src) = match route::route_lookup_in(net_ns_id, dst) {
-        Some(r) => match iface::lookup_in(net_ns_id, &r.iface) {
+    // `__icmp_send`: the type of service of the packet it is about, with
+    // IPTOS_PREC_INTERNETCONTROL.
+    let tos = icmp_body.get(9).map_or(0, |tos| (tos & 0x1e) | 0xc0);
+    // `icmp_route_lookup`: by both addresses, and with no mark
+    // (`fwmark_reflect` is off).
+    let sent = route::SocketFlow {
+        by: route::RouteBy {
+            tos,
+            ..Default::default()
+        },
+        src: src_override.unwrap_or([0; 4]),
+        proto: IP_PROTO_ICMP,
+        ..Default::default()
+    };
+    let flow = route::Flow4::sent(net_ns_id, dst.0, &sent);
+    let (egress, nexthop, src) = match route::route_output(&flow) {
+        Ok(r) => match iface::lookup_in(net_ns_id, &r.iface) {
             Some(e) => {
                 let src = if r.src.is_unspecified() {
                     e.ipv4
@@ -432,9 +458,11 @@ fn send_icmp_error_with(
             }
             None => return,
         },
+        // A rule wants no packets to the sender.
+        Err(Some(_)) => return,
         // No route to the sender either. Fall back to the interface that
         // would carry traffic toward it, treating the destination as on-link.
-        None => match iface::for_dst_in(net_ns_id, dst.0) {
+        Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
                 (e, dst, src)
@@ -454,6 +482,7 @@ fn send_icmp_error_with(
         src,
         dst.0,
     );
+    frame[ETH_HDR_LEN + 1] = tos;
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     let len = frame.len();

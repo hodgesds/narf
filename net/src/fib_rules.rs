@@ -309,6 +309,11 @@ impl RuleSet {
         }
     }
 
+    /// Whether they are other than the default ones.
+    pub(crate) fn is_changed(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Whether a rule other than a default one leads to table `id`.
     pub(crate) fn names_table(&self, id: u32) -> bool {
         let rules = self.held.as_deref().unwrap_or(&[]);

@@ -570,7 +570,9 @@ impl SocketFile {
         }
         let ns = self.net_ns_id();
         let (src_addr, src_scope, new_bound_dev) = if let Some(v4) = mapped_v4(&peer.0) {
-            let src_v4 = match inet_dgram::select_source(ns, u32::from_be_bytes(v4), bound_dev) {
+            let sent = self.udp_flow(&self.options.lock(), 0, 0, peer.1);
+            let daddr = u32::from_be_bytes(v4);
+            let src_v4 = match inet_dgram::select_source(ns, daddr, bound_dev, &sent) {
                 Ok(s) => s,
                 Err(e) => return SocketOpResult::Err(e),
             };
@@ -780,6 +782,8 @@ impl SocketFile {
                 gso_size,
                 no_check_tx: options.ext.no_check,
                 edt_ns,
+                mark: options.ext.mark,
+                uid: self.sk_uid,
                 ..Default::default()
             };
             let destination = narf_net::udp_sock::SocketAddrV4::new(v4, dest.1);

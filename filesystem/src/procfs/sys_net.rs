@@ -28,6 +28,7 @@
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
+//! | `conf/{all,<dev>}/src_valid_mark` | `net::tcp_stack` `reverse_path_ok`  |
 //! | `conf/{all,<dev>}/accept_local` | `net::ip_local::martian`, ARP input |
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
@@ -599,6 +600,18 @@ pub fn register_all() {
         path: "net/ipv4/conf/default/rp_filter",
         read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1488,17 +1501,19 @@ enum DevKey {
     SendRedirects,
     RpFilter,
     AcceptLocal,
+    SrcValidMark,
     RouteLocalnet,
     LogMartians,
     IgnoreLinkdown,
 }
 
 impl DevKey {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         DevKey::Forwarding,
         DevKey::SendRedirects,
         DevKey::RpFilter,
         DevKey::AcceptLocal,
+        DevKey::SrcValidMark,
         DevKey::RouteLocalnet,
         DevKey::LogMartians,
         DevKey::IgnoreLinkdown,
@@ -1510,6 +1525,7 @@ impl DevKey {
             DevKey::SendRedirects => "send_redirects",
             DevKey::RpFilter => "rp_filter",
             DevKey::AcceptLocal => "accept_local",
+            DevKey::SrcValidMark => "src_valid_mark",
             DevKey::RouteLocalnet => "route_localnet",
             DevKey::LogMartians => "log_martians",
             DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
@@ -1522,6 +1538,7 @@ impl DevKey {
             DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
             DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
             DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
@@ -1536,6 +1553,7 @@ impl DevKey {
             }
             DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
             DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),

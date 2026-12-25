@@ -27,6 +27,7 @@ impl SocketFile {
                     } else {
                         o.ext.ip_uc_index
                     },
+                    route_by: self.route_by(&o),
                 },
                 ttl: o.ip_ttl as u8,
                 tos: o.ip_tos as u8,
@@ -52,6 +53,7 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::MsgSize)
             }
             Err(IcmpError2::InvalidHeader) => SocketOpResult::Err(SockError::InvalidArg),
+            Err(IcmpError2::Route(errno)) => SocketOpResult::Err(SockError::from_stack(errno)),
             Err(IcmpError2::NetworkUnreachable | IcmpError2::NoInterface) => {
                 SocketOpResult::Err(SockError::NetUnreach)
             }

@@ -52,8 +52,8 @@
 //!   workqueue (Linux's per-device handshake queue); transport data is
 //!   decrypted in the receive path and encrypted in the transmit path,
 //!   with no lock held during the AEAD.
-//! * NARF has no policy routing, so `fwmark` is stored and reported but
-//!   does not steer the outer packets.
+//! * `fwmark` is the mark of the outer packets (`skb->mark = wg->fwmark`), by
+//!   which rules can lead them past the device.
 
 extern crate alloc;
 
@@ -924,22 +924,42 @@ fn send_to_peer(dev: &Arc<WgDevice>, peer: &Peer, msg: &[u8]) -> Result<(), i32>
 /// recurse).
 fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<(), i32> {
     let ns = dev.creating_net().ok_or(ENODEV)?;
-    let port = dev.cfg.lock().bound_port;
+    let (port, mark) = {
+        let cfg = dev.cfg.lock();
+        (cfg.bound_port, cfg.fwmark)
+    };
     if port == 0 {
         return Err(ENODEV);
     }
+    let by = crate::route::RouteBy {
+        mark,
+        ..Default::default()
+    };
     match ep.addr.unmapped() {
         IpAddr::V4(ip) => {
-            let egress = crate::iface::ethernet_route_in(ns, ip, 0).ok_or(ENODEV)?;
+            let src = match ep.src {
+                Some(IpAddr::V4(src)) => {
+                    Some(src).filter(|src| crate::iface::is_local_addr_in(ns, *src))
+                }
+                _ => None,
+            };
+            let sent = crate::route::SocketFlow {
+                by,
+                src: src.unwrap_or([0; 4]),
+                proto: crate::pkt::IP_PROTO_UDP,
+                sport: port,
+                dport: ep.port,
+            };
+            let flow = crate::route::Flow4::sent(ns, ip, &sent);
+            let egress = crate::iface::ethernet_route_for(flow, 0)?;
             if by_ifindex(egress.dev.ifindex).is_some() {
                 return Err(ELOOP);
             }
-            let mut opts = crate::udp_sock::UdpOptions::default();
-            if let Some(IpAddr::V4(src)) = ep.src {
-                if crate::iface::is_local_addr_in(ns, src) {
-                    opts.ip_src_override = Some(src);
-                }
-            }
+            let opts = crate::udp_sock::UdpOptions {
+                mark,
+                ip_src_override: src,
+                ..Default::default()
+            };
             crate::udp_sock::udp_send_from(
                 ns,
                 port,

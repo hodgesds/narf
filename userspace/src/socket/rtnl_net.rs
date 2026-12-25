@@ -43,6 +43,10 @@ impl LinkNets for SocketFile {
         Ok(crate::handlers::uid_from_user(sender, uid))
     }
 
+    fn sender_uid(&self) -> u32 {
+        crate::handlers::current_fsuid()
+    }
+
     fn uid_to_user(&self, uid: u32) -> u32 {
         crate::handlers::uid_to_user(current_task_id(), uid)
     }

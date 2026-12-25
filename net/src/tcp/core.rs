@@ -241,8 +241,9 @@ pub struct Tcb {
     /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
     /// passive child from its listener (`sk_clone_lock`).
     pub priority: u32,
-    /// `sk->sk_mark` (SO_MARK): fwmark policy routing for egress.
-    pub mark: u32,
+    /// `sk_mark`, `sk_uid` and `sk_tos`, by which the rules route the segments.
+    /// A passive child has those of its listener (`inet_csk_route_req`).
+    pub route_by: crate::route::RouteBy,
     /// `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE`): the ceiling on
     /// the pacing rate, `u64::MAX` when unset. Inherited by a passive
     /// child from its listener (`sk_clone_lock`).
@@ -509,41 +510,56 @@ impl From<iface::NetIfaceSnapshot> for CachedEgress {
     }
 }
 
+/// How the segments of a connection, or an answer to one of no connection, are
+/// routed, besides their addresses and ports.
+#[derive(Copy, Clone, Debug, Default)]
+struct Way {
+    net_ns_id: u64,
+    /// `sk_bound_dev_if`.
+    oif: u32,
+    /// The device of the segment that is answered; 0 for none.
+    dif: u32,
+    by: crate::route::RouteBy,
+}
+
+/// The segments from `local` to `peer`, each an address and a port.
+fn flow4(way: &Way, local: ([u8; 4], u16), peer: ([u8; 4], u16)) -> crate::route::Flow4<'static> {
+    let sent = crate::route::SocketFlow {
+        by: way.by,
+        src: local.0,
+        proto: crate::pkt::IP_PROTO_TCP,
+        sport: local.1,
+        dport: peer.1,
+    };
+    crate::route::Flow4::sent(way.net_ns_id, peer.0, &sent)
+}
+
 /// A route resolves to one device and one next hop on that device. Looking
 /// up the gateway as a second destination can select another Ethernet port.
 fn ipv4_tcp_route(
-    net_ns_id: u64,
-    peer: [u8; 4],
-    oif: u32,
-    dif: u32,
+    way: &Way,
+    local: ([u8; 4], u16),
+    peer: ([u8; 4], u16),
 ) -> Result<iface::Ipv4Egress, i32> {
-    ipv4_tcp_route_marked(net_ns_id, peer, oif, dif, 0)
-}
-
-fn ipv4_tcp_route_marked(
-    net_ns_id: u64,
-    peer: [u8; 4],
-    oif: u32,
-    dif: u32,
-    mark: u32,
-) -> Result<iface::Ipv4Egress, i32> {
-    let dst = crate::ipv4::Ipv4Addr(peer);
-    if oif != 0 {
-        let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
-        let route = crate::route::route_lookup_oif_in(net_ns_id, dst, &dev.name);
-        return Ok(iface::Ipv4Egress::from_route(dev, route));
+    let named = |ifindex: u32| {
+        let dev = (ifindex != 0).then(|| iface::by_index_in(way.net_ns_id, ifindex));
+        dev.flatten()
+    };
+    let bound = named(way.oif);
+    if way.oif != 0 && bound.is_none() {
+        return Err(errno::ENODEV as i32);
     }
-    let ingress = (dif != 0)
-        .then(|| iface::by_index_in(net_ns_id, dif))
-        .flatten();
-    let preferred = ingress.as_ref().map(|dev| dev.name.as_str());
-    let route = if mark != 0 {
-        crate::route::route_lookup_marked_in(net_ns_id, dst, mark)
-    } else {
-        crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
-    }
-    .ok_or(errno::ENETUNREACH as i32)?;
-    let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
+    let ingress = named(way.dif);
+    let route = crate::route::route_output(&crate::route::Flow4 {
+        oif: bound.as_ref().map(|dev| dev.name.as_str()),
+        preferred: ingress.as_ref().map(|dev| dev.name.as_str()),
+        ..flow4(way, local, peer)
+    })
+    .map_err(crate::route::no_route_errno)?;
+    let dev = match bound {
+        Some(dev) => dev,
+        None => iface::lookup_in(way.net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?,
+    };
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
@@ -1197,7 +1213,7 @@ impl Tcb {
             nexthop: remote_addr,
             oif: 0,
             priority: 0,
-            mark: 0,
+            route_by: crate::route::RouteBy::default(),
             max_pacing_rate: u64::MAX,
             pacing_rate: u64::MAX,
             wstamp_ns: 0,
@@ -2701,8 +2717,8 @@ pub struct ConnectOptions {
     /// `sk->sk_priority` of the connecting socket: the SYN's
     /// `skb->priority` already.
     pub priority: u32,
-    /// `sk->sk_mark` (SO_MARK) of the connecting socket.
-    pub mark: u32,
+    /// `sk_mark`, `sk_uid` and `sk_tos` of the connecting socket.
+    pub route_by: crate::route::RouteBy,
 }
 
 impl Default for ConnectOptions {
@@ -2713,7 +2729,7 @@ impl Default for ConnectOptions {
             local_port: 0,
             oif: 0,
             priority: 0,
-            mark: 0,
+            route_by: crate::route::RouteBy::default(),
         }
     }
 }
@@ -2764,14 +2780,25 @@ pub fn connect_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
+    let way = Way {
+        net_ns_id,
+        oif: options.oif,
+        dif: 0,
+        by: options.route_by,
+    };
+    let peer = (remote_addr, remote_port);
+    let bound_addr = options.local_addr.unwrap_or([0; 4]);
     let iface::Ipv4Egress {
-        dev: iface,
-        nexthop,
+        dev: mut iface,
+        mut nexthop,
         src,
-    } = ipv4_tcp_route_marked(net_ns_id, remote_addr, options.oif, 0, options.mark)?;
-    let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
+    } = ipv4_tcp_route(&way, (bound_addr, options.local_port), peer)?;
     // A bound source address is kept (`inet->inet_saddr`).
-    let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
+    let local_addr = if bound_addr == [0; 4] {
+        src
+    } else {
+        bound_addr
+    };
     let id = fresh_tcb_id();
     // Port choice and index insertion are one step, so two racing connects
     // to the same destination cannot both take a free port.
@@ -2795,6 +2822,12 @@ pub fn connect_start_in(
             pick_local_port4(net_ns_id, local_addr, remote_addr, remote_port)
                 .ok_or(errno::EADDRNOTAVAIL as i32)?
         };
+        // `ip_route_newports`: another port than the route was looked up for.
+        if options.local_port == 0 && crate::route::has_rules_in(net_ns_id) {
+            let again = ipv4_tcp_route(&way, (local_addr, local_port), peer)?;
+            (iface, nexthop) = (again.dev, again.nexthop);
+        }
+        let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
         let iss = secure_tcp_seq(net_ns_id, local_addr, remote_addr, local_port, remote_port);
         let mut tcb = Tcb::new_active(
             id,
@@ -2809,6 +2842,7 @@ pub fn connect_start_in(
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
         tcb.priority = options.priority;
+        tcb.route_by = options.route_by;
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
@@ -4161,14 +4195,42 @@ pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     Ok(())
 }
 
-/// `SO_MARK` on a connection: `sk->sk_mark`, consulted by the
-/// egress route lookup (fwmark policy routing, #4093).
-pub fn set_mark(id: u32, mark: u32) -> Result<(), ()> {
+/// `SO_MARK` and `IP_TOS` on a connection: the rules may route it another way
+/// from now on (`sk_dst_reset`, `inet_csk_rebuild_route`).
+pub fn set_route_by(id: u32, by: crate::route::RouteBy) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
+    let (way, local, peer) = {
+        let mut t = arc.lock();
+        if t.route_by == by {
+            return Ok(());
+        }
+        t.route_by = by;
+        if t.is_ipv6 || t.remote_port == 0 {
+            t.egress = None;
+            return Ok(());
+        }
+        let ends = ((t.local_addr, t.local_port), (t.remote_addr, t.remote_port));
+        (way_of(&t), ends.0, ends.1)
+    };
+    let found = ipv4_tcp_route(&way, local, peer);
     let mut t = arc.lock();
-    t.mark = mark;
     t.egress = None;
+    if let Ok(found) = found {
+        let mac = crate::arp_cache::lookup(&found.dev.name, found.nexthop);
+        t.remote_mac = mac.unwrap_or([0; 6]);
+        t.nexthop = found.nexthop;
+        t.egress = Some(found.dev.into());
+    }
     Ok(())
+}
+
+fn way_of(t: &Tcb) -> Way {
+    Way {
+        net_ns_id: t.net_ns_id,
+        oif: t.oif,
+        dif: 0,
+        by: t.route_by,
+    }
 }
 
 /// `SO_MAX_PACING_RATE` on a connection: `sk->sk_max_pacing_rate`,
@@ -4191,7 +4253,9 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
         if t.oif != 0 {
             return iface::by_index_in(t.net_ns_id, t.oif);
         }
-        return iface::for_dst_in(t.net_ns_id, t.remote_addr);
+        let (local, peer) = ((t.local_addr, t.local_port), (t.remote_addr, t.remote_port));
+        let route = iface::ethernet_route_for(flow4(&way_of(t), local, peer), 0);
+        return route.ok().map(|route| route.dev);
     }
     let next_hop = route6(t.net_ns_id, &t.remote_addr6, None, t.route_src6);
     let name = match next_hop {
@@ -6101,7 +6165,12 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     }
     // No connection and no listener: the port is CLOSED.
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-    send_stateless_rst(net_ns_id, 0, dif, src, dst, &hdr, payload_len);
+    let way = Way {
+        net_ns_id,
+        dif,
+        ..Way::default()
+    };
+    send_stateless_rst(&way, src, dst, &hdr, payload_len);
 }
 
 /// An IPv6 segment that arrived on device `dif`; 0 when that is not known.
@@ -6220,15 +6289,7 @@ fn send_stateless_rst6(
 /// the RX path must not block on ARP; an unresolved peer gets no reset.
 ///
 /// Linux ref: `net/ipv4/tcp_ipv4.c::tcp_v4_send_reset`.
-fn send_stateless_rst(
-    net_ns_id: u64,
-    oif: u32,
-    dif: u32,
-    src: [u8; 4],
-    dst: [u8; 4],
-    hdr: &TcpHeader,
-    payload_len: usize,
-) {
+fn send_stateless_rst(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader, payload_len: usize) {
     if hdr.flags & FLAG_RST != 0
         || crate::ip_local::is_limited_broadcast(dst)
         || crate::ip_local::is_multicast(dst)
@@ -6247,7 +6308,7 @@ fn send_stateless_rst(
         dev: iface,
         nexthop,
         ..
-    }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
+    }) = ipv4_tcp_route(way, (dst, hdr.dst_port), (src, hdr.src_port))
     else {
         return;
     };
@@ -6271,7 +6332,7 @@ fn send_stateless_rst(
         0,
     );
     if crate::tcp_stack::nf_tx_filter_in(
-        net_ns_id,
+        way.net_ns_id,
         &iface.name,
         &mut frame[crate::pkt::ETH_HDR_LEN..],
     ) == crate::netfilter::Verdict::Accept
@@ -6291,19 +6352,19 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id, priority, max_pacing_rate) = {
+    let (way, priority, max_pacing_rate) = {
         let listener = listen_arc.lock();
-        (
-            listener.oif,
-            listener.net_ns_id,
-            listener.priority,
-            listener.max_pacing_rate,
-        )
+        let way = Way {
+            dif,
+            ..way_of(&listener)
+        };
+        (way, listener.priority, listener.max_pacing_rate)
     };
+    let net_ns_id = way.net_ns_id;
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst(net_ns_id, oif, dif, src, dst, hdr, payload_len);
+            send_stateless_rst(&way, src, dst, hdr, payload_len);
         }
         return;
     }
@@ -6316,7 +6377,8 @@ fn accept_into_listen(
     };
     let parsed = ParsedOptions::parse(opts_raw);
 
-    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(net_ns_id, src, oif, dif)
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
+        ipv4_tcp_route(&way, (dst, hdr.dst_port), (src, hdr.src_port))
     else {
         return;
     };
@@ -6336,8 +6398,9 @@ fn accept_into_listen(
         Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.nexthop = nexthop;
     child.priority = priority;
+    child.route_by = way.by;
     child.max_pacing_rate = max_pacing_rate;
-    child.oif = oif;
+    child.oif = way.oif;
     child.egress = Some(dev.into());
     child.parent_listener = Some(parent_listener);
     child.in_syn_queue = true;

@@ -318,3 +318,84 @@ fn rules_lead_unmarked_packets_to_a_table() -> TestResult {
     })
 }
 kernel_test_in!("net/netlink_route", rules_lead_unmarked_packets_to_a_table);
+
+/// A connection is refused with the errno of the rule for its user or its port
+/// (`tcp_v4_connect`), and datagrams likewise.
+fn a_rule_refuses_the_sockets_it_names() -> TestResult {
+    use crate::route::{RouteBy, SocketFlow};
+    use crate::tcp::core::{connect_start_in, ConnectOptions};
+    const NET: u64 = 0x6e73_727a;
+    let connect = |uid: u32, port: u16| {
+        let options = ConnectOptions {
+            route_by: RouteBy {
+                uid,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        connect_start_in(NET, FAR, port, options).err()
+    };
+    in_namespace(NET, || {
+        let mut users = 1000u32.to_ne_bytes().to_vec();
+        users.extend_from_slice(&1000u32.to_ne_bytes());
+        let port = [443u16.to_ne_bytes(), 443u16.to_ne_bytes()].concat();
+        for rule in [
+            body(AF_INET, ACT_PROHIBIT, 0, 0, &[(20, &users)]),
+            body(AF_INET, ACT_BLACKHOLE, 0, 0, &[(22, &[6]), (24, &port)]),
+        ] {
+            if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                return Err("a rule was refused");
+            }
+        }
+        // The routes here lead out of a device that is not there.
+        let answers = [connect(0, 443), connect(1000, 80), connect(0, 80)];
+        if answers != [Some(EINVAL), Some(13), Some(ENETUNREACH)] {
+            return Err("a connection does not go by the rule for its user or port");
+        }
+        let sent = SocketFlow {
+            by: RouteBy {
+                uid: 1000,
+                ..Default::default()
+            },
+            proto: 17,
+            ..Default::default()
+        };
+        if crate::iface::output_route_in(NET, FAR, 0, &sent).err() != Some(13) {
+            return Err("a datagram does not go by the rule for its user");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_rule_refuses_the_sockets_it_names);
+
+/// A packet that comes in is looked up by its device, its source, protocol and
+/// ports, and the way back to its source by the same turned around
+/// (`ip_route_input_slow`, `fib_validate_source`). A fragment has no ports.
+fn a_received_packet_is_looked_up_by_its_header() -> TestResult {
+    let mut packet = [0u8; 28];
+    packet[0] = 0x45;
+    packet[1] = 0x10;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    packet[16..20].copy_from_slice(&FAR);
+    packet[20..24].copy_from_slice(&[0, 53, 0x10, 0]);
+    let flow = Flow4::received(7, "rulein0", &packet, 9);
+    let seen = |f: &Flow4<'_>| (f.src.0, f.dst.0, f.sport, f.dport, f.proto, f.tos, f.mark);
+    if seen(&flow) != ([192, 0, 2, 1], FAR, 53, 4096, 17, 0x10, 9) || flow.iif != "rulein0" {
+        return TestResult::Fail("a packet is looked up by something else than its header");
+    }
+    let back = flow.reversed(None);
+    if seen(&back) != (FAR, [192, 0, 2, 1], 4096, 53, 17, 0x10, 9) || back.iif != "lo" {
+        return TestResult::Fail("the way back is not the way there turned around");
+    }
+    packet[6] = 0x20;
+    let flow = Flow4::received(7, "rulein0", &packet, 9);
+    if (flow.sport, flow.dport, flow.proto) != (0, 0, 17) {
+        return TestResult::Fail("a fragment has ports");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netlink_route",
+    a_received_packet_is_looked_up_by_its_header
+);

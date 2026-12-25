@@ -2468,6 +2468,16 @@ impl SocketFile {
         }
     }
 
+    /// What the packets of this socket, whose options are `options`, are routed
+    /// by.
+    fn route_by(&self, options: &SockOptions) -> narf_net::route::RouteBy {
+        narf_net::route::RouteBy {
+            mark: options.ext.mark,
+            uid: self.sk_uid,
+            tos: options.ip_tos as u8,
+        }
+    }
+
     /// Called at every point a socket is wired to a kernel TCB (listen,
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
@@ -2492,7 +2502,7 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
-        let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+        let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
@@ -10516,7 +10526,7 @@ impl SocketFile {
                         drop(opts);
                         self.update_tcb(|id, opts| {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
-                            let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+                            let _ = narf_net::tcp::core::set_route_by(id, self.route_by(opts));
                         });
                     }
                     SocketOpResult::Ok(0)
@@ -11086,6 +11096,7 @@ impl SocketFile {
                             o.ext.ip_uc_index
                         },
                         priority,
+                        route_by: self.route_by(&o),
                     }
                 };
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
@@ -11119,6 +11130,9 @@ impl SocketFile {
                     Err(narf_net::icmp_sock::IcmpError2::LocalMsgSize { info }) => {
                         self.ip_local_error(errno::EMSGSIZE as u32, target, 0, info);
                         SocketOpResult::Err(SockError::MsgSize)
+                    }
+                    Err(narf_net::icmp_sock::IcmpError2::Route(errno)) => {
+                        SocketOpResult::Err(SockError::from_stack(errno))
                     }
                     Err(narf_net::icmp_sock::IcmpError2::NoInterface)
                     | Err(narf_net::icmp_sock::IcmpError2::NetworkUnreachable) => {
@@ -12624,13 +12638,13 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif, priority, mark) = {
+                            let (syn_retries, oif, priority, route_by) = {
                                 let o = self.options.lock();
                                 (
                                     o.tcp_syncnt as u8,
                                     o.bindtodevice_index,
                                     o.ext.priority,
-                                    o.ext.mark,
+                                    self.route_by(&o),
                                 )
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
@@ -12652,7 +12666,7 @@ impl SocketFile {
                                 local_port: bound.map_or(0, |(_, p)| p),
                                 oif,
                                 priority,
-                                mark,
+                                route_by,
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.

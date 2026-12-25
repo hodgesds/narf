@@ -1433,9 +1433,8 @@ by metric. A lookup reads the tables of the policy rules that the packet matches
 by default local (rule 0), main (32766) and default (32767), and the first one
 with a route answers (`fib_rules_lookup`); a table that no rule names is not
 read, and as long as the rules are the default ones no rule is looked at. Within a table the longest prefix wins, then a route for the type
-of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
-have one), then the lowest metric; SO_DONTROUTE takes no route of universe
-scope. RTM_DELROUTE takes the first route that has the type of service, and the
+of service of the packets (`rtm_tos`), then the lowest metric; SO_DONTROUTE takes
+no route of universe scope. RTM_DELROUTE takes the first route that has the type of service, and the
 type, scope, preferred source, metric, gateway, device and protocol as far as
 the request names them. The routes out of a device, but for those to addresses
 of this host (scope host), go when it is set down
@@ -1472,6 +1471,19 @@ first rule with all that the request names (`rule_find`), a default one too, els
 `ENOENT`. Both need CAP_NET_ADMIN and tell RTNLGRP_IPV4_RULE. There are no VRF
 devices: `FRA_L3MDEV` is `EINVAL`, as without CONFIG_NET_L3_MASTER_DEV. No tunnel
 here keeps its key beside a packet, so a rule with `FRA_TUN_ID` matches none.
+
+What the rules see of a packet is `route::Flow4`. A socket gives its mark, user,
+type of service, bound source, protocol and ports (`route::SocketFlow`): TCP with
+its connection, whose way is looked up again when SO_MARK or IP_TOS change
+(`tcp::core::set_route_by`), UDP, ping and raw sockets with each message, and
+their callers get the errno of a rule that refuses it. A passive connection goes
+by the mark and the user of its listener. A packet that came in gives its device,
+header, ports (none for a fragment) and mark; a forwarded one that a rule refuses
+is answered with ICMP net unreachable, host unreachable or, for `EACCES`,
+communication prohibited, and one for a blackhole not at all (`ip_error`).
+`rp_filter` looks up the packet turned around, with its mark where
+`net.ipv4.conf.{all,<dev>}.src_valid_mark` is set. RTM_GETROUTE answers for the
+mark, user, protocol, ports and input device that it names.
 
 `ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
 (`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router
@@ -1620,11 +1632,12 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY` and `RTA_CACHEINFO`; a local destination is an
+the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
+destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`; a family
-other than `AF_INET` returns `EOPNOTSUPP`. LINUX-GAP: `RTA_UID` is not
-reported.
+other than `AF_INET` returns `EOPNOTSUPP`. For packets that came in by `RTA_IIF`
+the user is shown only if the request named one.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -3679,7 +3692,7 @@ own code with the driver's observable behaviour.
   `device::encap_rcv_v4` / `encap_rcv_v6`, called by `udp_sock::deliver_in`
   and `ipv6_stack::handle_udp6` before the socket table (Linux
   `encap_rcv`); a route back into a `wireguard` device is -ELOOP.
-  `fwmark` is stored and reported; NARF has no policy routing.
+  `fwmark` marks the outer packets, and the rules lead them by it.
 - *Data path*: transmit routes by allowed IPs (no peer: tx error; no
   endpoint: tx error), stages at most 128 packets per peer while a
   handshake runs, pads to 16 under the MTU and encrypts with no device

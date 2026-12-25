@@ -7,6 +7,8 @@
 use super::*;
 use narf_lib::sync::OnceLock;
 
+const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
+
 type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]);
 static ICMP_RX: OnceLock<RxHook> = OnceLock::new();
 static UDP_RX: OnceLock<RxHook> = OnceLock::new();
@@ -52,6 +54,7 @@ impl Protocol {
 pub struct SendOptions {
     pub route: EchoSendOpts,
     pub ttl: u8,
+    /// Written to the header; the route goes by `route.route_by.tos`.
     pub tos: u8,
     pub hdrincl: bool,
     pub pmtudisc: i32,
@@ -59,23 +62,24 @@ pub struct SendOptions {
     pub nodefrag: bool,
 }
 
-pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32, tos: u8) -> Option<iface::Ipv4Egress> {
+pub(super) fn route(
+    ns: u64,
+    dst: [u8; 4],
+    oif: u32,
+    sent: &crate::route::SocketFlow,
+) -> Result<iface::Ipv4Egress, i32> {
     if iface::is_local_addr_in(ns, dst) {
-        let dev = iface::lookup_in(ns, "lo")?;
+        let dev = iface::lookup_in(ns, "lo").ok_or(ENETUNREACH)?;
         if oif != 0 && iface::by_index_in(ns, oif).is_none() {
-            return None;
+            return Err(ENETUNREACH);
         }
-        return Some(iface::Ipv4Egress {
+        return Ok(iface::Ipv4Egress {
             dev,
             nexthop: dst,
             src: if dst[0] == 127 { [127, 0, 0, 1] } else { dst },
         });
     }
-    let flow = crate::route::Flow4 {
-        tos,
-        ..crate::route::Flow4::to(ns, crate::ipv4::Ipv4Addr(dst))
-    };
-    iface::ethernet_route_for(flow, oif)
+    iface::ethernet_route_for(crate::route::Flow4::sent(ns, dst, sent), oif)
 }
 
 /// Send the caller's transport header, checksum and payload intact.
@@ -90,8 +94,8 @@ pub fn send(
 ) -> Result<(), IcmpError2> {
     let total = data.len() + if options.hdrincl { 0 } else { IPV4_HDR_LEN };
     let wire_len = u16::try_from(total).map_err(|_| IcmpError2::MsgTooLong)?;
-    let route =
-        route(ns, dst, options.route.oif, options.tos).ok_or(IcmpError2::NetworkUnreachable)?;
+    let sent = options.route.flow(protocol as u8);
+    let route = route(ns, dst, options.route.oif, &sent).map_err(IcmpError2::Route)?;
     let src = options.route.src.unwrap_or(route.src);
     let mtu = crate::ip_output::fragsize(options.pmtudisc, route.dev.mtu);
     if options.hdrincl {

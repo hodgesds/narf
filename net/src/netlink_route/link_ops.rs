@@ -59,6 +59,11 @@ pub trait LinkNets: core::fmt::Debug {
         Ok((uid != u32::MAX).then_some(uid))
     }
 
+    /// `current_uid()` of the sender, as the kernel numbers it.
+    fn sender_uid(&self) -> u32 {
+        0
+    }
+
     /// `from_kuid_munged(current_user_ns(), uid)`.
     fn uid_to_user(&self, uid: u32) -> u32 {
         uid

@@ -49,6 +49,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
@@ -241,7 +242,79 @@ pub(crate) struct Flow4<'a> {
     pub(crate) input: bool,
 }
 
+/// What of a socket its packets are routed by (`sk_mark`, `sk_uid`, `sk_tos`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteBy {
+    pub mark: u32,
+    pub uid: u32,
+    pub tos: u8,
+}
+
+/// The packets of a socket, but for where they go (`flowi4_init_output`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocketFlow {
+    pub by: RouteBy,
+    /// 0.0.0.0 while the route is to choose it.
+    pub src: [u8; 4],
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+}
+
 impl<'a> Flow4<'a> {
+    /// The packets `sent` to `dst`.
+    pub(crate) fn sent(net_ns_id: u64, dst: [u8; 4], sent: &SocketFlow) -> Self {
+        Self {
+            src: Ipv4Addr(sent.src),
+            mark: sent.by.mark,
+            uid: sent.by.uid,
+            tos: sent.by.tos,
+            proto: sent.proto,
+            sport: sent.sport,
+            dport: sent.dport,
+            ..Self::to(net_ns_id, Ipv4Addr(dst))
+        }
+    }
+
+    /// `packet`, whose IPv4 header is whole, as it came in from `iface`
+    /// (`ip_route_input_slow`, `fib4_rules_early_flow_dissect`).
+    pub(crate) fn received(net_ns_id: u64, iface: &'a str, packet: &[u8], mark: u32) -> Self {
+        let address = |at: usize| {
+            let mut a = [0u8; 4];
+            a.copy_from_slice(&packet[at..at + 4]);
+            Ipv4Addr(a)
+        };
+        // The dissector looks for no ports in a fragment, not even the first.
+        let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
+        let segment = packet.get(usize::from(packet[0] & 0x0f) * 4..);
+        let segment = segment.filter(|_| !fragment).unwrap_or(&[]);
+        let (sport, dport) = ports_of(packet[9], segment);
+        Self {
+            iif: iface,
+            src: address(12),
+            mark,
+            proto: packet[9],
+            sport,
+            dport,
+            tos: packet[1],
+            input: true,
+            ..Self::to(net_ns_id, address(16))
+        }
+    }
+
+    /// The way back to where the packets of this flow come from
+    /// (`__fib_validate_source`), which are to leave by `out`, or stay here.
+    pub(crate) fn reversed(&self, out: Option<&'a str>) -> Self {
+        Self {
+            iif: out.unwrap_or(THIS_HOST),
+            dst: self.src,
+            src: self.dst,
+            sport: self.dport,
+            dport: self.sport,
+            ..*self
+        }
+    }
+
     /// What the rules ask of the packets.
     fn for_rules(&self) -> RuleFlow<'a> {
         RuleFlow {
@@ -278,6 +351,17 @@ impl<'a> Flow4<'a> {
             any_carrier: false,
             input: false,
         }
+    }
+}
+
+/// The ports at the start of `segment` of protocol `proto`, 0 where it has none
+/// (`proto_ports_offset`).
+pub(crate) fn ports_of(proto: u8, segment: &[u8]) -> (u16, u16) {
+    match segment {
+        [a, b, c, d, ..] if matches!(proto, 6 | 17 | 33 | 50 | 132 | 136) => {
+            (u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))
+        }
+        _ => (0, 0),
     }
 }
 
@@ -416,6 +500,10 @@ impl Fib {
 }
 
 static ROUTE_TABLE: PerNet<Fib> = PerNet::new(Fib::new());
+
+/// Whether a namespace has, or had, other rules than the default ones. Until then
+/// no packet takes a lock to ask for them.
+static RULES_CHANGED: AtomicBool = AtomicBool::new(false);
 
 // ── Public API ─────────────────────────────────────────────────────────
 
@@ -623,7 +711,17 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -> T {
     let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
-    f(&mut fib.rules)
+    let answer = f(&mut fib.rules);
+    if fib.rules.is_changed() {
+        RULES_CHANGED.store(true, Ordering::Relaxed);
+    }
+    answer
+}
+
+/// Whether namespace `net_ns_id` has other rules than the default ones, so that
+/// more than the destination may count (`fib_has_custom_rules`).
+pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
+    RULES_CHANGED.load(Ordering::Relaxed) && ROUTE_TABLE.of(net_ns_id).lock().rules.is_changed()
 }
 
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
@@ -760,6 +858,11 @@ pub(crate) fn route_lookup_raw_oif_in(
 /// `None` when no table that they are looked up in has one.
 pub(crate) type NoRoute = Option<i32>;
 
+/// The errno for a sender (`fib_lookup`).
+pub(crate) fn no_route_errno(why: NoRoute) -> i32 {
+    why.unwrap_or(narf_lib::errno::ENETUNREACH as i32)
+}
+
 pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
     fib_lookup(flow).ok()
 }
@@ -843,10 +946,11 @@ pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
 /// every matching fwmark rule is asked before main, in the order of the
 /// rules, and one without a route leaves it to the next.
 pub fn route_lookup_marked_in(net_ns_id: u64, dst: Ipv4Addr, mark: u32) -> Option<RouteResult> {
-    route_lookup_flow(&Flow4 {
+    let flow = Flow4 {
         mark,
         ..Flow4::to(net_ns_id, dst)
-    })
+    };
+    route_output(&flow).ok()
 }
 
 pub(crate) fn route_lookup_preferred_in(
@@ -854,16 +958,17 @@ pub(crate) fn route_lookup_preferred_in(
     dst: Ipv4Addr,
     preferred: Option<&str>,
 ) -> Option<RouteResult> {
-    route_lookup_flow(&Flow4 {
+    let flow = Flow4 {
         preferred,
         ..Flow4::to(net_ns_id, dst)
-    })
+    };
+    route_output(&flow).ok()
 }
 
 /// Whether `dst` is only reached through a gateway: there is a route, and none
 /// for a sender with SO_DONTROUTE (`flowi4_scope` RT_SCOPE_LINK).
-pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr) -> bool {
-    let any = Flow4::to(net_ns_id, dst);
+pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow) -> bool {
+    let any = Flow4::sent(net_ns_id, dst.0, sent);
     let onlink = Flow4 {
         onlink: true,
         ..any
@@ -897,11 +1002,6 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
     }
 }
 
-/// [`route_output`], where the reason does not matter.
-pub(crate) fn route_lookup_flow(flow: &Flow4<'_>) -> Option<RouteResult> {
-    route_output(flow).ok()
-}
-
 fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
     RouteResult {
         iface: String::from(oif),
@@ -914,13 +1014,13 @@ fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
     }
 }
 
-/// [`route_lookup_flow`] out of `oif`.
+/// [`route_output`] out of `oif`.
 pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteResult {
     let flow = Flow4 {
         oif: Some(oif),
         ..Flow4::to(net_ns_id, dst)
     };
-    route_lookup_flow(&flow).unwrap_or_else(|| on_link(oif, dst))
+    route_output(&flow).unwrap_or_else(|_| on_link(oif, dst))
 }
 
 /// Source-address selection function — exported so `tcp_stack` and

@@ -3040,32 +3040,67 @@ impl Ipv4Egress {
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
     let flow = crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst));
-    ethernet_route_for(flow, oif)
+    ethernet_route_for(flow, oif).ok()
 }
 
-/// [`ethernet_route_in`] for packets with a mark (SO_MARK fwmark policy
-/// routing, #4093) or a type of service, or to the link only.
-pub(crate) fn ethernet_route_for(flow: crate::route::Flow4<'_>, oif: u32) -> Option<Ipv4Egress> {
+/// [`ethernet_route_in`] for the packets of `flow`, or the errno for their
+/// sender. A rule or a route that refuses them is no lack of a route.
+pub(crate) fn ethernet_route_for(
+    flow: crate::route::Flow4<'_>,
+    oif: u32,
+) -> Result<Ipv4Egress, i32> {
+    use crate::route::{no_route_errno, route_output, Flow4};
     let (net_ns_id, dst) = (flow.net_ns_id, flow.dst.0);
     if oif != 0 {
-        let dev = by_index_in(net_ns_id, oif)?;
-        let route = crate::route::route_lookup_flow(&crate::route::Flow4 {
+        let dev = by_index_in(net_ns_id, oif).ok_or(narf_lib::errno::ENODEV as i32)?;
+        let route = route_output(&Flow4 {
             oif: Some(&dev.name),
             ..flow
-        })?;
-        return Some(Ipv4Egress::from_route(dev, route));
+        })
+        .map_err(no_route_errno)?;
+        return Ok(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) = crate::route::route_lookup_flow(&flow) {
-        if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
-            if dev.link_layer == LinkLayer::Ethernet {
-                return Some(Ipv4Egress::from_route(dev, route));
+    match route_output(&flow) {
+        Ok(route) => {
+            if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
+                if dev.link_layer == LinkLayer::Ethernet {
+                    return Ok(Ipv4Egress::from_route(dev, route));
+                }
             }
         }
+        Err(Some(errno)) => return Err(errno),
+        Err(None) => {}
     }
-    primary_in(net_ns_id).map(|dev| Ipv4Egress {
+    let dev = primary_in(net_ns_id).ok_or(no_route_errno(None))?;
+    Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
         nexthop: dst,
+    })
+}
+
+/// Where a socket's datagrams go (`struct rtable`).
+#[derive(Copy, Clone, Debug)]
+pub struct OutputRoute {
+    /// The source that they take where the socket has none.
+    pub src: [u8; 4],
+    pub ifindex: u32,
+    pub mtu: u32,
+}
+
+/// `ip_route_output_flow` for the datagrams `sent` to `dst`, out of the device
+/// `oif` if that is not 0.
+pub fn output_route_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    oif: u32,
+    sent: &crate::route::SocketFlow,
+) -> Result<OutputRoute, i32> {
+    let flow = crate::route::Flow4::sent(net_ns_id, dst, sent);
+    ethernet_route_for(flow, oif).map(|egress| OutputRoute {
+        src: egress.src,
+        ifindex: egress.dev.ifindex,
+        mtu: egress.dev.mtu,
     })
 }
 

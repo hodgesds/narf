@@ -14,8 +14,8 @@ use crate::route::{
     alias_list_in, carrier_changed, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
     route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
     route_lookup_raw_in, snapshot_in, table_exists_in, table_insert, with_rules, FibAlias, FibRule,
-    Flow4, Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT, TABLE_LOCAL,
-    TABLE_MAIN,
+    Flow4, Ipv4Net, Route, RouteMatch, Scope, SocketFlow, RTPROT_KERNEL, TABLE_DEFAULT,
+    TABLE_LOCAL, TABLE_MAIN,
 };
 
 /// Made-up numbers, the same in every run (xorshift64*).
@@ -367,7 +367,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
         via.scope = Scope::Universe;
         let dst = via.dst;
         route_add(via);
-        if !only_through_gateway_in(NS, ip) || metric(0, true).is_some() {
+        if !only_through_gateway_in(NS, ip, &SocketFlow::default()) || metric(0, true).is_some() {
             return Err("a route through a gateway served a sender that wants none");
         }
         route_add(route(NS, [198, 51, 0, 0], 16, TABLE_MAIN, 2));
@@ -383,7 +383,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
         if metric(TOS | 0xe3, false) != Some(9) || metric(0x08, false) != Some(1) {
             return Err("the type of service was not compared by its own bits");
         }
-        if metric(0, true) != Some(2) || only_through_gateway_in(NS, ip) {
+        if metric(0, true) != Some(2) || only_through_gateway_in(NS, ip, &SocketFlow::default()) {
             return Err("a shorter prefix on the link was not taken");
         }
         if alias_list_in(NS).iter().map(|a| a.tos).ne([0, TOS, 0]) {
