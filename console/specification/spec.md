@@ -180,6 +180,10 @@ pub fn vt::screen_map_entry(byte: u8) -> u16;
 pub fn vt::set_screen_map(map: &[u16; 256]);
 pub fn vt::byte_to_unicode(byte: u8) -> u32;
 pub fn vt::unicode_to_byte(c: u32) -> Option<u8>;
+pub struct vt::VtAnswer;                          // new(&[u8]), as_bytes()
+pub enum vt::VtEvent { Answer, Keyboard, ResetKeyboard, Lamps, Switch, Bell, BlankAfter,
+                       PowerDownAfter, Unblank }  // what VT output asks of the VT layer
+pub const vt::KBD_KEYPAD, KBD_CURSOR, KBD_REPEAT, KBD_NEWLINE: u8;
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's

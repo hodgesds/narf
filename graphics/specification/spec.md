@@ -139,6 +139,11 @@ map. It draws nothing, allocates only in `new`, `resize`, `refit_newest` and `se
 and tells whoever draws which rows changed (`take_dirty`). `Vc::print` writes the text of
 a kernel message.
 
+`Vc::write(bytes)` (`vt::escape`) is the terminal emulation of `drivers/tty/vt/vt.c`. The
+answer is how many bytes it took, and a `narf_console::vt::VtEvent` if the last of them
+asks for something that is not about the screen. Numbers in control sequences are bounded,
+there are at most 16 in one, and coordinates are clamped to the screen.
+
 `console::repaint_installed(vt)` puts the character grid of the VT in the
 foreground (`narf_console::shown_vt`) on the installed framebuffer console and
 redraws its whole text region from it (`FbConsole::repaint_all`), or paints

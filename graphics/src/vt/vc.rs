@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The screen of a VT (`struct vc_data`): its cells, its cursor, the attributes of what
-//! is written next, and what the control functions do to them.
+//! is written next, and what the control functions do to them. [`super::escape`] reads
+//! the output and calls these.
 //!
 //! A cell is a glyph and an attribute: the glyph in the low 8 bits, or 9 with a font of
 //! 512 glyphs (`vc_hi_font_mask`), above them four bits for the color of the character
@@ -179,6 +180,7 @@ pub struct Vc {
     pub complement: u16,
     /// `vc_tab_stop`.
     pub tabs: [u64; TAB_STOPS as usize / 64],
+    pub parser: super::escape::Parser,
     font: Arc<Font>,
     map: Arc<UniMap>,
     /// Rows that changed since the last [`Self::take_dirty`].
@@ -233,6 +235,7 @@ impl Vc {
             blink_ms: DEFAULT_BLINK_MS,
             complement: COMPLEMENT_MASK,
             tabs: [0; TAB_STOPS as usize / 64],
+            parser: super::escape::Parser::default(),
             font,
             map,
             dirty: 0..rows,
@@ -403,6 +406,7 @@ impl Vc {
     pub fn reset(&mut self, clear: bool) {
         self.top = 0;
         self.bottom = self.rows;
+        self.parser = super::escape::Parser::default();
         self.translate = Charset::Latin1;
         self.state.charsets = [Charset::Latin1, Charset::Graphics];
         self.state.charset = 0;
