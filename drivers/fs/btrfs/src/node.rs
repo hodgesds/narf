@@ -2264,6 +2264,16 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.write_volume()?;
@@ -2273,7 +2283,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 vol,
                 async {
                     let (ino, inode) =
-                        crate::write::symlink_node(&vol, self.ino, name, target).await?;
+                        crate::write::symlink_node(&vol, self.ino, name, target, (uid, gid))
+                            .await?;
                     Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
                 }
                 .await

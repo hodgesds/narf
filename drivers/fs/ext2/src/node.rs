@@ -2756,13 +2756,24 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         })
     }
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let parent_ino = self.state.lock().inode_no;
             let (disk, ctx) = self.new_entry(name, true).await?;
+            let target = target.as_bytes();
             let node = self
                 .volume
-                .dir_create_symlink_crypt(parent_ino, &disk, target.as_bytes(), ctx.as_deref())
+                .dir_create_symlink_crypt(parent_ino, &disk, target, (uid, gid), ctx.as_deref())
                 .await?;
             Ok(node as Arc<dyn FileOps>)
         })

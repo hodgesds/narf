@@ -706,6 +706,10 @@ fn smoke_minix_new_file_is_born_with_owner_and_mode() -> TestResult {
             Some(Ok(node)) if node.owners() == (1000, gid) && node.stat().mode.perms == 0o620 => {}
             _ => return TestResult::Fail("the new FIFO has another owner or mode"),
         }
+        match poll_once(root.symlink_with_owner("link", "own", 1000, gid)) {
+            Some(Ok(link)) if link.owners() == (1000, gid) => {}
+            _ => return TestResult::Fail("the new symlink has another owner"),
+        }
         // A mount of its own reads the disk.
         let again = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
             Some(Ok(v)) => v,
@@ -3222,7 +3226,7 @@ fn smoke_minix_rename_replace_link_exchange() -> TestResult {
 kernel_test_in!("drivers/fs/minix", smoke_minix_rename_replace_link_exchange);
 
 fn smoke_minix_mknod_and_metadata() -> TestResult {
-    use narf_filesystem::FileType;
+    use narf_filesystem::{FileType, FsError};
 
     let Some(root) = mount_minix3() else {
         return TestResult::Fail("mount failed");
@@ -3285,7 +3289,7 @@ fn smoke_minix_mknod_and_metadata() -> TestResult {
         return TestResult::Fail("times not persisted");
     }
     // An id the 16-bit format cannot hold is refused, not truncated.
-    if poll_once(file.set_owners(70_000, 0)).is_some_and(|r| r.is_ok()) {
+    if poll_once(file.set_owners(70_000, 0)) != Some(Err(FsError::Overflow)) {
         return TestResult::Fail("oversize uid accepted");
     }
     TestResult::Pass
