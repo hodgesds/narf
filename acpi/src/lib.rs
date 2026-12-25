@@ -524,30 +524,6 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
         }
         let entry = &body[cur..cur + len];
 
-        // ID mappings hang off every node header (num @8, offset
-        // @12, 20-byte entries); collect them regardless of node
-        // type so RootComplex/NamedComponent RID->SID maps survive.
-        if entry.len() >= 16 {
-            let rd32 =
-                |o: usize| u32::from_le_bytes([entry[o], entry[o + 1], entry[o + 2], entry[o + 3]]);
-            let (num, off) = (rd32(8) as usize, rd32(12) as usize);
-            for i in 0..num {
-                let m = off + i * 20;
-                if m + 20 > entry.len() || tables.n_mappings >= MAX_IORT_ID_MAPPINGS {
-                    break;
-                }
-                let j = tables.n_mappings;
-                tables.mappings[j] = IortIdMapping {
-                    input_base: rd32(m),
-                    id_count: rd32(m + 4),
-                    output_base: rd32(m + 8),
-                    output_ref: rd32(m + 12),
-                    flags: rd32(m + 16),
-                };
-                tables.n_mappings = j + 1;
-            }
-        }
-
         match kind {
             0 if entry.len() >= 16 => {
                 // Type 0: Processor Local APIC/SAPIC affinity.
@@ -3481,6 +3457,30 @@ fn parse_iort_body(body: &[u8]) -> u32 {
             break;
         }
         let entry = &body[cur..cur + len];
+
+        // ID mappings hang off every node header (num @8, offset
+        // @12, 20-byte entries); collect them regardless of node
+        // type so RootComplex/NamedComponent RID->SID maps survive.
+        if entry.len() >= 16 {
+            let rd32 =
+                |o: usize| u32::from_le_bytes([entry[o], entry[o + 1], entry[o + 2], entry[o + 3]]);
+            let (num, off) = (rd32(8) as usize, rd32(12) as usize);
+            for i in 0..num {
+                let m = off + i * 20;
+                if m + 20 > entry.len() || tables.n_mappings >= MAX_IORT_ID_MAPPINGS {
+                    break;
+                }
+                let j = tables.n_mappings;
+                tables.mappings[j] = IortIdMapping {
+                    input_base: rd32(m),
+                    id_count: rd32(m + 4),
+                    output_base: rd32(m + 8),
+                    output_ref: rd32(m + 12),
+                    flags: rd32(m + 16),
+                };
+                tables.n_mappings = j + 1;
+            }
+        }
 
         match kind {
             0 if entry.len() >= 20 => {
