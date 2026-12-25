@@ -144,6 +144,15 @@ fn smoke_abi_map_limits_overcommit_never() -> TestResult {
         {
             return Err("mmap above the limit was not ENOMEM");
         }
+        // Shared memory counts with its object, not with the mapping.
+        let shared = MAP_SHARED | MAP_ANONYMOUS;
+        if map(0, 2 * room * PAGE, PROT_READ, shared, u64::MAX) != ENOMEM {
+            return Err("shared memory above the limit was not ENOMEM");
+        }
+        let small = map(0, 4 * PAGE, PROT_RW, shared, u64::MAX);
+        if small <= 0 || !held(2 * quarter) || unmap(small as u64, 4) != Some(0) {
+            return Err("shared memory below the limit failed or counts twice");
+        }
         // Pages that nobody can write cost nothing until somebody can.
         let reserved = map_anonymous(2 * room, PROT_NONE);
         if reserved <= 0 || !held(2 * quarter) {

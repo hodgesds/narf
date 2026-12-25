@@ -25250,6 +25250,8 @@ struct ShmSegment {
     /// `IPC_RMID` removes the id/key immediately but retains the backing and
     /// metadata until the last live (or in-progress) attachment is gone.
     removed: bool,
+    /// The pages it holds of `vm_committed_as`. A copy of this record holds none.
+    _commit: narf_memory::commit::Committed,
 }
 
 #[derive(Clone)]
@@ -26443,6 +26445,7 @@ mod shm_mremap_registry_tests {
                     nattch,
                     locked: false,
                     removed: false,
+                _commit: narf_memory::commit::Committed::new(),
                 },
             );
     }

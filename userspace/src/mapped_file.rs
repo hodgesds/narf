@@ -51,15 +51,17 @@ struct AnonymousSharedFile {
     inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
     overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
     policy: narf_memory::SharedPolicy,
+    commit: narf_memory::commit::SharedCommit,
 }
 
 impl AnonymousSharedFile {
-    fn new(len: u64) -> Self {
+    fn new(len: u64, commit: narf_memory::commit::SharedCommit) -> Self {
         Self {
             len,
             inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
             overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
             policy: narf_memory::SharedPolicy::new(),
+            commit,
         }
     }
 
@@ -68,8 +70,13 @@ impl AnonymousSharedFile {
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
         // The memory policy places it (`shmem_get_pgoff_policy`).
-        let frame = narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index)
-            .map_err(|_| FsError::OutOfMemory)?;
+        // `shmem_inode_acct_blocks` comes before.
+        self.commit.add_page().map_err(|_| FsError::NoSpace)?;
+        let frame =
+            narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index).map_err(|_| {
+                self.commit.remove_page();
+                FsError::OutOfMemory
+            })?;
         // SAFETY: this fresh allocator frame is exclusively owned here and is
         // reachable through the kernel direct map.
         unsafe {
@@ -90,6 +97,7 @@ impl AnonymousSharedFile {
             Ok(_) => Ok(candidate),
             Err(winner) => {
                 narf_memory::free_frame(frame);
+                self.commit.remove_page();
                 Ok(winner)
             }
         }
@@ -172,8 +180,23 @@ impl FileOps for AnonymousSharedFile {
     }
 }
 
-pub(crate) fn new_anonymous_shared_file(len: u64) -> Result<Arc<dyn FileOps>, FsError> {
-    Arc::try_new(AnonymousSharedFile::new(len))
+/// `shmem_zero_setup` for a mapping of `len` bytes, in `space`. It counts in
+/// `vm_committed_as` with its whole size, or with `no_reserve` (`VM_NORESERVE`) page
+/// by page as it gets them.
+pub(crate) fn new_anonymous_shared_file(
+    len: u64,
+    no_reserve: bool,
+    space: &AddressSpace,
+) -> Result<Arc<dyn FileOps>, FsError> {
+    use narf_memory::commit::SharedCommit;
+
+    let commit = if no_reserve {
+        SharedCommit::by_page()
+    } else {
+        // `shmem_acct_size`.
+        SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
+    };
+    Arc::try_new(AnonymousSharedFile::new(len, commit))
         .map(|file| file as Arc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }

@@ -260,6 +260,78 @@ impl Committed {
     }
 }
 
+/// One page of a tmpfs file or a memfd, which counts from when the file gets it
+/// (`shmem_acct_blocks` with `VM_NORESERVE`) until it goes with the page.
+#[derive(Debug)]
+pub struct CommittedPage(());
+
+impl CommittedPage {
+    pub fn new() -> Result<Self, NotEnough> {
+        let mut page = Committed::new();
+        page.charge(1, None)?;
+        page.pages = 0;
+        Ok(Self(()))
+    }
+}
+
+impl Drop for CommittedPage {
+    fn drop(&mut self) {
+        acct(-1);
+    }
+}
+
+/// What an object of shared memory holds: all of its size from the start
+/// (`shmem_acct_size`), or with `VM_NORESERVE` its pages one by one as it gets them
+/// (`shmem_acct_blocks`).
+#[derive(Debug)]
+pub struct SharedCommit {
+    by_page: bool,
+    pages: AtomicU64,
+}
+
+impl SharedCommit {
+    /// For `bytes` of shared memory that a task with an address space of `total_vm`
+    /// pages makes.
+    pub fn of_size(bytes: u64, total_vm: Option<u64>) -> Result<Self, NotEnough> {
+        let mut size = Committed::new();
+        size.charge(bytes.div_ceil(crate::PAGE_SIZE), total_vm)?;
+        Ok(Self {
+            by_page: false,
+            pages: AtomicU64::new(core::mem::take(&mut size.pages)),
+        })
+    }
+
+    pub const fn by_page() -> Self {
+        Self {
+            by_page: true,
+            pages: AtomicU64::new(0),
+        }
+    }
+
+    /// The object is to get a page.
+    pub fn add_page(&self) -> Result<(), NotEnough> {
+        if self.by_page {
+            core::mem::forget(CommittedPage::new()?);
+            self.pages.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// The object did not keep the page.
+    pub fn remove_page(&self) {
+        if self.by_page {
+            self.pages.fetch_sub(1, Ordering::Relaxed);
+            acct(-1);
+        }
+    }
+}
+
+impl Drop for SharedCommit {
+    fn drop(&mut self) {
+        acct(-(*self.pages.get_mut() as i64));
+    }
+}
+
 impl Clone for Committed {
     /// Who copies a holder has committed nothing yet.
     fn clone(&self) -> Self {
@@ -429,6 +501,41 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/commit", smoke_commit_follows_an_address_space);
+
+    /// Shared memory holds its size, or its pages, until it goes.
+    fn smoke_commit_of_shared_memory_goes_with_it() -> TestResult {
+        let before = memory_committed();
+        let held = || memory_committed().wrapping_sub(before);
+        let Ok(whole) = SharedCommit::of_size(3 * crate::PAGE_SIZE + 1, None) else {
+            return TestResult::Fail("four pages were refused");
+        };
+        if held() != 4 || whole.add_page().is_err() || held() != 4 {
+            return TestResult::Fail("a page counts in addition to the size");
+        }
+        let pages = SharedCommit::by_page();
+        if pages.add_page().is_err() || pages.add_page().is_err() || held() != 6 {
+            return TestResult::Fail("two pages were not counted");
+        }
+        pages.remove_page();
+        let Ok(page) = CommittedPage::new() else {
+            return TestResult::Fail("a page was refused");
+        };
+        if held() != 6 {
+            return TestResult::Fail("a page that is not kept counts");
+        }
+        drop((whole, pages, page));
+        let too_much = (crate::frame::managed_pages() + crate::swap::total_swap_pages() + 1)
+            .saturating_mul(crate::PAGE_SIZE);
+        let settings = Settings::save();
+        crate::reclaim::set_overcommit_mode(OvercommitMode::Heuristic as u8);
+        let refused = SharedCommit::of_size(too_much, None).is_err();
+        drop(settings);
+        if !refused || held() != 0 {
+            return TestResult::Fail("shared memory that is gone counts");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/commit", smoke_commit_of_shared_memory_goes_with_it);
 
     /// Setting the ratio or the size turns the other one off.
     fn smoke_commit_limit_follows_the_last_setting() -> TestResult {

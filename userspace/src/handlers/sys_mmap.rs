@@ -1541,7 +1541,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // mapping-held Arc is cloned by fork and VMA splits, so every alias faults
     // the same page at a given offset and the last owner drop frees it.
     let anonymous_shared_ops = if flags & MAP_SHARED != 0 && anonymous {
-        match crate::mapped_file::new_anonymous_shared_file(len) {
+        match crate::mapped_file::new_anonymous_shared_file(len, no_reserve, &as_ref) {
             Ok(ops) => {
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);

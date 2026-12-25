@@ -528,6 +528,9 @@ impl commit::Committed {
     pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
     pub fn settle(&mut self, pages: u64);
 }
+/// The same for shared memory: its size, or its pages one by one.
+pub struct commit::SharedCommit { .. }
+pub struct commit::CommittedPage(..);
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free
@@ -3112,6 +3115,15 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.
+- `vm.overcommit_memory` decides what may be promised (`commit`). A private
+  writable mapping without `NORESERVE` is `RegionPerms::ACCOUNT` and holds its size
+  of `vm_committed_as`, from `mmap`, `brk`, stack growth, `mremap`, or the
+  `mprotect` that made it writable; a fork child holds as much as its parent.
+  Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
+  have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
+  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  space is held by its region table and equals `account_bytes` whenever the region
+  lock is free, so it goes with the mappings on every path.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches

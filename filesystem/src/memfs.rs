@@ -1681,6 +1681,8 @@ struct FilePage {
     /// mapped it since (Linux: the folio is not uptodate), otherwise 0. If that
     /// call fails it takes the page back.
     fallocated: u32,
+    /// Its part of `vm_committed_as`; `None` for a page that is only asked for.
+    _commit: Option<narf_memory::commit::CommittedPage>,
 }
 
 impl FilePage {
@@ -1691,12 +1693,16 @@ impl FilePage {
     /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
     /// would for a full mount. `policy` is the file's own for the page, and
     /// `position` places it under an interleave policy: the inode number plus
-    /// its index (`shmem_get_pgoff_policy`).
+    /// its index (`shmem_get_pgoff_policy`). A page that `vm.overcommit_memory`
+    /// does not allow is -ENOSPC (`shmem_inode_acct_blocks`).
     fn new_zeroed(
         policy: Option<narf_memory::RangePolicy>,
         position: u64,
     ) -> Result<Self, FsError> {
-        Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)
+        let commit = narf_memory::commit::CommittedPage::new().map_err(|_| FsError::NoSpace)?;
+        let mut page = Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)?;
+        page._commit = Some(commit);
+        Ok(page)
     }
 
     /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
@@ -1709,6 +1715,7 @@ impl FilePage {
             frame: narf_memory::frame::alloc_shmem_frame(policy, position)?,
             mapped: false,
             fallocated: 0,
+            _commit: None,
         };
         // SAFETY: the frame was just allocated and is owned exclusively by
         // this `FilePage`; `kernel_ptr` is its direct-map address and the
