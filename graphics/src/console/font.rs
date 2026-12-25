@@ -22,6 +22,7 @@ impl FbConsole {
     pub(super) fn set_font(&mut self, vt: u32, font: Arc<Font>) -> bool {
         let (cols, rows) = self.grid(&font);
         let shown = vt == self.vt;
+        self.clear_selection(vt);
         let Some(screen) = self.screen_mut(vt).filter(|_| cols != 0 && rows != 0) else {
             return false;
         };
@@ -48,7 +49,7 @@ impl FbConsole {
 }
 
 /// What `f` finds out about VT `vt`.
-fn with_vc<T>(vt: u32, f: impl FnOnce(&Vc) -> T) -> Option<T> {
+pub(super) fn with_vc<T>(vt: u32, f: impl FnOnce(&Vc) -> T) -> Option<T> {
     let console = GLOBAL_FB_CONSOLE.lock();
     let screen = console.as_ref()?.screen(vt)?;
     Some(f(&screen.vc))

@@ -205,6 +205,11 @@ pub fn vt::set_cursor_blink(on: bool);
 pub fn vt::cursor_blink() -> i32;
 pub fn vt::set_cursor_timer(on: bool);            // by the console: the timer runs
 pub fn vt::want_cursor_timer();                   // by the console: it is to
+pub struct vt::VtSelectOps { select, point, bytes, modes }  // TIOCLINUX: selection
+pub fn vt::set_select_ops(ops: &'static VtSelectOps);
+pub fn vt::select_ops() -> Option<&'static VtSelectOps>;
+pub fn vt::kmsg_vt() -> u32;                      // where kernel messages go; 0: foreground
+pub fn vt::set_kmsg_vt(vt: u32);                  // TIOCL_SETKMSGREDIRECT
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
@@ -301,7 +306,8 @@ leaves it to `draw_pending_vt`. The hook ends a call early after a byte that ask
 something (`vt::VtEvent`), which goes to the hook of `vt::set_event_hook` before the
 rest is written. That one may be called with the locks of the tty held, so it neither
 waits nor takes them. Kernel log text goes to the foreground VT through the FB hook, the
-same way, and not while that VT is in graphics mode; the panic report does
+same way, and not while that VT is in graphics mode, or to the one that `vt::kmsg_vt`
+names; the panic report does
 then too, unless a program has the display. The VT layer calls `set_shown_vt` under a lock of its own before
 `notify_vt_switch`, also when the foreground VT enters or leaves graphics mode.
 

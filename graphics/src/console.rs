@@ -32,6 +32,7 @@ use crate::{Framebuffer, Pixel32};
 pub mod cursor;
 mod draw;
 mod font;
+mod select;
 mod tests;
 
 /// Vertical offset from the top of the framebuffer to the first
@@ -100,6 +101,7 @@ pub struct FbConsole {
     /// status panel). Text never scrolls into it.
     footer_px: u32,
     progress: draw::Progress,
+    selection: select::Selection,
 }
 
 impl FbConsole {
@@ -128,6 +130,7 @@ impl FbConsole {
             header_px: 0,
             footer_px: 0,
             progress: draw::Progress::default(),
+            selection: select::Selection::default(),
         };
         let (cols, rows) = console.grid(&font);
         let map = Arc::new(UniMap::code_page_437());
@@ -173,6 +176,7 @@ impl FbConsole {
     /// Give every VT as many columns and rows as its font has room for, and keep the
     /// newest text (`fbcon_set_all_vcs`). Allocates.
     fn refit_screens(&mut self) {
+        self.drop_selection();
         for vt in 0..self.screens.len() {
             let Some(font) = self.screens[vt].as_ref().map(|s| s.vc.font().clone()) else {
                 continue;
@@ -301,8 +305,20 @@ impl FbConsole {
     }
 
     fn print(&mut self, vt: u32, bytes: &[u8]) {
+        self.clear_selection(vt);
         if let Some(screen) = self.screen_mut(vt) {
             screen.vc.print(bytes);
+        }
+    }
+
+    /// The VT that kernel messages go to: the shown one, or the one they are redirected
+    /// to if there is such a VT.
+    fn kmsg_target(&self) -> u32 {
+        let vt = narf_console::vt::kmsg_vt();
+        if self.screen(vt).is_some() {
+            vt
+        } else {
+            self.vt
         }
     }
 
@@ -335,6 +351,7 @@ impl FbConsole {
             };
             self.screens[vt as usize] = Some(new.build());
         }
+        self.clear_selection(self.vt);
         self.vt = vt;
         self.forget_drawn();
     }
@@ -348,10 +365,11 @@ impl FbConsole {
     /// Take over the screens of `old`, a console of another size (`vc_do_resize`): of
     /// each the rows that fit, as wide as fits, and those up to the cursor's before those
     /// at the top.
-    fn adopt(&mut self, old: FbConsole) {
+    fn adopt(&mut self, mut old: FbConsole) {
         if old.shown().is_none() {
             return;
         }
+        old.drop_selection();
         self.screens = old.screens;
         self.vt = old.vt;
         self.palette = old.palette;
@@ -374,6 +392,7 @@ impl FbConsole {
             return None;
         }
         let shown = vt == self.vt;
+        self.clear_selection(vt);
         if let Some(screen) = self.screen_mut(vt).filter(|_| (cols, rows) != size) {
             screen.vc.resize(cols, rows);
             screen.forget_drawn();
@@ -536,6 +555,7 @@ pub fn install_hooks() {
     narf_console::set_vt_screen_hooks(prepare_vt, write_vt);
     narf_console::set_vt_text_ops(&VT_TEXT_OPS);
     narf_console::vt::set_font_ops(&font::FONT_OPS);
+    narf_console::vt::set_select_ops(&select::SELECT_OPS);
 }
 
 /// Rebase the installed FbConsole's underlying pixel buffer in
@@ -667,7 +687,7 @@ pub fn print(bytes: &[u8]) {
         return;
     };
     if dying {
-        c.print(c.vt, bytes);
+        c.print(c.kmsg_target(), bytes);
         // In graphics mode too: the report comes first.
         if narf_console::vt::has_framebuffer() {
             c.draw_all();
@@ -676,7 +696,7 @@ pub fn print(bytes: &[u8]) {
     }
     // This may allocate the screen of a VT.
     c.follow_vt();
-    c.print(c.vt, bytes);
+    c.print(c.kmsg_target(), bytes);
 }
 
 /// [`print`], and draw it.
@@ -689,7 +709,11 @@ pub fn write_bytes(bytes: &[u8]) {
 /// see [`Vc::write`]. Output for a VT that has no screen ([`prepare_vt`]) is lost.
 pub fn write_vt(vt: u32, bytes: &[u8]) -> (usize, Option<VtEvent>) {
     let mut g = GLOBAL_FB_CONSOLE.lock();
-    match g.as_mut().and_then(|c| c.screen_mut(vt)) {
+    let Some(c) = g.as_mut() else {
+        return (bytes.len(), None);
+    };
+    c.clear_selection(vt);
+    match c.screen_mut(vt) {
         Some(screen) => screen.vc.write(bytes),
         None => (bytes.len(), None),
     }
@@ -757,6 +781,7 @@ pub static VT_TEXT_OPS: narf_console::VtTextOps = narf_console::VtTextOps {
     read: vt_text,
     write: |vt, first, cells, mask| {
         if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+            c.clear_selection(vt);
             if let Some(screen) = c.screen_mut(vt) {
                 screen.vc.write_cells(first, cells, mask);
             }
@@ -774,7 +799,10 @@ pub static VT_TEXT_OPS: narf_console::VtTextOps = narf_console::VtTextOps {
             .lock()
             .as_mut()
             .filter(|c| c.vt != vt)
-            .and_then(|c| c.screens.get_mut(vt as usize).and_then(Option::take));
+            .and_then(|c| {
+                c.clear_selection(vt);
+                c.screens.get_mut(vt as usize).and_then(Option::take)
+            });
         drop(freed);
     },
     resize: |vt, cols, rows| GLOBAL_FB_CONSOLE.lock().as_mut()?.resize(vt, cols, rows),

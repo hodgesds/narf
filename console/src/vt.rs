@@ -6,7 +6,8 @@
 //! can call the other.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::ops::Range;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -318,4 +319,57 @@ pub(crate) fn flush_cursor_wake() {
     if CURSOR_WAKE.load(Ordering::Acquire) && CURSOR_WAKE.swap(false, Ordering::AcqRel) {
         CURSOR_WAIT.wake(1);
     }
+}
+
+/// The selection on the screen of a VT, for `TIOCLINUX`. The first argument is a VT that
+/// has a screen. None of them draws.
+#[derive(Debug)]
+pub struct VtSelectOps {
+    /// `highlight`: show these cells with their colors exchanged, and those shown so
+    /// before as they are. Output to the VT and a switch end it.
+    pub select: fn(u32, Range<usize>),
+    /// `highlight_pointer`: show the pointer in this cell, or nowhere.
+    pub point: fn(u32, Option<usize>),
+    /// `inverse_translate`: for each glyph the byte that shows it in the VT's character
+    /// set, and the bits of a cell that are the glyph.
+    pub bytes: fn(u32) -> Option<(Vec<u8>, u16)>,
+    /// `vc_report_mouse`, `vc_bracketed_paste`.
+    pub modes: fn(u32) -> (u8, bool),
+}
+
+static SELECT_OPS: AtomicPtr<VtSelectOps> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the framebuffer console's [`VtSelectOps`].
+pub fn set_select_ops(ops: &'static VtSelectOps) {
+    SELECT_OPS.store(core::ptr::from_ref(ops).cast_mut(), Ordering::Release);
+}
+
+/// The installed [`VtSelectOps`].
+pub fn select_ops() -> Option<&'static VtSelectOps> {
+    // SAFETY: null, or stored from a `&'static VtSelectOps` by `set_select_ops`; nothing
+    // writes through it.
+    unsafe { SELECT_OPS.load(Ordering::Acquire).as_ref() }
+}
+
+/// Replace the installed [`VtSelectOps`] and return the previous ones. Test-only.
+#[doc(hidden)]
+pub fn __test_swap_select_ops(ops: Option<&'static VtSelectOps>) -> Option<&'static VtSelectOps> {
+    let new = ops.map_or(core::ptr::null_mut(), |ops| {
+        core::ptr::from_ref(ops).cast_mut()
+    });
+    // SAFETY: as in `select_ops`.
+    unsafe { SELECT_OPS.swap(new, Ordering::AcqRel).as_ref() }
+}
+
+/// `kmsg_con`: the VT that kernel messages go to, 0 for the one in the foreground.
+static KMSG_VT: AtomicU32 = AtomicU32::new(0);
+
+/// `vt_get_kmsg_redirect`. While there is no such VT, it is the one in the foreground.
+pub fn kmsg_vt() -> u32 {
+    KMSG_VT.load(Ordering::Acquire)
+}
+
+/// `vt_kmsg_redirect`.
+pub fn set_kmsg_vt(vt: u32) {
+    KMSG_VT.store(vt, Ordering::Release);
 }

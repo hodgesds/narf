@@ -611,6 +611,13 @@ impl Vc {
         self.touch((cells.start / cols) as u32..cells.end.div_ceil(cols) as u32);
     }
 
+    /// Another glyph and attribute for the cell `at`, which exists, for the same character.
+    pub fn replace_cell(&mut self, at: usize, cell: u16) {
+        self.cells[at] = cell;
+        let row = at as u32 / self.cols;
+        self.touch(row..row + 1);
+    }
+
     /// Put `glyph` for the character `c` at the cursor, with the attributes that are
     /// set, or their inverse.
     pub fn put(&mut self, glyph: u16, c: u32, inverse: bool) {

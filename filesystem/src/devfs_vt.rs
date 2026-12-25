@@ -70,7 +70,7 @@ const KIOCSOUND: u32 = 0x4B2F;
 const KDMAPDISP: u32 = 0x4B3C;
 const KDUNMAPDISP: u32 = 0x4B3D;
 const KDMKTONE: u32 = 0x4B30;
-const TIOCLINUX: u32 = 0x541C;
+pub(crate) const TIOCLINUX: u32 = 0x541C;
 
 /// `KB_101`.
 const KB_101: u8 = 0x02;
@@ -294,11 +294,9 @@ fn keyboard_device_ioctl(cmd: u32, arg: usize) -> Result<u64, FsError> {
 
 /// `tioclinux`: what the byte at `arg` says.
 ///
-/// There is never a selection, so there is nothing to paste, and the console keeps
-/// no lines to scroll back to, as fbcon.
+/// The console keeps no lines to scroll back to, as fbcon.
 ///
-/// LINUX-GAP: TIOCL_SETSEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT and
-/// TIOCL_BLANKSCREEN are -EINVAL, and the screen is never blank.
+/// LINUX-GAP: TIOCL_BLANKSCREEN is -EINVAL, and the screen is never blank.
 fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     if !is_callers_ctty(port) && !crate::caller_capable(CAP_SYS_ADMIN) {
         return Err(FsError::OperationNotPermitted);
@@ -315,23 +313,61 @@ fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
         3 | 5 | 11 if !crate::caller_capable(CAP_SYS_ADMIN) => {
             return Err(FsError::OperationNotPermitted);
         }
-        3 => return Ok(0),
+        // The paste itself is [`paste_ioctl`].
+        3 => return Err(FsError::WouldBlock),
+        // TIOCL_SETSEL.
+        2 => return crate::vt_select::select_ioctl(port, arg.wrapping_add(1)).map(|()| 0),
+        5 => return crate::vt_select::load_letters(arg.wrapping_add(4)).map(|()| 0),
+        11 => {
+            let mut to = [0u8; 1];
+            read(1, &mut to)?;
+            // -1 only asks.
+            if to[0] != 0xff {
+                let vt = u32::from(to[0]);
+                narf_console::vt::set_kmsg_vt(vt);
+                if crate::vt::is_allocated(vt) {
+                    narf_console::prepare_vt(vt);
+                }
+            }
+            return Ok(0);
+        }
         // TIOCL_SETVESABLANK, TIOCL_SCROLLCONSOLE.
         10 => return read(1, &mut [0; 1]).map(|_| 0),
         13 => return read(4, &mut [0; 4]).map(|_| 0),
         // TIOCL_GETSHIFTSTATE.
         6 => crate::vt::shift_state(),
-        // TIOCL_GETMOUSEREPORTING, TIOCL_GETKMSGREDIRECT: neither is on.
-        7 | 17 => 0,
+        // TIOCL_GETMOUSEREPORTING, of the VT in the foreground.
+        7 => vt_modes(crate::vt::active_vt()).0,
+        // TIOCL_GETKMSGREDIRECT.
+        17 => narf_console::vt::kmsg_vt() as u8,
         // TIOCL_GETFGCONSOLE counts from 0.
         12 => return Ok(u64::from(crate::vt::active_vt() - 1)),
-        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN, TIOCL_GETBRACKETEDPASTE.
-        4 | 15 | 16 => return Ok(0),
+        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN.
+        4 | 15 => return Ok(0),
+        // TIOCL_GETBRACKETEDPASTE, of the VT of the file.
+        16 => return Ok(port.vt().map_or(0, |vt| u64::from(vt_modes(vt).1))),
         _ => return Err(FsError::InvalidData),
     };
     // SAFETY: the answer goes where the subcode was.
     unsafe { copy_out(arg, &[answer])? };
     Ok(0)
+}
+
+/// `vc_report_mouse`, `vc_bracketed_paste` of VT `vt`.
+fn vt_modes(vt: u32) -> (u8, bool) {
+    narf_console::vt::select_ops().map_or((0, false), |ops| (ops.modes)(vt))
+}
+
+/// `TIOCL_PASTESEL`, which sleeps while there is no room for the text; `None` for any other
+/// `TIOCLINUX`, and where [`tioclinux`] has the error.
+pub(crate) fn paste_ioctl(port: &TtyPort, arg: usize) -> Option<crate::FsFuture<'static, u64>> {
+    let mut code = [0u8; 1];
+    // SAFETY: `arg` is the caller's `char *`.
+    unsafe { copy_in(arg, &mut code) }.ok()?;
+    if code[0] != 3 || !crate::caller_capable(CAP_SYS_ADMIN) {
+        return None;
+    }
+    Some(Box::pin(crate::vt_select::Paste::new(port.vt()?)))
 }
 
 /// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c`, and what else there is, on

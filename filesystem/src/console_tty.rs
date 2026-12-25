@@ -602,6 +602,23 @@ impl TtyPort {
             }
             self.feed(state, &t, b);
         }
+        crate::vt_select::note_room();
+    }
+
+    /// Queue as many of `bytes` as there is room for, as if they had been typed. The
+    /// answer is how many.
+    pub(crate) fn type_bytes(&self, bytes: &[u8]) -> usize {
+        let typed = {
+            let mut keys = self.keys.lock();
+            let room = VT_KEYS_MAX.saturating_sub(keys.queue.len());
+            let typed = bytes.len().min(room);
+            keys.queue.extend(&bytes[..typed]);
+            typed
+        };
+        if typed != 0 {
+            narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_IN);
+        }
+        typed
     }
 
     /// Move the bytes that the UART received for `ttyS0` to [`Self::keys`],
@@ -690,6 +707,7 @@ impl TtyPort {
             }
             self.feed(&mut state, &t, b);
         }
+        crate::vt_select::note_room();
     }
 
     /// A `read(2)` of the tty: `Some(n)` with the bytes produced, `Some(0)`
@@ -762,6 +780,7 @@ impl TtyPort {
                 break;
             }
         }
+        crate::vt_select::note_room();
     }
 
     /// `__tty_hangup`: every file open on the tty is hung up, but those of
@@ -1630,8 +1649,8 @@ pub fn vt_perm(port: &TtyPort) -> bool {
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
 }
 
-/// `VT_WAITACTIVE` and `VT_WAITEVENT` on the tty `port`, which sleep; `None` for any
-/// other ioctl.
+/// `VT_WAITACTIVE`, `VT_WAITEVENT` and the paste of `TIOCLINUX` on the tty `port`, which
+/// sleep; `None` for any other ioctl.
 pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<'static, u64>> {
     match cmd {
         crate::devfs_pty::VT_WAITACTIVE => {
@@ -1648,6 +1667,7 @@ pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<
         crate::devfs_vt::VT_WAITEVENT => {
             Some(Box::pin(crate::devfs_vt::wait_event_ioctl(arg as usize)))
         }
+        crate::devfs_vt::TIOCLINUX => crate::devfs_vt::paste_ioctl(port, arg as usize),
         _ => None,
     }
 }

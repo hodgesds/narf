@@ -422,3 +422,50 @@ fn smoke_console_cursor_blinks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("graphics/console", smoke_console_cursor_blinks);
+
+/// Selected cells have their colors exchanged, whatever was selected before, until the VT
+/// has output or another one is shown. The pointer is on one cell alone.
+fn smoke_console_selection_goes_with_the_next_output() -> TestResult {
+    let mut pixels = blank();
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    con.write_bytes(b"AB\nCD");
+    add_second(&mut con);
+    let cells = |con: &FbConsole| con.shown().map(|s| s.vc.cells().to_vec());
+    let plain = cells(&con);
+    let inverted = |con: &FbConsole| -> Vec<usize> {
+        let cells = cells(con).unwrap_or_default();
+        (0..cells.len())
+            .filter(|&at| cells[at] >> 8 == 0x70)
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for range in [1..3, 2..6, 0..1, 0..0, 1..4] {
+        con.select(1, range.clone());
+        seen.push(inverted(&con) == range.collect::<Vec<_>>());
+    }
+    if seen != [true; 5] {
+        return TestResult::Fail("other cells than the selected ones are inverted");
+    }
+    con.point(1, Some(0));
+    con.point(1, Some(5));
+    if inverted(&con) != [1, 2, 3, 5] {
+        return TestResult::Fail("the pointer left something behind");
+    }
+    write_tty(&mut con, 2, b"E");
+    let kept = inverted(&con).len() == 4;
+    con.show(2);
+    con.show(1);
+    if !kept || cells(&con) != plain {
+        return TestResult::Fail("a switch did not end the selection");
+    }
+    con.select(1, 0..6);
+    con.print(1, b"\x08");
+    if cells(&con) != plain {
+        return TestResult::Fail("output did not end the selection");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_selection_goes_with_the_next_output
+);
