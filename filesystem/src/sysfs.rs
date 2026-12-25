@@ -2917,7 +2917,11 @@ pub fn unpublish_net_iface(key: &str) {
 }
 
 fn unpublish_net_iface_locked(published: &mut BTreeMap<String, String>, key: &str, emit: bool) {
-    let name = published.remove(key).unwrap_or_else(|| String::from(key));
+    // A device of another network namespace is not here, though one with its name
+    // may be.
+    let Some(name) = published.remove(key) else {
+        return;
+    };
     let name = name.as_str();
     let root = get_root();
     let Some(devices) = root.get_child("devices") else {
@@ -7712,6 +7716,7 @@ kernel_test_in!("filesystem/sysfs", smoke_sysfs_tracing_projection);
 pub fn __reset_for_test() {
     BLOCK_ADDS_EMITTED.store(false, core::sync::atomic::Ordering::Release);
     BLOCK_PUBLICATION.lock().clear();
+    NET_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
 }

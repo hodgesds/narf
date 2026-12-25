@@ -2339,6 +2339,9 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         if peer.mac != PEER_MAC || peer.mtu != 1400 || !peer.link_up {
             return Err("the peer's address, MTU or IFF_UP not applied");
         }
+        if peer.name_assign_type != crate::iface::NET_NAME_USER {
+            return Err("the peer's name is not one that user space gave");
+        }
         if crate::iface::lookup(DEV).is_none_or(|dev| dev.mtu == 1400 || dev.link_up) {
             return Err("the peer's attributes applied to the device");
         }
@@ -2633,3 +2636,116 @@ narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     devices_of_the_initial_namespace_come_first
 );
+
+/// `do_setlink`: a name with an ifindex is the device's new one, and the change is
+/// an `RTM_NEWLINK`; a name without one finds the device. A move to a namespace
+/// where the name is taken needs another name.
+fn setlink_renames_and_moves_with_a_name() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn capture(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        if net_ns_id == 0 && group_mask == 1 {
+            SEEN.lock().push(message.to_vec());
+        }
+    }
+    const DEV: &str = "nlrename0";
+    const NEW: &[u8] = b"nlrename1\0";
+    let mac = [0x02, 0, 0, 0, 0x72, 0x31];
+    crate::create_network_namespace(NET_BY_FD);
+    let prior = install_event_sink(capture);
+    crate::iface::register(DEV, mac, discard);
+    let index_in = |net: u64, name: &str| {
+        crate::iface::dev_get_by_name(net, name).map_or(0, |dev| dev.ifindex)
+    };
+    let index = index_in(0, DEV);
+    let result = (|| {
+        SEEN.lock().clear();
+        let body = ifinfo_with(index, 0, &[(IFLA_IFNAME, NEW)]);
+        let request = frame_message(RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 7, 0, &body);
+        let _ = build_replies_with_options(&request, None, ReplyOptions::default());
+        if index_in(0, DEV) != index {
+            return Err("a rename without CAP_NET_ADMIN");
+        }
+        if link_request(RTM_SETLINK, 0, &body) != 0 || index_in(0, "nlrename1") != index {
+            return Err("IFLA_IFNAME with an ifindex did not rename the device");
+        }
+        let told = SEEN.lock().iter().any(|message| {
+            hdr_of(message).1 == RTM_NEWLINK
+                && find_rtattr(message, 16, IFLA_IFNAME).as_deref() == Some(NEW)
+        });
+        if !told {
+            return Err("no RTM_NEWLINK with the new name");
+        }
+        // A name alone finds the device; an empty one changes nothing.
+        let by_name = ifinfo_with(0, 0, &[(IFLA_IFNAME, NEW)]);
+        let empty = ifinfo_with(index, 0, &[(IFLA_IFNAME, b"\0")]);
+        let old = ifinfo_with(0, 0, &[(IFLA_IFNAME, b"nlrename0\0")]);
+        if link_request(RTM_SETLINK, 0, &by_name) != 0
+            || link_request(RTM_SETLINK, 0, &empty) != 0
+            || index_in(0, "nlrename1") != index
+            || link_request(RTM_SETLINK, 0, &old) != -ENODEV
+        {
+            return Err("a request names a device by its old name");
+        }
+        // `do_setlink`: the MTU is before the name, and the name before the flags.
+        let state = || crate::iface::lookup(DEV).map(|dev| (dev.mtu, dev.link_up));
+        let (mtu, small) = (1400u32.to_ne_bytes(), 10u32.to_ne_bytes());
+        let bad_name = [(IFLA_IFNAME, &b"a/b\0"[..]), (IFLA_MTU, &mtu[..])];
+        let bad_mtu = [(IFLA_IFNAME, &b"nlrename3\0"[..]), (IFLA_MTU, &small[..])];
+        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, IFF_UP, &bad_name)) != -EINVAL
+            || state() != Some((1400, false))
+            || link_request(RTM_SETLINK, 0, &ifinfo_with(index, IFF_UP, &bad_mtu)) != -EINVAL
+            || index_in(0, "nlrename1") != index
+        {
+            return Err("a request's changes were not made in Linux's order");
+        }
+        // The namespace has a device of the name.
+        let fd = 1u32.to_ne_bytes();
+        let dummy = [(link_ops::IFLA_LINKINFO, &b"\x0a\0\x01\0dummy\0\0\0"[..])];
+        let there = [
+            (IFLA_IFNAME, NEW),
+            dummy[0],
+            (link_ops::IFLA_NET_NS_FD, &fd[..]),
+        ];
+        let there = ifinfo_with(0, 0, &there);
+        if link_request(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &there) != 0 {
+            return Err("a name of the initial namespace is taken in another");
+        }
+        let theirs = index_in(NET_BY_FD, "nlrename1");
+        let plain = ifinfo_with(index, 0, &[(link_ops::IFLA_NET_NS_FD, &fd)]);
+        if theirs == 0
+            || theirs == index
+            || link_request(RTM_SETLINK, 0, &plain) != -EEXIST
+            || index_in(0, "nlrename1") != index
+        {
+            return Err("a move to a namespace with a device of the name not -EEXIST");
+        }
+        let named = [
+            (link_ops::IFLA_NET_NS_FD, &fd[..]),
+            (IFLA_IFNAME, &b"nlrename2\0"[..]),
+        ];
+        if link_request(RTM_SETLINK, 0, &ifinfo_with(index, 0, &named)) != 0
+            || index_in(NET_BY_FD, "nlrename2") != index
+            || index_in(NET_BY_FD, "nlrename1") != theirs
+        {
+            return Err("a move with a new name failed");
+        }
+        Ok(())
+    })();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    crate::release_network_namespace(NET_BY_FD);
+    crate::iface::unregister(DEV);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", setlink_renames_and_moves_with_a_name);

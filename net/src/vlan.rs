@@ -1545,6 +1545,11 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         return nn::NOTIFY_DONE;
     }
     let name = info.dev.name.as_str();
+    // `__vlan_device_event`: the file of a renamed VLAN device goes and comes back
+    // (`vlan_proc_add_dev`), next to /proc/net/vlan/config.
+    if event == nn::NETDEV_CHANGENAME && is_vlan_dev(name) && *info.dev.ifname == *"config" {
+        return nn::notifier_from_errno(-EINVAL);
+    }
     // `__vlan_device_event` of a VLAN device that moves: its
     // `/proc/net/vlan` file goes with NETDEV_UNREGISTER and comes back with
     // NETDEV_REGISTER; "twiddle thumbs on netns device moves" for the rest.

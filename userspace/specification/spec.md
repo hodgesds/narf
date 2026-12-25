@@ -4720,7 +4720,8 @@ and returns the native
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
 `SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
-`SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFHWADDR` (and `SIOCSIFNAME`, which needs CAP_NET_ADMIN and gives the device
+`ifr_newname`) invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown

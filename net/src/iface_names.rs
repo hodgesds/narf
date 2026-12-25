@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::rename::NET_NAME_RENAMED;
 use super::{
     boot_names, snapshot, Claim, NetIfaceEntry, NetIfaceSnapshot, Reserved, IFACES,
     LOOPBACK_IFINDEX, NAMESPACE_LOOPBACKS, RESERVED, RETIRED,
@@ -464,6 +465,70 @@ pub(super) fn keep_in(
         requested: true,
     });
     Ok((KeptName(String::from(key)), name))
+}
+
+/// The name part of `dev_change_name`: the device `key` of namespace `net_ns_id`
+/// has the name `want`, or what its template gives. Its old name is kept until
+/// the [`KeptName`] is dropped.
+#[inline(never)]
+pub(super) fn rename(net_ns_id: u64, key: &str, want: &str) -> Result<KeptName, i32> {
+    check_new(want)?;
+    let typed = crate::registry().inner.lock();
+    let mut g = IFACES.lock();
+    let mut reserved = RESERVED.lock();
+    let entries = g.as_deref_mut().unwrap_or(&mut []);
+    let held = Held {
+        entries,
+        drivers: &typed,
+        reserved: &reserved,
+    };
+    let name = held.valid_name(net_ns_id, want)?;
+    let old = write_in(entries, net_ns_id, key, &name, NET_NAME_RENAMED)?;
+    reserved.push(Reserved {
+        key: String::from(key),
+        net_ns_id,
+        name: String::from(&*old),
+        requested: true,
+    });
+    Ok(KeptName(String::from(key)))
+}
+
+/// `dev->name` and `dev->name_assign_type` as they were before [`rename`].
+pub(super) fn write(
+    net_ns_id: u64,
+    key: &str,
+    name: &str,
+    name_assign_type: u8,
+) -> Result<(), i32> {
+    let mut g = IFACES.lock();
+    let entries = g.as_deref_mut().unwrap_or(&mut []);
+    write_in(entries, net_ns_id, key, name, name_assign_type).map(drop)
+}
+
+/// Write both under the lock over `entries`; the name that the device had.
+fn write_in(
+    entries: &mut [NetIfaceEntry],
+    net_ns_id: u64,
+    key: &str,
+    name: &str,
+    name_assign_type: u8,
+) -> Result<Arc<str>, i32> {
+    let write = |entry: &mut NetIfaceEntry| {
+        let old = entry.ifname.clone();
+        entry.set_ifname(name);
+        entry.name_assign_type = name_assign_type;
+        old
+    };
+    if net_ns_id != 0 && key == "lo" {
+        let mut loopbacks = NAMESPACE_LOOPBACKS.lock();
+        let lo = loopbacks.get_mut(&net_ns_id).ok_or(ENODEV)?;
+        return Ok(write(&mut lo.entry));
+    }
+    entries
+        .iter_mut()
+        .find(|entry| entry.net_ns_id == net_ns_id && entry.name == key)
+        .map(write)
+        .ok_or(ENODEV)
 }
 
 /// What [`keep_in`] says for the registered device `key`, before anything is

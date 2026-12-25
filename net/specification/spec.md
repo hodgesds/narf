@@ -1503,6 +1503,17 @@ that `IFLA_IFNAME` gives. A device that returns from a namespace that ended is
 called `dev<ifindex>` when its name is taken, or else the first free `dev%d`
 (`default_device_exit_net`).
 
+`iface::dev_change_name(net_ns_id, key, name)` renames a device, up or down, a
+namespace's `lo` too: `RTM_SETLINK` / `RTM_NEWLINK` with an ifindex and
+`IFLA_IFNAME`, and `SIOCSIFNAME`. The name, or what its `%d` template gives, has to
+be valid (`EINVAL`, `ENFILE`) and free in the namespace (`EEXIST`). The device gets
+`NET_NAME_RENAMED`, its directory in sysfs moves with the uevent `move`
+(`DEVPATH_OLD`), and `NETDEV_CHANGENAME` and an `RTM_NEWLINK` follow. A notifier's
+errno gives the old name back. A bond's `primary` is a name: the slave that loses
+it is the primary no longer, and one that gets it is. A link request that asks for
+several changes makes them in the order of `do_setlink`: namespace, address, MTU,
+name, flags, master, queue length. One that fails leaves those before it.
+
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
 (`dev_new_index`) and keeps it for its lifetime, including across a

@@ -99,12 +99,17 @@ pub enum Level {
 /// address (`dev_driver_string(parent)`, `dev_name(parent)`), else
 /// `"<name>"`.
 pub fn netdev_prefix(name: &str) -> alloc::string::String {
+    netdev_prefix_in(0, name)
+}
+
+/// [`netdev_prefix`] for a device of namespace `net_ns_id`, which may be its `lo`.
+fn netdev_prefix_in(net_ns_id: u64, name: &str) -> alloc::string::String {
     // `netdev_name` + `netdev_reg_state`: a device without a name (or
     // still the `eth%d` template) is not registered yet.
     if name.is_empty() || name.contains('%') {
         return alloc::string::String::from(UNNAMED_UNINITIALIZED);
     }
-    let ifname = crate::iface::ifname_of(name);
+    let ifname = crate::iface::ifname_in(net_ns_id, name);
     match crate::iface::driver_info(name) {
         Some((driver, _, bus)) if !bus.is_empty() => alloc::format!("{driver} {bus} {ifname}"),
         _ => alloc::string::String::from(&*ifname),
@@ -117,12 +122,22 @@ pub const UNNAMED_UNINITIALIZED: &str = "(unnamed net_device) (uninitialized)";
 
 /// Linux `netdev_printk(level, dev, fmt, ...)`.
 pub fn netdev_printk(level: Level, name: &str, args: core::fmt::Arguments<'_>) {
+    netdev_printk_in(0, level, name, args);
+}
+
+/// [`netdev_printk`] for a device of namespace `net_ns_id`, which may be its `lo`.
+pub(crate) fn netdev_printk_in(
+    net_ns_id: u64,
+    level: Level,
+    name: &str,
+    args: core::fmt::Arguments<'_>,
+) {
     use core::fmt::Write as _;
     use narf_console::PriorityWriter as P;
     // `dev_printk_emit(level[1] - '0', ...)`: the record carries the
     // `KERN_*` level (`dmesg` shows it; `console_loglevel` filters only the
     // physical console).
-    let prefix = netdev_prefix(name);
+    let prefix = netdev_prefix_in(net_ns_id, name);
     let _ = match level {
         Level::Emerg => writeln!(P::<0>, "{prefix}: {args}"),
         Level::Alert => writeln!(P::<1>, "{prefix}: {args}"),

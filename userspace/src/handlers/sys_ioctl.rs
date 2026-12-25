@@ -3009,6 +3009,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x891c
                     | 0x8921
                     | 0x8922
+                    | 0x8923
                     | 0x8924
                     | 0x8927
                     | 0x8933
@@ -3019,6 +3020,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // `dev_ioctl` resolves the ifreq name with `__dev_get_by_name`;
             // an absent network device is ENODEV, never pathname ENOENT.
             ctx.set_return(errno_ret(ENODEV));
+        }
+        // SIOCSIFNAME with a template that has no free name: ENFILE.
+        Err(narf_filesystem::FsError::TooManyOpenFiles) if cmd == 0x8923 => {
+            ctx.set_return(errno_ret(23));
         }
         Err(narf_filesystem::FsError::NotFound) => {
             ctx.set_return(errno_ret(ENOENT));
@@ -3035,6 +3040,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x891c
                     | 0x8921
                     | 0x8922
+                    | 0x8923
                     | 0x8924
                     | 0x8927
                     | 0x8933

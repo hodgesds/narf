@@ -2333,8 +2333,13 @@ fn validate_new_flags(exists: bool, flags: u16) -> Result<(), i32> {
 /// first (a loopback device has no `ndo_set_mac_address`, so
 /// `dev_set_mac_address` is -EOPNOTSUPP), then IFLA_MTU (`dev_validate_mtu`:
 /// `gen_lo_setup` sets no min/max MTU, so only a negative one is -EINVAL),
-/// then the IFF_UP flag (`dev_change_flags`).
-fn change_own_loopback_link(request: &[u8], net_ns_id: u64) -> Result<(), i32> {
+/// then the name `rename`, then the IFF_UP flag (`dev_change_flags`).
+fn change_own_loopback_link(
+    request: &[u8],
+    net_ns_id: u64,
+    authority: &MutationAuthority<'_>,
+    rename: Option<&str>,
+) -> Result<(), i32> {
     let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
     let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
     if let Some(mac) = find_attr(request, 16, IFLA_ADDRESS) {
@@ -2348,6 +2353,7 @@ fn change_own_loopback_link(request: &[u8], net_ns_id: u64) -> Result<(), i32> {
         crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))
             .ok_or(ENODEV)?;
     }
+    setlink_name("lo", net_ns_id, authority, rename)?;
     if change & IFF_UP != 0 {
         let up = crate::iface::LoopbackChange::Link(flags & IFF_UP != 0);
         crate::iface::change_namespace_loopback(net_ns_id, up).ok_or(ENODEV)?;
@@ -2544,6 +2550,11 @@ fn rtnl_newlink_create(
     let name = (ops.newlink)(req, data).inspect_err(|_| {
         *msg = link_ops::take_extack();
     })?;
+    if req.ifname.is_some() {
+        let _ = crate::iface::with_features(&name, |dev| {
+            dev.name_assign_type = crate::iface::NET_NAME_USER;
+        });
+    }
     // rtnl_configure_link: `rtnl_dev_combine_flags` (ifi_change == 0 is ~0).
     let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
     let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
@@ -2652,6 +2663,24 @@ fn setlink_net(
     events.extend(gone);
     rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
     Ok(())
+}
+
+/// `do_setlink` with a name for a device that it found by index →
+/// `dev_change_name`. `ifname` is `None` for any other request.
+#[inline(never)]
+fn setlink_name(
+    name: &str,
+    net_ns_id: u64,
+    authority: &MutationAuthority<'_>,
+    ifname: Option<&str>,
+) -> Result<(), i32> {
+    let now = crate::iface::ifname_in(net_ns_id, name);
+    match ifname.filter(|ifname| *now != **ifname) {
+        None => Ok(()),
+        // A handle for one device has no say in the names of its namespace.
+        Some(_) if !authority.net_admin => Err(EPERM),
+        Some(ifname) => crate::iface::dev_change_name(net_ns_id, name, ifname),
+    }
 }
 
 /// Device `name`, closed and without its master, addresses, routes and
@@ -2949,8 +2978,11 @@ fn apply_mutation(
                 *msg = Some("The interface netns is immutable");
                 return Err(EINVAL);
             }
+            // "Interface selected by interface index but interface name provided
+            // implies that a name change has been requested."
+            let rename = ifname.filter(|_| req.ifindex > 0);
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
-                change_own_loopback_link(request, net_ns_id)?;
+                change_own_loopback_link(request, net_ns_id, authority, rename)?;
                 events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
@@ -2963,7 +2995,8 @@ fn apply_mutation(
                     .ok_or(EOPNOTSUPP)?;
                 changelink(&iface_name, Some(data))?;
             }
-            // The move comes first; the rest changes the device where it is.
+            // `do_setlink`: the move comes first, and the rest changes the device
+            // where it is; address, MTU, name, flags, master, queue length, XDP.
             if let Some(net_ns_id) = target_ns {
                 with_extack(msg, || {
                     setlink_net(&iface_name, net_ns_id, authority, ifname, events)
@@ -2971,20 +3004,13 @@ fn apply_mutation(
                 admin = crate::stack::kernel_admin(&iface_name).ok_or(ENODEV)?;
             }
             let device_ns = target_ns.unwrap_or(authority.net_ns_id);
-            // `IFLA_MASTER`: before the flags, so one request can enslave a
-            // down slave and bring it up.
-            if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
-                if !authority.net_admin {
-                    return Err(EPERM);
+            if let Some(mac) = find_attr(request, 16, IFLA_ADDRESS) {
+                if mac.len() != 6 {
+                    return Err(EINVAL);
                 }
-                let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
-                let master = u32::from_ne_bytes(master);
-                with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
-            }
-            let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
-            let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
-            if change & IFF_UP != 0 {
-                admin.set_link(flags & IFF_UP != 0).map_err(admin_errno)?;
+                admin
+                    .set_mac(mac.try_into().map_err(|_| EINVAL)?)
+                    .map_err(link_admin_errno)?;
             }
             if let Some(mtu) = find_attr(request, 16, IFLA_MTU) {
                 if mtu.len() != 4 {
@@ -2994,13 +3020,20 @@ fn apply_mutation(
                     .set_mtu(u32::from_ne_bytes(mtu.try_into().map_err(|_| EINVAL)?))
                     .map_err(admin_errno)?;
             }
-            if let Some(mac) = find_attr(request, 16, IFLA_ADDRESS) {
-                if mac.len() != 6 {
-                    return Err(EINVAL);
+            setlink_name(&iface_name, device_ns, authority, rename)?;
+            let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
+            let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
+            if change & IFF_UP != 0 {
+                admin.set_link(flags & IFF_UP != 0).map_err(admin_errno)?;
+            }
+            // After the flags, so one request can take a device down and enslave it.
+            if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
+                if !authority.net_admin {
+                    return Err(EPERM);
                 }
-                admin
-                    .set_mac(mac.try_into().map_err(|_| EINVAL)?)
-                    .map_err(link_admin_errno)?;
+                let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
+                let master = u32::from_ne_bytes(master);
+                with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
             }
             // `do_setlink` → `netif_change_tx_queue_len` (`NLA_U32`).
             if let Some(len) = find_attr(request, 16, IFLA_TXQLEN) {

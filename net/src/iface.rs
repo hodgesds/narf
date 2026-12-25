@@ -29,6 +29,8 @@ mod boot_names;
 mod monitor;
 #[path = "iface_names.rs"]
 mod names;
+#[path = "iface_rename.rs"]
+mod rename;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
@@ -39,6 +41,8 @@ pub use names::{
     dev_get_by_name, dev_valid_name, ifname_attr, ifname_in, ifname_of, keep_name, key_by_name,
     KeptName, IFNAMSIZ,
 };
+pub use rename::dev_change_name;
+pub(crate) use rename::NET_NAME_USER;
 
 /// Function pointer the driver supplies to send a single Ethernet frame.
 /// `meta` carries the per-frame transmit offloads the stack is requesting

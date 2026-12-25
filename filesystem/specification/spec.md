@@ -592,10 +592,12 @@ mounting a new view never repopulates it or emits device ADD events.
 teardown, returning whether an entry was removed; a second call is a
 no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
-`sysfs::sync_net_iface(name, emit)` publishes or reparents `/sys/class/net/<name>`,
+`sysfs::sync_net_iface(key, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
-and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
+and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
+`NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
+moves, with a `move` event that has the old path in `DEVPATH_OLD`.
 
 `sysfs::populate_power_supply()` creates the class without inventing an AC
 adapter or BAT0. Driver-owned supplies, their live attributes and writable

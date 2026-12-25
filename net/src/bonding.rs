@@ -640,6 +640,11 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 main::bond_slave_link_event(&bond, dev.ifindex, event);
             }
         }
+        nn::NETDEV_CHANGENAME => {
+            if let Some(bond) = bond_of_ifindex(dev.ifindex) {
+                main::bond_slave_renamed(&bond, dev);
+            }
+        }
         nn::NETDEV_FEAT_CHANGE => {
             if let Some(bond) = bond_of_ifindex(dev.ifindex) {
                 main::bond_compute_features(&bond);

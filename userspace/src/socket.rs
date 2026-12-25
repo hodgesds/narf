@@ -2321,6 +2321,33 @@ fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> 
     }
 }
 
+impl SocketFile {
+    /// `dev_ifsioc(SIOCSIFNAME)`: `ifr_newname` for the device `name` of the
+    /// socket's namespace.
+    #[inline(never)]
+    fn change_ifname(&self, name: &str, new: &[u8]) -> Result<u64, FsError> {
+        if !self.task_net_admin(crate::handlers::current_task_id()) {
+            return Err(FsError::OperationNotPermitted);
+        }
+        let _rtnl = narf_net::rtnl::rtnl_lock();
+        let net_ns_id = self.net_ns_id();
+        let dev = narf_net::iface::dev_get_by_name(net_ns_id, name).ok_or(FsError::NoDevice)?;
+        // "ifr->ifr_newname[IFNAMSIZ-1] = '\0'". Names are text here.
+        let end = new.iter().take(15).position(|byte| *byte == 0);
+        let new = core::str::from_utf8(&new[..end.unwrap_or(15)]);
+        let new = new.map_err(|_| FsError::InvalidPath)?;
+        narf_net::iface::dev_change_name(net_ns_id, &dev.name, new)
+            .map(|()| 0)
+            .map_err(|errno| match errno {
+                17 => FsError::AlreadyExists,
+                19 => FsError::NoDevice,
+                // ENFILE, as `sys_ioctl` returns it for this request.
+                23 => FsError::TooManyOpenFiles,
+                _ => FsError::InvalidPath,
+            })
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -5099,6 +5126,7 @@ impl FileOps for SocketFile {
         const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
+        const SIOCSIFNAME: u32 = 0x8923;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
@@ -5114,6 +5142,7 @@ impl FileOps for SocketFile {
                 | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
+                | SIOCSIFNAME
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
@@ -5158,6 +5187,9 @@ impl FileOps for SocketFile {
             let name = String::from(
                 core::str::from_utf8(&ifreq[..name_len]).map_err(|_| FsError::NotFound)?,
             );
+            if cmd == SIOCSIFNAME {
+                return self.change_ifname(&name, &ifreq[16..32]);
+            }
             // The setters need a delegated handle for this very device, or
             // Linux `dev_ioctl`'s `ns_capable(net->user_ns, CAP_NET_ADMIN)`
             // for the caller, which reaches any device of the socket's
@@ -17307,6 +17339,53 @@ kernel_test_in!(
     "userspace/socket",
     smoke_socket_ioctl_reports_network_interface
 );
+
+/// `SIOCSIFNAME`: `ifr_newname` for the device `ifr_name`; -EPERM comes before the
+/// device is looked up.
+fn smoke_socket_ioctl_renames_an_interface() -> TestResult {
+    let _kernel_buffers = crate::handlers::kernel_buffers_guard();
+    const SIOCSIFNAME: u32 = 0x8923;
+    const DEV: &str = "nioren0";
+    narf_net::iface::register_loopback_iface();
+    narf_net::iface::register(DEV, [0x02, 1, 2, 3, 4, 6], |_, _| Ok(()));
+    let request = |admin: bool, from: &str, to: &str| {
+        let full = crate::handlers::CAP_FULL_SET;
+        let without = full & !(1 << crate::handlers::CAP_NET_ADMIN);
+        let caps = if admin { full } else { without };
+        crate::handlers::__test_set_caps(crate::handlers::current_task_id(), caps, full);
+        let sock = SocketFile::new(AF_INET, SOCK_DGRAM);
+        let mut ifreq = [0u8; 40];
+        ifreq[..from.len()].copy_from_slice(from.as_bytes());
+        ifreq[16..16 + to.len()].copy_from_slice(to.as_bytes());
+        sock.ioctl(SIOCSIFNAME, ifreq.as_mut_ptr() as usize)
+    };
+    let found = |name| narf_net::iface::dev_get_by_name(0, name).map(|dev| dev.name);
+    let result = (|| {
+        if request(false, "nioren-none", "nioren1") != Err(FsError::OperationNotPermitted) {
+            return Err("SIOCSIFNAME without CAP_NET_ADMIN was not EPERM");
+        }
+        if request(true, "nioren-none", "nioren1") != Err(FsError::NoDevice)
+            || request(true, DEV, "a/b") != Err(FsError::InvalidPath)
+            || request(true, DEV, "lo") != Err(FsError::AlreadyExists)
+        {
+            return Err("SIOCSIFNAME did not refuse a name as Linux does");
+        }
+        if request(true, DEV, "nioren1") != Ok(0)
+            || found("nioren1").as_deref() != Some(DEV)
+            || found(DEV).is_some()
+        {
+            return Err("SIOCSIFNAME did not rename the device");
+        }
+        Ok(())
+    })();
+    crate::handlers::__test_caps_reset();
+    narf_net::iface::unregister(DEV);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("userspace/socket", smoke_socket_ioctl_renames_an_interface);
 
 fn smoke_socket_mutation_ioctl_needs_net_admin() -> TestResult {
     let _kernel_buffers = crate::handlers::kernel_buffers_guard();

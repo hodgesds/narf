@@ -214,6 +214,11 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
     let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
     let name_b = register_end(peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
+    if peer.name.is_some() {
+        let _ = iface::with_features(&name_b, |dev| {
+            dev.name_assign_type = iface::NET_NAME_USER;
+        });
+    }
     let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
