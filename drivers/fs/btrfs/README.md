@@ -104,9 +104,9 @@ real laptop's btrfs root looks like.
   (`BtrfsVolume`) over one shared `VolCore`. The core holds the devices, the
   superblock, the node cache, the running transaction and its allocator, the
   pinned extents, the staged superblock and one commit timer (`registry`). One
-  batch takes operations of every subvolume; two trees that share blocks (a
-  subvolume and its snapshot) commit it first when both would change one
-  extent's references. Mounts of the same subvolume share its live root. A
+  batch takes operations of every subvolume, and counts the references its trees
+  change in one place, so a subvolume and its snapshot are written side by side.
+  Mounts of the same subvolume share its live root. A
   mounted subvolume cannot be deleted (`Busy`). A read-only view of a
   writable core refuses writes, and a read-write mount of a read-only core
   makes it writable unless a member device or the feature set forbids that.

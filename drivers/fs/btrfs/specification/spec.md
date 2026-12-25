@@ -1016,12 +1016,10 @@ block a subvolume COW replaces first goes through `update_ref_for_cow`
 (`backref.rs`), so a block or data extent another tree (a snapshot, a
 reflink, a relocation tree) still references is never freed, and the extent
 tree's inline and keyed backrefs always add up to each extent's `refs`.
-Each tree of a transaction decides from the committed counts plus its own
-changes, so two trees that share blocks — a subvolume and its snapshot —
-cannot both change one extent's references in one transaction:
-`batch_stage_refs` finds the clash while staging, the open transaction
-commits, and the operation runs again in the next
-(`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
+Every tree of a transaction decides from the committed counts plus what all of
+them changed so far (`FsBatch::refs`, Linux's delayed refs), so two trees that
+share blocks — a subvolume and its snapshot — are written side by side in one
+transaction (`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
 Independently, every commit audits each tree block it is about to free
 against the extent tree (refs 1, one inline TREE_BLOCK_REF, no unreleased
 FULL_BACKREF or relocation flag) before writing anything, and aborts

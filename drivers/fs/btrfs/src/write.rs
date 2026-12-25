@@ -1090,10 +1090,9 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
         zlib_only &= compression == format::COMPRESS_ZLIB;
         let disk_num = le64(body, 29)?;
         let extent_offset = le64(body, 37)?;
-        let backref_offset = key
-            .offset
-            .checked_sub(extent_offset)
-            .ok_or(FsError::InvalidData)?;
+        // Below zero for a clone of the middle of an extent to the start of
+        // a file: the arithmetic of a `u64`, as in Linux.
+        let backref_offset = key.offset.wrapping_sub(extent_offset);
         dropped_data.push(DataRefId {
             bytenr: disk_bytenr,
             len: disk_num,
@@ -1470,6 +1469,11 @@ pub(crate) struct FsBatch {
     /// mount of the filesystem, and `commit_txn` commits all modified
     /// subvolumes together via `Txn.fs` and `Txn.extra_trees`.
     trees: BTreeMap<u64, SubvolBatch>,
+    /// What the COWs of `trees` changed of the extent tree's references. One
+    /// for all of them, as Linux has one set of delayed refs for a transaction:
+    /// a subvolume and its snapshot share blocks, and each has to count from
+    /// what the other did.
+    refs: crate::backref::RefOverlay,
     alloc: Allocator,
     dropped_data: Vec<DataRefId>,
     /// Extra references to existing extents: a PREALLOC/REG extent split in
@@ -1556,24 +1560,16 @@ impl FsBatch {
     /// its own blocks (the bound [`batch_stage_refs`] holds every operation
     /// to).
     fn commit_need_bytes(&self, nodesize: u64) -> u64 {
-        let ref_items = |cow: &CowState| cow.shared.as_ref().map_or(0, |s| s.refs.item_count());
-        let (new_meta, freed_meta, refs) =
-            self.trees
-                .values()
-                .fold((0usize, 0usize, 0usize), |sum, tree| {
-                    (
-                        sum.0 + tree.cow.pending.len(),
-                        sum.1 + tree.cow.freed.len(),
-                        sum.2 + ref_items(&tree.cow),
-                    )
-                });
+        let (new_meta, freed_meta) = self.trees.values().fold((0usize, 0usize), |sum, tree| {
+            (sum.0 + tree.cow.pending.len(), sum.1 + tree.cow.freed.len())
+        });
         let load = reserve::CommitLoad {
             new_data: self.new_data.len() as u64,
             dropped_data: self.dropped_data.len() as u64,
             added_data: self.added_data.len() as u64,
             new_meta: new_meta as u64,
             freed_meta: freed_meta as u64,
-            ref_items: refs as u64,
+            ref_items: self.refs.item_count() as u64,
         };
         self.geometry.ordinary_need(&load).saturating_mul(nodesize)
     }
@@ -1619,6 +1615,7 @@ async fn batch_begin<'a, B: BlockDevice + 'static>(
         *guard = Some(FsBatch {
             gen,
             trees: BTreeMap::new(),
+            refs: Default::default(),
             alloc,
             geometry,
             op_reclaims: false,
@@ -1666,29 +1663,6 @@ async fn batch_gen<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<u64
     let guard = batch_begin(vol).await?;
     let gen = guard.as_ref().ok_or(FsError::InvalidData)?.gen;
     Ok(gen)
-}
-
-/// An operation the open transaction cannot take beside what it holds
-/// already ([`batch_stage_refs`]); it left the transaction as it was. Never
-/// seen outside this module: [`with_space_retry`], which every operation
-/// stages under, commits the transaction and runs the operation again.
-const TXN_CONFLICT: FsError = FsError::WouldBlock;
-
-/// Run `op`, committing the open transaction whenever it cannot take the
-/// operation beside another tree's ([`TXN_CONFLICT`]). This ends: every such
-/// commit leaves the two trees one shared block fewer.
-async fn past_conflicts<B, F, Fut, T>(vol: &BtrfsVolume<B>, op: &mut F) -> Result<T, FsError>
-where
-    B: BlockDevice + 'static,
-    F: FnMut() -> Fut,
-    Fut: core::future::Future<Output = Result<T, FsError>>,
-{
-    loop {
-        match op().await {
-            Err(error) if error == TXN_CONFLICT => flush_batch(vol).await?,
-            other => return other,
-        }
-    }
 }
 
 /// Retry `op` once with the batch committed, if it ran out of space.
@@ -1742,7 +1716,7 @@ where
     F: FnMut() -> Fut,
     Fut: core::future::Future<Output = Result<T, FsError>>,
 {
-    match past_conflicts(vol, &mut op).await {
+    match op().await {
         Err(FsError::NoSpace) => {
             // Commit and grow with every other operation out, then retry.
             vol.exclusive(async {
@@ -1753,11 +1727,11 @@ where
                 alloc_metadata_ahead(vol).await
             })
             .await?;
-            past_conflicts(vol, &mut op).await
+            op().await
         }
         Err(FsError::QuotaExceeded) if batch_owns_fs_tree(vol).await => {
             vol.sync_to_disk().await?;
-            past_conflicts(vol, &mut op).await
+            op().await
         }
         other => other,
     }
@@ -2149,52 +2123,39 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         ..Default::default()
     }));
     let tree_id = vol.fs_tree_id();
-    // What the batch's other subvolume trees add to its commit: new blocks,
-    // freed blocks, and snapshot-COW reference items.
-    let ref_items = |cow: &CowState| cow.shared.as_ref().map_or(0, |s| s.refs.item_count());
-    let other_trees = batch.trees.iter().filter(|(&id, _)| id != tree_id).fold(
-        (0usize, 0usize, 0usize),
-        |sum, (_, t)| {
-            (
-                sum.0 + t.cow.pending.len(),
-                sum.1 + t.cow.freed.len(),
-                sum.2 + ref_items(&t.cow),
-            )
-        },
-    );
+    // What the batch's other subvolume trees add to its commit: new and freed
+    // blocks.
+    let other_trees = batch
+        .trees
+        .iter()
+        .filter(|(&id, _)| id != tree_id)
+        .fold((0usize, 0usize), |sum, (_, t)| {
+            (sum.0 + t.cow.pending.len(), sum.1 + t.cow.freed.len())
+        });
     let reclaiming = core::mem::take(&mut batch.op_reclaims);
     let snapshot_alloc = batch.alloc.clone();
     let subvol = batch.trees.get_mut(&tree_id).ok_or(FsError::InvalidData)?;
     let snapshot_cow = subvol.cow.clone();
-    let mut cow = PathCow::resume(
-        vol,
-        batch.gen,
-        core::mem::replace(&mut subvol.cow, snapshot_cow),
-    );
+    let mut working = core::mem::replace(&mut subvol.cow, snapshot_cow);
+    // The references as every tree of the batch has left them. A copy, like
+    // the COW: the batch keeps its own until the operation is staged.
+    working
+        .shared
+        .as_mut()
+        .ok_or(FsError::InvalidData)?
+        .refs
+        .clone_from(&batch.refs);
+    let mut cow = PathCow::resume(vol, batch.gen, working);
     if let Err(e) = cow.apply_edits(&mut batch.alloc, edits).await {
         batch.alloc = snapshot_alloc;
         return Err(e);
     }
-    let (state, dirty) = cow.suspend();
-    // A subvolume and its snapshot share blocks, and each tree counts its
-    // references to them from the committed extent tree ([`crate::backref`]).
-    // Once both have un-shared the same block the commit cannot fold the two
-    // counts into one — and by then the operations have returned. So this one
-    // waits for the next transaction, which starts from the other's result.
-    let conflicts = state.shared.as_ref().is_some_and(|mine| {
-        batch.trees.iter().any(|(&id, tree)| {
-            id != tree_id
-                && tree
-                    .cow
-                    .shared
-                    .as_ref()
-                    .is_some_and(|theirs| theirs.refs.conflicts_with(&mine.refs))
-        })
-    });
-    if conflicts {
-        batch.alloc = snapshot_alloc;
-        return Err(TXN_CONFLICT);
-    }
+    let (mut state, dirty) = cow.suspend();
+    let refs = state
+        .shared
+        .as_mut()
+        .map(|shared| core::mem::take(&mut shared.refs))
+        .unwrap_or_default();
     // Keep back the metadata the batch's own commit will need. Linux reserves
     // it before a transaction may start (`btrfs_start_transaction`'s
     // `num_items` reservation, backed by the global block reserve); a commit
@@ -2218,7 +2179,7 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
             added_data: (batch.added_data.len() + added_data.len()) as u64,
             new_meta: (other_trees.0 + state.pending.len()) as u64,
             freed_meta: (other_trees.1 + state.freed.len()) as u64,
-            ref_items: (other_trees.2 + ref_items(&state)) as u64,
+            ref_items: refs.item_count() as u64,
         };
         let nodesize = vol.nodesize() as u64;
         let free = batch.alloc.free_bytes(format::BLOCK_GROUP_METADATA);
@@ -2252,15 +2213,16 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         }
         stamped.push((addr, buf));
     }
-    let refs: Vec<(u64, &[u8])> = stamped.iter().map(|(a, b)| (*a, b.as_slice())).collect();
-    if let Err(e) = vol.write_nodes(&refs, false).await {
+    let nodes: Vec<(u64, &[u8])> = stamped.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    if let Err(e) = vol.write_nodes(&nodes, false).await {
         batch.alloc = snapshot_alloc;
         return Err(e);
     }
-    drop(refs);
+    drop(nodes);
     drop(stamped);
     let subvol = batch.trees.get_mut(&tree_id).ok_or(FsError::InvalidData)?;
     subvol.cow = state;
+    batch.refs = refs;
     subvol.ops += 1;
     let (root, level) = subvol.cow.root();
     vol.advance_fs_root(root, level);
@@ -2548,12 +2510,12 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
             new_data: batch.new_data.len() as u64,
             dropped_data: batch.dropped_data.len() as u64,
             added_data: batch.added_data.len() as u64,
+            ref_items: batch.refs.item_count() as u64,
             ..Default::default()
         };
         for tree in trees {
             load.new_meta += tree.cow.pending.len() as u64;
             load.freed_meta += tree.cow.freed.len() as u64;
-            load.ref_items += tree.cow.shared.as_ref().map_or(0, |s| s.refs.item_count()) as u64;
         }
         vol.commit_stats()
             .expect_commit(batch.geometry.first_order(&load).saturating_mul(2));
@@ -2597,7 +2559,9 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
                 freed: out.freed,
                 root: out.root_addr,
                 level: out.root_level,
-                refs: out.refs,
+                // What all of the batch's trees did; the others have none of
+                // their own.
+                refs: batch.refs,
             },
             dropped_data: batch.dropped_data,
             added_data: batch.added_data,
@@ -4363,10 +4327,7 @@ fn collect_data_refs(logical: &[u8], ref_root: u64) -> Result<Vec<DataRefId>, Fs
             len,
             ref_root,
             objectid: key.objectid,
-            offset: key
-                .offset
-                .checked_sub(extent_offset)
-                .ok_or(FsError::InvalidData)?,
+            offset: key.offset.wrapping_sub(extent_offset),
         });
     }
     Ok(refs)
@@ -9128,10 +9089,7 @@ pub(crate) async fn reclaim_orphan_steps<B: BlockDevice + 'static>(
                                 len: le64(&body, 29)?,
                                 ref_root: vol.fs_tree_id(),
                                 objectid: ino,
-                                offset: key
-                                    .offset
-                                    .checked_sub(le64(&body, 37)?)
-                                    .ok_or(FsError::InvalidData)?,
+                                offset: key.offset.wrapping_sub(le64(&body, 37)?),
                             });
                             removed_nbytes = removed_nbytes.saturating_add(le64(&body, 45)?);
                         }
@@ -9360,10 +9318,7 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
                                 len,
                                 ref_root: vol.fs_tree_id(),
                                 objectid: ino,
-                                offset: key
-                                    .offset
-                                    .checked_sub(le64(body, 37)?)
-                                    .ok_or(FsError::InvalidData)?,
+                                offset: key.offset.wrapping_sub(le64(body, 37)?),
                             });
                         }
                     }
