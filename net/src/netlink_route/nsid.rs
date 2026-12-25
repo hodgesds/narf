@@ -103,7 +103,7 @@ pub fn peernet2id(net: u64, peer: u64) -> i32 {
 
 /// `peernet2id_alloc(net, peer)`: `peer` gets an id in `net` if it has none, which
 /// `net` is told of. None is given by or to a namespace that ends.
-pub(crate) fn peernet2id_alloc(net: u64, peer: u64) -> i32 {
+pub fn peernet2id_alloc(net: u64, peer: u64) -> i32 {
     let (id, new) = {
         let mut ids = IDS.lock();
         match find(&ids, net, peer) {

@@ -10,6 +10,7 @@
 //! sockets, and the kernel's replies and events. All of it is charged against
 //! the receiver's `SO_RCVBUF`.
 
+use super::netlink_nsid::Origin;
 use super::{skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK, NETLINK_AUDIT};
 use crate::errno;
 use alloc::collections::VecDeque;
@@ -197,13 +198,19 @@ impl SocketFile {
     /// Queue `message` from the kernel to `group`, or to this socket alone
     /// with 0. `false` if it is lost.
     pub(super) fn queue_netlink_message(&self, group: u32, message: &[u8]) -> bool {
+        self.queue_netlink_multicast(Origin { group, nsid: None }, message)
+    }
+
+    /// Queue `message` of a multicast that this socket hears
+    /// ([`Self::hear_namespace`]).
+    pub(super) fn queue_netlink_multicast(&self, origin: Origin, message: &[u8]) -> bool {
         if !self.netlink_charge(message.len()) {
             self.netlink_overrun();
             return false;
         }
         if let Some(queue) = self.state.lock().netlink_queue() {
             queue.push_back(message.to_vec());
-            self.netlink_reply_groups.lock().push_back(group);
+            self.netlink_reply_groups.lock().push_back(origin);
         } else {
             self.netlink_uncharge(message.len());
             return false;
@@ -313,7 +320,9 @@ impl SocketFile {
             let message = dump.messages.pop_front().unwrap_or_default();
             if let Some(queue) = self.state.lock().netlink_queue() {
                 queue.push_back(message);
-                self.netlink_reply_groups.lock().push_back(0);
+                self.netlink_reply_groups
+                    .lock()
+                    .push_back(Origin::default());
             }
             queued += 1;
         }

@@ -8460,8 +8460,9 @@ impl CapCred {
         self.ns_capable(target, CAP_NET_ADMIN)
     }
 
+    /// `file_ns_capable` for the credential of a file's opener.
     #[cfg(feature = "container")]
-    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+    pub(crate) fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }

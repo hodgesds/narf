@@ -4709,6 +4709,14 @@ a link-local source that ifindex as `sin6_scope_id` (`rawv6_recvmsg`), and
 requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 (libndp) needs to attribute a Router Advertisement to its device.
 
+A netlink socket hears the multicasts of its own network namespace. With
+`NETLINK_LISTEN_ALL_NSID`, which needs CAP_NET_BROADCAST over that namespace
+(`EPERM`), it also hears those of every namespace that its own has an id for and that
+its opener has CAP_NET_BROADCAST over (`do_one_broadcast`). `recvmsg(2)` then tells
+the id in a `SOL_NETLINK` control message of that type; a message of the own
+namespace has none, unless the namespace has an id for itself. Route, generic, XFRM
+and user messages are covered.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the

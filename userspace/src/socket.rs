@@ -52,6 +52,7 @@ mod ktls;
 #[cfg(feature = "kernel-test")]
 mod lock_order_tests;
 mod netlink_groups;
+mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -118,6 +119,7 @@ pub const NETLINK_DROP_MEMBERSHIP: u32 = 2;
 pub const NETLINK_PKTINFO: u32 = 3;
 pub const NETLINK_BROADCAST_ERROR: u32 = 4;
 pub const NETLINK_NO_ENOBUFS: u32 = 5;
+pub const NETLINK_LISTEN_ALL_NSID: u32 = 8;
 pub const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
 pub const NETLINK_CAP_ACK: u32 = 10;
 pub const NETLINK_EXT_ACK: u32 = 11;
@@ -1549,13 +1551,18 @@ pub struct SocketFile {
     netlink_cap_ack: AtomicBool,
     netlink_ext_ack: AtomicBool,
     netlink_strict_check: AtomicBool,
-    /// Multicast group associated with each kernel-originated queued
-    /// datagram. Kept parallel to the protocol-specific reply queue so
+    /// `NETLINK_F_LISTEN_ALL_NSID`.
+    netlink_listen_all_nsid: AtomicBool,
+    /// Multicast group, and namespace, associated with each kernel-originated
+    /// queued datagram. Kept parallel to the protocol-specific reply queue so
     /// NETLINK_PKTINFO can report the group of the datagram actually read.
-    netlink_reply_groups: IrqSafeSpinLock<VecDeque<u32>>,
+    netlink_reply_groups: IrqSafeSpinLock<VecDeque<netlink_nsid::Origin>>,
     /// Numeric multicast group for the record each task most recently
     /// dequeued. recvmsg consumes its own entry when constructing pktinfo.
     netlink_recv_groups: IrqSafeSpinLock<BTreeMap<u64, u32>>,
+    /// The same for the namespace that a message is from
+    /// (`NETLINK_LISTEN_ALL_NSID`).
+    netlink_recv_nsids: IrqSafeSpinLock<BTreeMap<u64, i32>>,
     /// Send-time credentials for a userspace-originated netlink datagram,
     /// held between dequeue and recvmsg ancillary construction. Kernel
     /// replies/notifications deliberately have no entry and therefore use
@@ -2434,6 +2441,8 @@ struct NetlinkUserPacket {
     /// from the monitor's trusted sender. Dropping this field would make
     /// every udev broadcast silently ignored by its listeners.
     group_mask: u32,
+    /// The id of the sender's namespace, for `NETLINK_LISTEN_ALL_NSID`.
+    nsid: Option<i32>,
 }
 
 /// The options that a TCB takes as a number, as `options` stores them.
@@ -2856,8 +2865,10 @@ impl SocketFile {
             netlink_cap_ack: AtomicBool::new(false),
             netlink_ext_ack: AtomicBool::new(false),
             netlink_strict_check: AtomicBool::new(false),
+            netlink_listen_all_nsid: AtomicBool::new(false),
             netlink_reply_groups: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_recv_groups: IrqSafeSpinLock::new(BTreeMap::new()),
+            netlink_recv_nsids: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_user_recv_creds: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_admin: IrqSafeSpinLock::new(None),
             netlink_controls: IrqSafeSpinLock::new(Vec::new()),
@@ -3195,18 +3206,20 @@ impl SocketFile {
     }
 
     /// Kernel-originated `NETLINK_ROUTE` multicast (`rtnl_notify` →
-    /// `netlink_broadcast`): queue `message` on every route socket of
-    /// `net_ns_id`, the device's namespace, that is a member of the group
-    /// `group_mask` names (`sock_net(sk) == net` in `do_one_broadcast`).
+    /// `netlink_broadcast`): queue `message` on every route socket that hears
+    /// `net_ns_id`, the device's namespace, and is a member of the group
+    /// `group_mask` names.
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
         for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
-                || socket.net_ns_id() != net_ns_id
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
             {
                 continue;
             }
-            socket.queue_netlink_message(group_mask.trailing_zeros() + 1, message);
+            let group = group_mask.trailing_zeros() + 1;
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
     }
@@ -3484,6 +3497,7 @@ impl SocketFile {
                 sender_cred,
                 group: 0,
                 group_mask: 0,
+                nsid: None,
             });
         // Durable targeted wake: fire BOTH the target's `uevent_readiness` cell
         // (a NetlinkUevent monitor arms this one — the load-bearing logind
@@ -3538,7 +3552,7 @@ impl SocketFile {
         let sender = self.ensure_netlink_portid();
         let mut delivered = 0usize;
         for target in netlink_port::netlink_sockets() {
-            if target.protocol != self.protocol || target.net_ns_id() != self.net_ns_id() {
+            if target.protocol != self.protocol {
                 continue;
             }
             // Never loop a broadcast back to its sender, and leave the socket
@@ -3551,6 +3565,9 @@ impl SocketFile {
             if !target.netlink_memberships.lock().contains(&group) {
                 continue;
             }
+            let Some(origin) = target.hear_namespace(self.net_ns_id(), group) else {
+                continue;
+            };
             // `do_one_broadcast`: a member that reads too slowly loses the
             // message and learns of it.
             if !target.netlink_charge(buf.len()) {
@@ -3566,6 +3583,7 @@ impl SocketFile {
                     sender_cred,
                     group,
                     group_mask,
+                    nsid: origin.nsid,
                 });
             // Durable, targeted, lost-wake-proof wake on ARRIVAL. Fire BOTH the
             // target's `uevent_readiness` cell — armed by a NetlinkUevent
@@ -3599,6 +3617,7 @@ impl SocketFile {
                     sender_cred: packet.sender_cred,
                     group: packet.group,
                     group_mask: packet.group_mask,
+                    nsid: packet.nsid,
                 })
             } else {
                 inbox.pop_front()
@@ -3619,6 +3638,7 @@ impl SocketFile {
         self.netlink_recv_groups
             .lock()
             .insert(crate::handlers::current_task_id(), packet.group);
+        self.record_netlink_nsid(packet.nsid);
         self.netlink_user_recv_creds
             .lock()
             .insert(crate::handlers::current_task_id(), packet.sender_cred);
@@ -3654,7 +3674,7 @@ impl SocketFile {
     /// queue, or only looked at with `MSG_PEEK`. Returns its group.
     fn record_queued_netlink_group(&self, flags: u32, len: usize) -> u32 {
         let peek = flags & MSG_PEEK != 0;
-        let group = {
+        let netlink_nsid::Origin { group, nsid } = {
             let mut groups = self.netlink_reply_groups.lock();
             if peek {
                 groups.front().copied()
@@ -3662,7 +3682,8 @@ impl SocketFile {
                 groups.pop_front()
             }
         }
-        .unwrap_or(0);
+        .unwrap_or_default();
+        self.record_netlink_nsid(nsid);
         if !peek {
             self.netlink_uncharge(len);
         }
@@ -9261,12 +9282,13 @@ impl SocketFile {
         };
         for socket in targets {
             if socket.protocol != NETLINK_GENERIC
-                || socket.net_ns_id() != net_ns_id
                 || !socket.netlink_memberships.lock().contains(&group)
             {
                 continue;
             }
-            socket.queue_netlink_message(group, message);
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
     }
@@ -10021,6 +10043,11 @@ impl SocketFile {
                     self.netlink_broadcast_error.store(flag, Ordering::Release)
                 }
                 NETLINK_NO_ENOBUFS => self.netlink_no_enobufs.store(flag, Ordering::Release),
+                NETLINK_LISTEN_ALL_NSID => {
+                    if !self.set_listen_all_nsid(flag) {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
+                }
                 NETLINK_CAP_ACK => self.netlink_cap_ack.store(flag, Ordering::Release),
                 NETLINK_EXT_ACK => self.netlink_ext_ack.store(flag, Ordering::Release),
                 NETLINK_GET_STRICT_CHK => self.netlink_strict_check.store(flag, Ordering::Release),

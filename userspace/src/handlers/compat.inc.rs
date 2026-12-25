@@ -19824,6 +19824,7 @@ fn install_netlink_ancillary(
     msg_ptr: u64,
     cred: Option<crate::socket::Ucred>,
     pktinfo_group: Option<u32>,
+    listen_all_nsid: Option<(i32, i32)>,
 ) -> bool {
     const SOL_SOCKET: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -19839,6 +19840,9 @@ fn install_netlink_ancillary(
             NETLINK_PKTINFO,
             group.to_ne_bytes().to_vec(),
         ));
+    }
+    if let Some((kind, nsid)) = listen_all_nsid {
+        records.push((SOL_NETLINK, kind, nsid.to_ne_bytes().to_vec()));
     }
     if let Some(cred) = cred {
         let mut data = alloc::vec::Vec::with_capacity(12);
