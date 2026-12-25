@@ -1019,10 +1019,16 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
     if mode == 0 {
         return true;
     }
-    match crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(src)) {
+    // `fib_lookup` alone: a packet that comes in takes no part in the choice
+    // between equal default routes (`fib_select_default`).
+    let flow = crate::route::Flow4 {
+        input: true,
+        ..crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(src))
+    };
+    match crate::route::lookup_raw(&flow) {
         // `last_resort`: no route back fails both modes.
         None => false,
-        Some(route) => mode != 1 || route.iface == iface_in,
+        Some(alias) => mode != 1 || alias.route.iface == iface_in,
     }
 }
 

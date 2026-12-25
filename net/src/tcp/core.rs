@@ -232,6 +232,9 @@ pub struct Tcb {
     pub remote_addr: [u8; 4],
     pub local_addr6: [u8; 16],
     pub remote_addr6: [u8; 16],
+    /// `fl6->saddr` of the IPv6 route lookups, by which one of several equal
+    /// routes is taken: 0 for a connection whose source came from its route.
+    route_src6: [u8; 16],
     pub remote_port: u16,
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
@@ -557,26 +560,39 @@ fn ipv4_tcp_route_marked(
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
-/// The device and the next hop on it of an IPv6 flow to `peer`
-/// (`ip6_dst_lookup_flow`). With `oif` (`sk_bound_dev_if`) only the routes
+/// The segments of a connection bound to `src`, or 0 for one that is bound to
+/// no address.
+fn flow6(src: [u8; 16]) -> crate::ipv6::route::Flow6 {
+    crate::ipv6::route::Flow6 {
+        src,
+        proto: crate::pkt::IP_PROTO_TCP,
+        ..Default::default()
+    }
+}
+
+/// The device and the next hop on it of the segments to `peer`, for a
+/// connection bound to `src` (`inet6_csk_route_req`, `inet6_csk_route_socket`).
+/// Every lookup for one connection gives the same, so that its device and its
+/// next hop are of one route. With `oif` (`sk_bound_dev_if`) only the routes
 /// out of that device count, and unlike IPv4 a peer without one is not taken
 /// to be on its link. `None` is `ENETUNREACH`.
 fn ipv6_tcp_route(
     net_ns_id: u64,
     peer: &[u8; 16],
     oif: u32,
+    src: [u8; 16],
 ) -> Option<(iface::NetIfaceSnapshot, [u8; 16])> {
-    use crate::ipv6::route::{lookup_in, lookup_on_in, NextHop};
+    use crate::ipv6::route::{lookup_flow_in, lookup_on_in, NextHop};
     if oif != 0 {
         let dev = iface::by_index_in(net_ns_id, oif)?;
-        let nexthop = match lookup_on_in(net_ns_id, peer, &dev.name) {
+        let nexthop = match lookup_on_in(net_ns_id, peer, &dev.name, &flow6(src)) {
             NextHop::Direct(_) => *peer,
             NextHop::Gateway { gateway, .. } => gateway,
             NextHop::Unreachable => return None,
         };
         return Some((dev, nexthop));
     }
-    let (name, nexthop) = match lookup_in(net_ns_id, peer, None) {
+    let (name, nexthop) = match lookup_flow_in(net_ns_id, peer, None, &flow6(src)) {
         NextHop::Direct(name) => (name, *peer),
         NextHop::Gateway { iface, gateway } => (iface, gateway),
         NextHop::Unreachable => return None,
@@ -782,7 +798,7 @@ fn emit_tcb_frame_on(
         (tcb.remote_mac == [0u8; 6]).then_some((
             tcb.nexthop,
             tcb.is_ipv6
-                .then_some((tcb.local_addr6, tcb.remote_addr6, tcb.oif)),
+                .then_some((tcb.local_addr6, tcb.remote_addr6, tcb.route_src6)),
         ))
     };
     if let Some((nexthop, flow6)) = unresolved {
@@ -815,8 +831,8 @@ fn emit_tcb_frame_on(
         });
         match flow6 {
             None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
-            Some((local, remote, oif)) => {
-                let nexthop = nexthop6(net_ns_id, &device, remote, oif);
+            Some((local, remote, src)) => {
+                let nexthop = nexthop6(net_ns_id, &device, remote, src);
                 crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
             }
         }
@@ -941,11 +957,11 @@ fn emit_tcb_frame_on(
     result
 }
 
-/// The neighbour that packets for `remote` of a connection bound to `oif` go
-/// to on `device`.
-fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16], oif: u32) -> [u8; 16] {
-    match ipv6_tcp_route(net_ns_id, &remote, oif) {
-        Some((dev, nexthop)) if dev.name == device => nexthop,
+/// The neighbour that packets for `remote` go to on `device`; `src` as in
+/// [`ipv6_tcp_route`].
+fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16], src: [u8; 16]) -> [u8; 16] {
+    match crate::ipv6::route::lookup_flow_in(net_ns_id, &remote, Some(device), &flow6(src)) {
+        crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == device => gateway,
         _ => remote,
     }
 }
@@ -1205,6 +1221,7 @@ impl Tcb {
             remote_addr,
             local_addr6: [0; 16],
             remote_addr6: [0; 16],
+            route_src6: [0; 16],
             remote_port,
             remote_mac,
             nexthop: remote_addr,
@@ -3207,12 +3224,12 @@ pub fn connect6_start_in(
     if own {
         return Err(errno::ECONNREFUSED as i32);
     }
-    let (dev, neighbor) =
-        ipv6_tcp_route(net_ns_id, &remote_addr, options.oif).ok_or(errno::ENETUNREACH as i32)?;
     // A bound source address is kept (`sk->sk_v6_rcv_saddr`).
-    let local_addr = options
-        .local_addr6
-        .filter(|a| *a != [0; 16])
+    let bound_addr = options.local_addr6.filter(|a| *a != [0; 16]);
+    let route_src = bound_addr.unwrap_or([0; 16]);
+    let (dev, neighbor) = ipv6_tcp_route(net_ns_id, &remote_addr, options.oif, route_src)
+        .ok_or(errno::ENETUNREACH as i32)?;
+    let local_addr = bound_addr
         .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     // An unknown neighbour is asked for when the SYN is sent, which waits for
@@ -3247,6 +3264,7 @@ pub fn connect6_start_in(
             iss,
         )
         .with_net_ns(net_ns_id);
+        tcb.route_src6 = route_src;
         tcb.oif = options.oif;
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
@@ -4525,7 +4543,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
     let Some(arc) = lookup_tcb(id) else {
         return;
     };
-    let (net_ns_id, mark, is_ipv6, local, remote, local6, remote6, local_port, remote_port) = {
+    let (net_ns_id, mark, is_ipv6, local, remote, local6, remote6, src6, local_port, remote_port) = {
         let mut t = arc.lock();
         if t.oif == oif {
             return;
@@ -4542,6 +4560,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
             t.remote_addr,
             t.local_addr6,
             t.remote_addr6,
+            t.route_src6,
             t.local_port,
             t.remote_port,
         )
@@ -4556,7 +4575,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
         u16::try_from(mss).unwrap_or(u16::MAX)
     };
     if is_ipv6 {
-        if let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &remote6, oif) {
+        if let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &remote6, oif, src6) {
             max_mss = mss_of(dev.mtu, 60);
             mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor);
             if mac.is_none() {
@@ -4623,7 +4642,7 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
         }
         return iface::for_dst_in(t.net_ns_id, t.remote_addr);
     }
-    ipv6_tcp_route(t.net_ns_id, &t.remote_addr6, t.oif).map(|(dev, _)| dev)
+    ipv6_tcp_route(t.net_ns_id, &t.remote_addr6, t.oif, t.route_src6).map(|(dev, _)| dev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5394,7 +5413,7 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// `__sk_dst_reset`: the route has not worked for a while, look it up again.
 /// Another path may have come up since the connection was made.
 fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (ns, is_ipv6, remote, remote6, oif, dif, mark) = {
+    let (ns, is_ipv6, remote, remote6, src6, oif, dif, mark) = {
         let mut t = arc.lock();
         t.loss.route_stale = false;
         // Of equal routes the one on the present device is kept: a passive
@@ -5405,26 +5424,24 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             t.is_ipv6,
             t.remote_addr,
             t.remote_addr6,
+            t.route_src6,
             t.oif,
             dif,
             t.mark,
         )
     };
     if is_ipv6 {
-        let (name, neighbor) = match crate::ipv6::route::lookup_in(ns, &remote6, None) {
-            crate::ipv6::route::NextHop::Direct(iface) => (iface, remote6),
-            crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-            crate::ipv6::route::NextHop::Unreachable => return,
+        let Some((dev, neighbor)) = ipv6_tcp_route(ns, &remote6, oif, src6) else {
+            return;
         };
         // The segment that is sent next asks for an unknown neighbour.
-        let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor).unwrap_or([0; 6]);
-        // Its MTU bounds the segment that is resent next.
-        let egress = iface::lookup_in(ns, &name).map(CachedEgress::from);
+        let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &dev.name, &neighbor).unwrap_or([0; 6]);
         let mut t = arc.lock();
         t.remote_mac = mac;
         // The queue belongs to the device (`sk_tx_queue_clear`).
         t.tx_bind = None;
-        t.egress = egress;
+        // Its MTU bounds the segment that is resent next.
+        t.egress = Some(CachedEgress::from(dev));
         return;
     }
     let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
@@ -6576,9 +6593,10 @@ fn send_stateless_rst6(
     let preferred = (oif != 0)
         .then(|| iface::by_index_in(net_ns_id, oif))
         .flatten();
+    let flow = flow6(dst);
     let next_hop = match &preferred {
-        Some(dev) => crate::ipv6::route::lookup_preferring_in(net_ns_id, &src, &dev.name),
-        None => crate::ipv6::route::lookup_in(net_ns_id, &src, None),
+        Some(dev) => crate::ipv6::route::lookup_preferring_in(net_ns_id, &src, &dev.name, &flow),
+        None => crate::ipv6::route::lookup_flow_in(net_ns_id, &src, None, &flow),
     };
     let (iface_name, neighbor) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
@@ -6862,7 +6880,7 @@ fn accept_into_listen6(
     };
     // `inet6_csk_route_req`: without a route out of the listener's device
     // the SYN is dropped.
-    let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &src, oif) else {
+    let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &src, oif, dst) else {
         return;
     };
     // The SYN-ACK waits for an unknown neighbour (`emit_tcb_frame_on`).
@@ -6875,6 +6893,7 @@ fn accept_into_listen6(
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
+    child.route_src6 = dst;
     child.oif = oif;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;

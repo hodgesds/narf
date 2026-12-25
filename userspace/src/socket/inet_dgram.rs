@@ -818,6 +818,7 @@ impl SocketFile {
     /// of a socket a disconnect had unhashed.
     fn install_binding(&self, addr: u32, port: u16, addr_locked: bool, port_locked: bool) {
         let mut st = self.state.lock();
+        self.xfrm_port_changed(port);
         if let SocketState::InetDgram {
             local_addr,
             local_port,
@@ -971,6 +972,7 @@ impl SocketFile {
                 } else {
                     let p = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(p)
                 }
             } else {
@@ -1120,23 +1122,21 @@ impl SocketFile {
             Err(e) => return SocketOpResult::Err(e),
         };
         // SO_DONTROUTE (`SOCK_LOCALROUTE`, #4093): only directly
-        // connected destinations — a route whose next hop is a
-        // gateway is refused ENETUNREACH, as Linux's scope-link
+        // connected destinations — one that only a route through a
+        // gateway has is refused ENETUNREACH, as Linux's scope-link
         // route lookup finds no route. Local/loopback destinations
         // are direct by construction.
         if dontroute
             && dest.0.to_be_bytes()[0] != 127
             && !narf_net::iface::is_local_addr_in(ns, dest.0.to_be_bytes())
         {
-            let via_gateway = narf_net::route::route_lookup_in(
-                ns,
-                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
-            )
-            .is_some_and(|r| r.gateway.is_some());
             // No route at all but an on-link iface covers the
             // destination (connected subnet without an explicit
             // route entry): direct, allowed. Gateway route: refuse.
-            if via_gateway {
+            if narf_net::route::only_through_gateway_in(
+                ns,
+                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
+            ) {
                 return SocketOpResult::Err(SockError::NetUnreach);
             }
         }
@@ -1275,6 +1275,7 @@ impl SocketFile {
                 tstamp: tstamp.clone(),
                 edt_ns,
                 mark: self.options.lock().ext.mark,
+                dontroute,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
