@@ -5,15 +5,16 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The memory of a queued AF_UNIX message is charged to the memory cgroup of
-//! the task that sent it.
+//! the task that sent it, that of a UDP datagram to the one of the socket it
+//! waits at.
 
 use alloc::sync::Arc;
 use alloc::vec;
 
 use crate::abi_test_support::*;
 use crate::socket::{
-    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_UNIX, SOCK_DGRAM, SOCK_SEQPACKET,
-    SOCK_STREAM,
+    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6, AF_UNIX,
+    SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM,
 };
 
 const GROUP: &[u8] = b"/sys/fs/cgroup/t_sockmem\0";
@@ -177,6 +178,131 @@ fn unix_messages() -> Result<(), &'static str> {
 /// to the cgroup of the sender until they are received, whoever does that, and
 /// a send that the cgroup has no memory for is -ENOBUFS.
 fn smoke_unix_messages_are_charged_to_the_senders_cgroup() -> TestResult {
+    in_test_group(unix_messages)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_messages_are_charged_to_the_senders_cgroup
+);
+
+/// The `sock` line of the test cgroup's `memory.stat`.
+fn sock_stat() -> Result<usize, &'static str> {
+    const STAT: &[u8] = b"/sys/fs/cgroup/t_sockmem/memory.stat\0";
+    let fd = call_open(STAT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening memory.stat failed")?;
+    let mut buf = vec![0u8; 4096];
+    let read = call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+    );
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    let len = read
+        .filter(|len| *len > 0)
+        .ok_or("reading memory.stat failed")? as usize;
+    core::str::from_utf8(&buf[..len])
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("sock ")))
+        .and_then(|bytes| bytes.parse().ok())
+        .ok_or("memory.stat has no sock line")
+}
+
+/// Make a socket as the task in the test cgroup.
+fn open_socket(domain: u16, kind: u32) -> Arc<SocketFile> {
+    narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+    let socket = SocketFile::new(domain, kind);
+    narf_memory::install_cgroup_pid_provider(|| None);
+    socket
+}
+
+fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
+    use narf_net::sk_mem::mib_in;
+    const LEN: usize = 10_000;
+    const PORT: u16 = 41_990;
+    // `sockaddr_in` and `sockaddr_in6` without the family.
+    let mut body = vec![0u8; if domain == AF_INET { 14 } else { 26 }];
+    body[..2].copy_from_slice(&PORT.to_be_bytes());
+    if domain == AF_INET {
+        body[2..6].copy_from_slice(&[127, 0, 0, 1]);
+    } else {
+        body[21] = 1;
+    }
+    let addr = SockAddr {
+        family: domain,
+        body,
+    };
+    let receiver = open_socket(domain, SOCK_DGRAM);
+    let outcome = (|| {
+        check(
+            matches!(
+                receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+                SocketOpResult::Ok(0)
+            ),
+            "could not bind the receiver",
+        )?;
+        let sender = SocketFile::new(domain, SOCK_DGRAM);
+        let mut buf = vec![0x5au8; LEN];
+        let sent = send(&sender, &buf, Some(&addr));
+        check(sent == Ok(LEN as u64), "a datagram was not sent")?;
+        check(
+            sock_stat()? >= LEN && current()? >= LEN,
+            "a waiting datagram is not charged to the cgroup of its receiver",
+        )?;
+        check(
+            receive(&receiver, &mut buf) == Ok(LEN) && sock_stat()? <= 4096,
+            "a datagram that was received is still charged",
+        )?;
+        // No room for another.
+        write_file(MAX, b"4096")?;
+        let drops = || {
+            let mib = mib_in(receiver.net_ns_id());
+            if domain == AF_INET {
+                mib.udp4.mem
+            } else {
+                mib.udp6.mem
+            }
+        };
+        let before = drops();
+        let sent = send(&sender, &buf, Some(&addr));
+        let count = drops() - before;
+        write_file(MAX, b"max")?;
+        sender.unregister();
+        check(
+            sent == Ok(LEN as u64) && count == 1,
+            "a datagram without memory is not dropped as a MemErrors",
+        )?;
+        check(
+            receive(&receiver, &mut buf) == Err(SockError::WouldBlock),
+            "a datagram was queued past memory.max",
+        )
+    })();
+    receiver.unregister();
+    drop(receiver);
+    outcome?;
+    check(sock_stat()? == 0, "a closed socket is still charged")?;
+    // Takes back what the CPUs keep for sockets.
+    write_file(MAX, b"0")?;
+    write_file(MAX, b"max")?;
+    check(current()? == 0, "a closed socket stayed charged")
+}
+
+/// What waits at a UDP socket is charged to the cgroup of the task that made
+/// it, as `sock`, whoever sent it. When that has no memory the datagram is
+/// dropped and counted, and its sender hears nothing.
+fn smoke_udp_datagrams_are_charged_to_the_receivers_cgroup() -> TestResult {
+    in_test_group(|| {
+        udp_datagrams(AF_INET)?;
+        udp_datagrams(AF_INET6)
+    })
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_udp_datagrams_are_charged_to_the_receivers_cgroup
+);
+
+/// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
+/// current for a charge.
+fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
     let mut built_in = true;
     let result = with_setup(|| {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
@@ -190,7 +316,7 @@ fn smoke_unix_messages_are_charged_to_the_senders_cgroup() -> TestResult {
                 .map_err(|_| "moving the test task into the cgroup failed")
                 .and_then(|()| {
                     narf_memory::install_cgroup_pid_provider(|| None);
-                    unix_messages()
+                    test()
                 });
             narf_scheduler::install_memory_pid_provider();
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
@@ -209,7 +335,3 @@ fn smoke_unix_messages_are_charged_to_the_senders_cgroup() -> TestResult {
         TestResult::Skip("the memory controller is not built in")
     }
 }
-kernel_test_in!(
-    "userspace/socket",
-    smoke_unix_messages_are_charged_to_the_senders_cgroup
-);

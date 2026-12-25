@@ -226,6 +226,14 @@ pub struct ExpiredReassembly {
 /// Each network namespace's reassemblies.
 static FRAGS: IrqSafeSpinLock<BTreeMap<u64, Frags6>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Datagrams of `net_ns_id` that wait for more fragments, and their bytes.
+pub fn frag_usage_in(net_ns_id: u64) -> (usize, usize) {
+    FRAGS
+        .lock()
+        .get(&net_ns_id)
+        .map_or((0, 0), |frags| (frags.queues.len(), frags.mem))
+}
+
 /// `net->ipv6.fqdir->high_thresh` (IPV6_FRAG_HIGH_THRESH): a namespace whose
 /// reassemblies use more memory than this takes no further fragment until
 /// some of them complete or time out.

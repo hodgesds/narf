@@ -139,15 +139,15 @@ fn mcast_targets(
         .collect()
 }
 
-/// Queue `pkt` on `target` unless its receive buffer is full.
+/// Queue `pkt` on `target` unless its receive buffer is full or there is no
+/// memory for it. As [`inet_dgram`]'s, that takes one datagram at least.
 fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
     let rcvbuf = target.options.lock().rcvbuf as usize;
     let mut state = target.state.lock();
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
         let charge = pkt.payload.len() + DGRAM_TRUESIZE_OVERHEAD;
-        if rmem.saturating_add(charge) <= rcvbuf {
+        if rmem.queue(charge, rcvbuf) {
             inbox.push_back(pkt);
-            *rmem += charge;
             drop(state);
             target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
             target.dgram_readiness.notify(narf_filesystem::POLL_IN);
@@ -389,21 +389,31 @@ impl SocketFile {
     fn install_inet6_binding(&self, addr: [u8; 16], port: u16, scope_id: u32, port_locked: bool) {
         let mut state = self.state.lock();
         self.xfrm_port_changed(port);
-        let (inbox, rmem, peer) = match &mut *state {
-            SocketState::Inet6Dgram {
-                inbox, rmem, peer, ..
-            } => (core::mem::take(inbox), *rmem, *peer),
-            _ => (VecDeque::new(), 0, None),
-        };
+        if let SocketState::Inet6Dgram {
+            local_addr,
+            local_port,
+            local_scope_id,
+            addr_locked,
+            port_locked: had_port_locked,
+            ..
+        } = &mut *state
+        {
+            *local_addr = addr;
+            *local_port = port;
+            *local_scope_id = scope_id;
+            *addr_locked = addr != UNSPEC;
+            *had_port_locked = port_locked;
+            return;
+        }
         *state = SocketState::Inet6Dgram {
             local_addr: addr,
             local_port: port,
             local_scope_id: scope_id,
-            inbox,
-            peer,
+            inbox: VecDeque::new(),
+            peer: None,
             addr_locked: addr != UNSPEC,
             port_locked,
-            rmem,
+            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.clone(), true),
         };
     }
 
@@ -1117,7 +1127,7 @@ impl SocketFile {
                 });
                 if !peek {
                     inbox.pop_front();
-                    *rmem = rmem.saturating_sub(full_len + DGRAM_TRUESIZE_OVERHEAD);
+                    rmem.release(full_len + DGRAM_TRUESIZE_OVERHEAD);
                     // See `inet_dgram_recv`: emptied under the state lock.
                     if inbox.is_empty() {
                         self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
@@ -1302,7 +1312,8 @@ pub(super) fn deliver_wire(
         return false;
     };
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
-    if rmem.saturating_add(charge) > target.options.lock().rcvbuf as usize {
+    let rcvbuf = target.options.lock().rcvbuf as usize;
+    if !rmem.queue(charge, rcvbuf) {
         return true;
     }
     inbox.push_back(DgramPacket6 {
@@ -1320,7 +1331,6 @@ pub(super) fn deliver_wire(
         // Ethernet + IPv6 + UDP headers and the payload.
         pkt_len: (14 + 40 + 8 + payload.len()) as u32,
     });
-    *rmem += charge;
     target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
     target.dgram_readiness.notify(narf_filesystem::POLL_IN);
     true
@@ -1369,7 +1379,7 @@ pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::Udp6SocketSnapshot> {
             let SocketState::Inet6Dgram {
                 local_addr,
                 local_port,
-                inbox,
+                rmem,
                 peer,
                 ..
             } = &*state
@@ -1386,11 +1396,7 @@ pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::Udp6SocketSnapshot> {
                 remote_port,
                 state_code: if peer.is_some() { 0x01 } else { 0x07 },
                 tx_queue: 0,
-                rx_queue: inbox
-                    .iter()
-                    .map(|packet| packet.payload.len())
-                    .sum::<usize>()
-                    .min(u32::MAX as usize) as u32,
+                rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
                 uid,
                 inode: socket.inode.ino,
             })

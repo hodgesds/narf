@@ -51,6 +51,8 @@
 //! | `tcp_sack`                     | ditto                                  |
 //! | `net/core/{r,w}mem_default`    | a new userspace socket that is not TCP |
 //! | `net/core/{r,w}mem_max`        | `SO_RCVBUF`, `SO_SNDBUF`               |
+//! | `tcp_mem`, `udp_mem`, `net/core/mem_pcpu_rsv` | `net::sk_mem`           |
+//! | `tcp_rmem[0]`, `tcp_wmem[0]`, `udp_rmem_min` | ditto                    |
 //! | `tcp_rmem[1]`, `tcp_wmem[1]`   | what a new TCP socket says is its `SO_RCVBUF`, `SO_SNDBUF` |
 //! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
@@ -97,7 +99,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -162,10 +164,8 @@ pub use narf_lib::sysctl::ipv4::TCP_TIMESTAMPS;
 pub use narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING as TCP_WSCALE;
 static TCP_ECN: AtomicU32 = AtomicU32::new(2);
 static TCP_NO_METRICS_SAVE: AtomicU32 = AtomicU32::new(0);
-static TCP_MAX_ORPHANS: AtomicU32 = AtomicU32::new(4096);
 static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
 // tcp_rmem: min / default / max (bytes)
-static TCP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 static TCP_RMEM_DEFAULT: AtomicU32 = AtomicU32::new(131072);
 // The maxima bound the TCP stack's buffer autotuning, so they live where
 // `narf-net` can read them.
@@ -174,11 +174,13 @@ pub use narf_lib::sysctl::ipv4::TCP_MODERATE_RCVBUF;
 pub use narf_lib::sysctl::ipv4::TCP_RMEM_MAX;
 pub use narf_lib::sysctl::ipv4::TCP_WMEM_MAX;
 // tcp_wmem: min / default / max (bytes)
-static TCP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 static TCP_WMEM_DEFAULT: AtomicU32 = AtomicU32::new(16384);
-// udp socket minimums
-static UDP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
-static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+use narf_lib::sysctl::core::{MEM_PCPU_RSV, MEM_PCPU_RSV_MIN};
+// What all sockets of a protocol may hold, and what one may when they hold as
+// much: read by `narf-net` wherever a socket takes memory.
+use narf_lib::sysctl::ipv4::{
+    TCP_MAX_ORPHANS, TCP_MEM, TCP_RMEM_MIN, TCP_WMEM_MIN, UDP_MEM, UDP_RMEM_MIN, UDP_WMEM_MIN,
+};
 // icmp
 //
 // These two live in `narf_lib::sysctl` rather than here: the ICMP datapath
@@ -405,6 +407,56 @@ impl ProcFile for HostConntrackMax {
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         write_conntrack_max(text.trim())?;
+        Ok(buf.len())
+    }
+}
+
+/// A key that the initial namespace alone has (`net_core_table`,
+/// `ipv4_table`): one for the machine.
+#[derive(Clone, Copy, Debug)]
+enum HostKey {
+    /// `proc_doulongvec_minmax` with three values. A write may give the first
+    /// of them alone.
+    Pages(&'static [AtomicU64; 3]),
+    /// A number from the given one up.
+    AtLeast(&'static AtomicU32, u32),
+}
+
+impl ProcFile for HostKey {
+    fn net_ns_id(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        match *self {
+            Self::Pages(values) => {
+                let [low, pressure, hard] = values.each_ref().map(|v| v.load(Ordering::Relaxed));
+                format!("{low}\t{pressure}\t{hard}\n").into_bytes()
+            }
+            Self::AtLeast(value, _) => read_atomic(value).into_bytes(),
+        }
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        match *self {
+            Self::Pages(values) => {
+                let mut given = [None; 3];
+                for (slot, word) in given.iter_mut().zip(text.split_whitespace()) {
+                    *slot = Some(word.parse::<u64>().map_err(|_| FsError::InvalidData)?);
+                }
+                for (value, pages) in values.iter().zip(given) {
+                    if let Some(pages) = pages {
+                        value.store(pages, Ordering::Relaxed);
+                    }
+                }
+            }
+            Self::AtLeast(value, least) => write_at_least(value, text.trim(), least)?,
+        }
         Ok(buf.len())
     }
 }
@@ -885,12 +937,6 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_max_orphans",
-        read: || read_atomic(&TCP_MAX_ORPHANS),
-        write: Some(|s| write_atomic(&TCP_MAX_ORPHANS, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_mtu_probing",
         read: || read_atomic(&TCP_MTU_PROBING),
         write: Some(|s| write_atomic(&TCP_MTU_PROBING, s)),
@@ -967,13 +1013,13 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/udp_rmem_min",
         read: || read_atomic(&UDP_RMEM_MIN),
-        write: Some(|s| write_atomic(&UDP_RMEM_MIN, s)),
+        write: Some(|s| write_at_least(&UDP_RMEM_MIN, s, 1)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/udp_wmem_min",
         read: || read_atomic(&UDP_WMEM_MIN),
-        write: Some(|s| write_atomic(&UDP_WMEM_MIN, s)),
+        write: Some(|s| write_at_least(&UDP_WMEM_MIN, s, 1)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1100,6 +1146,21 @@ pub fn register_all() {
     ConntrackSize::register("max", &ct::MAX, write_conntrack_max);
     ConntrackSize::register("buckets", &ct::BUCKETS, write_conntrack_buckets);
     register_proc("sys/net/nf_conntrack_max", Arc::new(HostConntrackMax));
+    let host_keys = [
+        (
+            "core/mem_pcpu_rsv",
+            HostKey::AtLeast(&MEM_PCPU_RSV, MEM_PCPU_RSV_MIN),
+        ),
+        ("ipv4/tcp_mem", HostKey::Pages(&TCP_MEM)),
+        ("ipv4/udp_mem", HostKey::Pages(&UDP_MEM)),
+        (
+            "ipv4/tcp_max_orphans",
+            HostKey::AtLeast(&TCP_MAX_ORPHANS, 0),
+        ),
+    ];
+    for (path, key) in host_keys {
+        register_proc(&format!("sys/net/{path}"), Arc::new(key));
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────

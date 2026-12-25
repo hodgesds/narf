@@ -126,7 +126,7 @@ pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::UdpSocketSnapshot> {
                 remote_port,
                 state_code: if peer.is_some() { 0x01 } else { 0x07 },
                 tx_queue: 0,
-                rx_queue: (*rmem).min(u32::MAX as usize) as u32,
+                rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
                 uid,
                 inode: socket.inode.ino,
             })
@@ -509,7 +509,8 @@ pub(super) fn udp_gso_send_check(
     }
 }
 
-/// Queue `pkt` on `sock`, or drop it when the receive buffer is full.
+/// Queue `pkt` on `sock`, or drop it when the receive buffer is full or there
+/// is no memory for it.
 ///
 /// `__udp_enqueue_schedule_skb` (`net/ipv4/udp.c:1527`) drops the ARRIVING
 /// datagram once `sk_rmem_alloc > sk_rcvbuf` — checked before charging, so
@@ -521,10 +522,9 @@ fn enqueue(sock: &SocketFile, pkt: DgramPacket) -> bool {
     let SocketState::InetDgram { inbox, rmem, .. } = &mut *st else {
         return false;
     };
-    if *rmem > rcvbuf {
+    if !rmem.queue(charge, rcvbuf) {
         return false;
     }
-    *rmem += charge;
     inbox.push_back(pkt);
     drop(st);
     sock.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -811,7 +811,7 @@ impl SocketFile {
             peer: None,
             addr_locked,
             port_locked,
-            rmem: 0,
+            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.clone(), false),
         };
     }
 
@@ -1606,7 +1606,7 @@ impl SocketFile {
                     self.stash_inet4_recv_ancillary(front.inet4_rx);
                     if !peek {
                         inbox.pop_front();
-                        *rmem = rmem.saturating_sub(full_len + DGRAM_TRUESIZE_OVERHEAD);
+                        rmem.release(full_len + DGRAM_TRUESIZE_OVERHEAD);
                         // Emptied under the state lock: drop POLL_IN so a
                         // blocking receiver that arms next parks rather than
                         // spinning on a stale "readable".

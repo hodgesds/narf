@@ -22,8 +22,9 @@ narf-scheduler    = { path = "../scheduler" }
 narf-console      = { path = "../console" }
 narf-net-aqm      = { path = "aqm" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
-# Test image only: the scaling harness reports slab operations per packet.
-narf-memory       = { path = "../memory", optional = true }
+# Socket and configuration memory is charged to memory cgroups. The scaling
+# harness of the test image also reports slab operations per packet.
+narf-memory       = { path = "../memory" }
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # IPComp deflate (`xfrm::ipcomp`), as drivers/fs/btrfs uses it.
@@ -33,7 +34,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 # Compile the in-kernel test suite (the `kernel_test_in!` smokes). Off by
 # default so production kernels exclude all test code; the frame aggregator's
 # `kernel-test` feature enables it for the test image.
-kernel-test = ["dep:narf-memory"]
+kernel-test = []
 
 [lints]
 workspace = true

@@ -37,6 +37,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::SockMemcg;
+use narf_net::sk_mem::UdpRmem;
 
 pub(crate) mod af_alg;
 mod alt;
@@ -1329,6 +1331,9 @@ pub struct SocketFile {
     /// `sk->sk_uid`: the creator's fsuid (Linux `sock_init_data` →
     /// `current_fsuid()`). The uid column of `/proc/net/{tcp,udp}*`.
     sk_uid: u32,
+    /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
+    /// socket, to which its buffers are charged. Only TCP and UDP have it.
+    memcg: SockMemcg,
     /// The Landlock domain that the socket was made in
     /// (`sock->file->f_cred`).
     landlock: Option<Arc<crate::landlock::Domain>>,
@@ -1925,9 +1930,8 @@ enum SocketState {
         /// `SOCK_BINDPORT_LOCK`: bind() named a port, so a disconnect keeps
         /// it; an autobound port is released instead.
         port_locked: bool,
-        /// Bytes charged against `SO_RCVBUF` by the queued datagrams
-        /// (`sk_rmem_alloc`).
-        rmem: usize,
+        /// What the queued datagrams are charged (`sk_rmem_alloc`).
+        rmem: UdpRmem,
     },
     /// AF_INET6 SOCK_DGRAM endpoint. Native IPv6 bindings remain separate
     /// from IPv4; dual-stack wildcard arbitration is explicit rather than
@@ -1942,7 +1946,7 @@ enum SocketState {
         /// disconnect keeps it.
         addr_locked: bool,
         port_locked: bool,
-        rmem: usize,
+        rmem: UdpRmem,
     },
     /// AF_UNIX SOCK_DGRAM endpoint. Same shape as InetDgram but keyed by
     /// a unix address (pathname or abstract name).
@@ -2786,6 +2790,9 @@ impl SocketFile {
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
             sk_uid: crate::handlers::current_fsuid(),
+            memcg: matches!(domain, AF_INET | AF_INET6)
+                .then(SockMemcg::current)
+                .unwrap_or_default(),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
             unix_pending_accept: AtomicBool::new(pending_accept),

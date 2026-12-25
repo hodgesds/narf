@@ -75,6 +75,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
+    sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
@@ -196,6 +197,7 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod sk_mem;
 pub mod skmsg;
 pub mod sntp;
 pub(crate) mod softnet;

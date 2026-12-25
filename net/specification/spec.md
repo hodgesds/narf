@@ -3021,6 +3021,24 @@ Kernel tests: `net/ipsec` (`net/src/xfrm/tests.rs`, `net/src/key/tests.rs`),
 `vectors_ipcomp.py`), `net/ipsec/espintcp` (`net/src/xfrm/espintcp_tests.rs`),
 `net/ipsec/offload` (`net/src/xfrm/offload_tests.rs`, a model AES-GCM NIC).
 
+### 3.6d Memory of socket buffers (`sk_mem`, Linux `__sk_mem_raise_allocated`)
+
+`sk_mem::ProtoMem` is the memory of one protocol: `TCP_MEM` and `UDP_MEM` count
+the pages that the sockets of all namespaces hold against the three limits of
+`net.ipv4.tcp_mem` and `udp_mem` (`narf_lib::sysctl::ipv4::init_memory_limits`
+sets Linux's shares of the memory free at boot). An `SkMem` is what one socket
+holds. `hold(total, Want)` takes the pages that `total` bytes need, or refuses
+as `__sk_mem_raise_allocated` does; `hold_anyway` passes every limit;
+`release_to` and a drop give back. The same pages are charged to the
+`narf_memory::SockMemcg` of the socket. A CPU gathers `net.core.mem_pcpu_rsv`
+pages before it changes the count, and `SockMemcg` has a stock for each CPU, so
+a packet writes nothing that CPUs share.
+
+`UdpRmem` is the receive queue of a UDP socket: `queue(size, rcvbuf)` is
+`__udp_enqueue_schedule_skb`, and what it refuses is counted for its namespace
+(`mib_in`: `RcvbufErrors`, `MemErrors`). ICMP and raw sockets have `SO_RCVBUF`
+alone, as `ping_prot` and `raw_prot`.
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and

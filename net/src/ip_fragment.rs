@@ -871,9 +871,8 @@ pub fn __set_high_thresh_for_test(net_ns_id: u64, bytes: usize) {
         .high_thresh = bytes;
 }
 
-/// `(live queues, fragment memory)` for `net_ns_id`.
-#[doc(hidden)]
-pub fn __usage_in(net_ns_id: u64) -> (usize, usize) {
+/// Datagrams of `net_ns_id` that wait for more fragments, and their bytes.
+pub fn usage_in(net_ns_id: u64) -> (usize, usize) {
     FQDIRS
         .lock()
         .get(&net_ns_id)
