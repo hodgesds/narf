@@ -853,12 +853,19 @@ pub(super) fn autoconf_in(
                 return true;
             }
             let left = known.valid_deadline_ns.saturating_sub(now_ns);
-            known.valid_deadline_ns = addr
-                .valid_deadline_ns
-                .max(now_ns.saturating_add(left.min(MIN_VALID_LIFETIME_NS)));
+            let least = match sysctl::device_in(net_ns_id, &addr.iface, Key::RaHonorPioLife) {
+                0 => left.min(MIN_VALID_LIFETIME_NS),
+                _ => 0,
+            };
+            known.valid_deadline_ns = addr.valid_deadline_ns.max(now_ns.saturating_add(least));
             known.preferred_deadline_ns = addr.preferred_deadline_ns;
             if known.state == AddrState::Deprecated && now_ns < known.preferred_deadline_ns {
                 known.state = AddrState::Preferred;
+            }
+            let shown = (known.state != AddrState::Tentative).then(|| e.shown());
+            drop(g);
+            if let Some(shown) = shown {
+                crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, &shown);
             }
             return true;
         }
@@ -1120,6 +1127,15 @@ pub(super) fn is_own_probe(net_ns_id: u64, iface: &str, addr: &[u8; 16], nonce: 
             && e.dad
                 .is_some_and(|dad| dad.nonce != [0; 6] && dad.nonce[..] == *nonce)
     })
+}
+
+/// `ipv6_chk_addr` for the addresses of `iface`.
+pub(super) fn has_in_use(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
+    ADDRS
+        .of(net_ns_id)
+        .lock()
+        .iter()
+        .any(|e| e.addr.iface == iface && &e.addr.addr == addr && e.in_use())
 }
 
 /// Whether `addr` of `iface` is used although duplicate address detection runs for it

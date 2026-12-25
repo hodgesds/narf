@@ -942,7 +942,7 @@ pub(crate) fn try_forward6_csum(
     if !egress.link_up {
         return false;
     }
-    match ip6_forward_decision(true, packet, egress.mtu) {
+    match ip6_forward_decision(true, packet, crate::ipv6::conf::mtu(&egress)) {
         Ip6ForwardDecision::Drop => false,
         Ip6ForwardDecision::TimeExceeded => {
             IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);

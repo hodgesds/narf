@@ -9,6 +9,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_scheduler::narf_time::monotonic_ns;
@@ -30,6 +31,9 @@ const IPV6_MIN_MTU: u32 = 1280;
 const IF_RS_SENT: u32 = 0x10;
 /// A router advertisement came after that.
 const IF_RA_RCVD: u32 = 0x20;
+/// What the last advertisement said: addresses, or other things, are DHCPv6's.
+const IF_RA_MANAGED: u32 = 0x40;
+const IF_RA_OTHERCONF: u32 = 0x80;
 /// The device is up, and has had carrier since.
 const IF_READY: u32 = 0x8000_0000;
 
@@ -77,6 +81,86 @@ impl Default for Idev {
 /// By the kernel's own name of the device. No other lock is taken while one of these is
 /// held.
 static IDEVS: PerNet<BTreeMap<String, Idev>> = PerNet::new(BTreeMap::new());
+
+/// Whether a device may have an `mtu` below its own (`net.ipv6.conf.<dev>.mtu`).
+static MTU_LIMITED: AtomicBool = AtomicBool::new(false);
+
+/// `ip6_mtu` for a route out of `dev`: `idev->cnf.mtu6`, which a router or an
+/// administrator may have made smaller than the MTU of the device.
+pub fn mtu(dev: &NetIfaceSnapshot) -> u32 {
+    if !MTU_LIMITED.load(Ordering::Relaxed) {
+        return dev.mtu;
+    }
+    let limit = sysctl::device_in(dev.net_ns_id, &dev.name, Key::Mtu);
+    u32::try_from(limit).map_or(dev.mtu, |limit| limit.max(IPV6_MIN_MTU).min(dev.mtu))
+}
+
+/// `ip6_dst_hoplimit`: what packets out of the device start with.
+pub(crate) fn hop_limit(net_ns_id: u64, name: &str) -> u8 {
+    sysctl::hop_limit(net_ns_id, name)
+}
+
+/// Set `mtu6` of the device.
+fn limit_mtu(net_ns_id: u64, name: &str, mtu: i32) {
+    sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    MTU_LIMITED.store(true, Ordering::Relaxed);
+}
+
+/// `ndisc_router_discovery`: the device has heard a router, whose M and O flags are the
+/// upper two bits of `flags`. Returns whether they are others than before.
+pub(super) fn heard_router(net_ns_id: u64, name: &str, flags: u8) -> bool {
+    let mut says = 0;
+    if flags & 0x80 != 0 {
+        says |= IF_RA_MANAGED;
+    }
+    if flags & 0x40 != 0 {
+        says |= IF_RA_OTHERCONF;
+    }
+    let old = get(net_ns_id, name).flags;
+    let mut flags = (old & !(IF_RA_MANAGED | IF_RA_OTHERCONF)) | says;
+    if old & IF_RS_SENT != 0 {
+        flags |= IF_RA_RCVD;
+    }
+    if flags != old {
+        with(net_ns_id, name, |state| state.flags = flags);
+    }
+    (flags | IF_RA_RCVD) != (old | IF_RA_RCVD)
+}
+
+/// The Reachable Time and the Retrans Timer of an advertisement in milliseconds, 0 for
+/// none. Returns whether it had one that is to be told of.
+pub(super) fn set_neighbour_times(
+    net_ns_id: u64,
+    name: &str,
+    reachable_ms: u32,
+    retrans_ms: u32,
+) -> bool {
+    let reachable_ms = (reachable_ms != 0).then(|| reachable_ms.max(100));
+    let retrans_ms = (retrans_ms != 0).then(|| retrans_ms.max(10));
+    let known = get(net_ns_id, name).reachable_ms;
+    let reachable_ms = reachable_ms.filter(|ms| *ms != known);
+    if reachable_ms.is_none() && retrans_ms.is_none() {
+        return false;
+    }
+    with(net_ns_id, name, |state| {
+        state.reachable_ms = reachable_ms.unwrap_or(known);
+        state.retrans_ms = retrans_ms.unwrap_or(state.retrans_ms);
+        state.tstamp_ns = monotonic_ns();
+    });
+    true
+}
+
+/// The MTU that a router advertised: the device sends no longer packets, if it is one
+/// that it can have. Returns whether it is another than before.
+pub(super) fn set_router_mtu(net_ns_id: u64, name: &str, mtu: u32) -> bool {
+    let link = iface::lookup_in(net_ns_id, name).map_or(0, |dev| dev.mtu);
+    if (IPV6_MIN_MTU..=link).contains(&mtu) {
+        limit_mtu(net_ns_id, name, i32::try_from(mtu).unwrap_or(i32::MAX));
+    }
+    with(net_ns_id, name, |state| {
+        core::mem::replace(&mut state.ra_mtu, mtu) != mtu
+    })
+}
 
 /// The state of the device `name`, as it starts for one that nothing has happened to.
 pub(crate) fn get(net_ns_id: u64, name: &str) -> Idev {
@@ -468,6 +552,8 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(),
         if i64::from(v) > i64::from(mtu) {
             return Err(EINVAL);
         }
+        limit_mtu(net_ns_id, iface, v);
+        return Ok(());
     }
     match key {
         Key::Forwarding => set_forwarding(net_ns_id, target, v),

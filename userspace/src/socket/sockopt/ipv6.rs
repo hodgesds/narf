@@ -412,7 +412,8 @@ impl SocketFile {
             }
             super::IPV6_UNICAST_HOPS => {
                 if o.ipv6_unicast_hops < 0 {
-                    IPV6_DEFAULT_HOPLIMIT
+                    use narf_lib::sysctl::ipv6::{all, Key};
+                    all(self.net_ns_id(), Key::HopLimit)
                 } else {
                     o.ipv6_unicast_hops
                 }

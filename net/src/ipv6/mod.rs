@@ -30,6 +30,7 @@ pub mod icmp6_sock;
 mod ifid;
 pub mod mld;
 pub mod ndp;
+mod ra;
 pub mod route;
 pub mod slaac;
 pub(crate) mod timer;

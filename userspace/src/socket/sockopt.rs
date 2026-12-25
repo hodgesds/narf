@@ -164,8 +164,6 @@ pub const ICMP6_FILTER: u32 = 1;
 const IPV6_MIN_MTU: i32 = 1280;
 /// `IPV6_DEFAULT_MCASTHOPS` (`include/net/ipv6.h`).
 const IPV6_DEFAULT_MCASTHOPS: i32 = 1;
-/// `ipv6.devconf_all->hop_limit` default (`IPV6_DEFAULT_HOPLIMIT`).
-pub(super) const IPV6_DEFAULT_HOPLIMIT: i32 = 64;
 const IPV6_PMTUDISC_OMIT: i32 = 5;
 
 /// `IPV6_PREFER_SRC_*` (`include/uapi/linux/in6.h`).

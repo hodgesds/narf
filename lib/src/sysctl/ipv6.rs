@@ -15,7 +15,7 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::IrqSafeSpinLock;
 
@@ -265,6 +265,24 @@ impl State {
     }
 }
 
+/// A bit for each [`Key`] that has had another value than its default anywhere. Packets
+/// ask for some of them, which takes no lock while nobody has changed them.
+static UNUSUAL: AtomicU64 = AtomicU64::new(0);
+
+/// `v` is about to be a value of `key`.
+fn note(key: Key, v: i32) {
+    if v != LINUX_DEFAULT.values[key as usize] {
+        UNUSUAL.fetch_or(1 << key as u32, Ordering::Relaxed);
+    }
+}
+
+/// The value of `key` for every device but `lo`, if it has never been another.
+fn usual(iface: &str, key: Key) -> Option<i32> {
+    let unusual = UNUSUAL.load(Ordering::Relaxed) & (1 << key as u32) != 0;
+    // `lo` starts with others ([`seeded`]).
+    (!unusual && iface != "lo").then_some(LINUX_DEFAULT.values[key as usize])
+}
+
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
     nets: BTreeMap::new(),
     devices: BTreeMap::new(),
@@ -282,7 +300,10 @@ fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
 /// `ipv6_add_dev`: what a device of the namespace starts with.
 fn seeded(net: &NetConf, iface: &str) -> Conf {
     let mut conf = net.default;
+    // Until [`init_device_conf`] says that of the device.
+    conf.values[Key::Mtu as usize] = i32::MAX;
     if iface == "lo" {
+        conf.values[Key::Mtu as usize] = 65_536;
         conf.values[Key::AcceptDad as usize] = -1;
         conf.values[Key::UseTempaddr as usize] = -1;
     }
@@ -304,6 +325,7 @@ pub fn default_value(net_ns_id: u64, key: Key) -> i32 {
 
 /// Set `conf.default.<key>` and nothing else.
 pub fn set_default(net_ns_id: u64, key: Key, v: i32) {
+    note(key, v);
     STATE.lock().net_mut(net_ns_id).default.values[key as usize] = v;
 }
 
@@ -311,6 +333,7 @@ pub fn set_default(net_ns_id: u64, key: Key, v: i32) {
 /// namespace with it where Linux does that. Returns the devices, by the kernel's own
 /// names, whose value was off and is on now, or the other way round.
 pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
+    note(key, v);
     let mut state = STATE.lock();
     let net = state.net_mut(net_ns_id);
     net.all.values[key as usize] = v;
@@ -358,6 +381,9 @@ pub fn device(iface: &str, key: Key) -> i32 {
 
 /// [`device`] for a device of namespace `net_ns_id`.
 pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> i32 {
+    if let Some(v) = usual(iface, key) {
+        return v;
+    }
     STATE.lock().device(net_ns_id, iface, key)
 }
 
@@ -389,6 +415,7 @@ pub fn set_device(iface: &str, key: Key, v: i32) {
 
 /// [`set_device`] for a device of namespace `net_ns_id`. Returns the value it had.
 pub fn set_device_in(net_ns_id: u64, iface: &str, key: Key, v: i32) -> i32 {
+    note(key, v);
     let mut state = STATE.lock();
     let values = &mut state.device_mut(net_ns_id, iface).conf.values;
     core::mem::replace(&mut values[key as usize], v)
@@ -397,12 +424,13 @@ pub fn set_device_in(net_ns_id: u64, iface: &str, key: Key, v: i32) -> i32 {
 /// Seed `iface` of namespace `net_ns_id` from its `conf.default`, and its `mtu` from
 /// the device's (`ipv6_add_dev`: `ndev->cnf.mtu6 = dev->mtu`).
 pub fn init_device_conf(net_ns_id: u64, iface: &str, mtu: u32) {
+    let mtu = i32::try_from(mtu).unwrap_or(i32::MAX);
+    note(Key::Mtu, mtu);
     let mut state = STATE.lock();
     if state.devices.contains_key(&*key_of(net_ns_id, iface)) {
         return;
     }
-    let dev = state.device_mut(net_ns_id, iface);
-    dev.conf.values[Key::Mtu as usize] = i32::try_from(mtu).unwrap_or(i32::MAX);
+    state.device_mut(net_ns_id, iface).conf.values[Key::Mtu as usize] = mtu;
 }
 
 /// Drop `iface`'s values when it goes away.
@@ -425,7 +453,7 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
     conf.all.secret = None;
     conf.default.secret = None;
     state.nets.insert(net_ns_id, conf);
-    state.device_mut(net_ns_id, "lo").conf.values[Key::Mtu as usize] = 65_536;
+    state.device_mut(net_ns_id, "lo");
 }
 
 /// Namespace `net_ns_id` ended.
@@ -450,6 +478,7 @@ pub fn secret(net_ns_id: u64, iface: Option<&str>) -> Option<[u8; 16]> {
 /// with it ([`GEN_MODE_STABLE_PRIVACY`]), and so do all of the namespace with one for
 /// `conf.default`.
 pub fn set_secret(net_ns_id: u64, iface: Option<&str>, secret: [u8; 16]) {
+    note(Key::AddrGenMode, GEN_MODE_STABLE_PRIVACY);
     let mut state = STATE.lock();
     let Some(iface) = iface else {
         state.net_mut(net_ns_id).default.secret = Some(secret);
@@ -535,6 +564,12 @@ pub fn is_on(net_ns_id: u64, iface: &str, key: Key) -> bool {
     let state = STATE.lock();
     let all = state.net(net_ns_id).all.values[key as usize];
     all != 0 || state.device(net_ns_id, iface, key) != 0
+}
+
+/// `in6_dev->cnf.hop_limit`: what packets out of `iface` start with.
+pub fn hop_limit(net_ns_id: u64, iface: &str) -> u8 {
+    // A write is within 1 to 255.
+    u8::try_from(device_in(net_ns_id, iface, Key::HopLimit)).unwrap_or(64)
 }
 
 /// `in6_dev->cnf.forwarding`: `iface` acts as a router towards its link.

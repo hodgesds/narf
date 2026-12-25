@@ -51,7 +51,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet};
-use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
+use crate::netlink_route::{RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
@@ -541,9 +541,11 @@ fn learned_limit(iface: &str) -> usize {
 /// Install or refresh a route a Router Advertisement gave. It stands beside
 /// a configured route to the same prefix instead of replacing it. Returns
 /// false, and installs nothing, when the interface has [`learned_limit`] of
-/// its kind (default routers or on-link prefixes) already.
+/// its kind (default routers or on-link prefixes) already. The listeners are told of a
+/// new one, and of another preference; one with another metric takes the place of it.
 pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
     let limit = learned_limit(&route.iface);
+    let replaced;
     {
         let routes = ROUTES.of_mut(net_ns_id);
         let mut tables = routes.lock();
@@ -557,11 +559,23 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
                 route.gateway,
             )
         });
-        if let Some((node, at)) = known {
+        let same = known.filter(|(node, at)| g.items(*node)[*at].route.metric == route.metric);
+        if let Some((node, at)) = same {
             let r = &mut g.items_mut(node)[at];
             r.route.valid_deadline_ns = route.valid_deadline_ns;
-            r.route.pref = route.pref;
+            let old = core::mem::replace(&mut r.route.pref, route.pref);
+            drop(tables);
+            if old != route.pref {
+                tell(net_ns_id, RTM_NEWROUTE, route);
+            }
             return true;
+        }
+        replaced = known.map(|(node, at)| g.items(node)[at].route.clone());
+        if known.is_some() {
+            remove_from(g, &route.prefix, route.prefix_len, |r| {
+                let (prefix, len) = (&route.prefix, route.prefix_len);
+                r.is_learned(net_ns_id, prefix, len, &route.iface, route.gateway)
+            });
         }
         let held = g
             .inner_first()
@@ -574,10 +588,20 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
         if held >= limit {
             return false;
         }
-        insert_sorted(g, NamespacedRoute::new(net_ns_id, route, true));
+        insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
     }
+    if let Some(replaced) = replaced {
+        tell(net_ns_id, RTM_DELROUTE, replaced);
+    }
+    tell(net_ns_id, RTM_NEWROUTE, route);
     super::timer::arm_gc();
     true
+}
+
+/// `inet6_rt_notify` for a route that a router advertised.
+fn tell(net_ns_id: u64, msg_type: u16, route: Route) {
+    let group = Group::of_one(TABLE_MAIN, RTN_UNICAST, route);
+    crate::netlink_route::rtmsg_routes6(net_ns_id, msg_type, &[group]);
 }
 
 /// The neighbours `failed` did not answer. A route through one is used only
@@ -666,10 +690,19 @@ pub(crate) fn forget_learned_in(
     iface: &str,
     gateway: Option<[u8; 16]>,
 ) {
-    let routes = ROUTES.of(net_ns_id);
-    let _ = remove_from(&mut routes.lock().main, prefix, prefix_len, |r| {
-        r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway)
-    });
+    let is_it = |r: &NamespacedRoute| r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway);
+    let gone = {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let known = position(g, prefix, prefix_len, is_it);
+        let gone = known.map(|(node, at)| g.items(node)[at].route.clone());
+        remove_from(g, prefix, prefix_len, is_it);
+        gone
+    };
+    if let Some(gone) = gone {
+        tell(net_ns_id, RTM_DELROUTE, gone);
+    }
     forget_orphaned_redirects();
 }
 

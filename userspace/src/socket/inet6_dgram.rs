@@ -250,7 +250,7 @@ fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
     }
     super::sockopt::ifindex_name(ns, ifindex)
         .and_then(|name| narf_net::iface::lookup_in(ns, &name))
-        .map_or_else(lo_default, |i| i.mtu)
+        .map_or_else(lo_default, |i| narf_net::ipv6::conf::mtu(&i))
 }
 
 /// The address a multicast leaving device `ifindex` carries: ::1 out lo,
@@ -899,6 +899,7 @@ impl SocketFile {
                     route_src,
                     mark: options.ext.mark,
                     uid: self.sk_uid,
+                    device_hop_limit: hop_limit < 0,
                 },
                 tstamp.clone(),
             );
@@ -956,13 +957,18 @@ impl SocketFile {
             None if local == UNSPEC => dest.0,
             None => local,
         };
+        let hop_limit = if hop_limit < 0 {
+            i32::from(narf_lib::sysctl::ipv6::hop_limit(self.net_ns_id(), "lo"))
+        } else {
+            hop_limit
+        };
         let received = match narf_net::ipv6_stack::udp_passes_loopback(
             self.net_ns_id(),
             source,
             dest.0,
             local_port,
             dest.1,
-            if hop_limit < 0 { 64 } else { hop_limit as u8 },
+            hop_limit as u8,
             options.ext.ipv6_tclass as u8,
             buf,
         ) {
@@ -996,7 +1002,7 @@ impl SocketFile {
                     scope_id: dest.2,
                     ifindex: local_arrival_ifindex(self.net_ns_id(), &dest.0, dest.2),
                     destination: dest.0,
-                    hop_limit: if hop_limit < 0 { 64 } else { hop_limit },
+                    hop_limit,
                     traffic_class: options.ext.ipv6_tclass as u8,
                     payload: buf.to_vec(),
                     gso_size: 0,
@@ -1154,6 +1160,7 @@ impl SocketFile {
                 route_src,
                 mark: options.ext.mark,
                 uid: self.sk_uid,
+                device_hop_limit: false,
             },
             tstamp,
         ) {

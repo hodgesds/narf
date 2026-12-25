@@ -49,6 +49,8 @@ pub struct SlaacConfig {
     /// Maximum desired preferred lifetime for temporary addresses.
     /// RFC 8981 §3.3 recommends 21600 (6h).
     pub temp_preferred_lifetime_s: u32,
+    /// New addresses are used while others are asked for them (RFC 4429).
+    pub optimistic: bool,
 }
 
 impl Default for SlaacConfig {
@@ -57,6 +59,7 @@ impl Default for SlaacConfig {
             privacy_extensions: true,
             temp_valid_lifetime_s: 86_400,
             temp_preferred_lifetime_s: 21_600,
+            optimistic: false,
         }
     }
 }
@@ -132,7 +135,10 @@ pub fn process_pio(
     };
     // The registry holds a new address as Tentative until DAD passes
     // (`addrs::dad_pass`).
-    let install = |a: &SlaacAddress, made: Made| {
+    let install = |a: &SlaacAddress, mut made: Made| {
+        if cfg.optimistic {
+            made.flags |= addrs::IFA_F_OPTIMISTIC;
+        }
         addrs::autoconf_in(
             net_ns_id,
             Ipv6IfAddr {

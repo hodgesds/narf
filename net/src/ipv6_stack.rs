@@ -713,6 +713,9 @@ pub struct Udp6TxOpts {
     /// which the rules route the datagram.
     pub mark: u32,
     pub uid: u32,
+    /// The hop limit is that of the device instead of the one that was given
+    /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
+    pub device_hop_limit: bool,
 }
 
 /// A UDP segment awaiting neighbor resolution.
@@ -1118,9 +1121,15 @@ pub fn send_udp_tstamped(
     if payload.len() > u16::MAX as usize - 8 {
         return Err(Udp6SendError::MessageTooLong);
     }
+    let hop_limit = if tx.device_hop_limit {
+        crate::ipv6::conf::hop_limit(net_ns_id, &iface_name)
+    } else {
+        hop_limit
+    };
+    let link_mtu = crate::ipv6::conf::mtu(&iface);
     let path_mtu = learned_path_mtu(net_ns_id, &destination)
-        .unwrap_or(iface.mtu)
-        .min(iface.mtu)
+        .unwrap_or(link_mtu)
+        .min(link_mtu)
         .min(socket_mtu.unwrap_or(u32::MAX).max(1280));
     let may_fragment = !dontfrag && (mtu_discover < 2 || mtu_discover == 5);
     // A GSO send is appended against IP6_MAX_MTU (`__ip6_append_data`), then
@@ -1657,12 +1666,6 @@ pub fn build_dad_ns_packet(target: [u8; 16]) -> Vec<u8> {
 // - RFC 8200 — IPv6. §3 (header), §8.1 (pseudo-header checksum).
 //   <https://datatracker.ietf.org/doc/html/rfc8200>
 
-/// Hop limit for originated ICMPv6 echo / error messages (Linux
-/// `ip6_dst_hoplimit` default). ND messages use 255 instead — a
-/// receiver discards them with any other value (RFC 4861 §7.1.1,
-/// §7.1.2) — so the ND wrappers pass [`ICMPV6_ND_HOP_LIMIT`].
-pub const ICMPV6_ORIGIN_HOP_LIMIT: u8 = 64;
-
 /// Hop limit for originated ND messages (NS / NA). RFC 4861 §7.1.1,
 /// §7.1.2: receivers MUST discard ND messages with hop limit != 255.
 pub const ICMPV6_ND_HOP_LIMIT: u8 = 255;
@@ -1831,9 +1834,10 @@ fn icmp6_path_mtu(
     if device_mtu {
         return iface.mtu;
     }
+    let mtu = crate::ipv6::conf::mtu(iface);
     learned_path_mtu(iface.net_ns_id, destination)
-        .unwrap_or(iface.mtu)
-        .min(iface.mtu)
+        .unwrap_or(mtu)
+        .min(mtu)
 }
 
 /// The last ICMPv6 messages this host sent of its own accord that are larger
@@ -2044,7 +2048,7 @@ pub fn send_echo_request_in(
         source,
         dst,
         &body,
-        ICMPV6_ORIGIN_HOP_LIMIT,
+        crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
     )?;
     Ok(payload.len())
 }
@@ -2500,7 +2504,7 @@ pub fn send_icmp6_error_in(
         src_ip,
         dst_ip,
         &body,
-        ICMPV6_ORIGIN_HOP_LIMIT,
+        crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
     )
 }
 
@@ -3031,7 +3035,7 @@ fn handle_icmp6(
                 src,
                 src_ip,
                 &reply,
-                ICMPV6_ORIGIN_HOP_LIMIT,
+                crate::ipv6::conf::hop_limit(net_ns_id, iface),
             );
             true
         }
@@ -3123,28 +3127,8 @@ fn handle_icmp6(
             // (`ipv6_accept_ra`). NetworkManager turns it off on the
             // devices it manages and reads the RA itself, from the raw
             // socket below.
-            if from_link && narf_lib::sysctl::ipv6::accept_ra(iface) {
-                let now = narf_scheduler::narf_time::monotonic_ns();
-                if let Some(info) = ndp::on_ra_in(net_ns_id, iface, src_ip, body, now) {
-                    // `addrconf_prefix_rcv`: SLAAC over each autonomous
-                    // PIO while the device's `autoconf` is on, with RFC 8981
-                    // temporary addresses while `use_tempaddr` is above 0.
-                    if narf_lib::sysctl::ipv6::autoconf(iface) {
-                        let mac = match crate::iface::lookup_in(net_ns_id, iface) {
-                            Some(s) => s.mac,
-                            None => [0u8; 6],
-                        };
-                        let cfg = slaac::SlaacConfig {
-                            privacy_extensions: narf_lib::sysctl::ipv6::use_tempaddr(iface) > 0,
-                            ..slaac::SlaacConfig::default()
-                        };
-                        for pio in &info.prefixes {
-                            if pio.autonomous {
-                                slaac::process_pio(iface, mac, pio, cfg, now);
-                            }
-                        }
-                    }
-                }
+            if from_link {
+                take_advertisement(net_ns_id, iface, src_ip, body);
             }
             deliver_raw();
             true
@@ -3165,6 +3149,29 @@ fn handle_icmp6(
             deliver_raw();
             true
         }
+    }
+}
+
+/// A router advertisement, and `addrconf_prefix_rcv` for its prefixes: SLAAC over
+/// each autonomous one while the device's `autoconf` is on, with RFC 8981 temporary
+/// addresses while `use_tempaddr` is above 0.
+#[inline(never)]
+fn take_advertisement(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8]) {
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let Some(info) = ndp::on_ra_in(net_ns_id, iface, router, body, now) else {
+        return;
+    };
+    if !narf_lib::sysctl::ipv6::autoconf(iface) {
+        return;
+    }
+    let mac = crate::iface::lookup_in(net_ns_id, iface).map_or([0u8; 6], |dev| dev.mac);
+    let cfg = slaac::SlaacConfig {
+        privacy_extensions: narf_lib::sysctl::ipv6::use_tempaddr(iface) > 0,
+        optimistic: info.sllao && crate::ipv6::addrs::optimistic_flag(net_ns_id, iface) != 0,
+        ..slaac::SlaacConfig::default()
+    };
+    for pio in info.prefixes.iter().filter(|pio| pio.autonomous) {
+        slaac::process_pio(iface, mac, pio, cfg, now);
     }
 }
 
@@ -3424,7 +3431,9 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
         | crate::ipv6::route::NextHop::Gateway { iface: out, .. } => out,
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    let Some(link_mtu) = crate::iface::lookup_in(net_ns_id, &out).map(|entry| entry.mtu) else {
+    let Some(link_mtu) =
+        crate::iface::lookup_in(net_ns_id, &out).map(|entry| crate::ipv6::conf::mtu(&entry))
+    else {
         return;
     };
     if mtu >= learned_path_mtu(net_ns_id, &sent.dst_ip).unwrap_or(link_mtu) {

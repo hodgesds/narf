@@ -26,6 +26,8 @@ const IFLA_INET6_RA_MTU: u16 = 9;
 
 /// `RTNLGRP_IPV6_IFINFO` as a legacy group mask.
 const IPV6_IFINFO_GROUP: u32 = 1 << (12 - 1);
+/// `RTNLGRP_IPV6_PREFIX`.
+const IPV6_PREFIX_GROUP: u32 = 1 << (18 - 1);
 
 /// `inet6_fill_ifla6_attrs` for the device `name`, empty if it has no IPv6.
 fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
@@ -105,6 +107,30 @@ pub(crate) fn notify(net_ns_id: u64, name: &str) {
         let message = fill_ifinfo(link, 0, 0);
         multicast(net_ns_id, IPV6_IFINFO_GROUP, &message);
     }
+}
+
+/// `inet6_prefix_notify`: a router advertised `pio` on the device `name`.
+pub(crate) fn notify_prefix(net_ns_id: u64, name: &str, pio: &crate::ipv6::ndp::RaPrefix) {
+    const RTM_NEWPREFIX: u16 = 52;
+    const PREFIX_ADDRESS: u16 = 1;
+    const PREFIX_CACHEINFO: u16 = 2;
+    let Some(ifindex) = super::ifindex_for_name_in(net_ns_id, name) else {
+        return;
+    };
+    // `struct prefixmsg`: IF_PREFIX_ONLINK, IF_PREFIX_AUTOCONF.
+    let flags = u8::from(pio.on_link) | (u8::from(pio.autonomous) << 1);
+    let mut body = alloc::vec![AF_INET6, 0, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    let kind = crate::pkt_ipv6::ND_OPT_PREFIX_INFORMATION;
+    body.extend_from_slice(&[kind, pio.prefix_len, flags, 0]);
+    push_rtattr(&mut body, PREFIX_ADDRESS, &pio.prefix);
+    // `struct prefix_cacheinfo`.
+    let mut times = [0u8; 8];
+    times[..4].copy_from_slice(&pio.preferred_lifetime_s.to_ne_bytes());
+    times[4..].copy_from_slice(&pio.valid_lifetime_s.to_ne_bytes());
+    push_rtattr(&mut body, PREFIX_CACHEINFO, &times);
+    let message = frame_message(RTM_NEWPREFIX, 0, 0, 0, &body);
+    multicast(net_ns_id, IPV6_PREFIX_GROUP, &message);
 }
 
 /// What a link request has for IPv6 in its `IFLA_AF_SPEC`.

@@ -728,3 +728,166 @@ fn the_link_is_told_of_a_new_hardware_address() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", the_link_is_told_of_a_new_hardware_address);
+
+/// `ndisc_router_discovery`: a device takes from an advertisement what its `accept_ra_*`
+/// let it, and no more.
+fn advertisements_are_taken_as_the_sysctls_say() -> TestResult {
+    use crate::ipv6::route;
+    use crate::pkt_ipv6::router_advertisement;
+    with_iface("v6conf-ra", |name| {
+        iface::set_link_state(name, true);
+        let (router, now) = (link_local(9), monotonic_ns());
+        let hear = |hops: u8, flags: u8, lifetime: u16, options: &[u8]| {
+            let body = router_advertisement(hops, flags, lifetime, 0, 0, options);
+            ndp::on_ra_in(0, name, router, &body, now)
+        };
+        // The metric and the preference of the route through the router.
+        let through = || {
+            let all = route::list_all();
+            let found = all.iter().find(|r| r.iface == name && r.prefix_len == 0);
+            found.map(|r| (r.metric, r.pref))
+        };
+        let set = |key: Key, v: i32| {
+            sysctl::set_device(name, key, v);
+        };
+        set(Key::AcceptRaDefrtr, 0);
+        let _ = hear(33, 0, 1800, &[]);
+        if through().is_some() || conf::hop_limit(0, name) != 64 {
+            return Err("accept_ra_defrtr 0 did not leave the router alone");
+        }
+        set(Key::AcceptRaDefrtr, 1);
+        set(Key::AcceptRaMinLft, 1801);
+        let _ = hear(33, 0, 1800, &[]);
+        if through().is_some() {
+            return Err("a router was taken for less than accept_ra_min_lft");
+        }
+        set(Key::AcceptRaMinLft, 0);
+        set(Key::AcceptRaMinHopLimit, 34);
+        const HIGH: u8 = 1 << 3;
+        let _ = hear(33, HIGH, 1800, &[]);
+        if through() != Some((1024, route::PREF_HIGH)) || conf::hop_limit(0, name) != 64 {
+            return Err("the router was not taken, or a hop limit below the least was");
+        }
+        set(Key::AcceptRaRtrPref, 0);
+        set(Key::RaDefrtrMetric, 77);
+        let _ = hear(34, HIGH, 1800, &[]);
+        if through() != Some((77, route::PREF_MEDIUM)) || conf::hop_limit(0, name) != 34 {
+            return Err("the metric, the preference or the hop limit did not follow");
+        }
+        let routes = route::list_all();
+        if routes.iter().filter(|r| r.iface == name).count() != 1 {
+            return Err("the route with the old metric stayed");
+        }
+        let _ = hear(0, 0, 0, &[]);
+        if through().is_some() || conf::hop_limit(0, name) != 34 {
+            return Err("the router did not go, or the hop limit 0 was taken");
+        }
+        // Its own address, as where the router is a program of this host.
+        let _ = configure(name, router, NODAD);
+        let _ = hear(64, 0, 1800, &[]);
+        let own = through().is_some();
+        set(Key::AcceptRaFromLocal, 1);
+        let _ = hear(64, 0, 1800, &[]);
+        if own || through().is_none() {
+            return Err("accept_ra_from_local does not decide on the own advertisement");
+        }
+
+        // A prefix for ever, whose hosts may ask for one of their own.
+        let mut prefix = alloc::vec![3, 4, 64, 0xd0];
+        prefix.extend_from_slice(&[0xff; 8]);
+        prefix.extend_from_slice(&[0; 4]);
+        prefix.extend_from_slice(&global(7, 0));
+        let count = |options: &[u8]| {
+            let info = hear(64, 0, 1800, options);
+            info.map(|info| info.prefixes.iter().filter(|p| p.autonomous).count())
+        };
+        set(Key::AcceptRaPinfo, 0);
+        if count(&prefix) != Some(0) || !route::list_prefix_in(0, &global(7, 0), 64).is_empty() {
+            return Err("a prefix was taken although accept_ra_pinfo is 0");
+        }
+        set(Key::AcceptRaPinfo, 1);
+        let taken = count(&prefix);
+        let on_link = route::list_prefix_in(0, &global(7, 0), 64);
+        if taken != Some(1) || !matches!(&on_link[..], [r] if r.valid_deadline_ns == 0) {
+            return Err("a prefix for ever is not on the link for ever");
+        }
+        set(Key::RaHonorPioPflag, 1);
+        if count(&prefix) != Some(0) {
+            return Err("ra_honor_pio_pflag did not keep the device from an address");
+        }
+
+        let mtu = |v: u32| {
+            let mut option = alloc::vec![5, 1, 0, 0];
+            option.extend_from_slice(&v.to_be_bytes());
+            option
+        };
+        let sends = || iface::lookup(name).map(|dev| conf::mtu(&dev));
+        let _ = hear(64, 0, 1800, &mtu(1400));
+        if sends() != Some(1400) || conf::get(0, name).ra_mtu != 1400 {
+            return Err("an advertised MTU is not that of IPv6 on the device");
+        }
+        let _ = hear(64, 0, 1800, &mtu(1501));
+        let _ = hear(64, 0, 1800, &mtu(1279));
+        set(Key::AcceptRaMtu, 0);
+        let _ = hear(64, 0, 1800, &mtu(1300));
+        if sends() != Some(1400) || conf::get(0, name).ra_mtu != 1279 {
+            return Err("an MTU was taken that the device cannot have or is not to take");
+        }
+        set(Key::AcceptRa, 0);
+        if hear(35, 0, 1800, &prefix).is_some() || conf::hop_limit(0, name) != 64 {
+            return Err("a device that listens to no router took something");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", advertisements_are_taken_as_the_sysctls_say);
+
+/// `inet6_ifinfo_notify`, `inet6_prefix_notify`, `NEIGH_VAR_SET`: programs hear of the
+/// flags, the times and the prefixes of an advertisement, and neighbours are asked for
+/// as often as it says.
+fn advertisements_are_told_of() -> TestResult {
+    use crate::pkt_ipv6::router_advertisement;
+    /// `RTNLGRP_IPV6_IFINFO`, `RTNLGRP_IPV6_PREFIX`.
+    const IFINFO: u32 = 1 << 11;
+    const PREFIX: u32 = 1 << 17;
+    with_wire("v6conf-rat", |name| {
+        iface::set_link_state(name, true);
+        let mut prefix = alloc::vec![3, 4, 64, 0xc0];
+        prefix.extend_from_slice(&[0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0]);
+        prefix.extend_from_slice(&global(8, 0));
+        let hear = |group: u32, flags: u8, times: (u32, u32), options: &[u8]| {
+            told(0, group, || {
+                let body = router_advertisement(64, flags, 0, times.0, times.1, options);
+                let _ = ndp::on_ra_in(0, name, link_local(9), &body, monotonic_ns());
+            })
+        };
+        let first = hear(IFINFO, 0xc0, (0, 0), &[]);
+        if first.len() != 1 || !hear(IFINFO, 0xc0, (0, 0), &[]).is_empty() {
+            return Err("other flags are not told of once");
+        }
+        // Managed, other configuration.
+        if conf::get(0, name).flags & 0xc0 != 0xc0 {
+            return Err("the flags are not those of the device");
+        }
+        if hear(IFINFO, 0xc0, (60_000, 5), &[]).len() != 1 {
+            return Err("the times of neighbours are not told of");
+        }
+        let state = conf::get(0, name);
+        if (state.reachable_ms, state.retrans_ms) != (60_000, 10) {
+            return Err("the times of neighbours are not those that were advertised");
+        }
+        let told_of = hear(PREFIX, 0, (0, 0), &prefix);
+        let [message] = told_of.as_slice() else {
+            return Err("a prefix is not told of once");
+        };
+        if message[4..6] != 52u16.to_ne_bytes()
+            || message[24..28] != [3, 64, 3, 0]
+            || attr(message, 12, 1) != Some(&global(8, 0)[..])
+            || attr(message, 12, 2).map(<[u8]>::len) != Some(8)
+        {
+            return Err("the message has not the prefix");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", advertisements_are_told_of);

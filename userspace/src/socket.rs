@@ -11946,7 +11946,7 @@ impl SocketFile {
                     } else if options.ipv6_unicast_hops >= 0 {
                         options.ipv6_unicast_hops as u8
                     } else {
-                        64
+                        narf_lib::sysctl::ipv6::hop_limit(net_ns_id, &iface_name)
                     };
                     match narf_net::ipv6_stack::send_icmp6_prio_in(
                         net_ns_id,
