@@ -558,7 +558,6 @@ kernel_test_in!("syscall_abi", smoke_abi_fdio_ioctl_pos_enotty);
 // operation, so the serial console forwards it instead of answering
 // -ENOTTY.
 fn smoke_abi_fdio_console_vt_activate() -> TestResult {
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::{FileOps, FsError, IoctlContext};
     /// Neither wait asks it for anything.
