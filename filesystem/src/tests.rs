@@ -7152,7 +7152,10 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
-fn opened(file: alloc::sync::Arc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
+pub(crate) fn opened(
+    file: alloc::sync::Arc<dyn crate::FileOps>,
+    writable: bool,
+) -> crate::OpenedFile {
     crate::OpenedFile {
         file,
         writable,

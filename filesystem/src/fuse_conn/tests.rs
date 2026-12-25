@@ -16,6 +16,7 @@ use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use crate::tests::opened;
 
 type Checked = Result<(), &'static str>;
 
@@ -563,7 +564,7 @@ fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
         conn.__test_negotiate_passthrough(1);
         let store = crate::MemFs::with_seeds("fuse-modes", &[("f", b"back")]);
         let backing = store.root().lookup("f").ok_or("no backing file")?;
-        let id = conn.register_backing(backing, true, true);
+        let id = conn.register_backing(opened(backing, true), true);
         let id = id.map_err(|_| "no backing")? as u32;
         let fs = FuseFs::new("fuse-modes", Arc::clone(&conn));
         let answer = Cell::new(0);
@@ -1176,7 +1177,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
         conn.__test_negotiate_passthrough(1);
         let store = crate::MemFs::with_seeds("fuse-map", &[("f", b"back")]);
         let backing = store.root().lookup("f").ok_or("no backing file")?;
-        let id = conn.register_backing(Arc::clone(&backing), true, false);
+        let id = conn.register_backing(opened(Arc::clone(&backing), false), true);
         let id = id.map_err(|_| "no backing")? as u32;
         let node = fuse_node(&conn).map_or_else(|| open_again(&conn), Ok)?;
         let answer = FuseOpenOut {
