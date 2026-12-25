@@ -102,7 +102,7 @@ impl FbConsole {
     }
 
     /// Draw cells of the shown VT that are not on the framebuffer yet, up to
-    /// [`PIECE_PX`]; true if there may be more.
+    /// [`PIECE_PX`], and look at no more cells than that; true if there may be more.
     pub(super) fn draw_piece(&mut self) -> bool {
         if !self.painting {
             return false;
@@ -182,6 +182,11 @@ impl FbConsole {
                 self.fb.draw_glyph(place, &font, glyph, colors, under);
             }
             progress.rows.start += 1;
+            // A row that was looked at counts too, drawn or not.
+            left = left.saturating_sub(cols);
+            if left == 0 {
+                return true;
+            }
         }
         progress.rows = 0..0;
         false

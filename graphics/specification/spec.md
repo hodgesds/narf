@@ -141,7 +141,8 @@ a kernel message.
 
 `Vc::write(bytes)` (`vt::escape`) is the terminal emulation of `drivers/tty/vt/vt.c`. The
 answer is how many bytes it took, and a `narf_console::vt::VtEvent` if the last of them
-asks for something that is not about the screen. Numbers in control sequences are bounded,
+asks for something that is not about the screen. It also stops once it has moved or erased
+65536 cells, since the console is locked meanwhile. Numbers in control sequences are bounded,
 there are at most 16 in one, and coordinates are clamped to the screen.
 
 `console::repaint_installed(vt)` puts the text of the VT in the
@@ -153,10 +154,11 @@ shown. `console::print(bytes)`, for kernel text, and `console::write_vt(vt, byte
 change the cells in memory, and `console::prepare_vt(vt)`
 allocates the screen with no lock held. `console::draw()` then draws the cells of the
 shown VT that differ from what was drawn there last, 8192 pixels at most under the
-console's lock at a time; a dying CPU draws in `print`, and only tries the lock.
+console's lock at a time, and as many cells that it only looks at; a dying CPU draws in `print`, and only tries the lock.
 `console::install_hooks()` has `narf_console` use all of them, and the ioctls about fonts,
 their maps and the colors (`narf_console::vt::VtFontOps`). A font belongs to a VT, which gets
-as many columns and rows as there is room for. `console::cursor::blink()` turns the
+as many columns and rows as there is room for. A font or a size that makes more than
+2097152 cells is refused (`vc_do_resize`). `console::cursor::blink()` turns the
 cursor of the shown VT on or off and says for how many milliseconds, `None` while none
 blinks: a VT in graphics mode or without its framebuffer has no timer. The console shows
 a selection (`narf_console::vt::VtSelectOps`), and forgets it with the next output, switch

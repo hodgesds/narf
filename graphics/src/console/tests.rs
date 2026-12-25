@@ -491,3 +491,15 @@ fn smoke_console_blank_screen_shows_no_text() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("graphics/console", smoke_console_blank_screen_shows_no_text);
+
+/// The cells of a screen are as many as Linux allows, however small the font is.
+fn smoke_console_size_has_a_limit() -> TestResult {
+    let taken = [(1920, 1080), (2048, 1024), (1, 1)].map(|(cols, rows)| size_allowed(cols, rows));
+    let refused = [(3840, 2160), (2048, 1025), (0, 25), (80, 0), (65536, 65536)]
+        .map(|(cols, rows)| size_allowed(cols, rows));
+    if taken != [true; 3] || refused != [false; 5] {
+        return TestResult::Fail("the limit of the cells is not the one of vc_do_resize");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_size_has_a_limit);

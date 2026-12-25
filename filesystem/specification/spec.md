@@ -1928,7 +1928,8 @@ for the state of the console, selects text on the VT in the foreground, pastes i
 says where kernel messages go. A paste waits for room in the input of its tty
 (`console_tty::wait_ioctl`), and a signal ends it with `EINTR`. The screen goes blank
 `consoleblank=` seconds after the last key, or for a program, until a key or a program
-shows the text again (`vt_blank::spawn_task`); `VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
+shows the text again (`vt_blank::spawn_task`), or the VT comes back from graphics mode;
+`VT_WAITEVENT` hears of both. `KDFONTOP`, `GIO_UNIMAP`, `PIO_UNIMAP` and `PIO_UNIMAPCLR` are
 about the font of the VT and its Unicode map, and `GIO_CMAP`, `GIO_SCRNMAP`, `GIO_UNISCRNMAP`
 and their `PIO_` counterparts about the colors and the screen map of all VTs
 (`narf_console::vt::VtFontOps`); `ENOSYS` where that needs a framebuffer console and there is

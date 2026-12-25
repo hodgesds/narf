@@ -210,3 +210,23 @@ fn smoke_vt_escape_answers_and_asks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("graphics/vt", smoke_vt_escape_answers_and_asks);
+
+/// One write moves no more cells than the console may be locked for, and says where it
+/// stopped.
+fn smoke_vt_escape_stops_after_much_work() -> TestResult {
+    let mut vc = vc(512, 128);
+    let taken = [
+        vc.write(b"\x1b[128HA\x0b\x0bB"),
+        vc.write(b"\x0bB"),
+        vc.write(b"B"),
+    ];
+    if taken != [(8, None), (1, None), (1, None)] {
+        return TestResult::Fail("a write did not stop where it should");
+    }
+    let at = |row: usize, col: usize| vc.chars()[row * 512 + col];
+    if (at(125, 0), at(127, 1)) != (0x41, 0x42) {
+        return TestResult::Fail("the text did not scroll as it should");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/vt", smoke_vt_escape_stops_after_much_work);

@@ -29,7 +29,7 @@ impl FbConsole {
         if self.selection.vt != vt || vt == 0 {
             return;
         }
-        self.point(vt, None);
+        self.hide_pointer();
         let old = core::mem::take(&mut self.selection);
         if let Some(screen) = self.screen_mut(vt) {
             screen.vc.invert(old.cells);
@@ -46,7 +46,7 @@ impl FbConsole {
             self.drop_selection();
             self.selection.vt = vt;
         }
-        self.point(vt, None);
+        self.hide_pointer();
         let old = core::mem::replace(&mut self.selection.cells, new.clone());
         let Some(screen) = self.screen_mut(vt) else {
             return;
@@ -61,19 +61,26 @@ impl FbConsole {
         screen.vc.invert(between(old.end, new.end));
     }
 
+    /// The cell under the pointer as it is without.
+    fn hide_pointer(&mut self) {
+        let Some((at, cell)) = self.selection.pointer.take() else {
+            return;
+        };
+        if let Some(screen) = self.screen_mut(self.selection.vt) {
+            screen.vc.replace_cell(at, cell);
+        }
+    }
+
     pub(super) fn point(&mut self, vt: u32, at: Option<usize>) {
         if self.selection.vt != vt {
             self.drop_selection();
             self.selection.vt = vt;
         }
-        let old = self.selection.pointer.take();
+        self.hide_pointer();
         let Some(screen) = self.screen_mut(vt) else {
             return;
         };
         let vc = &mut screen.vc;
-        if let Some((at, cell)) = old {
-            vc.replace_cell(at, cell);
-        }
         let mask = vc.complement;
         let under = at.and_then(|at| Some((at, *vc.cells().get(at)?)));
         if let Some((at, cell)) = under {

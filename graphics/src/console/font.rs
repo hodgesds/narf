@@ -7,7 +7,7 @@
 //! Linux ref: `drivers/video/fbdev/core/fbcon.c` (`fbcon_do_set_font`),
 //! `drivers/tty/vt/consolemap.c`, `drivers/tty/vt/vt.c` (`con_set_cmap`).
 
-use super::{FbConsole, GLOBAL_FB_CONSOLE};
+use super::{size_allowed, FbConsole, GLOBAL_FB_CONSOLE};
 use crate::vt::font::Font;
 use crate::vt::unimap::{Lookup, UniMap};
 use crate::vt::vc::{Palette, Vc};
@@ -17,13 +17,16 @@ use narf_console::vt::{VtFont, VtFontError, VtFontOps, VtUniPair};
 
 impl FbConsole {
     /// `fbcon_do_set_font`: a font for VT `vt`, and as many columns and rows as there is
-    /// room for if its glyphs have another size. False if there is room for none.
-    /// Allocates.
+    /// room for if its glyphs have another size. False if there is room for none, or for
+    /// too many. Allocates.
     pub(super) fn set_font(&mut self, vt: u32, font: Arc<Font>) -> bool {
         let (cols, rows) = self.grid(&font);
+        if !size_allowed(cols, rows) {
+            return false;
+        }
         let shown = vt == self.vt;
         self.clear_selection(vt);
-        let Some(screen) = self.screen_mut(vt).filter(|_| cols != 0 && rows != 0) else {
+        let Some(screen) = self.screen_mut(vt) else {
             return false;
         };
         let size = |font: &Font| (font.width(), font.height());

@@ -72,7 +72,9 @@ pub(crate) fn select_ioctl(port: &TtyPort, arg: usize) -> Result<(), FsError> {
 pub(crate) fn select(port: &TtyPort, mode: u16, ends: [(u16, u16); 2]) -> Result<(), FsError> {
     crate::vt_blank::poke();
     let vt = crate::vt::active_vt();
-    let (Some(ops), Some(text)) = (select_ops(), narf_console::vt_text(vt)) else {
+    // A screen without room for a character has no cells.
+    let text = narf_console::vt_text(vt).filter(|text| text.cols != 0 && text.rows != 0);
+    let (Some(ops), Some(text)) = (select_ops(), text) else {
         return Err(FsError::InvalidData);
     };
     if mode == SEL_CLEAR {

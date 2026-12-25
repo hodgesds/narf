@@ -380,12 +380,13 @@ const MASKED_CHUNK: usize = 16;
 /// free.
 ///
 /// The foreground VT gets this text too, unless a program has the VT in graphics
-/// mode (`vt_console_print`), or the one that [`vt::kmsg_vt`] names. While a program has the framebuffer, the text goes to
-/// the cells all the same.
+/// mode (`vt_console_print`), or the one that [`vt::kmsg_vt`] names. While a program
+/// has the framebuffer, the text goes to the cells all the same.
 fn write_chunked(bytes: &[u8], uart: impl FnMut(&[u8])) {
+    let shown = shown_vt();
     let (vt, text) = match vt::kmsg_vt() {
-        0 => shown_vt(),
-        vt => (vt, true),
+        vt if vt != 0 && vt != shown.0 => (vt, true),
+        _ => shown,
     };
     write_chunked_sinks(bytes, uart, text);
     vt_text_changed(vt);

@@ -115,3 +115,18 @@ kernel_test_in!(
     "filesystem/vt/process",
     smoke_vt_graphics_mode_is_not_blanked
 );
+
+/// Text mode shows the text, also of a screen that was blank before graphics mode.
+fn smoke_vt_text_mode_ends_a_blank_screen() -> TestResult {
+    let _fresh = Fresh::new();
+    blank_until_asked();
+    let set = set_kd_mode(1, KD_GRAPHICS).is_ok() && set_kd_mode(1, KD_TEXT).is_ok();
+    if !set || (blanked(), narf_console::vt::blanked()) != (0, false) {
+        return TestResult::Fail("the screen is still blank in text mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_text_mode_ends_a_blank_screen
+);

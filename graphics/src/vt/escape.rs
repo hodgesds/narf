@@ -113,11 +113,16 @@ impl Parser {
     }
 }
 
+/// How many cells one [`Vc::write`] moves or erases before it stops: the caller has the
+/// console locked.
+const MOST_WORK: usize = 1 << 16;
+
 impl Vc {
     /// `do_con_write`: a program wrote `bytes`. The answer is how many of them were
     /// taken: those up to one that asks for something, which the caller sees to before
-    /// it goes on with the rest.
+    /// it goes on with the rest, or up to the one that made `MOST_WORK` complete.
     pub fn write(&mut self, bytes: &[u8]) -> (usize, Option<VtEvent>) {
+        self.work = 0;
         for (at, &b) in bytes.iter().enumerate() {
             // A byte that ends a broken character is looked at twice.
             loop {
@@ -128,6 +133,9 @@ impl Vc {
                 if !again {
                     break;
                 }
+            }
+            if self.work >= MOST_WORK {
+                return (at + 1, None);
             }
         }
         (bytes.len(), None)

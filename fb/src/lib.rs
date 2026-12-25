@@ -1437,7 +1437,9 @@ pub fn register_initcalls() {
                 // compositor (DRM master) owns the scanout — otherwise it
                 // bleeds kernel chrome over the desktop. A blank screen has none
                 // either.
-                if !narf_console::fb_user_owned() && !narf_console::vt::blanked() {
+                if narf_console::fb_user_owned() || narf_console::vt::blanked() {
+                    status::note_covered();
+                } else {
                     status::paint(&writer);
                 }
                 narf_time::sleep_cycles(800_000_000).await;

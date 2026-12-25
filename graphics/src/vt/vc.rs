@@ -185,6 +185,8 @@ pub struct Vc {
     map: Arc<UniMap>,
     /// Rows that changed since the last [`Self::take_dirty`].
     dirty: Range<u32>,
+    /// How many cells the present [`Self::write`] has moved or erased.
+    pub(super) work: usize,
 }
 
 impl Vc {
@@ -239,6 +241,7 @@ impl Vc {
             font,
             map,
             dirty: 0..rows,
+            work: 0,
         };
         vc.reset(true);
         vc
@@ -455,6 +458,7 @@ impl Vc {
 
     /// Erase `count` cells from `first` on.
     fn clear(&mut self, first: usize, count: usize) {
+        self.work += count;
         self.cells[first..first + count].fill(self.erase);
         self.chars[first..first + count].fill(u32::from(b' '));
         let cols = self.cols as usize;
@@ -474,6 +478,7 @@ impl Vc {
         let cols = self.cols as usize;
         let (first, last) = (top as usize * cols, bottom as usize * cols);
         let moved = count as usize * cols;
+        self.work += last - first - moved;
         let (from, to, free) = match way {
             Scroll::Up => (first + moved..last, first, last - moved),
             Scroll::Down => (first..last - moved, first + moved, first),
@@ -533,6 +538,7 @@ impl Vc {
     /// DECALN: the letter E in every cell.
     pub fn fill_with_e(&mut self) {
         let letter = (self.erase & !self.glyph_mask()) | u16::from(b'E');
+        self.work += self.cells.len();
         self.cells.fill(letter);
         self.chars.fill(u32::from(b'E'));
         self.touch(0..self.rows);
@@ -604,6 +610,7 @@ impl Vc {
         if cells.is_empty() {
             return;
         }
+        self.work += cells.len();
         for at in cells.clone() {
             self.cells[at] = self.inverted(self.cells[at]);
         }
@@ -677,6 +684,7 @@ impl Vc {
             return;
         }
         self.other.active = true;
+        self.work += self.cells.len();
         (self.other.cols, self.other.rows) = (self.cols, self.rows);
         self.other.cells.clear();
         self.other.cells.extend_from_slice(&self.cells);
@@ -692,6 +700,7 @@ impl Vc {
             return;
         }
         self.other.active = false;
+        self.work += self.cells.len();
         let width = self.other.cols.min(self.cols) as usize;
         let (old, new) = (self.other.cols as usize, self.cols as usize);
         let from = self.other.cells.chunks_exact(old);

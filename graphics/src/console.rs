@@ -56,6 +56,16 @@ static RESERVED_FOOTER: core::sync::atomic::AtomicU32 = core::sync::atomic::Atom
 /// VT numbers go from 1 to 63 (`MAX_NR_CONSOLES`).
 const VT_SLOTS: usize = 64;
 
+/// The most cells of a screen: `vc_do_resize` gives them at most `KMALLOC_MAX_SIZE`
+/// bytes, 4 MiB, two for each.
+const MAX_CELLS: u32 = 2 << 20;
+
+/// Whether the text of a VT can have `cols` columns and `rows` rows.
+fn size_allowed(cols: u32, rows: u32) -> bool {
+    let cells = cols.checked_mul(rows);
+    cells.is_some_and(|cells| (1..=MAX_CELLS).contains(&cells))
+}
+
 /// The screen of a VT, and what of it is on the framebuffer.
 #[derive(Debug)]
 struct Screen {
@@ -380,7 +390,7 @@ impl FbConsole {
 
     /// `fbcon_resize`, `vc_do_resize`: `cols` columns and `rows` rows for the text of VT
     /// `vt`, 0 for as many as it has, in the top left of what the console has of the
-    /// screen. `None` if there is no room for them. Allocates.
+    /// screen. `None` if there is no room for them, or they are too many. Allocates.
     fn resize(&mut self, vt: u32, cols: u32, rows: u32) -> Option<(u32, u32)> {
         let (font, size) = self
             .screen(vt)
@@ -388,7 +398,7 @@ impl FbConsole {
         let or_same = |new: u32, old: u32| if new == 0 { old } else { new };
         let (cols, rows) = (or_same(cols, size.0), or_same(rows, size.1));
         let most = self.grid(&font);
-        if cols > most.0 || rows > most.1 {
+        if cols > most.0 || rows > most.1 || !size_allowed(cols, rows) {
             return None;
         }
         let shown = vt == self.vt;
@@ -768,10 +778,8 @@ pub fn prepare_vt(vt: u32) {
             c.screens[vt as usize] = Some(screen);
         }
     }
-    let grid = narf_console::text_grid().map(|(cols, rows)| (u32::from(cols), u32::from(rows)));
-    if grid != Some(size) {
-        narf_console::vt::size_changed(vt, size.0, size.1);
-    }
+    // Its tty may still have the size of a screen that was freed.
+    narf_console::vt::size_changed(vt, size.0, size.1);
 }
 
 /// `narf_console`'s access to the text of the VTs.

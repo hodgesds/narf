@@ -29,7 +29,7 @@ struct State {
     /// `console_blanked`: the VT that was shown when the screen went blank, or a program
     /// put it into graphics mode. 0 for none.
     blanked: u32,
-    /// It was the latter.
+    /// The latter, whether or not the screen was blank before: text mode ends it.
     graphics: bool,
     /// `ignore_poke`: a program blanked the screen, and only a program shows it again.
     ignore_poke: bool,
@@ -177,8 +177,10 @@ pub(crate) fn mode_changed(vt: u32) {
     }
     let mut state = STATE.lock();
     if state.blanked == 0 {
-        (state.blanked, state.graphics) = (vt, true);
+        state.blanked = vt;
     }
+    // Whatever made the screen blank, the text comes back with text mode.
+    state.graphics = true;
 }
 
 /// Blank the screen when nobody has touched the keyboard for as long as `consoleblank=`
