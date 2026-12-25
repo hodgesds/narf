@@ -181,6 +181,15 @@ also consult upstream Linux GPL sources.
   they were unlinked in. An endpoint with a cancelled transfer refuses
   a new one until then, and goes on with the data toggle that the
   controller left.
+  Each legacy controller is a bus of its own, numbered after the
+  xHCI buses that are there at boot (`usbdev::root_hubs`; a bus keeps
+  its number for good, `usb_register_bus`), with a root hub in sysfs that
+  names its driver (`usb_sysfs::Hcd`). Its devices are registered
+  with `usbdev`, so sysfs, usbfs and the authorization attributes
+  cover them as they do xHCI devices; `legacy::run_authorization`
+  carries the writes out. Control transfers on one device wait for each
+  other (`submit_control`). A controller that stopped or is gone loses its
+  devices (`usb_hc_died`), and so does a port that is no longer enabled.
 
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most

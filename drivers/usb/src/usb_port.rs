@@ -233,6 +233,9 @@ fn xhci_port(c: &crate::xhci::Xhci, busnum: u8, port1: u8) -> Option<u8> {
 fn disabled_now(hub: HubId, port1: u8) -> Result<bool, FsError> {
     match hub {
         HubId::Root { controller, busnum } => {
+            if let Some(c) = crate::legacy::controller_by_id(controller) {
+                return c.port_powered(port1).map(|on| !on).ok_or(FsError::NoDevice);
+            }
             let c = crate::xhci::controller_by_id(controller).ok_or(FsError::NoDevice)?;
             let p = xhci_port(&c, busnum, port1).ok_or(FsError::NoDevice)?;
             let portsc = c.portsc(p).ok_or(FsError::NoDevice)?;
@@ -602,6 +605,11 @@ pub fn root_port_disabled(controller: u8, busnum: u8, port1: u8) -> bool {
     with_port(HubId::Root { controller, busnum }, port1, |p| p.disabled).unwrap_or(false)
 }
 
+/// Whether port `port1` of the hub in `slot` is `disable`d.
+pub(crate) fn hub_port_disabled(controller: u8, slot: u8, port1: u8) -> bool {
+    with_port(HubId::Hub { controller, slot }, port1, |p| p.disabled).unwrap_or(false)
+}
+
 /// Drop from `connected` the xHCI ports the supervisor must leave alone:
 /// those of a root hub that is deauthorized or has no hub driver bound
 /// (its devices are disconnected, `hub_disconnect`), and `disable`d ones.
@@ -919,6 +927,72 @@ pub(crate) async fn apply_hub_power(c: &crate::xhci::Xhci, hub: &crate::hub::Usb
         if ok {
             let _ = with_port(id, port1, |p| p.powered = on);
         }
+    }
+}
+
+/// [`apply_root_power`] for an EHCI, OHCI or UHCI controller on bus
+/// `busnum`. Of its ports `empty` have no device: a disabled one goes back to
+/// normal enumeration.
+pub(crate) async fn apply_legacy_root_power(
+    c: &crate::legacy::LegacyController,
+    busnum: u8,
+    empty: &[u8],
+) {
+    let id = HubId::Root {
+        controller: c.id(),
+        busnum,
+    };
+    for (_, port1, on, _, good_ms) in take_requests(c.id(), |h| h == id) {
+        c.set_port_power(port1, on);
+        narf_time::sleep_ms(2 * good_ms).await;
+    }
+    for &port1 in empty {
+        release_disabled(id, port1);
+    }
+}
+
+/// [`apply_hub_power`] for the hub `usb` on an EHCI, OHCI or UHCI
+/// controller. An empty port goes back to normal enumeration.
+pub(crate) async fn apply_legacy_hub_power(usb: &crate::device::USBDevice, empty: &[u8]) {
+    use crate::hub::{
+        C_PORT_CONNECTION, C_PORT_ENABLE, PORT_POWER, REQ_CLEAR_FEATURE, REQ_SET_FEATURE,
+        RT_HOST_TO_DEV_CLASS_OTHER,
+    };
+    let id = HubId::Hub {
+        controller: usb.controller_id(),
+        slot: usb.slot_id(),
+    };
+    for (_, port1, on, _, good_ms) in take_requests(usb.controller_id(), |h| h == id) {
+        let port = u16::from(port1);
+        let req = if on {
+            REQ_SET_FEATURE
+        } else {
+            REQ_CLEAR_FEATURE
+        };
+        let ok = usb
+            .control_out(RT_HOST_TO_DEV_CLASS_OTHER, req, PORT_POWER, port, &[])
+            .await
+            .is_ok();
+        narf_time::sleep_ms(2 * good_ms).await;
+        if !on {
+            for feature in [C_PORT_CONNECTION, C_PORT_ENABLE] {
+                let _ = usb
+                    .control_out(
+                        RT_HOST_TO_DEV_CLASS_OTHER,
+                        REQ_CLEAR_FEATURE,
+                        feature,
+                        port,
+                        &[],
+                    )
+                    .await;
+            }
+        }
+        if ok {
+            let _ = with_port(id, port1, |p| p.powered = on);
+        }
+    }
+    for &port1 in empty {
+        release_disabled(id, port1);
     }
 }
 
