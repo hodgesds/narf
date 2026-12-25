@@ -58,6 +58,7 @@ pub mod i8042;
 pub mod i8042_mouse;
 pub mod iio_core;
 pub mod intel_ish;
+pub mod playstation;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse;
 #[cfg(target_arch = "x86_64")]
@@ -136,8 +137,8 @@ pub fn register_initcalls() {
     // hooks honour the 27c6:0d42 resume wakeup delay.
     hid_goodix::register_initcalls();
 
-    // hid-generic — takes the HID devices no driver above serves: those
-    // of `/dev/uhid`.
+    // hid-generic — takes the HID devices no driver above serves, those of
+    // usbhid and `/dev/uhid`, and has `playstation` take Sony's controllers.
     hid_generic::register_initcalls();
 
     // goodix-berlin — banner + GT9916 I2C client probe. The Berlin

@@ -14,8 +14,9 @@
 //!   identity (name, phys, uniq, bcdHID, country) and the report
 //!   descriptor, corrected for the devices that need it
 //!   ([`narf_hid::fixup`]);
-//! - offers it to hid-generic, which makes evdev nodes of keyboards, mice,
-//!   game pads and the like. FIDO authenticators (page 0xF1D0) have none, and
+//! - offers it to the drivers in `narf_input_driver` ([`HidDevice::bind`]).
+//!   `playstation` takes Sony's controllers, and hid-generic makes evdev nodes
+//!   of keyboards, mice, other game pads and the like. FIDO authenticators (page 0xF1D0) have none, and
 //!   raw access through `/dev/hidrawN` is how browsers and libfido2 reach
 //!   them;
 //! - pumps its interrupt-IN endpoint into `report_in`;
@@ -250,8 +251,10 @@ pub struct UsbHidTransport {
     out_ep: Option<EndpointConfig>,
     /// `hdev->quirks`.
     flags: u32,
-    /// Held for one transfer: the endpoint takes one at a time.
-    out_turn: Mutex<()>,
+    /// Held for an interrupt-OUT transfer: the endpoint has one buffer, and
+    /// a driver's reports may meet those of a hidraw client. The length of a
+    /// report whose sender gave up on it, which still has that buffer.
+    sending: Mutex<u32>,
     /// Closed when the interface is unbound.
     gate: PumpGate,
 }
@@ -272,7 +275,7 @@ impl UsbHidTransport {
             iface,
             out_ep,
             flags,
-            out_turn: Mutex::new(()),
+            sending: Mutex::new(0),
             gate: PumpGate::new(),
         }
     }
@@ -282,6 +285,32 @@ impl UsbHidTransport {
             Ok(&self.usb)
         } else {
             Err(HidIoError::NoDevice)
+        }
+    }
+
+    /// Wait for the report of `left` bytes that is under way on `ep`. After an
+    /// error `left` is 0, unless the report still has the endpoint's buffer.
+    async fn finish_out(&self, ep: EndpointConfig, left: &mut u32) -> Result<usize, HidIoError> {
+        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
+        loop {
+            // The interface may be unbound, or the slot belong to another
+            // device, after a wait.
+            let usb = self.device()?;
+            let sent = usb.poll_interrupt_out(ep.dci(), *left);
+            if let Some(sent) = sent.transpose() {
+                *left = 0;
+                return sent.map_err(io_error);
+            }
+            if now_ns() >= deadline {
+                if usb.is_legacy() {
+                    // Take the transfer back, so that the next one has room.
+                    // An xHCI keeps it until the device has taken it.
+                    *left = 0;
+                    let _ = usb.clear_endpoint_halt(ep.ep_addr).await;
+                }
+                return Err(HidIoError::Timeout);
+            }
+            narf_scheduler::yield_now().await;
         }
     }
 }
@@ -304,30 +333,19 @@ impl HidTransport for UsbHidTransport {
         if payload.is_empty() || payload.len() > MAX_TRANSFER {
             return Err(HidIoError::InvalidArgs);
         }
-        let dci = ep.dci();
-        let _turn = self.out_turn.lock().await;
-        let usb = self.device()?;
-        usb.arm_interrupt_out(dci, payload).map_err(io_error)?;
-        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
-        loop {
-            match usb.poll_interrupt_out(dci, payload.len() as u32) {
-                Ok(Some(n)) => return Ok(n + skipped),
-                Ok(None) => {}
-                Err(e) => return Err(io_error(e)),
+        let mut left = self.sending.lock().await;
+        if *left != 0 {
+            let earlier = self.finish_out(ep, &mut left).await;
+            // What became of it is nobody's concern any more, if it is over.
+            if *left != 0 {
+                return earlier;
             }
-            if self.gate.held(PumpGate::UNBOUND) {
-                usb.disarm_interrupt(dci).await;
-                return Err(HidIoError::NoDevice);
-            }
-            if now_ns() >= deadline {
-                if usb.is_legacy() {
-                    // Take the transfer back, so that the next one has room.
-                    let _ = usb.clear_endpoint_halt(ep.ep_addr).await;
-                }
-                return Err(HidIoError::Timeout);
-            }
-            narf_scheduler::yield_now().await;
         }
+        self.device()?
+            .arm_interrupt_out(ep.dci(), payload)
+            .map_err(io_error)?;
+        *left = payload.len() as u32;
+        self.finish_out(ep, &mut left).await.map(|n| n + skipped)
     }
 
     /// `usbhid_raw_request` → `usbhid_get_raw_report` /
@@ -596,7 +614,6 @@ impl<'a> Parent<'a> {
                 send_output(&dev, report).await;
             }
         }
-        dev.bind();
         let binding = Arc::new(RawBinding {
             controller: usb.controller_id(),
             slot: usb.slot_id(),
@@ -609,9 +626,11 @@ impl<'a> Parent<'a> {
             dev: dev.clone(),
         });
         RAW.lock().push(binding.clone());
+        // Once the pump can find it, since a driver asks the device things.
+        dev.bind();
         if let Err(e) = usb.arm_interrupt_in(in_ep.dci(), in_len) {
             take(|b| core::ptr::eq(b, Arc::as_ptr(&binding)));
-            binding.unregister();
+            binding.stop().await;
             return Err(RawError::Transfer(e));
         }
         {
@@ -786,8 +805,11 @@ impl RawBinding {
     /// the endpoints is taken back. On an xHCI it goes with the endpoints.
     async fn stop(&self) {
         self.unregister();
-        // A transfer that is on its way out sees that and gives up its turn.
-        drop(self.transport.out_turn.lock().await);
+        // Who waits for a report on its way out sees that and gives up.
+        let _turn = self.transport.sending.lock().await;
+        if let Some(ep) = self.transport.out_ep {
+            self.usb.disarm_interrupt(ep.dci()).await;
+        }
         self.usb.disarm_interrupt(self.in_ep.dci()).await;
     }
 }

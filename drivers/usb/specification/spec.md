@@ -672,7 +672,9 @@ also consult upstream Linux GPL sources.
   or TRB publication. Dropping a token or compatibility `bulk_in/out` future,
   and timeout/error returns, do not cancel or release that ownership. A second
   submission fails before touching the scratch page or ring. Recovery requires
-  an explicit stop/drain/reset contract. `USBDevice::stop_bulk(token)` is the
+  an explicit stop/drain/reset contract. `USBDevice::retire_bulk(token)` takes
+  a bulk or interrupt TD back whether its endpoint runs or has halted, and
+  waits for others' use of the slot. `USBDevice::stop_bulk(token)` is the
   one-shot non-stream bulk cancellation path: it reserves slot configuration
   and the endpoint before awaiting Stop Endpoint and Set TR Dequeue Pointer.
   Both commands require their exact originating TRB/slot Success completion;
@@ -834,6 +836,41 @@ also consult upstream Linux GPL sources.
   and Enable command waits match originating command pointers. Evaluate
   Context also retains its Input Context across error/cancellation. EP0 Link
   initialization follows zeroing so the ring can wrap.
+- `asix` drives the ASIX USB 2.0 Ethernet adapters of Linux's `asix`
+  module: AX88172, AX88772 / A / B / C, AX88172A and AX88178, by the 39
+  ids of its table. It is a derived work of Linux v6.8 `asix_devices.c`,
+  `asix_common.c`, `ax88172a.c` and `usbnet.c`, with the parts of phylib
+  and `mii.c` they rest on (`src/asix/phy.rs`, DP83TD510E 10BASE-T1L
+  included). `asix::register()` adds it to the class registry;
+  `asix::detach_all(controller)` drops the adapters of a controller that
+  is reset.
+  - **Tasks.** One task owns the chip: every register access, link
+    change, filter, address and `ethtool` request goes through it, so
+    endpoint 0 has one user. Two more move received and sent frames, one
+    transfer at a time on each endpoint, and a fourth listens to the
+    status endpoint where there is one.
+  - **Configuration.** `DeviceControl::configure` checks the change and
+    returns; the chip's task carries it out. MTUs whose frames are a
+    whole number of packets are refused, as `usbnet_change_mtu` does.
+    The AX88178 takes an MTU of up to 16366, the others 1500.
+    Transfers longer than the 4096 bytes a controller takes at once go
+    out and come in as several.
+  - **Trouble.** A stalled endpoint is cleared. More than 20
+    failures among 30 received transfers make the receiving pause. A
+    transmit that takes five seconds is stopped and its queue dropped. An
+    interface that does not come up is opened again every second.
+  - **ethtool.** Link settings, pause frames, Wake-on-LAN (magic packet,
+    link change), the EEPROM (read and write, magic `0xdeadbeef`) and,
+    where phylink runs the PHY, Linux's seven self-tests.
+  - **Differences from Linux.** `ax88172_link_reset` clears the
+    full-duplex bit at half duplex, where Linux sets every other bit.
+    The AX88178's jumbo frames are measured with all 16 bits of the
+    length field. The AX88172A gets a random address when its own is
+    invalid, and the HG20F9 stops its PHY on close, like the others. Every
+    chip is opened anew on resume. A frame sent without a link is
+    dropped. The hub does not suspend the port of a bound adapter.
+  - Tests (`drivers/usb/asix`) run it against an adapter in software;
+    QEMU emulates none.
 - `Xhci::reset_endpoint(slot, generation, dci)` recovers a halted endpoint
   (DCI 1 and bulk DCIs; interrupt/isochronous are refused). Under the slot's
   configuration claim it quarantines the endpoint's retained TD (the EP0
@@ -1660,7 +1697,8 @@ also consult upstream Linux GPL sources.
   xHCI's supervisor pumps it with `pump_all`, that of an EHCI, OHCI or UHCI
   with `pump_legacy` (a halted endpoint is cleared and armed again). DWC2 has no
   enumeration yet, so nothing binds there. The bound device is offered to
-  hid-generic (`HidDevice::bind`) for its evdev nodes.
+  the input drivers (`HidDevice::bind`) for its evdev nodes:
+  `narf_input_driver::playstation` for Sony's controllers, else hid-generic.
   - Before anything is sent, `narf_hid::quirks::ignored` says whether the
     device is for HID drivers at all; `quirks::lookup` gives its flags, and
     `narf_hid::fixup` corrects its descriptor. A boot keyboard or mouse is
@@ -1673,15 +1711,19 @@ also consult upstream Linux GPL sources.
   - `parse_interface` reads the HID class descriptor and the interrupt
     endpoints.
   - Binding: SET_IDLE(0), GET_DESCRIPTOR(REPORT), configure the
-    endpoints, arm interrupt IN for `hid_find_max_report` bytes (at
-    least the max packet). It then registers a `hid_device` with
-    usbhid's identity: name manufacturer + product or `HID vvvv:pppp`,
-    phys `usb-<pci slot>-<devpath>/input<n>`, uniq the serial, version
-    bcdHID, the country code, and `sysfs_parent` the interface's path.
+    endpoints, register the `hid_device`, bind its input driver once the
+    pump can find the device, arm interrupt IN for `hid_find_max_report`
+    bytes (at least the max packet). The device has usbhid's identity:
+    name manufacturer + product or `HID vvvv:pppp`, phys
+    `usb-<pci slot>-<devpath>/input<n>`, uniq the serial, version bcdHID,
+    the country code, and `sysfs_parent` the interface's path.
   - `UsbHidTransport` is `usbhid_output_report` (interrupt OUT, a
     leading 0 ID not sent but counted) and `usbhid_raw_request`
     (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted). Its
     `request_output` puts that 0 in front of a report without an ID.
+    Interrupt-OUT reports go one at a time: the endpoint has one buffer.
+    One that takes longer than 5 s is taken back on EHCI, OHCI and UHCI; on
+    xHCI the next one waits until it is over. Unbinding ends the wait.
   - A boot keyboard whose report descriptor cannot be used is switched to
     the boot protocol and has that protocol's report descriptor.
   - Raw-bound devices stay out of idle suspend.

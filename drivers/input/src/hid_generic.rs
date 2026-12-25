@@ -17,7 +17,7 @@
 //! `drivers/hid/hid-core.c` (`hid_report_raw_event`, `hid_input_field`).
 //! Touch screens, touch pads and pens are decoded by the code I2C-HID uses
 //! ([`crate::i2c_hid_touch`]). What a single maker's devices do differently is
-//! in `special`.
+//! in `special`. Sony's controllers go to [`crate::playstation`].
 //!
 //! LINUX-GAPs:
 //! - no force feedback through the PID page;
@@ -862,7 +862,12 @@ impl Drop for HidGeneric {
 }
 
 /// `hid_generic_probe` and `hidinput_connect`.
-fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
+pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
+    // `hid_generic_match`: not a device that has a driver of its own, even
+    // if that one then does not take it.
+    if crate::playstation::handles(hid.info()) {
+        return crate::playstation::probe(hid);
+    }
     let info = hid.info();
     let parsed = narf_hid::parse(&info.report_descriptor).ok()?;
     let special = special::of(info);

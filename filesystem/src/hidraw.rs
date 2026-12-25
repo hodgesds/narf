@@ -853,13 +853,13 @@ pub fn node_of(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
     node.exist().then_some(node)
 }
 
-/// The directory of `hid` in sysfs (`&hdev->dev.kobj`), while it is there.
+/// `&hid->dev.kobj`: where `hid` is in sysfs, once it is there.
 pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<Arc<Kobject>> {
     PUBLISHED
         .lock()
         .iter()
-        .find(|p| Arc::ptr_eq(&p.hid, hid))
-        .map(|p| p.kobj.clone())
+        .find(|entry| Arc::ptr_eq(&entry.hid, hid))
+        .map(|entry| entry.kobj.clone())
 }
 
 // ── sysfs + uevents ────────────────────────────────────────────────────
