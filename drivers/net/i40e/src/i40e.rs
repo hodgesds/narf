@@ -2739,6 +2739,9 @@ impl narf_net::iface::DeviceControl for I40eMtuControl {
         });
         Ok(())
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
     }

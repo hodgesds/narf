@@ -151,6 +151,12 @@ pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configures_under_rtnl(&self) -> bool {
         false
     }
+    /// `IFF_UNICAST_FLT`: [`Self::configure`] lets the unicast addresses of
+    /// [`DeviceConfig::addresses`] through too. A device that cannot is asked to
+    /// be promiscuous while it has any (`__dev_set_rx_mode`'s `uc_promisc`).
+    fn unicast_filter(&self) -> bool {
+        false
+    }
     /// The address the device has after a successful [`Self::configure`]:
     /// the requested one, except where `ndo_set_mac_address` reports success
     /// and leaves `dev_addr` alone (`bond_set_mac_address` with
@@ -4740,7 +4746,8 @@ fn configure(
         c.ops.configure(&DeviceConfig {
             mac: proposed.mac,
             mtu: proposed.mtu,
-            promiscuous: proposed.promiscuity != 0,
+            promiscuous: proposed.promiscuity != 0
+                || (!c.ops.unicast_filter() && proposed.hw_addrs.iter().any(|a| a.unicast)),
             all_multicast: proposed.allmulti != 0,
             addresses: proposed.hw_addrs.clone(),
         })?;
@@ -5693,13 +5700,15 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
 
 // ── Per-device rx_handler ───────────────────────────────────────
 
-/// Linux `rx_handler_result_t` as a handler returns it. `Another` is the
-/// handler re-delivering the frame on its own device (it calls
-/// [`on_rx_frame_from`] with that device) and then answering `Consumed`.
+/// Linux `rx_handler_result_t` as a handler returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxHandlerResult {
     /// `RX_HANDLER_CONSUMED`: the frame stops here.
     Consumed,
+    /// `RX_HANDLER_ANOTHER`: the frame, with its tag and metadata, is now one
+    /// of this device and goes round again, with this packet type if the
+    /// handler changed it (`skb->pkt_type`).
+    Another(DevUid, Option<u8>),
     /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
     /// or with the `start..end` window of it the handler left there.
     Pass(Option<(usize, usize)>),
@@ -5720,8 +5729,13 @@ static ANY_RX_HANDLER: AtomicBool = AtomicBool::new(false);
 
 /// Linux `netdev_rx_handler_register(dev, handler, data)`: -EBUSY when
 /// the device already has another handler; registering the same handler
-/// again is a no-op (the caller keeps its own per-device data).
+/// again is a no-op (the caller keeps its own per-device data). An ipvlan device
+/// can have none (-EINVAL).
 pub fn netdev_rx_handler_register(name: &str, handler: NetdevRxHandler) -> Result<(), i32> {
+    // `IFF_NO_RX_HANDLER`.
+    if crate::ipvlan::is_ipvlan(name) {
+        return Err(22);
+    }
     let mut handlers = RX_HANDLERS.lock();
     if let Some((_, h)) = handlers.iter().find(|(n, _)| n == name) {
         return if *h as usize == handler as usize {
@@ -6595,6 +6609,70 @@ mod device_control_tests {
     fn send(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
         Ok(())
     }
+
+    /// A driver that notes whether it was asked to be promiscuous.
+    #[derive(Debug)]
+    struct FilterModel {
+        unicast_filter: bool,
+        promiscuous: AtomicBool,
+    }
+    impl DeviceControl for FilterModel {
+        fn configure(&self, config: &DeviceConfig) -> Result<(), i32> {
+            self.promiscuous
+                .store(config.promiscuous, Ordering::Release);
+            Ok(())
+        }
+        fn unicast_filter(&self) -> bool {
+            self.unicast_filter
+        }
+    }
+
+    /// `__dev_set_rx_mode`: a device without `IFF_UNICAST_FLT` is promiscuous
+    /// while it has another unicast address, one with it is not, and a
+    /// multicast address changes nothing.
+    fn smoke_iface_unicast_addresses_without_a_filter_are_promiscuous() -> TestResult {
+        let other = [2, 0, 0, 0, 0, 9];
+        let group = [0x33, 0x33, 0, 0, 0, 9];
+        for unicast_filter in [false, true] {
+            let name = register("ctl-flt%d", [2, 0, 0, 0, 0, 8], send);
+            let model = Arc::new(FilterModel {
+                unicast_filter,
+                promiscuous: AtomicBool::new(false),
+            });
+            let index = lookup(&name).map_or(0, |dev| dev.ifindex);
+            let promiscuous = || model.promiscuous.load(Ordering::Acquire);
+            let run = (|| -> Result<(), &'static str> {
+                if !set_device_control(&name, model.clone()) {
+                    return Err("no device control");
+                }
+                dev_hw_addr_add(0, index, group, false).map_err(|_| "group")?;
+                if promiscuous() {
+                    return Err("a multicast address made the device promiscuous");
+                }
+                dev_hw_addr_add(0, index, other, true).map_err(|_| "address")?;
+                if promiscuous() == unicast_filter {
+                    return Err("promiscuous mode does not follow the unicast filter");
+                }
+                if dev_promisc_counts(0, index) != Some((0, 0)) {
+                    return Err("the fallback counted as a reference");
+                }
+                dev_hw_addr_del(0, index, other, true).map_err(|_| "address off")?;
+                if promiscuous() {
+                    return Err("the device stayed promiscuous");
+                }
+                Ok(())
+            })();
+            unregister(&name);
+            if let Err(e) = run {
+                return TestResult::Fail(e);
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/iface",
+        smoke_iface_unicast_addresses_without_a_filter_are_promiscuous
+    );
 
     fn smoke_iface_device_control_commit_reject_and_reentrancy() -> TestResult {
         let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);

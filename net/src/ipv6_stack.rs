@@ -2557,6 +2557,28 @@ pub fn rx_frame_csum(
     rx_frame_l2_at_csum(
         net_ns_id,
         iface,
+        None,
+        frame_after_eth,
+        L2Dst::Unknown,
+        narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary,
+    )
+}
+
+/// [`rx_frame_csum`] for a packet that the device `iface` of namespace
+/// `net_ns_id` received for the ipvlan device `l3s`: it passes the netfilter
+/// hooks here and goes on there.
+pub(crate) fn rx_l3s(
+    net_ns_id: u64,
+    iface: &str,
+    l3s: &crate::ipvlan::L3s,
+    frame_after_eth: &[u8],
+    csum_unnecessary: bool,
+) -> bool {
+    rx_frame_l2_at_csum(
+        l3s.0,
+        &l3s.1,
+        Some((net_ns_id, iface)),
         frame_after_eth,
         L2Dst::Unknown,
         narf_scheduler::narf_time::monotonic_ns(),
@@ -2582,12 +2604,23 @@ pub fn rx_frame_l2(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst) -> bool {
 #[doc(hidden)]
 pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns: u64) -> bool {
     let net_ns_id = crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id);
-    rx_frame_l2_at_csum(net_ns_id, iface, frame_after_eth, l2_dst, now_ns, false)
+    rx_frame_l2_at_csum(
+        net_ns_id,
+        iface,
+        None,
+        frame_after_eth,
+        l2_dst,
+        now_ns,
+        false,
+    )
 }
 
+/// `hooks_at` is the device with its namespace where the packet meets the
+/// netfilter hooks, if that is not `iface` ([`rx_l3s`]).
 fn rx_frame_l2_at_csum(
     net_ns_id: u64,
     iface: &str,
+    hooks_at: Option<(u64, &str)>,
     frame_after_eth: &[u8],
     l2_dst: L2Dst,
     now_ns: u64,
@@ -2607,21 +2640,26 @@ fn rx_frame_l2_at_csum(
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
+    let (hooks_ns, hooks_dev) = hooks_at.unwrap_or((net_ns_id, iface));
     let passes_in = |packet: &[u8], csum_unnecessary: bool| {
-        crate::netfilter::ipv6_hooks(
-            net_ns_id,
+        let passed = crate::netfilter::ipv6_hooks(
+            hooks_ns,
             &HOOKS_IN,
-            iface,
+            hooks_dev,
             "",
             packet,
             csum_unnecessary,
             None,
         )
-        .is_some()
+        .is_some();
+        if passed && hooks_at.is_some() {
+            crate::ipvlan::nf_input(iface, packet.len());
+        }
+        passed
     };
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
-    let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(net_ns_id);
+    let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(hooks_ns);
     if !defrag
         && !passes_in(
             &frame_after_eth[..IPV6_HDR_LEN + payload.len()],

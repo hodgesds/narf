@@ -5499,6 +5499,7 @@ impl FileOps for SocketFile {
                     const IFF_BROADCAST: i16 = 0x2;
                     const IFF_LOOPBACK: i16 = 0x8;
                     const IFF_RUNNING: i16 = 0x40;
+                    const IFF_NOARP: i16 = 0x80;
                     const IFF_PROMISC: i16 = 0x100;
                     const IFF_ALLMULTI: i16 = 0x200;
                     const IFF_MULTICAST: i16 = 0x1000;
@@ -5518,6 +5519,9 @@ impl FileOps for SocketFile {
                     }
                     if iface.allmulti {
                         flags |= IFF_ALLMULTI;
+                    }
+                    if narf_net::ipvlan::is_noarp(&iface.name) {
+                        flags |= IFF_NOARP;
                     }
                     // IFF_MASTER and IFF_SLAVE.
                     flags |= narf_net::bonding::dev_flags(&name, iface.uid) as i16;

@@ -2166,6 +2166,7 @@ fn packet_rcv_fanout(
             skb.frame,
             skb.net_off,
             skb.protocol,
+            crate::ip_fragment::DefragUser::AfPacket,
         ) {
             crate::ip_fragment::CheckDefrag::Pass => skb,
             crate::ip_fragment::CheckDefrag::Stolen => return,

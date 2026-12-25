@@ -24,15 +24,16 @@ impl<T: Transport> Control<T> {
 }
 impl<T: Transport> iface::DeviceControl for Control<T> {
     fn configure(&self, c: &iface::DeviceConfig) -> Result<(), i32> {
-        if c.addresses.len() > 4096 {
-            return Err(-22);
-        }
-        let mut b = vec![0; 16 + c.addresses.len() * 8];
+        // Longer lists do not go through the transport: every group then, and the
+        // stack asks for promiscuous mode if a unicast address is among them.
+        let whole = c.addresses.len() <= 4096;
+        let addresses: &[iface::HwAddr] = if whole { &c.addresses } else { &[] };
+        let mut b = vec![0; 16 + addresses.len() * 8];
         p::put(&mut b, 0, c.mtu);
         b[4..10].copy_from_slice(&c.mac);
         b[10] = u8::from(c.promiscuous);
-        b[11] = u8::from(c.all_multicast);
-        for (slot, addr) in b[16..].chunks_exact_mut(8).zip(&c.addresses) {
+        b[11] = u8::from(c.all_multicast || !whole);
+        for (slot, addr) in b[16..].chunks_exact_mut(8).zip(addresses) {
             slot[..6].copy_from_slice(&addr.addr);
             slot[6] = u8::from(addr.unicast);
         }
