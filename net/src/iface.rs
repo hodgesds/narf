@@ -1034,6 +1034,16 @@ fn reserve_device_name(pattern: &str, mac: Option<[u8; 6]>) -> &'static str {
     alloc::boxed::Box::leak(name.into_boxed_str())
 }
 
+/// Give back a name of [`reserve_name`] / [`reserve_ethernet_name`] whose
+/// device never registered (its probe failed): the number is free again. A
+/// name that is registered, not reserved, or kept for user space ([`keep_name`])
+/// is left alone.
+pub fn release_reserved_name(name: &str) {
+    RESERVED
+        .lock()
+        .retain(|held| held.name != name || held.requested);
+}
+
 /// Interfaces retired by [`retire_for_rebind`]: their exact names stay
 /// reserved and their entries (ifindex, userspace configuration, counters)
 /// are restored when the same name registers again.
@@ -1630,8 +1640,16 @@ fn register_inner(
             return Err((name, EBUSY));
         }
     }
-    // Registering a reserved name consumes the reservation.
-    RESERVED.lock().retain(|held| held.name != name);
+    // Registering a reserved name consumes the reservation. The number in one
+    // that a driver reserved was chosen here, as `dev_alloc_name` in Linux
+    // (NET_NAME_ENUM).
+    {
+        let mut reserved = RESERVED.lock();
+        enumerated_name |= reserved
+            .iter()
+            .any(|held| held.name == name && !held.requested);
+        reserved.retain(|held| held.name != name);
+    }
     let retired_control = typed
         .iter_mut()
         .find(|entry| entry.name == name && entry.control_namespace.is_some())

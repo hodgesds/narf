@@ -1377,6 +1377,29 @@ pub trait UserIo {
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
 }
 
+/// Copies the part of a message that begins at an offset, for
+/// [`MessageOps::write_message`].
+pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
+
+/// `read(2)` and `write(2)` of a device that passes whole messages, one in each
+/// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
+/// fills no buffer for a message longer than the next one.
+pub trait MessageOps {
+    /// Give the next message of at most `max` bytes, the length of the caller's
+    /// buffer, to `copy`, which puts it there, and return its length.
+    /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError>;
+
+    /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
+    /// part of it that begins at its first argument. A device looks at the front
+    /// before it finds room for the rest.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
+}
+
 /// Fault-contained userspace access for device ioctls, including nested
 /// pointers. Implemented by the syscall boundary; devices never dereference
 /// process addresses. The context is valid only during the calling syscall.
@@ -2483,6 +2506,13 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// The `FALLOC_FL_*` flags that [`Self::fallocate`] knows. A mode with any
+    /// other is `EOPNOTSUPP` before the file is touched, its privileges
+    /// included. A mode of these alone may still be refused.
+    fn fallocate_modes(&self) -> u32 {
+        0
+    }
+
     fn fallocate<'a>(&'a self, _mode: u32, _offset: u64, _len: u64) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -3373,6 +3403,12 @@ pub trait FileOps: Send + Sync {
     /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
     /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
     fn user_io(&self) -> Option<&dyn UserIo> {
+        None
+    }
+
+    /// Every read and write of this file is one whole message
+    /// ([`MessageOps`]).
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
         None
     }
 

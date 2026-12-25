@@ -731,7 +731,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 return;
             }
         }
-        // "Make sure we don't allow writing to an append-only file.."
+        // "Make sure we don't allow writing to an append-only file..", now or
+        // after an mprotect(2).
         if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
             && access_mode != crate::fd::O_RDONLY
             && ops.inode_flags() & narf_filesystem::FS_APPEND_FL != 0

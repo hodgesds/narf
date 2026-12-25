@@ -1998,6 +1998,16 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             .store(false, core::sync::atomic::Ordering::Release);
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        // KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE, and COLLAPSE_RANGE | INSERT_RANGE:
+        // `ext4_fallocate` does not shift ciphertext.
+        if self.is_encrypted() {
+            0x13
+        } else {
+            0x3b
+        }
+    }
+
     /// `ext4_fallocate`. The VFS checks (`vfs_fallocate`: argument ranges,
     /// mode combinations, fd mode, file type, immutable/append-only) are the
     /// syscall layer's; what reaches here is a valid request.

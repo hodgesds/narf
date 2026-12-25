@@ -218,6 +218,15 @@ is the one user. LINUX-GAP: through `writev(2)` and the other write calls it is
 is not checked, and a `writev(2)` or `readv(2)` of several segments is one
 event, not one for each.
 
+`FileOps::message_ops()` is `Some` for a device whose every read and write is
+one whole message (`/dev/fuse`). `MessageOps::read_message(max, copy)` gives the
+next one of at most `max` bytes to `copy`, which puts it into the caller's
+buffer. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
+has `fetch` copy the parts it wants. All read and write calls use them in place
+of `read` and `write`, also for a length of 0, and leave the position alone. A
+blocking read waits for a message in each of them; LINUX-GAP: in `io_submit(2)`
+it is `EAGAIN`.
+
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
 `narf_time::phc::ClockHandle` (the registry state `clock_adjtime` needs:
@@ -3906,7 +3915,16 @@ mis-throttling a live task. The per-CPU ratelimit state (`current` and
 `FuseConnection` implements the Linux FUSE 7.36 message transport used
 by `/dev/fuse` and `virtiofs`. Each open of `/dev/fuse` owns one
 connection; reads return exactly one complete request and writes match
-replies by the non-zero `unique` identifier.
+replies by the non-zero `unique` identifier. Both are `MessageOps` of the
+device, so every read and write call passes a message whole. As in
+`fuse_dev_do_read`, a buffer below `FUSE_MIN_READ_BUFFER` (8192 bytes) or without room for a write of `max_write` bytes is `EINVAL`. A
+request that is still longer than the buffer ends with `EIO`, or with `E2BIG`
+for `SETXATTR`, and the read takes the next one; one that cannot be copied into
+the buffer ends with `EIO`. One read takes at most 4096 queued forgets. As in
+`fuse_dev_do_write` the header of an answer decides before the rest is copied:
+`ENOENT` if no such request waits, and, by the `out_args` of the request, `EINVAL`
+for an answer of the wrong length and `EIO` to the caller. LINUX-GAP: `splice(2)`
+from `/dev/fuse` is `EINVAL`, and `splice(2)` into it does not keep a long answer in one piece.
 
 `FUSE_DEV_IOC_CLONE` replaces a fresh `/dev/fuse` endpoint with another
 daemon endpoint on the source fd's connection. Cloned endpoints share
@@ -4056,7 +4074,9 @@ SETLK, and SETLKW with the daemon file handle; local filesystems retain
 the kernel advisory-lock table fallback.
 
 `FileOps::fallocate`, `seek`, and `copy_file_range_to` expose native
-range operations. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
+range operations. `FileOps::fallocate_modes` names the `FALLOC_FL_*` flags that
+`fallocate` knows: the syscall layer answers any other with `EOPNOTSUPP` before
+it changes anything of the file. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
 SEEK_HOLE), and COPY_FILE_RANGE when both files share one connection;
 the syscall layer retains truncate/zero, generic seek, and buffered-copy
 fallbacks for filesystems that return `Unsupported`.
@@ -4234,6 +4254,10 @@ cache the daemon's `revents`. `FUSE_NOTIFY_POLL` invalidates that
 registration so the next readiness query re-polls the daemon. Poll
 requests never leave ordinary reply slots behind.
 
+`FUSE_INIT` is queued before mount(2) returns (`FuseFs::send_init`, Linux
+`fuse_send_init`), so it is the first request the daemon reads, and its header
+names no caller; a task on any CPU waits for the answer
+(`FuseFs::process_init_reply`).
 `FUSE_INIT` uses the Linux 7.45 64-byte extended request/reply layout. The
 client advertises only implemented protocol features, accepts compatible
 short legacy replies by zero-extending them, intersects daemon flags with

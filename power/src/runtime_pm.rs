@@ -152,7 +152,9 @@ impl RpmEnv for SchedulerEnv {
         narf_time::monotonic_ns()
     }
     fn queue_work(&self, dev: Arc<RuntimePmDevice>) {
-        narf_scheduler::spawn(async move { dev.run_work().await });
+        // On its own stack: the callbacks run firmware methods (`_PS0`, `_ON`)
+        // that sleep, and wait for another task's.
+        narf_scheduler::spawn_stackful(async move { dev.run_work().await });
     }
     fn arm_timer(&self, dev: Arc<RuntimePmDevice>, expires_ns: u64) {
         narf_scheduler::spawn(async move {

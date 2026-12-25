@@ -4703,12 +4703,11 @@ pub(crate) fn rx_task_specs(
 
 fn spawn_pumps(device: Arc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // NAPI polls on the CPU the vector is delivered to (the interrupt
-    // core placed it); a vector the core does not place, or none
-    // (polled), keeps the boot CPU.
+    // core placed it); without one (polled) on a CPU of its own.
     let cpu = device
         .irq_vector
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |c| c as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |c| c as u32);
     let (spec, deferral) = rx_task_specs(cpu);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();

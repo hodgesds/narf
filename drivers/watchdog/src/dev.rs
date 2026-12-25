@@ -31,6 +31,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::{Priority, SchedClass, TaskSpec};
 
 use crate::class::{WatchdogDevice, WatchdogInfo};
 
@@ -555,7 +556,8 @@ async fn keep_until_opened(n: Arc<Node>) {
                 return;
             }
             n.dev.pet();
-            u64::from(s.timeout) * 500
+            // Never without a sleep: this is a SCHED_FIFO task.
+            u64::from(s.timeout).max(1) * 500
         };
         narf_time::sleep_until(narf_time::Deadline::after_ms(ms)).await;
     }
@@ -609,7 +611,16 @@ pub(crate) fn register(dev: Arc<dyn WatchdogDevice>) {
     if s.running {
         // Give it the timeout the keepalives are paced by.
         let _ = n.arm(&s);
-        narf_scheduler::spawn(keep_until_opened(n));
+        // `watchdogd`: any CPU, SCHED_FIFO (`sched_set_fifo`, priority 50), so
+        // that neither other work nor one stuck CPU lets the timer run out.
+        narf_scheduler::spawn_with_spec(
+            keep_until_opened(n),
+            TaskSpec {
+                class: SchedClass::Realtime,
+                priority: Priority(-50),
+                ..TaskSpec::kernel_any()
+            },
+        );
     }
 }
 

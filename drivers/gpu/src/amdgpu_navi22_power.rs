@@ -24,7 +24,7 @@ use crate::amdgpu_smu_navi22 as smu;
 use crate::amdgpu_smu_navi22_telemetry::{Limits, Metrics, Sensor, Value, CRIT_HYST_MILLI};
 use alloc::{format, string::String, vec::Vec};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 /// What sensor reads are answered from besides the hardware, for hwmon and
 /// diagnostics.
@@ -204,6 +204,20 @@ pub(crate) fn power_cap_request(limits: Option<Limits>, bytes: &[u8]) -> Result<
     }
     Ok(watts)
 }
+/// Accepted `power1_cap` writes, applied one at a time in acceptance order.
+static CAP_WRITES: crate::amdgpu_dpm_level::ControlQueue<u32> =
+    crate::amdgpu_dpm_level::ControlQueue::new();
+static CAP_CONTROL: Mutex<()> = Mutex::new(());
+
+async fn apply_power_cap(watts: u32) {
+    if let Err(e) = crate::amdgpu_navi22_platform::set_power_cap(watts).await {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: navi22 power1_cap {watts} W refused: {e:?}"
+        );
+    }
+}
 fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     if name != "power1_cap" {
         return Err(FsError::OperationNotPermitted);
@@ -212,15 +226,10 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     // sysfs stores run in a syscall; the SMU exchange needs the async
     // platform owner, so apply on the executor. `power1_cap` reads PMFW
     // on every read, so the new limit is visible without recording it.
-    narf_scheduler::spawn(async move {
-        if let Err(e) = crate::amdgpu_navi22_platform::set_power_cap(watts).await {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi22 power1_cap {watts} W refused: {e:?}"
-            );
-        }
-    });
+    // Queued: the last of two writes wins, as with Linux's
+    // `adev->pm.mutex`, whichever CPU runs which task.
+    CAP_WRITES.push(watts);
+    narf_scheduler::spawn(CAP_WRITES.run_next(&CAP_CONTROL, apply_power_cap));
     Ok(())
 }
 
