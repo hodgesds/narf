@@ -13638,7 +13638,7 @@ recovers the GPU.
 
 `amdgpu_vcn_navi22_cs::{media_ring, ring_id, completed, rings, register,
 unregister, forget_owner, submit, dec_ib_messages, check_dec_msg,
-parse_jpeg_ib, Sessions}` carry the CS side: `AMDGPU_HW_IP_VCN_DEC/ENC/JPEG`
+parse_jpeg_ib, check_jpeg_ib, Sessions}` carry the CS side: `AMDGPU_HW_IP_VCN_DEC/ENC/JPEG`
 ring 0 of instance 0 map to ticket ring ids 4/5/7 (`FIRST_ID + index`);
 jobs with a user fence are refused (`no_user_fence`); decode IBs (at most
 `DEC_IB_MAX_DWORDS`) are scanned for messages as
@@ -13650,8 +13650,11 @@ sessions follow `amdgpu_uvd_cs_msg`'s handle rules per client (create: free
 handle or EINVAL/ENOSPC, `MAX_SESSIONS` 40; decode/destroy: own handle or
 EINVAL/ENOENT), all or nothing per job and rolled back when the job never
 reaches the ring, and forgotten when the client's `VmState` drops; JPEG IBs
-pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy; encode IBs are not
-parsed.
+pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy and, stricter than Linux,
+name none but the decoder's registers (`check_jpeg_ib` refuses GPCOM, the
+address configuration, the encoder, JRBC ring and IB, VMIDs, LMI addresses,
+interrupt and clock control). They are read when the job is put on the ring,
+so a refusal is the job's EINVAL, not the ioctl's; encode IBs are not parsed.
 
 ### Navi 22 client submission and render ABI
 
