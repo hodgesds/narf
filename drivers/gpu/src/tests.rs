@@ -14875,8 +14875,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
                 return Some("dependency on another ring's ticket");
             }
         }
-        // A user fence: a one-page buffer gets the job's handle once a
-        // fence read retires the job, never stepping back to an older one.
+        // A user fence: the job holds the one-page buffer until it retires.
+        // The ring writes the value; this engine has none.
         let mut page = [0u8; 32];
         page[0..8].copy_from_slice(&GPU_PAGE_SIZE.to_le_bytes());
         page[16..24].copy_from_slice(&(u::AMDGPU_GEM_DOMAIN_GTT as u64).to_le_bytes());
@@ -14888,8 +14888,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         .ok()?;
         let fence_bo = u32::from_le_bytes(page[0..4].try_into().unwrap());
         let object = gem.object(fence_bo)?;
-        // RADV also maps its fence BO in the client's GPUVM. Retirement
-        // must still publish the ioctl ticket through the GEM object.
+        // RADV also maps its fence BO in the client's GPUVM.
         let mut fence_map = m;
         fence_map[0..4].copy_from_slice(&fence_bo.to_le_bytes());
         fence_map[12..16].copy_from_slice(
@@ -14917,14 +14916,22 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         }
         let a = u64::from_le_bytes(first.req[0..8].try_into().unwrap());
         let b = u64::from_le_bytes(second.req[0..8].try_into().unwrap());
-        if object.load_u64(16) != Some(0) {
-            return Some("user fence written before the job retired");
-        }
+        let holds = crate::amdgpu_cs::deferred(card);
+        crate::amdgpu_cs::retire(card, &|t| t < b);
+        let one = crate::amdgpu_cs::deferred(card);
         crate::amdgpu_cs::retire(card, &|t| t <= b);
-        if object.load_u64(16) != Some(b) || b != a + 1 {
-            return Some("user fence after both jobs retired");
+        if b != a + 1 || one >= holds || crate::amdgpu_cs::deferred(card) >= one {
+            return Some("each job holds its fence buffer until it retires");
         }
-        for (bo, offset) in [(fence_bo, 4089), (handle, 0), (fence_bo + 99, 0)] {
+        if object.load_u64(16) != Some(0) {
+            return Some("a user fence that no ring wrote");
+        }
+        for (bo, offset) in [
+            (fence_bo, 4089),
+            (fence_bo, 4),
+            (handle, 0),
+            (fence_bo + 99, 0),
+        ] {
             let mut c = cs_with(&[(u::AMDGPU_CHUNK_ID_FENCE, alloc::vec![bo, offset])]);
             if run(cs_cmd, &mut c.req) != Err(FsError::InvalidData) {
                 return Some("bad user fence");

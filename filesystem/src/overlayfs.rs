@@ -950,6 +950,9 @@ pub struct OverlayFs {
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
     pinned: Vec<Arc<dyn FsInstance>>,
+    /// The superblocks that the layers are on (`clone_private_mount`): an
+    /// unmount of one goes ahead, and the overlay has it until its own.
+    layer_mounts: IrqSafeSpinLock<Vec<Arc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -997,6 +1000,7 @@ impl OverlayFs {
             mount,
             root_upper,
             pinned: Vec::new(),
+            layer_mounts: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
@@ -1053,9 +1057,20 @@ impl OverlayFs {
         self.pinned.push(instance);
         self
     }
+
+    /// Keep the superblocks of the layers active for as long as this overlay.
+    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+        self.layer_mounts = IrqSafeSpinLock::new(layers);
+        self
+    }
 }
 
 impl FsInstance for OverlayFs {
+    /// `ovl_put_super` -> `ovl_free_fs`.
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        core::mem::take(&mut *self.layer_mounts.lock())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(OverlayDir {
             upper: Arc::clone(&self.root_upper),
@@ -2404,6 +2419,18 @@ impl DirOps for OverlayDir {
         }
     }
 
+    // `ovl_update_time`: of the upper directory. A lower one stays as it is.
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        let upper = self.upper_dir();
+        upper.is_some_and(|dir| dir.dir_atime_needs_update(relatime))
+    }
+
+    fn update_dir_atime(&self) {
+        if let Some(upper) = self.upper_dir() {
+            upper.update_dir_atime();
+        }
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.top_dir()
             .map_or_else(InodeAttrs::default, |dir| shown_attrs(dir.inode_attrs()))
@@ -3118,7 +3145,6 @@ impl OverlayFile {
     /// `owners`, which are the lower one's as they were checked.
     async fn fill(&self, upper: &dyn FileOps, owners: (u32, u32)) -> Result<(), FsError> {
         let stat = self.lower.stat();
-        // Reading the data may move atime.
         let times = file_times(self.lower.as_ref());
         if stat.mode.file_type == FileType::File {
             Self::copy_regular_data(self.lower.as_ref(), upper, stat.size).await?;
@@ -3235,6 +3261,18 @@ impl FileOps for OverlayFile {
         match &self.metacopy {
             Some(upper) => upper.inode_key(),
             None => self.key,
+        }
+    }
+
+    // `ovl_file_accessed`: of the upper file. A lower one stays as it is.
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        let upper = self.metacopy.clone().or_else(|| self.copied_up());
+        upper.is_some_and(|file| file.atime_needs_update(relatime))
+    }
+
+    fn update_atime(&self) {
+        if let Some(upper) = self.metacopy.clone().or_else(|| self.copied_up()) {
+            upper.update_atime();
         }
     }
 

@@ -46,8 +46,11 @@ impl CapType for ProbeHandlerInstall {
     const KIND: CapKind = CapKind::Probe;
 }
 
+/// The first probe ID. Those below, which fit the 16 bits that a Linux trace
+/// record has for them, are the ids of `narf_lib::tracepoint`'s events.
+const FIRST_PROBE_ID: u32 = 0x1_0000;
 /// Monotonic source of probe IDs. `0` is reserved as "unassigned".
-static NEXT_PROBE_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_PROBE_ID: AtomicU32 = AtomicU32::new(FIRST_PROBE_ID);
 static PROBE_OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Copy, Clone, Debug)]

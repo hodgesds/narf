@@ -136,12 +136,6 @@ pub enum SmtSharePolicy {
 /// one whose whole ancestor chain sits at the default, carries this.
 pub const CGROUP_CPU_WEIGHT_DEFAULT: u32 = 100;
 
-/// How many ancestor `cpu.max` quota groups one task can be throttled by at
-/// once. Linux throttles at every level of the hierarchy; NARF keeps the
-/// four most restrictive ratios when a chain is deeper than this (the
-/// filesystem side selects them), which bounds the per-slot state.
-pub const CGROUP_CPU_MAX_QUOTAS: usize = 4;
-
 /// Effective cgroup-v2 `cpu` configuration for one task, resolved by the
 /// cgroupfs `cpu` controller from the task's whole ancestor chain and
 /// carried on the slot SEPARATELY from `Priority`/nice and from the RT
@@ -157,10 +151,11 @@ pub const CGROUP_CPU_MAX_QUOTAS: usize = 4;
 /// - `idle`: `cpu.idle` on any ancestor. Fair-class tasks in an idle
 ///   cgroup are picked only after non-idle fair peers (Linux idle
 ///   scheduling class semantics for the group).
-/// - `quotas`: scheduler quota-group ids (one per ancestor `cpu.max`),
-///   0 = none. The groups themselves (quota/period/burst and the shared
-///   window accounting) live in `scheduler::cgroup`; every member task
-///   charges the same group, so the cap is per-cgroup, not per-thread.
+/// - `quota`: the scheduler quota group of the nearest level, from the task's
+///   own cgroup up, that has a `cpu.max`; 0 = none. The groups themselves
+///   (quota/period/burst, the shared pool, and the next group above) live in
+///   `scheduler::cgroup`; every member task takes its time from the same
+///   groups, so each cap is per-cgroup, not per-thread.
 /// - `key` / `tid_key`: the membership keys this config was resolved
 ///   for — outer pid, plus the Linux tid when the task is a non-leader
 ///   thread (a threaded-cgroup config keyed by `tid_key` wins over the
@@ -171,7 +166,7 @@ pub const CGROUP_CPU_MAX_QUOTAS: usize = 4;
 pub struct CgroupCpuConfig {
     pub weight: u32,
     pub idle: bool,
-    pub quotas: [u64; CGROUP_CPU_MAX_QUOTAS],
+    pub quota: u64,
     pub key: u64,
     pub tid_key: u64,
 }
@@ -181,7 +176,7 @@ impl Default for CgroupCpuConfig {
         Self {
             weight: CGROUP_CPU_WEIGHT_DEFAULT,
             idle: false,
-            quotas: [0; CGROUP_CPU_MAX_QUOTAS],
+            quota: 0,
             key: 0,
             tid_key: 0,
         }
@@ -193,7 +188,7 @@ impl CgroupCpuConfig {
     pub const DEFAULT: Self = Self {
         weight: CGROUP_CPU_WEIGHT_DEFAULT,
         idle: false,
-        quotas: [0; CGROUP_CPU_MAX_QUOTAS],
+        quota: 0,
         key: 0,
         tid_key: 0,
     };
@@ -202,12 +197,7 @@ impl CgroupCpuConfig {
     /// no quota). `key` is identity, not policy, and is ignored.
     #[inline]
     pub const fn is_default(&self) -> bool {
-        self.weight == CGROUP_CPU_WEIGHT_DEFAULT
-            && !self.idle
-            && self.quotas[0] == 0
-            && self.quotas[1] == 0
-            && self.quotas[2] == 0
-            && self.quotas[3] == 0
+        self.weight == CGROUP_CPU_WEIGHT_DEFAULT && !self.idle && self.quota == 0
     }
 
     /// The cgroup-only component of the vruntime charge for `elapsed`
