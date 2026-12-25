@@ -456,9 +456,9 @@ struct HwTx {
 /// The `xfrm_offload` of a packet for the SA bound as `xso`.
 fn tx_offload(xso: &DevOffload, esp: Option<&HwEsp>) -> XfrmTxOffload {
     XfrmTxOffload {
-        // A bound device's ifindex is never 0; `MAX` would name no device
-        // (the packet is then encrypted in software or dropped).
-        ifindex: NonZeroU32::new(xso.ifindex).unwrap_or(NonZeroU32::MAX),
+        // A bound device is never 0; `MAX` would name none (the packet is then
+        // encrypted in software or dropped).
+        dev: NonZeroU32::new(xso.dev.raw()).unwrap_or(NonZeroU32::MAX),
         handle: xso.handle,
         esp_offset: esp.map_or(0, |e| e.esp_offset as u16),
         proto: esp.map_or(0, |e| e.proto),

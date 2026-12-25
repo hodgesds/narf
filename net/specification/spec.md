@@ -2805,7 +2805,7 @@ encapsulations).
   `state_advance_esn`, `state_update_stats`, `has_policy_ops` /
   `policy_add` / `policy_delete` / `policy_free`) and installs it with
   `set_xfrmdev_ops(name, ops)` before it advertises `NETIF_F_HW_ESP`
-  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(ifindex)`).
+  (`clear_xfrmdev_ops` first deletes what is bound; `xfrmdev_ops(uid)`).
   `XFRMA_OFFLOAD_DEV` (`UserOffload`, `struct xfrm_user_offload`) on
   NEWSA/UPDSA calls `state_add` after Linux's checks and errnos (unknown
   flags, `XFRM_OFFLOAD_INBOUND` against `XFRMA_SA_DIR`, inbound with an
@@ -2826,7 +2826,7 @@ encapsulations).
   without extension headers, the driver's `offload_ok`) hands the driver
   the ESP packet with its payload in the clear, the IV set to the 64-bit
   sequence number and an empty ICV, and `TxMeta::xfrm` (`XfrmTxOffload`,
-  12 bytes: the bound ifindex, the driver's `u32` handle, the ESP offset
+  12 bytes: the bound device's `DevUid::raw`, the driver's `u32` handle, the ESP offset
   from the network header, next header and offload type; `seq(frame)`
   reads `xo->seq` back from the IV). Otherwise the stack encrypts.
   `validate_xmit(dev, frame, xo)` (`validate_xmit_xfrm`) encrypts a
@@ -3610,8 +3610,10 @@ netdevs (`ARPHRD_CAN`, MTU 16 classic / 72 FD, down at registration);
 `IFF_UP`/`IFF_DOWN` reach the driver's `CanDevice::set_up` with the
 configured nominal/data bitrates (`can::set_bitrate`, refused while
 up), and carrier follows administrative state and bus-off
-(`can::report_state`). Received frames enter via `can::deliver_rx`
-and controller error events via `can::deliver_error`. The socket
+(`can::report_state(uid, state)`, which also tells the sockets).
+Received frames enter via `can::deliver_rx(uid, frame)`. The sockets
+are those of the initial network namespace: one bound to a device
+that ends or leaves it gets `ENODEV` and is unbound. The socket
 surface is the whole registered `PF_CAN` family (`can_create`
 errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
 (bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
@@ -3811,9 +3813,9 @@ rec_seq sizes, crypto-info length, crypto API name).
   socket) and installs it with `set_tlsdev_ops(name, ops)`
   (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier
   (`tls_device_init`, at network init) refuses TLS features without ops
-  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
-  (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
-  on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
+  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(uid)` on
+  `NETDEV_DOWN` / `NETDEV_UNREGISTER` (TX to the fallback, RX degraded,
+  driver contexts deleted, ops dropped when the device ends). `TlsDevCtx::new(ns, flow)` is a socket's context;
   `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
   copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
   `EOPNOTSUPP` without the feature bit / ops, not TLS 1.2, or the other

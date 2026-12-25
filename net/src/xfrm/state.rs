@@ -1089,7 +1089,7 @@ impl NetXfrm {
         // device; a software one never takes those.
         let pol_xdo = pol.offload().filter(|o| o.is_packet());
         let offload_ok = |x: &XfrmState| match (&pol_xdo, x.offload()) {
-            (Some(p), Some(o)) => o.is_packet() && o.ifindex == p.ifindex,
+            (Some(p), Some(o)) => o.is_packet() && o.dev == p.dev,
             (Some(_), None) => false,
             (None, o) => !o.is_some_and(|o| o.is_packet()),
         };

@@ -57,6 +57,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::selector::{v4, Flow};
 use super::state::XfrmState;
 use super::uapi::*;
+use crate::iface::DevUid;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 
 /// `IFLA_XFRM_*` (`include/uapi/linux/if_link.h`).
@@ -85,7 +86,9 @@ const EOPNOTSUPP: i32 = 95;
 /// `struct xfrm_if_parms`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct XfrmIfParms {
-    /// `IFLA_XFRM_LINK`: the underlying device's ifindex (0: none).
+    /// `IFLA_XFRM_LINK`: the number of the underlying device in the namespace of
+    /// the SAs (0: none). As in Linux it is the number that was asked for, whatever
+    /// device has it.
     pub link: u32,
     /// `IFLA_XFRM_IF_ID`.
     pub if_id: u32,
@@ -96,8 +99,8 @@ pub struct XfrmIfParms {
 /// `struct xfrm_if`.
 #[derive(Copy, Clone, Debug)]
 struct XfrmIf {
-    /// The device (NARF's ifindexes are unique across namespaces).
-    ifindex: u32,
+    /// The device.
+    uid: DevUid,
     /// The transmit hook's cookie.
     token: u64,
     mac: [u8; 6],
@@ -111,8 +114,8 @@ static DEVS: IrqSafeSpinLock<Vec<XfrmIf>> = IrqSafeSpinLock::new(Vec::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn by_ifindex(ifindex: u32) -> Option<XfrmIf> {
-    DEVS.lock().iter().find(|d| d.ifindex == ifindex).copied()
+fn by_uid(uid: DevUid) -> Option<XfrmIf> {
+    DEVS.lock().iter().find(|d| d.uid == uid).copied()
 }
 
 fn by_token(token: u64) -> Option<XfrmIf> {
@@ -123,7 +126,7 @@ fn by_name(name: &str) -> Option<XfrmIf> {
     if COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    by_ifindex(crate::iface::lookup(name)?.ifindex)
+    by_uid(crate::iface::lookup(name)?.uid)
 }
 
 /// `dev->rtnl_link_ops == &xfrmi_link_ops`.
@@ -237,10 +240,10 @@ fn ensure_notifier() {
 fn xfrmi_netdev_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
     if event == crate::netdev_notifier::NETDEV_UNREGISTER
         && COUNT.load(Ordering::Acquire) != 0
-        && crate::iface::lookup_ifindex(info.dev.ifindex).is_none()
+        && crate::iface::lookup_uid(info.dev.uid).is_none()
     {
         let mut devs = DEVS.lock();
-        if let Some(pos) = devs.iter().position(|d| d.ifindex == info.dev.ifindex) {
+        if let Some(pos) = devs.iter().position(|d| d.uid == info.dev.uid) {
             devs.remove(pos);
             COUNT.store(devs.len(), Ordering::Release);
         }
@@ -260,16 +263,15 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     ensure_notifier();
     // The underlying device's address, else a random one (it never leaves
     // the host: the interface has no link-layer header on Linux).
-    let mac =
-        match crate::iface::lookup_ifindex(p.link).filter(|d| p.link != 0 && d.net_ns_id == net) {
-            Some(d) => d.mac,
-            None => {
-                let mut m = [0u8; 6];
-                crate::ip_output::get_random_bytes(&mut m);
-                m[0] = (m[0] & 0xfe) | 0x02;
-                m
-            }
-        };
+    let mac = match crate::iface::by_index_in(net, p.link) {
+        Some(d) => d.mac,
+        None => {
+            let mut m = [0u8; 6];
+            crate::ip_output::get_random_bytes(&mut m);
+            m[0] = (m[0] & 0xfe) | 0x02;
+            m
+        }
+    };
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let name = crate::iface::try_register_with_context(
         dev_net,
@@ -279,7 +281,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         xfrmi_xmit,
         req.ifindex,
     )?;
-    let Some(ifindex) = crate::iface::lookup_in(dev_net, &name).map(|d| d.ifindex) else {
+    let Some(uid) = crate::iface::uid_of(&name) else {
         crate::iface::unregister(&name);
         return Err(ENOMEM);
     };
@@ -294,7 +296,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         };
         if !clash {
             devs.push(XfrmIf {
-                ifindex,
+                uid,
                 token,
                 mac,
                 net,
@@ -353,14 +355,11 @@ fn xfrmi_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     }
     let mut devs = DEVS.lock();
     if let Some(other) = locate(&devs, me.net, p.if_id) {
-        if other.ifindex != me.ifindex {
+        if other.uid != me.uid {
             return Err(EEXIST);
         }
     }
-    let d = devs
-        .iter_mut()
-        .find(|d| d.ifindex == me.ifindex)
-        .ok_or(ENODEV)?;
+    let d = devs.iter_mut().find(|d| d.uid == me.uid).ok_or(ENODEV)?;
     if d.p.link != p.link {
         return Err(EINVAL);
     }
@@ -412,7 +411,7 @@ pub fn netns_exit(net_ns_id: u64) {
     }
     let devs: Vec<XfrmIf> = DEVS.lock().clone();
     for d in devs {
-        let Some(dev) = crate::iface::lookup_ifindex(d.ifindex) else {
+        let Some(dev) = crate::iface::lookup_uid(d.uid) else {
             continue;
         };
         if d.net == net_ns_id || dev.net_ns_id == net_ns_id {
@@ -458,7 +457,7 @@ pub(crate) fn rcv_lookup(net: u64, sa_if_id: u32) -> Option<RxDev> {
         (named, md)
     };
     let up = |d: &XfrmIf| {
-        crate::iface::lookup_ifindex(d.ifindex)
+        crate::iface::lookup_uid(d.uid)
             .filter(|s| s.link_up)
             .map(|s| (*d, s))
     };
@@ -493,7 +492,7 @@ pub(crate) fn rx_dropped(d: &RxDev) {
 /// check when `iface` is an xfrm interface that is up.
 pub(crate) fn decode_session(iface: &str, sa_if_id: u32) -> Option<u32> {
     let d = by_name(iface)?;
-    crate::iface::lookup_ifindex(d.ifindex).filter(|s| s.link_up)?;
+    crate::iface::lookup_uid(d.uid).filter(|s| s.link_up)?;
     Some(if d.p.collect_md { sa_if_id } else { d.p.if_id })
 }
 
@@ -507,7 +506,7 @@ fn xfrmi_xmit(token: u64, frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> 
     let Some(xi) = by_token(token) else {
         return Err(());
     };
-    let Some(dev) = crate::iface::lookup_ifindex(xi.ifindex) else {
+    let Some(dev) = crate::iface::lookup_uid(xi.uid) else {
         return Err(());
     };
     if xmit(&xi, &dev, frame).is_err() {
@@ -551,7 +550,7 @@ fn xmit(xi: &XfrmIf, dev: &crate::iface::NetIfaceSnapshot, frame: &[u8]) -> Resu
         link_failure(dev, pkt);
         return Err(());
     };
-    if tdev.ifindex == xi.ifindex {
+    if tdev.uid == xi.uid {
         // "Local routing loop detected!"
         crate::iface::note_collisions(&dev.name, 1);
         return Err(());
