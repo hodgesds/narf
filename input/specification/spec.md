@@ -300,6 +300,7 @@ All code is derived strictly from the references below.
   (`Err(Unsupported)` = no interrupt-OUT path, which makes hidraw fall
   back to SET_REPORT); `raw_request` is `hid_hw_raw_request` with
   `buf[0]` the report ID. `HidIoError` carries the transport errno.
+  `quirks` is `hdev->quirks` as the transport knows it, 0 by default.
   `HidDevice::hw_open` / `hw_close` count users (`hid_hw_open`): the first
   and the last call the transport's `open` / `close`, which default to
   nothing. A transport without input processing of its own calls

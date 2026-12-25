@@ -1084,6 +1084,23 @@ async fn pump_task_inner(
             return;
         }
     };
+    // `hid_add_device`: "we need to kill them here, or they will be bound to
+    // the generic driver", then what other devices need changed in their
+    // descriptors.
+    let id = narf_hid::quirks::Id {
+        bus: narf_hid::quirks::BUS_I2C,
+        vendor: hid_desc.w_vendor_id,
+        product: hid_desc.w_product_id,
+    };
+    let details = narf_hid::quirks::Details {
+        version: hid_desc.w_version_id,
+        protocol: None,
+        name: &identity.client_name,
+    };
+    if narf_hid::quirks::ignored(id, &details) {
+        return;
+    }
+    narf_hid::fixup::apply(id, None, &mut report_desc_blob);
     // Goodix GT7868Q report-descriptor fixup (Linux
     // `mt_report_fixup`, `hid-multitouch.c:3238-3303`): patch the
     // blob in hand before `narf_hid::parse` — the parsed

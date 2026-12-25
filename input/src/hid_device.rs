@@ -99,6 +99,12 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
         set: bool,
     ) -> Result<usize, HidIoError>;
 
+    /// The quirks of the device as the transport knows them, in
+    /// `HID_QUIRK_*` bits (`hdev->quirks`).
+    fn quirks(&self) -> u32 {
+        0
+    }
+
     /// `hid_ll_driver::open`: someone wants the device's reports now. Called
     /// with a lock held, so it must return at once.
     fn open(&self) {}
