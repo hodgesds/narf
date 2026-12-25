@@ -294,6 +294,11 @@ jobs:
             gate "btrfs-host" "$RUN_BTRFS_HOST"
             gate "feature-check" "$RUN_FEATURE_MATRIX"
             gate "kernel-test" "$RUN_KERNEL_TEST"
+            if [ "$RUN_KERNEL_TEST" = "true" ] || [ "$RUN_GPU" = "true" ]; then
+              gate "stack-frame gate" true
+            else
+              gate "stack-frame gate" false
+            fi
             gate "kernel-test native-ring shard" "$RUN_NATIVE_RING"
             gate "kernel-test user-mode shard" "$RUN_USER_MODE"
             gate "xAPIC boot + apic-gapped shard" "$RUN_XAPIC"
@@ -883,6 +888,8 @@ jobs:
 
       - name: NVMe supervisor without a controller
         if: matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true'
+        env:
+          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: cargo narf test test --arch=x86_64 --hw-profile=minimal --subsystem drivers/nvme
 
       - name: Native-package UEFI boot (GRUB -> native NARF EFI)
@@ -934,6 +941,16 @@ jobs:
         env:
           NARF_QEMU_CPU: "max,-x2apic"
         run: cargo narf test boot-smoke --arch=x86_64
+
+      # Of the kernel-test image that "NVMe supervisor" built. Last, so that a
+      # finding does not skip a boot.
+      - name: Stack-frame verdict
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true' }}
+        env:
+          VERDICT: ${{ runner.temp }}/frame-gate.txt
+        run: |
+          cat "$VERDICT"
+          ! grep -q 'problem(s)' "$VERDICT"
 
   # The release image is the one configuration no CI job boots:
   # configs/release.toml selects twelve drivers as "m" (aqc1xx, e1000,
@@ -1473,7 +1490,7 @@ jobs:
       - name: Stack-frame verdict
         run: |
           cat frame-gate.txt
-          [ ! -s frame-gate.txt ]
+          ! grep -q 'problem(s)' frame-gate.txt
 
   kernel-test-groups:
     name: kernel-test group / ${{ matrix.arch }} / ${{ matrix.group.label }}
@@ -2031,7 +2048,7 @@ jobs:
           VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           cat "$VERDICT"
-          [ ! -s "$VERDICT" ]
+          ! grep -q 'problem(s)' "$VERDICT"
 
   kernel-test-shard-native-ring:
     name: kernel-test (config shards) / ${{ matrix.arch }} / native-ring
@@ -2096,7 +2113,7 @@ jobs:
           VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           cat "$VERDICT"
-          [ ! -s "$VERDICT" ]
+          ! grep -q 'problem(s)' "$VERDICT"
 
   kernel-test-shard-user-mode:
     name: kernel-test (config shards) / ${{ matrix.arch }} / user-mode
@@ -2159,7 +2176,7 @@ jobs:
           VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: |
           cat "$VERDICT"
-          [ ! -s "$VERDICT" ]
+          ! grep -q 'problem(s)' "$VERDICT"
 
   # ── GPU kernel tests, split out of the primary kernel-test job ──────
   # The `drivers/gpu` fixtures (DCN / VCN / navi register-model suites,

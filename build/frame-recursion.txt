@@ -5,11 +5,11 @@
 # listed only when at least one monomorphization truly calls itself;
 # generic instantiations calling each other do not count. Arch-scoped
 # entries recurse only on that arch. This list may only shrink: remove
-# an entry when its group is on no cycle of calls any more (the gate
-# fails until you do, but for `core` / `alloc` generics, whose
-# instantiations share one name). Of functions that call each other, any
-# one can be the one that calls itself, as the inliner decides. Census
-# with NARF_FRAME_BUDGET_REPORT=1 on a kernel-test build.
+# an entry when the source has no such recursion any more. The gate
+# notes a listed group without a self-call, but one build does not prove
+# it: of functions that call each other, any one can be the one that
+# calls itself, as the inliner decides. Census with
+# NARF_FRAME_BUDGET_REPORT=1 on a kernel-test build.
 # Census: kernel-test images at 662b5dbd, both arches (#4035).
 <$u5b$A$u5d$ as core::slice::cmp::SlicePartialEq<B>>::equal # nested slice comparison; depth is slice nesting in the element type
 <alloc::collections::btree::map::BTreeMap<K,V,A> as core::clone::Clone>::clone::clone_subtree # B-tree structure recursion; depth is tree height, O(log n) in entry count

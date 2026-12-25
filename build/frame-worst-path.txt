@@ -12,7 +12,9 @@
 # address-space teardown -> printk/panic tail), dominated by the
 # ath11k bring-up closure frames. Census: kernel-test images at
 # 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
-# and heap-building its sub-futures (ci 50838322944).
+# and heap-building its sub-futures (ci 50838322944). On aarch64 the
+# deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
+# OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
 x86_64 87296 # census ceiling; shrink the ath11k bring-up closure frames to lower it
 aarch64 78080 # the display bring-up of a Navi 48 card (ci 51677768021); shrink the frames of its boxed futures to lower it
 x86_64 native-ring 87280 # native-ring inlining of the same ath11k bring-up path; shrink the closure frames to lower it

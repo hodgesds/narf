@@ -72,13 +72,14 @@
 //!   its bounded-depth reason (arch-scoped where only one arch's
 //!   instantiations recurse), and `build/frame-worst-path.txt`
 //!   records the per-arch worst-path ceiling. An unlisted recursive
-//!   group, a listed group that is on no call cycle any more
-//!   ([`on_a_cycle`]: which function of a cycle calls itself is up to
-//!   the inliner, and changes with unrelated code), or a worst path
-//!   over its ceiling fails the build, as does one more than
+//!   group or a worst path over its ceiling fails the build, as does one more than
 //!   [`CEILING_SLACK`] under it: growth is a regression to justify,
 //!   shrinkage lowers the ceiling in the same change, so neither
-//!   list can quietly grow. Ordinary changes to a function on the
+//!   list can quietly grow. A listed group without a self-call is
+//!   only a note, because one image does not prove that the recursion
+//!   is gone: of functions that call each other, the inliner decides
+//!   which one calls itself, if any, and a call within one object to a
+//!   function that is local to it has no relocation to see it by. Ordinary changes to a function on the
 //!   path move it by 16 or 32 bytes, and two of them that each pass
 //!   alone can miss an exact number once both are merged. A path
 //!   that little under gets a note, and growth back up to the
@@ -108,9 +109,8 @@ pub const BUDGET: u64 = 8 * 1024;
 /// be lowered.
 const CEILING_SLACK: u64 = 256;
 
-/// Environment variable with the file that takes the findings of an enforced
-/// check instead of failing the build. The file is made without any, and builds
-/// after the first add theirs.
+/// Environment variable with the file that takes the verdict of an enforced
+/// check, which then does not fail the build. Every build adds its own.
 const VERDICT_ENV: &str = "NARF_FRAME_BUDGET_VERDICT";
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
@@ -474,7 +474,7 @@ fn is_generic_shim(name: &str) -> bool {
 }
 
 /// Arch an allowlist entry applies to. An unscoped entry applies to
-/// both arches and must be over budget (or recursive) on both; a
+/// both arches, and in the frame list must be over budget on both; a
 /// scoped entry (`aarch64 <function> # <reason>`) is judged only on
 /// that arch, because the same function fitting on the other arch
 /// would otherwise make the shared entry stale there.
@@ -502,8 +502,8 @@ impl ArchScope {
 /// image is built in three feature variants in CI (canonical,
 /// `native-ring`, `user-mode-e2e`); inlining differs enough between
 /// them that frames and recursion groups cross the budget in one
-/// variant only. An unscoped entry applies to every variant and
-/// must be over budget (or recursive) in each; a scoped entry
+/// variant only. An unscoped entry applies to every variant, and in
+/// the frame list must be over budget in each; a scoped entry
 /// (`native-ring <function>`, `default <function>` for the
 /// canonical feature set) is judged only in that variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -750,90 +750,19 @@ fn worst_path(
     (*bytes, path)
 }
 
-/// The functions that can be reached from themselves by direct calls (Tarjan's
-/// strongly connected components, without recursion). Two functions that call
-/// each other are on a cycle in every build; that one of them calls *itself*
-/// depends on whether the other was inlined into it.
-fn on_a_cycle(calls: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<&str> {
-    struct Node {
-        index: usize,
-        low: usize,
-        open: bool,
-    }
-    static NONE: BTreeSet<String> = BTreeSet::new();
-    let callees = |name: &str| calls.get(name).unwrap_or(&NONE).iter();
-    let mut nodes: HashMap<&str, Node> = HashMap::new();
-    let mut open: Vec<&str> = Vec::new();
-    let mut cyclic = BTreeSet::new();
-    for root in calls.keys() {
-        if nodes.contains_key(root.as_str()) {
-            continue;
-        }
-        let mut stack = vec![(root.as_str(), callees(root))];
-        while let Some((name, rest)) = stack.last_mut() {
-            let name = *name;
-            if !nodes.contains_key(name) {
-                let index = nodes.len();
-                nodes.insert(
-                    name,
-                    Node {
-                        index,
-                        low: index,
-                        open: true,
-                    },
-                );
-                open.push(name);
-            }
-            if let Some(callee) = rest.next() {
-                match nodes.get(callee.as_str()) {
-                    None => stack.push((callee, callees(callee))),
-                    Some(node) if node.open => {
-                        let index = node.index;
-                        let node = nodes.get_mut(name).expect("visited above");
-                        node.low = node.low.min(index);
-                    }
-                    Some(_) => {}
-                }
-                continue;
-            }
-            stack.pop();
-            let Node { index, low, .. } = nodes[name];
-            if let Some((caller, _)) = stack.last() {
-                let node = nodes.get_mut(caller).expect("visited above");
-                node.low = node.low.min(low);
-            }
-            if low == index {
-                let start = open.iter().rposition(|n| *n == name).expect("open");
-                let component = open.split_off(start);
-                for member in &component {
-                    nodes.get_mut(member).expect("visited above").open = false;
-                }
-                if component.len() > 1 || callees(name).any(|callee| callee == name) {
-                    cyclic.extend(component);
-                }
-            }
-        }
-    }
-    cyclic
-}
-
-/// Recursion-ratchet problems (#4035): unlisted self-recursive
-/// function groups, plus listed groups present in this build but
-/// with no instantiation on a call cycle (remove the entry; the list
-/// only shrinks). `recursive` maps a demangled group to how many of
-/// its instantiations call themselves exactly; `cyclic` has the groups
-/// [`on_a_cycle`]; `present` is every demangled name with a frame in this
+/// Recursion-ratchet problems (#4035), unlisted self-recursive
+/// function groups, and notes: listed groups present in this build but
+/// with no self-recursive instantiation, whose entry goes when no build
+/// sees the recursion and the source has none. `recursive` maps a
+/// demangled group to how many of its instantiations call themselves
+/// exactly; `present` is every demangled name with a frame in this
 /// build. A listed group absent from this build is arch / feature
-/// variance, not a problem — the same rule as the frame allowlist, with
-/// arch-scoped entries for groups that only recurse on one arch. A generic
-/// shim is not judged: one name stands for all instantiations, and the
-/// recursive ones may all have been inlined.
-fn recursion_problems(
+/// variance — the same rule as the frame allowlist.
+fn recursion_findings(
     recursive: &BTreeMap<String, usize>,
-    cyclic: &BTreeSet<String>,
     allowed: &BTreeMap<&str, &AllowEntry>,
     present: &BTreeSet<String>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
     for (name, count) in recursive {
         if !allowed.contains_key(name.as_str()) {
@@ -843,30 +772,26 @@ fn recursion_problems(
             ));
         }
     }
-    for name in allowed.keys() {
-        if present.contains(*name) && !cyclic.contains(*name) && !is_generic_shim(name) {
-            problems.push(format!(
-                "  {name}  (listed but no longer recursive: \
-                 remove the entry)"
-            ));
-        }
-    }
-    problems
+    let notes = allowed
+        .keys()
+        .filter(|name| present.contains(**name) && !recursive.contains_key(**name))
+        .map(|name| format!("  {name}"))
+        .collect();
+    (problems, notes)
 }
 
-/// Add an enforced check's findings, if any, to the verdict file.
-fn record_verdict(file: &Path, failure: Option<&str>) -> Result<()> {
+/// Add the verdict of an enforced check to its file.
+fn record_verdict(file: &Path, arch: &str, failure: Option<&str>) -> Result<()> {
     use std::io::Write as _;
-    let mut out = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(file)
-        .with_context(|| format!("opening the frame-budget verdict {}", file.display()))?;
-    if let Some(failure) = failure {
-        writeln!(out, "{failure}")
-            .with_context(|| format!("writing the frame-budget verdict {}", file.display()))?;
-    }
-    Ok(())
+        .and_then(|mut out| match failure {
+            Some(failure) => writeln!(out, "{failure}"),
+            None => writeln!(out, "kernel stack-frame budget ({arch}): clean"),
+        })
+        .with_context(|| format!("writing the stack-frame verdict to {}", file.display()))
 }
 
 /// Check `elf` against the budget and the allowlist at `list`, plus
@@ -874,7 +799,7 @@ fn record_verdict(file: &Path, failure: Option<&str>) -> Result<()> {
 ///
 /// With `enforce`, fails on an unlisted function over the budget, a
 /// listed function that now fits, an unlisted self-recursive group,
-/// a listed group on no call cycle, and a worst path off its
+/// and a worst path off its
 /// ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
 /// entries or lower the ceiling; the lists only shrink. Without it the
 /// same findings print as a report. Either way an `alloca` symbol fails. Both arches enforce
@@ -978,8 +903,6 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
             *recursive_groups.entry(demangle(caller)).or_insert(0) += 1;
         }
     }
-    let cyclic_groups: BTreeSet<String> =
-        on_a_cycle(&image.calls).into_iter().map(demangle).collect();
     let recursive_instantiations: usize = recursive_groups.values().sum();
     let (path_bytes, path) = worst_path(&image.raw_frames, &image.calls);
     println!(
@@ -1023,12 +946,14 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     if let Ok(text) = std::fs::read_to_string(&recursion_list) {
         let entries = parse_allowlist(&text, "frame-recursion.txt")?;
         let allowed_recursion = applicable(&entries, image.machine, variant);
-        problems.extend(recursion_problems(
-            &recursive_groups,
-            &cyclic_groups,
-            &allowed_recursion,
-            &present,
-        ));
+        let (found, notes) = recursion_findings(&recursive_groups, &allowed_recursion, &present);
+        problems.extend(found);
+        if !notes.is_empty() {
+            println!(
+                "cargo narf: frame budget: listed as recursive, no self-call seen in this build:\n{}",
+                notes.join("\n")
+            );
+        }
     }
     // Worst-path ceiling ratchet, same directory.
     let mut ceiling_mismatch = false;
@@ -1083,18 +1008,18 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
                 list.display()
             )
         });
-        let verdict = std::env::var_os(VERDICT_ENV).filter(|file| !file.is_empty());
-        match (verdict, failure) {
-            (Some(file), failure) => {
-                record_verdict(Path::new(&file), failure.as_deref())?;
+        match std::env::var_os(VERDICT_ENV).filter(|file| !file.is_empty()) {
+            Some(file) => {
+                record_verdict(Path::new(&file), arch, failure.as_deref())?;
                 if let Some(failure) = failure {
-                    println!(
-                        "cargo narf: {failure}\ncargo narf: recorded for the stack-frame gate"
-                    );
+                    println!("cargo narf: {failure}");
                 }
             }
-            (None, Some(failure)) => bail!("{failure}"),
-            (None, None) => {}
+            None => {
+                if let Some(failure) = failure {
+                    bail!("{failure}");
+                }
+            }
         }
     } else if !problems.is_empty() {
         println!(
@@ -1109,8 +1034,8 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        applicable, judge_worst_path, on_a_cycle, parse_allowlist, parse_stack_sizes,
-        parse_worst_path_ceilings, record_verdict, recursion_problems, worst_path, ArchScope,
+        applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
+        parse_worst_path_ceilings, record_verdict, recursion_findings, worst_path, ArchScope,
         VariantScope, CEILING_SLACK,
     };
     use std::collections::{BTreeMap, BTreeSet};
@@ -1204,93 +1129,38 @@ mod tests {
             .into_iter()
             .collect();
         let recursive: BTreeMap<String, usize> = [("a::rec".to_string(), 3)].into_iter().collect();
-        let cyclic: BTreeSet<String> = ["a::rec".to_string()].into_iter().collect();
         // Unlisted recursion is a problem.
         let none = BTreeMap::new();
-        assert_eq!(
-            recursion_problems(&recursive, &cyclic, &none, &present).len(),
-            1
-        );
+        let (problems, notes) = recursion_findings(&recursive, &none, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 0));
         // Listed with a bounded-depth reason: clean.
         let listed = parse_allowlist("a::rec # depth bounded by tree height\n", "f.txt").unwrap();
         let listed = applicable(&listed, 62, None);
-        assert!(recursion_problems(&recursive, &cyclic, &listed, &present).is_empty());
-        // Also where another function of the cycle is the one that calls
-        // itself.
-        assert!(recursion_problems(&BTreeMap::new(), &cyclic, &listed, &present).is_empty());
-        // Listed but no longer recursive (and present): remove it.
+        let (problems, notes) = recursion_findings(&recursive, &listed, &present);
+        assert!(problems.is_empty() && notes.is_empty());
+        // Listed and present, but no self-call in this image: a note.
         let stale = parse_allowlist("b::flat # was recursive\n", "f.txt").unwrap();
         let stale = applicable(&stale, 62, None);
-        let problems = recursion_problems(&recursive, &cyclic, &stale, &present);
-        assert_eq!(problems.len(), 2);
+        let (problems, notes) = recursion_findings(&recursive, &stale, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 1));
         // Listed but absent from this build: arch variance, clean
         // apart from the unlisted recursion itself.
         let absent = parse_allowlist("c::other_arch # bounded\n", "f.txt").unwrap();
         let absent = applicable(&absent, 62, None);
-        assert_eq!(
-            recursion_problems(&recursive, &cyclic, &absent, &present).len(),
-            1
-        );
-        // A name that all instantiations of a generic shim share says nothing
-        // about the recursive ones.
-        let shim = parse_allowlist("alloc::shim<T> # bounded\n", "f.txt").unwrap();
-        let shim = applicable(&shim, 62, None);
-        let present: BTreeSet<String> = ["alloc::shim<T>".to_string()].into_iter().collect();
-        let nothing = BTreeSet::new();
-        assert!(recursion_problems(&BTreeMap::new(), &nothing, &shim, &present).is_empty());
+        let (problems, notes) = recursion_findings(&recursive, &absent, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 0));
     }
 
     #[test]
-    fn cycles_do_not_depend_on_which_function_was_inlined() {
-        let graph = |edges: &[(&str, &str)]| {
-            let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            for (caller, callee) in edges {
-                calls
-                    .entry(caller.to_string())
-                    .or_default()
-                    .insert(callee.to_string());
-            }
-            calls
-        };
-        let found = |edges: &[(&str, &str)]| -> Vec<String> {
-            on_a_cycle(&graph(edges))
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        };
-        assert_eq!(found(&[("a", "a"), ("a", "leaf")]), ["a"]);
-        assert_eq!(found(&[("a", "b"), ("b", "a"), ("top", "a")]), ["a", "b"]);
-        // Two cycles that a call joins, and a diamond that is none.
-        assert_eq!(
-            found(&[
-                ("a", "b"),
-                ("b", "a"),
-                ("b", "c"),
-                ("c", "d"),
-                ("d", "e"),
-                ("e", "c"),
-                ("e", "leaf"),
-            ]),
-            ["a", "b", "c", "d", "e"]
-        );
-        assert!(found(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]).is_empty());
-        // A cycle that is entered in its middle and closed by a later branch.
-        assert_eq!(
-            found(&[("a", "b"), ("b", "c"), ("b", "x"), ("c", "b"), ("x", "a")]),
-            ["a", "b", "c", "x"]
-        );
-    }
-
-    #[test]
-    fn a_verdict_file_holds_the_findings_of_every_build() {
+    fn a_verdict_file_holds_the_verdict_of_every_build() {
         let file = std::env::temp_dir().join(format!("narf-frame-verdict-{}", std::process::id()));
         let _ = std::fs::remove_file(&file);
-        record_verdict(&file, None).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
-        record_verdict(&file, Some("first")).unwrap();
-        record_verdict(&file, None).unwrap();
-        record_verdict(&file, Some("second")).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\nsecond\n");
+        record_verdict(&file, "x86_64", None).unwrap();
+        record_verdict(&file, "aarch64", Some("2 problem(s)")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "kernel stack-frame budget (x86_64): clean\n2 problem(s)\n"
+        );
         std::fs::remove_file(&file).unwrap();
     }
 

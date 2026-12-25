@@ -1778,9 +1778,11 @@ fn publish_with_mac(
     })
 }
 fn spawn_replay(device: Arc<Native>) {
-    narf_scheduler::spawn(async move {
+    // Built in the heap: the state of a scan and an association is large, and by
+    // value it would be on the stack of the worker's poll.
+    narf_scheduler::spawn(future_heap::build(move || async move {
         let _ = device.replay_retained().await;
-    });
+    }));
 }
 /// Called under ACTIVE for the entire registration transaction, so retirement
 /// either prevents publication or observes its complete registered generation.
