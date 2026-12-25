@@ -606,6 +606,7 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let name_user = req.ifname.is_some();
     register_vlan_device_common(
         &real,
+        req.dev_net(),
         proto,
         vid,
         pattern,
@@ -620,10 +621,12 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
 /// `alloc_netdev` + `register_vlan_dev` (+ `vlan_dev_init`) for both
 /// creation paths: rtnetlink's `vlan_newlink` and the ioctl's
 /// `register_vlan_device`. `pattern` is the name or a `%d` pattern,
-/// `address` an `IFLA_ADDRESS` (else the real device's, stolen).
+/// `address` an `IFLA_ADDRESS` (else the real device's, stolen), `dev_net` the
+/// new device's network namespace.
 #[allow(clippy::too_many_arguments)]
 fn register_vlan_device_common(
     real: &NetIfaceSnapshot,
+    dev_net: u64,
     proto: u16,
     vid: u16,
     pattern: &str,
@@ -673,21 +676,12 @@ fn register_vlan_device_common(
         }
         let _ = iface::vlan_vid_del(&real.name, proto, vid);
     };
-    let name = iface::try_register_with_context(pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
-        .inspect_err(|_| undo())?;
+    let name =
+        iface::try_register_with_context(dev_net, pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
+            .inspect_err(|_| undo())?;
     // `ndo_start_xmit` with the skb's fields (`skb->priority` for the
     // egress map).
     iface::set_send_info(&name, v.id, vlan_dev_hard_start_xmit);
-    // `dev_net_set(new_dev, net)`: the real device's namespace (the
-    // request's, where it was looked up). NARF registers in the initial one,
-    // so the device moves before anything else knows it.
-    if real.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name, real.net_ns_id) {
-            iface::unregister(&name);
-            undo();
-            return Err(e);
-        }
-    }
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
     // `register_netdevice`; a failure unregisters the device
     // (`out_unregister_netdev`) and unwinds as above.
@@ -1751,6 +1745,8 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
     });
     register_vlan_device_common(
         real,
+        // `dev_net_set(new_dev, dev_net(real_dev))`.
+        real.net_ns_id,
         ETH_P_8021Q,
         vid,
         &name,

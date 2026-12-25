@@ -690,6 +690,7 @@ pub fn register_with_context(
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32)
     -> Result<String, i32>;
 pub fn try_register_with_context(
+    net_ns_id: u64,
     name: &str,
     mac: [u8; 6],
     cookie: u64,
@@ -742,7 +743,11 @@ nothing else gets it.
 
 `ifname_attr` reads an `IFLA_IFNAME` as `ifla_policy` and `nla_strscpy` do: an
 empty one or one of more than 15 bytes is -ERANGE, and the name ends at the first
-NUL.
+NUL. `try_register_with_context` makes the device in the network namespace
+`net_ns_id`: no other one, the initial one included, sees it, hears of it by
+`NETDEV_REGISTER` or gets an event. Sysfs has the devices of the initial
+namespace, so a device that leaves it is removed there and one that returns is
+added.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -1464,6 +1469,15 @@ device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
 which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
+
+Each network namespace has its own lists of routes, rules and IPv6 addresses
+(`per_net::PerNet`), so what one configures costs the others' packets nothing, and
+they end with it. The registry has the initial namespace's devices first. A
+namespace other than the initial one has at most 65,536 addresses, routes and
+rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`): Linux charges these to
+the memory cgroup, and NARF charges user memory only. The settings of a device
+below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
+moves to another namespace.
 
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
@@ -2449,7 +2463,8 @@ off with `sk_err = ENETDOWN`); `recv(peek)` reports a pending `sk_err` first,
 then the head `PacketRecord` (`EAGAIN` when empty); `sendmsg(data, sockaddr)`
 is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
 `check_send(len, name)` is what they judge before they copy the data;
-`mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop`;
+`mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop` (at most 2340
+different memberships of a socket, `ENOBUFS`; Linux has no limit);
 `take_statistics`, `take_error`, `inq`, `poll_mask`, `readiness` (a durable
 cell set on every enqueue, error and device event), `set_filter`,
 `set_rcvbuf`, `with_opts` and `release` complete the surface.

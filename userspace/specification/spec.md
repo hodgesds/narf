@@ -909,6 +909,10 @@ it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
 past the end is SIGBUS. Seals are looked at and the file is changed under one
 lock, which `F_ADD_SEALS` takes too. `fallocate` follows `shmem_fallocate`:
 punching a hole under a write seal and growing under `F_SEAL_GROW` are `EPERM`.
+`F_SEAL_WRITE` is `EBUSY` while a shared mapping may write the file, now or after
+an `mprotect` (`FileOps::mmap_map_writable` counts them), and from it on none can
+be made. `F_SEAL_EXEC` on an executable memfd adds the shrink, grow and write
+seals. `MFD_NOEXEC_SEAL` allows sealing and sets `F_SEAL_EXEC`, as in Linux.
 
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
@@ -1455,7 +1459,11 @@ lock, leaving subscription metadata to control operations and delivery.
 Cold fallback and forwarded-deadline
 indexes are keyed by both registration identity and subscription id, so delayed
 cleanup cannot remove a replacement that reused the same numeric fd.
-`poll(2)` and `ppoll(2)` likewise report `POLLERR`, `POLLHUP`, and
+`poll(2)` and `ppoll(2)` take up to RLIMIT_NOFILE entries (`EINVAL` above, asked
+once as the call starts) and resolve them 64 at a time; only a poll that blocks
+holds all its files at once (`ENOMEM` if it cannot). A `pollfd` array that
+cannot be written is `EFAULT`, whatever else the call found, and a call that a
+signal ends writes `revents` 0. They likewise report `POLLERR`, `POLLHUP`, and
 `POLLNVAL` without requiring those bits in the requested event mask.
 `select(2)` and `pselect6(2)` use Linux's distinct fd-set mapping: hangup and
 error make a requested read set ready, error makes a requested write set
@@ -2435,6 +2443,10 @@ count only when that mount — for a descriptor's own file, the one it was opene
 on — is in the caller's mount namespace and its superblock belongs to the
 caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
 the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+With `AT_EXECVE_CHECK` it only answers whether the caller may execute the file
+(0 or the errno), without a look at what the file holds. With
+`AT_SYMLINK_NOFOLLOW` a path that names a symlink, one of procfs too, is `ELOOP`;
+a descriptor of a symlink itself always is.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
@@ -3156,6 +3168,16 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+`fchmod`, `fchown`, `futimens`, `FS_IOC_SETFLAGS`, `FS_IOC_SET_ENCRYPTION_POLICY`
+and `file_setattr` on a descriptor are `EROFS` when the mount it was opened on is
+read-only by now (`mnt_want_write_file`), as they are by path. A policy that is
+wrong or an inode of somebody else comes first, and an id without a mapping
+(`EINVAL`) last, for `fchownat` too.
+With `fs.protected_hardlinks` (0 at boot, as in Linux) `link(2)` gives another
+user's file a name only when it is an ordinary file without set-user-ID or
+executable set-group-ID that the caller may read and write (`may_linkat`,
+`EPERM`).
+
 The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
 and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
 under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
@@ -3166,6 +3188,10 @@ the files in it.
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
 relaxation for a caller privileged over the mount is not offered.
+Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
+(`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
+the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
+is gone or has exited and `EINVAL` for an argument that is not 0.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal

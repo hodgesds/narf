@@ -11935,7 +11935,9 @@ fn smoke_ext4_damage_is_judged_after_a_map_change() -> TestResult {
     let mut cx = Context::from_waker(&waker);
     let mut byte = [0];
     let mut read = file.read(0, &mut byte);
-    let change = volume.map_change(file.ino() as u32);
+    let Some(change) = poll_once(volume.map_change(file.ino() as u32)) else {
+        return TestResult::Fail("a change waited for a read without a turn");
+    };
     if read.as_mut().poll(&mut cx).is_ready() || recorded() {
         return TestResult::Fail("the read did not wait for the change");
     }
@@ -11959,6 +11961,63 @@ fn smoke_ext4_damage_is_judged_after_a_map_change() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_damage_is_judged_after_a_map_change
+);
+
+/// A read that changes to block maps keep overlapping gets its turn: after
+/// `MAP_READ_TRIES` tries the next change waits until the read is done, and
+/// then goes on.
+fn smoke_ext4_read_gets_its_turn_among_map_changes() -> TestResult {
+    use crate::volume::map_seq::{MapError, MAP_READ_TRIES};
+    use crate::volume::Ext2Volume;
+    use core::future::Future;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    let device = narf_block::ram::RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let Some(Ok(file)) = poll_once(volume.root().lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let ino = file.ino() as u32;
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut byte = [0];
+    let mut read = file.read(0, &mut byte);
+    for _ in 0..MAP_READ_TRIES {
+        let Some(change) = poll_once(volume.map_move(ino)) else {
+            return TestResult::Fail("a change waited for a read without a turn");
+        };
+        if read.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a read did not wait for a change that moves blocks");
+        }
+        drop(change);
+    }
+    let mut next = core::pin::pin!(volume.map_move(ino));
+    if next.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a change overlapped a read that has its turn");
+    }
+    if !matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(1))) {
+        return TestResult::Fail("the read did not finish in its turn");
+    }
+    if next.as_mut().poll(&mut cx).is_pending() {
+        return TestResult::Fail("the change did not go on after the read");
+    }
+    // A change to one file is nothing to a read of another.
+    let mut look = volume.map_read(ino);
+    look.begin();
+    drop(poll_once(volume.map_move(ino + 64)));
+    let done = poll_once(volume.map_read_done(&mut look, Ok::<(), MapError>(())));
+    if !matches!(done, Some(Ok(Some(())))) {
+        return TestResult::Fail("a change to another file made a read go again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_read_gets_its_turn_among_map_changes
 );
 
 /// A look at the block map before every single write of a change to it: what

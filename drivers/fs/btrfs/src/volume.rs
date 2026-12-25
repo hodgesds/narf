@@ -4048,6 +4048,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Once a member it lists proves to be at a newer commit, a duplicate at
     /// that commit takes the devid: the named device was replaced and has
     /// come back.
+    ///
+    /// An external disk ([`Self::is_external`]) has no say when the named one
+    /// is internal: it is a member at the commit of the member asked last or
+    /// behind it, and never brings a newer one. A mount that names the
+    /// external disk goes by it.
     async fn select_members(
         mut scanned: Vec<ScannedMember<B>>,
         verify_checksums: bool,
@@ -4074,6 +4079,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 .map(|member| (member.2.devid, member))
                 .collect());
         }
+        let external: Vec<bool> = scanned
+            .iter()
+            .map(|(member, _, _, _)| Self::is_external(&member.device))
+            .collect();
         let mut authority = 0usize;
         let picked = loop {
             let (listed, complete) =
@@ -4085,8 +4094,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                     index == authority,
                     same_common_superblock(asked, sb),
                     index == 0,
+                    !external[index],
                     sb.generation,
                 )
+            };
+            // Whether the mount may go by this superblock as well as by the
+            // one asked.
+            let vouched = |index: usize| {
+                let sb = &scanned[index].2;
+                index == authority
+                    || external[0]
+                    || !external[index]
+                    || sb.generation < asked.generation
+                    || (same_common_superblock(asked, sb) && !superblock_preferred(sb, asked))
             };
             let mut picked: BTreeMap<u64, usize> = BTreeMap::new();
             for (index, (_, _, sb, _)) in scanned.iter().enumerate() {
@@ -4098,6 +4118,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                         None => !complete && (index == 0 || same_common_superblock(asked, sb)),
                     };
                 if member
+                    && vouched(index)
                     && picked
                         .get(&sb.devid)
                         .is_none_or(|&current| rank(index) > rank(current))
@@ -4125,6 +4146,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
         }
         Ok(members)
+    }
+
+    /// Whether `device` is plugged in from outside the machine, or its
+    /// medium can be changed.
+    fn is_external(device: &B) -> bool {
+        device.sync_device().is_some_and(|disk| {
+            let topology = disk.topology();
+            topology.external || topology.removable
+        })
     }
 
     /// The devices, devid to device UUID, that make up the filesystem as of
@@ -6875,7 +6905,8 @@ fn report_left_out(superblock: &Superblock) {
     let _ = writeln!(
         narf_console::Writer,
         "btrfs: left out a device of fsid {} with devid {} generation {}: \
-         not listed by the filesystem, of another geometry, or a duplicate",
+         not listed by the filesystem, of another geometry, a duplicate, or \
+         an external disk with a newer superblock than the named one's",
         narf_block::registry::format_uuid_bytes(&superblock.fsid),
         superblock.devid,
         superblock.generation

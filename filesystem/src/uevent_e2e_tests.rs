@@ -1288,3 +1288,41 @@ fn smoke_uevent_one_record_per_variable() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("uevent_e2e", smoke_uevent_one_record_per_variable);
+
+/// `kobject_uevent_net_broadcast`: the events of the initial namespace's network
+/// devices are its own, the others go to every namespace that the initial user
+/// namespace owns, and one of another user namespace gets none.
+fn smoke_uevent_scopes_of_network_namespaces() -> TestResult {
+    use crate::uevent::UeventScope;
+    let mut readers = [
+        UeventScope::Initial,
+        UeventScope::Untagged,
+        UeventScope::Nothing,
+    ]
+    .map(|scope| {
+        let mut reader = UeventReader::new();
+        reader.set_scope(scope);
+        reader
+    });
+    for subsystem in ["net", "scope-smoke", "ieee80211"] {
+        uevent::emit(
+            UeventAction::Change,
+            "/devices/virtual/scope-smoke".to_string(),
+            subsystem.to_string(),
+        );
+    }
+    let got = readers.each_mut().map(|reader| {
+        let mut seen = Vec::new();
+        // One at a time, as a socket reads.
+        while reader.has_pending() {
+            seen.extend(reader.drain(1).into_iter().map(|event| event.subsystem));
+        }
+        seen
+    });
+    let expect: [&[&str]; 3] = [&["net", "scope-smoke", "ieee80211"], &["scope-smoke"], &[]];
+    if got.iter().zip(expect).any(|(got, expect)| got != expect) {
+        return TestResult::Fail("a network namespace got events that are not its own");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_scopes_of_network_namespaces);

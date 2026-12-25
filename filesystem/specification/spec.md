@@ -1234,6 +1234,9 @@ pub trait FileOps {
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    /// Linux `mapping_map_writable`: a writable shared mapping is counted
+    /// while what this returns is held, or refused.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError>; // default Ok(None)
     fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
@@ -1283,7 +1286,10 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
+                                 // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
+fn uid(&self) -> Option<u32>;    // current_uid(): whose limits apply
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
 fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
@@ -2153,10 +2159,11 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`, as for a perf event or a
-queued AF_UNIX message); that is
-`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
-1..=65535); the allocator records it on each charged frame, and the frame's
+make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
+socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+`MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
+charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
 charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
@@ -4559,6 +4566,10 @@ it.
 An event takes its variables from the lines of the device's `uevent` attribute.
 `uevent::uevent_value(text)` makes a string that a device, its firmware or user
 space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+`uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
+the network namespace of its socket: `Initial` all of them; `Untagged`, for another
+namespace that the initial user namespace owns, all but those of the classes `net`
+and `ieee80211`; `Nothing` for the rest.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4835,7 +4846,10 @@ firmware backend. Directory enumeration, create, unlink, `uid=`/`gid=`,
 `QueryVariableInfo`-backed `statfs`, stable inode identities, GUID
 case-insensitive lookup, and Linux's default-immutable protection for unknown
 variables are supported. `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` expose and change
-`FS_IMMUTABLE_FL`.
+`FS_IMMUTABLE_FL` through `inode_flags`/`set_inode_flags`, so the VFS asks for
+the owner and `CAP_LINUX_IMMUTABLE`; any other flag is `EOPNOTSUPP`. As a read
+calls the firmware, each user but root gets 100 reads a second, by the real uid
+of whoever opened the file, and waits for more (`efivarfs_file_read`).
 
 An efivarfs mount is rejected when EFI Runtime Services and their persistent
 memory mappings were not installed by the boot path. NARF never substitutes a
@@ -5047,6 +5061,20 @@ are rejected at mount with `FsError::Unsupported` until bounded no_std
 decoders are available. The complete compatibility matrix and fixture
 coverage are recorded in
 `drivers/fs/squashfs/SQUASHFS_LINUX_COMPAT_AUDIT.md`.
+
+### 3.12a Network sysctls
+
+`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
+device's, and those that the socket layer registers for itself
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+namespace's; the others hold for the machine, where Linux has them once for each
+network namespace. The initial namespace may write everything, another one the keys
+of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+device that is gone is `ENOENT`; reads are not restricted. `conf` has the
+directories of the devices of the reader's namespace, `all`, `default` and `lo`
+only: `install_device_net(fn(&str) -> Option<u64>)` tells where a device is. A
+device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+namespace only (`ProcFile::net_ns_id`).
 
 ### 3.13 Pid sysctls
 

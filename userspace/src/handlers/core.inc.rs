@@ -1948,18 +1948,14 @@ unsafe fn mint_shared_ring_pair(
 /// numeric convention so a libc consumer's `<fcntl.h>` lines up.
 pub const O_CREAT: u64 = 0o100;
 
-/// Shared open path. Resolves `path_owned_raw` (relative paths against the
-/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
-/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
-/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
-/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
-/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+/// The process and the namespace that `path` names when it is
+/// `/proc/<pid>/ns/<flavour>`, for a `caller` whose procfs is at `proc_prefix`.
 #[cfg(feature = "container")]
-fn proc_namespace_fd_from_path(
+fn proc_namespace_link(
     caller: u64,
     path: &str,
     proc_prefix: &str,
-) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
+) -> Option<(u64, crate::namespaces::NsFlavour)> {
     use crate::namespaces::NsFlavour;
 
     let relative = path.strip_prefix(proc_prefix)?.strip_prefix('/')?;
@@ -2011,7 +2007,26 @@ fn proc_namespace_fd_from_path(
     if components.next().is_some() {
         return None;
     }
-    namespace_fd_for_task(target_task, flavour)
+    Some((target_task, flavour))
+}
+
+/// The namespace that the link `/proc/<pid>/ns/<flavour>` at `path` leads to;
+/// `Ok(None)` when `path` is no such link. `proc_ns_get_link`: following it
+/// takes ptrace access to its process, `EACCES` otherwise.
+#[cfg(feature = "container")]
+fn proc_namespace_fd_from_path(
+    caller: u64,
+    path: &str,
+    proc_prefix: &str,
+    creds: PtraceCreds,
+) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+    let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(caller, owner, creds) {
+        return Err(EACCES);
+    }
+    Ok(namespace_fd_for_task(owner, flavour))
 }
 
 /// `fs/open.c::build_open_how` + the flag half of `build_open_flags`, as the
@@ -2057,6 +2072,13 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// Shared open path. Resolves `path_owned_raw` (relative paths against the
+/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
+/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
+/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
+/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
+/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+///
 /// `start` is where the walk starts: see [`walk_path`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
@@ -2569,7 +2591,15 @@ fn open_impl_reserved(
     #[cfg(feature = "container")]
     if mnt_len == 0 && flags & 0o400000 == 0 {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
+        let found = proc_namespace_fd_from_path(task, path, &proc_prefix, PtraceCreds::Fs);
+        let nsfd = match found {
+            Ok(nsfd) => nsfd,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        if let Some(nsfd) = nsfd {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops,
@@ -5443,10 +5473,17 @@ fn stat_linux_path(
     #[cfg(feature = "container")]
     if follow_final {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
-            let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
-            stat_linux_ops(ctx, &ops, out_ptr);
-            return;
+        match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
+            Ok(Some(nsfd)) => {
+                let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                stat_linux_ops(ctx, &ops, out_ptr);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
     }
     let walked = if follow_final && !dir_named {
@@ -6433,6 +6470,44 @@ fn cross_dir_rename(
     }
 }
 
+/// `may_linkat`: whether `task` may give `file` another name. The error is a
+/// positive errno.
+///
+/// "Inode writeback is not safe when the uid or gid are invalid." And with
+/// `fs.protected_hardlinks`, a file of another owner has to pass
+/// `safe_hardlink_source`: an ordinary file, neither set-user-ID nor an
+/// executable set-group-ID one, that the caller may read and write.
+#[inline(never)]
+fn may_linkat(task: u64, file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    let (uid, gid) = file.owners();
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return Err(EOVERFLOW);
+    }
+    if !narf_filesystem::procfs::sys_fs::protected_hardlinks()
+        || inode_owner_or_capable(task, uid, gid)
+    {
+        return Ok(());
+    }
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o0010;
+    let mode = file.stat().mode;
+    let read_write = narf_filesystem::AccessRequest {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let safe = mode.file_type == narf_filesystem::FileType::File
+        && mode.perms & S_ISUID == 0
+        && mode.perms & (S_ISGID | S_IXGRP) != S_ISGID | S_IXGRP
+        && node_permission(task, Some(file), mode.perms, uid, gid, false, read_write).is_ok();
+    if safe {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 // ── link / linkat — hard links ─────────────────────────────────────
 //
 // Cross-parent links are routed through `DirOps::link_to` when both
@@ -6510,13 +6585,11 @@ fn link_impl(
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
-    // `may_linkat`: "Inode writeback is not safe when the uid or gid are
-    // invalid."
-    if resolve_file_absolute_ext(&old_path, false)
-        .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
-    {
-        ctx.set_return(errno_ret(EOVERFLOW));
-        return;
+    if let Some(file) = resolve_file_absolute_ext(&old_path, false) {
+        if let Err(errno) = may_linkat(task, &*file) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     // `/` is in no directory, and is refused as one.
     let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
@@ -6775,9 +6848,8 @@ fn link_fd_node_impl(
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
-    // `may_linkat`.
-    if narf_filesystem::has_unmapped_id(node.owners()) {
-        return -EOVERFLOW;
+    if let Err(errno) = may_linkat(task, &*node) {
+        return -errno;
     }
     // `security_path_link`, before `vfs_link`.
     if let Err(errno) = landlock_link_fd(task, &description, &*node, new_path, &*dir) {

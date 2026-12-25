@@ -3688,6 +3688,77 @@ kernel_test_in!(
     smoke_abi_proc2_thread_namespace_paths
 );
 
+/// `proc_ns_get_link`: a namespace link of another process is followed with
+/// ptrace access to it, by open, the stat family, access and the ioctls of a
+/// pidfd alike; one's own always is.
+#[cfg(feature = "container")]
+fn smoke_abi_proc2_namespace_links_need_ptrace_access() -> TestResult {
+    with_thread_group(false, |v| {
+        let theirs = alloc::format!("/proc/{}/ns/pid\0", v.pid);
+        let own = "/proc/self/ns/pid\0";
+        let follow = |path: &str| {
+            let mut stat = [0u64; 32];
+            let path = path.as_ptr() as u64;
+            let opened = call_open(path, 0).map(|fd| {
+                if fd >= 0 {
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                }
+                fd.min(0)
+            });
+            [
+                opened,
+                call_stat(path, stat.as_mut_ptr() as u64),
+                call_access(path, 0),
+                // statx(AT_FDCWD, path, 0, STATX_BASIC_STATS, &stat)
+                call(
+                    Syscall::Statx.raw(),
+                    a4(-100i64 as u64, path, 0, 0x7FF, stat.as_mut_ptr() as u64),
+                ),
+            ]
+        };
+        set_task(TG_OTHER_TASK);
+        if follow(&theirs) != [Some(0); 4] {
+            return Err("root could not follow a namespace link");
+        }
+        // PIDFD_GET_PID_NAMESPACE, which leads to the same descriptor.
+        let get = |pidfd: u64, arg: u64| {
+            call(Syscall::Ioctl.raw(), a2(pidfd, 0xff05, arg)).map(|fd| {
+                if fd >= 0 {
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                }
+                fd.min(0)
+            })
+        };
+        let open = |pid: u64| {
+            call(Syscall::PidfdOpen.raw(), a1(pid, 0))
+                .filter(|fd| *fd >= 0)
+                .map(|fd| fd as u64)
+                .ok_or("pidfd_open failed")
+        };
+        let (their_pidfd, own_pidfd) = (open(v.pid)?, open(TG_OTHER_PID)?);
+        if get(their_pidfd, 0) != Some(0) || get(their_pidfd, 1) != Some(EINVAL) {
+            return Err("root got no namespace from a pidfd");
+        }
+        crate::handlers::__test_set_caps(TG_OTHER_TASK, 0, 0);
+        crate::handlers::__test_set_fsids(TG_OTHER_TASK, 1000, 1000);
+        if follow(&theirs) != [Some(EACCES); 4] {
+            return Err("another user's namespace link was followed");
+        }
+        if get(their_pidfd, 0) != Some(EACCES) {
+            return Err("another user's namespace came from a pidfd");
+        }
+        if follow(own) != [Some(0); 4] || get(own_pidfd, 0) != Some(0) {
+            return Err("a process could not follow its own namespace link");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/proc_snapshot",
+    smoke_abi_proc2_namespace_links_need_ptrace_access
+);
+
 #[cfg(feature = "container")]
 fn smoke_abi_proc2_thread_namespace_paths_in_pid_namespace() -> TestResult {
     check_thread_namespace_paths(true)

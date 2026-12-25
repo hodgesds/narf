@@ -434,13 +434,21 @@ fn wg_newlink(
     req: &crate::netlink_route::link_ops::LinkReq<'_>,
     _data: Option<&[u8]>,
 ) -> Result<String, i32> {
-    create(req.ifname, req.net_ns_id, req.mtu, req.ifindex)
+    create(
+        req.ifname,
+        req.net_ns_id,
+        req.dev_net(),
+        req.mtu,
+        req.ifindex,
+    )
 }
 
-/// Create a device in `net_ns_id` (`ip link add <name> type wireguard`).
-pub fn create(
+/// Create a device in namespace `dev_net` whose socket is in `net_ns_id`
+/// (`ip link add <name> type wireguard`).
+fn create(
     name: Option<&str>,
     net_ns_id: u64,
+    dev_net: u64,
     mtu: Option<u32>,
     ifindex: u32,
 ) -> Result<String, i32> {
@@ -452,14 +460,9 @@ pub fn create(
     let mut mac = [0u8; 6];
     crate::ip_output::get_random_bytes(&mut mac);
     mac[0] = (mac[0] & 0xfe) | 0x02;
-    let name = crate::iface::try_register_with_context(pattern, mac, token, wg_xmit, ifindex)?;
-    if net_ns_id != 0 {
-        if let Err(e) = crate::iface::dev_change_net_namespace(&name, net_ns_id) {
-            crate::iface::unregister(&name);
-            return Err(e);
-        }
-    }
-    let Some(ifindex) = crate::iface::lookup_in(net_ns_id, &name).map(|d| d.ifindex) else {
+    let name =
+        crate::iface::try_register_with_context(dev_net, pattern, mac, token, wg_xmit, ifindex)?;
+    let Some(ifindex) = crate::iface::lookup_in(dev_net, &name).map(|d| d.ifindex) else {
         crate::iface::unregister(&name);
         return Err(ENOMEM);
     };

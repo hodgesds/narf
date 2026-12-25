@@ -3637,7 +3637,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 };
                 let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
                 // Until the inode is written and the blocks are free.
-                let change = self.map_move(inode_no);
+                let change = self.map_move(inode_no).await;
                 let mut deferred = free_list::FreeList::default();
                 let freed = self
                     .extent_free_range(inode_no, inode, start32, until, &mut deferred)
@@ -3657,7 +3657,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
-            let change = self.map_move(inode_no);
+            let change = self.map_move(inode_no).await;
             let mut deferred = free_list::FreeList::default();
             let freed = self
                 .blockmap_free_range(inode, at, chunk_end, &mut deferred)

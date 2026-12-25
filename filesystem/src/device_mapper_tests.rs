@@ -19,6 +19,12 @@ impl BlockDeviceSync for Ram {
     fn capacity(&self) -> u64 {
         self.0.lock().len() as u64 / 512
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            external: true,
+            ..Default::default()
+        }
+    }
     fn read(&self, lba: u64, count: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
         let start = lba as usize * 512;
         let len = count as usize * 512;
@@ -95,6 +101,9 @@ fn lifecycle() -> Result<(), &'static str> {
     __dispatch_for_test(9, &mut table_request("narf-dm-test", false)).map_err(|_| "load")?;
     __dispatch_for_test(6, &mut request("narf-dm-test")).map_err(|_| "resume")?;
     let view = narf_block::find_block_device(registry).ok_or("active device missing")?;
+    if !view.topology().external {
+        return Err("a mapping on an external disk must be external");
+    }
     let plaintext = [0xa7; 512];
     let mut result = [0u8; 512];
     view.write(0, 1, &plaintext)

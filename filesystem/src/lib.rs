@@ -1399,6 +1399,13 @@ pub trait IoctlContext: Sync {
     fn writable(&self) -> bool {
         false
     }
+    /// Linux `mnt_want_write_file`: whether the mount that the descriptor was
+    /// opened on takes changes (`ReadOnly`). It is known for the ioctls that
+    /// filesystems share (type `'f'`) and those of Btrfs; a context without a
+    /// mount refuses nothing.
+    fn want_write(&self) -> Result<(), FsError> {
+        Ok(())
+    }
     /// Linux `capable(cap)` for the calling task. Fail-closed default.
     fn capable(&self, _cap: u32) -> bool {
         false
@@ -1412,6 +1419,12 @@ pub trait IoctlContext: Sync {
     /// Linux `current_euid()`, as an id of the initial user namespace. `None`
     /// when the context has no task credentials.
     fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_uid()`, as an id of the initial user namespace: the user
+    /// that `current_user()` counts for. `None` when the context has no task
+    /// credentials.
+    fn uid(&self) -> Option<u32> {
         None
     }
     /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
@@ -2978,6 +2991,15 @@ pub trait FileOps: Send + Sync {
     /// does nothing. A wrapper of another file asks that file.
     fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
         None
+    }
+
+    /// `mapping_map_writable`: the counterpart for a file that can refuse
+    /// writable shared mappings for good, as a sealed memfd does. Asked for a
+    /// `MAP_SHARED` mapping of demand-faulted pages that a store may reach now
+    /// or after an `mprotect`. An error refuses the `mmap`; what `Ok` returns is
+    /// held for as long as the mapping, a part of it or a forked copy exists.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError> {
+        Ok(None)
     }
 
     /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
