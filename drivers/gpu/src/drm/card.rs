@@ -461,6 +461,8 @@ pub struct DumbBacking {
 pub(crate) struct VirtGpuImport {
     pub(crate) gem_handle: u32,
     pub(crate) resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
+    /// The open that holds the handle; `None` once it closed it.
+    pub(crate) open: Option<u64>,
     pub(crate) refcount: u32,
 }
 
@@ -2382,9 +2384,18 @@ impl Card {
             .map(|entry| &entry.resource)
     }
 
-    /// Register a shared VirGL object under an exact per-open handle.
+    /// Whether `gem_handle` is a VirGL resource that `open` holds no handle to:
+    /// it is another open's, or a framebuffer keeps it past its handle.
+    pub(crate) fn virtgpu_import_unheld_by(&self, open: u64, gem_handle: u32) -> bool {
+        self.virtgpu_imports
+            .iter()
+            .any(|entry| entry.gem_handle == gem_handle && entry.open != Some(open))
+    }
+
+    /// Register a shared VirGL object under an exact handle of `open`.
     pub(crate) fn register_virtgpu_import(
         &mut self,
+        open: u64,
         handle: u32,
         resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
     ) -> Result<(), CardError> {
@@ -2394,9 +2405,23 @@ impl Card {
         self.virtgpu_imports.push(VirtGpuImport {
             gem_handle: handle,
             resource,
+            open: Some(open),
             refcount: 1,
         });
         Ok(())
+    }
+
+    /// `drm_gem_handle_delete`: the handle goes; a framebuffer may keep the
+    /// object.
+    pub(crate) fn close_virtgpu_handle(&mut self, handle: u32) -> bool {
+        if let Some(entry) = self
+            .virtgpu_imports
+            .iter_mut()
+            .find(|entry| entry.gem_handle == handle)
+        {
+            entry.open = None;
+        }
+        self.remove_virtgpu_import(handle)
     }
 
     /// Drop one GEM/framebuffer reference to an imported VirGL object.
