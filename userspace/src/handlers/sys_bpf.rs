@@ -756,7 +756,6 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
                 .err()
                 .unwrap_or(-EPERM);
         }
-        Err(narf_bpf::LoadError::NoMemory) => return -ENOMEM,
         Err(e) => {
             let message = alloc::format!("verification rejected: {e:?}\n");
             return match log.emit(&message) {

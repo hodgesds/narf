@@ -209,7 +209,8 @@ pub enum LoadError {
     NoRegistry,
     /// Empty program, or more than [`MAX_INSNS`] slots.
     BadSize(usize),
-    /// The memory cgroup of the task that loads is at its limit. `ENOMEM`.
+    /// The memory cgroup of the task that loads is at its limit, or there is no
+    /// memory for what a perf event program needs to run. `ENOMEM`.
     NoMemory,
     /// The verifier rejected it.
     Rejected(VerifyError),
@@ -252,8 +253,6 @@ pub enum LoadError {
     /// A perf event program runs atomically, and where a counter overflows: it
     /// cannot sleep.
     PerfEventContext,
-    /// There is no memory for what a perf event program needs to run. `ENOMEM`.
-    NoMemory,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
