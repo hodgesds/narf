@@ -731,9 +731,16 @@ jobs:
   # `!cancelled()` keeps a cancelled run from starting new test
   # jobs. musl-demo checks `needs.musl-build.result` (it needs
   # musl-build, not lint-gate directly).
+  #
+  # This name and `host unit tests` are the checks a merge into main can
+  # require, so a green result has to mean that Clippy ran wherever it was
+  # due. A skipped Clippy job is fine only when `compute affected` said that
+  # there is nothing to lint. When that job itself fails, Clippy is skipped
+  # too, and the gate is red. Renaming either job blocks every merge until
+  # the ruleset on GitHub names the new one.
   lint-gate:
     name: lint gate (fmt + clippy)
-    needs: [fmt, clippy-kernel, clippy-host]
+    needs: [changes, fmt, clippy-kernel, clippy-host]
     # Not `always()`: a cancelled run would still wait for a runner here, and
     # hold its concurrency group, so the run that replaced it could not start.
     if: ${{ !cancelled() }}
@@ -741,20 +748,31 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Fail if any lint gate failed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          FMT: ${{ needs.fmt.result }}
+          CLIPPY_KERNEL: ${{ needs.clippy-kernel.result }}
+          CLIPPY_HOST: ${{ needs.clippy-host.result }}
+          RUN_CLIPPY: ${{ needs.changes.outputs.run_clippy }}
+          HOST_CLIPPY_CRATES: ${{ needs.changes.outputs.host_clippy_crates }}
         run: |
           fail=0
+          # Whether each job was due. Only a job that was not may be skipped.
+          kernel_due=true
+          if [ "$RUN_CLIPPY" = "false" ]; then kernel_due=false; fi
+          host_due=true
+          if [ "$HOST_CLIPPY_CRATES" = "[]" ]; then host_due=false; fi
           {
             echo "## Lint gate (fmt + clippy)"
             echo ""
             echo "| gate | result |"
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          for pair in "fmt:${{ needs.fmt.result }}" "clippy-kernel:${{ needs.clippy-kernel.result }}" "clippy-host:${{ needs.clippy-host.result }}"; do
-            name="${pair%%:*}"
-            result="${pair##*:}"
-            case "$result" in
-              success) echo "$name: success"; echo "| $name | PASSED (executed) |" >> "$GITHUB_STEP_SUMMARY" ;;
-              skipped) echo "$name: skipped (not a pass)"; echo "| $name | SKIPPED (not run — not a pass) |" >> "$GITHUB_STEP_SUMMARY" ;;
+          for entry in "compute-affected:$CHANGES:true" "fmt:$FMT:true" "clippy-kernel:$CLIPPY_KERNEL:$kernel_due" "clippy-host:$CLIPPY_HOST:$host_due"; do
+            IFS=: read -r name result due <<< "$entry"
+            case "$result:$due" in
+              success:*) echo "$name: success"; echo "| $name | PASSED (executed) |" >> "$GITHUB_STEP_SUMMARY" ;;
+              skipped:false) echo "$name: skipped (not a pass)"; echo "| $name | SKIPPED (not run — not a pass) |" >> "$GITHUB_STEP_SUMMARY" ;;
               *) echo "::error::lint gate: $name $result"; echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"; fail=1 ;;
             esac
           done
