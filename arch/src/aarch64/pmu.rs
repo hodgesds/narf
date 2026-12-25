@@ -12,9 +12,15 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::sysreg;
 
+#[path = "pmu_sampling.rs"]
+pub mod sampling;
+
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 const CYCLE_BIT: u64 = 1 << 31;
-const MIN_SAMPLE_PERIOD: u64 = 10_000;
+/// `armpmu_event_set_period` has no least period: the perf core throttles an
+/// event that overflows too often, and the PMU stands still while its handler
+/// runs.
+const MIN_SAMPLE_PERIOD: u64 = 1;
 static ALLOCATED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static PROGRAMMABLE_ALLOCATED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static PROGRAMMABLE_PERIOD: [[AtomicU64; 31]; MAX_CPUS] =
