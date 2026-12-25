@@ -139,7 +139,7 @@ fn poll(n: usize) -> Result<(), &'static str> {
 /// The active slave's name, empty for none.
 fn active() -> String {
     bonding::bond_info(BOND)
-        .and_then(|(_, _, active, _)| iface::lookup_ifindex(active))
+        .and_then(|(_, _, active, _)| iface::lookup_uid(active))
         .map(|d| d.name)
         .unwrap_or_default()
 }
@@ -352,7 +352,7 @@ fn smoke_bond_active_backup_failover_and_rx() -> TestResult {
         enslave_and_up()?;
         crate::tcp_stack::init();
         let (_, _, active, _) = bonding::bond_info(BOND).ok_or("bond_info")?;
-        let s0 = iface::ifindex_of(S0).ok_or("s0 index")?;
+        let s0 = iface::uid_of(S0).ok_or("s0 index")?;
         if active != s0 {
             return Err("first slave not active");
         }
@@ -845,7 +845,7 @@ fn smoke_bond_primary_follows_the_name() -> TestResult {
         iface::dev_change_name(0, S1, S0).map_err(|_| "rename to the primary's name")?;
         // The slaves are named by their keys here: S1 has the name S0 now.
         let active = bonding::bond_info(BOND).map(|(_, _, active, _)| active);
-        if active != iface::ifindex_of(S1) {
+        if active != iface::uid_of(S1) {
             return Err("the slave that got the primary's name is not active");
         }
         iface::dev_change_name(0, S1, S1).map_err(|_| "rename back")?;

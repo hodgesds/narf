@@ -4566,10 +4566,10 @@ fn setter_rtnl(name: &str) -> Option<crate::rtnl::RtnlGuard> {
         .map(|_| crate::rtnl::rtnl_lock())
 }
 
-/// `__dev_set_rx_mode` of device `ifindex` with the mode it has:
+/// `__dev_set_rx_mode` of device `uid` with the mode it has:
 /// [`DeviceControl::configure`] passes on what it could not before.
-pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
-    configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
+pub(crate) fn netif_rx_mode_sync(uid: DevUid) -> Result<(), i32> {
+    configure_device(|e| e.uid == uid, |_| Ok(()))
 }
 
 /// Change a device's MTU, address or queue length through its
@@ -4632,16 +4632,16 @@ fn configure(
             if !rx_mode || !c.ops.configures_under_rtnl() {
                 return Err(EBUSY);
             }
-            let ifindex = {
+            let uid = {
                 let mut g = IFACES.lock();
                 let e = g
                     .as_mut()
                     .and_then(|v| v.iter_mut().find(|e| select(e)))
                     .ok_or(ENODEV)?;
                 change(e)?;
-                e.ifindex
+                e.uid
             };
-            crate::rx_mode::defer(ifindex, 1);
+            crate::rx_mode::defer(uid, 1);
             return Ok(());
         }
         Some(ControlGuard(c.clone()))

@@ -331,12 +331,6 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
     body.resize((body.len() + 3) & !3, 0);
 }
 
-/// The namespace of the device that `get_iflink` tells of, for a kind whose link
-/// is a device (`dev_net(real_dev)`).
-pub fn net_of_iflink(iflink: Option<u32>) -> Option<u64> {
-    crate::iface::lookup_ifindex(iflink?).map(|dev| dev.net_ns_id)
-}
-
 /// `get_iflink` for a kind whose link is a device (`real_dev->ifindex`).
 pub fn iflink_of(link: Option<DevUid>) -> Option<u32> {
     crate::iface::lookup_uid(link?).map(|dev| dev.ifindex)

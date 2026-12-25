@@ -182,18 +182,18 @@ fn bond_resend_igmp_join_requests_delayed(bond: &Arc<BondDev>) {
 /// up) with its link state and propose the next one, counting the up and
 /// down delays in monitor intervals. Returns whether there is something to
 /// commit.
-fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
+fn bond_miimon_inspect(s: &mut BondState, up: &[iface::DevUid]) -> bool {
     let (updelay, downdelay) = (s.params.updelay, s.params.downdelay);
     // With no slave to send on, one that comes up is used at once.
     let mut ignore_updelay = if s.params.mode == BOND_MODE_ACTIVEBACKUP {
-        s.curr_active == 0
+        s.curr_active == iface::DevUid::NONE
     } else {
         s.params.can_use_xmit_hash() && s.usable.is_empty()
     };
     let mut commit = false;
     for sl in &mut s.slaves {
         sl.link_new_state = None;
-        let link_state = up.contains(&sl.ifindex);
+        let link_state = up.contains(&sl.uid);
         match sl.link {
             BOND_LINK_UP | BOND_LINK_FAIL => {
                 if sl.link == BOND_LINK_UP {
@@ -250,15 +250,15 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
 /// carrier. rtnl held.
 fn bond_miimon_commit(bond: &Arc<BondDev>) {
     let devs: Vec<iface::NetIfaceSnapshot> = {
-        let ids: Vec<u32> = {
+        let ids: Vec<iface::DevUid> = {
             let s = bond.state.lock();
             s.slaves
                 .iter()
                 .filter(|sl| sl.link_new_state == Some(BOND_LINK_UP))
-                .map(|sl| sl.ifindex)
+                .map(|sl| sl.uid)
                 .collect()
         };
-        ids.into_iter().filter_map(iface::lookup_ifindex).collect()
+        ids.into_iter().filter_map(iface::lookup_uid).collect()
     };
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
@@ -273,7 +273,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
             };
             let before = (sl.link, sl.backup);
             if new == BOND_LINK_UP {
-                let dev = devs.iter().find(|d| d.ifindex == sl.ifindex);
+                let dev = devs.iter().find(|d| d.uid == sl.uid);
                 if !update_speed_duplex(sl, dev) && s.params.needs_speed_duplex() {
                     // "failed to get link speed/duplex": a slave in use goes
                     // through the whole down path, another stays down.
@@ -295,7 +295,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
                         // "make it immediately active"
                         sl.backup = false;
                     }
-                    if active_prio.is_none_or(|prio| sl.prio > prio) || sl.ifindex == s.primary {
+                    if active_prio.is_none_or(|prio| sl.prio > prio) || sl.uid == s.primary {
                         do_failover = true;
                     }
                 }
@@ -306,7 +306,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
                     if matches!(mode, BOND_MODE_ACTIVEBACKUP | BOND_MODE_8023AD) {
                         set_slave_inactive_flags(&s.params, sl);
                     }
-                    if sl.ifindex == s.curr_active {
+                    if sl.uid == s.curr_active {
                         do_failover = true;
                     }
                 }

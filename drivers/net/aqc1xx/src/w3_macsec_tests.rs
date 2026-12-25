@@ -169,7 +169,7 @@ fn smoke_aqc107_macsec_offload_through_netlink() -> TestResult {
         );
         check_step(&fake, "add_secy0", rtnl(&add))?;
         let ifindex = narf_net::iface::ifindex_of("msaq0").ok_or("msaq0 ifindex")?;
-        let h: SecYHandle = secy_by_ifindex(ifindex).ok_or("no live SecY")?;
+        let h: SecYHandle = secy_by_ifindex(0, ifindex).ok_or("no live SecY")?;
         {
             let g = nic.lock();
             let cfg = g.macsec_cfg.as_deref().ok_or("cfg")?;

@@ -15,7 +15,7 @@ use super::{
     bond_by_name, bond_destroy, bond_newlink, bonds_in, netdev_event, BOND_MODE_8023AD, EINVAL,
     ENODEV, EPERM,
 };
-use crate::iface::{self, dev_valid_name};
+use crate::iface::{self, dev_valid_name, DevUid};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::LinkReq;
 use crate::rtnl::rtnl_lock;
@@ -128,8 +128,8 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str, net_admin: bool) -> Optio
     let ad = p.mode == BOND_MODE_8023AD;
     // "%s %d\n" of an option's value.
     let named = |opt: Opt, val: u8| alloc::format!("{} {}\n", opt_val_name(opt, val.into()), val);
-    let slave = |ifindex: u32| {
-        s.slave_name(ifindex)
+    let slave = |uid: DevUid| {
+        s.slave_name(uid)
             .map_or_else(String::new, |name| alloc::format!("{name}\n"))
     };
     let mut out = String::new();
@@ -161,7 +161,11 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str, net_admin: bool) -> Optio
         "primary" => return Some(slave(s.primary)),
         "active_slave" => {
             // `bond_option_active_slave_get_rcu`.
-            let active = if p.uses_primary() { s.curr_active } else { 0 };
+            let active = if p.uses_primary() {
+                s.curr_active
+            } else {
+                DevUid::NONE
+            };
             return Some(slave(active));
         }
         "mii_status" => {

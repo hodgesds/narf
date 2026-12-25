@@ -12,11 +12,11 @@ use alloc::vec::Vec;
 
 use super::main::slave_dev_is_up;
 use super::{
-    alb, bond_by_id, bond_of_ifindex, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
+    alb, bond_by_id, bond_of_uid, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
     BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB, BOND_MODE_XOR,
     BOND_TX_QUEUES,
 };
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::pkt::ETH_HDR_LEN;
 
 /// Software fallback for an offload the chosen slave lacks (the features
@@ -104,13 +104,13 @@ fn bond_dev_queue_xmit(
 
 /// The device of a chosen slave, if it can send now. Linux hands the frame
 /// to a slave that is down too, where its `noop_qdisc` drops it.
-fn live(ifindex: u32) -> Option<NetIfaceSnapshot> {
-    iface::lookup_ifindex(ifindex).filter(slave_dev_is_up)
+fn live(uid: DevUid) -> Option<NetIfaceSnapshot> {
+    iface::lookup_uid(uid).filter(slave_dev_is_up)
 }
 
 /// `bond_slave_override`: the slave whose `queue_id` is the transmit queue
 /// the frame was steered to (`bond_select_queue`), if its link is up.
-fn slave_override(s: &BondState, info: &iface::TxSkbInfo) -> Option<u32> {
+fn slave_override(s: &BondState, info: &iface::TxSkbInfo) -> Option<DevUid> {
     let queue = info.rx_queue? % BOND_TX_QUEUES;
     // `skb_rx_queue_recorded`: a mapping of 0 is none.
     if queue == 0 {
@@ -120,7 +120,7 @@ fn slave_override(s: &BondState, info: &iface::TxSkbInfo) -> Option<u32> {
         .iter()
         .find(|sl| sl.queue_id == queue)
         .filter(|sl| sl.link == BOND_LINK_UP)
-        .map(|sl| sl.ifindex)
+        .map(|sl| sl.uid)
 }
 
 /// `bond_rr_gen_slave_id`.
@@ -164,7 +164,7 @@ fn roundrobin_slave_get(bond: &BondDev, frame: &[u8]) -> Option<NetIfaceSnapshot
             return None;
         }
         if igmp {
-            if s.curr_active != 0 {
+            if s.curr_active != DevUid::NONE {
                 let active = s.curr_active;
                 drop(s);
                 return live(active);
@@ -180,7 +180,7 @@ fn roundrobin_slave_get(bond: &BondDev, frame: &[u8]) -> Option<NetIfaceSnapshot
             s.slaves
                 .get((start + i) % count)
                 .filter(|sl| sl.link == BOND_LINK_UP && !sl.backup)
-                .map(|sl| sl.ifindex)
+                .map(|sl| sl.uid)
         };
         if let Some(dev) = candidate.and_then(live) {
             return Some(dev);
@@ -197,12 +197,12 @@ fn xmit_broadcast(
     meta: crate::TxMeta,
     info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    let slaves: Vec<u32> = {
+    let slaves: Vec<DevUid> = {
         let s = bond.state.lock();
         s.slaves
             .iter()
             .filter(|sl| sl.link == BOND_LINK_UP)
-            .map(|sl| sl.ifindex)
+            .map(|sl| sl.uid)
             .collect()
     };
     let mut sent = false;
@@ -277,7 +277,7 @@ pub(super) fn bond_hard_start_xmit(
     };
     let result = bond_dev_queue_xmit(&slave, frame, meta, info);
     if result.is_ok() && matches!(mode, BOND_MODE_TLB | BOND_MODE_ALB) {
-        alb::account(&mut bond.state.lock(), slave.ifindex, frame.len());
+        alb::account(&mut bond.state.lock(), slave.uid, frame.len());
     }
     result
 }
@@ -311,7 +311,7 @@ pub(super) fn bond_handle_frame(
     queue: Option<u16>,
 ) -> iface::RxHandlerResult {
     use iface::RxHandlerResult::{Consumed, Exact, Pass};
-    let Some(bond) = bond_of_ifindex(slave.ifindex) else {
+    let Some(bond) = bond_of_uid(slave.uid) else {
         return Pass(None);
     };
     if frame.len() < ETH_HDR_LEN {
@@ -319,7 +319,7 @@ pub(super) fn bond_handle_frame(
     }
     let (mode, inactive) = {
         let s = bond.state.lock();
-        let Some(sl) = s.slave(slave.ifindex) else {
+        let Some(sl) = s.slave(slave.uid) else {
             return Pass(None);
         };
         (s.params.mode, sl.inactive)

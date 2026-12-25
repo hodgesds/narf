@@ -11,19 +11,20 @@
 //! neither is here yet.
 
 use super::BondState;
+use crate::iface::DevUid;
 
 /// The usable slave with the fewest bytes sent.
-pub(super) fn least_loaded(s: &BondState) -> Option<u32> {
+pub(super) fn least_loaded(s: &BondState) -> Option<DevUid> {
     s.slaves
         .iter()
-        .filter(|sl| s.usable.contains(&sl.ifindex))
+        .filter(|sl| s.usable.contains(&sl.uid))
         .min_by_key(|sl| sl.tx_bytes)
-        .map(|sl| sl.ifindex)
+        .map(|sl| sl.uid)
 }
 
-/// Count a frame of `len` bytes for `ifindex`.
-pub(super) fn account(s: &mut BondState, ifindex: u32, len: usize) {
-    if let Some(sl) = s.slave_mut(ifindex) {
+/// Count a frame of `len` bytes for the slave `uid`.
+pub(super) fn account(s: &mut BondState, uid: DevUid, len: usize) {
+    if let Some(sl) = s.slave_mut(uid) {
         sl.tx_bytes = sl.tx_bytes.saturating_add(len as u64);
     }
 }

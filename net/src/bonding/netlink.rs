@@ -275,9 +275,11 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
         let s = bond.state.lock();
         (s.params.clone(), s.curr_active, s.primary)
     };
+    let active = link_ops::iflink_of(Some(active));
+    let primary = link_ops::iflink_of(Some(primary));
     let mut out = Vec::new();
     put_u8(&mut out, IFLA_BOND_MODE, p.mode);
-    if p.uses_primary() && active != 0 {
+    if let Some(active) = active.filter(|_| p.uses_primary()) {
         put_u32(&mut out, IFLA_BOND_ACTIVE_SLAVE, active);
     }
     for (kind, val) in [
@@ -296,7 +298,7 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
     ] {
         put_u32(&mut out, kind, val);
     }
-    if primary != 0 {
+    if let Some(primary) = primary {
         put_u32(&mut out, IFLA_BOND_PRIMARY, primary);
     }
     put_u8(&mut out, IFLA_BOND_PRIMARY_RESELECT, p.primary_reselect);

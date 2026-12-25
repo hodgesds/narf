@@ -35,23 +35,23 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
-use crate::iface;
+use crate::iface::{self, DevUid};
 use crate::rtnl::{rtnl_trylock, wait_for};
 
 const EBUSY: i32 = 16;
 
-/// The devices whose mode is still to be passed on, by ifindex, each once.
-static PENDING: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+/// The devices whose mode is still to be passed on, each once.
+static PENDING: IrqSafeSpinLock<Vec<DevUid>> = IrqSafeSpinLock::new(Vec::new());
 static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(work_fn), false);
 
-/// Pass the receive mode of device `ifindex` on to its lower devices from a
+/// Pass the receive mode of device `uid` on to its lower devices from a
 /// work, `delay` jiffies from now or when an earlier one runs. Callable from
 /// anywhere.
-pub(crate) fn defer(ifindex: u32, delay: u64) {
+pub(crate) fn defer(uid: DevUid, delay: u64) {
     {
         let mut pending = PENDING.lock();
-        if !pending.contains(&ifindex) {
-            pending.push(ifindex);
+        if !pending.contains(&uid) {
+            pending.push(uid);
         }
     }
     schedule(delay);
@@ -61,8 +61,8 @@ pub(crate) fn defer(ifindex: u32, delay: u64) {
 const RETRY_MS: u64 = 10;
 
 /// [`defer`] after a lower device answered -EBUSY.
-pub(crate) fn defer_busy(ifindex: u32) {
-    defer(ifindex, msecs_to_jiffies(RETRY_MS));
+pub(crate) fn defer_busy(uid: DevUid) {
+    defer(uid, msecs_to_jiffies(RETRY_MS));
 }
 
 /// Add the result of one more `step` to that of a whole receive mode: the
@@ -100,14 +100,14 @@ fn run() -> bool {
     };
     let pending = core::mem::take(&mut *PENDING.lock());
     let mut done = true;
-    for ifindex in pending {
+    for uid in pending {
         // -EBUSY: a transaction on the device is on its way, perhaps the one
         // that put it here and has not committed yet.
-        if iface::netif_rx_mode_sync(ifindex) == Err(EBUSY) {
+        if iface::netif_rx_mode_sync(uid) == Err(EBUSY) {
             done = false;
             let mut again = PENDING.lock();
-            if !again.contains(&ifindex) {
-                again.push(ifindex);
+            if !again.contains(&uid) {
+                again.push(uid);
             }
         }
     }

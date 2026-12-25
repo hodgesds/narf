@@ -444,15 +444,15 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   (`gro_cells_receive`; GRO on from creation), clones and frames an offload
   decrypted through `__netif_rx` / `RX_HANDLER_ANOTHER`, all with the RX
   queue, hash and timestamp kept and, decrypted, `CHECKSUM_NONE`.
-  *Live SecY*: `SecY` (sci, netdev name + `ifindex`, mac, key/icv length,
+  *Live SecY*: `SecY` (sci, netdev name + `uid`, mac, key/icv length,
   validate_frames, xpn, `operational()`, protect_frames,
   replay_protect/window, `TxSc { active, encoding_sa, encrypt, send_sci,
   end_station, scb, sa[4] }`, the `RxSc { sci, active, sa[4] }` list newest
   first) is a view: every clone shares the device's live state — an SA's
   `next_pn()` / `next_pn_halves()` / `set_next_pn()` (`tx_sa->lock`) and
   `active()`, and the SecY's operational flag. `SecYHandle` (from
-  `MacsecContext::live`, `secy_by_ifindex`) is a durable reference to the
-  device, as drivers keep `ctx->secy`: `ifindex()`, `netif_running()`,
+  `MacsecContext::live`, `secy_by_ifindex(net_ns_id, ifindex)`) is a durable
+  reference to the device, as drivers keep `ctx->secy`: `ifindex()`, `netif_running()`,
   `secy()` (a view), `with(f)`, `is_dead()`. `macsec_pn_wrapped(&secy,
   &tx_sa)` is Linux's. Write-backs therefore take effect at once.
   `TxSa::new` / `RxSa::new` build stand-alone SAs (driver fixtures).
