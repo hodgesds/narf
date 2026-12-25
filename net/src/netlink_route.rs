@@ -1540,6 +1540,14 @@ fn build_get_in(
             let reply = stats::get(net_ns_id, req, seq, strict);
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
+        netconf::RTM_GETNETCONF => {
+            // LINUX-GAP: `inet_netconf_get_devconf` is not there.
+            let reply = match req.get(NLMSG_HDRLEN).copied() {
+                Some(AF_INET6) => netconf::get(net_ns_id, req, strict, seq),
+                _ => Err(EOPNOTSUPP),
+            };
+            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
@@ -4679,6 +4687,8 @@ mod getroute6;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod multipath;
+#[path = "netlink_route/netconf.rs"]
+pub mod netconf;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;

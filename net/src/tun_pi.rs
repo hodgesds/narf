@@ -322,9 +322,9 @@ mod kernel_smoke {
         use crate::netlink_route::{RTM_DELLINK, RTM_NEWLINK};
         const NAME: &str = "tunlink-msg0";
         static SEEN: IrqSafeSpinLock<Vec<(u64, u16)>> = IrqSafeSpinLock::new(Vec::new());
-        fn sink(net_ns_id: u64, _group_mask: u32, message: &[u8]) {
+        fn sink(net_ns_id: u64, group_mask: u32, message: &[u8]) {
             // Only this device's messages.
-            if message.windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
+            if group_mask == 1 && message.windows(NAME.len()).any(|w| w == NAME.as_bytes()) {
                 let kind = u16::from_ne_bytes([message[4], message[5]]);
                 SEEN.lock().push((net_ns_id, kind));
             }

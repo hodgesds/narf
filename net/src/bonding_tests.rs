@@ -2843,7 +2843,7 @@ fn smoke_bond_link_messages() -> TestResult {
     const VLAN: &str = "bondt0.101";
     // The device and the event of each message; 0 for none.
     static SEEN: IrqSafeSpinLock<Vec<(&'static str, u8)>> = IrqSafeSpinLock::new(Vec::new());
-    fn sink(_net_ns_id: u64, _group_mask: u32, message: &[u8]) {
+    fn sink(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
         let kind = u16::from_ne_bytes([message[4], message[5]]);
         let about = |name: &str| {
             message
@@ -2860,7 +2860,7 @@ fn smoke_bond_link_messages() -> TestResult {
         if head.ends_with(&tail[..4]) {
             event = value.iter().copied().max().unwrap_or(0);
         }
-        if kind == RTM_NEWLINK {
+        if group_mask == 1 && kind == RTM_NEWLINK {
             SEEN.lock().push((name, event));
         }
     }

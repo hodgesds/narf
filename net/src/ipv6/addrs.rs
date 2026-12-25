@@ -27,7 +27,6 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::errno::ENOBUFS;
 
@@ -322,7 +321,6 @@ pub(crate) fn configure_in(
     config: Ifa6Config,
 ) -> Result<(), i32> {
     let memory = ObjMemory::take(ADDR_MEMORY, ENOBUFS as i32)?;
-    ensure_notifier();
     let now_ns = narf_scheduler::narf_time::monotonic_ns();
     let deadline = |lifetime_s: u32| match lifetime_s {
         u32::MAX => u64::MAX,
@@ -512,7 +510,7 @@ fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
 
 /// `addrconf_dad_run`: `iface` may have become ready; start duplicate address
 /// detection for the addresses that wait for that.
-fn dad_run(net_ns_id: u64, iface: &str) {
+pub(super) fn dad_run(net_ns_id: u64, iface: &str) {
     if !link_ready(net_ns_id, iface) {
         return;
     }
@@ -625,33 +623,6 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
         }
     }
     dad_run(net_ns_id, iface);
-}
-
-/// `addrconf_notify` for NETDEV_UP, NETDEV_CHANGE and NETDEV_UNREGISTER, which a
-/// device that changes its namespace is told of too.
-fn netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
-    use crate::netdev_notifier::{
-        NETDEV_CHANGE, NETDEV_UNREGISTER, NETDEV_UP, NOTIFY_DONE, NOTIFY_OK,
-    };
-    match event {
-        NETDEV_UP | NETDEV_CHANGE => dad_run(info.dev.net_ns_id, &info.dev.name),
-        NETDEV_UNREGISTER => remove_interface(&info.dev.name),
-        _ => return NOTIFY_DONE,
-    }
-    NOTIFY_OK
-}
-
-static NOTIFIER: crate::netdev_notifier::NotifierBlock = crate::netdev_notifier::NotifierBlock {
-    notifier_call: netdevice_event,
-    priority: 0,
-};
-
-/// Register [`NOTIFIER`], with the first configured address.
-fn ensure_notifier() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if !DONE.swap(true, Ordering::AcqRel) {
-        let _ = crate::netdev_notifier::register_netdevice_notifier(&NOTIFIER);
-    }
 }
 
 /// Take an address from an advertised prefix, or refresh the lifetimes of

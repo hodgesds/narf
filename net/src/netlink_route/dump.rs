@@ -40,6 +40,7 @@ use super::{
     RTM_GETTFILTER, RTN_UNICAST,
 };
 
+use super::netconf::{self, RTM_GETNETCONF};
 use super::stats::{self, RTM_GETSTATS};
 
 pub const ERANGE: i32 = 34;
@@ -603,6 +604,8 @@ enum Dumpit {
     Nsid,
     /// `rtnl_stats_dump`.
     Stats,
+    /// `inet6_netconf_dump_devconf`, which `rtnl_dump_all` runs too.
+    Netconf6,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -635,6 +638,7 @@ fn registered(msg_type: u16, family: u8) -> Option<Dumpit> {
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => Dumpit::Nexthop,
         (RTM_GETNSID, 0) => Dumpit::Nsid,
         (RTM_GETSTATS, 0) => Dumpit::Stats,
+        (RTM_GETNETCONF, 0 | AF_INET6) => Dumpit::Netconf6,
         _ => return None,
     })
 }
@@ -663,6 +667,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETNEXTHOP
             | RTM_GETNSID
             | RTM_GETSTATS
+            | RTM_GETNETCONF
     )
 }
 
@@ -790,6 +795,7 @@ pub fn run(
         Dumpit::Nexthop => dump_nexthop(&mut dump),
         Dumpit::Nsid => dump_nsid(&mut dump),
         Dumpit::Stats => dump_stats(&mut dump),
+        Dumpit::Netconf6 => dump_netconf6(&mut dump),
     };
     let errno = match result {
         Ok(()) => 0,
@@ -1006,6 +1012,28 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
         d.push(message, 0);
     }
     d.links = links;
+    Ok(())
+}
+
+/// `inet6_netconf_dump_devconf`.
+fn dump_netconf6(d: &mut Dump<'_>) -> Result<(), i32> {
+    /// `sizeof(struct netconfmsg)`.
+    const NETCONFMSG_LEN: usize = 1;
+    if d.strict {
+        if !has_payload(d.req, NETCONFMSG_LEN) {
+            d.extack
+                .set("ipv6: Invalid header for netconf dump request");
+            return Err(EINVAL);
+        }
+        if has_attrs(d.req, NETCONFMSG_LEN) {
+            d.extack
+                .set("ipv6: Invalid data after header in netconf dump request");
+            return Err(EINVAL);
+        }
+    }
+    for message in netconf::dump(d.net_ns_id, &d.links, d.seq) {
+        d.push(message, 0);
+    }
     Ok(())
 }
 

@@ -11,6 +11,7 @@
 //!
 //! Stage-1 scope (RFC references on each submodule):
 //! - `addrs`  — per-iface address registry + lifetimes (RFC 4862 §5.5).
+//! - `conf`   — what a write to `net.ipv6.conf.*` does.
 //! - `route`  — longest-prefix-match table over IPv6 prefixes.
 //! - `ndp`    — Neighbor Discovery state machine (RFC 4861).
 //! - `slaac`  — Stateless Address Autoconfig + RFC 8981 privacy.
@@ -21,6 +22,7 @@
 //! - `timer`  — what retransmits, expires and collects the state above.
 
 pub mod addrs;
+pub mod conf;
 pub mod dhcpv6;
 pub(crate) mod exception;
 pub mod icmp6_sock;

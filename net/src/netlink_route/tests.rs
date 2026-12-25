@@ -2158,10 +2158,12 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
     let take = || -> Vec<(u64, u32, Vec<u8>)> {
         core::mem::take(&mut *CAPTURED.lock())
             .into_iter()
-            .filter(|(_, _, m)| {
-                m.get(20..24)
-                    .map(|i| i32::from_ne_bytes(i.try_into().unwrap()) as u32)
-                    == Some(ifindex)
+            .filter(|(_, group, m)| {
+                // RTNLGRP_LINK.
+                *group == 1
+                    && m.get(20..24)
+                        .map(|i| i32::from_ne_bytes(i.try_into().unwrap()) as u32)
+                        == Some(ifindex)
             })
             .collect()
     };

@@ -616,6 +616,19 @@ fn router_remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     });
 }
 
+/// `rt6_purge_dflt_routers`: the namespace has become a router. The default routes
+/// that others advertised go, but for those out of a device that listens to them
+/// whether or not it is a router itself (`accept_ra` 2).
+pub(super) fn purge_default_routers(net_ns_id: u64) {
+    use narf_lib::sysctl::ipv6::{device, Key};
+    for r in routers_in(net_ns_id) {
+        if device(&r.iface, Key::AcceptRa) != 2 {
+            router_remove_in(net_ns_id, &r.iface, &r.addr);
+            route::forget_learned_in(net_ns_id, &[0u8; 16], 0, &r.iface, Some(r.addr));
+        }
+    }
+}
+
 // ── Outbound message builders ───────────────────────────────────────
 
 /// Build a Router Solicitation body with a Source LL Address option.
@@ -814,7 +827,11 @@ pub fn on_ns_in(
         // otherwise the transmit path resolves it via the neighbor
         // cache (queueing + soliciting when it is not there yet).
         return NdRxResult::SendBody {
-            body: build_na(target, mac, false),
+            body: build_na(
+                target,
+                mac,
+                narf_lib::sysctl::ipv6::device_forwarding(iface),
+            ),
             src_ip: target,
             dst_ip: src_ip,
             dst_mac: sll.or(src_mac_opt),
