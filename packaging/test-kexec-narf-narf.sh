@@ -5,7 +5,7 @@
 #
 # QEMU NARF-to-NARF kexec harness (#4274 validation):
 #
-#   QEMU -> NARF bzImage (kernel + generated initramfs)
+#   QEMU -> NARF kernel ELF by PVH (kernel + generated initramfs)
 #        -> guest /init.sh runs: kexec -s -l /narf-bzimage
 #           --initrd=/initrd2.cpio --append=...; kexec -e
 #        -> NARF staging + AP park + DMA/MSI/IOMMU quiesce +
@@ -32,12 +32,14 @@ EXPECT='hello from a bare kernel'
 usage() {
     cat <<'EOF'
 Usage:
-  packaging/test-kexec-narf-narf.sh --bzimage PATH [options]
+  packaging/test-kexec-narf-narf.sh --kernel ELF --bzimage PATH [options]
   packaging/test-kexec-narf-narf.sh --self-test
   packaging/test-kexec-narf-narf.sh --classify LOG
 
 Options:
-  --bzimage PATH   NARF bzImage booted first and kexec'd into
+  --kernel ELF     NARF kernel that QEMU boots first. The bzImage
+                   has no BIOS boot code, so QEMU cannot start it
+  --bzimage PATH   NARF bzImage of the same build, kexec'd into
   --kexec PATH     kexec binary for the guest initramfs
   --busybox PATH   static busybox for the guest initramfs
   --guest-libs DIR loader/shared libs for a dynamic --kexec,
@@ -128,9 +130,10 @@ EOF
     echo "self-test PASS (classifier only; nothing booted)"
 }
 
-BZIMAGE='' KEXEC='' BUSYBOX='' GUEST_LIBS='' TIMEOUT=600 MEMORY=2048 CPUS=4 LOG=''
+KERNEL='' BZIMAGE='' KEXEC='' BUSYBOX='' GUEST_LIBS='' TIMEOUT=600 MEMORY=2048 CPUS=4 LOG=''
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --kernel) KERNEL=$2; shift 2 ;;
         --bzimage) BZIMAGE=$2; shift 2 ;;
         --kexec) KEXEC=$2; shift 2 ;;
         --busybox) BUSYBOX=$2; shift 2 ;;
@@ -146,6 +149,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ -n $KERNEL && -f $KERNEL ]] || { echo "--kernel ELF required" >&2; exit 2; }
+[[ $(head -c 4 "$KERNEL") == $'\x7fELF' ]] || { echo "--kernel $KERNEL is no ELF" >&2; exit 2; }
 [[ -n $BZIMAGE && -f $BZIMAGE ]] || { echo "--bzimage PATH required" >&2; exit 2; }
 KEXEC=${KEXEC:-$(command -v kexec || true)}
 BUSYBOX=${BUSYBOX:-$(command -v busybox || true)}
@@ -207,7 +212,7 @@ chmod +x "$WORK/stage1/init.sh"
 set +e
 timeout "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -smp "$CPUS" -m "$MEMORY" \
-    -kernel "$BZIMAGE" -initrd "$WORK/initrd1.cpio" \
+    -kernel "$KERNEL" -initrd "$WORK/initrd1.cpio" \
     -append "console=ttyS0 init=/bin/busybox -- sh /init.sh" \
     -serial "file:$LOG" -display none -no-reboot
 qemu_rc=$?

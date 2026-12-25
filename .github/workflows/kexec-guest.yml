@@ -177,16 +177,21 @@ jobs:
 
       - name: Emit NARF bzImage (kexec-demo static preset)
         run: |
+          set -o pipefail
           cargo narf build bzimage --arch=x86_64 --debug \
             --config kexec-demo \
             --append "console=ttyS0" \
-            --output /tmp/narf-bzImage
+            --output /tmp/narf-bzImage | tee /tmp/bzimage.txt
           cargo narf build bzimage --verify /tmp/narf-bzImage
-          ls -l /tmp/narf-bzImage
+          # The ELF of the same build, which QEMU boots first.
+          kernel=$(sed -n 's/^cargo narf build bzimage: kernel \(.*\) (SHA256 .*/\1/p' /tmp/bzimage.txt)
+          ln -s "$kernel" /tmp/narf-kernel
+          ls -lL /tmp/narf-bzImage /tmp/narf-kernel
 
       - name: NARF guest kexec into NARF (4 vCPUs, uname both sides)
         run: |
           packaging/test-kexec-narf-narf.sh \
+            --kernel /tmp/narf-kernel \
             --bzimage /tmp/narf-bzImage \
             --kexec /usr/sbin/kexec \
             --busybox /bin/busybox \
