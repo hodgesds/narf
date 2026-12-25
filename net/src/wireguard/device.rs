@@ -381,6 +381,7 @@ pub static WG_LINK_OPS: crate::netlink_route::link_ops::RtnlLinkOps =
         owns: is_wireguard,
         fill_info: |_| None,
         get_iflink: |name| crate::iface::lookup(name).map(|d| d.ifindex),
+        get_link_net: |_| None,
     };
 
 fn wg_validate(

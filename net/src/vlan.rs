@@ -915,6 +915,7 @@ pub static VLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: vlan_owns,
     fill_info: vlan_fill_info,
     get_iflink: vlan_get_iflink,
+    get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(vlan_get_iflink(name)),
 };
 
 /// What [`vlan_do_receive`] did with a tagged frame.

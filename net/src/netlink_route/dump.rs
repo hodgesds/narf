@@ -26,16 +26,18 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::link_ops::{LinkNet, LinkNets};
+use super::nsid::{self, net_by_id_capable};
 use super::{
-    build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
-    build_newroute_v6, build_newrule, build_newrule_fwmark, build_qdisc_messages, build_route_v6,
-    builtin_loopback_ipv6, enumerate_in, frame_message, ifindex_for_name_in, nlmsg_align,
-    parse_hdr, push_rtattr, rta_align, LinkInfo, NeighInfo, AF_INET, AF_INET6, EAFNOSUPPORT,
-    EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN,
-    NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE,
-    NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH,
-    RTM_GETNEXTHOP, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER,
-    RTN_LOCAL, RTN_UNICAST,
+    append_attr, build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
+    build_newroute, build_newroute_v6, build_newrule, build_newrule_fwmark, build_qdisc_messages,
+    build_route_v6, builtin_loopback_ipv6, enumerate_in, frame_message, ifindex_for_name_in,
+    links_seen_from, nlmsg_align, parse_hdr, push_rtattr, rta_align, LinkInfo, NeighInfo, AF_INET,
+    AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE,
+    NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
+    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
+    RTM_GETTCLASS, RTM_GETTFILTER, RTN_LOCAL, RTN_UNICAST,
 };
 
 pub const ERANGE: i32 = 34;
@@ -582,6 +584,8 @@ enum Dumpit {
     Mdb,
     /// `rtm_dump_nexthop`.
     Nexthop,
+    /// `rtnl_net_dumpid`.
+    Nsid,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -612,6 +616,7 @@ fn registered(msg_type: u16, family: u8) -> Option<Dumpit> {
         (RTM_GETADDRLABEL, AF_INET6) => Dumpit::AddrLabel,
         (RTM_GETMDB, AF_BRIDGE) => Dumpit::Mdb,
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => Dumpit::Nexthop,
+        (RTM_GETNSID, 0) => Dumpit::Nsid,
         _ => return None,
     })
 }
@@ -638,6 +643,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETADDRLABEL
             | RTM_GETMDB
             | RTM_GETNEXTHOP
+            | RTM_GETNSID
     )
 }
 
@@ -648,7 +654,11 @@ struct Dump<'a> {
     family: u8,
     seq: u32,
     strict: bool,
+    /// The sender's namespace.
     net_ns_id: u64,
+    nets: Option<&'a dyn LinkNets>,
+    /// The other namespace that the request asks about, and the sender's id for it.
+    target: Option<(LinkNet, i32)>,
     answer_flags: u16,
     extack: ExtAck,
     out: Vec<Vec<u8>>,
@@ -664,6 +674,31 @@ impl Dump<'_> {
         self.out.push(message);
     }
 
+    /// `rtnl_get_net_ns_capable`: the dump is of the namespace that the sender
+    /// calls `id`.
+    fn set_target(&mut self, id: i32) -> Result<(), i32> {
+        let net = net_by_id_capable(self.nets, self.net_ns_id, id)?;
+        let target = (net, id);
+        self.links = links_seen_from(self.net_ns_id, Some(&target));
+        self.target = Some(target);
+        Ok(())
+    }
+
+    /// The namespace that the dump is of.
+    fn net(&self) -> u64 {
+        self.target
+            .as_ref()
+            .map_or(self.net_ns_id, |(net, _)| net.net_ns_id)
+    }
+
+    /// [`Self::push`] with the id of [`Self::set_target`] as attribute `kind`.
+    fn push_target(&mut self, mut message: Vec<u8>, extra_flags: u16, kind: usize) {
+        if let Some((_, id)) = &self.target {
+            append_attr(&mut message, kind as u16, &id.to_ne_bytes());
+        }
+        self.push(message, extra_flags);
+    }
+
     /// `dev_get_by_index` in the request's namespace.
     fn dev_exists(&self, ifindex: u32) -> bool {
         self.links.iter().any(|link| link.ifindex == ifindex)
@@ -673,7 +708,13 @@ impl Dump<'_> {
 /// Build the complete reply for a dump request: `NLMSG_ERROR(-EOPNOTSUPP)`
 /// when no dumpit is registered, otherwise the dump's messages terminated by
 /// `NLMSG_DONE` carrying the dumpit's return value.
-pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u8>> {
+pub fn run(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    ext_ack: bool,
+    nets: Option<&dyn LinkNets>,
+) -> Vec<Vec<u8>> {
     let Some(hdr) = parse_hdr(req) else {
         return Vec::new();
     };
@@ -688,6 +729,8 @@ pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u
         seq: hdr.seq,
         strict,
         net_ns_id,
+        nets,
+        target: None,
         answer_flags: 0,
         extack: ExtAck::default(),
         out: Vec::new(),
@@ -722,6 +765,7 @@ pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u
         Dumpit::AddrLabel => dump_addrlabel(&mut dump),
         Dumpit::Mdb => dump_mdb(&mut dump),
         Dumpit::Nexthop => dump_nexthop(&mut dump),
+        Dumpit::Nsid => dump_nsid(&mut dump),
     };
     let errno = match result {
         Ok(()) => 0,
@@ -768,10 +812,32 @@ fn build_dump_done(seq: u32, errno: i32, answer_flags: u16, extack: Option<&ExtA
     frame_message(NLMSG_DONE, flags, seq, 0, &body)
 }
 
-/// `rtnl_get_net_ns_capable`: NARF assigns no peer netns ids
-/// (RTM_NEWNSID is not implemented), so `get_net_ns_by_id` never resolves one.
-fn target_netns(_netnsid: i32) -> Result<(), i32> {
-    Err(EINVAL)
+// ── RTM_GETNSID ─────────────────────────────────────────────────────────
+
+/// `rtnl_net_dumpid`.
+fn dump_nsid(d: &mut Dump<'_>) -> Result<(), i32> {
+    if d.strict {
+        let tb = nsid::parse_dump(d.req, &mut d.extack)?;
+        for (i, attr) in tb.iter().enumerate() {
+            let Some(attr) = *attr else { continue };
+            let attr_off = attr.0 - NLA_HDRLEN;
+            if i != nsid::NETNSA_TARGET_NSID {
+                d.extack
+                    .set_attr("Unsupported attribute in dump request", attr_off);
+                return Err(EINVAL);
+            }
+            if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
+                d.extack
+                    .set_attr("Invalid target network namespace id", attr_off);
+                return Err(err);
+            }
+        }
+    }
+    let target = d.target.as_ref().map(|(net, _)| net.net_ns_id);
+    for message in nsid::dump(d.net_ns_id, target, d.seq) {
+        d.push(message, 0);
+    }
+    Ok(())
 }
 
 // ── RTM_GETLINK ─────────────────────────────────────────────────────────
@@ -848,7 +914,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                 let Some(attr) = *attr else { continue };
                 match i {
                     IFLA_TARGET_NETNSID => {
-                        if let Err(err) = target_netns(attr_u32(d.req, attr) as i32) {
+                        if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
                             d.extack.set("Invalid target network namespace id");
                             return Err(err);
                         }
@@ -897,7 +963,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             continue;
         }
-        d.push(build_newlink(link, d.seq, 0), flags);
+        d.push_target(build_newlink(link, d.seq, 0), flags, IFLA_TARGET_NETNSID);
     }
     d.links = links;
     Ok(())
@@ -1051,7 +1117,7 @@ fn valid_dump_ifaddr_req(d: &mut Dump<'_>, v6: bool) -> Result<u32, i32> {
     for (i, attr) in tb.iter().enumerate() {
         let Some(attr) = *attr else { continue };
         if i == IFA_TARGET_NETNSID {
-            if let Err(err) = target_netns(attr_u32(d.req, attr) as i32) {
+            if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
                 d.extack.set(bad_netns);
                 return Err(err);
             }
@@ -1077,10 +1143,10 @@ fn dump_addr4(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    let (_links, addrs) = enumerate_in(d.net_ns_id);
+    let (_links, addrs) = enumerate_in(d.net());
     for addr in &addrs {
         if ifindex == 0 || addr.ifindex == ifindex {
-            d.push(build_newaddr(addr, d.seq, 0), flags);
+            d.push_target(build_newaddr(addr, d.seq, 0), flags, IFA_TARGET_NETNSID);
         }
     }
     Ok(())
@@ -1102,22 +1168,21 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     // A namespace's own `lo` holds `::1` only while it is up
     // (`addrconf_notify` → `init_loopback` on NETDEV_UP, `addrconf_ifdown`
     // on NETDEV_DOWN); the initial namespace's `lo` is always up.
-    let loopback_up =
-        d.net_ns_id == 0 || crate::iface::namespace_loopback(d.net_ns_id).is_none_or(|lo| lo.up);
+    let net = d.net();
+    let loopback_up = net == 0 || crate::iface::namespace_loopback(net).is_none_or(|lo| lo.up);
     if loopback_up && (ifindex == 0 || ifindex == 1) {
-        d.push(
-            build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0),
-            flags,
-        );
+        let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
+        d.push_target(message, flags, IFA_TARGET_NETNSID);
     }
-    // `inet6_dump_addr` walks the devices of the socket's namespace only.
-    for addr in crate::ipv6::addrs::list_all_in(d.net_ns_id) {
+    // `inet6_dump_addr` walks the devices of one namespace only.
+    for addr in crate::ipv6::addrs::list_all_in(net) {
         if addr.state == crate::ipv6::addrs::AddrState::Invalid {
             continue;
         }
-        if let Some(addr_ifindex) = ifindex_for_name_in(d.net_ns_id, &addr.iface) {
+        if let Some(addr_ifindex) = ifindex_for_name_in(net, &addr.iface) {
             if ifindex == 0 || ifindex == addr_ifindex {
-                d.push(build_newaddr_v6(&addr, addr_ifindex, d.seq, 0), flags);
+                let message = build_newaddr_v6(&addr, addr_ifindex, d.seq, 0);
+                d.push_target(message, flags, IFA_TARGET_NETNSID);
             }
         }
     }

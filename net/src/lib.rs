@@ -61,6 +61,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    netlink_route::nsid::remove_namespace(net_ns_id);
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
     // `default_device_ops` exits before the protocols: once its devices are
@@ -86,6 +87,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    // Last, so that nothing above gives it an id again.
+    netlink_route::nsid::removed_namespace(net_ns_id);
 }
 
 pub mod alt_proto;

@@ -438,7 +438,7 @@ fn getroute_dump_honors_table_filter() -> narf_kernel_test::TestResult {
     // `inet_dump_fib` applies rtm_table only under NETLINK_GET_STRICT_CHK
     // (`ip_valid_fib_dump_req`); a legacy dump ignores it and lets the caller
     // filter, as iproute2 does.
-    let replies = build_get_in(0, &request, true, false);
+    let replies = build_get_in(0, &request, true, false, None);
     narf_kernel_test::kt_assert_eq!(
         parse_hdr(replies.last().unwrap()).unwrap().msg_type,
         NLMSG_DONE
@@ -483,7 +483,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
         body[0] = AF_INET;
         body[5] = protocol;
         let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 64, 0, &body);
-        build_get_in(0, &request, true, false)
+        build_get_in(0, &request, true, false, None)
             .into_iter()
             .filter(|m| {
                 parse_hdr(m).is_some_and(|h| h.msg_type == RTM_NEWROUTE)
@@ -2232,6 +2232,7 @@ impl link_ops::LinkNets for NamedNets {
             link_ops::NetNsRef::Fd(1) => (NET_BY_FD, true),
             link_ops::NetNsRef::Pid(1) => (NET_BY_PID, true),
             link_ops::NetNsRef::Fd(2) => (NET_BY_PID, false),
+            link_ops::NetNsRef::Net(id) => (id, id != NET_BY_PID),
             link_ops::NetNsRef::Fd(_) => return Err(9),
             link_ops::NetNsRef::Pid(_) => return Err(ESRCH),
         };

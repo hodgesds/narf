@@ -9197,7 +9197,13 @@ impl SocketFile {
                     if let Err(error) = self.queue_netlink_replies(request, msgs) {
                         return SocketOpResult::Err(error);
                     }
-                    for (group, message) in notifications {
+                    for (group, mut message) in notifications {
+                        // `rtnl_net_notifyid` names the sender of the request.
+                        let kind = narf_net::netlink_route::RTM_NEWNSID.to_ne_bytes();
+                        if message.get(4..6) == Some(&kind[..]) {
+                            let messages = core::slice::from_mut(&mut message);
+                            Self::stamp_netlink_reply_portid(messages, dest_portid);
+                        }
                         Self::broadcast_netlink_route_kernel(self.net_ns_id(), group, &message);
                     }
                 }

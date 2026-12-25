@@ -617,6 +617,7 @@ pub static BOND_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_bond_master,
     fill_info: netlink::bond_fill_info,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {

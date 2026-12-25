@@ -583,6 +583,7 @@ pub static BRIDGE_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: bridge_owns,
     fill_info: bridge_fill_info,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 fn port_usable(dev: &NetIfaceSnapshot) -> bool {

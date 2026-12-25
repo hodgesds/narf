@@ -4,8 +4,8 @@
 // net/core/net_namespace.c (get_net_ns_by_pid, get_net_ns_by_fd).
 // Linux kernel credits: see LICENSES.md.
 
-//! The network namespaces that an rtnetlink request names for a device, by a
-//! process or by an open namespace file of the sending task.
+//! The network namespaces that an rtnetlink request names, by a process, by an
+//! open namespace file of the sending task or by an id of the socket's namespace.
 
 use super::SocketFile;
 use crate::handlers::{current_task_id, find_task_by_vpid};
@@ -31,6 +31,7 @@ impl LinkNets for SocketFile {
                         .ok_or(EBADF)?;
                 self.net_of_file(sender, &*file).ok_or(EINVAL)
             }
+            NetNsRef::Net(net_ns_id) => self.net_of_stack(sender, net_ns_id).ok_or(EINVAL),
         }
     }
 }
@@ -61,6 +62,20 @@ impl SocketFile {
             crate::namespaces::HeldNs::Net(ns) => Some(self.resolved_net(sender, ns.clone())),
             _ => None,
         }
+    }
+
+    /// The live namespace that the network stack calls `net_ns_id`.
+    fn net_of_stack(&self, sender: u64, net_ns_id: u64) -> Option<LinkNet> {
+        let ns = if net_ns_id == 0 {
+            crate::namespaces::initial_net_ns().clone()
+        } else {
+            let live = crate::namespaces::ns_tree_lookup_object(net_ns_id)?;
+            live.object
+                .into_any_arc()
+                .downcast::<crate::namespaces::NetNamespace>()
+                .ok()?
+        };
+        Some(self.resolved_net(sender, ns))
     }
 
     fn resolved_net(&self, sender: u64, ns: Arc<crate::namespaces::NetNamespace>) -> LinkNet {
@@ -95,6 +110,10 @@ impl SocketFile {
     }
 
     fn net_of_file(&self, _sender: u64, _file: &dyn narf_filesystem::FileOps) -> Option<LinkNet> {
+        None
+    }
+
+    fn net_of_stack(&self, _sender: u64, _net_ns_id: u64) -> Option<LinkNet> {
         None
     }
 }

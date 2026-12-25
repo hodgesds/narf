@@ -184,19 +184,16 @@ fn register_end(
 }
 
 /// `veth_newlink`: create both ends or neither. The peer is in the namespace
-/// its own attributes name, else in that of the request; one without
-/// attributes is where the device goes.
+/// its own attributes name, else as [`LinkReq::peer_net`] says.
 fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let peer = parse_peer(data)?;
     let named_net = match &peer {
-        Some(peer) => link_ops::requested_net(req.nets, peer.attrs)?,
+        Some(peer) => link_ops::peer_net(req.nets, peer.attrs)?,
         None => None,
     };
-    let peer_ns = match (&named_net, &peer) {
-        (Some(net), _) => net.net_ns_id,
-        (None, Some(_)) => req.net_ns_id,
-        (None, None) => req.target_ns.unwrap_or(req.net_ns_id),
-    };
+    let peer_ns = named_net
+        .as_ref()
+        .map_or_else(|| req.peer_net(peer.is_some()), |net| net.net_ns_id);
     let peer = peer.unwrap_or(PeerReq {
         name: None,
         address: None,
@@ -320,6 +317,7 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: veth_owns,
     fill_info: |_| None,
     get_iflink: veth_get_iflink,
+    get_link_net: |name| link_ops::net_of_iflink(veth_get_iflink(name)),
 };
 
 /// Every veth pair, for tests.

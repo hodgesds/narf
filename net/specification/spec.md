@@ -1449,8 +1449,10 @@ register with `try_register_with_context`).
 otherwise). A created device is in that namespace, or in the one that
 `IFLA_NET_NS_PID` or `IFLA_NET_NS_FD` names, over which opener and sender need
 CAP_NET_ADMIN (`EPERM`; `rtnl_link_get_net_capable`). The socket layer resolves
-them through `LinkNets`. More than one of these attributes is `EINVAL`, and so is
-an id (`IFLA_TARGET_NETNSID`, `IFLA_LINK_NETNSID`), because NARF assigns none.
+them through `LinkNets`. `IFLA_TARGET_NETNSID` names it by an id instead. More than
+one of these attributes is `EINVAL`, and so is an id that names nothing.
+`IFLA_LINK_NETNSID` is the namespace of the `IFLA_LINK` device, an id of the one that
+the new device is made in.
 `RTM_SETLINK` with one of them moves the device: it leaves its master and loses
 its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
 `RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
@@ -1460,8 +1462,23 @@ namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
 `/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
 `ESRCH`.
 
+A network namespace calls others by ids (`netlink_route::nsid`, `net->netns_ids`).
+`RTM_NEWNSID` gives one to the namespace that `NETNSA_PID` or `NETNSA_FD` names
+(`EEXIST` for an id or a namespace that has the other), `RTM_GETNSID` asks for it,
+also in the namespace that `NETNSA_TARGET_NSID` names, or lists all. The kernel
+assigns the lowest free id where a message has to name a namespace
+(`peernet2id_alloc`): `IFLA_LINK_NETNSID` of a device whose lower device or peer is in
+another one (`RtnlLinkOps::get_link_net`), and `IFLA_NEW_NETNSID` in the `RTM_DELLINK`
+of a device that moved. `RTNLGRP_NSID` hears of each new id and of the end of one
+with its namespace, which is the first that the others hear of that. `RTM_GETLINK`, `RTM_DELLINK` and the link and address dumps take
+`IFLA_TARGET_NETNSID` (`IFA_TARGET_NETNSID`) for the namespace to look in, which the
+sender must administer (`EACCES`). `IFLA_NEW_IFINDEX` names the ifindex that the
+device has: one that a device there has is `EBUSY`, any other is `EOPNOTSUPP`, for
+an ifindex never changes.
+
 The peer of a `veth` device takes its name, address, MTU, namespace, index and
-`IFF_UP` from `VETH_INFO_PEER`. The lower device of a `macvlan` is an Ethernet
+`IFF_UP` from `VETH_INFO_PEER`; one that names no namespace is in that of the link
+(`IFLA_LINK_NETNSID`, else the sender's). The lower device of a `macvlan` is an Ethernet
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
