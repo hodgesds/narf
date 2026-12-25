@@ -5243,6 +5243,79 @@ kernel_test_in!(
     smoke_abi_ipc_shm_address_space_teardown_closes_attachments
 );
 
+/// `dup_mmap` -> `shm_open`: the child of a plain `fork` has its parent's
+/// attachments, and they are counted: they stay when the parent detaches, and
+/// go with the child's exit. One under `MADV_DONTFORK` stays with the parent.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ipc_shm_fork_child_inherits_attachments() -> TestResult {
+    const MADV_DONTFORK: u64 = 10;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            narf_scheduler::__reset_queues_for_test();
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            // shmid64_ds::shm_nattch
+            let attached = || {
+                let mut stat = [0u8; 112];
+                call(
+                    Syscall::Shmctl.raw(),
+                    a2(id, IPC_STAT, stat.as_mut_ptr() as u64),
+                )
+                .filter(|ret| *ret == 0)
+                .map(|_| u64::from_ne_bytes(stat[88..96].try_into().unwrap()))
+            };
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+            };
+            let base = attach().ok_or("setup: shmat failed")?;
+            let own = attach().ok_or("setup: the second shmat failed")?;
+            let marked = call(Syscall::Madvise.raw(), a2(own, 4096, MADV_DONTFORK));
+            let forked_pid = call(Syscall::Fork.raw(), a0(0)).filter(|pid| *pid > 0);
+            let forked = attached();
+            let _ = call(Syscall::Shmdt.raw(), a0(own));
+            let detached = call(Syscall::Shmdt.raw(), a0(base));
+            let Some(pid) = forked_pid else {
+                let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+                return Err("fork failed");
+            };
+            let pid = pid as u64;
+            let kept = attached();
+
+            // The child never ran: end it here, attachments first as in its exit.
+            let child = crate::handlers::pid_to_task_raw(pid).unwrap_or(pid);
+            crate::handlers::shm_process_exit(pid, child);
+            let left = attached();
+            #[cfg(feature = "container")]
+            crate::namespaces::release_task(child);
+            let _ = crate::task::release_task(child);
+            narf_scheduler::__reset_queues_for_test();
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+
+            if marked != Some(0) {
+                return Err("setup: madvise failed");
+            }
+            if forked != Some(3) {
+                return Err("fork did not count exactly the child's attachment");
+            }
+            if detached != Some(0) || kept != Some(1) {
+                return Err("the child's attachment went with its parent's");
+            }
+            if left != Some(0) {
+                return Err("the child's attachment did not go with its exit");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_fork_child_inherits_attachments
+);
+
 // ── Shmctl ──────────────────────────────────────────────────────────
 //
 // shmctl(shmid, cmd, buf). IPC_RMID on an unknown id → -EINVAL; IPC_STAT
