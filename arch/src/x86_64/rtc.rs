@@ -57,7 +57,16 @@
 
 use core::sync::atomic::Ordering;
 
+use narf_lib::sync::IrqSafeSpinLock;
+
 use crate::x86_64::io_port::{inb, outb};
+
+/// Linux `rtc_lock`: who has the CMOS index and data ports. One access writes
+/// the index and then uses the data port, so everybody who runs beside others
+/// takes it: the RTC driver, firmware methods with a SystemCMOS region, the
+/// clock's suspend. The functions here do not; their callers hold it over what
+/// has to stay together.
+pub static RTC_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 const RTC_INDEX: u16 = 0x70;
 const RTC_DATA: u16 = 0x71;

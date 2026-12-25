@@ -22,7 +22,7 @@
 
 use core::{
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     task::Waker,
 };
 use narf_lib::sync::IrqSafeSpinLock;
@@ -261,6 +261,114 @@ pub fn rx_deferral_spec(cpu: u32) -> Option<narf_scheduler::TaskSpec> {
     let mut spec = pinned_softirq_spec(cpu);
     spec.class = narf_scheduler::SchedClass::Default;
     Some(spec)
+}
+
+/// The CPU for the receive pumps of a device that has no interrupt to follow.
+///
+/// Linux polls such a queue on one CPU too, the one of the timer that stands
+/// in for the interrupt. The pump must stay there: what GRO holds between two
+/// polls belongs to a CPU, and a pump that moved would leave it behind and
+/// overtake it. Any CPU will do, so the scheduler picks one that has room. A
+/// device with several polled queues asks once, for all of them, as each such
+/// pump keeps its CPU busy.
+pub fn polled_pump_cpu() -> u32 {
+    use narf_scheduler::affinity::{CpuId, CpuSet};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let here = narf_lib::percpu::current_cpu() as u32;
+    // Test boots run without work stealing, so there every task that may run
+    // anywhere starts on the CPU that spawns it, and so does this one.
+    if cfg!(feature = "kernel-test") {
+        return here;
+    }
+    let online = narf_scheduler::online_cpu_set().mask();
+    // Two idle devices that are probed one after the other do not share a CPU.
+    let turn = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    let first = online
+        .nth(turn % online.count().max(1))
+        .map_or(here, |cpu| cpu as u32);
+    narf_scheduler::select_fork_cpu(CpuSet::ALL, CpuId(first)).map_or(here, |cpu| cpu.0)
+}
+
+/// The task spec of a receive pump that polls without an interrupt: bound to
+/// [`polled_pump_cpu`], and sharing it with the tasks there, as nothing bounds
+/// how long such a pump runs.
+pub fn polled_pump_spec() -> narf_scheduler::TaskSpec {
+    use narf_scheduler::affinity::{Affinity, CpuId};
+    let mut spec = narf_scheduler::TaskSpec::kernel_any();
+    spec.affinity = Affinity::pinned(CpuId(polled_pump_cpu()));
+    spec
+}
+
+/// Keeps a queue's pump away from the device while the control path resets,
+/// suspends or resumes it: `napi_disable` and `napi_enable`.
+///
+/// The pump and the control path run on any two CPUs. The pump enters for the
+/// steps that touch the device, never across an `.await`; the control path
+/// stops it, which waits for a pass that is under way.
+#[derive(Debug, Default)]
+pub struct PollGate {
+    /// `NAPI_STATE_SCHED`: a pass is under way.
+    polling: AtomicBool,
+    /// Control paths that keep the pump out.
+    stopped: AtomicU32,
+}
+
+/// A pump's pass; it ends when this is dropped.
+#[derive(Debug)]
+#[must_use]
+pub struct PollPass<'a>(&'a PollGate);
+
+/// A stopped pump; it may go on when this is dropped (`napi_enable`).
+#[derive(Debug)]
+#[must_use]
+pub struct PollStopped<'a>(&'a PollGate);
+
+impl PollGate {
+    /// A gate with the pump enabled.
+    pub const fn new() -> Self {
+        Self {
+            polling: AtomicBool::new(false),
+            stopped: AtomicU32::new(0),
+        }
+    }
+
+    /// Pump: begin a pass. `None` while the control path keeps the pump out,
+    /// or another pump of the device is in its pass: yield and try again.
+    pub fn enter(&self) -> Option<PollPass<'_>> {
+        if self.stopped.load(Ordering::SeqCst) != 0 || self.polling.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let pass = PollPass(self);
+        // SeqCst on both flags on both sides: either this sees the stop, or
+        // `stop` sees the pass.
+        if self.stopped.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        Some(pass)
+    }
+
+    /// Control path: keep the pump out until the result is dropped. Waits for
+    /// the pass that is under way, so not to be called from inside one, nor
+    /// from an interrupt.
+    pub fn stop(&self) -> PollStopped<'_> {
+        self.stopped.fetch_add(1, Ordering::SeqCst);
+        while self.polling.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+        PollStopped(self)
+    }
+}
+
+impl Drop for PollPass<'_> {
+    fn drop(&mut self) {
+        self.0.polling.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for PollStopped<'_> {
+    fn drop(&mut self) {
+        self.0.stopped.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// One queue's ownership between its receive pump and its deferral task:
@@ -1000,6 +1108,51 @@ mod napi_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/napi", smoke_napi_poll_drain_and_budget);
+
+    /// `napi_disable` against a pass: neither side ever runs with the other,
+    /// and the pump is back once every control path has let go.
+    fn smoke_napi_poll_gate_excludes_control_path() -> TestResult {
+        let gate = PollGate::new();
+        let Some(pass) = gate.enter() else {
+            return TestResult::Fail("a free gate refused the pump");
+        };
+        if gate.enter().is_some() {
+            return TestResult::Fail("two passes of one device at once");
+        }
+        drop(pass);
+        let reset = gate.stop();
+        let suspend = gate.stop();
+        if gate.enter().is_some() {
+            return TestResult::Fail("the pump entered a stopped device");
+        }
+        drop(reset);
+        if gate.enter().is_some() {
+            return TestResult::Fail("the pump entered while one control path still held it");
+        }
+        drop(suspend);
+        // A refused pass must leave nothing behind that `stop` would wait for.
+        drop(gate.stop());
+        if gate.enter().is_none() {
+            return TestResult::Fail("the pump did not come back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/napi", smoke_napi_poll_gate_excludes_control_path);
+
+    /// A pump without an interrupt stays on one online CPU, so what GRO holds
+    /// for it is never left behind on another.
+    fn smoke_napi_polled_pump_keeps_one_cpu() -> TestResult {
+        let allowed = polled_pump_spec().affinity.allowed.mask();
+        if allowed.count() != 1 {
+            return TestResult::Fail("a polled pump may wander");
+        }
+        let online = narf_scheduler::online_cpu_set().mask();
+        if !allowed.nth(0).is_some_and(|cpu| online.contains(cpu)) {
+            return TestResult::Fail("a polled pump was bound to an offline CPU");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/napi", smoke_napi_polled_pump_keeps_one_cpu);
 
     fn smoke_napi_adaptive_itr() -> TestResult {
         // Idle stays at the lowest-latency interval.
