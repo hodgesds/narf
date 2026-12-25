@@ -16,13 +16,19 @@
 //! raise a #DB whose IRET unmasks NMIs on the NMI stack, and one the #DB
 //! handler hit would reuse the stack it runs on.
 //!
+//! The perf core's breakpoints ([`PerfBreakpoint`]) share the four registers. A
+//! ptrace breakpoint has the register of its number, and those of the perf core
+//! take what is left ([`compose`]); what a task may have in all is counted where
+//! they are made (`reserve_bp_slot`).
+//!
 //! Breakpoints only cover user addresses (ptrace's are `exclude_kernel`), so
 //! the kernel takes a #DB ([`kernel_trap`]) only when it touches a watched
 //! user address itself, or when user code did just before it entered the
-//! kernel. It is recorded in the task's virtual DR6 and otherwise ignored.
+//! kernel. It is recorded in the task's virtual DR6 or counted for the perf
+//! event ([`perf_hits`]), and otherwise ignored.
 //! Every DR and MSR access is bracketed by `compiler_fence(SeqCst)`.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 
@@ -39,10 +45,207 @@ const MSR_IA32_DEBUGCTL: u32 = 0x1D9;
 /// `DEBUGCTLMSR_BTF`: TF traps on branches, not on every instruction.
 const DEBUGCTL_BTF: u64 = 1 << 1;
 
-/// The DR7 armed on each CPU for the user task it runs; 0 when none is.
+/// The DR7 armed on each CPU; 0 when none is.
 static ARMED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The breakpoints that each CPU is to have. Only the CPU itself uses its entry,
+/// with interrupts masked or from its #DB handler.
+static WANTED: [Wanted; MAX_CPUS] = [const { Wanted::new() }; MAX_CPUS];
 /// Whether each CPU has `DEBUGCTL.BTF` set for the user task it runs.
 static BLOCKSTEP: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// `DR_GLOBAL_SLOWDOWN`: DR7's GE bit.
+const DR_GLOBAL_SLOWDOWN: u64 = 0x200;
+
+/// A breakpoint of the perf core (`arch_hw_breakpoint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfBreakpoint {
+    pub addr: u64,
+    /// The register's R/W and LEN fields as DR7 has them, R/W in the low two
+    /// bits.
+    pub control: u8,
+    /// The low bits of the address that do not matter, for a range that is
+    /// longer than eight bytes (`info->mask`), or 0. Needs [`bpext`].
+    pub mask: u64,
+}
+
+/// See [`WANTED`].
+#[derive(Debug)]
+struct Wanted {
+    /// DR0..DR3 and DR7 of the user task that the CPU runs.
+    task_addr: [AtomicU64; 4],
+    task_dr7: AtomicU64,
+    /// The perf core's, `perf_len` of them.
+    perf_addr: [AtomicU64; 4],
+    perf_control: [AtomicU8; 4],
+    perf_mask: [AtomicU64; 4],
+    perf_len: AtomicU8,
+    /// Which of the perf core's each register has: its number and 1 more.
+    held: [AtomicU8; 4],
+    /// The address mask that each register has.
+    mask: [AtomicU64; 4],
+}
+
+impl Wanted {
+    const fn new() -> Self {
+        Self {
+            task_addr: [const { AtomicU64::new(0) }; 4],
+            task_dr7: AtomicU64::new(0),
+            perf_addr: [const { AtomicU64::new(0) }; 4],
+            perf_control: [const { AtomicU8::new(0) }; 4],
+            perf_mask: [const { AtomicU64::new(0) }; 4],
+            perf_len: AtomicU8::new(0),
+            held: [const { AtomicU8::new(0) }; 4],
+            mask: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+}
+
+/// `X86_FEATURE_BPEXT`: whether a breakpoint can have an address mask.
+pub fn bpext() -> bool {
+    const ECX_BPEXT: u32 = 1 << 26;
+    // SAFETY: the extended leaf 0 is defined on every x86_64 processor, and
+    // leaf 1 where it says so.
+    unsafe {
+        super::microcode::vendor() == super::microcode::Vendor::Amd
+            && super::cpuid::cpuid(0x8000_0000, 0).0 >= 0x8000_0001
+            && super::cpuid::cpuid(0x8000_0001, 0).2 & ECX_BPEXT != 0
+    }
+}
+
+/// `amd_set_dr_addr_mask` for register `n` of this CPU.
+fn set_address_mask(n: usize, mask: u64) {
+    /// `MSR_F16H_DR0_ADDR_MASK` to `MSR_F16H_DR3_ADDR_MASK`.
+    const MASKS: [u32; 4] = [0xc001_1027, 0xc001_1019, 0xc001_101a, 0xc001_101b];
+    // From an interrupt or a call of another CPU as well.
+    let _ = super::msr::wrmsr_or_gp_nested(MASKS[n], mask);
+}
+
+/// DR0..DR3 and DR7 for the user task's `task_addr` and `task_dr7` with the perf
+/// core's breakpoints `perf` in the registers that the task leaves free, and
+/// which of those each register has: its number and 1 more, or 0.
+pub fn compose(
+    task_addr: [u64; 4],
+    task_dr7: u64,
+    perf: &[PerfBreakpoint],
+) -> ([u64; 4], u64, [u8; 4]) {
+    let mut addr = task_addr;
+    let mut dr7 = task_dr7;
+    let mut held = [0; 4];
+    let taken = enabled(task_dr7);
+    let mut rest = (1u8..).zip(perf);
+    for n in (0..4).filter(|n| taken & (1 << n) == 0) {
+        let Some((number, bp)) = rest.next() else {
+            break;
+        };
+        addr[n] = bp.addr;
+        dr7 &= !(0xf << (16 + 4 * n));
+        dr7 |= (u64::from(bp.control & 0xf) << (16 + 4 * n)) | (2 << (2 * n)) | DR_GLOBAL_SLOWDOWN;
+        held[n] = number;
+    }
+    (addr, dr7, held)
+}
+
+/// Load the registers of CPU `cpu` with what [`WANTED`] has for it. DR7 is clear
+/// while the others change.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`, with interrupts masked.
+unsafe fn reload(cpu: usize) {
+    let wanted = &WANTED[cpu];
+    // SAFETY: the caller's contract.
+    unsafe { disarm(cpu) };
+    let load = |cells: &[AtomicU64; 4]| {
+        [
+            cells[0].load(Ordering::Relaxed),
+            cells[1].load(Ordering::Relaxed),
+            cells[2].load(Ordering::Relaxed),
+            cells[3].load(Ordering::Relaxed),
+        ]
+    };
+    let mut perf = [PerfBreakpoint::default(); 4];
+    for (n, bp) in perf.iter_mut().enumerate() {
+        bp.addr = wanted.perf_addr[n].load(Ordering::Relaxed);
+        bp.control = wanted.perf_control[n].load(Ordering::Relaxed);
+        bp.mask = wanted.perf_mask[n].load(Ordering::Relaxed);
+    }
+    let len = usize::from(wanted.perf_len.load(Ordering::Relaxed)).min(4);
+    let (addr, dr7, held) = compose(
+        load(&wanted.task_addr),
+        wanted.task_dr7.load(Ordering::Relaxed),
+        &perf[..len],
+    );
+    for (n, number) in held.into_iter().enumerate() {
+        wanted.held[n].store(number, Ordering::Relaxed);
+        let mask = match number {
+            0 => 0,
+            number => perf[usize::from(number) - 1].mask,
+        };
+        if wanted.mask[n].swap(mask, Ordering::Relaxed) != mask {
+            set_address_mask(n, mask);
+        }
+    }
+    if dr7 == 0 {
+        return;
+    }
+    // DR7 last, and the per-CPU word before it: an NMI between the two finds
+    // DR7 still clear.
+    for (n, value) in addr.into_iter().enumerate() {
+        // SAFETY: CPL0 (the caller's contract).
+        unsafe { write_dr(n, value) };
+    }
+    ARMED[cpu].store(dr7, Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { write_dr(7, dr7) };
+}
+
+/// Make `perf` the perf core's breakpoints on CPU `cpu`: at most four, all on
+/// user addresses.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`, with interrupts masked.
+pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]) {
+    let wanted = &WANTED[cpu];
+    let len = perf.len().min(4);
+    if len == 0 && wanted.perf_len.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // The #DB handler finds the numbers of what is armed.
+    // SAFETY: the caller's contract.
+    unsafe { disarm(cpu) };
+    for (n, bp) in perf[..len].iter().enumerate() {
+        wanted.perf_addr[n].store(bp.addr, Ordering::Relaxed);
+        wanted.perf_control[n].store(bp.control, Ordering::Relaxed);
+        wanted.perf_mask[n].store(bp.mask, Ordering::Relaxed);
+    }
+    wanted.perf_len.store(len as u8, Ordering::Relaxed);
+    // SAFETY: the caller's contract.
+    unsafe { reload(cpu) };
+}
+
+/// Which of the perf core's breakpoints ([`set_perf_breakpoints`]) the
+/// `DR_TRAPn` bits in `dr6` say this CPU hit: a set of their numbers, and the
+/// bits that were for them.
+pub fn perf_hits(dr6: u64) -> (u8, u64) {
+    let wanted = &WANTED[narf_lib::percpu::current_cpu()];
+    let mut numbers = 0;
+    let mut bits = 0;
+    for (n, held) in wanted.held.iter().enumerate() {
+        let number = held.load(Ordering::Relaxed);
+        if dr6 & (1 << n) != 0 && number != 0 {
+            numbers |= 1 << (number - 1);
+            bits |= 1 << n;
+        }
+    }
+    (numbers, bits)
+}
+
+/// The DR7 of the user task that this CPU runs, without the perf core's
+/// breakpoints.
+pub fn task_dr7() -> u64 {
+    WANTED[narf_lib::percpu::current_cpu()]
+        .task_dr7
+        .load(Ordering::Relaxed)
+}
 
 /// A task's user debug state: the breakpoints its ptrace breakpoints arm
 /// (`thread.ptrace_bps` as `arch_install_hw_breakpoint` loads them), its
@@ -114,7 +317,7 @@ impl TaskDebug {
         let block = self.blockstep();
         if dr7 == 0
             && !block
-            && ARMED[cpu].load(Ordering::Relaxed) == 0
+            && WANTED[cpu].task_dr7.load(Ordering::Relaxed) == 0
             && !BLOCKSTEP[cpu].load(Ordering::Relaxed)
         {
             return;
@@ -127,19 +330,14 @@ impl TaskDebug {
     /// # Safety
     /// As [`TaskDebug::switch_in`], with interrupts masked.
     unsafe fn load(&self, cpu: usize, dr7: u64, block: bool) {
-        if dr7 != 0 {
-            // DR7 last, and the per-CPU word before it: an NMI between the
-            // two finds DR7 still clear.
-            for (n, cell) in self.addr.iter().enumerate() {
-                // SAFETY: CPL0 (the caller's contract).
-                unsafe { write_dr(n, cell.load(Ordering::Relaxed)) };
+        let wanted = &WANTED[cpu];
+        if dr7 != 0 || wanted.task_dr7.load(Ordering::Relaxed) != 0 {
+            for (cell, own) in wanted.task_addr.iter().zip(&self.addr) {
+                cell.store(own.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            ARMED[cpu].store(dr7, Ordering::Relaxed);
+            wanted.task_dr7.store(dr7, Ordering::Relaxed);
             // SAFETY: as above.
-            unsafe { write_dr(7, dr7) };
-        } else {
-            // SAFETY: as above.
-            unsafe { disarm(cpu) };
+            unsafe { reload(cpu) };
         }
         if BLOCKSTEP[cpu].load(Ordering::Relaxed) != block {
             // SAFETY: as above.
@@ -154,21 +352,61 @@ impl TaskDebug {
 /// # Safety
 /// CPL0, on CPU `cpu`, which the caller does not leave meanwhile.
 pub unsafe fn switch_out(cpu: usize) {
-    if ARMED[cpu].load(Ordering::Relaxed) == 0 && !BLOCKSTEP[cpu].load(Ordering::Relaxed) {
+    let task_dr7 = &WANTED[cpu].task_dr7;
+    if task_dr7.load(Ordering::Relaxed) == 0 && !BLOCKSTEP[cpu].load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: the caller's contract, with interrupts masked.
     narf_lib::sync::without_interrupts(|| unsafe {
-        disarm(cpu);
+        if task_dr7.swap(0, Ordering::Relaxed) != 0 {
+            reload(cpu);
+        }
         if BLOCKSTEP[cpu].load(Ordering::Relaxed) {
             set_btf(cpu, false);
         }
     });
 }
 
-/// The DR7 this CPU has armed for its user task.
+/// The DR7 this CPU has armed.
 pub fn armed() -> u64 {
     ARMED[narf_lib::percpu::current_cpu()].load(Ordering::Relaxed)
+}
+
+/// Arm this CPU's breakpoints again after a guest ran on it
+/// (`hw_breakpoint_restore`): #VMEXIT leaves DR7 with none enabled, and DR6 as
+/// the guest had it. DR0..DR3 are still the host's.
+///
+/// # Safety
+/// CPL0, where no interrupt comes in.
+pub unsafe fn rearm() {
+    let dr7 = armed();
+    if dr7 != 0 {
+        // SAFETY: the caller's contract; `dr7` is what `reload` loaded, for the
+        // addresses that DR0..DR3 have.
+        unsafe {
+            let _ = read_reset_dr6();
+            write_dr(7, dr7);
+        }
+    }
+}
+
+/// Load the debug registers of CPU `cpu` again (`hw_breakpoint_restore`), which a
+/// reset may have cleared since: all of DR0..DR3, DR7 and the address masks.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`, with interrupts masked, and not from the #DB handler.
+pub unsafe fn restore(cpu: usize) {
+    for (n, mask) in WANTED[cpu].mask.iter().enumerate() {
+        // The registers have this one or, after a reset, none.
+        if mask.swap(0, Ordering::Relaxed) != 0 {
+            set_address_mask(n, 0);
+        }
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        let _ = read_reset_dr6();
+        reload(cpu);
+    }
 }
 
 /// The processor cleared `DEBUGCTL.BTF` for a #DB from user mode (SDM:
@@ -495,6 +733,33 @@ pub const fn dr6_decode(dr6: u64) -> Dr6Status {
 pub fn hw_breakpoint_alloc_slot(used_mask: u32) -> Option<u32> {
     (0..4).find(|slot| used_mask & (1 << slot) == 0)
 }
+
+/// Breakpoints of the perf core take the registers that a task's ptrace
+/// breakpoints leave free, and leave those as they are.
+fn smoke_debugreg_perf_shares_registers() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let bp = |addr, control| PerfBreakpoint {
+        addr,
+        control,
+        mask: 0,
+    };
+    // The task has registers 0 (a write of 4 bytes) and 2 (an instruction).
+    let task_addr = [0x1000, 0, 0x2000, 0];
+    let task_dr7 = 2 | (0xd << 16) | (2 << 4) | DR_GLOBAL_SLOWDOWN;
+    let perf = [bp(0x3000, 0b1011), bp(0x4000, 0), bp(0x5000, 1)];
+    let (addr, dr7, held) = compose(task_addr, task_dr7, &perf);
+    if addr != [0x1000, 0x3000, 0x2000, 0x4000] || held != [0, 1, 0, 2] {
+        return TestResult::Fail("a perf breakpoint got the wrong register");
+    }
+    if dr7 != task_dr7 | (2 << 2) | (0b1011 << 20) | (2 << 6) {
+        return TestResult::Fail("DR7 does not say what the registers hold");
+    }
+    if compose(task_addr, task_dr7, &[]) != (task_addr, task_dr7, [0; 4]) {
+        return TestResult::Fail("a task's own breakpoints were changed");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("arch/debugreg", smoke_debugreg_perf_shares_registers);
 
 #[cfg(test)]
 mod wave3_perf_breakpoint_dr_tests {

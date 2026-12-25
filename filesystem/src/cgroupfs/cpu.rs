@@ -25,13 +25,13 @@
 //!   proportional to their effective weights. The scheduler charges
 //!   fair-class vruntime at `elapsed * 100 / effective_weight`.
 //! - **`cpu.max` (quota/period) + `cpu.max.burst`**: enforced. Every
-//!   level with a quota publishes a scheduler quota group; a member
-//!   carries up to four ancestor groups (most restrictive ratios win
-//!   past that depth) and every dispatch charges the shared group, so
-//!   the cap is per-cgroup across all threads/processes, throttling
-//!   the group for the rest of the period once quota (+burst carry) is
-//!   spent. `cpu.stat` reports the group's real
-//!   nr_periods/nr_throttled/throttled_usec.
+//!   level with a quota publishes a scheduler quota group that names
+//!   the next one above it; a member carries the nearest, and takes the
+//!   time for each run from that one and from all above, however many
+//!   there are. So each cap is per-cgroup across all threads/processes
+//!   and CPUs, throttling the group for the rest of the period once
+//!   quota (+burst carry) is spent. `cpu.stat` reports the group's real
+//!   nr_periods/nr_throttled/throttled_usec/nr_bursts/burst_usec.
 //! - **`cpu.idle`**: enforced. Idle on any ancestor demotes the
 //!   member's fair-class picks below non-idle fair peers.
 //! - **Attach/detach**: the chain walk calls `on_attach` leaf-first;
@@ -72,16 +72,16 @@ const FILES: &[&str] = &[
     "cpu.idle",
 ];
 
-/// Cycles → microseconds. The scheduler measures poll time in
-/// `narf_time` cycles; convert at read time for `cpu.stat`. Until a
-/// calibrated cycles-per-µs is plumbed through, treat 1 cycle ≈ 1 ns
-/// (TSC-like) and divide by 1000. This is an ACCOUNTING APPROXIMATION,
-/// not a calibrated figure — see the note on `cpu.stat` REAL-ness.
-const CYCLES_PER_USEC: u64 = 1000;
+/// Scheduler cycles in µs, by the calibrated clock that `cpu.max` is converted
+/// with.
+#[cfg(feature = "cgroup")]
+fn cycles_to_usec(cycles: u64) -> u64 {
+    narf_time::cycles_to_ns(cycles) / 1000
+}
 
-/// Unique id per `CpuState` instance: quota-group identity in the
-/// scheduler and leaf identity in [`LEAF_BY_KEY`]. Never reused, so a
-/// removed state's group can never alias a later cgroup's.
+/// Unique ids: one per `CpuState` instance, its leaf identity in
+/// [`LEAF_BY_KEY`], and one per quota group in the scheduler. Never reused, so
+/// a group that went can never alias a later one.
 static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Membership key (pid, or tid for a threaded placement) → id of the
@@ -112,6 +112,7 @@ impl Controller for CpuController {
             weight: IrqSafeSpinLock::new(100),
             // `cpu.max`: (quota, period); None quota = "max".
             quota: IrqSafeSpinLock::new(None),
+            group: AtomicU64::new(0),
             period: IrqSafeSpinLock::new(100_000),
             burst: IrqSafeSpinLock::new(0),
             idle: IrqSafeSpinLock::new(0),
@@ -137,6 +138,10 @@ pub struct CpuState {
     children: IrqSafeSpinLock<Vec<Weak<CpuState>>>,
     weight: IrqSafeSpinLock<u64>,
     quota: IrqSafeSpinLock<Option<u64>>,
+    /// The quota group of the `cpu.max` that is set, or was last; 0 before the
+    /// first one. A new one each time a limit is set where there was none, since
+    /// a task may refer to the one before. Read with `quota` locked.
+    group: AtomicU64,
     period: IrqSafeSpinLock<u64>,
     burst: IrqSafeSpinLock<u64>,
     idle: IrqSafeSpinLock<u64>,
@@ -169,7 +174,7 @@ impl Drop for CpuState {
                 clear_config(key);
             }
         }
-        publish_quota_group(self.id, None, 0, 0);
+        publish_quota_group(self.group.load(Ordering::Relaxed), None, 0, 0);
         super::drop_parents(self.parent.take(), |state| state.parent.take());
     }
 }
@@ -204,12 +209,20 @@ fn nice_to_weight(nice: i64) -> u64 {
     ((load * 100 + 512) / 1024).clamp(1, 10000)
 }
 
+/// Whether `now` has another value than `published` for a key of both. A key
+/// that came since was published by who made it.
+fn differs<V: Copy + PartialEq>(published: &[(u64, V)], now: &[(u64, V)]) -> bool {
+    let published: BTreeMap<u64, V> = published.iter().copied().collect();
+    now.iter()
+        .any(|(key, value)| published.get(key).is_some_and(|old| old != value))
+}
+
 /// One level's contribution to the effective config.
 struct Level {
     weight: u64,
     idle: bool,
-    /// (state id, quota, period) when this level sets a `cpu.max`.
-    quota: Option<(u64, u64, u64)>,
+    /// The level's quota group when it sets a `cpu.max`.
+    quota: Option<u64>,
 }
 
 impl CpuState {
@@ -223,10 +236,7 @@ impl CpuState {
         Level {
             weight: *self.weight.lock(),
             idle: *self.idle.lock() != 0,
-            quota: self
-                .quota
-                .lock()
-                .map(|quota| (self.id, quota, *self.period.lock())),
+            quota: self.own_quota_group(),
         }
     }
 
@@ -242,9 +252,8 @@ impl CpuState {
     }
 
     /// Resolve the effective scheduler config for a direct member:
-    /// normalised-product weight, any-ancestor idle, and the ancestor
-    /// quota groups (most restrictive ratios first, capped at the
-    /// scheduler's per-task group count).
+    /// normalised-product weight, any-ancestor idle, and the nearest quota
+    /// group, which leads to those above it.
     fn effective_config(&self, key: u64) -> narf_scheduler::CgroupCpuConfig {
         let levels = self.chain();
         // 100 * Π (w/100), in fixed point to keep deep chains exact
@@ -256,19 +265,10 @@ impl CpuState {
             weight = (weight * u128::from(level.weight) + 50) / 100;
             weight = weight.clamp(1, 10_000);
         }
-        let mut quotas: Vec<(u64, u64, u64)> = levels.iter().filter_map(|l| l.quota).collect();
-        // Most restrictive (smallest quota/period) first.
-        quotas.sort_by(|a, b| {
-            (u128::from(a.1) * u128::from(b.2)).cmp(&(u128::from(b.1) * u128::from(a.2)))
-        });
-        let mut groups = [0u64; narf_scheduler::CGROUP_CPU_MAX_QUOTAS];
-        for (slot, (id, _, _)) in groups.iter_mut().zip(quotas.iter()) {
-            *slot = *id;
-        }
         narf_scheduler::CgroupCpuConfig {
             weight: weight as u32,
             idle: levels.iter().any(|l| l.idle),
-            quotas: groups,
+            quota: levels.iter().find_map(|l| l.quota).unwrap_or(0),
             key,
             tid_key: 0,
         }
@@ -277,9 +277,18 @@ impl CpuState {
     /// Collect `(key, effective config)` for every direct member of
     /// this level, for one batched scheduler publication.
     fn collect_direct(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
-        for key in self.direct.lock().iter().copied() {
-            out.push((key, self.effective_config(key)));
+        let direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        if direct.is_empty() {
+            // The way up to the root is as long as userspace made it.
+            return;
         }
+        // The same for all of them but for the key.
+        let config = self.effective_config(0);
+        out.extend(
+            direct
+                .into_iter()
+                .map(|key| (key, narf_scheduler::CgroupCpuConfig { key, ..config })),
+        );
     }
 
     fn live_children(&self) -> Vec<Arc<CpuState>> {
@@ -289,28 +298,112 @@ impl CpuState {
 
     /// A tunable changed at this level: republish the whole subtree's
     /// recomputed effective configs (last-write-wins across levels is
-    /// gone — every write resolves the full chain).
+    /// gone — every write resolves the full chain). Another level may be
+    /// written at the same time, so what was published is compared with what
+    /// there is after it.
     fn reapply_subtree(&self) {
-        let mut updates = Vec::new();
-        self.collect_direct(&mut updates);
-        // The tree is as deep as userspace made it: no call per level.
-        let mut below = self.live_children();
-        while let Some(state) = below.pop() {
-            state.collect_direct(&mut updates);
-            below.extend(state.live_children());
-        }
-        if !updates.is_empty() {
-            push_configs(&updates);
+        let now = || {
+            let mut updates = Vec::new();
+            self.collect_direct(&mut updates);
+            // The tree is as deep as userspace made it: no call per level.
+            let mut below = self.live_children();
+            while let Some(state) = below.pop() {
+                state.collect_direct(&mut updates);
+                below.extend(state.live_children());
+            }
+            (self.quota_links(), updates)
+        };
+        let mut state = now();
+        loop {
+            link_quota_groups(&state.0);
+            if !state.1.is_empty() {
+                push_configs(&state.1);
+            }
+            let after = now();
+            if !differs(&state.0, &after.0) && !differs(&state.1, &after.1) {
+                break;
+            }
+            state = after;
         }
     }
 
-    fn publish_own_quota_group(&self) {
-        publish_quota_group(
-            self.id,
-            *self.quota.lock(),
-            *self.period.lock(),
-            *self.burst.lock(),
-        );
+    /// The quota group of this level, if it sets a `cpu.max`.
+    fn own_quota_group(&self) -> Option<u64> {
+        let quota = self.quota.lock();
+        quota.map(|_| self.group.load(Ordering::Relaxed))
+    }
+
+    /// The nearest quota group from this level up, 0 for none.
+    fn nearest_quota(&self) -> u64 {
+        let mut level = Some(self);
+        while let Some(state) = level {
+            if let Some(group) = state.own_quota_group() {
+                return group;
+            }
+            level = state.parent.as_deref();
+        }
+        0
+    }
+
+    /// Each quota group of this subtree with the next one above it, 0 for none.
+    fn quota_links(&self) -> Vec<(u64, u64)> {
+        let mut links = Vec::new();
+        // The levels below `state`, each with the nearest group above it.
+        let mut visit = |state: &CpuState, above: u64| -> Vec<(Arc<CpuState>, u64)> {
+            let own = state.own_quota_group();
+            if let Some(group) = own {
+                links.push((group, above));
+            }
+            let nearest = own.unwrap_or(above);
+            let children = state.live_children().into_iter();
+            children.map(|child| (child, nearest)).collect()
+        };
+        let above = self.parent.as_deref().map_or(0, CpuState::nearest_quota);
+        let mut stack = visit(self, above);
+        while let Some((state, above)) = stack.pop() {
+            stack.extend(visit(&state, above));
+        }
+        links
+    }
+
+    /// Set `cpu.max`. No member and no group is without the limits above it in
+    /// between: a new group is there before anything leads to it, and one that
+    /// goes is left first.
+    fn set_quota(&self, quota: Option<u64>, period: u64) {
+        let above = self.parent.as_deref().map_or(0, CpuState::nearest_quota);
+        let left = {
+            // In one go: whoever finds a quota here finds its group too.
+            let mut own = self.quota.lock();
+            *self.period.lock() = period;
+            let had = own.is_some();
+            *own = quota;
+            if quota.is_some() {
+                if !had {
+                    let group = NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed);
+                    self.group.store(group, Ordering::Relaxed);
+                }
+                let group = self.group.load(Ordering::Relaxed);
+                publish_quota_group(group, quota, period, *self.burst.lock());
+                if !had {
+                    link_quota_groups(&[(group, above)]);
+                }
+            }
+            (had && quota.is_none()).then(|| self.group.load(Ordering::Relaxed))
+        };
+        self.reapply_subtree();
+        if let Some(group) = left {
+            publish_quota_group(group, None, 0, 0);
+        }
+    }
+
+    /// The burst changed.
+    fn republish_quota_group(&self) {
+        // Under the lock: the last to publish has the last value.
+        let quota = self.quota.lock();
+        if quota.is_some() {
+            let group = self.group.load(Ordering::Relaxed);
+            publish_quota_group(group, *quota, *self.period.lock(), *self.burst.lock());
+        }
     }
 }
 
@@ -335,12 +428,20 @@ fn publish_quota_group(id: u64, quota: Option<u64>, period: u64, burst: u64) {
     narf_scheduler::set_cgroup_quota_group(id, quota, period, burst);
 }
 
+#[cfg(feature = "cgroup")]
+fn link_quota_groups(links: &[(u64, u64)]) {
+    narf_scheduler::link_cgroup_quota_groups(links);
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn link_quota_groups(_links: &[(u64, u64)]) {}
+
 #[cfg(not(feature = "cgroup"))]
 fn publish_quota_group(_id: u64, _quota: Option<u64>, _period: u64, _burst: u64) {}
 
 #[cfg(feature = "cgroup")]
 fn usage_usec(members: &[u64]) -> u64 {
-    narf_scheduler::cgroup_cycles_for(members) / CYCLES_PER_USEC
+    cycles_to_usec(narf_scheduler::cgroup_cycles_for(members))
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -352,7 +453,7 @@ fn usage_usec(_members: &[u64]) -> u64 {
 /// core scheduling while the tasks `members` ran.
 #[cfg(feature = "cgroup")]
 pub(super) fn members_forced_idle_usec(members: &[u64]) -> u64 {
-    narf_scheduler::cgroup_forced_idle_for(members) / CYCLES_PER_USEC
+    cycles_to_usec(narf_scheduler::cgroup_forced_idle_for(members))
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -376,7 +477,9 @@ pub(super) fn state_throttled_usec(state: &Arc<dyn ControllerState>) -> u64 {
     };
     #[cfg(feature = "cgroup")]
     {
-        narf_scheduler::cgroup_quota_stats(cpu.id).throttled_cycles / CYCLES_PER_USEC
+        cycles_to_usec(
+            narf_scheduler::cgroup_quota_stats(cpu.group.load(Ordering::Relaxed)).throttled_cycles,
+        )
     }
     #[cfg(not(feature = "cgroup"))]
     {
@@ -399,22 +502,26 @@ impl ControllerState for CpuState {
                 // user_usec/system_usec: the cooperative executor does
                 // not split per-task user vs kernel cycles, so report
                 // the total under usage_usec and leave the split at 0.
-                // nr_periods/nr_throttled/throttled_usec are this
+                // nr_periods/nr_throttled/throttled_usec and the bursts are this
                 // level's real quota-group counters (zero when no
                 // cpu.max is set here).
                 #[cfg(feature = "cgroup")]
-                let (nr_periods, nr_throttled, throttled_usec) = {
-                    let stats = narf_scheduler::cgroup_quota_stats(self.id);
+                let (nr_periods, nr_throttled, throttled_usec, nr_bursts, burst_usec) = {
+                    let stats =
+                        narf_scheduler::cgroup_quota_stats(self.group.load(Ordering::Relaxed));
                     (
                         stats.nr_periods,
                         stats.nr_throttled,
-                        stats.throttled_cycles / CYCLES_PER_USEC,
+                        cycles_to_usec(stats.throttled_cycles),
+                        stats.nr_bursts,
+                        cycles_to_usec(stats.burst_cycles),
                     )
                 };
                 #[cfg(not(feature = "cgroup"))]
-                let (nr_periods, nr_throttled, throttled_usec) = (0, 0, 0);
+                let (nr_periods, nr_throttled, throttled_usec, nr_bursts, burst_usec) =
+                    (0, 0, 0, 0, 0);
                 format!(
-                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\ncore_sched.force_idle_usec {forced_idle}\nnr_periods {nr_periods}\nnr_throttled {nr_throttled}\nthrottled_usec {throttled_usec}\n"
+                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\ncore_sched.force_idle_usec {forced_idle}\nnr_periods {nr_periods}\nnr_throttled {nr_throttled}\nthrottled_usec {throttled_usec}\nnr_bursts {nr_bursts}\nburst_usec {burst_usec}\n"
                 )
             }
             "cpu.weight" => format!("{}\n", *self.weight.lock()),
@@ -473,25 +580,28 @@ impl ControllerState for CpuState {
                     let quota = quota_text
                         .parse::<u64>()
                         .map_err(|_| FsError::InvalidData)?;
-                    if quota < 1_000 || *self.burst.lock() > quota {
+                    let burst = *self.burst.lock();
+                    if quota < 1_000 || !cfs_runtime_valid(quota, burst) {
                         return Err(FsError::InvalidData);
                     }
                     Some(quota)
                 };
                 // Commit only after the complete line validates.
-                *self.period.lock() = period;
-                *self.quota.lock() = quota;
-                self.publish_own_quota_group();
-                self.reapply_subtree();
+                self.set_quota(quota, period);
                 Ok(())
             }
             "cpu.max.burst" => {
                 let burst = text.parse::<u64>().map_err(|_| FsError::InvalidData)?;
-                if self.quota.lock().is_some_and(|quota| burst > quota) {
+                let quota = *self.quota.lock();
+                // `cpu_burst_write_u64`: it has to fit into nanoseconds, also
+                // without a quota.
+                if burst.checked_mul(1000).is_none()
+                    || quota.is_some_and(|quota| !cfs_runtime_valid(quota, burst))
+                {
                     return Err(FsError::InvalidData);
                 }
                 *self.burst.lock() = burst;
-                self.publish_own_quota_group();
+                self.republish_quota_group();
                 Ok(())
             }
             "cpu.idle" => {
@@ -532,7 +642,16 @@ impl ControllerState for CpuState {
         };
         if is_leaf {
             self.direct.lock().insert(pid);
-            push_configs(&[(pid, self.effective_config(pid))]);
+            // As in `reapply_subtree`, for a write to a level meanwhile.
+            let mut config = self.effective_config(pid);
+            loop {
+                push_configs(&[(pid, config)]);
+                let after = self.effective_config(pid);
+                if after == config {
+                    break;
+                }
+                config = after;
+            }
         }
     }
 
@@ -559,6 +678,17 @@ impl ControllerState for CpuState {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// What `tg_set_cfs_bandwidth` asks of a quota and its burst, in µs: no more
+/// than `max_cfs_runtime` together, and a burst no larger than the quota.
+fn cfs_runtime_valid(quota: u64, burst: u64) -> bool {
+    /// `MAX_BW`.
+    const MAX_CFS_RUNTIME_US: u64 = (1 << 44) - 1;
+    burst <= quota
+        && quota
+            .checked_add(burst)
+            .is_some_and(|sum| sum <= MAX_CFS_RUNTIME_US)
 }
 
 /// cgroup-v2 `cpu.max` / `cpu.weight` / `cpu.max.burst` domains

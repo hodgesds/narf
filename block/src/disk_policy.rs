@@ -1411,6 +1411,9 @@ impl BlockDeviceSync for PolicyGuard {
     fn is_read_only(&self) -> bool {
         !self.permits_write() || self.inner.is_read_only()
     }
+    fn open(&self) -> Option<crate::Opener> {
+        self.inner.open()
+    }
     /// Forwarded even when writes are refused: a flush carries no data and
     /// changes no media contents, it only drains the device's own cache.
     /// Sequenced behind the dispatch stage as the queued `flush` is, so

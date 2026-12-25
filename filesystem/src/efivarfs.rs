@@ -43,8 +43,8 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
-    DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance, FsStat, Mode,
-    Stat, FS_IMMUTABLE_FL,
+    DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance, FsStat,
+    IoctlContext, Mode, Stat, FS_IMMUTABLE_FL,
 };
 
 const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;
@@ -354,6 +354,7 @@ impl DirOps for EfivarRoot {
             Arc::new(EfivarFile {
                 inner: self.inner.clone(),
                 entry,
+                opener: None,
             }) as Arc<dyn FileOps>
         })
     }
@@ -398,6 +399,7 @@ impl DirOps for EfivarRoot {
             Ok(Arc::new(EfivarFile {
                 inner: self.inner.clone(),
                 entry,
+                opener: None,
             }) as Arc<dyn FileOps>)
         })
     }
@@ -436,15 +438,90 @@ impl DirOps for EfivarRoot {
     }
 }
 
+/// `user_struct::ratelimit`: how many reads each user but root has in a second
+/// (`alloc_uid`; `root_user` has no limit). Each read of a variable calls the
+/// firmware, which may stop every processor for the time.
+const READS_PER_SECOND: u32 = 100;
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// How many users are kept track of before all of them start anew.
+const MANY_USERS: usize = 1024;
+
+/// The start of a second and the reads in it.
+type Second = (u64, u32);
+
+/// The second of each user who has read a variable. It starts with a read.
+#[derive(Debug)]
+struct Reads {
+    by_user: BTreeMap<u32, Second>,
+}
+
+impl Reads {
+    const fn new() -> Self {
+        Self {
+            by_user: BTreeMap::new(),
+        }
+    }
+
+    /// `__ratelimit`. What it also returns is the caller's to drop.
+    fn admit(&mut self, uid: u32, now_ns: u64) -> (bool, BTreeMap<u32, Second>) {
+        let forgotten = if self.by_user.len() >= MANY_USERS && !self.by_user.contains_key(&uid) {
+            core::mem::take(&mut self.by_user)
+        } else {
+            BTreeMap::new()
+        };
+        let (since_ns, count) = self.by_user.entry(uid).or_insert((now_ns, 0));
+        if now_ns.saturating_sub(*since_ns) >= SECOND_NS {
+            *since_ns = now_ns;
+            *count = 0;
+        }
+        let admitted = *count < READS_PER_SECOND;
+        *count += u32::from(admitted);
+        (admitted, forgotten)
+    }
+}
+
+static READS: IrqSafeSpinLock<Reads> = IrqSafeSpinLock::new(Reads::new());
+
+/// Whether `uid` may read a variable now.
+fn may_read(uid: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let now_ns = narf_time::monotonic_ns();
+    // The guard goes with the statement, before what it gave is dropped.
+    let (admitted, _forgotten) = READS.lock().admit(uid, now_ns);
+    admitted
+}
+
 #[derive(Debug)]
 struct EfivarFile {
     inner: Arc<EfivarInner>,
     entry: Arc<VariableEntry>,
+    /// `file->f_cred->user`; `None` for the inode that a lookup gives.
+    opener: Option<u32>,
 }
 
 impl FileOps for EfivarFile {
+    fn open_with(
+        &self,
+        _flags: u32,
+        context: &dyn IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        Ok(Some(Arc::new(Self {
+            inner: self.inner.clone(),
+            entry: self.entry.clone(),
+            opener: context.uid(),
+        })))
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            if let Some(uid) = self.opener {
+                while !may_read(uid) {
+                    narf_time::sleep_ms(50).await;
+                }
+            }
             if !self.entry.committed.load(Ordering::Acquire) {
                 return Ok(0);
             }
@@ -558,6 +635,7 @@ impl FileOps for EfivarFile {
         (self.inner.uid, self.inner.gid)
     }
 
+    /// `efivarfs_fileattr_get`.
     fn inode_flags(&self) -> u32 {
         if self.entry.immutable.load(Ordering::Acquire) {
             FS_IMMUTABLE_FL
@@ -1003,6 +1081,26 @@ mod tests {
         {
             return TestResult::Fail("unknown firmware variable was not immutable by default");
         }
+        // The flags change where the caller's rights are checked, and by no
+        // other spelling of the request.
+        for cmd in [0x4008_6602, 0x4004_6602, 0x0000_6602] {
+            let answer = poll_once(protected_file.ioctl_async(cmd, 0, &0u64.to_ne_bytes(), 0));
+            if !matches!(answer, Some(Err(FsError::Unsupported)))
+                || protected_file.inode_flags() != FS_IMMUTABLE_FL
+            {
+                return TestResult::Fail("the file itself took an ioctl that sets flags");
+            }
+        }
+        let append = FileAttr {
+            flags: FS_IMMUTABLE_FL | crate::FS_APPEND_FL,
+            old_flags: FS_IMMUTABLE_FL,
+            ..FileAttr::default()
+        };
+        if poll_once(protected_file.fileattr_set(append))
+            != Some(Err(FsError::OperationNotSupported))
+        {
+            return TestResult::Fail("a flag that efivarfs does not have was taken");
+        }
         let clear = FileAttr {
             old_flags: FS_IMMUTABLE_FL,
             ..FileAttr::default()
@@ -1054,6 +1152,80 @@ mod tests {
     kernel_test_in!(
         "filesystem/efivarfs",
         smoke_efivarfs_immutable_create_delete_and_statfs
+    );
+
+    /// The user who opens a file.
+    struct Opener(u32);
+
+    impl IoctlContext for Opener {
+        fn read(&self, _address: u64, _destination: &mut [u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+        fn uid(&self) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    /// Each user but root has 100 reads in a second, and then waits.
+    fn smoke_efivarfs_reads_are_limited_per_user() -> TestResult {
+        const START: u64 = 5 * SECOND_NS;
+        let mut reads = Reads::new();
+        let mut admit = |uid: u32, now_ns: u64| reads.admit(uid, now_ns).0;
+        if !(0..READS_PER_SECOND).all(|_| admit(1000, START)) || admit(1000, START) {
+            return TestResult::Fail("a user does not have 100 reads");
+        }
+        if !admit(1001, START + SECOND_NS / 2) {
+            return TestResult::Fail("one user used up the reads of another");
+        }
+        if admit(1000, START + SECOND_NS - 1) {
+            return TestResult::Fail("new reads before the second was over");
+        }
+        if !admit(1000, START + SECOND_NS) {
+            return TestResult::Fail("no new reads after a second");
+        }
+        // The other user's second began later.
+        if !(1..READS_PER_SECOND).all(|_| admit(1001, START + SECOND_NS))
+            || admit(1001, START + SECOND_NS)
+        {
+            return TestResult::Fail("one user's second ended with another's");
+        }
+
+        // A user whom no other test runs as.
+        let fs = fake_fs();
+        let name = format!("BootOrder-{}", format_guid(EFI_GLOBAL_VARIABLE));
+        let Some(file) = fs.root().lookup(&name) else {
+            return TestResult::Fail("no variable to open");
+        };
+        let (Ok(Some(user)), Ok(Some(root))) = (
+            file.open_with(0, &Opener(64_123)),
+            file.open_with(0, &Opener(0)),
+        ) else {
+            return TestResult::Fail("efivarfs open failed");
+        };
+        if user.inode_key() != file.inode_key() {
+            return TestResult::Fail("an open file is another inode");
+        }
+        let mut bytes = [0u8; 8];
+        // More than enough, should a second go by meanwhile.
+        let waits =
+            (0..50 * READS_PER_SECOND).any(|_| poll_once(user.read(0, &mut bytes)).is_none());
+        if !waits {
+            return TestResult::Fail("a user reads variables without a limit");
+        }
+        if !(0..2 * READS_PER_SECOND).all(|_| poll_once(root.read(0, &mut bytes)) == Some(Ok(8))) {
+            return TestResult::Fail("root had to wait for a variable");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/efivarfs",
+        smoke_efivarfs_reads_are_limited_per_user
     );
 
     /// `narf.disks=` gates NVRAM writes: `root-ro` never writes, `root-rw` /

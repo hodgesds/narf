@@ -677,6 +677,8 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
     // the gate alone left a mid-read pump racing the
     // mode-set / SET_POWER exchange below.
     drain_pump().await;
+    // The release of a key that is down now may never come.
+    narf_input::evdev::ROUTER.release_keys();
     let driver = I2cHidDriver::from_descriptor(
         device.bus.clone(),
         device.addr,

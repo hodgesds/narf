@@ -133,7 +133,13 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
         return;
     }
     let base = VirtAddr::new(args.arg0);
-    match mprotect_core(&as_ref, base, len, prot, key) {
+    let watched = crate::perf_event::ProtectionChange::begin(&as_ref, args.arg0, len);
+    let changed = mprotect_core(&as_ref, base, len, prot, key);
+    if let Some(watched) = watched {
+        // Also after an error, up to which mappings may have changed.
+        watched.finish(&as_ref);
+    }
+    match changed {
         Ok(()) => {
             // Protections changed under any recorded batch (#737
             // step 2): the record must not restore pages under a

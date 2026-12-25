@@ -9,8 +9,6 @@
 //! whole command word, then those whose size field is a buffer length, then
 //! the `EVIOCGBIT` / `EVIOCGABS` / `EVIOCSABS` ranges. What matches nothing
 //! is `-EINVAL`, not `-ENOTTY`.
-//!
-//! LINUX-GAP: `EVIOCSREP` does not echo an `EV_REP` event to the clients.
 
 use alloc::vec::Vec;
 

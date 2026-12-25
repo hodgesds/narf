@@ -40,7 +40,7 @@
 //!   [`CgroupCpuConfig`] carried on the slot separately from
 //!   `Priority`/nice/RT priority. The cgroupfs controller resolves the
 //!   effective config from the whole ancestor chain (hierarchical
-//!   weight, any-ancestor idle, one quota group per ancestor
+//!   weight, any-ancestor idle, the quota group of the nearest
 //!   `cpu.max`) and publishes it here keyed by membership key (outer
 //!   pid, or Linux tid for a threaded override). Every thread of the
 //!   process folds the pid config in at enqueue/dispatch (a tid config
@@ -54,13 +54,13 @@
 //!   Enforcement: fair-class vruntime is charged at the entity
 //!   weight (nice weight scaled by `cpu.weight / 100`, reweighted
 //!   preserving lag on a weight change); `cpu.idle` demotes fair
-//!   picks below non-idle fair peers; `cpu.max` quota groups are
-//!   charged the real
-//!   elapsed of every member dispatch and report `Throttled`
-//!   eligibility (with the period-end replenishment deadline) once a
-//!   window's quota (+accumulated burst) is spent, so the existing
-//!   budget machinery parks the group until the next period and
-//!   preempts a running member at exhaustion.
+//!   picks below non-idle fair peers; before every run a member takes
+//!   a slice from its `cpu.max` quota group and from each one above,
+//!   and gives back what it did not run or owes what it ran beyond. A
+//!   group with nothing left reports `Throttled` eligibility (with the
+//!   deadline of the period that brings time again), so the existing
+//!   budget machinery parks its members until then and preempts a
+//!   running one at the end of its slice.
 //!
 //! Affinity updates use the scheduler's task-identity registry. A task
 //! that is *mid-poll* (popped onto the executor stack) observes the new
@@ -68,6 +68,7 @@
 //! `Poll::Pending`.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -323,36 +324,109 @@ fn bump_generation(key: u64) {
     }
 }
 
-/// One ancestor cgroup's `cpu.max` bandwidth group: quota/period/burst
-/// plus the shared window accounting every member charges. Linux
-/// `cfs_bandwidth`: the cap is on the group, so two threads of one
-/// process (or two processes in the cgroup) share one quota.
-#[derive(Clone, Copy, Debug)]
-struct QuotaGroup {
-    quota_cycles: u64,
+/// Linux `cfs_bandwidth_slack_period`: how soon a throttled group looks again
+/// for time that a run under way may give back.
+const SLACK_PERIOD_NS: u64 = 5_000_000;
+
+/// One cgroup's `cpu.max` bandwidth group, Linux `cfs_bandwidth`. The cap is on
+/// the group, so two threads of one process (or two processes in the cgroup)
+/// share one quota, on however many CPUs.
+///
+/// Each group has a lock of its own (`cfs_b->lock`), and nobody holds two of
+/// them, or another lock below one: the way up the levels lets go of one before
+/// it takes the next. So a deep hierarchy or a busy one costs its own tasks time,
+/// and no others.
+#[derive(Debug)]
+pub(crate) struct QuotaGroup {
+    pool: IrqSafeSpinLock<QuotaPool>,
+}
+
+/// The CPU time of a [`QuotaGroup`]: every period fills it up, and all members
+/// take slices from it before they run.
+#[derive(Debug, Default)]
+struct QuotaPool {
+    /// The next group above, if a level above sets a `cpu.max`. A member takes
+    /// its time from this one too, and so on up. [`QUOTA_GROUPS`] owns it.
+    parent: Weak<QuotaGroup>,
+    /// Cycles that a period adds to the pool.
+    quota: i64,
     period_cycles: u64,
-    burst_cycles: u64,
-    /// Start of the current window (cycle clock); 0 = not started.
+    /// `cpu.max.burst`: cycles the pool may hold beyond one quota.
+    burst: i64,
+    /// Start of the current period (cycle clock); 0 = not started.
     window_start: u64,
-    /// Real cycles charged by all members in the current window.
-    spent: u64,
-    /// Unused quota carried into this window, capped at `burst_cycles`
-    /// (Linux `cpu.max.burst` accumulation).
-    carry: u64,
+    /// Cycles left in the pool. Below 0 is what runs took beyond their slices,
+    /// which later periods pay back.
+    runtime: i64,
+    /// `runtime` as the last refill left it.
+    runtime_snap: i64,
+    /// Cycles that runs under way have taken as slices.
+    lent: i64,
     nr_periods: u64,
     nr_throttled: u64,
     throttled_cycles: u64,
-    /// When the current window's allowance ran out, while throttled.
+    nr_bursts: u64,
+    burst_cycles: u64,
+    /// When the pool ran out, while the group is throttled.
     exhausted_at: Option<u64>,
+    /// The last answer of [`quota_view`], for this group and all above it.
+    answer: Option<Answer>,
 }
 
 impl QuotaGroup {
-    fn allowance(&self) -> u64 {
-        self.quota_cycles.saturating_add(self.carry)
+    /// Let `change` act on the pool as it is at `now`.
+    fn with_pool<R>(&self, now: u64, change: impl FnOnce(&mut QuotaPool) -> R) -> R {
+        let mut pool = self.pool.lock();
+        pool.roll(now);
+        let had_time = pool.runtime > 0;
+        let result = change(&mut pool);
+        // As long as there is time before and after, every answer stays right.
+        if !had_time || pool.runtime <= 0 {
+            QUOTA_CHANGES.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl QuotaPool {
+    /// The most that the pool holds.
+    fn capacity(&self) -> i64 {
+        self.quota.saturating_add(self.burst)
     }
 
-    /// Roll the window forward to `now`, closing any throttled interval
-    /// and carrying unused quota (up to burst) into the new window.
+    /// When the next period begins.
+    fn period_end(&self) -> u64 {
+        self.window_start.saturating_add(self.period_cycles)
+    }
+
+    /// How many periods have to begin before there is time in the pool.
+    fn periods_to_wait(&self) -> u64 {
+        if self.runtime > 0 {
+            0
+        } else {
+            self.runtime.unsigned_abs() / self.quota.max(1).unsigned_abs() + 1
+        }
+    }
+
+    /// `__refill_cfs_bandwidth_runtime`, for a first period and `more` after
+    /// it.
+    fn refill(&mut self, more: u64) {
+        // Beyond its quota the last period lived on what earlier ones left.
+        let after = self.runtime.max(0).saturating_add(self.quota);
+        let burst = self.runtime_snap.saturating_sub(after);
+        if burst > 0 {
+            self.nr_bursts = self.nr_bursts.saturating_add(1);
+            self.burst_cycles = self.burst_cycles.saturating_add(burst.unsigned_abs());
+        }
+        let periods = i64::try_from(more).unwrap_or(i64::MAX).saturating_add(1);
+        self.runtime = self
+            .runtime
+            .saturating_add(self.quota.saturating_mul(periods))
+            .min(self.capacity());
+        self.runtime_snap = self.runtime;
+    }
+
+    /// Begin the period that `now` is in (`do_sched_cfs_period_timer`).
     fn roll(&mut self, now: u64) {
         if self.period_cycles == 0 {
             return;
@@ -361,71 +435,165 @@ impl QuotaGroup {
             self.window_start = now;
             return;
         }
-        let window_end = self.window_start.saturating_add(self.period_cycles);
-        if now < window_end {
+        let begun = now.saturating_sub(self.window_start) / self.period_cycles;
+        if begun == 0 {
             return;
         }
-        if let Some(since) = self.exhausted_at.take() {
-            self.throttled_cycles = self
-                .throttled_cycles
-                .saturating_add(window_end.saturating_sub(since));
-        }
-        let periods = (now - self.window_start) / self.period_cycles;
+        // Linux's period timer goes on for two periods in which nobody waits
+        // (`cfs_b->idle`), and what those bring is all that is kept.
+        let wait = self.periods_to_wait();
+        let periods = begun.min(wait.saturating_add(2));
+        self.refill(periods - 1);
         self.nr_periods = self.nr_periods.saturating_add(periods);
-        // Unused allowance accumulates toward burst across idle periods
-        // too: each elapsed period adds its quota to the carry pool.
-        let unused = self
-            .allowance()
-            .saturating_sub(self.spent)
-            .saturating_add(self.quota_cycles.saturating_mul(periods - 1));
-        self.carry = unused.min(self.burst_cycles);
-        self.spent = 0;
+        if let Some(since) = self.exhausted_at {
+            // The period in which it ran out is counted already.
+            if self.runtime > 0 {
+                let until = self
+                    .window_start
+                    .saturating_add(self.period_cycles.saturating_mul(wait));
+                self.nr_throttled = self.nr_throttled.saturating_add(wait.saturating_sub(1));
+                self.throttled_until(since, until);
+            } else {
+                self.nr_throttled = self.nr_throttled.saturating_add(periods);
+            }
+        }
         self.window_start = self
             .window_start
-            .saturating_add(self.period_cycles.saturating_mul(periods));
+            .saturating_add(self.period_cycles.saturating_mul(begun));
     }
 
-    /// Whether the window that `now` is in has no allowance left, without
-    /// rolling it forward.
+    /// Whether the pool stays empty at `now` until a later period. Changes
+    /// nothing.
     fn exhausted(&self, now: u64) -> bool {
-        let window_end = self.window_start.saturating_add(self.period_cycles);
-        self.spent >= self.allowance() && (self.period_cycles == 0 || now < window_end)
+        let wait = self.periods_to_wait();
+        wait != 0
+            && now
+                < self
+                    .window_start
+                    .saturating_add(self.period_cycles.saturating_mul(wait))
     }
 
-    fn charge(&mut self, elapsed: u64, now: u64) {
-        self.roll(now);
-        let was_exhausted = self.spent >= self.allowance();
-        self.spent = self.spent.saturating_add(elapsed);
-        if !was_exhausted && self.spent >= self.allowance() && self.exhausted_at.is_none() {
-            self.nr_throttled = self.nr_throttled.saturating_add(1);
-            self.exhausted_at = Some(now);
-        }
+    /// The group, throttled since `since`, has time again from `until` on.
+    fn throttled_until(&mut self, since: u64, until: u64) {
+        self.throttled_cycles = self
+            .throttled_cycles
+            .saturating_add(until.saturating_sub(since));
+        self.exhausted_at = None;
     }
 
-    /// `(remaining_cycles, replenish_at)` at `now`, rolling the window.
-    fn view(&mut self, now: u64) -> (u64, u64) {
+    /// Lend a run `wanted` cycles, or as many as there are.
+    fn lend(&mut self, wanted: i64) -> i64 {
+        let cycles = wanted.min(self.runtime.max(0));
+        self.runtime -= cycles;
+        self.lent = self.lent.saturating_add(cycles);
+        cycles
+    }
+
+    /// A run that was lent `lent` cycles ran for `used`.
+    fn settle(&mut self, lent: i64, used: i64) {
+        self.lent -= lent;
+        self.runtime = self
+            .runtime
+            .saturating_add(lent)
+            .saturating_sub(used)
+            .min(self.capacity());
+    }
+
+    /// What a member that wants to run finds in this pool alone at `now`, after
+    /// so many `changes`.
+    fn view(&mut self, changes: u64, now: u64) -> Answer {
         self.roll(now);
-        let remaining = self.allowance().saturating_sub(self.spent);
-        if remaining > 0 {
-            if let Some(since) = self.exhausted_at.take() {
-                // Quota was raised (or burst granted) mid-window.
-                self.throttled_cycles = self
-                    .throttled_cycles
-                    .saturating_add(now.saturating_sub(since));
+        if self.runtime > 0 {
+            if let Some(since) = self.exhausted_at {
+                // More quota, or a slice that came back.
+                self.throttled_until(since, now);
             }
+            return Answer {
+                changes,
+                at: now,
+                until: self.period_end(),
+                remaining: self.runtime.unsigned_abs(),
+                again_at: None,
+            };
+        }
+        let mut again_at = self
+            .window_start
+            .saturating_add(self.period_cycles.saturating_mul(self.periods_to_wait()));
+        if self.runtime.saturating_add(self.lent) > 0 {
+            let slack = narf_time::ns_to_cycles(SLACK_PERIOD_NS);
+            again_at = again_at.min(now.saturating_add(slack));
         } else if self.exhausted_at.is_none() {
             self.nr_throttled = self.nr_throttled.saturating_add(1);
             self.exhausted_at = Some(now);
         }
-        (
-            remaining,
-            self.window_start.saturating_add(self.period_cycles),
-        )
+        Answer {
+            changes,
+            at: now,
+            until: again_at,
+            remaining: 0,
+            again_at: Some(again_at),
+        }
+    }
+
+    /// The last answer, if it still holds. A look through a queue asks for all of
+    /// its tasks at one moment, and what was found since then does for each of
+    /// them: else each would walk the whole way up again, with the queue locked,
+    /// while pools run out and fill elsewhere.
+    fn known_answer(&self, changes: u64, now: u64) -> Option<Answer> {
+        self.answer
+            .filter(|known| now < known.until && (known.changes == changes || known.at >= now))
     }
 }
 
-static QUOTA_GROUPS: IrqSafeSpinLock<BTreeMap<u64, QuotaGroup>> =
+/// The groups by the ids that their cgroups gave them. The lock is held for one
+/// look or one change, never for a way up the levels, and not at all when a task
+/// is picked: a slot refers to its group itself.
+static QUOTA_GROUPS: IrqSafeSpinLock<BTreeMap<u64, Arc<QuotaGroup>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
+
+/// How often a pool ran out or got time again, other than by a new period, or a
+/// link between two groups changed. It moves before the lock of the group that
+/// changed is free.
+static QUOTA_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// What [`quota_view`] found for a group and all above it.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    /// It holds after this many [`QUOTA_CHANGES`], and before the moment `until`.
+    changes: u64,
+    /// The moment it was asked for. It does for whoever asks for this one or one
+    /// before it, also when something has changed since.
+    at: u64,
+    until: u64,
+    /// The least that a level had when it was asked, 0 if one has nothing.
+    remaining: u64,
+    /// When to ask again, if one has nothing.
+    again_at: Option<u64>,
+}
+
+impl Answer {
+    fn view(&self) -> BudgetView {
+        BudgetView {
+            eligibility: if self.again_at.is_some() {
+                BudgetEligibility::Throttled
+            } else {
+                BudgetEligibility::Eligible
+            },
+            remaining_cycles: self.remaining,
+            replenish_at_cycles: self.again_at,
+            borrowed_cycles: 0,
+            debt_cycles: 0,
+        }
+    }
+}
+
+/// The group that is published as `id`.
+pub(crate) fn quota_group(id: u64) -> Option<Arc<QuotaGroup>> {
+    if id == 0 {
+        return None;
+    }
+    QUOTA_GROUPS.lock().get(&id).cloned()
+}
 
 /// Bandwidth counters for one quota group, for `cpu.stat`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -433,58 +601,129 @@ pub struct CgroupQuotaStats {
     pub nr_periods: u64,
     pub nr_throttled: u64,
     pub throttled_cycles: u64,
+    pub nr_bursts: u64,
+    pub burst_cycles: u64,
 }
 
 /// Publish (or, with `quota_us = None`, withdraw) the `cpu.max` group
-/// `group` — one per cgroup level that sets a quota. Re-publishing with
-/// new limits keeps the live window accounting and stats, so a quota
-/// write takes effect in the current window like Linux's
-/// `sched_cfs_bandwidth` update. Times are the cgroupfs µs values,
-/// converted to the scheduler cycle clock here.
+/// `group` — one per cgroup level that sets a quota, linked to the next one
+/// above it by [`link_cgroup_quota_groups`]. As in Linux's
+/// `tg_set_cfs_bandwidth`, a write adds a quota to the pool and forgives what
+/// the group owed, the period goes on, and throttled members look again. Times
+/// are the cgroupfs µs values, converted to the scheduler cycle clock here.
 pub fn set_cgroup_quota_group(group: u64, quota_us: Option<u64>, period_us: u64, burst_us: u64) {
     if group == 0 {
         return;
     }
-    let mut groups = QUOTA_GROUPS.lock();
-    match quota_us {
-        None => {
-            groups.remove(&group);
+    let Some(quota_us) = quota_us else {
+        let gone = QUOTA_GROUPS.lock().remove(&group);
+        // Nobody waits for one that was not there.
+        if gone.is_some() {
+            resched_for_waiting_members();
         }
-        Some(quota_us) => {
-            let entry = groups.entry(group).or_insert(QuotaGroup {
-                quota_cycles: 0,
-                period_cycles: 0,
-                burst_cycles: 0,
-                window_start: 0,
-                spent: 0,
-                carry: 0,
-                nr_periods: 0,
-                nr_throttled: 0,
-                throttled_cycles: 0,
-                exhausted_at: None,
-            });
-            entry.quota_cycles = narf_time::ns_to_cycles(quota_us.saturating_mul(1000));
-            entry.period_cycles = narf_time::ns_to_cycles(period_us.saturating_mul(1000));
-            entry.burst_cycles = narf_time::ns_to_cycles(burst_us.saturating_mul(1000));
-            entry.carry = entry.carry.min(entry.burst_cycles);
+        return;
+    };
+    let cycles = |us: u64| narf_time::ns_to_cycles(us.saturating_mul(1000));
+    // `max_cfs_runtime` leaves room for this in 64 bits.
+    let signed = |us: u64| i64::try_from(cycles(us)).unwrap_or(i64::MAX);
+    let now = narf_time::now_cycles();
+    let new = || {
+        Arc::new(QuotaGroup {
+            pool: IrqSafeSpinLock::new(QuotaPool::default()),
+        })
+    };
+    let group = QUOTA_GROUPS.lock().entry(group).or_insert_with(new).clone();
+    group.with_pool(now, |pool| {
+        pool.quota = signed(quota_us).max(1);
+        pool.period_cycles = cycles(period_us);
+        pool.burst = signed(burst_us);
+        pool.runtime = pool
+            .runtime
+            .max(0)
+            .saturating_add(pool.quota)
+            .min(pool.capacity());
+        pool.runtime_snap = pool.runtime;
+        if let Some(since) = pool.exhausted_at {
+            pool.throttled_until(since, now);
+        }
+    });
+    resched_for_waiting_members();
+}
+
+/// Have each CPU look again that has a queued task which a `cpu.max` may hold.
+/// The others go on undisturbed.
+fn resched_for_waiting_members() {
+    for (cpu, queue) in READY.iter().enumerate() {
+        let waits = queue.lock().as_ref().is_some_and(|slots| {
+            slots.iter().any(|slot| {
+                slot.spec.cgroup.quota != 0 && slot.awake.at_user.load(Ordering::Acquire)
+            })
+        });
+        if waits {
+            look_through_queue(cpu);
         }
     }
 }
 
+/// Have `cpu`, which may be this one, look through its queue again
+/// (`resched_curr`).
+fn look_through_queue(cpu: usize) {
+    if cpu == narf_lib::percpu::current_cpu() {
+        crate::resched_current();
+    } else {
+        crate::resched_remote(cpu as u32);
+    }
+}
+
+/// Name for each `(group, parent)` the next group above `group`, 0 for none: a
+/// member of `group` takes its time from both, and from all that are above.
+/// Groups that are not published are passed over.
+pub fn link_cgroup_quota_groups(links: &[(u64, u64)]) {
+    for &(group, above) in links {
+        let Some(group) = quota_group(group) else {
+            continue;
+        };
+        let above = quota_group(above);
+        let parent = above.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        let mut pool = group.pool.lock();
+        if pool.parent.ptr_eq(&parent) {
+            // Every answer stays right.
+            continue;
+        }
+        pool.parent = parent;
+        QUOTA_CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many groups a member of `group` takes its time from.
+#[doc(hidden)]
+pub fn __quota_levels_for_test(group: u64) -> usize {
+    let mut levels = 0;
+    let mut next = quota_group(group);
+    while let Some(level) = next {
+        levels += 1;
+        next = level.pool.lock().parent.upgrade();
+    }
+    levels
+}
+
 /// Current bandwidth counters for `group` (zeroes when unpublished).
 pub fn cgroup_quota_stats(group: u64) -> CgroupQuotaStats {
+    let Some(group) = quota_group(group) else {
+        return CgroupQuotaStats::default();
+    };
     let now = narf_time::now_cycles();
-    let mut groups = QUOTA_GROUPS.lock();
-    match groups.get_mut(&group) {
-        Some(g) => {
-            let _ = g.view(now);
-            CgroupQuotaStats {
-                nr_periods: g.nr_periods,
-                nr_throttled: g.nr_throttled,
-                throttled_cycles: g.throttled_cycles,
-            }
-        }
-        None => CgroupQuotaStats::default(),
+    let mut pool = group.pool.lock();
+    pool.roll(now);
+    let throttled = pool
+        .exhausted_at
+        .map_or(0, |since| now.saturating_sub(since));
+    CgroupQuotaStats {
+        nr_periods: pool.nr_periods,
+        nr_throttled: pool.nr_throttled,
+        throttled_cycles: pool.throttled_cycles.saturating_add(throttled),
+        nr_bursts: pool.nr_bursts,
+        burst_cycles: pool.burst_cycles,
     }
 }
 
@@ -553,61 +792,109 @@ pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
         })
         .collect();
     for (cpu, q) in READY.iter().enumerate() {
-        let mut g = q.lock();
-        if let Some(ref mut dq) = *g {
-            for slot in dq.iter_mut() {
-                update_slot_cgroup(slot, cpu, &changed, &mains);
-                crate::publish_class_fifo_shape(cpu, slot);
+        let mut look_again = false;
+        {
+            let mut g = q.lock();
+            if let Some(ref mut dq) = *g {
+                for slot in dq.iter_mut() {
+                    let limited = slot.spec.cgroup.quota != 0;
+                    look_again |= update_slot_cgroup(slot, cpu, &changed, &mains) && limited;
+                    crate::publish_class_fifo_shape(cpu, slot);
+                }
             }
+        }
+        // `sched_move_task`: a task that waited for the time of its old group may
+        // run now, and its CPU may sleep until that group has some.
+        if look_again {
+            look_through_queue(cpu);
         }
     }
     for (cpu, q) in PARKED.iter().enumerate() {
         let mut g = q.lock();
         if let Some(ref mut parked) = *g {
             for entry in parked.values_mut() {
-                update_slot_cgroup(&mut entry.slot, cpu, &changed, &mains);
+                let _ = update_slot_cgroup(&mut entry.slot, cpu, &changed, &mains);
             }
+        }
+    }
+    // A task that is running took no slice from a limit that is new to it, and
+    // may have no other reason to end its run.
+    changed.retain(|(_, config)| config.quota != 0);
+    if changed.is_empty() {
+        return true;
+    }
+    // Pairs with the fence of the CPU that dispatches the task: it sees the new
+    // generation, or this sees the task.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let limited = |key: Option<u64>| {
+        key.is_some_and(|key| changed.iter().any(|(limited, _)| *limited == key))
+    };
+    for cpu in crate::online_cpu_set().iter() {
+        let task = crate::current_task_id_on(cpu.0 as usize);
+        if task != TaskId::NONE
+            && (limited(resolve_task_pid(task.raw())) || limited(resolve_task_tid(task.raw())))
+        {
+            crate::user_policy::request_resched(cpu.0 as usize);
         }
     }
     true
 }
 
-fn update_slot_cgroup(
+/// Whether something was published for the slot.
+pub(crate) fn update_slot_cgroup(
     slot: &mut crate::TaskSlot,
     cpu: usize,
     changed: &[(u64, CgroupCpuConfig)],
     mains: &[(u64, CgroupCpuConfig)],
-) {
+) -> bool {
     let tid_key = slot.spec.cgroup.tid_key;
     let hit = changed
         .iter()
         .find(|&&(key, _)| slot.spec.cgroup.key == key || (tid_key != 0 && tid_key == key))
         .or_else(|| mains.iter().find(|&&(task, _)| slot.id.raw() == task));
-    let Some(&(hit_key, mut config)) = hit else {
-        return;
+    let Some(&(hit_key, config)) = hit else {
+        return false;
     };
-    if tid_key != 0 && hit_key != tid_key {
-        // A pid-config change must not overwrite a live threaded
-        // override; the generation bump makes the slot refold (and
-        // re-select the tid config) at its next boundary.
-        if CONFIG_BY_KEY.lock().contains_key(&tid_key) {
-            return;
-        }
-    }
-    if tid_key != 0 && hit_key == tid_key && config.is_default() {
-        // Threaded override cleared: the pid config (if any) applies
-        // again, which only the fold can resolve.
-        return;
-    }
+    let own = slot.spec.cgroup.key;
+    let key = if own != 0 && hit_key == tid_key {
+        own
+    } else {
+        config.key
+    };
+    fold_published(slot, cpu, key);
+    // The generation stays behind, so that the slot folds once more before it
+    // runs: its process or thread id may be another one by then.
+    true
+}
+
+/// Give `slot` what is published now for its thread, or else for its process
+/// `key`. Not what one write brought: several may be on their way through the
+/// queues, and a slot that waits for its `cpu.max` is not picked, and so not
+/// folded, before its group has time.
+fn fold_published(slot: &mut crate::TaskSlot, cpu: usize, key: u64) {
+    let tid_key = slot.spec.cgroup.tid_key;
+    let mut config = {
+        let by_key = CONFIG_BY_KEY.lock();
+        // Nothing is ever published for 0.
+        let of = |key: u64| by_key.get(&key).copied();
+        of(tid_key).or_else(|| of(key)).unwrap_or_default()
+    };
+    config.key = key;
     config.tid_key = tid_key;
-    if slot.spec.cgroup.key != 0 && hit_key == tid_key {
-        config.key = slot.spec.cgroup.key;
-    }
     reweight_for_cgroup_change(slot, cpu, config.weight);
     slot.spec.cgroup = config;
-    slot.cgroup_generation = shard_generation(config.key).wrapping_add(shard_generation(tid_key));
+    slot.quota_group = quota_group(config.quota);
     if !config.is_default() {
         slot.awake.direct_eligible.store(false, Ordering::Release);
+    }
+}
+
+/// `slot` is about to enter the queue of `cpu`, which is locked. Whoever published
+/// a config since the last look found the slot in no queue, and told nobody.
+pub(crate) fn fold_before_queueing(slot: &mut crate::TaskSlot, cpu: usize) {
+    if slot.quota_group.is_some() && config_moved_on(slot) {
+        let key = slot.spec.cgroup.key;
+        fold_published(slot, cpu, key);
     }
 }
 
@@ -638,21 +925,30 @@ pub fn clear_cgroup_cpu(key: u64) -> bool {
     apply_cgroup_cpu(key, CgroupCpuConfig::default())
 }
 
+/// Moves when a config for `slot` is published: folded slots watch their keys'
+/// shards; a slot with no key yet watches shard 0, which bumps on every
+/// publication.
+fn fold_gate(slot: &crate::TaskSlot) -> u64 {
+    let (key, tid_key) = (slot.spec.cgroup.key, slot.spec.cgroup.tid_key);
+    if key == 0 && tid_key == 0 {
+        shard_generation(0)
+    } else {
+        shard_generation(key).wrapping_add(shard_generation(tid_key))
+    }
+}
+
+/// Whether a config was published since [`refresh_slot_cgroup`] last looked.
+pub(crate) fn config_moved_on(slot: &crate::TaskSlot) -> bool {
+    slot.cgroup_generation != fold_gate(slot)
+}
+
 /// Fold the registry config for this slot's process/thread into
 /// `spec.cgroup` when the publication generation has moved. A tid
 /// config (threaded cgroup) wins over the pid config. When neither
 /// identity resolves (kernel task, or the pid mapping is already gone
 /// at exit) the slot keeps its current config.
 pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
-    let key = slot.spec.cgroup.key;
-    let tid_key = slot.spec.cgroup.tid_key;
-    // Fold gate: folded slots watch their keys' shards; a slot with no
-    // key yet watches shard 0, which bumps on every publication.
-    let gate = if key == 0 && tid_key == 0 {
-        shard_generation(0)
-    } else {
-        shard_generation(key).wrapping_add(shard_generation(tid_key))
-    };
+    let gate = fold_gate(slot);
     if slot.cgroup_generation == gate {
         return;
     }
@@ -664,16 +960,19 @@ pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
         slot.cgroup_generation = gate;
         return;
     }
+    let (key, tid_key) = (pid.or(tid).unwrap_or(0), tid.unwrap_or(0));
+    // Before the look at the configs: one that comes after it is folded next.
+    slot.cgroup_generation = shard_generation(key).wrapping_add(shard_generation(tid_key));
     let mut config = {
         let by_key = CONFIG_BY_KEY.lock();
         tid.and_then(|t| by_key.get(&t).copied())
             .or_else(|| pid.and_then(|p| by_key.get(&p).copied()))
             .unwrap_or_default()
     };
-    config.key = pid.or(tid).unwrap_or(0);
-    config.tid_key = tid.unwrap_or(0);
-    slot.cgroup_generation =
-        shard_generation(config.key).wrapping_add(shard_generation(config.tid_key));
+    config.key = key;
+    config.tid_key = tid_key;
+    // Also for the same config: the group may have come after the last look.
+    slot.quota_group = quota_group(config.quota);
     if slot.spec.cgroup != config {
         let cpu = slot.awake.cpu.load(Ordering::Relaxed) as usize;
         reweight_for_cgroup_change(slot, cpu, config.weight);
@@ -684,72 +983,185 @@ pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
     }
 }
 
-/// Charge a finished dispatch's real `elapsed` cycles to every quota
-/// group on the slot (shared group accounting). No-op without quotas.
-pub(crate) fn charge_cgroup_cpu(slot: &crate::TaskSlot, elapsed: u64, now: u64) {
-    if slot.spec.cgroup.quotas.iter().all(|&g| g == 0) {
-        return;
-    }
-    let mut groups = QUOTA_GROUPS.lock();
-    for &id in &slot.spec.cgroup.quotas {
-        if id != 0 {
-            if let Some(group) = groups.get_mut(&id) {
-                group.charge(elapsed, now);
+/// The nearest quota group that limits `slot`. `cpu.max` is of the fair class:
+/// a real-time or deadline task runs within the bandwidth of its own class.
+fn quota_group_of(slot: &crate::TaskSlot) -> Option<&Arc<QuotaGroup>> {
+    let fair = !matches!(
+        slot.spec.class,
+        crate::SchedClass::Realtime | crate::SchedClass::Deadline
+    );
+    slot.quota_group.as_ref().filter(|_| fair)
+}
+
+/// Levels that a [`QuotaSlice`] keeps without an allocation.
+const NEAR_LEVELS: usize = 4;
+
+/// A group, and the cycles that it lent a run.
+type Loan = (Arc<QuotaGroup>, i64);
+
+/// The time a run took from the pools of a quota group and of all above it,
+/// before it began (`assign_cfs_rq_runtime`).
+#[must_use]
+pub(crate) struct QuotaSlice {
+    /// What each group lent, nearest first. What is above a group can change
+    /// while the task runs, and each of these gets back what it gave.
+    near: [Option<Loan>; NEAR_LEVELS],
+    /// Those beyond the first [`NEAR_LEVELS`].
+    far: alloc::vec::Vec<Loan>,
+    /// The least of them.
+    granted: i64,
+}
+
+impl QuotaSlice {
+    /// Take `sched_cfs_bandwidth_slice_us` from `group` and from each one
+    /// above, or what the one with the least has left. The levels are asked one
+    /// after the other, so one below that has more may lend more than the run
+    /// gets; that comes back with the rest.
+    pub(crate) fn take(group: &Arc<QuotaGroup>, now: u64) -> Self {
+        let slice_ns = crate::tunables::cfs_bandwidth_slice_us().saturating_mul(1000);
+        let mut slice = Self {
+            near: [const { None }; NEAR_LEVELS],
+            far: alloc::vec::Vec::new(),
+            granted: i64::try_from(narf_time::ns_to_cycles(slice_ns)).unwrap_or(i64::MAX),
+        };
+        let mut next = Some(group.clone());
+        while let Some(level) = next {
+            let wanted = slice.granted;
+            let (lent, above) =
+                level.with_pool(now, |pool| (pool.lend(wanted), pool.parent.upgrade()));
+            slice.granted = lent;
+            match slice.near.iter_mut().find(|place| place.is_none()) {
+                Some(place) => *place = Some((level, lent)),
+                None => slice.far.push((level, lent)),
             }
+            next = above;
+        }
+        slice
+    }
+
+    /// Whether there was nothing to take.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.granted == 0
+    }
+
+    /// How long the run may go on.
+    pub(crate) fn view(&self) -> BudgetView {
+        BudgetView {
+            eligibility: BudgetEligibility::Eligible,
+            remaining_cycles: self.granted.unsigned_abs(),
+            replenish_at_cycles: None,
+            borrowed_cycles: 0,
+            debt_cycles: 0,
+        }
+    }
+
+    /// The run ended at `now` after `elapsed` cycles: what it left goes back,
+    /// and what it ran beyond its slice is owed.
+    pub(crate) fn settle(self, elapsed: u64, now: u64) {
+        let used = i64::try_from(elapsed).unwrap_or(i64::MAX);
+        for (level, lent) in self.near.iter().flatten().chain(&self.far) {
+            level.with_pool(now, |pool| pool.settle(*lent, used));
         }
     }
 }
 
-/// Whether an ancestor group of `slot` has spent its allowance at `now`, for a
-/// snapshot that must not wait: while another CPU has the groups' lock the
-/// answer is no.
+/// [`QuotaSlice::take`] for a run of `slot`; `None` when nothing limits it.
+pub(crate) fn take_quota_slice(slot: &crate::TaskSlot, now: u64) -> Option<QuotaSlice> {
+    quota_group_of(slot).map(|group| QuotaSlice::take(group, now))
+}
+
+/// Whether a group above `slot` keeps it off the CPUs at `now`, for a snapshot
+/// that must not wait: while another CPU has the lock of one of them the answer
+/// is no.
 pub(crate) fn cgroup_quota_exhausted_hint(slot: &crate::TaskSlot, now: u64) -> bool {
-    let quotas = &slot.spec.cgroup.quotas;
-    if quotas.iter().all(|&g| g == 0) {
+    if !slot.awake.at_user.load(Ordering::Acquire) {
         return false;
     }
-    QUOTA_GROUPS.try_lock().is_some_and(|groups| {
-        quotas
-            .iter()
-            .filter_map(|id| groups.get(id))
-            .any(|group| group.exhausted(now))
-    })
+    let changes = QUOTA_CHANGES.load(Ordering::Relaxed);
+    let mut next = quota_group_of(slot).cloned();
+    while let Some(level) = next {
+        let Some(pool) = level.pool.try_lock() else {
+            return false;
+        };
+        if let Some(known) = pool.known_answer(changes, now) {
+            return known.again_at.is_some();
+        }
+        if pool.exhausted(now) {
+            return true;
+        }
+        next = pool.parent.upgrade();
+    }
+    false
 }
 
-/// Quota eligibility for the slot at `now`: `Throttled` (with the
-/// earliest period-end replenishment) when any ancestor group has
-/// spent its window allowance, else the tightest remaining allowance.
-/// `None` when the slot carries no quota groups.
+/// Quota eligibility for the slot at `now`: `Throttled`, with the time to look
+/// again, when any group above it has nothing left, else the least that one
+/// has. `None` when nothing holds the slot back: it has no quota group, or its
+/// task stopped inside the kernel, where it may own what others wait for. Such a
+/// task goes on until it returns to user mode, and its groups owe the time
+/// (`throttle_cfs_rq_work`).
 pub(crate) fn cgroup_quota_view(slot: &crate::TaskSlot, now: u64) -> Option<BudgetView> {
-    if slot.spec.cgroup.quotas.iter().all(|&g| g == 0) {
-        return None;
+    let group = quota_group_of(slot)?;
+    let may_wait = slot.awake.at_user.load(Ordering::Acquire);
+    may_wait.then(|| quota_view(group, now))
+}
+
+/// What a member of `group` that wants to run finds at `now`. A queue scan asks
+/// this for each task, so a level answers from what it last found for as long as
+/// that holds, and the walk up ends there.
+pub(crate) fn quota_view(group: &Arc<QuotaGroup>, now: u64) -> BudgetView {
+    // Read first: a change that this look misses comes after it, and ends the
+    // answer.
+    let changes = QUOTA_CHANGES.load(Ordering::Relaxed);
+    // The usual case.
+    let known = { group.pool.lock().known_answer(changes, now) };
+    if let Some(known) = known {
+        return known.view();
     }
-    let mut groups = QUOTA_GROUPS.lock();
-    let mut remaining = u64::MAX;
-    let mut replenish_at = None;
-    for &id in &slot.spec.cgroup.quotas {
-        if id == 0 {
-            continue;
+    let mut answer = Answer {
+        changes,
+        at: now,
+        until: u64::MAX,
+        remaining: u64::MAX,
+        again_at: None,
+    };
+    // Up to a level that has nothing, or whose answer still holds, or past the
+    // outermost.
+    let mut asked = 0;
+    let mut next = Some(group.clone());
+    while let Some(level) = next {
+        let mut pool = level.pool.lock();
+        let known = pool.known_answer(changes, now);
+        let found = known.unwrap_or_else(|| pool.view(changes, now));
+        if known.is_none() {
+            asked += 1;
         }
-        if let Some(group) = groups.get_mut(&id) {
-            let (left, end) = group.view(now);
-            remaining = remaining.min(left);
-            if left == 0 {
-                replenish_at = Some(replenish_at.map_or(end, |e: u64| e.min(end)));
-            }
+        // What was found for this same moment may be older than the last change.
+        answer.changes = answer.changes.min(found.changes);
+        if found.again_at.is_some() {
+            answer.until = found.until;
+            answer.remaining = found.remaining;
+            answer.again_at = found.again_at;
+            break;
         }
+        answer.until = answer.until.min(found.until);
+        answer.remaining = answer.remaining.min(found.remaining);
+        next = match known {
+            Some(_) => None,
+            None => pool.parent.upgrade(),
+        };
     }
-    Some(BudgetView {
-        eligibility: if remaining == 0 {
-            BudgetEligibility::Throttled
-        } else {
-            BudgetEligibility::Eligible
-        },
-        remaining_cycles: remaining,
-        replenish_at_cycles: replenish_at,
-        borrowed_cycles: 0,
-        debt_cycles: 0,
-    })
+    // Each level on the way has the rest of it above, so the answer is theirs too.
+    let mut next = Some(group.clone());
+    for _ in 0..asked {
+        let Some(level) = next else {
+            break;
+        };
+        let mut pool = level.pool.lock();
+        pool.answer = Some(answer);
+        next = pool.parent.upgrade();
+    }
+    answer.view()
 }
 
 /// Apply a cpuset constraint to the task whose Linux id is `pid`: a process's
