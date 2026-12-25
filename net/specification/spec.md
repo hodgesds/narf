@@ -1697,9 +1697,15 @@ is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
 destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
-answers the matched FIB entry instead. No route is `ENETUNREACH`; a family
-other than `AF_INET` returns `EOPNOTSUPP`. For packets that came in by `RTA_IIF`
-the user is shown only if the request named one.
+answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
+that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
+(`inet6_rtm_getroute`, `ipv6::route::taken_in`) the answer is the route that the
+packets take, as `rt6_fill_node` shows it: both lengths 128, `RTA_DST` and
+`RTA_SRC` as asked, `RTA_PREFSRC` or, for packets that came in, `RTA_IIF`, and the
+gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. An
+address of this host is an `RTN_LOCAL` route through lo and a group an
+`RTN_MULTICAST` one, both in the local table; an `RTA_OIF` that names no device
+leaves the choice open. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an

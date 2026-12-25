@@ -57,12 +57,14 @@ use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 
 mod change;
+mod query;
 
 pub use change::Flow6;
 pub(crate) use change::{
     delete_in, device_of_in, gateway_device_in, insert_in, list_groups_in, own_prefix_route_in,
     Group, RouteKey,
 };
+pub(crate) use query::taken_in;
 
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -611,6 +613,13 @@ pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]
 
 static ASK_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(ask_silent_routers), false);
 
+/// Have the routers asked that a lookup marked: asking looks for a route itself,
+/// and the caller may hold locks.
+fn ask_soon() {
+    // SAFETY: the delayed work is a static.
+    unsafe { workqueue::queue_delayed_work(workqueue::system_power_efficient_wq(), &ASK_WORK, 1) };
+}
+
 /// `rt6_probe_deferred`: ask the routers a lookup marked for their address.
 fn ask_silent_routers(_: WorkRef) {
     let mut routers = Vec::new();
@@ -931,11 +940,7 @@ fn table_lookup(
         }
     };
     if ask {
-        // Asking looks for a route itself, and the caller may hold locks.
-        // SAFETY: the delayed work is a static.
-        unsafe {
-            workqueue::queue_delayed_work(workqueue::system_power_efficient_wq(), &ASK_WORK, 1)
-        };
+        ask_soon();
     }
     found
 }

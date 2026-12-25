@@ -481,6 +481,21 @@ pub const RTM_IPV4_POLICY: Policy = Policy {
     },
 };
 
+/// `rtm_ipv6_policy` (net/ipv6/route.c).
+pub const RTM_IPV6_POLICY: Policy = Policy {
+    maxtype: 31,      // RTA_MAX
+    strict_start: 30, // RTA_DPORT + 1
+    entry: |ty| match ty {
+        5 | 7 => Pol::Unspec(16),                            // GATEWAY PREFSRC
+        3 | 4 | 6 | 15 | 16 | 23 | 25 | 30 | 31 => Pol::U32, // IIF OIF PRIORITY TABLE MARK EXPIRES UID NH_ID FLOWLABEL
+        8 | 22 => Pol::Nested,                               // METRICS ENCAP
+        9 => Pol::Unspec(8),                                 // MULTIPATH, rtnexthop
+        21 | 28 | 29 => Pol::U16,                            // ENCAP_TYPE SPORT DPORT
+        20 | 27 => Pol::U8,                                  // PREF IP_PROTO
+        _ => Pol::Unspec(0),
+    },
+};
+
 /// `rtm_nh_policy_dump` (net/ipv4/nexthop.c); maxtype is
 /// `ARRAY_SIZE(rtm_nh_policy_dump) - 1` = NHA_OP_FLAGS.
 const RTM_NH_POLICY_DUMP: Policy = Policy {
@@ -1426,6 +1441,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                         rtm_flags: 0,
                         mtu: None,
                         hops,
+                        packets: None,
                     };
                     d.push(build_route_v6(&node, d.seq, 0), flags);
                 }
@@ -1446,6 +1462,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                         weight: 1,
                         flags: 0,
                     }],
+                    packets: None,
                 };
                 d.push(build_route_v6(&exception, d.seq, 0), flags);
             }

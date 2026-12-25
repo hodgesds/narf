@@ -393,7 +393,33 @@ pub(crate) struct Sibling {
     pub(crate) flags: u8,
 }
 
+impl Sibling {
+    fn of(r: &NamespacedRoute) -> Self {
+        Self {
+            route: r.route.clone(),
+            weight: r.weight,
+            flags: r.flags(),
+        }
+    }
+}
+
 impl Group {
+    /// The route at `at` of `held` in the table `table`, with its siblings.
+    pub(super) fn around(table: u32, held: &[NamespacedRoute], at: usize) -> Self {
+        let shares = held[at].shares();
+        let equals = if shares {
+            of_metric(held, held[at].route.metric)
+        } else {
+            at..at + 1
+        };
+        let siblings = held[equals].iter().filter(|r| !shares || r.shares());
+        Self {
+            table,
+            kind: held[at].kind,
+            routes: siblings.map(Sibling::of).collect(),
+        }
+    }
+
     /// `route` alone.
     pub(crate) fn of_one(table: u32, kind: u8, route: Route) -> Self {
         let alone = Sibling {
@@ -426,11 +452,7 @@ fn groups_of(id: u32, table: &Fib6, groups: &mut Vec<(bool, Group)>) {
     let start = groups.len();
     for r in table.inner_first() {
         let shares = r.shares();
-        let sibling = Sibling {
-            route: r.route.clone(),
-            weight: r.weight,
-            flags: r.flags(),
-        };
+        let sibling = Sibling::of(r);
         // Routes of one prefix are listed one after the other, by metric.
         let group = groups[start..].iter_mut().rev().take_while(|(_, group)| {
             let first = &group.routes[0].route;

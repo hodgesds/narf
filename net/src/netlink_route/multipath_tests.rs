@@ -269,3 +269,78 @@ fn ipv6_next_hops_share_the_flows() -> TestResult {
     })
 }
 kernel_test_in!("net/netlink_route", ipv6_next_hops_share_the_flows);
+
+/// `ip -6 route get`: the route that the packets of the request take, the errno
+/// where there is none, and with RTM_F_FIB_MATCH the route itself
+/// (`inet6_rtm_getroute`).
+fn ipv6_route_get_shows_the_way_of_the_packets() -> TestResult {
+    const NET: u64 = 0x6e73_7286;
+    const RTA_MARK: u16 = 16;
+    let mut dst = NEAR6;
+    dst[15] = 7;
+    let mut gateway = [0u8; 16];
+    (gateway[0], gateway[1], gateway[15]) = (0xfe, 0x80, 1);
+    with_devices(NET, |oifs| {
+        for (table, oif) in [(TABLE_MAIN, oifs[0]), (100, oifs[1])] {
+            let oif = oif.to_ne_bytes();
+            let attrs = [(RTA_OIF, &oif[..]), (RTA_GATEWAY, &gateway[..])];
+            let route = route_body(AF_INET6, 40, table, RTN_UNICAST, &NEAR6, &attrs);
+            if request_in(NET, RTM_NEWROUTE, CREATE, &route) != 0 {
+                return Err("an IPv6 route was refused");
+            }
+        }
+        let rule = crate::fib_rules::FibRule {
+            table: 100,
+            mark: 5,
+            mask: u32::MAX,
+            ..Default::default()
+        };
+        crate::ipv6::route::with_rules(NET, |rules| rules.insert(rule, None, false, &mut None))
+            .map_err(|_| "a rule was refused")?;
+        let get = |dst: &[u8; 16], flags: u32, mark: u32| {
+            let mut body = alloc::vec![AF_INET6, 128, 0, 0, 0, 0, 0, 0];
+            body.extend_from_slice(&flags.to_ne_bytes());
+            push_rtattr(&mut body, RTA_DST, dst);
+            push_rtattr(&mut body, RTA_MARK, &mark.to_ne_bytes());
+            let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 1, 1, &body);
+            build_dump_in(NET, &request).remove(0)
+        };
+        for (mark, oif, table) in [(0, oifs[0], TABLE_MAIN), (5, oifs[1], 100)] {
+            let shown = get(&dst, 0, mark);
+            let attr = |kind: u16| find_rtattr(&shown, 12, kind);
+            if shown[4..6] != RTM_NEWROUTE.to_ne_bytes()
+                || shown[NLMSG_HDRLEN + 1] != 128
+                || attr(RTA_DST).as_deref() != Some(&dst[..])
+                || attr(RTA_GATEWAY).as_deref() != Some(&gateway[..])
+                || attr(RTA_OIF).as_deref() != Some(&oif.to_ne_bytes()[..])
+                || attr(RTA_TABLE).as_deref() != Some(&table.to_ne_bytes()[..])
+            {
+                return Err("the route of packets with a mark is not the one they take");
+            }
+        }
+        // RTM_F_FIB_MATCH.
+        let route = get(&dst, 0x2000, 0);
+        if route[NLMSG_HDRLEN + 1] != 40
+            || find_rtattr(&route, 12, RTA_DST).as_deref() != Some(&NEAR6[..])
+        {
+            return Err("the route itself is not shown");
+        }
+        let own = get(&crate::ipv6::addrs::LOOPBACK, 0, 0);
+        if own[NLMSG_HDRLEN + 7] != RTN_LOCAL {
+            return Err("the address of lo is not one of this host");
+        }
+        let mut far = NEAR6;
+        far[0] = 0x3f;
+        let none = get(&far, 0, 0);
+        if none[4..6] != NLMSG_ERROR.to_ne_bytes()
+            || none[NLMSG_HDRLEN..NLMSG_HDRLEN + 4] != (-ENETUNREACH).to_ne_bytes()
+        {
+            return Err("a destination without a route has one");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/netlink_route",
+    ipv6_route_get_shows_the_way_of_the_packets
+);

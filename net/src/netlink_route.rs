@@ -236,6 +236,7 @@ pub const AF_INET6: u8 = 10;
 pub const RTPROT_KERNEL: u8 = 2;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
+pub const RTN_MULTICAST: u8 = 5;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
 pub const RTN_PROHIBIT: u8 = 8;
@@ -732,6 +733,8 @@ struct Node6<'a> {
     mtu: Option<u32>,
     /// One route, or those that share its packets.
     hops: &'a [Hop6<'a>],
+    /// The packets that it is shown for; `None` shows the route itself.
+    packets: Option<getroute6::Packets>,
 }
 
 /// One next hop of a [`Node6`].
@@ -751,14 +754,15 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         rtm_flags,
         mtu,
         hops,
+        packets,
     } = node;
     let (route, ifindex) = (hops[0].route, hops[0].ifindex);
     const RTA_METRICS: u16 = 8;
     const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
-    body.push(route.prefix_len);
-    body.extend_from_slice(&[0, 0]);
+    let (dst_len, src_len) = packets.map_or((route.prefix_len, 0), |_| (128, 128));
+    body.extend_from_slice(&[dst_len, src_len, 0]);
     body.push(table_byte(table));
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
@@ -766,7 +770,16 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
     // Those of several next hops are with them.
     let own_flags = if hops.len() == 1 { hops[0].flags } else { 0 };
     body.extend_from_slice(&(rtm_flags | u32::from(own_flags)).to_ne_bytes());
-    if route.prefix_len != 0 {
+    if let Some(packets) = &packets {
+        push_rtattr(&mut body, RTA_DST, &packets.dst);
+        push_rtattr(&mut body, RTA_SRC, &packets.src);
+        if packets.iif != 0 {
+            push_rtattr(&mut body, RTA_IIF, &packets.iif.to_ne_bytes());
+        }
+        if let Some(prefsrc) = &packets.prefsrc {
+            push_rtattr(&mut body, RTA_PREFSRC, prefsrc);
+        }
+    } else if route.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.prefix);
     }
     if let Some(mtu) = mtu {
@@ -1367,11 +1380,16 @@ fn build_get_for(
         RTM_GETROUTE => {
             let (links, _addrs) = enumerate_in(net_ns_id);
             // `rtnetlink_rcv_msg` dispatches a doit by family; a family
-            // without an RTM_GETROUTE doit (AF_UNSPEC, or AF_INET6 which
-            // NARF has not implemented) answers -EOPNOTSUPP.
-            // LINUX-GAP: inet6_rtm_getroute / ipmr_rtm_getroute /
-            // ip6mr_rtm_getroute are not implemented.
-            if req.get(NLMSG_HDRLEN).copied() != Some(AF_INET) {
+            // without an RTM_GETROUTE doit (AF_UNSPEC) answers -EOPNOTSUPP.
+            // LINUX-GAP: ipmr_rtm_getroute / ip6mr_rtm_getroute are not
+            // implemented.
+            let family = req.get(NLMSG_HDRLEN).copied();
+            if family == Some(AF_INET6) {
+                let answer = getroute6::answer(net_ns_id, &links, req, strict, nets, seq, pid);
+                out.push(answer.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+                return out;
+            }
+            if family != Some(AF_INET) {
                 out.push(build_error(EOPNOTSUPP, seq, pid, req));
                 return out;
             }
@@ -1503,7 +1521,8 @@ struct RouteQuery {
 /// of a user that the sender's namespace has not. It is not shown.
 const NO_USER: u32 = u32::MAX;
 
-/// `inet_rtm_getroute`: the packets that the request asks the route of.
+/// `inet_rtm_getroute`, `inet6_rtm_getroute`: the packets that the request asks the
+/// route of.
 fn asked_flow(
     req: &[u8],
     tb: &dump::Tb,
@@ -1525,9 +1544,15 @@ fn asked_flow(
         Some([a, b, ..]) => u16::from_be_bytes([*a, *b]),
         _ => 0,
     };
-    // `rtm_getroute_parse_ip_proto`.
+    // `rtm_getroute_parse_ip_proto`: TCP, UDP and the family's ICMP. Linux looks
+    // up a request without one as UDP to IPv4, and as no protocol to IPv6.
+    let (icmp, none) = if req.get(NLMSG_HDRLEN).copied() == Some(AF_INET6) {
+        (58, 0)
+    } else {
+        (1, crate::pkt::IP_PROTO_UDP)
+    };
     let proto = raw(RTA_IP_PROTO).and_then(|raw| raw.first().copied());
-    if proto.is_some_and(|proto| !matches!(proto, 1 | 6 | 17)) {
+    if proto.is_some_and(|proto| !matches!(proto, 6 | 17) && proto != icmp) {
         return Err(EOPNOTSUPP);
     }
     let arrived = word(usize::from(RTA_IIF)).is_some_and(|iif| iif != 0);
@@ -1545,8 +1570,7 @@ fn asked_flow(
             tos: req.get(NLMSG_HDRLEN + 3).copied().unwrap_or(0) & 0xfc,
         },
         src: src.unwrap_or([0; 4]),
-        // Linux looks up a request without one as UDP.
-        proto: proto.unwrap_or(crate::pkt::IP_PROTO_UDP),
+        proto: proto.unwrap_or(none),
         sport: port(RTA_SPORT),
         dport: port(RTA_DPORT),
     })
@@ -1732,7 +1756,8 @@ fn valid_getlink_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     Ok(tb)
 }
 
-/// `inet_rtm_valid_getroute_req` (net/ipv4/route.c).
+/// `inet_rtm_valid_getroute_req` (net/ipv4/route.c) and, for a request of IPv6,
+/// `inet6_rtm_valid_getroute_req` (net/ipv6/route.c).
 fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     const RTM_F_NOTIFY: u32 = 0x100;
     const RTM_F_FIB_MATCH: u32 = 0x2000;
@@ -1741,20 +1766,22 @@ fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     if req.len() < NLMSG_HDRLEN + 12 {
         return Err(EINVAL);
     }
+    // The policy, the length of an address, the flags, and the last of the
+    // attributes that only one family has (RTA_FLOWLABEL).
+    let (policy, host, known, label) = if req[NLMSG_HDRLEN] == AF_INET6 {
+        (&dump::RTM_IPV6_POLICY, 128, RTM_F_FIB_MATCH, 31)
+    } else {
+        let known = RTM_F_NOTIFY | RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH;
+        (&dump::RTM_IPV4_POLICY, 32, known, 0)
+    };
     if !strict {
-        return dump::nlmsg_parse(
-            req,
-            12,
-            &dump::RTM_IPV4_POLICY,
-            dump::NL_VALIDATE_LIBERAL,
-            &mut extack,
-        );
+        return dump::nlmsg_parse(req, 12, policy, dump::NL_VALIDATE_LIBERAL, &mut extack);
     }
     let dst_len = req[NLMSG_HDRLEN + 1];
     let src_len = req[NLMSG_HDRLEN + 2];
     // rtm_table, rtm_protocol, rtm_scope, rtm_type.
-    if (src_len != 0 && src_len != 32)
-        || (dst_len != 0 && dst_len != 32)
+    if (src_len != 0 && src_len != host)
+        || (dst_len != 0 && dst_len != host)
         || req[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8] != [0; 4]
     {
         return Err(EINVAL);
@@ -1764,26 +1791,27 @@ fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
             .try_into()
             .unwrap_or([0; 4]),
     );
-    if flags & !(RTM_F_NOTIFY | RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH) != 0 {
+    if flags & !known != 0 {
         return Err(EINVAL);
     }
     let tb = dump::nlmsg_parse(
         req,
         12,
-        &dump::RTM_IPV4_POLICY,
+        policy,
         dump::NL_VALIDATE_DEPRECATED_STRICT,
         &mut extack,
     )?;
-    // RTA_SRC (2) / RTA_DST (1) require the matching /32 header length.
+    // RTA_SRC (2) / RTA_DST (1) require the matching header length.
     if (tb[2].is_some() && src_len == 0) || (tb[1].is_some() && dst_len == 0) {
         return Err(EINVAL);
     }
     // RTA_IIF RTA_OIF RTA_SRC RTA_DST RTA_IP_PROTO RTA_SPORT RTA_DPORT
-    // RTA_MARK RTA_UID.
+    // RTA_MARK RTA_UID, and for IPv6 RTA_FLOWLABEL.
     if tb
         .iter()
         .enumerate()
-        .any(|(i, attr)| attr.is_some() && !matches!(i, 1 | 2 | 3 | 4 | 16 | 25 | 27 | 28 | 29))
+        .filter(|(i, attr)| attr.is_some() && *i != label)
+        .any(|(i, _)| !matches!(i, 1 | 2 | 3 | 4 | 16 | 25 | 27 | 28 | 29))
     {
         return Err(EINVAL);
     }
@@ -4198,6 +4226,7 @@ pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6
             rtm_flags: 0,
             mtu: None,
             hops: &hops,
+            packets: None,
         };
         let mut message = build_route_v6(&node, 0, 0);
         clear_multipart(&mut message);
@@ -4405,6 +4434,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 
 #[path = "netlink_route/dump.rs"]
 mod dump;
+mod getroute6;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod multipath;
