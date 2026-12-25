@@ -3815,9 +3815,9 @@ fn verdict(result: Result<(), &'static str>) -> TestResult {
     }
 }
 
-/// `tcp_sendmsg_locked` past `tcp_mem[2]`: a writer with nothing queued gets
-/// EAGAIN and a time to try again, one with data in flight goes on until that
-/// is half its buffer. What is acknowledged goes back.
+/// `tcp_sendmsg_locked` past `tcp_mem[2]`: a writer gets `tcp_wmem[0]` queued,
+/// then EAGAIN and a time to try again. One with more queued goes on until that
+/// is half its buffer, a little at a time. What is acknowledged goes back.
 fn send_without_memory(id: u32) -> Result<(), &'static str> {
     use crate::tcp::core::send_errno;
     let pages = || __with_tcb(id, |t| t.mem.pages());
@@ -3825,8 +3825,14 @@ fn send_without_memory(id: u32) -> Result<(), &'static str> {
     with_tcp_memory(|short| {
         short(true);
         check(
-            send_errno(id, &[1; 1000]) == eagain && pages() == Some(0),
-            "a send past tcp_mem[2] got memory",
+            send_errno(id, &[1; 1000]) == Ok(1000) && pages() == Some(1),
+            "a connection with nothing queued got no memory",
+        )?;
+        check(
+            send_errno(id, &[1; 3200]) == Ok(3096)
+                && send_errno(id, &[1]) == eagain
+                && pages() == Some(1),
+            "a send past tcp_mem[2] got more than tcp_wmem[0]",
         )?;
         let waits = __with_tcb(id, |t| {
             (t.user_can_write(), t.mem_wait_deadline_cycles != 0)
@@ -3866,6 +3872,11 @@ fn send_without_memory(id: u32) -> Result<(), &'static str> {
         check(
             pages() == Some(0),
             "a connection holds memory for what was acknowledged",
+        )?;
+        __with_tcb_mut(id, |t| t.send_buf.limit = 1 << 20);
+        check(
+            matches!(send_errno(id, &vec![1; 500_000]), Ok(4097..=32_768)),
+            "a large send took all its memory past tcp_mem[2]",
         )
     })
 }
@@ -3934,6 +3945,10 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
             arrive(at) == (at, at as usize) && at < 8 * LEN,
             "segments were queued past tcp_mem[2]",
         )?;
+        check(
+            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            "the ACK of a segment without memory left the window open",
+        )?;
         let after = crate::sk_mem::mib_in(0);
         check(
             after.tcp_ofo_pruned == before.tcp_ofo_pruned + 1
@@ -3948,7 +3963,7 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
             "a connection holds memory for what was read",
         )?;
         check(
-            arrive(at).0 == at + LEN,
+            __with_tcb(id, |t| t.rcv_wnd > 0) == Some(true) && arrive(at).0 == at + LEN,
             "a drained connection does not go on",
         )
     });

@@ -20,7 +20,9 @@
 //! `raw_prot` have no `memory_allocated`).
 //!
 //! The same pages are charged to the memory cgroup of the socket
-//! ([`SockMemcg`]).
+//! ([`SockMemcg`]). Its `memory.max` ends what a stream may send. What has
+//! arrived is charged past it, as Linux does for its softirq
+//! (`gfp_memcg_charge`): that ends at `SO_RCVBUF` and the limits above.
 //!
 //! A socket takes and gives back whole pages, and each CPU gathers up to
 //! `net.core.mem_pcpu_rsv` of them before it touches the count of the protocol
@@ -37,6 +39,10 @@ use crate::per_net::PerNet;
 
 /// `SOCK_MIN_SNDBUF`.
 const SOCK_MIN_SNDBUF: usize = 4608;
+
+/// `SKB_FRAG_PAGE_ORDER`: the most that `tcp_sendmsg` asks for at a time, and so
+/// the most that a stream gets past every limit because it fills its buffer.
+const SEND_CHUNK: usize = 32 * 1024;
 
 /// Protocols that count their memory: indexes into [`Reserve`].
 const TCP: usize = 0;
@@ -73,8 +79,15 @@ struct Pressure {
     /// pressure.
     since: AtomicU64,
     /// `sockets_allocated`.
-    sockets: AtomicI64,
+    sockets: Apart,
 }
+
+/// A count that every new and every closed socket writes, in a cache line
+/// without what is read whenever a socket takes memory (Linux has a
+/// `percpu_counter`).
+#[derive(Debug)]
+#[repr(align(64))]
+struct Apart(AtomicI64);
 
 /// `tcp_prot`.
 pub static TCP_MEM: ProtoMem = ProtoMem {
@@ -85,7 +98,7 @@ pub static TCP_MEM: ProtoMem = ProtoMem {
     wmem_min: &ctl::TCP_WMEM_MIN,
     pressure: Some(Pressure {
         since: AtomicU64::new(0),
-        sockets: AtomicI64::new(0),
+        sockets: Apart(AtomicI64::new(0)),
     }),
 };
 
@@ -119,7 +132,7 @@ impl ProtoMem {
     pub fn sockets(&self) -> u64 {
         self.pressure
             .as_ref()
-            .map_or(0, |p| p.sockets.load(Ordering::Relaxed).max(0) as u64)
+            .map_or(0, |p| p.sockets.0.load(Ordering::Relaxed).max(0) as u64)
     }
 
     /// `sk_prot_mem_limits`.
@@ -206,7 +219,8 @@ pub enum Want<'a> {
     /// To queue `size` more bytes on a stream that has `queued` to send
     /// (`sk_wmem_queued`). When it cannot have them its send buffer shrinks,
     /// unless `locked` says that `SO_SNDBUF` was set, and it gets them this
-    /// once if they fill it: the next send waits for the peer.
+    /// once if they fill it and are no more than [`SEND_CHUNK`]: the next send
+    /// waits for the peer.
     Send {
         queued: usize,
         size: usize,
@@ -231,7 +245,7 @@ impl SkMem {
     /// A new socket of `proto`, charged to `memcg`.
     pub fn new(proto: &'static ProtoMem, net_ns_id: u64, memcg: SockMemcg) -> Self {
         if let Some(p) = proto.pressure.as_ref() {
-            p.sockets.fetch_add(1, Ordering::Relaxed);
+            p.sockets.0.fetch_add(1, Ordering::Relaxed);
         }
         Self {
             proto,
@@ -258,6 +272,11 @@ impl SkMem {
         self.pages
     }
 
+    /// The cgroup that they are charged to.
+    pub fn memcg(&self) -> SockMemcg {
+        self.memcg.clone()
+    }
+
     /// `net` of the socket, which it may get after it was made.
     pub fn set_net_ns(&mut self, net_ns_id: u64) {
         self.net_ns_id = net_ns_id;
@@ -276,7 +295,7 @@ impl SkMem {
     /// sockets `sockets_allocated` does not have).
     pub(crate) fn uncount(&mut self) {
         if let (true, Some(p)) = (self.counted, self.proto.pressure.as_ref()) {
-            p.sockets.fetch_sub(1, Ordering::Relaxed);
+            p.sockets.0.fetch_sub(1, Ordering::Relaxed);
         }
         self.counted = false;
     }
@@ -329,7 +348,8 @@ impl SkMem {
     fn raise(&mut self, pages: u32, want: Want<'_>) -> bool {
         let proto = self.proto;
         let allocated = proto.add(i64::from(pages));
-        let charged = self.memcg.charge(pages, false);
+        let arrived = matches!(want, Want::Receive { .. });
+        let charged = self.memcg.charge(pages, arrived);
         if !charged || !self.may_raise(allocated, pages, &want) {
             return self.suppress(pages, want, charged);
         }
@@ -384,7 +404,7 @@ impl SkMem {
             if !locked {
                 *sndbuf = (*sndbuf).min(queued / 2).max(SOCK_MIN_SNDBUF);
             }
-            if queued.saturating_add(size) >= *sndbuf {
+            if size <= SEND_CHUNK && queued.saturating_add(size) >= *sndbuf {
                 if !charged {
                     let _ = self.memcg.charge(pages, true);
                 }
@@ -546,7 +566,7 @@ mod tests {
         wmem_min: &LEAST,
         pressure: Some(Pressure {
             since: AtomicU64::new(0),
-            sockets: AtomicI64::new(0),
+            sockets: Apart(AtomicI64::new(0)),
         }),
     };
 
@@ -589,24 +609,28 @@ mod tests {
             "memory past the hard limit was given out, or a refusal kept some",
         )?;
         let mut sndbuf = FULL;
-        let send = |mem: &mut SkMem, queued, sndbuf: &mut usize, locked| {
+        let send = |mem: &mut SkMem, size, sndbuf: &mut usize, locked| {
             mem.hold(
                 700 * PAGE_SIZE as usize,
                 Want::Send {
-                    queued,
-                    size: 4096,
+                    queued: 8192,
+                    size,
                     sndbuf,
                     locked,
                 },
             )
         };
         check(
-            !send(&mut small, 8192, &mut sndbuf, true) && sndbuf == FULL,
+            !send(&mut small, 4096, &mut sndbuf, true) && sndbuf == FULL,
             "a send got memory past the hard limit, or changed SO_SNDBUF",
         )?;
         check(
-            send(&mut small, 8192, &mut sndbuf, false) && sndbuf == SOCK_MIN_SNDBUF,
-            "a send buffer did not shrink to what the socket has queued",
+            !send(&mut small, 2 * SEND_CHUNK, &mut sndbuf, false) && sndbuf == SOCK_MIN_SNDBUF,
+            "a send buffer did not shrink, or a large send got all that it asked for",
+        )?;
+        check(
+            send(&mut small, 4096, &mut sndbuf, false),
+            "a send that fills its buffer got nothing",
         )?;
         drop(big);
         check(

@@ -174,13 +174,16 @@ impl KernelCharge {
 /// pages and through a stock of each CPU: that of the task that called
 /// `current`, for as long as a clone exists, also after the cgroup is removed.
 /// `charge` neither sleeps nor allocates; `false` is a refusal at memory.max,
-/// which `force` charges past. Without feature `cgroup` it charges nothing.
+/// which `force` charges past. `make_room` drops clean page cache of the cgroup
+/// that is at its limit, without the lock of a socket. Without feature `cgroup`
+/// it charges nothing.
 pub struct SockMemcg { .. }
 impl SockMemcg {
     pub fn current() -> Self;
     pub fn is_some(&self) -> bool;
     pub fn charge(&self, pages: u32, force: bool) -> bool;
     pub fn uncharge(&self, pages: u32);
+    pub fn make_room(&self, pages: u32) -> bool;
     pub fn under_pressure(&self) -> bool;
 }
 /// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup

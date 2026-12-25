@@ -736,6 +736,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_get,
     sock_put,
     sock_charge: charge_sock,
+    sock_refused,
     sock_uncharge: uncharge_sock,
     sock_pressure,
     note_sock_pressure,
@@ -979,11 +980,11 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
     let mut breach = None;
     walk_levels(id, |m| {
         if m.try_reserve_charge(bytes).is_err() {
-            m.note_max_event();
             if !force {
                 breach = Some(m.memcg_id());
                 return false;
             }
+            m.note_max_event();
             m.current.fetch_add(bytes, Ordering::AcqRel);
             narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
         }
@@ -1000,6 +1001,14 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
         true
     });
     Ok(())
+}
+
+fn sock_refused(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.note_max_event();
+        }
+    }
 }
 
 fn uncharge_sock(id: u32, bytes: u64) {

@@ -20,7 +20,11 @@
 //! them runs into its limit, and when their cgroup is removed.
 //!
 //! A charge is made with the lock of a socket held, so one that is refused
-//! cannot reclaim. It leaves that to the kswapd and fails.
+//! cannot reclaim. It leaves that to the kswapd and fails, and who has let go of
+//! the lock may ask for room ([`SockMemcg::make_room`]) and try again. What has
+//! arrived is charged past the limit instead, as in Linux (`GFP_ATOMIC` in
+//! `gfp_memcg_charge`): a cgroup whose page cache is at `memory.max`, which is
+//! where it ends up, would lose packets otherwise.
 
 #[cfg(feature = "cgroup")]
 mod charged {
@@ -203,6 +207,23 @@ mod charged {
             }
         }
 
+        /// Get room for `pages` more pages at a `memory.max`, for a caller that
+        /// may take the locks of the page cache: clean pages of the cgroup go,
+        /// as for any charge of a task. Whether there is some now.
+        pub fn make_room(&self, pages: u32) -> bool {
+            let (Some(pin), Some(ops)) = (&self.0, memcg::installed()) else {
+                return false;
+            };
+            let pages = pages.clamp(1, BATCH);
+            match (ops.sock_charge)(pin.0, bytes(pages), false) {
+                Ok(()) => {
+                    refill(ops, pin.0, pages);
+                    true
+                }
+                Err(full) => memcg::reclaim_file_at_limit(full, pages as usize) != 0,
+            }
+        }
+
         /// `mem_cgroup_sk_under_memory_pressure`: reclaim from the cgroup, or
         /// from one above it, got little within the last second.
         pub fn under_pressure(&self) -> bool {
@@ -234,6 +255,7 @@ mod charged {
             Ok(()) => true,
             Err(_) if force => (ops.sock_charge)(id, bytes(pages), true).is_ok(),
             Err(full) => {
+                (ops.sock_refused)(full);
                 memcg::request_room(full, u64::from(pages));
                 false
             }
@@ -265,6 +287,10 @@ impl SockMemcg {
     }
 
     pub fn uncharge(&self, _pages: u32) {}
+
+    pub fn make_room(&self, _pages: u32) -> bool {
+        false
+    }
 
     pub fn under_pressure(&self) -> bool {
         false

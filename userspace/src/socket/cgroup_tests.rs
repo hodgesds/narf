@@ -10,6 +10,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use narf_lib::sysctl::ipv4;
+use narf_memory::SockMemcg;
+use narf_net::sk_mem::{ProtoMem, SkMem, TCP_MEM, UDP_MEM};
 
 use crate::abi_test_support::*;
 use crate::socket::{
@@ -215,6 +220,25 @@ fn open_socket(domain: u16, kind: u32) -> Arc<SocketFile> {
     socket
 }
 
+/// Run `f` while all sockets of `proto` hold more than the last of its `limits`.
+fn without_memory<T>(
+    proto: &'static ProtoMem,
+    limits: &[AtomicU64; 3],
+    f: impl FnOnce() -> T,
+) -> T {
+    // More pages than a CPU gathers before it counts them.
+    let mut others = SkMem::new(proto, 0, SockMemcg::default());
+    others.hold_anyway(1024 * 4096);
+    let kept = limits
+        .each_ref()
+        .map(|limit| limit.swap(1, Ordering::Relaxed));
+    let result = f();
+    for (limit, pages) in limits.iter().zip(kept) {
+        limit.store(pages, Ordering::Relaxed);
+    }
+    result
+}
+
 fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
     use narf_net::sk_mem::mib_in;
     const LEN: usize = 10_000;
@@ -252,8 +276,16 @@ fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
             receive(&receiver, &mut buf) == Ok(LEN) && sock_stat()? <= 4096,
             "a datagram that was received is still charged",
         )?;
-        // No room for another.
+        // What has arrived is charged past the limit.
         write_file(MAX, b"4096")?;
+        let sent = send(&sender, &buf, Some(&addr));
+        let held = sock_stat();
+        let received = receive(&receiver, &mut buf);
+        write_file(MAX, b"max")?;
+        check(
+            sent == Ok(LEN as u64) && held? >= LEN && received == Ok(LEN),
+            "a datagram that arrived was dropped at memory.max",
+        )?;
         let drops = || {
             let mib = mib_in(receiver.net_ns_id());
             if domain == AF_INET {
@@ -263,9 +295,10 @@ fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
             }
         };
         let before = drops();
-        let sent = send(&sender, &buf, Some(&addr));
+        let sent = without_memory(&UDP_MEM, &ipv4::UDP_MEM, || {
+            send(&sender, &buf, Some(&addr))
+        });
         let count = drops() - before;
-        write_file(MAX, b"max")?;
         sender.unregister();
         check(
             sent == Ok(LEN as u64) && count == 1,
@@ -273,7 +306,7 @@ fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
         )?;
         check(
             receive(&receiver, &mut buf) == Err(SockError::WouldBlock),
-            "a datagram was queued past memory.max",
+            "a datagram was queued past udp_mem[2]",
         )
     })();
     receiver.unregister();
@@ -287,8 +320,8 @@ fn udp_datagrams(domain: u16) -> Result<(), &'static str> {
 }
 
 /// What waits at a UDP socket is charged to the cgroup of the task that made
-/// it, as `sock`, whoever sent it. When that has no memory the datagram is
-/// dropped and counted, and its sender hears nothing.
+/// it, as `sock`, whoever sent it, also past `memory.max`. Past `udp_mem[2]` it
+/// is dropped and counted, and its sender hears nothing.
 fn smoke_udp_datagrams_are_charged_to_the_receivers_cgroup() -> TestResult {
     in_test_group(|| {
         udp_datagrams(AF_INET)?;
@@ -348,19 +381,31 @@ fn tcp_loopback() -> Result<(), &'static str> {
             "the data was not received",
         )?;
         check(sock_stat()? <= 4096, "data that was read is still charged")?;
-        // A page at a time is all that goes through without memory.
+        // What has arrived is charged past the limit.
         write_file(MAX, b"4096")?;
-        let first = send(&client, &buf, None);
-        let second = send(&client, &buf, None);
-        let some = receive(&server, &mut buf);
-        let third = send(&client, &buf, None);
+        let sent = send(&client, &buf, None);
+        let received = receive(&server, &mut buf);
         write_file(MAX, b"max")?;
+        check(
+            sent == Ok(LEN as u64) && received == Ok(LEN),
+            "a stream stopped at the memory.max of its reader",
+        )?;
+        // Without memory a page at a time goes through.
+        let mut read = vec![0u8; LEN];
+        let (first, second, some, third) = without_memory(&TCP_MEM, &ipv4::TCP_MEM, || {
+            (
+                send(&client, &buf, None),
+                send(&client, &buf, None),
+                receive(&server, &mut read),
+                send(&client, &buf, None),
+            )
+        });
         check(
             matches!(first, Ok(1..=4096))
                 && second == Err(SockError::WouldBlock)
                 && first == some.map(|n| n as u64)
                 && matches!(third, Ok(1..=4096)),
-            "a stream went on past memory.max, or stood still",
+            "a stream went on past tcp_mem[2], or stood still",
         )
     })();
     client.unregister();
@@ -371,7 +416,7 @@ fn tcp_loopback() -> Result<(), &'static str> {
 }
 
 /// What waits in a loopback TCP connection is charged to the cgroup of the task
-/// that accepted the end that reads it, and stops at its `memory.max`.
+/// that accepted the end that reads it, and stops at `tcp_mem[2]`.
 fn smoke_tcp_loopback_is_charged_to_the_accepters_cgroup() -> TestResult {
     in_test_group(tcp_loopback)
 }
@@ -646,7 +691,7 @@ fn socket_objects() -> Result<(), &'static str> {
         })
         .ok_or("no answer to socket")
     };
-    for (domain, refused) in [(AF_UNIX, -12), (AF_INET, -105)] {
+    for (domain, refused) in [(AF_UNIX, -12), (AF_INET, -12), (AF_INET6, -105)] {
         let fd = open(domain)?;
         let held = current()?;
         let _ = call(Syscall::Close.raw(), a0(fd as u64));

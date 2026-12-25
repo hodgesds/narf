@@ -14,16 +14,18 @@
 //! Whoever lets a buffer grow asks here first, whoever took something out calls
 //! [`settle`].
 //!
-//! - A send that gets no memory queues what fits, down to nothing. The writer
-//!   then waits for an ACK, or for up to a fifth of a second when it has nothing
-//!   in flight that could be acknowledged.
+//! - A send that gets no memory queues what fits, and up to `tcp_wmem[0]` in any
+//!   case, so that every connection goes on. A writer that got nothing waits for
+//!   an ACK, or for up to a fifth of a second.
 //! - A segment that arrives when there is no memory costs the out-of-order
 //!   data after it. If that is not enough it is dropped, unless the reader has
-//!   nothing at all to read.
+//!   nothing at all to read, and the ACK closes the window: the peer probes, and
+//!   does not take it for a loss.
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use narf_lib::sysctl::ipv4::TCP_MAX_ORPHANS;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_WMEM_MIN};
 use narf_memory::PAGE_SIZE;
 use narf_scheduler::narf_time;
 
@@ -82,11 +84,18 @@ pub(super) fn queue_to_send(t: &mut Tcb, data: &[u8]) -> usize {
             n /= 2;
             capacity = (t.send_buf.len() + n).max(t.send_buf.capacity());
         } else {
-            n = n.min(t.send_buf.capacity() - t.send_buf.len());
+            // `tcp_wmem_schedule`: a connection with less than `tcp_wmem[0]`
+            // queued gets that much, or it might never go on.
+            let len = t.send_buf.len();
+            let least = TCP_WMEM_MIN.load(Ordering::Relaxed) as usize;
+            n = n.min((t.send_buf.capacity() - len).max(least.saturating_sub(len)));
+            t.send_buf.reserve(len + n);
             break;
         }
     }
-    if n == 0 && !data.is_empty() && t.send_buf.len() < t.send_buf.limit {
+    if n != 0 {
+        t.mem_wait_deadline_cycles = 0;
+    } else if !data.is_empty() && t.send_buf.len() < t.send_buf.limit {
         wait_for_memory(t);
     }
     t.send_buf.push(&data[..n]);
@@ -104,6 +113,23 @@ fn wait_for_memory(t: &mut Tcb) {
     t.tcp_timer_reduce();
 }
 
+/// For a writer that got nothing, and holds no lock: whether it found no memory
+/// ([`wait_for_memory`]) and there is some now, because its cgroup gave clean
+/// page cache back. Linux reclaims within the charge (GFP_KERNEL).
+#[cold]
+pub(super) fn made_room(t: &IrqSafeSpinLock<Tcb>) -> bool {
+    /// Pages for [`super::socket_buf`]'s next growth, or a part of it.
+    const ROOM: u32 = 16;
+    let memcg = {
+        let t = t.lock();
+        if t.mem_wait_deadline_cycles == 0 {
+            return false;
+        }
+        t.mem.memcg()
+    };
+    memcg.make_room(ROOM)
+}
+
 /// The wait for memory is over, if there was one.
 pub(super) fn end_memory_wait(t: &mut Tcb, now_cycles: u64) {
     if t.mem_wait_deadline_cycles != 0 && now_cycles >= t.mem_wait_deadline_cycles {
@@ -113,7 +139,7 @@ pub(super) fn end_memory_wait(t: &mut Tcb, now_cycles: u64) {
 
 /// `tcp_data_queue`: whether `len` bytes from `seq` on, which are about to be
 /// queued, may be. `false` drops the segment, and an ACK says that it has not
-/// arrived.
+/// arrived and that the window is closed.
 pub(super) fn may_queue_segment(t: &mut Tcb, seq: u32, len: usize) -> bool {
     if seq_leq(seq.wrapping_add(len as u32), t.rcv_nxt) {
         // Nothing new, so nothing to queue.
@@ -177,6 +203,8 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> boo
         t.mem.hold_anyway(total);
         return true;
     }
+    // `ICSK_ACK_NOMEM`.
+    t.ack_no_memory = in_order;
     count(t.net_ns_id, |c| {
         if in_order {
             c.tcp_rcvq_drop += 1;

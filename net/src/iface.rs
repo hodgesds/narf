@@ -422,9 +422,9 @@ pub struct NetIfaceEntry {
     pub(crate) sw_netstats: bool,
     /// User space asked for the device and gave its name ([`Claim::User`]).
     requested: bool,
-    /// `alloc_netdev_mqs` allocates with GFP_KERNEL_ACCOUNT. Empty for the
+    /// `alloc_netdev_mqs` allocates with GFP_KERNEL_ACCOUNT. `None` for the
     /// device of a driver.
-    _memory: ObjMemory,
+    _memory: Option<alloc::boxed::Box<ObjMemory>>,
 }
 
 /// What a device takes, its counters for each CPU included.
@@ -434,14 +434,24 @@ const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>() + size_of::<RxCounters>(
 pub(crate) const NAMESPACE_MEMORY: usize =
     size_of::<NamespaceLoopbackEntry>() + size_of::<RxCounters>();
 
-/// Memory for the device of `claim` (`ENOMEM`). Not part of [`register_inner`],
-/// which is on the kernel's deepest call path.
+/// Have `register` make the device of a [`Claim::User`], which is charged to the
+/// cgroup of the task that asked for it (`ENOMEM`). Not part of
+/// [`register_inner`], which is on the kernel's deepest call path.
 #[inline(never)]
-fn device_memory(claim: Claim) -> Result<ObjMemory, i32> {
-    match claim {
-        Claim::User { .. } => ObjMemory::take(DEVICE_MEMORY, narf_lib::errno::ENOMEM as i32),
-        Claim::Driver => Ok(ObjMemory::default()),
+fn register_charged(
+    register: impl FnOnce() -> Result<String, (String, i32)>,
+) -> Result<String, i32> {
+    let memory = ObjMemory::take(DEVICE_MEMORY, narf_lib::errno::ENOMEM as i32)?;
+    let memory = alloc::boxed::Box::new(memory);
+    let name = register().map_err(|(_, errno)| errno)?;
+    if let Some(entry) = IFACES
+        .lock()
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    {
+        entry._memory = Some(memory);
     }
+    Ok(name)
 }
 
 impl NetIfaceEntry {
@@ -1435,7 +1445,7 @@ pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Res
         net_ns_id: 0,
         kept: false,
     };
-    register_inner(name, mac, send, None, None, ifindex, claim).map_err(|(_, e)| e)
+    register_charged(|| register_inner(name, mac, send, None, None, ifindex, claim))
 }
 
 /// The name a registration gave, also when a `NETDEV_REGISTER` notifier
@@ -1505,19 +1515,12 @@ pub fn register_requested(
     if !names::is_kept(name) {
         names::check_new(name)?;
     }
-    register_inner(
-        name,
-        mac,
-        context_send_placeholder,
-        Some((cookie, send)),
-        None,
-        0,
-        Claim::User {
-            net_ns_id: 0,
-            kept: true,
-        },
-    )
-    .map_err(|(_, e)| e)
+    let claim = Claim::User {
+        net_ns_id: 0,
+        kept: true,
+    };
+    let send = Some((cookie, send));
+    register_charged(|| register_inner(name, mac, context_send_placeholder, send, None, 0, claim))
 }
 
 /// [`register_with_context`] with [`try_register`]'s requested ifindex and
@@ -1532,19 +1535,22 @@ pub fn try_register_with_context(
     ifindex: u32,
 ) -> Result<String, i32> {
     names::check_new(name)?;
-    register_inner(
-        name,
-        mac,
-        context_send_placeholder,
-        Some((cookie, send)),
-        None,
-        ifindex,
-        Claim::User {
-            net_ns_id,
-            kept: false,
-        },
-    )
-    .map_err(|(_, e)| e)
+    let claim = Claim::User {
+        net_ns_id,
+        kept: false,
+    };
+    let send = Some((cookie, send));
+    register_charged(|| {
+        register_inner(
+            name,
+            mac,
+            context_send_placeholder,
+            send,
+            None,
+            ifindex,
+            claim,
+        )
+    })
 }
 
 /// Who registers a device, which decides about its name and its network
@@ -1573,7 +1579,6 @@ fn register_inner(
     requested_ifindex: u32,
     claim: Claim,
 ) -> Result<String, (String, i32)> {
-    let memory = device_memory(claim).map_err(|errno| (String::from(name), errno))?;
     let _capture = monitor::PUBLISH.lock();
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
     // A new same-name data representation permanently retires its old
@@ -1789,7 +1794,7 @@ fn register_inner(
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
         sw_netstats: false,
         requested: matches!(claim, Claim::User { .. }),
-        _memory: memory,
+        _memory: None,
     };
     v.insert(at, entry);
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
@@ -3046,7 +3051,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         tx_headroom: 0,
         sw_netstats: false,
         requested: false,
-        _memory: ObjMemory::default(),
+        _memory: None,
     }
 }
 

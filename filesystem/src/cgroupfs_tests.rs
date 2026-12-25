@@ -5779,6 +5779,11 @@ fn smoke_memcg_socket_memory() -> TestResult {
         if !memcg.charge(1, false) || memcg.charge(1, false) || read_current(cg) != 2 * PAGE_SIZE {
             return Err("socket memory does not end at memory.max");
         }
+        // Not the batches that did not fit before.
+        let events = read_attr(cg, "memory.events.local").unwrap_or_default();
+        if !events.lines().any(|line| line == "max 1") {
+            return Err("memory.events does not count the one refusal");
+        }
         if !memcg.charge(1, true) || sock_stat(cg) != Some(3 * PAGE_SIZE) {
             return Err("a charge that must not fail was refused");
         }

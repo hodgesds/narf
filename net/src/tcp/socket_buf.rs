@@ -343,16 +343,21 @@ impl RecvBuf {
                 .sum::<usize>()
     }
 
-    /// `tcp_prune_ofo_queue`: forget the last out-of-order segment, if it lies
-    /// past `seq`. The peer sends it again.
+    /// `tcp_prune_ofo_queue`: forget the last out-of-order segments that lie past
+    /// `seq`, an eighth of the buffer at a time: small ones come in any number,
+    /// and the caller asks for memory after each time. Whether there was one. The
+    /// peer sends them again.
     pub fn prune_out_of_order(&mut self, seq: u32) -> bool {
-        match self.out_of_order.last() {
-            Some(last) if seq_gt(last.seq, seq) => {
-                self.out_of_order.pop();
-                true
+        let goal = self.limit / 8;
+        let mut pruned = 0;
+        while pruned <= goal {
+            match self.out_of_order.last() {
+                Some(last) if seq_gt(last.seq, seq) => pruned += last.data.len(),
+                _ => break,
             }
-            _ => false,
+            self.out_of_order.pop();
         }
+        pruned != 0
     }
 
     /// `MSG_PEEK`: copy up to `dst.len()` in-order bytes without consuming
@@ -366,13 +371,14 @@ impl RecvBuf {
         n
     }
 
-    /// Bytes of storage currently allocated (in-order + out-of-order).
+    /// Bytes of storage currently allocated (in-order + out-of-order), with
+    /// what each out-of-order segment takes beside its data: that may be a byte.
     pub fn capacity(&self) -> usize {
         self.in_order.capacity()
             + self
                 .out_of_order
                 .iter()
-                .map(|s| s.data.capacity())
+                .map(|s| s.data.capacity() + size_of::<OoSegment>())
                 .sum::<usize>()
     }
 

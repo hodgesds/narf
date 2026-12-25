@@ -285,6 +285,9 @@ pub struct Tcb {
     /// When a writer that found no memory should try again
     /// (`sk_stream_wait_memory`), in cycles; 0 when none waits.
     pub mem_wait_deadline_cycles: u64,
+    /// The next ACK is for data that there was no memory for
+    /// (`ICSK_ACK_NOMEM`): it closes the window.
+    pub(super) ack_no_memory: bool,
     /// One of the connections `tcp_max_orphans` is about.
     orphan_mark: Option<super::mem::Orphan>,
     /// Sequence number of the pending urgent byte to mark with
@@ -1235,6 +1238,7 @@ impl Tcb {
             recv_buf: RecvBuf::new(DEFAULT_RCV_BUF),
             mem: SkMem::new(&crate::sk_mem::TCP_MEM, 0, SockMemcg::default()),
             mem_wait_deadline_cycles: 0,
+            ack_no_memory: false,
             orphan_mark: None,
             rcv_space: super::autotune::RcvSpace::default(),
             sndbuf_locked: false,
@@ -3382,6 +3386,24 @@ pub fn send_errno_sockc(
         &crate::sock_tstamp::Sockcm,
     )>,
 ) -> Result<usize, i32> {
+    let sent = send_now(id, buf, tstamp);
+    if sent == Err(errno::EAGAIN as i32)
+        && lookup_tcb(id).is_some_and(|arc| super::mem::made_room(&arc))
+    {
+        return send_now(id, buf, tstamp);
+    }
+    sent
+}
+
+/// [`send_errno_sockc`] with the memory that there is.
+fn send_now(
+    id: u32,
+    buf: &[u8],
+    tstamp: Option<(
+        &Arc<crate::sock_tstamp::SockTstamp>,
+        &crate::sock_tstamp::Sockcm,
+    )>,
+) -> Result<usize, i32> {
     let epipe = errno::EPIPE as i32;
     let Some(arc) = lookup_tcb(id) else {
         // TCP_CLOSE: `sk_stream_wait_connect` → `sock_error` ?: -EPIPE.
@@ -4803,7 +4825,12 @@ fn mtu6(t: &Tcb) -> Option<u32> {
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
-    let raw = super::mem::offered_window(t);
+    // `tcp_select_window`: closed for this once without memory. The next read
+    // opens it ([`receive_window_update_due`]), or a probe that finds memory.
+    let raw = match core::mem::take(&mut t.ack_no_memory) {
+        true => 0,
+        false => super::mem::offered_window(t),
+    };
     t.rcv_wnd = raw;
     // `tcp_select_window`: `tp->rcv_wup = tp->rcv_nxt` with every advertised
     // window, which is every outbound ACK.

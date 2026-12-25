@@ -2537,7 +2537,12 @@ impl SocketFile {
             }
         }
         *self.memcg.lock() = memcg;
-        // `kmem_cache_charge(newsk, __GFP_NOFAIL)`.
+        self.charge_accepted();
+    }
+
+    /// `__inet_accept`: the socket itself belongs to who accepts it, also past
+    /// `memory.max` (`kmem_cache_charge(newsk, __GFP_NOFAIL)`).
+    fn charge_accepted(&self) {
         let own = narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64);
         self.set_memory(own);
     }
@@ -12609,6 +12614,7 @@ impl SocketFile {
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
                         child.inherit_tstamp(self);
+                        child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
                         if let Some(namespace) = self.net_namespace.lock().clone() {
@@ -14150,6 +14156,7 @@ impl SocketFile {
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
                         child.inherit_tstamp(self);
+                        child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         let (_, _, peer_addr, peer_port) =
                             narf_net::tcp_stack::endpoints6(child_id)

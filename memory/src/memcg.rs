@@ -73,8 +73,10 @@ pub struct MemcgOps {
     pub sock_put: fn(id: u32) -> bool,
     /// Charge `bytes` of socket memory to `id` and those above it, removed or
     /// not. `Err` has the cgroup whose `memory.max` refused it, which it does
-    /// not with `force`.
+    /// not with `force`. A refusal is no event yet: fewer bytes may fit.
     pub sock_charge: fn(id: u32, bytes: u64, force: bool) -> Result<(), u32>,
+    /// `sock_charge` was refused by `id` for good (`MEMCG_MAX`).
+    pub sock_refused: fn(id: u32),
     pub sock_uncharge: fn(id: u32, bytes: u64),
     /// Whether reclaim got little from `id`, or from a cgroup above it, within
     /// the last second (`mem_cgroup_under_socket_pressure`).

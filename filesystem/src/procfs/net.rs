@@ -912,6 +912,9 @@ Udp6NoPorts                    {}\n\
 Udp6InErrors                   {}\n\
 Udp6OutDatagrams               {}\n\
 Udp6RcvbufErrors               {}\n\
+Udp6SndbufErrors               0\n\
+Udp6InCsumErrors               0\n\
+Udp6IgnoredMulti               0\n\
 Udp6MemErrors                  {}\n",
         m.ip_in_receives,
         m.ip_in_hdr_errors,
@@ -1645,10 +1648,32 @@ fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
     let ok = install_tcp_then(snap, || {
         let body = render_sockstat(0);
         let text = core::str::from_utf8(&body).unwrap_or("");
+        let line = |name: &str| -> Vec<&str> {
+            text.lines()
+                .find(|line| line.starts_with(name))
+                .map_or_else(Vec::new, |line| line.split_whitespace().collect())
+        };
+        // What the machine has beside this connection is counted too.
         text.starts_with("sockets: used ")
-            && text.contains("TCP: inuse 1 orphan 0 tw 0 alloc 1 mem 0\n")
+            && matches!(
+                line("TCP: ")[..],
+                [
+                    _,
+                    "inuse",
+                    "1",
+                    "orphan",
+                    _,
+                    "tw",
+                    "0",
+                    "alloc",
+                    _,
+                    "mem",
+                    _
+                ]
+            )
+            && matches!(line("UDP: ")[..], [_, "inuse", _, "mem", _])
             && text.contains("UDPLITE: inuse 0\n")
-            && text.ends_with("FRAG: inuse 0 memory 0\n")
+            && matches!(line("FRAG: ")[..], [_, "inuse", _, "memory", _])
     });
     if ok {
         TestResult::Pass

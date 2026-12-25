@@ -3031,7 +3031,8 @@ sets Linux's shares of the memory free at boot). An `SkMem` is what one socket
 holds. `hold(total, Want)` takes the pages that `total` bytes need, or refuses
 as `__sk_mem_raise_allocated` does; `hold_anyway` passes every limit;
 `release_to` and a drop give back. The same pages are charged to the
-`narf_memory::SockMemcg` of the socket. A CPU gathers `net.core.mem_pcpu_rsv`
+`narf_memory::SockMemcg` of the socket: `memory.max` refuses them to a send, and
+what has arrived is charged past it (`gfp_memcg_charge`). A CPU gathers `net.core.mem_pcpu_rsv`
 pages before it changes the count, and `SockMemcg` has a stock for each CPU, so
 a packet writes nothing that CPUs share.
 
@@ -3041,10 +3042,11 @@ a packet writes nothing that CPUs share.
 alone, as `ping_prot` and `raw_prot`.
 
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
-send without memory queues what fits; with nothing in flight the writer tries
-again after at most 200 ms (`Tcb::mem_wait_deadline_cycles`). An arriving
-segment without memory costs the out-of-order data after it and is then dropped,
-unless there is nothing at all to read. `tcp::core::set_memcg` names the cgroup:
+send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a
+writer that got nothing tries again after an ACK or at most 200 ms
+(`Tcb::mem_wait_deadline_cycles`). An arriving segment without memory costs the
+out-of-order data after it and is then dropped with an ACK that closes the
+window, unless there is nothing at all to read. `tcp::core::set_memcg` names the cgroup:
 that of the socket which connected or listened, and for an accepted one that of
 the task that accepts it, with what it holds by then. A closed connection past
 `net.ipv4.tcp_max_orphans`, or with data past `tcp_mem[2]`, is reset. A loopback

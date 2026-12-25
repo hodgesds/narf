@@ -43,12 +43,13 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-    // `inet_create`: -ENOBUFS when `sk_alloc` has no memory.
     let Some(memory) = crate::socket::SocketFile::memory() else {
-        ctx.set_return(errno_ret(if domain == crate::socket::AF_UNIX {
-            ENOMEM
-        } else {
-            ENOBUFS
+        use crate::socket::{AF_INET6, AF_PACKET, AF_XDP};
+        // Without memory for `sk_alloc`: `inet6_create`, `packet_create` and
+        // `xsk_create` have an errno of their own.
+        ctx.set_return(errno_ret(match domain {
+            AF_INET6 | AF_PACKET | AF_XDP => ENOBUFS,
+            _ => ENOMEM,
         }));
         return;
     };
