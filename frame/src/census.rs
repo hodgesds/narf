@@ -575,6 +575,8 @@ pub fn capture() {
 // (after `wwan-usb-mbim`) and `acpi-gpes` (after `acpi-input`), Device gains
 // `pstore` (after `psmouse-extensions`), Late gains `perf-pmus` (before
 // `measured-boot`). Derived from the registration sites.
+// DELTA (2026-12-25, amd_x3d_vcache): Subsys gains `amd_x3d_vcache` (after
+// `samsung-galaxybook`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -741,6 +743,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-battery",
         "acpi-ac-adapter",
         "samsung-galaxybook",
+        "amd_x3d_vcache",
         "acpi-thermal",
         "acpi-fan",
         "pwm-fan-dt",
@@ -830,7 +833,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 215
+    ], // subsys: 216
     &[
         "modules-sysfs",
         "dynamic-debug-control",
