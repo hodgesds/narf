@@ -522,6 +522,11 @@ pub struct Mapping {
     pub vm_flags: u32,
 }
 
+/// Mapping records one hold of the records' lock removes. The lock is IRQ-safe,
+/// so a range with many mappings is cleared in such steps; the card gate keeps
+/// other edits of the space out between them.
+const RECORDS_PER_HOLD: usize = 512;
+
 /// Rings an address space tracks jobs on (`amdgpu_cs` ticket ring indices).
 const RINGS: usize = 16;
 
@@ -1357,28 +1362,25 @@ impl VmInner {
                 object,
             })
         });
-        let removed = {
-            let mut g = self.mappings.lock();
-            let map = g.get_or_insert_with(BTreeMap::new);
-            let removed = if replace {
-                Self::clear_range(map, mapping.va, mapping.size)
-            } else if Self::overlaps(map, mapping.va, mapping.size) {
-                // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is
-                // the op that asks for one to be dropped.
-                return Err(FsError::InvalidData);
-            } else {
-                Vec::new()
-            };
-            // An already-fenced BO may become visible without any new fence
-            // publication. CLEAR and UNMAP only remove objects or split aliases.
-            if object.is_some() {
-                self.kernel_fences.lock().invalidate();
-            }
-            map.insert(mapping.va, Entry { mapping, object });
-            removed
-        };
-        let any = !removed.is_empty();
-        self.release_removed(removed, any);
+        if replace {
+            // Their entries are gone already (`dematerialise`).
+            let removed = self.clear(mapping.va, mapping.size);
+            let any = !removed.is_empty();
+            self.release_removed(removed, any);
+        }
+        let mut g = self.mappings.lock();
+        let map = g.get_or_insert_with(BTreeMap::new);
+        // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is the op
+        // that asks for one to be dropped.
+        if Self::overlaps(map, mapping.va, mapping.size) {
+            return Err(FsError::InvalidData);
+        }
+        // An already-fenced BO may become visible without any new fence
+        // publication. CLEAR and UNMAP only remove objects or split aliases.
+        if object.is_some() {
+            self.kernel_fences.lock().invalidate();
+        }
+        map.insert(mapping.va, Entry { mapping, object });
         Ok(())
     }
 
@@ -1387,7 +1389,11 @@ impl VmInner {
     /// the remainder, its offset advanced for the right-hand piece, so the
     /// record still covers every entry left in the tables (the caller
     /// clears exactly the requested range's entries) and keeps its buffer.
-    /// Returns the removed records' buffers, for the caller to release.
+    ///
+    /// Looks at the mappings of the range only, as `amdgpu_vm_it_iter_first`
+    /// does, and takes the first [`RECORDS_PER_HOLD`] of them: [`Self::clear`]
+    /// takes them all. Returns the removed records' buffers, for the caller to
+    /// release.
     fn clear_range(
         map: &mut BTreeMap<u64, Entry>,
         va: u64,
@@ -1395,9 +1401,15 @@ impl VmInner {
     ) -> Vec<alloc::sync::Arc<MappedObject>> {
         let end = va.saturating_add(size);
         let mut removed = Vec::new();
+        // Records do not overlap: besides those that start inside the range,
+        // only the last one before it can reach in.
         let doomed: Vec<u64> = map
-            .iter()
-            .filter(|(_, e)| e.mapping.va < end && va < e.mapping.va.saturating_add(e.mapping.size))
+            .range(..va)
+            .next_back()
+            .filter(|(_, e)| va < e.mapping.va.saturating_add(e.mapping.size))
+            .into_iter()
+            .chain(map.range(va..end))
+            .take(RECORDS_PER_HOLD)
             .map(|(k, _)| *k)
             .collect();
         for k in doomed {
@@ -1461,10 +1473,20 @@ impl VmInner {
 
     /// `amdgpu_vm_bo_clear_mappings` for `AMDGPU_VA_OP_CLEAR`: as `unmap`,
     /// the removed buffers are the caller's to release after `retire_range`.
-    fn clear(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
-        let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
-        Ok(Self::clear_range(map, va, size))
+    /// The lock is dropped after every [`RECORDS_PER_HOLD`] records; what a
+    /// step puts back lies outside the range, so the steps end.
+    fn clear(&self, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
+        let mut removed = Vec::new();
+        loop {
+            let mut g = self.mappings.lock();
+            let map = g.get_or_insert_with(BTreeMap::new);
+            if size == 0 || !Self::overlaps(map, va, size) {
+                return removed;
+            }
+            let step = Self::clear_range(map, va, size);
+            drop(g);
+            removed.extend(step);
+        }
     }
 
     /// `amdgpu_vm_clear_freed` and then the BO references: count the removal
@@ -1974,7 +1996,7 @@ fn dispatch_inner(
             vm.retire_range(va, size, removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
-            let removed = vm.clear(va, size)?;
+            let removed = vm.clear(va, size);
             vm.retire_range(va, size, removed);
         }
         _ => unreachable!("operation validated above"),

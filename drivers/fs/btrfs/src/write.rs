@@ -3851,8 +3851,24 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
         let mut path: Vec<PathEntry> = Vec::new();
         let mut upper: Option<BtrfsKey> = None;
         let mut addr = self.state.root;
+        // The node above `addr`, and its slot that leads there.
+        let mut above: Option<(alloc::sync::Arc<Vec<u8>>, usize)> = None;
         let leaf = loop {
-            let buf = self.read(addr).await?;
+            // `read_block_for_search`: a committed block is the one its parent
+            // names. One made in this transaction is stamped only when it is
+            // written, but as every other it is one level below its parent, so
+            // the descent ends.
+            let buf = match &above {
+                Some((parent, slot)) if !self.state.pending.contains_key(&addr) => {
+                    btree::read_child_shared(self.vol, parent, *slot).await?
+                }
+                _ => self.read(addr).await?,
+            };
+            if let Some((parent, _)) = &above {
+                if level(parent)? != level(&buf)?.saturating_add(1) {
+                    return Err(FsError::InvalidData);
+                }
+            }
             // Every committed block on the path is about to be COWed: settle
             // its references before its children's are looked at.
             if !self.state.pending.contains_key(&addr) {
@@ -3885,6 +3901,7 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
                 });
             }
             path.push((addr, lvl, ptrs, slot));
+            above = Some((buf, slot));
             addr = child;
         };
         // Every following edit below the leaf's upper bound reaches this same
@@ -3907,18 +3924,18 @@ impl<'a, B: BlockDevice + 'static> PathCow<'a, B> {
             // A sparse committed leaf takes in its (committed) right sibling
             // under the same parent, which is then gone from the tree.
             let cap = self.nodesize - HEADER_SIZE;
-            let sibling = match path.last() {
-                Some((_, _, ptrs, slot))
+            let sibling = match (path.last(), &above) {
+                (Some((_, _, ptrs, slot)), Some((parent, _)))
                     if !self.state.pending.contains_key(&leaf_addr)
                         && slot + 1 < ptrs.len()
                         && !self.state.pending.contains_key(&ptrs[slot + 1].1) =>
                 {
-                    Some(ptrs[slot + 1].1)
+                    let buf = btree::read_child_shared(self.vol, parent, slot + 1).await?;
+                    Some((ptrs[slot + 1].1, buf))
                 }
                 _ => None,
             };
-            if let Some(sibling) = sibling {
-                let sibling_buf = self.read(sibling).await?;
+            if let Some((sibling, sibling_buf)) = sibling {
                 let (mine, theirs) = (leaf_used(&leaf)?, leaf_used(&sibling_buf)?);
                 if level(&sibling_buf)? == 0 && mine < cap / 3 && mine + theirs <= cap / 4 * 3 {
                     items.extend(leaf_items(&sibling_buf)?);
@@ -4100,8 +4117,13 @@ async fn read_fs_oversized<B: BlockDevice + 'static>(
     // Collect every block in the tree (root + internals + leaves) with its level
     // (a skinny METADATA_ITEM key encodes the block's level in its offset).
     let mut old_blocks: Vec<(u64, u8)> = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut stack = alloc::vec![fs_root];
     while let Some(addr) = stack.pop() {
+        // One parent each, so the walk ends with the tree.
+        if !seen.insert(addr) {
+            return Err(FsError::InvalidData);
+        }
         let node = vol.read_node(addr).await?;
         let lvl = level(&node)?;
         old_blocks.push((addr, lvl));

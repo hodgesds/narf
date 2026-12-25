@@ -692,6 +692,59 @@ kernel_test_in!(
     va_input_fence_validation_rejects_missing_dependencies
 );
 
+/// CLEAR and REPLACE remove the records of a range in steps, however many it
+/// has: each step takes a bounded number, the steps end, both ends are cut
+/// exactly and a mapping outside the range keeps its record.
+fn va_records_of_a_range_are_removed_in_steps() -> TestResult {
+    const PAGE: u64 = GPU_PAGE_SIZE;
+    const BASE: u64 = 0x1_0000_0000;
+    const COUNT: usize = 2 * RECORDS_PER_HOLD + 10;
+    let vm = VmState::new();
+    let record = |va: u64, pages: u64| Mapping {
+        va,
+        size: pages * PAGE,
+        gem_handle: 0,
+        offset: 0,
+        vm_flags: uapi::AMDGPU_VM_PAGE_PRT,
+    };
+    // Two-page records next to each other, and one further on.
+    let end = BASE + 2 * COUNT as u64 * PAGE;
+    for index in 0..COUNT as u64 {
+        vm.insert(record(BASE + 2 * index * PAGE, 2), None, false)
+            .unwrap();
+    }
+    vm.insert(record(end + PAGE, 1), None, false).unwrap();
+    // All but the first page of the first record and the last of the last.
+    let (va, size) = (BASE + PAGE, end - BASE - 2 * PAGE);
+    drop(VmInner::clear_range(
+        vm.mappings.lock().as_mut().unwrap(),
+        va,
+        size,
+    ));
+    if vm.mapping_count() != COUNT + 1 - RECORDS_PER_HOLD + 1 {
+        return TestResult::Fail("one step removes a bounded number of records");
+    }
+    vm.clear(va, size);
+    if vm.mapping_count() != 3
+        || vm.lookup(BASE) != Some(record(BASE, 1))
+        || vm.lookup(va).is_some()
+        || vm.lookup(end - PAGE).map(|m| (m.va, m.size, m.offset)) != Some((end - PAGE, PAGE, PAGE))
+        || vm.lookup(end + PAGE) != Some(record(end + PAGE, 1))
+    {
+        return TestResult::Fail("the range was not removed exactly");
+    }
+    let whole = record(BASE, 2 * COUNT as u64);
+    vm.insert(whole, None, true).unwrap();
+    if vm.mapping_count() != 2 || vm.lookup(end - PAGE) != Some(whole) {
+        return TestResult::Fail("REPLACE takes the place of what the range held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_records_of_a_range_are_removed_in_steps
+);
+
 /// `amdgpu_vm_verify_parameters` for the range operations: whole GPU pages
 /// only, at least one, for a buffer mapping and for a PRT range. A refused
 /// request leaves the records and the entries as they were, so records and
