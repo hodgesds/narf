@@ -65,6 +65,8 @@ const TCP_FASTOPEN_NO_COOKIE: u64 = 34;
 const TCP_INQ: u64 = 36;
 const TCP_TX_DELAY: u64 = 37;
 const TCP_IS_MPTCP: u64 = 43;
+const TCP_RTO_MAX_MS: u64 = 44;
+const TCP_RTO_MIN_US: u64 = 45;
 const IPV6_V6ONLY: u64 = 26;
 const MSG_OOB: u64 = 0x1;
 const MSG_DONTWAIT: u64 = 0x40;
@@ -2518,6 +2520,10 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_INQ, 2),
             (TCP_FASTOPEN_NO_COOKIE, -1),
             (TCP_TX_DELAY, 1 << 28),
+            (TCP_RTO_MAX_MS, 999),
+            (TCP_RTO_MAX_MS, 120_001),
+            (TCP_RTO_MIN_US, 1_999),
+            (TCP_RTO_MIN_US, 200_001),
         ];
         for &(name, value) in invalid {
             if set_int(fd, IPPROTO_TCP, name, value) != Some(EINVAL) {
@@ -2537,6 +2543,8 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_FASTOPEN_NO_COOKIE, 1, 1),
             (TCP_INQ, 1, 1),
             (TCP_TX_DELAY, 999, 999),
+            (TCP_RTO_MAX_MS, 5_000, 5_000),
+            (TCP_RTO_MIN_US, 50_000, 50_000),
         ];
         let mut out = [0u8; 4];
         for &(name, value, want) in accepted {

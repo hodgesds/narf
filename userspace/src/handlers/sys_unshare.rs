@@ -294,5 +294,6 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
     // Honour the no-op path (no NS bits set) as success — Linux unshare
     // returns 0 with flags=0.
     let _ = any;
+    crate::perf_event::on_namespaces(current_task_id());
     ctx.set_return(SyscallReturn::ok(0));
 }

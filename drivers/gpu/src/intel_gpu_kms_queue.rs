@@ -103,22 +103,6 @@ impl Drop for BlobPin {
     }
 }
 
-struct DumbPin {
-    mode: ModeState,
-    handle: u32,
-}
-impl Drop for DumbPin {
-    fn drop(&mut self) {
-        let freed = self.mode.lock().remove_dumb_backing(self.handle);
-        if let Some((phys, order)) = freed {
-            narf_memory::frame::free_pages(
-                narf_memory::frame::PhysFrame::new(narf_memory::PhysAddr::new(phys)),
-                order,
-            );
-        }
-    }
-}
-
 pub(super) struct Job {
     plan: Plan,
     open: u64,
@@ -285,14 +269,8 @@ impl Queue {
         }
         dependencies.extend(plan_dependencies(&plan, &self.mode)?);
         let dumb = if let Some(fb) = plan.framebuffer.as_ref().filter(|fb| fb.intel.is_none()) {
-            self.mode
-                .lock()
-                .retain_dumb_backing(fb.gem_handle)
-                .ok_or(FsError::NotFound)?;
-            Some(DumbPin {
-                mode: self.mode.clone(),
-                handle: fb.gem_handle,
-            })
+            let pin = DumbPin::take(&self.mode, &mut self.mode.lock(), fb.gem_handle);
+            Some(pin.ok_or(FsError::NotFound)?)
         } else {
             None
         };

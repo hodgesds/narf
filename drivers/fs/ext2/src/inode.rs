@@ -149,6 +149,10 @@ pub struct InodeTime {
 }
 
 impl InodeTime {
+    pub(crate) fn wall_ns(self) -> WallNs {
+        narf_filesystem::wall_ns(self.secs, self.nanos)
+    }
+
     /// `timestamp_truncate` to the limits `ext4_fill_super` gives a volume
     /// with inodes of `inode_size` bytes: only larger ones than the first 128
     /// have the `*_extra` words, with the nanoseconds and the two seconds bits
@@ -666,7 +670,7 @@ impl Inode {
     /// inode each time: a write in the tick of the last one leaves the times.
     pub fn update_times_for_write(&mut self, now: InodeTime) {
         let tick = |ns: WallNs| ns.div_euclid(narf_time::TICK_NSEC.into());
-        let now_ns = narf_filesystem::wall_ns(now.secs, now.nanos);
+        let now_ns = now.wall_ns();
         if tick(self.mtime_ns()) != tick(now_ns) || tick(self.ctime_ns()) != tick(now_ns) {
             self.touch_ctime_mtime(now);
         }

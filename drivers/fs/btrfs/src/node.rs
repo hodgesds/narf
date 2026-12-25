@@ -716,6 +716,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// directory's `st_mtim` to the nanosecond.
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
         narf_filesystem::InodeAttrs {
+            // LINUX-GAP: a read does not move it (`btrfs_dirty_inode`). Every
+            // change of an inode is a tree update here, which a read would
+            // have to wait for.
             atime_ns: self.inode().atime_ns(),
             ctime_ns: self.inode().ctime_ns(),
             mtime_ns: self.inode().mtime_ns(),

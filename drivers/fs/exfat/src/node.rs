@@ -1725,6 +1725,21 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
 
 // ── FileOps / DirOps surface ────────────────────────────────────────
 
+impl<B: BlockDevice + 'static> ExfatNode<B> {
+    /// Before `names` of this directory change: nothing that was looked up by
+    /// one of them holds any more. The cache folds the case of ASCII letters
+    /// alone, so what the volume's table takes for the same name as another one
+    /// goes with all names of the directory (`exfat_d_hash`).
+    fn names_change(&self, names: &[&str]) -> narf_filesystem::PathMutationGuard {
+        let names = if names.iter().all(|name| name.is_ascii()) {
+            names
+        } else {
+            &[]
+        };
+        narf_filesystem::begin_path_mutation(self, names)
+    }
+}
+
 impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
@@ -1965,6 +1980,18 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         self.state.lock().times.mtime_ns.into()
     }
 
+    /// By the first cluster, which a directory has from its start and keeps
+    /// when it is renamed; its inode number moves with its entry.
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.ancestors
+                .last()
+                .map_or(0, |cluster| u64::from(*cluster)),
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }
@@ -2088,6 +2115,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
+            let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.create_locked(name, false).await;
             let dirent = self.volume.mutation_result(result)?;
@@ -2098,6 +2126,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
+            let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.create_locked(name, true).await;
             let dirent = self.volume.mutation_result(result)?;
@@ -2108,6 +2137,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.unlink_locked(name, false).await;
             self.volume.mutation_result(result)
@@ -2116,6 +2146,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.unlink_locked(name, true).await;
             self.volume.mutation_result(result)
@@ -2124,6 +2155,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            let _path_mutation = self.names_change(&[old_name, new_name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.rename_locked(old_name, self, new_name, 0).await;
             self.volume.mutation_result(result)
@@ -2149,6 +2181,8 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             if !Arc::ptr_eq(&self.volume, &dest.volume) {
                 return Err(FsError::CrossDevice);
             }
+            let _old_mutation = self.names_change(&[old_name]);
+            let _new_mutation = dest.names_change(&[new_name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.rename_locked(old_name, dest, new_name, flags).await;
             self.volume.mutation_result(result)

@@ -752,7 +752,13 @@ pub fn try_mount_root_with_options(
         // names (`mnt_devname`, for a filesystem without `show_devname`).
         // An unlocked root is named as the initrd mounted it: its mapper link.
         let _handle = crate::registry()
-            .mount_arc_with_source(authority, "/", fs.clone(), 0, Some(&source))
+            .mount_arc_with_source(
+                authority,
+                "/",
+                fs.clone(),
+                crate::mnt_flags::RELATIME,
+                Some(&source),
+            )
             .map_err(|e| RootMountError::FactoryFailed(detect, e))?;
         mapping.0 = None;
         if !options.read_only
@@ -867,7 +873,7 @@ pub fn try_mount_efi_system_partition(
                 authority,
                 EFI_SYSTEM_PARTITION_MOUNTPOINT,
                 fs.clone(),
-                0,
+                crate::mnt_flags::RELATIME,
                 Some(&devname),
             )
             .map_err(|error| RootMountError::FactoryFailed(detect, error))?;
@@ -884,7 +890,7 @@ pub fn try_mount_efi_system_partition(
             authority,
             INSTALLED_ROOT_EFI_SYSTEM_PARTITION_MOUNTPOINT,
             fs,
-            0,
+            crate::mnt_flags::RELATIME,
             Some(&devname),
         ) {
             // Do not report a half-mounted ESP.  The handle was minted by the
