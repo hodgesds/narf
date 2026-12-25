@@ -1503,7 +1503,8 @@ The peer of a `veth` device takes its name, address, MTU, namespace, index and
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
-which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
+which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
+and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and

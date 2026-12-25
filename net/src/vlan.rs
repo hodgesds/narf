@@ -95,7 +95,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::rtnl::rtnl_lock;
@@ -145,7 +145,7 @@ struct Vlan {
     /// Identity of this device; also the transmit hook's cookie.
     id: u64,
     name: String,
-    real_ifindex: u32,
+    real_uid: DevUid,
     proto: u16,
     vid: u16,
     flags: u32,
@@ -184,14 +184,14 @@ pub fn is_vlan_dev(name: &str) -> bool {
     active() && VLANS.lock().iter().any(|v| v.name == name)
 }
 
-/// `vlan_dev_real_dev(dev)->ifindex`, `vlan_dev_vlan_id`,
-/// `vlan_dev_vlan_proto`: `(real ifindex, VID, protocol, flags)`.
-pub fn vlan_dev_info(name: &str) -> Option<(u32, u16, u16, u32)> {
+/// `vlan_dev_real_dev(dev)`, `vlan_dev_vlan_id`, `vlan_dev_vlan_proto`:
+/// `(real device, VID, protocol, flags)`.
+pub fn vlan_dev_info(name: &str) -> Option<(DevUid, u16, u16, u32)> {
     VLANS
         .lock()
         .iter()
         .find(|v| v.name == name)
-        .map(|v| (v.real_ifindex, v.vid, v.proto, v.flags))
+        .map(|v| (v.real_uid, v.vid, v.proto, v.flags))
 }
 
 /// The parsed `IFLA_INFO_DATA` of a `vlan` link (`vlan_policy`).
@@ -364,48 +364,48 @@ fn apply_changes(v: &mut Vlan, data: &VlanData) -> Result<(), i32> {
 }
 
 /// `vlan_find_dev(real_dev, proto, vid)`.
-fn find_dev(real_ifindex: u32, proto: u16, vid: u16) -> Option<Vlan> {
+fn find_dev(real_uid: DevUid, proto: u16, vid: u16) -> Option<Vlan> {
     if !active() {
         return None;
     }
     VLANS
         .lock()
         .iter()
-        .find(|v| v.real_ifindex == real_ifindex && v.proto == proto && v.vid == vid)
+        .find(|v| v.real_uid == real_uid && v.proto == proto && v.vid == vid)
         .cloned()
 }
 
 /// `vlan_gvrp_request_join`: 802.1Q VLANs only.
 fn gvrp_request_join(v: &Vlan) {
     if v.proto == ETH_P_8021Q {
-        let _ = garp::garp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+        let _ = garp::garp_request_join(v.real_uid, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
     }
 }
 /// `vlan_gvrp_request_leave`.
 fn gvrp_request_leave(v: &Vlan) {
     if v.proto == ETH_P_8021Q {
-        garp::garp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+        garp::garp_request_leave(v.real_uid, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
     }
 }
 /// `vlan_mvrp_request_join`.
 fn mvrp_request_join(v: &Vlan) {
     if v.proto == ETH_P_8021Q {
-        let _ = mrp::mrp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+        let _ = mrp::mrp_request_join(v.real_uid, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
     }
 }
 /// `vlan_mvrp_request_leave`.
 fn mvrp_request_leave(v: &Vlan) {
     if v.proto == ETH_P_8021Q {
-        mrp::mrp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+        mrp::mrp_request_leave(v.real_uid, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
     }
 }
 
 /// `register_vlan_dev`'s first-device step: `vlan_gvrp_init_applicant`
 /// then `vlan_mvrp_init_applicant` (the GVRP one undone if MRP fails).
-fn init_applicants(real_ifindex: u32) -> Result<(), i32> {
-    garp::garp_init_applicant(real_ifindex)?;
-    if let Err(e) = mrp::mrp_init_applicant(real_ifindex) {
-        garp::garp_uninit_applicant(real_ifindex);
+fn init_applicants(real_uid: DevUid) -> Result<(), i32> {
+    garp::garp_init_applicant(real_uid)?;
+    if let Err(e) = mrp::mrp_init_applicant(real_uid) {
+        garp::garp_uninit_applicant(real_uid);
         return Err(e);
     }
     Ok(())
@@ -413,9 +413,9 @@ fn init_applicants(real_ifindex: u32) -> Result<(), i32> {
 
 /// `unregister_vlan_dev`'s last-device step: `vlan_mvrp_uninit_applicant`
 /// then `vlan_gvrp_uninit_applicant`.
-fn uninit_applicants(real_ifindex: u32) {
-    mrp::mrp_uninit_applicant(real_ifindex);
-    garp::garp_uninit_applicant(real_ifindex);
+fn uninit_applicants(real_uid: DevUid) {
+    mrp::mrp_uninit_applicant(real_uid);
+    garp::garp_uninit_applicant(real_uid);
 }
 
 /// `unregister_vlan_dev` for `v`, which already left the VLAN list:
@@ -438,9 +438,7 @@ fn unregister_vlan_dev(
     if v.flags & VLAN_FLAG_GVRP != 0 {
         gvrp_request_leave(v);
     }
-    let real = gone_real
-        .cloned()
-        .or_else(|| iface::lookup_ifindex(v.real_ifindex));
+    let real = gone_real.cloned().or_else(|| iface::lookup_uid(v.real_uid));
     let dev = gone_dev.cloned().or_else(|| iface::lookup(&v.name));
     if let (Some(real), Some(dev)) = (real.as_ref(), dev.as_ref()) {
         crate::netdev_adj::netdev_upper_dev_unlink(real, dev);
@@ -448,8 +446,8 @@ fn unregister_vlan_dev(
     if gone_dev.is_none() {
         iface::unregister(&v.name);
     }
-    if on_real(v.real_ifindex).is_empty() {
-        uninit_applicants(v.real_ifindex);
+    if on_real(v.real_uid).is_empty() {
+        uninit_applicants(v.real_uid);
     }
     if gone_real.is_none() {
         if let Some(real) = real {
@@ -481,7 +479,7 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         link_ops::set_extack("8021q: VLANs not supported on device");
         return Err(EOPNOTSUPP);
     }
-    if find_dev(real.ifindex, proto, vid).is_some() {
+    if find_dev(real.uid, proto, vid).is_some() {
         link_ops::set_extack("8021q: VLAN device already exists");
         return Err(EEXIST);
     }
@@ -541,7 +539,7 @@ fn register_vlan_device_common(
     let mut v = Vlan {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name: String::new(),
-        real_ifindex: real.ifindex,
+        real_uid: real.uid,
         proto,
         vid,
         flags: VLAN_FLAG_REORDER_HDR,
@@ -555,8 +553,8 @@ fn register_vlan_device_common(
     // `register_vlan_dev`: the VID on the real device first, then the
     // GARP / MRP applicants when this is its first VLAN device.
     iface::vlan_vid_add(&real.name, proto, vid)?;
-    if on_real(real.ifindex).is_empty() {
-        if let Err(e) = init_applicants(real.ifindex) {
+    if on_real(real.uid).is_empty() {
+        if let Err(e) = init_applicants(real.uid) {
             let _ = iface::vlan_vid_del(&real.name, proto, vid);
             return Err(e);
         }
@@ -569,8 +567,8 @@ fn register_vlan_device_common(
     // applicants of a first device and the VID again (`out_uninit_mvrp`,
     // `out_uninit_gvrp`, `out_vid_del`).
     let undo = || {
-        if on_real(real.ifindex).is_empty() {
-            uninit_applicants(real.ifindex);
+        if on_real(real.uid).is_empty() {
+            uninit_applicants(real.uid);
         }
         let _ = iface::vlan_vid_del(&real.name, proto, vid);
     };
@@ -630,8 +628,8 @@ fn register_vlan_device_common(
 pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
 pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
 
-/// `dev->vlan_features` the drivers published, by ifindex.
-static VLAN_FEATURES: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// `dev->vlan_features` the drivers published, by device.
+static VLAN_FEATURES: IrqSafeSpinLock<Vec<(DevUid, u64)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Publish interface `name`'s `dev->vlan_features` (`NETIF_F_*_BIT`
 /// numbering): the offloads its transmit path performs on a frame that
@@ -650,20 +648,20 @@ pub fn set_vlan_features(name: &str, features: u64) -> bool {
     ensure_notifier();
     {
         let mut g = VLAN_FEATURES.lock();
-        g.retain(|(i, _)| *i != dev.ifindex);
-        g.push((dev.ifindex, features));
+        g.retain(|(i, _)| *i != dev.uid);
+        g.push((dev.uid, features));
     }
     real_dev_features_event(name);
     true
 }
 
-/// `dev->vlan_features` of `ifindex` as published, `None` when its driver
+/// `dev->vlan_features` of device `uid` as published, `None` when its driver
 /// published none.
-pub fn vlan_features(ifindex: u32) -> Option<u64> {
+pub fn vlan_features(uid: DevUid) -> Option<u64> {
     VLAN_FEATURES
         .lock()
         .iter()
-        .find(|(i, _)| *i == ifindex)
+        .find(|(i, _)| *i == uid)
         .map(|(_, f)| *f)
 }
 
@@ -675,7 +673,7 @@ pub fn vlan_features(ifindex: u32) -> Option<u64> {
 /// `NETIF_F_HW_VLAN_CTAG_TX`), else none.
 fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
     let hw_tag = proto == ETH_P_8021Q && real.offloads.vlan_insert;
-    let vf = match vlan_features(real.ifindex) {
+    let vf = match vlan_features(real.uid) {
         Some(vf) => vf,
         None if hw_tag => NETIF_F_CSUM_MASK | NETIF_F_TSO_BOTH,
         None => 0,
@@ -845,7 +843,7 @@ fn vlan_owns(name: &str) -> bool {
 }
 
 /// `vlan_dev_get_iflink`: the real device.
-fn vlan_get_iflink(name: &str) -> Option<u32> {
+fn vlan_link(name: &str) -> Option<DevUid> {
     vlan_dev_info(name).map(|(real, _, _, _)| real)
 }
 
@@ -914,8 +912,8 @@ pub static VLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     dellink: Some(vlan_dellink),
     owns: vlan_owns,
     fill_info: vlan_fill_info,
-    get_iflink: vlan_get_iflink,
-    get_link_net: |name| crate::netlink_route::link_ops::net_of_iflink(vlan_get_iflink(name)),
+    get_iflink: |name| link_ops::iflink_of(vlan_link(name)),
+    get_link_net: |name| link_ops::net_of_link(vlan_link(name)),
 };
 
 /// What [`vlan_do_receive`] did with a tagged frame.
@@ -936,7 +934,7 @@ pub fn vlan_do_receive(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> VlanRx {
     let Some((tci, proto)) = skb.vlan else {
         return VlanRx::NotFound;
     };
-    let Some(v) = find_dev(dev.ifindex, proto, tci & VLAN_VID_MASK) else {
+    let Some(v) = find_dev(dev.uid, proto, tci & VLAN_VID_MASK) else {
         return VlanRx::NotFound;
     };
     let Some(vdev) = iface::lookup(&v.name) else {
@@ -1056,7 +1054,7 @@ fn vlan_dev_hard_start_xmit(
         .find(|v| v.id == cookie)
         .cloned()
         .ok_or(())?;
-    let real = iface::lookup_ifindex(v.real_ifindex).ok_or(())?;
+    let real = iface::lookup_uid(v.real_uid).ok_or(())?;
     if frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
@@ -1174,10 +1172,10 @@ pub fn vlan_dev_open_check(name: &str) -> Result<(), i32> {
     if !active() {
         return Ok(());
     }
-    let Some((real_ifindex, _, _, flags)) = vlan_dev_info(name) else {
+    let Some((real_uid, _, _, flags)) = vlan_dev_info(name) else {
         return Ok(());
     };
-    let real_up = iface::lookup_ifindex(real_ifindex).is_some_and(|r| r.link_up);
+    let real_up = iface::lookup_uid(real_uid).is_some_and(|r| r.link_up);
     if !real_up && flags & VLAN_FLAG_LOOSE_BINDING == 0 {
         return Err(ENETDOWN);
     }
@@ -1188,10 +1186,7 @@ pub fn vlan_dev_open_check(name: &str) -> Result<(), i32> {
 /// joins its unicast list, the receive mode is synced (`dev_set_rx_mode`),
 /// carrier follows the real device.
 fn open(v: &Vlan) {
-    let (Some(dev), Some(real)) = (
-        iface::lookup(&v.name),
-        iface::lookup_ifindex(v.real_ifindex),
-    ) else {
+    let (Some(dev), Some(real)) = (iface::lookup(&v.name), iface::lookup_uid(v.real_uid)) else {
         return;
     };
     if dev.mac != real.mac {
@@ -1220,7 +1215,7 @@ fn open(v: &Vlan) {
 /// (`dev_mc_unsync` / `dev_uc_unsync`), so does an own address, and carrier
 /// goes off unless `BRIDGE_BINDING`.
 fn stop(v: &Vlan) {
-    let Some(real) = iface::lookup_ifindex(v.real_ifindex) else {
+    let Some(real) = iface::lookup_uid(v.real_uid) else {
         return;
     };
     // `dev_mc_unsync` / `dev_uc_unsync`; the promiscuity / allmulti
@@ -1307,10 +1302,10 @@ impl iface::DeviceControl for VlanControl {
         Some(self)
     }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
-        let Some((real_ifindex, _, _, _)) = vlan_dev_info(&self.name) else {
+        let Some((real_uid, _, _, _)) = vlan_dev_info(&self.name) else {
             return Err(ENODEV);
         };
-        let real = iface::lookup_ifindex(real_ifindex).ok_or(ENODEV)?;
+        let real = iface::lookup_uid(real_uid).ok_or(ENODEV)?;
         let dev = iface::lookup(&self.name).ok_or(ENODEV)?;
         // `vlan_dev_change_mtu`.
         if config.mtu != dev.mtu && config.mtu > real.mtu {
@@ -1349,8 +1344,8 @@ impl iface::DeviceControl for VlanControl {
 impl VlanControl {
     /// `vlan_dev_priv(dev)->real_dev`'s name.
     fn real_name(&self) -> Result<String, i32> {
-        let (real_ifindex, _, _, _) = vlan_dev_info(&self.name).ok_or(ENODEV)?;
-        Ok(iface::lookup_ifindex(real_ifindex).ok_or(ENODEV)?.name)
+        let (real_uid, _, _, _) = vlan_dev_info(&self.name).ok_or(ENODEV)?;
+        Ok(iface::lookup_uid(real_uid).ok_or(ENODEV)?.name)
     }
 }
 
@@ -1397,15 +1392,15 @@ impl crate::nic::NicControl for VlanControl {
     }
 }
 
-/// The VLAN devices on the real device `ifindex`.
-fn on_real(ifindex: u32) -> Vec<Vlan> {
+/// The VLAN devices on the real device `uid`.
+fn on_real(uid: DevUid) -> Vec<Vlan> {
     if !active() {
         return Vec::new();
     }
     VLANS
         .lock()
         .iter()
-        .filter(|v| v.real_ifindex == ifindex)
+        .filter(|v| v.real_uid == uid)
         .cloned()
         .collect()
 }
@@ -1420,7 +1415,7 @@ pub(crate) fn real_dev_link_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         let loose = v.flags & VLAN_FLAG_LOOSE_BINDING != 0;
         let up = iface::lookup(&v.name).is_some_and(|d| d.link_up);
         if real.link_up {
@@ -1446,7 +1441,7 @@ pub(crate) fn real_dev_carrier_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         transfer_operstate(&v.name, &real);
     }
 }
@@ -1460,7 +1455,7 @@ pub(crate) fn real_dev_mtu_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         if iface::lookup(&v.name).is_some_and(|d| d.mtu > real.mtu) {
             let _ = iface::try_set_mtu(&v.name, real.mtu);
         }
@@ -1476,7 +1471,7 @@ pub(crate) fn real_dev_addr_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         let Some(dev) = iface::lookup(&v.name) else {
             continue;
         };
@@ -1503,7 +1498,7 @@ pub(crate) fn real_dev_addr_event(name: &str) {
 /// out of the registry): its VLAN devices are unregistered with it
 /// (`unregister_vlan_dev`: unlinked from it first).
 pub(crate) fn real_dev_unregister(real: &NetIfaceSnapshot) {
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         {
             let mut g = VLANS.lock();
             g.retain(|x| x.id != v.id);
@@ -1537,10 +1532,9 @@ pub(crate) fn dev_unregistered(dev: &NetIfaceSnapshot) {
 fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     // NETDEV_UNREGISTER of a device still registered is a namespace move
     // (`dev->reg_state != NETREG_UNREGISTERING`).
-    let moving =
-        event == nn::NETDEV_UNREGISTER && iface::lookup_ifindex(info.dev.ifindex).is_some();
+    let moving = event == nn::NETDEV_UNREGISTER && iface::lookup_uid(info.dev.uid).is_some();
     if event == nn::NETDEV_UNREGISTER && !moving {
-        VLAN_FEATURES.lock().retain(|(i, _)| *i != info.dev.ifindex);
+        VLAN_FEATURES.lock().retain(|(i, _)| *i != info.dev.uid);
     }
     if !active() {
         return nn::NOTIFY_DONE;
@@ -1572,7 +1566,7 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_FEAT_CHANGE => real_dev_features_event(name),
         // "Propagate to vlan devices".
         nn::NETDEV_NOTIFY_PEERS | nn::NETDEV_BONDING_FAILOVER | nn::NETDEV_RESEND_IGMP => {
-            for v in on_real(info.dev.ifindex) {
+            for v in on_real(info.dev.uid) {
                 if let Some(dev) = iface::lookup(&v.name) {
                     nn::call_netdevice_notifiers(event, &dev);
                     crate::netlink_route::rtnetlink_event(event, &dev);
@@ -1609,7 +1603,7 @@ fn real_dev_features_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
-    for v in on_real(real.ifindex) {
+    for v in on_real(real.uid) {
         iface::set_offloads(&v.name, vlan_offloads(&real, v.proto));
     }
 }
@@ -1677,7 +1671,7 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
     if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(EOPNOTSUPP);
     }
-    if find_dev(real.ifindex, ETH_P_8021Q, vid).is_some() {
+    if find_dev(real.uid, ETH_P_8021Q, vid).is_some() {
         return Err(EEXIST);
     }
     let name = ifnamsiz(match name_type(real.net_ns_id) {
@@ -1805,7 +1799,7 @@ pub fn vlan_ioctl_handler(
         (GET_VLAN_REALDEV_NAME_CMD, Some(dev)) => {
             // `vlan_dev_get_realdev_name`: `strscpy_pad` into device2.
             let real = vlan_dev_info(&dev.name)
-                .and_then(|(r, _, _, _)| iface::lookup_ifindex(r))
+                .and_then(|(r, _, _, _)| iface::lookup_uid(r))
                 .map(|r| String::from(&*r.ifname))
                 .unwrap_or_default();
             args[28..52].fill(0);
@@ -1881,12 +1875,12 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
     let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = VLANS
         .lock()
         .iter()
-        .map(|v| (v.name.clone(), v.vid, v.real_ifindex))
+        .map(|v| (v.name.clone(), v.vid, v.real_uid))
         .collect::<Vec<_>>()
         .into_iter()
         .filter_map(|(name, vid, real)| {
             let dev = iface::lookup(&name).filter(|d| d.net_ns_id == net_ns_id)?;
-            let real = iface::lookup_ifindex(real)?.ifname;
+            let real = iface::lookup_uid(real)?.ifname;
             Some((dev.ifindex, dev.ifname, vid, real))
         })
         .collect();
@@ -1909,7 +1903,7 @@ pub fn proc_dev_show(name: &str) -> String {
     let Some(dev) = iface::lookup(name) else {
         return String::new();
     };
-    let real = iface::lookup_ifindex(v.real_ifindex)
+    let real = iface::lookup_uid(v.real_uid)
         .map(|r| String::from(&*r.ifname))
         .unwrap_or_default();
     const PRIV_FLAGS: u32 = 1 | (1 << 12) | (1 << 19);

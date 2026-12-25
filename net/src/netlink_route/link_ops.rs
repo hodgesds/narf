@@ -12,6 +12,7 @@ use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::nsid;
+use crate::iface::DevUid;
 
 const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
@@ -250,7 +251,7 @@ pub struct RtnlLinkOps {
     pub owns: fn(&str) -> bool,
     /// `ops->fill_info`: the `IFLA_INFO_DATA` attributes.
     pub fill_info: fn(&str) -> Option<Vec<u8>>,
-    /// `dev_get_iflink`.
+    /// `dev_get_iflink`: the number of the link in its own namespace.
     pub get_iflink: fn(&str) -> Option<u32>,
     /// `ops->get_link_net`: the namespace of that link, `None` for a kind that has
     /// no link in another one.
@@ -334,6 +335,16 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
 /// is a device (`dev_net(real_dev)`).
 pub fn net_of_iflink(iflink: Option<u32>) -> Option<u64> {
     crate::iface::lookup_ifindex(iflink?).map(|dev| dev.net_ns_id)
+}
+
+/// `get_iflink` for a kind whose link is a device (`real_dev->ifindex`).
+pub fn iflink_of(link: Option<DevUid>) -> Option<u32> {
+    crate::iface::lookup_uid(link?).map(|dev| dev.ifindex)
+}
+
+/// `get_link_net` for a kind whose link is a device (`dev_net(real_dev)`).
+pub fn net_of_link(link: Option<DevUid>) -> Option<u64> {
+    crate::iface::lookup_uid(link?).map(|dev| dev.net_ns_id)
 }
 
 /// `rtnl_fill_link_netnsid` + `rtnl_link_fill` for device `name` (`ifindex`) of

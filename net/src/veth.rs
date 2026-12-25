@@ -303,8 +303,8 @@ fn veth_owns(name: &str) -> bool {
     is_veth(name)
 }
 
-fn veth_get_iflink(name: &str) -> Option<u32> {
-    peer_of(name).and_then(|peer| iface::ifindex_of(&peer))
+fn veth_link(name: &str) -> Option<iface::DevUid> {
+    peer_of(name).and_then(|peer| iface::uid_of(&peer))
 }
 
 /// The `veth` rtnl link kind (`veth_link_ops`).
@@ -316,8 +316,8 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     dellink: Some(veth_dellink),
     owns: veth_owns,
     fill_info: |_| None,
-    get_iflink: veth_get_iflink,
-    get_link_net: |name| link_ops::net_of_iflink(veth_get_iflink(name)),
+    get_iflink: |name| link_ops::iflink_of(veth_link(name)),
+    get_link_net: |name| link_ops::net_of_link(veth_link(name)),
 };
 
 /// Every veth pair, for tests.
