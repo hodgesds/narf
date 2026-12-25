@@ -7457,6 +7457,7 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
         ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
         ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+        ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
              add it to `config_module_manifest` with the translator row",
@@ -7667,6 +7668,7 @@ mod config_module_tests {
                 ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
                 ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
                 ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+                ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
