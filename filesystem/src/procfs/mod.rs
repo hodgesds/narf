@@ -3992,6 +3992,11 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb);
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
+    // `vm_commit_limit()` and `vm_memory_committed()`.
+    let commit_limit = narf_memory::commit::commit_limit() * 4;
+    let committed = narf_memory::commit::memory_committed() * 4;
+    let _ = writeln!(s, "CommitLimit:  {commit_limit:>10} kB");
+    let _ = writeln!(s, "Committed_AS: {committed:>10} kB");
     let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
     hugetlb_report_meminfo(&mut s);
     // NARF-specific (tools skip lines they do not know).

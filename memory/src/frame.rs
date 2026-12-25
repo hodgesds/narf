@@ -6737,6 +6737,12 @@ pub fn stats() -> FrameStats {
     })
 }
 
+/// `totalram_pages`: the pages the allocator manages.
+#[inline]
+pub(crate) fn managed_pages() -> u64 {
+    ALLOC.total_frames.load(Ordering::Relaxed) as u64
+}
+
 /// One-past-the-end of the highest boot-donated RAM byte, or 0 before
 /// `init_from_map`. Sizes the flat COW refcount table: every frame the
 /// buddy can hand out lies below this bound (memory hotplug can later
@@ -9375,12 +9381,7 @@ pub fn node_for_phys(addr: u64) -> usize {
 /// over its frames. Nodes change at blocks of memory, so a frame next to such a
 /// border has to be asked with [`node_for_phys`].
 pub fn node_ranges(node: usize) -> Vec<(u64, u64)> {
-    let mut known: Vec<(u64, u64)> = BOOT_MEMORY_RANGES.lock().clone();
-    known.extend(
-        (HOTPLUG_RANGES.lock().iter())
-            .filter(|range| range.online)
-            .map(|range| (range.start, range.len)),
-    );
+    let mut known = managed_ram_ranges();
     known.sort_unstable();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for (start, len) in known {

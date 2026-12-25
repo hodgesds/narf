@@ -34,7 +34,11 @@
 //!     `reclaim::swappiness()`.
 //!   - `overcommit_memory` — selects the live overcommit policy
 //!     (0=heuristic, 1=always, 2=never) via
-//!     `narf_memory::reclaim::set_overcommit_mode`.
+//!     `narf_memory::reclaim::set_overcommit_mode`. `overcommit_ratio`,
+//!     `overcommit_kbytes`, `admin_reserve_kbytes` and `user_reserve_kbytes`
+//!     are the limits of its mode 2 (`narf_memory::commit`).
+//!   - `zone_reclaim_mode`, `min_unmapped_ratio` — reclaim of the local node
+//!     before another is used (`narf_memory::reclaim::node_reclaim`).
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
@@ -73,8 +77,6 @@ use crate::FsError;
 // All statics are const-initialised to Linux defaults.
 
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
-static OVERCOMMIT_RATIO: AtomicU64 = AtomicU64::new(50);
-static OVERCOMMIT_KBYTES: AtomicU64 = AtomicU64::new(0);
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
@@ -291,9 +293,9 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // overcommit_memory: 0=heuristic 1=always 2=never. The OOM killer runs in
-    // every mode, as in Linux; mode 2 does not refuse a mapping yet
-    // (`__vm_enough_memory`). Linux ref: `mm/util.c` `overcommit_memory` handler.
+    // overcommit_memory: 0=heuristic 1=always 2=never (`narf_memory::commit`). The
+    // OOM killer runs in every mode, as in Linux. Linux ref: `mm/util.c`
+    // `overcommit_policy_handler`.
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_memory",
         read: || read_val(narf_memory::reclaim::overcommit_mode() as u64),
@@ -305,25 +307,46 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // overcommit_ratio: default 50. Stub.
+    // overcommit_ratio: default 50, any number. Linux ref: `mm/util.c`
+    // `overcommit_ratio_handler`.
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_ratio",
-        read: || read_u64(&OVERCOMMIT_RATIO),
+        read: || read_val(narf_memory::commit::overcommit_ratio()),
         write: Some(|s| {
-            let v = parse_u64_max(s, 100)?;
-            OVERCOMMIT_RATIO.store(v, Ordering::Relaxed);
+            narf_memory::commit::set_overcommit_ratio(parse_u64_max(s, i32::MAX as u64)?);
             Ok(())
         }),
         perms: 0o644,
     });
 
-    // overcommit_kbytes: default 0 (use ratio). Stub.
+    // overcommit_kbytes: default 0 (use ratio). Linux ref: `mm/util.c`
+    // `overcommit_kbytes_handler`.
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_kbytes",
-        read: || read_u64(&OVERCOMMIT_KBYTES),
+        read: || read_val(narf_memory::commit::overcommit_kbytes()),
         write: Some(|s| {
-            let v = parse_u64(s)?;
-            OVERCOMMIT_KBYTES.store(v, Ordering::Relaxed);
+            narf_memory::commit::set_overcommit_kbytes(parse_u64(s)?);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
+    // admin_reserve_kbytes and user_reserve_kbytes: what mode 2 keeps free for a
+    // task with CAP_SYS_ADMIN, and from one large process. Linux ref: `mm/util.c`.
+    register_sysctl(SysctlEntry {
+        path: "vm/admin_reserve_kbytes",
+        read: || read_val(narf_memory::commit::admin_reserve_kbytes()),
+        write: Some(|s| {
+            narf_memory::commit::set_admin_reserve_kbytes(parse_u64(s)?);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "vm/user_reserve_kbytes",
+        read: || read_val(narf_memory::commit::user_reserve_kbytes()),
+        write: Some(|s| {
+            narf_memory::commit::set_user_reserve_kbytes(parse_u64(s)?);
             Ok(())
         }),
         perms: 0o644,

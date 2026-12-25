@@ -629,7 +629,7 @@ use crate::addr::{PhysAddr, VirtAddr};
 /// need a translation step.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct RegionPerms(pub u32);
+pub struct RegionPerms(pub u64);
 
 impl RegionPerms {
     pub const EXEC: RegionPerms = RegionPerms(1 << 0);
@@ -814,7 +814,27 @@ impl RegionPerms {
     // `RegionPerms::memory_type` / `with_memory_type`). Zero is write-back,
     // so every constructor that predates memory types requests write-back.
 
+    /// Linux `VM_ACCOUNT`: the mapping counts in `vm_committed_as`
+    /// ([`crate::commit`]). Bit 32 is preserved by VMA splits, mprotect, mremap,
+    /// and fork like the other internal flags.
+    pub const ACCOUNT: RegionPerms = RegionPerms(1 << 32);
+
+    /// Linux `VM_NORESERVE`: made with `MAP_NORESERVE` where
+    /// `vm.overcommit_memory` allows that. The mapping never gets
+    /// [`Self::ACCOUNT`]. Bit 33 is preserved as that one is.
+    pub const NORESERVE: RegionPerms = RegionPerms(1 << 33);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
+
+    /// `accountable_mapping`: whether a new mapping with these flags counts in
+    /// `vm_committed_as`: one that the program can fill with pages of its own.
+    #[inline]
+    pub const fn accountable(self) -> bool {
+        self.contains(Self::WRITE)
+            && !self.contains(Self::SHARED)
+            && !self.contains(Self::NORESERVE)
+            && !self.contains(Self::STACK_GUARD)
+    }
 
     #[inline]
     pub const fn contains(self, o: RegionPerms) -> bool {
@@ -836,13 +856,13 @@ impl RegionPerms {
     /// `vma_pkey`.
     #[inline]
     pub const fn pkey(self) -> u8 {
-        (self.0 >> Self::PKEY_SHIFT) as u8
+        (self.0 >> Self::PKEY_SHIFT) as u8 & 0xF
     }
 
     #[inline]
     pub const fn with_pkey(self, key: u8) -> RegionPerms {
         let others = self.0 & !(0xF << Self::PKEY_SHIFT);
-        RegionPerms(others | (key as u32 & 0xF) << Self::PKEY_SHIFT)
+        RegionPerms(others | (key as u64 & 0xF) << Self::PKEY_SHIFT)
     }
 }
 
@@ -3830,6 +3850,11 @@ impl AddressSpace {
         if let Some(hook) = hook {
             hook(id);
         }
+    }
+
+    /// Linux `mm->total_vm`, in pages.
+    pub fn total_vm(&self) -> u64 {
+        self.regions.lock().accounted_mapped_bytes() >> 12
     }
 
     /// Linux `mmget_not_zero`: take a user reference (`mm_users`) for the

@@ -516,6 +516,18 @@ pub enum OvercommitMode { Heuristic = 0, Always = 1, Never = 2 }
 pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode;
 pub fn set_overcommit_mode(raw: u8);
 pub fn overcommit_mode() -> OvercommitMode;
+/// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
+/// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
+/// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
+pub fn commit::memory_committed() -> u64;
+pub fn commit::commit_limit() -> u64;
+/// A holder's part of `vm_committed_as`, which goes when the holder does. `charge`
+/// is `security_vm_enough_memory_mm`.
+pub struct commit::Committed { .. }
+impl commit::Committed {
+    pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    pub fn settle(&mut self, pages: u64);
+}
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free

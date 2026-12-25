@@ -253,6 +253,13 @@ fn swapoff(name: u64) -> Result<(), i64> {
     let (_, file) = open_area(name)?;
     // Of two calls for one area the second finds it inactive.
     let swap_type = swapfile::start_deactivation(file.as_ref()).ok_or(EINVAL)?;
+    // `security_vm_enough_memory_mm(current->mm, p->pages)`, given back at once: the
+    // area does not count any more.
+    let total_vm = crate::active_user_as().map(|aspace| aspace.total_vm());
+    if !narf_memory::commit::still_enough(total_vm) {
+        narf_memory::set_swap_area_writable(swap_type, true);
+        return Err(ENOMEM);
+    }
     let removed = unuse(swap_type).and_then(|()| {
         // Only a discard of freed slots can still be under way.
         while swapfile::finish_deactivation(swap_type).is_err() {

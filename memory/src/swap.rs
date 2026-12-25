@@ -116,7 +116,7 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::sync::Arc;
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1325,6 +1325,7 @@ pub fn install_backend<B: SwapBackend>(backend: B) {
     {
         let mut swap = SWAP.lock();
         swap.areas[0] = Some(SwapArea::new(Arc::new(backend), 0));
+        note_total(&swap.areas);
     }
     ensure_swap_shrinker();
 }
@@ -1344,6 +1345,7 @@ pub fn add_swap_area<B: SwapBackend>(backend: B, priority: i32) -> Option<u8> {
                 break;
             }
         }
+        note_total(&swap.areas);
         found
     };
     if installed.is_some() {
@@ -1431,6 +1433,7 @@ pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapErro
             .position(Option::is_none)
             .ok_or(ActivateSwapError::TableFull)?;
         swap.areas[index] = Some(area);
+        note_total(&swap.areas);
         index
     };
     ensure_swap_shrinker();
@@ -1442,13 +1445,34 @@ pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapErro
 /// `false` when there is no such area or it already is in that state, so of
 /// two concurrent swapoffs only one proceeds.
 pub fn set_swap_area_writable(swap_type: u8, writable: bool) -> bool {
-    match SWAP.lock().area_mut(swap_type) {
+    let mut swap = SWAP.lock();
+    let changed = match swap.area_mut(swap_type) {
         Some(area) if area.writable != writable => {
             area.writable = writable;
             true
         }
         _ => false,
-    }
+    };
+    note_total(&swap.areas);
+    changed
+}
+
+/// `total_swap_pages`: the usable slots of all areas that take pages.
+static TOTAL_SWAP_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// The pages that swap has room for in all. Takes no lock.
+#[inline]
+pub fn total_swap_pages() -> u64 {
+    TOTAL_SWAP_PAGES.load(Ordering::Relaxed)
+}
+
+/// The areas changed, or whether one takes pages.
+fn note_total(areas: &[Option<SwapArea>]) {
+    let total = (areas.iter().flatten())
+        .filter(|area| area.writable)
+        .filter_map(|area| area.slots.usable())
+        .sum();
+    TOTAL_SWAP_PAGES.store(total, Ordering::Relaxed);
 }
 
 /// Whether some area can take another page. A hint: page-out finds out.
@@ -1520,7 +1544,11 @@ pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError> {
             Some(area) if area.slots.used != 0 || area.discards_in_flight != 0 => {
                 return Err(RemoveSwapError::Resident(area.slots.used))
             }
-            Some(_) => slot.take(),
+            Some(_) => {
+                let removed = slot.take();
+                note_total(&swap.areas);
+                removed
+            }
         }
     };
     Ok(())
@@ -1557,6 +1585,7 @@ pub fn install_default_if_unset() {
         let mut swap = SWAP.lock();
         if !swap.any_installed() {
             swap.areas[0] = Some(SwapArea::new(Arc::new(ZramBackend::new()), 0));
+            note_total(&swap.areas);
         }
     }
     ensure_swap_shrinker();

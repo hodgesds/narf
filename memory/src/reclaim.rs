@@ -181,6 +181,7 @@ pub fn init_watermarks_from_allocator() {
         crate::frame::zone_total(Zone::Dma32),
         crate::frame::zone_total(Zone::Normal),
     );
+    crate::commit::init();
 }
 
 /// Compute + install the free-memory watermarks from the total usable
@@ -1468,10 +1469,13 @@ static OVERCOMMIT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(DEFAULT_OVERCOMMIT_MODE as u8);
 
 /// Set the overcommit mode from a raw sysctl value (0/1/2). Out-of-range
-/// values are ignored. Backs a future `/proc/sys/vm/overcommit_memory`.
+/// values are ignored. What the modes do is in [`crate::commit`].
 pub fn set_overcommit_mode(raw: u8) {
     if raw <= 2 {
         OVERCOMMIT.store(raw, Ordering::Relaxed);
+        if raw == OvercommitMode::Never as u8 {
+            crate::commit::sync();
+        }
     }
 }
 
