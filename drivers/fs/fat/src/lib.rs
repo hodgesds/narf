@@ -61,6 +61,8 @@ mod module_probe;
 mod tests;
 #[cfg(feature = "builtin")]
 mod time_tests;
+#[cfg(feature = "builtin")]
+mod unlinked_tests;
 
 narf_driver! {
     name: "vfat",
@@ -149,6 +151,23 @@ impl<B: BlockDevice + 'static> FsInstance for FatMount<B> {
     }
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
         self.0.statfs()
+    }
+    fn bdi(&self) -> Option<Arc<narf_filesystem::writeback::BackingDevInfo>> {
+        self.0.bdi()
+    }
+    fn backing_identity(&self) -> usize {
+        self.0.backing_identity()
+    }
+    fn kill_sb(&self) {
+        self.0.kill_sb();
+    }
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.0.reconfigure_sb_async(sb_flags, sb_mask, options)
     }
 }
 

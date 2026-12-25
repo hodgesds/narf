@@ -128,8 +128,23 @@ the first flush (QEMU validation of the panic path only).
   (write, truncate, unlink, rmdir, mkdir, and a create or rename that grows
   its directory), when more than a sixteenth of the cache is dirty, and at
   sync. That write-back is submitted before the directory entry that points
-  into the changed chain. Lock order: `fat` before `io`, `rmw` before `io`;
-  `fat` and `rmw` are never held together.
+  into the changed chain. Lock order: `removed_writer` before `fat`,
+  `fat` before `io`, `rmw` before `io`; `fat` and `rmw` are never held
+  together.
+- **Removed files** (`fat_evict_inode`): a file or directory that is removed
+  keeps its clusters until nothing has it open any more. Its nodes share its
+  size, its first cluster and its times, and go on reading and writing it; no
+  other file gets the clusters meanwhile. It has a `st_ino` and a page-cache
+  generation of its own from then on, as another file can get the slot of its
+  entry. A removed directory has no names and gets none (`ENOENT`). The last
+  close does no I/O: the flusher frees the clusters, or before that an
+  allocation, a `statfs`, a sync or the unmount. A name-cache entry that is
+  gone holds its file until its grace period ends, which `statfs`, `syncfs`, a
+  remount and an allocation that finds nothing free wait for (`rcu_barrier`). A
+  remount read-only is `EBUSY` while a removed file is open, unless an error
+  made the volume read-only (`errors=remount-ro`). After a power cut the
+  clusters are allocated to no file, as on Linux, and `fsck.fat` finds them:
+  no sync marks the volume cleanly shut down while there are any.
 - **Allocation:** the scan for a free cluster starts after `prev_free`, the
   cluster handed out last, and wraps at `max_cluster`. At mount `prev_free`
   is FSInfo's next-free field modulo `max_cluster`, raised to 2 when below
