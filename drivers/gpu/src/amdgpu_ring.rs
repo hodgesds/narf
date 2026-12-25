@@ -239,33 +239,45 @@ impl Ring {
             })
             .ok_or(RingError::TooLarge)?;
         let backing = allocator.allocate(bytes).map_err(|_| RingError::NoMemory)?;
-        // Fill with the NOP PACKET. This used to write zeros, described as
-        // "PM4 TYPE0 with count 0 = a benign 1-dword no-op" — it is not one.
-        // A zero dword IS a TYPE0 header, naming register 0 with a count of 0,
-        // which tells the command processor to write the NEXT dword into
-        // register 0. An engine that ran off the end of the written region
-        // would walk the rest of the ring writing zeros into register 0.
-        // SAFETY: identity-mapped DMA-coherent page; we own it.
-        unsafe {
-            for i in 0..capacity_dw {
-                core::ptr::write_volatile(
-                    backing.cpu_mut_ptr_at::<u32>((i * 4) as u64),
-                    if kind == DoorbellKind::Sdma {
-                        0
-                    } else {
-                        NOP_DW
-                    },
-                );
-            }
-        }
-        Ok(Self {
+        let mut ring = Self {
             backing,
             capacity_dw,
             wptr_dw: 0,
             doorbell_off: queue_idx as u64 * DOORBELL_STRIDE_BYTES,
             kind,
             queue_idx,
-        })
+        };
+        // SAFETY: no engine knows this fresh ring.
+        unsafe { ring.clear() };
+        Ok(ring)
+    }
+
+    /// `amdgpu_ring_clear_ring`, with the write pointer back at the start.
+    ///
+    /// # Safety
+    /// No engine reads this ring.
+    pub(crate) unsafe fn clear(&mut self) {
+        // Fill with the NOP PACKET. This used to write zeros, described as
+        // "PM4 TYPE0 with count 0 = a benign 1-dword no-op" — it is not one.
+        // A zero dword IS a TYPE0 header, naming register 0 with a count of 0,
+        // which tells the command processor to write the NEXT dword into
+        // register 0. An engine that ran off the end of the written region
+        // would walk the rest of the ring writing zeros into register 0.
+        let filler = if self.kind == DoorbellKind::Sdma {
+            0
+        } else {
+            NOP_DW
+        };
+        for i in 0..self.capacity_dw {
+            // SAFETY: within this ring's own mapped backing.
+            unsafe {
+                core::ptr::write_volatile(
+                    self.backing.cpu_mut_ptr_at::<u32>((i * 4) as u64),
+                    filler,
+                );
+            }
+        }
+        self.wptr_dw = 0;
     }
 
     /// Phys address of the ring's first dword. Programmed into

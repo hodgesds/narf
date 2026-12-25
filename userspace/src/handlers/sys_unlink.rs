@@ -110,29 +110,13 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
                 return (false, None);
             }
         };
-        if let Some((victim_uid, victim_gid, victim_flags)) = victim {
-            // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
-            // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable
-            // or append-only file cannot be removed, which is what makes
-            // `chattr +i` survive an `rm -f` by root. The flags are read
-            // from this parent walk's leaf lookup instead of a second
-            // full VFS walk (`path_inode_flags`, #2901 D4): every unlink
-            // used to pay two walks plus the unlink itself. A victim
-            // that does not resolve has no flags to enforce, exactly as
-            // the old probe's `unwrap_or(0)` answered.
+        if let Some(victim) = victim {
             // `security_path_unlink`, ahead of `vfs_unlink`'s `may_delete`.
             if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, false) {
                 refused = Some(-errno);
                 return (false, None);
             }
-            // An owner the mount does not map comes first: -EOVERFLOW, below.
-            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
-                && !narf_filesystem::has_unmapped_id((victim_uid, victim_gid))
-            {
-                refused = Some(-EPERM);
-                return (false, None);
-            }
-            if let Err(errno) = may_delete_in(&*parent, victim_uid, victim_gid, task) {
+            if let Err(errno) = may_delete_in(&*parent, victim, task) {
                 refused = Some(errno);
                 return (false, None);
             }

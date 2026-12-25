@@ -1107,4 +1107,71 @@ mod tests {
         verdict
     }
     kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_capture);
+
+    /// A sample for which no buffer is free is lost, and counted for the event
+    /// that took it. The buffer of a staged one is free again once the drain is
+    /// done with it, also when its event is gone.
+    fn smoke_perf_sample_without_buffer_is_lost() -> TestResult {
+        const LARGEST: usize = SMALLEST_BUFFER << (BUFFER_SIZES - 1);
+        // No event has this id.
+        const ID: u64 = u64::MAX - 1;
+        if !ensure_sample_rings() || !ensure_pools(BUFFER_SIZES - 1) {
+            return TestResult::Skip("no memory for the samples");
+        }
+        let needs = Needs {
+            user_stack: 65528,
+            ..Needs::default()
+        };
+        let state = user_state(BASE, BASE);
+        // On one CPU, and with no drain of its samples but the test's own.
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let Some(rings) = sample_rings(cpu) else {
+                return TestResult::Fail("the running CPU has no ring for samples");
+            };
+            let sample = || {
+                narf_interrupts::with_interrupted_state(IP, Some(&state), || {
+                    capture_clock_sample(cpu, ID, 1, false, needs, PerfClock::Local)
+                })
+            };
+            let lost = || {
+                let mut lost = 0;
+                rings.sample_losses.take(|id, count| {
+                    if id == ID {
+                        lost += count;
+                    }
+                });
+                lost
+            };
+            let claim_all =
+                || -> Vec<_> { core::iter::from_fn(|| Buffer::claim(cpu, LARGEST)).collect() };
+            let release_all = |buffers: &[Buffer]| {
+                for buffer in buffers {
+                    buffer.release(cpu);
+                }
+                buffers.len()
+            };
+
+            let taken = claim_all();
+            let staged = sample();
+            let free = release_all(&taken);
+            if free == 0 {
+                return TestResult::Skip("samples of other events have all the buffers");
+            }
+            if staged || lost() != 1 {
+                return TestResult::Fail("a sample without a buffer was not counted as lost");
+            }
+            let staged = sample() && lost() == 0;
+            let left = release_all(&claim_all());
+            drain_irq_samples_active(&CpuMask::single(cpu));
+            if !staged || left + 1 != free {
+                return TestResult::Fail("a sample with a free buffer was not staged in it");
+            }
+            if release_all(&claim_all()) != free {
+                return TestResult::Fail("a sample that was drained kept its buffer");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_sample_without_buffer_is_lost);
 }
