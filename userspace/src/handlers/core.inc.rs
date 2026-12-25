@@ -3150,6 +3150,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::NoData => 61, // ENODATA
                         narf_filesystem::FsError::HostUnreachable => 113, // EHOSTUNREACH
                         narf_filesystem::FsError::IsADirectory => 21, // EISDIR
+                        narf_filesystem::FsError::NotADirectory => 20, // ENOTDIR
                         narf_filesystem::FsError::RemoteIo => 121, // EREMOTEIO
                         narf_filesystem::FsError::TooManyLinks => 31, // EMLINK
                         narf_filesystem::FsError::Corrupted => 117, // EUCLEAN
@@ -7181,6 +7182,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::NoData => 61,   // ENODATA
         narf_filesystem::FsError::HostUnreachable => 113, // EHOSTUNREACH
         narf_filesystem::FsError::IsADirectory => 21, // EISDIR
+        narf_filesystem::FsError::NotADirectory => 20, // ENOTDIR
         narf_filesystem::FsError::RemoteIo => 121, // EREMOTEIO
         narf_filesystem::FsError::TooManyLinks => EMLINK,
         // Linux EFSCORRUPTED / EFSBADCRC.
