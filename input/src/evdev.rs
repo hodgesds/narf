@@ -36,6 +36,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_time::timer::{jiffies, msecs_to_jiffies, timer_reduce, TimerList, TimerRef};
 
 use crate::ff::FfDevice;
 use crate::joydev::Joydev;
@@ -721,6 +722,9 @@ pub struct DeviceCaps {
     /// Supported `EV_REP` codes (`repbit`); keyboards set both
     /// `REP_DELAY` and `REP_PERIOD` via [`DeviceCaps::add_rep`].
     pub repbit: CapBitmap,
+    /// The hardware repeats a key that is held, so the input core does not
+    /// ([`DeviceCaps::add_hardware_rep`]).
+    pub hardware_rep: bool,
     /// Supported `EV_MSC` codes (`mscbit` in Linux
     /// `struct input_dev`); keyboards set `MSC_SCAN` via
     /// [`DeviceCaps::add_msc`].
@@ -759,6 +763,7 @@ impl Default for DeviceCaps {
             swbit: CapBitmap::new(),
             sndbit: CapBitmap::new(),
             repbit: CapBitmap::new(),
+            hardware_rep: false,
             mscbit: CapBitmap::new(),
             ffbit: CapBitmap::new(),
             abs_info: Vec::new(),
@@ -833,16 +838,22 @@ impl DeviceCaps {
         self.evbit |= 1 << (EventType::Syn as u16);
     }
 
-    /// Declare autorepeat support (`EV_REP`): both `REP_DELAY` and
-    /// `REP_PERIOD`, as Linux keyboards do (`input_set_capability`
-    /// via `EV_REP` in hid/i8042). Only call for devices whose keys
-    /// actually repeat; `EVIOCGREP`/`EVIOCSREP` answer `-ENOSYS`
+    /// Declare autorepeat (`EV_REP`): both `REP_DELAY` and `REP_PERIOD`. The
+    /// input core repeats the key that was pressed last while it is held
+    /// (`input_enable_softrepeat`). `EVIOCGREP`/`EVIOCSREP` answer `-ENOSYS`
     /// without it, matching `evdev_do_ioctl`.
     pub fn add_rep(&mut self) {
         self.repbit.set(rep::REP_DELAY);
         self.repbit.set(rep::REP_PERIOD);
         self.evbit |= 1 << (EventType::Rep as u16);
         self.evbit |= 1 << (EventType::Syn as u16);
+    }
+
+    /// [`Self::add_rep`] for a keyboard that sends a held key again and again by
+    /// itself, as one on a PS/2 port does.
+    pub fn add_hardware_rep(&mut self) {
+        self.add_rep();
+        self.hardware_rep = true;
     }
 
     /// Declare support for `EV_MSC` code `c` (e.g. `MSC_SCAN`
@@ -926,8 +937,8 @@ impl DeviceCaps {
 /// producer that wants them one by one rather than as an LED bitmap
 /// ([`DeviceNode::set_led_sink`]).
 pub trait OutputSink: Send + Sync {
-    /// An LED of the device changed, or a sound or force-feedback event was
-    /// sent to it. May be called from an IRQ.
+    /// An LED or the repeat rate of the device changed, or a sound or
+    /// force-feedback event was sent to it. May be called from an IRQ.
     fn output(&self, ev: EvdevEvent);
 
     /// A client opened the device, from task context. The first of them is
@@ -1298,6 +1309,8 @@ struct DeviceNodeInner {
     frame_has_news: bool,
     /// Opens of those handlers.
     handler_opens: u32,
+    /// `dev->repeat_key`, and the jiffy at which it repeats.
+    repeat: Option<(u16, u64)>,
 }
 
 impl DeviceNodeInner {
@@ -1312,6 +1325,7 @@ impl DeviceNodeInner {
             abs_info: caps.abs_info.clone(),
             frame_has_news: false,
             handler_opens: 0,
+            repeat: None,
         }
     }
 
@@ -1395,16 +1409,6 @@ impl HandlerView<'_> {
     }
 }
 
-/// The LED of a lock key.
-fn lock_key_led(code: u16) -> Option<u16> {
-    match code {
-        key::KEY_CAPSLOCK => Some(led::LED_CAPSL),
-        key::KEY_NUMLOCK => Some(led::LED_NUML),
-        key::KEY_SCROLLLOCK => Some(led::LED_SCROLLL),
-        _ => None,
-    }
-}
-
 /// A registered input device node. Shared between the Router (writer)
 /// and every Reader (readers).
 ///
@@ -1430,9 +1434,8 @@ pub struct DeviceNode {
     sysrq: SysrqState,
     /// Current LED bitmap, indexed by `EV_LED` code (`dev->led` in
     /// Linux `struct input_dev`). Maintained by the input core in
-    /// [`DeviceNode::dispatch`]: `EV_LED` events set/clear bits, and a
-    /// lock-key press (Caps/Num/Scroll) toggles its bit — the two ways
-    /// Linux's core + keyboard layer update the same bitmap.
+    /// [`DeviceNode::dispatch`]: `EV_LED` events set/clear bits, those of
+    /// clients and those of the console's lock keys ([`Router::set_leds`]).
     leds: AtomicU16,
     /// Producer output hook, invoked with the new bitmap whenever
     /// `leds` changes (Linux: `input_dev::event()` for `EV_LED`).
@@ -1440,11 +1443,17 @@ pub struct DeviceNode {
     /// register a static function; pump-owned producers (I2C-HID)
     /// instead poll [`DeviceNode::led_state`] from their pump.
     led_sink: IrqSafeSpinLock<Option<fn(u16)>>,
+    /// The same for the repeat rate, `EV_REP` ([`DeviceNode::set_rep_sink`]).
+    rep_sink: IrqSafeSpinLock<Option<RepSink>>,
     outputs: DeviceOutputs,
     /// `/dev/input/jsN` and `/dev/input/mouseN`, for a device that has them.
     joystick: Option<Arc<Joydev>>,
     mouse: Option<Arc<Mousedev>>,
 }
+
+/// Has the hardware repeat after about `[delay_ms, period_ms]`, and says which
+/// values it took instead.
+pub type RepSink = fn([u32; 2]) -> [u32; 2];
 
 impl core::fmt::Debug for DeviceNode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1489,6 +1498,13 @@ impl SysrqState {
         }
     }
 
+    /// Whether `code` is a command key now.
+    fn takes(&self, code: u16) -> bool {
+        !matches!(code, KEY_LEFTALT | KEY_RIGHTALT | KEY_SYSRQ)
+            && self.held.load(Ordering::Acquire)
+            && self.alt.load(Ordering::Acquire) != 0
+    }
+
     /// Track Alt/SysRq and record a command. Returns `true` when the event
     /// is a SysRq command key the caller must swallow.
     fn filter(&self, code: u16, value: i32) -> bool {
@@ -1506,7 +1522,7 @@ impl SysrqState {
                 self.held.store(value != 0, Ordering::Release);
                 false
             }
-            _ if self.held.load(Ordering::Acquire) && self.alt.load(Ordering::Acquire) != 0 => {
+            _ if self.takes(code) => {
                 if value == 1 {
                     SYSRQ_PENDING.store(u32::from(code), Ordering::Release);
                 }
@@ -1564,6 +1580,7 @@ impl DeviceNode {
             sysrq: SysrqState::new(),
             leds: AtomicU16::new(0),
             led_sink: IrqSafeSpinLock::new(None),
+            rep_sink: IrqSafeSpinLock::new(None),
             outputs,
             joystick,
             mouse,
@@ -1644,6 +1661,34 @@ impl DeviceNode {
         self.outputs.ff.as_ref()
     }
 
+    /// `kbd_update_leds_helper`: have the LEDs in `changed` show `leds`. Those of a
+    /// device that a client has to itself are that client's (`input_inject_event`).
+    fn show_leds(&self, changed: u16, leds: u16) {
+        if self.is_grabbed() {
+            return;
+        }
+        let now = narf_time::monotonic_ns();
+        let mut any = false;
+        for code in [led::LED_NUML, led::LED_CAPSL, led::LED_SCROLLL] {
+            if (changed >> code) & 1 != 0 && self.caps.ledbit.get(code) {
+                any |= self.dispatch_change(EvdevEvent {
+                    time: now,
+                    type_: EventType::Led,
+                    code,
+                    value: i32::from((leds >> code) & 1),
+                });
+            }
+        }
+        if any {
+            self.dispatch(EvdevEvent::syn_report(now));
+        }
+    }
+
+    /// `kbd_start` after a grab: the LEDs show what those of the other keyboards do.
+    fn show_console_leds(&self) {
+        self.show_leds(u16::MAX, ROUTER.leds.load(Ordering::Acquire));
+    }
+
     /// Current LED bitmap (`EVIOCGLED` state), indexed by `EV_LED`
     /// code — see [`led`].
     pub fn led_state(&self) -> u16 {
@@ -1687,19 +1732,29 @@ impl DeviceNode {
         self.inner.lock().state.key.get(code)
     }
 
-    /// Set autorepeat `[delay_ms, period_ms]` (`EVIOCSREP`): Linux
-    /// injects `EV_REP` events through the input core, so route
-    /// through `dispatch`/`note` rather than poking state directly.
+    /// Set autorepeat `[delay_ms, period_ms]` (`EVIOCSREP`, `kbd_rate_helper`):
+    /// `EV_REP` events, of which clients and the driver get those that change
+    /// something.
     pub fn set_rep(&self, delay_ms: u32, period_ms: u32) {
-        // Not via `dispatch`: Linux injects EV_REP into the device
-        // handler, not back out to evdev readers' rings.
-        let mut g = self.inner.lock();
-        for (current, new) in g.state.rep.iter_mut().zip([delay_ms, period_ms]) {
+        let time = narf_time::monotonic_ns();
+        for (code, ms) in [(rep::REP_DELAY, delay_ms), (rep::REP_PERIOD, period_ms)] {
             // An event's value is signed, and a negative one is ignored.
-            if i32::try_from(new).is_ok() {
-                *current = new;
+            if let Ok(value) = i32::try_from(ms) {
+                self.dispatch_change(EvdevEvent {
+                    time,
+                    type_: EventType::Rep,
+                    code,
+                    value,
+                });
             }
         }
+    }
+
+    /// Register the hook of a keyboard that repeats by itself
+    /// ([`DeviceCaps::add_hardware_rep`]) for a new rate. As for
+    /// [`DeviceNode::set_led_sink`], it must not wait.
+    pub fn set_rep_sink(&self, sink: RepSink) {
+        *self.rep_sink.lock() = Some(sink);
     }
 
     /// Register the producer's LED output hook. Called with the new
@@ -1707,37 +1762,23 @@ impl DeviceNode {
     /// dispatched the triggering event (IRQ or task) — the hook must
     /// be cheap and non-blocking; producers that must perform a
     /// multi-step bus exchange (i8042) drive it from their receive
-    /// path instead of waiting here.
+    /// path instead of waiting here. Called at once if an LED is on, which the
+    /// device got when it was registered.
     pub fn set_led_sink(&self, sink: fn(u16)) {
         *self.led_sink.lock() = Some(sink);
+        let leds = self.led_state();
+        if leds != 0 {
+            sink(leds);
+        }
     }
 
-    /// Input-core LED bookkeeping for one dispatched event. Returns
-    /// the new bitmap iff it changed.
-    ///
-    /// * `EV_LED` (code, value): set/clear the bit — this is how a
-    ///   userspace `write()` of an `EV_LED` record (or any other
-    ///   producer of LED events) drives the state, mirroring Linux
-    ///   `input_handle_event`'s `EV_LED` disposition.
-    /// * `EV_KEY` press (value 1) of a lock key: toggle the matching
-    ///   bit — Linux's keyboard layer (`drivers/tty/vt/keyboard.c`)
-    ///   turns a lock-key press into an `EV_LED` state change on the
-    ///   same device. Releases and autorepeat (value 2) never toggle.
-    fn note_led_effect(&self, type_: EventType, code: u16, value: i32) -> Option<u16> {
-        let (bit, on) = match type_ {
-            EventType::Led => {
-                if code > led::LED_MAX {
-                    return None;
-                }
-                (code, value != 0)
-            }
-            EventType::Key if value == 1 => {
-                let led_code = lock_key_led(code)?;
-                let cur = self.leds.load(Ordering::Acquire);
-                (led_code, cur & (1 << led_code) == 0)
-            }
-            _ => return None,
-        };
+    /// The effect of an `EV_LED` event on the LED bitmap: a userspace `write()`
+    /// of such a record or [`Router::set_leds`], as in `input_handle_event`.
+    /// Returns the new bitmap iff it changed.
+    fn note_led(&self, bit: u16, on: bool) -> Option<u16> {
+        if bit > led::LED_MAX {
+            return None;
+        }
         let mask = 1u16 << bit;
         let prev = if on {
             self.leds.fetch_or(mask, Ordering::AcqRel)
@@ -1749,25 +1790,6 @@ impl DeviceNode {
             Some(now)
         } else {
             None
-        }
-    }
-
-    /// Tell the producer which LED `cause`, an `EV_LED` event or a lock key,
-    /// just changed.
-    fn report_led(&self, cause: EvdevEvent, bitmap: u16, output: &dyn OutputSink) {
-        let code = match (cause.type_, cause.code) {
-            (EventType::Key, key::KEY_CAPSLOCK) => led::LED_CAPSL,
-            (EventType::Key, key::KEY_NUMLOCK) => led::LED_NUML,
-            (EventType::Key, key::KEY_SCROLLLOCK) => led::LED_SCROLLL,
-            (_, code) => code,
-        };
-        if self.caps.ledbit.get(code) {
-            output.output(EvdevEvent {
-                time: cause.time,
-                type_: EventType::Led,
-                code,
-                value: i32::from((bitmap >> code) & 1),
-            });
         }
     }
 
@@ -1783,10 +1805,21 @@ impl DeviceNode {
         // Keystrokes typed at a boot credential prompt never enter a
         // node's ring, where a later reader could replay them.
         if crate::secret::withhold_evdev(ev.type_, ev.code) {
+            // Only whether the key is down is kept, for `dispatch_change`. None
+            // repeats.
+            if ev.type_ == EventType::Key {
+                let mut g = self.inner.lock();
+                g.state.note(ev);
+                g.repeat = None;
+            }
             return true;
         }
-        if ev.type_ == EventType::Key && self.sysrq.filter(ev.code, ev.value) {
-            // Linux's sysrq input handler swallows the command key.
+        if ev.type_ == EventType::Key
+            && self.sysrq.filter(ev.code, ev.value)
+            && (ev.value != 0 || !self.is_key_down(ev.code))
+        {
+            // Linux's sysrq input handler swallows the command key, but passes the
+            // release of a key that was pressed before.
             return true;
         }
         if ev.type_ == EventType::Ff {
@@ -1803,26 +1836,19 @@ impl DeviceNode {
                 ff.event(ev.code, ev.value);
             }
         }
-        // Input-core LED state update (EV_LED events and lock-key
-        // presses) — done before the ring push so a reader woken by
-        // this event already observes the new state via EVIOCGLED.
-        let led_change = self.note_led_effect(ev.type_, ev.code, ev.value);
-        if ev.type_ == EventType::Led && led_change.is_none() {
-            // `input_get_disposition`: an LED that is so already is no event.
-            return true;
-        }
-        // A lock key turns its LED, which clients hear of as from Linux's
-        // keyboard handler.
-        let lock_led = led_change
-            .filter(|_| ev.type_ == EventType::Key)
-            .and_then(|bitmap| lock_key_led(ev.code).map(|code| (code, bitmap)))
-            .filter(|(code, _)| self.caps.ledbit.get(*code))
-            .map(|(code, bitmap)| EvdevEvent {
-                time: ev.time,
-                type_: EventType::Led,
-                code,
-                value: i32::from((bitmap >> code) & 1),
-            });
+        // Before the ring push, so a reader woken by this event already observes
+        // the new state via EVIOCGLED.
+        let led_change = if ev.type_ == EventType::Led {
+            let change = self.note_led(ev.code, ev.value != 0);
+            if change.is_none() {
+                // `input_get_disposition`: an LED that is so already is no event.
+                return true;
+            }
+            change
+        } else {
+            None
+        };
+        let mut repeat_at = None;
         {
             let mut g = self.inner.lock();
             let is_news = self.is_news(&mut g, ev);
@@ -1835,16 +1861,19 @@ impl DeviceNode {
                     && g.clients.iter().all(|c| !c.alive)
                     && g.backlog.len() >= RING_CAP);
             g.push(ev);
-            if let Some(led) = lock_led {
-                g.push(led);
-            }
             if is_news {
                 self.tell_handlers(&g, ev);
+            }
+            if ev.type_ == EventType::Key {
+                repeat_at = self.schedule_repeat(&mut g, ev);
             }
             if full {
                 self.drop_count.fetch_add(1, Ordering::Relaxed);
             }
             self.push_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(at) = repeat_at {
+            arm_repeat_timer(at);
         }
         // Fire the producer's output hook outside the ring lock —
         // the hook may itself take producer locks (i8042's LED
@@ -1854,7 +1883,19 @@ impl DeviceNode {
                 sink(bitmap);
             }
             if let Some(output) = &self.outputs.event {
-                self.report_led(ev, bitmap, output.as_ref());
+                if self.caps.ledbit.get(ev.code) {
+                    output.output(ev);
+                }
+            }
+        }
+        if ev.type_ == EventType::Rep {
+            let sink = *self.rep_sink.lock();
+            if let Some(sink) = sink {
+                let taken = sink(self.rep());
+                self.inner.lock().state.rep = taken;
+            }
+            if let Some(output) = &self.outputs.event {
+                output.output(ev);
             }
         }
         // Every sound counts, not only a change: a tone's value is its pitch.
@@ -1864,6 +1905,68 @@ impl DeviceNode {
             }
         }
         true
+    }
+
+    /// `input_start_autorepeat` for a key that was pressed, whose answer is when it
+    /// repeats, and `input_stop_autorepeat` for one that was released.
+    fn schedule_repeat(&self, inner: &mut DeviceNodeInner, ev: EvdevEvent) -> Option<u64> {
+        let repeats = self.caps.evbit & (1 << (EventType::Rep as u16)) != 0;
+        if ev.value == 2 || self.caps.hardware_rep || !repeats {
+            return None;
+        }
+        let [delay, period] = inner.state.rep;
+        let at = (ev.value != 0 && delay != 0 && period != 0)
+            .then(|| jiffies() + msecs_to_jiffies(u64::from(delay)));
+        inner.repeat = at.map(|at| (ev.code, at));
+        at
+    }
+
+    /// `input_repeat_key`, if it is time. Returns when it is next.
+    fn repeat_key(&self) -> Option<u64> {
+        let (code, next) = {
+            let mut g = self.inner.lock();
+            if crate::secret::secret_entry_active() {
+                g.repeat = None;
+                return None;
+            }
+            let (code, at) = g.repeat?;
+            if at > jiffies() {
+                return Some(at);
+            }
+            // Released, or it is no key of the device any more.
+            let held = g.state.key.get(code) && g.keybit.get(code);
+            let period = u64::from(g.state.rep[1]);
+            g.repeat = (held && period != 0).then(|| (code, jiffies() + msecs_to_jiffies(period)));
+            if !held {
+                return None;
+            }
+            (code, g.repeat.map(|(_, at)| at))
+        };
+        let now = narf_time::monotonic_ns();
+        self.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code,
+            value: 2,
+        });
+        self.dispatch(EvdevEvent {
+            value: 1,
+            ..EvdevEvent::syn_report(now)
+        });
+        // Under the lock, as Linux does it: a driver tells the node of a release
+        // first and the console then, so no repeat comes after it.
+        let g = self.inner.lock();
+        if g.grab.is_none() && g.state.key.get(code) {
+            crate::repeat_key(crate::KeyCode::from_evdev(code));
+        }
+        drop(g);
+        next
+    }
+
+    /// Whether a client has the device to itself (`EVIOCGRAB`), so that the
+    /// console does not see its keys.
+    pub fn is_grabbed(&self) -> bool {
+        self.inner.lock().grab.is_some()
     }
 
     /// [`DeviceNode::dispatch`] behind the filter `input_event` has: a key,
@@ -1930,6 +2033,31 @@ impl DeviceNode {
         self.dispatch(ev)
     }
 
+    /// `input_dev_release_keys`: let go of every key that is down, for clients and
+    /// for the console.
+    fn release_keys(&self) {
+        let state = self.device_state();
+        let time = narf_time::monotonic_ns();
+        let mut any = false;
+        for code in (0..=key::KEY_MAX).filter(|&code| state.key.get(code)) {
+            any |= self.dispatch_change(EvdevEvent {
+                time,
+                type_: EventType::Key,
+                code,
+                value: 0,
+            });
+            if !self.is_grabbed() {
+                self.console_released(code);
+            }
+        }
+        if any {
+            self.dispatch(EvdevEvent {
+                value: 1,
+                ..EvdevEvent::syn_report(time)
+            });
+        }
+    }
+
     /// Mark the device as removed. Future dispatches become no-ops;
     /// existing readers see a synthesised `SYN_DROPPED` to signal the
     /// stream ended. Mirrors Linux `evdev_cleanup` / `input_unregister_device`.
@@ -1937,6 +2065,10 @@ impl DeviceNode {
         self.alive.store(false, Ordering::Release);
         let now = narf_time::monotonic_ns();
         let mut g = self.inner.lock();
+        // `input_dev_release_keys`, for the console.
+        let held: Vec<u16> = (1..=u16::from(u8::MAX))
+            .filter(|&code| g.grab.is_none() && g.state.key.get(code))
+            .collect();
         // Every client learns of the removal, a grab and masks aside.
         g.grab = None;
         g.push(EvdevEvent::syn_dropped(now));
@@ -1948,6 +2080,9 @@ impl DeviceNode {
             }
         }
         drop(g);
+        for code in held {
+            self.console_released(code);
+        }
         if let Some(joystick) = &self.joystick {
             joystick.hang_up();
         }
@@ -2007,7 +2142,8 @@ impl DeviceNode {
     /// `evdev_release`: the grab goes with its holder.
     fn release_client(&self, slot: usize) {
         let mut g = self.inner.lock();
-        if g.grab == Some(slot) {
+        let held = g.grab == Some(slot);
+        if held {
             g.grab = None;
         }
         if let Some(client) = g.clients.get_mut(slot) {
@@ -2016,6 +2152,10 @@ impl DeviceNode {
             client.complete = 0;
             client.waker = None;
             client.masks.clear();
+        }
+        drop(g);
+        if held {
+            self.show_console_leds();
         }
     }
 
@@ -2150,12 +2290,22 @@ impl DeviceNode {
     }
 
     /// [`DeviceNode::keycode_for`] for the in-kernel console, which takes
-    /// [`crate::KeyCode`]s: `Unknown` for a scancode mapped to nothing.
+    /// [`crate::KeyCode`]s ([`DeviceNode::console_key`]).
     pub fn console_key_for(&self, scancode: u32, fallback: crate::KeyCode) -> crate::KeyCode {
-        match self.keycode_for(scancode, fallback as u16) {
-            key::KEY_RESERVED => crate::KeyCode::Unknown,
-            code => crate::KeyCode::from_evdev(code),
+        self.console_key(self.keycode_for(scancode, fallback as u16))
+    }
+
+    /// The key that `code` is for the in-kernel console: `Unknown` for none, while a
+    /// client has the device to itself, and for one that SysRq takes. Drivers ask
+    /// before they dispatch the event, since a key that is down when SysRq comes
+    /// is released for the console too, and tell the console after it.
+    pub fn console_key(&self, code: u16) -> crate::KeyCode {
+        let g = self.inner.lock();
+        let hidden = g.grab.is_some() || (self.sysrq.takes(code) && !g.state.key.get(code));
+        if code == key::KEY_RESERVED || hidden {
+            return crate::KeyCode::Unknown;
         }
+        crate::KeyCode::from_evdev(code)
     }
 
     /// `EVIOCSABS`: replace an axis's value and range.
@@ -2297,13 +2447,16 @@ impl Reader {
             return Err(GrabError::NotHeld);
         }
         g.grab = None;
+        drop(g);
+        self.node.show_console_leds();
         Ok(())
     }
 
     /// `evdev_revoke`: this client gets no more events and drops its grab.
     pub fn revoke(&self) {
         let mut g = self.node.inner.lock();
-        if g.grab == Some(self.slot) {
+        let held = g.grab == Some(self.slot);
+        if held {
             g.grab = None;
         }
         if let Some(client) = g.client(self.slot) {
@@ -2311,6 +2464,10 @@ impl Reader {
             client.ring.clear();
             client.complete = 0;
             client.readiness.set(HUNG_UP, READABLE | WRITABLE);
+        }
+        drop(g);
+        if held {
+            self.node.show_console_leds();
         }
     }
 
@@ -2443,6 +2600,8 @@ impl core::future::Future for WaitEventFuture<'_> {
 pub struct Router {
     inner: IrqSafeSpinLock<RouterInner>,
     device_change: IrqSafeSpinLock<Option<DeviceChangeHook>>,
+    /// What [`Self::set_leds`] said last.
+    leds: AtomicU16,
 }
 
 /// Registration changes, delivered after the router lock is released.
@@ -2474,6 +2633,7 @@ impl Router {
                 next_id: 1,
             }),
             device_change: IrqSafeSpinLock::new(None),
+            leds: AtomicU16::new(0),
         }
     }
 
@@ -2513,6 +2673,8 @@ impl Router {
             (id, node)
         };
         mousedev::joined(&node);
+        // `kbd_start`: a new keyboard shows what the others do.
+        node.show_leds(u16::MAX, self.leds.load(Ordering::Acquire));
         self.notify_device_change(id, DeviceChange::Added);
         (id, node)
     }
@@ -2603,6 +2765,23 @@ impl Router {
         g.devices.iter().filter(|n| n.is_alive()).cloned().collect()
     }
 
+    /// `kbd_propagate_led_state`: have the LEDs in `changed`, a bit for each
+    /// `LED_*`, show `leds` on every keyboard, and on those that come.
+    pub fn set_leds(&self, changed: u16, leds: u16) {
+        self.leds.store(leds, Ordering::Release);
+        for node in self.nodes() {
+            node.show_leds(changed, leds);
+        }
+    }
+
+    /// `input_dev_suspend`: a key that is down now "is unlikely to be still pressed
+    /// when we resume", and its release may never come.
+    pub fn release_keys(&self) {
+        for node in self.nodes() {
+            node.release_keys();
+        }
+    }
+
     /// Clone the capability set of a registered device, or `None` if the
     /// id is unknown or already removed.  Used by `InputEventFile`'s
     /// `EVIOCG*` ioctl handlers, which need the device's keybit/relbit/
@@ -2671,6 +2850,28 @@ impl core::fmt::Debug for Router {
 /// consumers call `ROUTER.open_reader()`.
 pub static ROUTER: Router = Router::new();
 
+// ── Autorepeat ────────────────────────────────────────────────────────────────
+
+/// `dev->timer`, one for every device of [`ROUTER`].
+static REPEAT_TIMER: TimerList = TimerList::new(repeat_timer, 0);
+
+fn repeat_timer(_: TimerRef) {
+    let next = ROUTER
+        .nodes()
+        .iter()
+        .filter_map(|node| node.repeat_key())
+        .min();
+    if let Some(at) = next {
+        arm_repeat_timer(at);
+    }
+}
+
+/// Have [`repeat_timer`] run at `at` or before.
+fn arm_repeat_timer(at: u64) {
+    // SAFETY: a static is never freed.
+    unsafe { timer_reduce(&REPEAT_TIMER, at) };
+}
+
 // ── Re-export abs constants from the existing narf-input namespace ────────────
 
 /// `EV_ABS` axis codes — re-export from the existing `narf_input::abs` module
@@ -2730,7 +2931,12 @@ pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: boo
             time: now,
             type_: EventType::Key,
             code,
-            value: if pressed { 1 } else { 0 },
+            // A keyboard that repeats a held key by itself sends it again.
+            value: match (pressed, node.is_key_down(code)) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            },
         });
         if pressed {
             node.settle_press(scan, fallback, code);

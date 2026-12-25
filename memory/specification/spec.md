@@ -1510,6 +1510,9 @@ impl AddressSpace {
     /// is locked; base and huge tables are observed separately. Like the
     /// diagnostic NUMA snapshot, allocation failure may return a short list.
     pub fn regions_metadata_snapshot(&self) -> Vec<RegionMetadata>;
+    /// The base-page mappings that `[base, base+len)` touches, in order.
+    pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
+        -> Vec<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
     /// Read resident, readable user RAM through the direct map from interrupt
@@ -1875,12 +1878,14 @@ impl AddressSpace {
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
 pub fn install_address_space_fork_hook(fork: fn(parent: &AddressSpace, child: &AddressSpace));
-/// Retire upper-layer VMA ownership after the final address-space reference
-/// has invalidated all leaves and released their backing.
+/// Retire upper-layer VMA ownership once all leaves are invalidated and their
+/// backing is released: at the end of exit_mmap, when the last user has gone and
+/// every region with it, and again with the last reference.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
 // Runs when the last user (`mm_users`) of an address space goes, or an exec leaves
-// it: AddressSpace::release_unused. The drop hook runs with the last reference.
-pub fn install_address_space_unused_hook(unused: fn(address_space_id: u64));
+// it: AddressSpace::release_unused.
+// `true`: the last user must run exit_mmap itself, before it goes on.
+pub fn install_address_space_unused_hook(unused: fn(address_space_id: u64) -> bool);
 /// `vm.max_map_count`, 65530 at boot.
 pub const DEFAULT_MAX_MAP_COUNT: u64;
 pub fn max_map_count() -> u64;
@@ -2028,6 +2033,11 @@ pub fn tlb_shootdown::root_holder_mask(root: u64) -> u64;
 pub unsafe fn x86_64::paging::unmap_kernel_pages(root: PhysAddr, base: VirtAddr, pages: u64,
                                                  release: &mut dyn FnMut(PhysAddr)) -> u64;
 pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
+/// The same for an owner that keeps its own list of the frames: the whole range
+/// is cleared, then invalidated once, and the caller frees the frames after. A
+/// BPF arena goes this way.
+pub unsafe fn x86_64::paging::unmap_kernel_range(root: PhysAddr, base: VirtAddr, pages: u64) -> u64;
+pub unsafe fn aarch64::paging::unmap_kernel_range(/* same */) -> u64;
 /// With CR4.PCIDE set, drop every non-global translation and every PCID's
 /// paging-structure caches on this CPU (INVPCID type 3, else a CR4.PGE
 /// toggle). Runtime kernel mappings are non-global and cached under every

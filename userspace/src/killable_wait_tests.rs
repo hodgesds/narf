@@ -362,7 +362,7 @@ fn smoke_killable_wait_leaves_pollable_descriptors_alone() -> TestResult {
     let mut staging = alloc::vec![0u8; 8];
     let mut payload = alloc::vec![0u8; 8];
     if read(&pollable, 0, &mut staging, 8, ReadOptions::default()) != Ok(Some(Ok(8)))
-        || write(&pollable, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(8)))
+        || write(&pollable, None, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(8)))
         || staging.len() != 8
         || payload.len() != 8
         || event.0.load(Ordering::Relaxed) != 2
@@ -416,15 +416,23 @@ kernel_test_in!(
 );
 
 /// A killed `write(2)` is not torn: the whole payload reaches the file after
-/// the writer is gone.
+/// the writer is gone, and the open file stays until then.
 fn smoke_killable_write_completes_after_its_writer_is_killed() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
     let ops: Arc<dyn FileOps> = file.clone();
     let mut payload = alloc::vec![0xa5u8; 1500];
+    let description = Arc::new(());
     file.kill_when_queued();
-    if write(&ops, 0, &mut payload, WriteSync::None) != Err(Killed) {
+    if write(
+        &ops,
+        Some(description.clone()),
+        0,
+        &mut payload,
+        WriteSync::None,
+    ) != Err(Killed)
+    {
         return TestResult::Fail("a write parked on a stuck file did not end on SIGKILL");
     }
     if file.writes.load(Ordering::Relaxed) != 0 {
@@ -435,11 +443,17 @@ fn smoke_killable_write_completes_after_its_writer_is_killed() -> TestResult {
     };
     let waker = counting_waker();
     let mut cx = Context::from_waker(&waker);
+    if Arc::strong_count(&description) != 2 {
+        return TestResult::Fail("the killed write let go of its open file");
+    }
     file.release.store(true, Ordering::Release);
     if detached.as_mut().poll(&mut cx) != Poll::Ready(())
         || file.writes.load(Ordering::Relaxed) != 1500
     {
         return TestResult::Fail("the killed write did not land whole");
+    }
+    if Arc::strong_count(&description) != 1 {
+        return TestResult::Fail("the finished write kept its open file");
     }
     TestResult::Pass
 }
@@ -465,7 +479,7 @@ fn smoke_killable_read_and_write_round_trip() -> TestResult {
         return TestResult::Fail("a killable read did not fill and return its buffer");
     }
     let mut payload = alloc::vec![1u8; 32];
-    if write(&ops, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(32)))
+    if write(&ops, None, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(32)))
         || payload.len() != 32
         || file.writes.load(Ordering::Relaxed) != 32
     {
@@ -502,7 +516,7 @@ fn smoke_killable_write_syncs_on_a_sync_mount_without_o_sync() -> TestResult {
     // No O_SYNC anywhere: the mount flag alone owes the commit.
     let mut payload = alloc::vec![7u8; 16];
     let sync = WriteSync::of_description(0).with_sb_flags(SYNCHRONOUS);
-    if write(&ops, 0, &mut payload, sync) != Ok(Some(Ok(16)))
+    if write(&ops, None, 0, &mut payload, sync) != Ok(Some(Ok(16)))
         || file.full_syncs.load(Ordering::Relaxed) != 1
     {
         return TestResult::Fail("a write on a sync mount returned before committing");
@@ -510,7 +524,7 @@ fn smoke_killable_write_syncs_on_a_sync_mount_without_o_sync() -> TestResult {
     // Dirsync alone leaves file data to writeback.
     let mut payload = alloc::vec![7u8; 16];
     let sync = WriteSync::of_description(0).with_sb_flags(DIRSYNC);
-    if write(&ops, 16, &mut payload, sync) != Ok(Some(Ok(16)))
+    if write(&ops, None, 16, &mut payload, sync) != Ok(Some(Ok(16)))
         || file.full_syncs.load(Ordering::Relaxed) != 1
     {
         return TestResult::Fail("a dirsync mount synced file data it does not owe");
