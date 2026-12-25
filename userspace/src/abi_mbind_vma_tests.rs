@@ -588,6 +588,39 @@ kernel_test_in!(
     smoke_abi_mempolicy_cache_page_takes_task_position
 );
 
+/// When some nodes are full, only a task that can have memory there is killed for
+/// it (`oom_cpuset_eligible`): one whose own binding has none of them is spared, one
+/// without a binding is not.
+fn smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes() -> TestResult {
+    use narf_memory::reclaim::Constraint;
+    with_setup(|| {
+        let may_die = |nodes| crate::oom::may_use_nodes(FAKE_TASK, Constraint::MemoryPolicy(nodes));
+        let unbound = may_die(NODE0 << 5);
+        let nodes = [NODE0];
+        let set = call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_BIND, nodes.as_ptr() as u64, 64),
+        );
+        let (same, other) = (may_die(NODE0), may_die(NODE0 << 5));
+        let machine = crate::oom::may_use_nodes(FAKE_TASK, Constraint::None);
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        if set != Some(0) {
+            return Err("set_mempolicy(MPOL_BIND) failed");
+        }
+        if !unbound || !same || !machine {
+            return Err("a task that can have memory on the full nodes is spared");
+        }
+        if other {
+            return Err("a task bound to other nodes is killed for the full ones");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes
+);
+
 /// The task's binding places page-cache pages, shared anonymous ones and the
 /// private copies of a file too, not only private anonymous ones.
 #[cfg(target_arch = "x86_64")]

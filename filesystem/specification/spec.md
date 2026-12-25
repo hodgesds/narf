@@ -3412,7 +3412,11 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
-  freeze such a folio's refcount).
+  freeze such a folio's refcount). `mapped_clean_pages(from, &mut pages)` names
+  clean pages that user mappings hold, as `MappedPage { anchor, offset, phys }`,
+  for the layer that owns the mappings to unmap when memory is short
+  (`try_to_unmap`); `is_mapped_page(phys)` tells whether that went well, and
+  `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the

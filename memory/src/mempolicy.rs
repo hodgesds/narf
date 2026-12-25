@@ -43,6 +43,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
+use crate::reclaim::{Constraint, ReclaimTicket};
 
 // Every allocation in this module backs a userspace page — mempolicy is a
 // userspace NUMA policy applied on the demand-fault / mlock path — so all of
@@ -526,35 +527,56 @@ fn node_to_reclaim(nodes: u64, anchor: usize) -> Option<usize> {
 /// `anchor` for one: the error carries the ticket to wait for it with
 /// ([`crate::reclaim::wait_to_retry`], or a page fault's own wait), where Linux
 /// reclaims from the policy's nodes inside the allocation. Without memory on
-/// any of them there is nothing to wait for.
-fn nodes_full(nodes: u64, anchor: usize, charge: Charge) -> FrameAllocError {
+/// any of them there is nothing to wait for. When the wait is in vain, a task that
+/// can have memory on `nodes` is killed; `bound`: an `MPOL_BIND` policy names them.
+fn nodes_full(nodes: u64, anchor: usize, charge: Charge, bound: bool) -> FrameAllocError {
     // A copy-on-write break has other nodes to go to, so nobody dies for it.
-    let kill = !matches!(charge, Charge::CowBreak) && crate::reclaim::user_pressure_arms_oom();
+    let kill = !matches!(charge, Charge::CowBreak);
     node_to_reclaim(nodes, anchor)
-        .and_then(|node| crate::reclaim::request_reclaim_ticket(node, 1, kill))
+        .and_then(|node| request_ticket(node, kill, constraint(nodes, bound)))
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// What an allocation is limited to that may use `nodes` (`constrained_alloc`);
+/// `bound`: by an `MPOL_BIND` policy, else by the cpuset.
+fn constraint(nodes: u64, bound: bool) -> Constraint {
+    let online = frame::online_node_mask();
+    if online & !nodes == 0 {
+        Constraint::None
+    } else if bound {
+        Constraint::MemoryPolicy(nodes & online)
+    } else {
+        Constraint::Cpuset(nodes & online)
+    }
+}
+
+fn request_ticket(node: usize, kill: bool, constraint: Constraint) -> Option<ReclaimTicket> {
+    crate::reclaim::request_reclaim_ticket(node, 1, kill).map(|ticket| ReclaimTicket {
+        constraint,
+        ..ticket
+    })
 }
 
 /// A page of a file was refused, and the error has come through a filesystem,
 /// which does not say why. Ask for room in the task's memory cgroup if that is
 /// full, or else on the nearest node of the policy that places the page, since a
 /// page freed anywhere else would not help the next try.
-fn request_room(of: PolicyOf) -> Option<crate::reclaim::ReclaimTicket> {
+fn request_room(of: PolicyOf) -> Option<ReclaimTicket> {
     crate::memcg::request_reclaim_if_full().or_else(|| {
-        let kill = crate::reclaim::user_pressure_arms_oom();
-        crate::reclaim::request_reclaim_ticket(pressure_node(of), 1, kill)
+        let (node, constraint) = pressure_node(of);
+        request_ticket(node, true, constraint)
     })
 }
 
 /// Ask for room for the page at `va` of address space `space`, whose policy is
 /// the mapping's: shared memory, and a private copy of a file's page.
-pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<crate::reclaim::ReclaimTicket> {
+pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<ReclaimTicket> {
     request_room(PolicyOf::Mapping { space, va })
 }
 
 /// Ask for room for a page of a regular file's cache, which only the task's own
 /// policy places ([`alloc_cache_frame`]).
-pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
+pub fn request_cache_room() -> Option<ReclaimTicket> {
     // The task's own policy, without taking a turn of its interleave cycle.
     request_room(PolicyOf::File {
         file: None,
@@ -562,10 +584,12 @@ pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
     })
 }
 
-fn pressure_node(of: PolicyOf) -> usize {
+/// The node that makes room for a page of `of`, and what limits it.
+fn pressure_node(of: PolicyOf) -> (usize, Constraint) {
     let policy = policy_of(of);
     let local = frame::local_node();
-    let nodes = if policy.mode == MPOL_BIND {
+    let bound = policy.mode == MPOL_BIND;
+    let nodes = if bound {
         policy.nodemask & policy.allowed
     } else {
         policy.allowed
@@ -574,7 +598,10 @@ fn pressure_node(of: PolicyOf) -> usize {
         u32::MAX => local,
         home => home as usize,
     };
-    node_to_reclaim(nodes, anchor).unwrap_or_else(|| frame::reclaim_node(local))
+    match node_to_reclaim(nodes, anchor) {
+        Some(node) => (node, constraint(nodes, bound)),
+        None => (frame::reclaim_node(local), Constraint::None),
+    }
 }
 
 /// `nodes` in the order Linux's zonelist of `anchor` has them: `anchor` itself,
@@ -593,11 +620,12 @@ fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NOD
 }
 
 /// Take a page from the first of `nodes` that has one. Each is given with the
-/// node a hit or a miss is counted against.
+/// node a hit or a miss is counted against. `bound`: see [`nodes_full`].
 fn alloc_first(
     nodes: impl Iterator<Item = (usize, usize)>,
     anchor: usize,
     charge: Charge,
+    bound: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
     let mut full = 0u64;
     let mut pressure = None;
@@ -617,7 +645,7 @@ fn alloc_first(
         }
         full |= 1 << node;
     }
-    Err(pressure.unwrap_or_else(|| nodes_full(full, anchor, charge)))
+    Err(pressure.unwrap_or_else(|| nodes_full(full, anchor, charge, bound)))
 }
 
 /// The nodes of `preferred`, then the rest of `allowed`, each nearest first
@@ -635,7 +663,7 @@ fn alloc_preferred_many(
         .iter()
         .map(|&node| (node, node))
         .chain(rest.iter().map(|&node| (node, anchor)));
-    alloc_first(nodes, anchor, charge)
+    alloc_first(nodes, anchor, charge, false)
 }
 
 /// Allocate on `node`, or else on the nearest node with room, where no cpuset
@@ -663,6 +691,7 @@ fn alloc_preferred_within(
         nodes.iter().map(|&node| (node, preferred)),
         preferred,
         charge,
+        false,
     )
 }
 
@@ -673,7 +702,8 @@ fn alloc_bind(mask: u64, anchor: usize, charge: Charge) -> Result<PhysFrame, Fra
     let mut order = [0usize; MAX_NUMA_NODES];
     let nodes = nodes_by_distance(mask, anchor, &mut order);
     let preferred = nodes.first().copied().unwrap_or(anchor);
-    alloc_first(nodes.iter().map(|&node| (node, preferred)), anchor, charge)
+    let nodes = nodes.iter().map(|&node| (node, preferred));
+    alloc_first(nodes, anchor, charge, true)
 }
 
 /// Allocate honoring the **current CPU's active policy**. This is the
@@ -1095,7 +1125,7 @@ fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestRe
     let node = frame::online_node_mask().trailing_zeros() as usize;
     // The request stays for the node's reclaimer: a task may have joined its own
     // to it. It is for one page, and lets nobody be killed without a waiter.
-    let ticket = match nodes_full(1 << node, node, Charge::CurrentTask) {
+    let ticket = match nodes_full(1 << node, node, Charge::CurrentTask, true) {
         FrameAllocError::ReservePressure(ticket) => ticket,
         _ => return TestResult::Fail("a full node with memory gave no ticket"),
     };
@@ -1104,9 +1134,21 @@ fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestRe
     }
     let empty = MAX_NUMA_NODES - 1;
     if frame::node_total(empty) == 0
-        && nodes_full(1 << empty, node, Charge::CurrentTask) != FrameAllocError::Exhausted
+        && nodes_full(1 << empty, node, Charge::CurrentTask, true) != FrameAllocError::Exhausted
     {
         return TestResult::Fail("a node without memory was asked for some");
+    }
+    // An OOM kill for it goes by the nodes only where there are others.
+    let online = frame::online_node_mask();
+    let one = online & online.wrapping_neg();
+    let limited = online != one;
+    if constraint(online, true) != Constraint::None
+        || constraint(u64::MAX, false) != Constraint::None
+        || (limited && constraint(one, true) != Constraint::MemoryPolicy(one))
+        || (limited && constraint(one, false) != Constraint::Cpuset(one))
+        || ticket.constraint != constraint(1 << node, true)
+    {
+        return TestResult::Fail("a shortage was put down to the wrong nodes");
     }
     TestResult::Pass
 }
