@@ -15,6 +15,7 @@ use crate::rtw88::platform::{narf_time, narf_wireless};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use narf_wireless::{
     association::{self, JoinPlan, ObservedBss, SecurityMode},
+    conn_monitor::{self, ConnectionMonitor},
     reg::{
         witness::{self, BeaconWitness, ScanGeneration},
         RegulatoryDomain,
@@ -26,7 +27,8 @@ use zeroize::Zeroizing;
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
 /// Entries of the receive ring (`RTK_MAX_RX_DESC_NUM`).
 const RX_RING: u16 = 512;
-/// Frames kept while a key reply is out: all that the ring held.
+/// Frames kept while a key reply is out or a retune waits: all that the ring
+/// held.
 const HELD: usize = RX_RING as usize;
 /// Refused ADDBA requests that wait for their answer's turn.
 const DECLINES: usize = 8;
@@ -73,6 +75,8 @@ pub(super) enum Error {
     Entropy,
     Timeout,
     PeerLost,
+    /// `ieee80211_sta_connection_lost`: the access point does not answer.
+    ConnectionLost,
     Transport(packet::Error),
     Native(firmware_transport::Error),
     Management(association::Error),
@@ -145,6 +149,8 @@ enum Kind {
     Smps,
     /// Broadcast software-scan Probe Request: no ACK, so no CCX report.
     Probe,
+    /// The Null frame of a connection poll (`ieee80211_mgd_probe_ap_send`).
+    ConnectionNull,
 }
 struct Pending {
     id: u64,
@@ -225,7 +231,8 @@ pub(super) struct State {
     sequence: u16,
     established: bool,
     deadline: u64,
-    last_peer: u64,
+    /// Beacon and connection monitor of the open link.
+    monitor: Option<ConnectionMonitor>,
     last_now: u64,
     tracking: Tracking,
     power_tracking: Option<Box<super::tracking8821c::Tracker>>,
@@ -433,7 +440,7 @@ impl State {
             sequence: 1,
             established: false,
             deadline: 0,
-            last_peer: 0,
+            monitor: None,
             last_now: 0,
             tracking: Tracking::default(),
             power_tracking: None,
@@ -933,13 +940,16 @@ impl State {
         self.peer().map(|_| self.wmm.is_some())
     }
     /// After a kept-link WoW resume: the suspended interval does not count
-    /// toward the 5 s link-loss window, as mac80211's jiffies-based beacon
-    /// and connection monitors do not advance across system suspend.
+    /// as missed beacons, as mac80211's jiffies-based beacon and connection
+    /// monitors do not advance across system suspend.
     pub(super) fn wow_resumed(&mut self) -> Result<(), Error> {
         if self.peer().is_none() {
             return Err(Error::State);
         }
-        self.last_peer = self.now()?;
+        let now = self.now()?;
+        if let Some(monitor) = &mut self.monitor {
+            monitor.restart(now);
+        }
         Ok(())
     }
     /// Current temporal keys for the WoW security CAM (`wow.c` AOAC):
@@ -1004,6 +1014,11 @@ impl State {
             || !self.incoming.is_empty()
             || !self.ordered.is_empty()
             || !self.received.is_empty()
+            // `ieee80211_powersave_allowed`: awake while the AP is polled.
+            || self
+                .monitor
+                .as_ref()
+                .is_some_and(ConnectionMonitor::polling)
         {
             return None;
         }
@@ -1053,6 +1068,9 @@ impl State {
                     continue;
                 }
                 let now = self.now()?;
+                if let (Some(monitor), Some(ap)) = (&mut self.monitor, peer) {
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
+                }
                 self.cache(&frame, now);
                 self.incoming
                     .push_back((frame, true, self.admission.receive_generation()));
@@ -1105,6 +1123,7 @@ impl State {
         self.tx_config = None;
         self.data_pending.clear();
         self.data_drain = None;
+        self.monitor = None;
         self.received.clear();
         self.peer_commit = None;
         self.associated_aid = None;
@@ -1252,7 +1271,11 @@ impl State {
         {
             return Err(Error::Busy);
         }
-        if !matches!(kind, Kind::Security | Kind::Data | Kind::RtsData) && bytes.len() != 20 {
+        // `ieee80211_tx_h_sequence` leaves a QoS Null frame at zero.
+        if !matches!(kind, Kind::Security | Kind::Data | Kind::RtsData)
+            && bytes.len() != 20
+            && bytes[0] != 0xc8
+        {
             bytes[22..24].copy_from_slice(&(self.sequence << 4).to_le_bytes());
             self.sequence = (self.sequence + 1) & 4095;
         }
@@ -1296,13 +1319,6 @@ impl State {
         }
         if !super::channel_policy::base_rate_ok(self.channel, candidate.basic_rates) {
             return;
-        }
-        if self
-            .peer
-            .as_ref()
-            .is_some_and(|peer| peer.bss.bssid == candidate.bss.bssid)
-        {
-            self.last_peer = now;
         }
         if let Some(entry) = self
             .cache
@@ -1354,6 +1370,14 @@ impl State {
         let pending = self.pending.take().ok_or(Error::State)?;
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
+        }
+        // Without a CCX report (data) nobody knows whether an ACK came.
+        if let Some(monitor) = &mut self.monitor {
+            monitor.status(
+                pending.kind == Kind::ConnectionNull,
+                delivery.radio_acknowledged,
+                self.last_now,
+            );
         }
         // `rtw_tx_report_tx_status`: without an ACK the frame counts as sent. The
         // peer may have it all the same, and asks again for what it still needs.
@@ -1476,6 +1500,9 @@ impl State {
                     && self.repeats.repeated(frame.bytes())
                 {
                     continue;
+                }
+                if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
                 }
                 let aggregate = frame.bytes().first() == Some(&0x88)
                     && frame.bytes().get(24).is_some_and(|q| q & 0x80 != 0);
@@ -1793,7 +1820,6 @@ impl State {
                         }
                         self.data_profile.fallback = self.fallback.is_some();
                         self.peer_commit = Some((aid, short));
-                        self.last_peer = now;
                         // Firmware peer commit is an awaited continuation in associate().
                     }
                 }
@@ -1913,7 +1939,6 @@ impl State {
                                 return Err(Error::State);
                             }
                             self.received.extend(frames);
-                            self.last_peer = now;
                         }
                         continue;
                     }
@@ -1948,7 +1973,6 @@ impl State {
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                     self.data_profile.qos,
                                 ) {
-                                    self.last_peer = now;
                                     if self.received.len() == RECEIVE_OUTPUTS {
                                         return Err(Error::State);
                                     }
@@ -1987,7 +2011,6 @@ impl State {
                             self.data_profile.qos,
                         )
                     }) {
-                        self.last_peer = now;
                         if self.received.len() == RECEIVE_OUTPUTS {
                             return Err(Error::State);
                         }
@@ -1999,7 +2022,9 @@ impl State {
             }
         }
         self.service_tx_ba(io, now, caught_up).await?;
-        if self.pending.is_none()
+        // A retune takes no frame. Replies wait for its end.
+        if !self.retuning
+            && self.pending.is_none()
             && self.delivered_reply.is_none()
             && self.data_pending.is_empty()
             && self.data_drain.is_none()
@@ -2028,28 +2053,27 @@ impl State {
             && self.phase == Phase::FourWay
             && self.security.as_ref().is_none_or(Security::port_open)
         {
+            let interval = self.peer.as_ref().ok_or(Error::State)?.bss.beacon_interval;
             io.station_publication()?.invoke(|| {
                 self.admission.check()?;
                 self.established = true;
                 self.phase = Phase::Open;
-                self.last_peer = now;
+                self.monitor = Some(ConnectionMonitor::new(interval, now));
                 Ok(())
             })?;
         }
-        if self.phase != Phase::Passive {
-            let expired = if self.established {
-                now.saturating_sub(self.last_peer) >= 5000
-                    || now >= self.deadline
-                        && self
-                            .security
-                            .as_ref()
-                            .is_some_and(Security::handshake_active)
-            } else {
-                now >= self.deadline
-            };
-            if expired {
-                return Err(Error::Timeout);
-            }
+        if self.phase != Phase::Passive
+            && now >= self.deadline
+            && (!self.established
+                || self
+                    .security
+                    .as_ref()
+                    .is_some_and(Security::handshake_active))
+        {
+            return Err(Error::Timeout);
+        }
+        if self.established {
+            self.connection_poll(io, now, idle)?;
         }
         // Without `idle` the receive loop used its whole budget, or stopped
         // for a backlog. Those frames go up now, as `rtw_pci_rx_napi` hands
@@ -2066,6 +2090,59 @@ impl State {
         } else {
             Ok(Vec::new())
         }
+    }
+    /// `ieee80211_sta_work` for an open link: ask an access point that has gone
+    /// quiet with a Null frame, and give up only when that gets no ACK.
+    /// `idle`: this step has read all that the ring held.
+    fn connection_poll(&mut self, io: &mut impl Io, now: u64, idle: bool) -> Result<(), Error> {
+        // `ieee80211_is_csa_in_progress`: until the retune is done, which
+        // takes no frame either. The switch restarts the monitor.
+        if self.switch.is_some() || self.retuning {
+            return Ok(());
+        }
+        let Some(monitor) = &mut self.monitor else {
+            return Ok(());
+        };
+        // The report of the Null frame may lie behind frames still unread.
+        if !idle && monitor.status_may_be_unread(now) {
+            return Ok(());
+        }
+        match monitor.run(now) {
+            conn_monitor::Action::Idle => return Ok(()),
+            conn_monitor::Action::Lost => return Err(Error::ConnectionLost),
+            conn_monitor::Action::Probe => {}
+        }
+        if self.switch_wait_beacon {
+            // The queues are still stopped for the channel switch, so
+            // `ieee80211_tx_frags` drops the Null frame. Only a beacon helps.
+            monitor.sent(now);
+            return Ok(());
+        }
+        if self.pending.is_some()
+            || self.delivered_reply.is_some()
+            || !self.data_pending.is_empty()
+            || self.data_drain.is_some()
+        {
+            return Ok(());
+        }
+        let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+        let frame = conn_monitor::null_frame(self.own, ap, self.wmm.is_some());
+        match self.transmit(io, frame, Kind::ConnectionNull) {
+            Ok(()) => {}
+            // All CCX report numbers are used up: the next idle step frees them.
+            Err(Error::Transport(packet::Error::Busy)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.sent(now);
+        }
+        Ok(())
+    }
+    /// Whether `ieee80211_cqm_beacon_loss_notify` is owed.
+    pub(super) fn take_beacon_loss(&mut self) -> bool {
+        self.monitor
+            .as_mut()
+            .is_some_and(ConnectionMonitor::take_beacon_loss)
     }
     /// Monitor capture is programmed (promiscuous filter saved).
     pub(super) fn monitor_active(&self) -> bool {
@@ -2375,6 +2452,9 @@ impl State {
     ) -> Result<(), Error> {
         self.retuning = true;
         let mut quiet = false;
+        // Received by the link meanwhile. The next step hands it up. What goes
+        // beyond a full receive ring is dropped, as the hardware would.
+        let mut kept = Vec::new();
         for _ in 0..1000 {
             let g = grant.clone();
             if firmware_transport::enclosed(
@@ -2386,11 +2466,17 @@ impl State {
                 quiet = true;
                 break;
             }
-            self.poll(io).await?;
+            let frames = self.poll(io).await?;
+            if kept.len() < HELD {
+                kept.extend(frames);
+            }
             self.environment.pause().await;
         }
         if !quiet {
             return Err(Error::Timeout);
+        }
+        for frame in kept.into_iter().rev() {
+            self.received.push_front(frame);
         }
         self.phase = Phase::Failed;
         self.rfk_channel = None;
@@ -2579,11 +2665,25 @@ impl State {
         self.peer.as_mut().ok_or(Error::State)?.bss.channel = switch.channel;
         self.switch = None;
         self.switch_wait_beacon = switch.block;
-        self.last_peer = self.now()?;
+        let now = self.now()?;
+        if let Some(monitor) = &mut self.monitor {
+            monitor.restart(now);
+        }
         Ok(())
     }
     pub(super) fn channel(&self) -> u8 {
         self.channel
+    }
+    /// A channel switch that is due at `due`, without the signed record that
+    /// an announcement of another channel needs.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn switch_for_test(&mut self, channel: u8, due: u64) {
+        self.switch = Some(super::channel_policy::Switch {
+            channel,
+            grant: None,
+            due,
+            block: false,
+        });
     }
     /// The passive TX grant for joining or switching onto `channel`: `None`
     /// for an active primary (or without a policy snapshot, when nothing is
@@ -3093,7 +3193,6 @@ impl State {
         self.repeats = narf_wireless::reorder::Repeats::default();
         self.fragments = None;
         self.deadline = self.now()?.saturating_add(5000);
-        self.last_peer = self.last_now;
         // mac80211 mgd_prepare_tx: rtw_coex_connect_notify(ASSOCIATE_START).
         self.coex_event(io, CoexEvent::Connect(true)).await?;
         let auth = plan.start_authentication()?.to_vec();

@@ -213,7 +213,7 @@ impl Inode {
     /// POSIX bits; `IFREG` is OR'd in here.
     pub fn new_regular(mode_bits: u16, mtime: u32) -> Self {
         Self {
-            mode: mode::IFREG | (mode_bits & 0o777),
+            mode: mode::IFREG | (mode_bits & 0o7777),
             nlinks: 1,
             uid: 0,
             gid: 0,
@@ -229,7 +229,7 @@ impl Inode {
     /// `.` reference back to itself) per Tanenbaum §5.
     pub fn new_directory(mode_bits: u16, mtime: u32) -> Self {
         Self {
-            mode: mode::IFDIR | (mode_bits & 0o777),
+            mode: mode::IFDIR | (mode_bits & 0o7777),
             nlinks: 2,
             uid: 0,
             gid: 0,

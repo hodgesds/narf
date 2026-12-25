@@ -720,29 +720,51 @@ pub fn pend_spi(intid: u32) -> Result<(), SpiError> {
     Ok(())
 }
 
-// ── PMU PPI ────────────────────────────────────────────────────────
+// ── PMU interrupt ──────────────────────────────────────────────────
 
-static PMU_PPI: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Linux `per_cpu(cpu_irq, cpu)`: the INTID of each CPU's PMU interrupt, a PPI
+/// or an SPI of its own; 0 where firmware describes none.
+static PMU_IRQS: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
 
-/// Install the firmware-discovered PMU PPI and enable it on this CPU.
-///
-/// APs subsequently enable the same PPI from `init_per_cpu`. The caller must
-/// not substitute a platform default when firmware discovery fails.
-pub fn configure_pmu_ppi(intid: u32) -> Result<(), ()> {
-    if !(16..32).contains(&intid) {
+/// Record that `intid` is the PMU interrupt of `cpu`, as firmware describes it.
+/// `Err` when it is neither a PPI nor an SPI of this distributor. The caller
+/// must not substitute a platform default when firmware describes none.
+pub fn set_pmu_irq(cpu: usize, intid: u32) -> Result<(), ()> {
+    if !(16..32).contains(&intid) && spi_check(intid).is_err() {
         return Err(());
     }
-    PMU_PPI.store(intid, Ordering::Release);
-    // SAFETY: this only touches the current CPU's already-initialised
-    // SGI/PPI bank; the BSP calls it after init_bsp.
-    unsafe { enable_private_irq(narf_lib::percpu::current_cpu() as u32, intid) };
+    PMU_IRQS.get(cpu).ok_or(())?.store(intid, Ordering::Release);
     Ok(())
 }
 
-pub fn pmu_ppi() -> Option<u32> {
-    match PMU_PPI.load(Ordering::Acquire) {
-        u32::MAX => None,
+/// The PMU interrupt of `cpu`.
+pub fn pmu_irq(cpu: usize) -> Option<u32> {
+    match PMU_IRQS.get(cpu)?.load(Ordering::Acquire) {
+        0 => None,
         intid => Some(intid),
+    }
+}
+
+/// The second half of Linux `arm_perf_starting_cpu`: enable this CPU's PMU
+/// interrupt. The PMU has been reset, so nothing is pending in it. A shared
+/// interrupt is routed here (`irq_force_affinity`). Level-triggered in any
+/// case: software has to clear the condition for the level to drop.
+///
+/// Registers only, no lock and no allocation, so it may run as a cross-CPU
+/// call. Interrupts are masked.
+pub fn enable_pmu_irq() {
+    let cpu = narf_lib::percpu::current_cpu();
+    let Some(intid) = pmu_irq(cpu) else {
+        return;
+    };
+    if intid < SPI_BASE {
+        // SAFETY: a validated PPI in the bank of this CPU, whose interface the
+        // caller's contract has up.
+        unsafe { enable_private_irq(cpu as u32, intid) };
+    } else {
+        // `set_pmu_irq` checked the range.
+        let _ = configure_spi(intid, SpiTrigger::Level);
     }
 }
 
@@ -923,7 +945,7 @@ pub(crate) unsafe fn v2_eoi(iar: u32) {
 }
 
 /// CPU-private init: CPU interface + the named CPU's SGI/PPI bank +
-/// timer PPI (+ PMU PPI when firmware described one).
+/// timer PPI, then the PMU reset and its interrupt.
 unsafe fn init_per_cpu(cpu_index: u32) {
     if is_v2() {
         // SAFETY: caller contract (owning CPU, IRQs masked).
@@ -932,10 +954,12 @@ unsafe fn init_per_cpu(cpu_index: u32) {
         // SAFETY: caller contract; probe verified the sysreg interface.
         unsafe { init_per_cpu_v3(cpu_index) };
     }
-    if let Some(intid) = pmu_ppi() {
-        // SAFETY: same current-CPU initialisation window.
-        unsafe { enable_private_irq(cpu_index, intid) };
-    }
+    // arm_perf_starting_cpu: the PMU's registers are unknown until they are
+    // reset, and only then may its interrupt be enabled. When the CPUs come up
+    // at boot firmware's description has not been read yet and `pmu_probe`
+    // enables the interrupt; a CPU that comes up later finds it here.
+    narf_arch::aarch64::pmu::reset_current_cpu();
+    enable_pmu_irq();
 }
 
 /// Enable mask for this CPU's private interrupts: every SGI + timer PPI.

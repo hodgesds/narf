@@ -31,13 +31,14 @@ fn advance(owner: &Arc<Owner>, now: u64) -> Result<(), &'static str> {
     let device = owner.device();
     for _ in 0..24 {
         device.drain();
-        let terminal = {
-            device
-                .radio
-                .try_lock()
-                .is_some_and(|radio| radio.terminal())
+        // As in the narrow case: a connection poll of the idle link comes first.
+        let (terminal, polled) = {
+            device.radio.try_lock().map_or((false, false), |radio| {
+                (radio.terminal(), radio.connection_polled())
+            })
         };
-        if terminal || model.word(previous + 48).is_ok_and(|word| word & 1 == 0) {
+        let rearmed = model.word(previous + 48).is_ok_and(|word| word & 1 == 0);
+        if terminal || rearmed && !polled {
             return Ok(());
         }
     }

@@ -245,6 +245,15 @@ pub(crate) fn link_lost(reason: u16) {
     let _ = report(wifi::OP_DISCONNECTED, &encode_disconnected(reason, false));
 }
 
+/// `ieee80211_cqm_beacon_loss_notify`: the access point's beacons stopped
+/// coming and the station asks whether it is still there.
+pub(crate) fn beacon_loss() {
+    use narf_wireless::module_wire::{encode_cqm, Cqm, OP_CQM};
+    if CONNECTED.load(Ordering::Acquire) {
+        let _ = report(OP_CQM, &encode_cqm(Cqm::BeaconLoss));
+    }
+}
+
 /// Netif TX: the stack hands one Ethernet frame (borrowed for this call);
 /// it is copied into the netdev's TX ring exactly as the built-in stack's
 /// send does.
