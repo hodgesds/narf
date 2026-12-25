@@ -1819,7 +1819,9 @@ handler return `ENOENT`.
 
 `NETLINK_NETFILTER` accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
-status, timeout, and flow ID from the canonical conntrack table. Dumps end
+status, timeout, flow ID and use count from the canonical conntrack table. A
+tuple has ports for TCP and UDP and `CTA_PROTO_ICMP_*` for ICMP; a TCP record has
+`CTA_PROTOINFO_TCP` with the state, window scales and flags of the tracker. Dumps end
 with `NLMSG_DONE`; aligned requests may be batched and `NLM_F_ACK` produces a
 zero-error acknowledgement after a successful query. Non-dump point queries
 select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a

@@ -4657,7 +4657,9 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
-`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+`/proc/net/nf_conntrack` has the lines of `ct_seq_show`: a state for TCP alone,
+type, code and identifier for ICMP in place of ports, `[UNREPLIED]` and
+`[ASSURED]`. It is 0440 and belongs to root of the user namespace that
 the network namespace was made in, or to the host's root when that one had no
 ids at the time (`nf_conntrack_standalone_init_proc`).
 `/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in

@@ -554,7 +554,10 @@ pub struct ConntrackSnapshot {
     pub l4proto: &'static str,
     pub l4proto_num: u8,
     pub timeout: u32,
+    /// The state of a TCP connection; empty for any other flow.
     pub state: &'static str,
+    /// What there is to say about a TCP connection beyond that.
+    pub tcp: Option<TcpSnapshot>,
     pub orig_src: [u8; 4],
     pub orig_dst: [u8; 4],
     pub orig_sport: u16,
@@ -563,8 +566,20 @@ pub struct ConntrackSnapshot {
     pub reply_dst: [u8; 4],
     pub reply_sport: u16,
     pub reply_dport: u16,
+    pub seen_reply: bool,
     pub assured: bool,
     pub use_count: u32,
+}
+
+/// `CTA_PROTOINFO_TCP`: of the side that opened the connection, then of the
+/// other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpSnapshot {
+    /// `enum tcp_conntrack`.
+    pub state: u8,
+    pub scale: [u8; 2],
+    /// `IP_CT_TCP_FLAG_*`.
+    pub flags: [u8; 2],
 }
 
 /// Snapshot every tracked flow for `/proc/net/nf_conntrack`.
@@ -609,25 +624,26 @@ fn snapshot_from(table: &Conntrack) -> alloc::vec::Vec<ConntrackSnapshot> {
             let e = entry.lock();
             next = e.id + 1;
             if e.expires_at_ns > now {
-                out.push(snapshot_entry(&e, now));
+                out.push(snapshot_entry(&e, now, Arc::strong_count(entry) as u32));
             }
         }
     }
 }
 
-fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
+fn snapshot_entry(e: &ConntrackEntry, now: u64, use_count: u32) -> ConntrackSnapshot {
     let l4_num = e.original.proto;
-    let l4_name = match super::L4Proto::from_u8(l4_num) {
-        super::L4Proto::Tcp => "tcp",
-        super::L4Proto::Udp => "udp",
-        super::L4Proto::Icmp => "icmp",
-        super::L4Proto::Other(_) => "other",
+    // `l4proto_name`, which has no name for the generic tracker.
+    let l4_name = match L4Proto::from_u8(l4_num) {
+        L4Proto::Tcp => "tcp",
+        L4Proto::Udp => "udp",
+        L4Proto::Icmp => "icmp",
+        L4Proto::Other(_) => "unknown",
     };
-    let state_str = match &e.tcp {
-        Some(tcp) => tcp.state.name(),
-        None if e.seen_reply => "ESTABLISHED",
-        None => "NEW",
-    };
+    let tcp = e.tcp.as_ref().map(|tcp| TcpSnapshot {
+        state: tcp.state as u8,
+        scale: tcp.seen.map(|peer| peer.scale),
+        flags: tcp.seen.map(|peer| peer.flags),
+    });
     let timeout = (e.expires_at_ns.saturating_sub(now) / 1_000_000_000) as u32;
     ConntrackSnapshot {
         id: e.id,
@@ -636,7 +652,8 @@ fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
         l4proto: l4_name,
         l4proto_num: l4_num,
         timeout,
-        state: state_str,
+        state: e.tcp.as_ref().map_or("", |tcp| tcp.state.name()),
+        tcp,
         orig_src: e.original.src_ip,
         orig_dst: e.original.dst_ip,
         orig_sport: e.original.src_port,
@@ -645,8 +662,9 @@ fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
         reply_dst: e.reply.dst_ip,
         reply_sport: e.reply.src_port,
         reply_dport: e.reply.dst_port,
+        seen_reply: e.seen_reply,
         assured: e.assured,
-        use_count: 1,
+        use_count,
     }
 }
 
