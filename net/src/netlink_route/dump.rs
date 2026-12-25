@@ -1055,11 +1055,9 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    // LINUX-GAP: inet6_fill_ifinfo emits AF_INET6 RTM_NEWLINK messages with
-    // IFLA_PROTINFO (IFLA_INET6_*); NARF emits its AF_UNSPEC link shape.
     let links = core::mem::take(&mut d.links);
     for link in &links {
-        d.push(build_newlink(link, d.seq, 0, d.net_admin), 0);
+        d.push(super::inet6_link::fill_ifinfo(link, d.seq, NLM_F_MULTI), 0);
     }
     d.links = links;
     Ok(())

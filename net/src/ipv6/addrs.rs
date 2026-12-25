@@ -99,6 +99,8 @@ struct NamespacedAddr {
     nodad: bool,
     /// Those of [`IFA_F_KEPT`] that it has.
     flags: u32,
+    /// It ends with the token of its device.
+    tokenized: bool,
     /// `ifp->rt_priority`: the metric of its prefix route, 0 for the usual one.
     rt_priority: u32,
     /// `ipv6_add_addr` allocates with `__GFP_ACCOUNT`. Empty for an address that
@@ -344,6 +346,7 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
             noprefixroute: true,
             nodad: true,
             flags: 0,
+            tokenized: false,
             rt_priority: 0,
             _memory: memory,
         });
@@ -401,6 +404,7 @@ pub(crate) fn configure_in(
         noprefixroute,
         nodad: config.flags & IFA_F_NODAD != 0,
         flags: config.flags & IFA_F_KEPT,
+        tokenized: false,
         rt_priority: config.rt_priority,
         _memory: memory,
     };
@@ -682,6 +686,12 @@ pub(super) fn flush(net_ns_id: u64, iface: &str) {
     remove_where(net_ns_id, iface, |_| true);
 }
 
+/// The addresses of `iface` that end with the token it had go
+/// (`inet6_set_iftoken`: their lifetimes are over).
+pub(super) fn drop_tokenized(net_ns_id: u64, iface: &str) {
+    remove_where(net_ns_id, iface, |e| e.tokenized);
+}
+
 /// `ipv6_get_lladdr`: a link-local address of `iface` that is in use.
 pub(super) fn link_local_of(net_ns_id: u64, iface: &str) -> Option<[u8; 16]> {
     let table = ADDRS.of(net_ns_id);
@@ -767,6 +777,7 @@ pub(super) fn autoconf_in(
             noprefixroute: false,
             nodad: false,
             flags: made.flags,
+            tokenized: made.tokenized,
             rt_priority: 0,
             _memory: ObjMemory::default(),
         });
@@ -876,6 +887,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
             noprefixroute,
             nodad: false,
             flags: IFA_F_STABLE_PRIVACY,
+            tokenized: false,
             rt_priority: 0,
             _memory: ObjMemory::default(),
         },
@@ -944,6 +956,7 @@ fn dad_stop(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
             noprefixroute: false,
             nodad: false,
             flags: 0,
+            tokenized: false,
             rt_priority: 0,
             _memory: ObjMemory::default(),
         },

@@ -121,6 +121,7 @@ pub const IFLA_OPERSTATE: u16 = 16;
 pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
 pub const IFLA_GROUP: u16 = 27;
+pub const IFLA_AF_SPEC: u16 = 26;
 pub const IFLA_CARRIER: u16 = 33;
 /// `IFLA_XDP` and its nested `IFLA_XDP_*`.
 pub const IFLA_XDP: u16 = 43;
@@ -464,6 +465,10 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
     body.extend_from_slice(&info);
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
+    let af_spec = inet6_link::fill_link_af(link);
+    if !af_spec.is_empty() {
+        push_rtattr(&mut body, IFLA_AF_SPEC, &af_spec);
+    }
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
 }
@@ -1930,7 +1935,12 @@ fn complete_addr_notification(message: &mut Vec<u8>) {
 }
 
 fn find_attr(request: &[u8], fixed_len: usize, kind: u16) -> Option<&[u8]> {
-    let mut offset = NLMSG_HDRLEN + fixed_len;
+    find_nla(request.get(NLMSG_HDRLEN + fixed_len..)?, kind)
+}
+
+/// `nla_find`: the payload of the first attribute `kind` in `request`.
+fn find_nla(request: &[u8], kind: u16) -> Option<&[u8]> {
+    let mut offset = 0;
     while offset + 4 <= request.len() {
         let len = u16::from_ne_bytes(request[offset..offset + 2].try_into().ok()?) as usize;
         let attr_kind =
@@ -3324,8 +3334,17 @@ fn apply_mutation(
             // "Interface selected by interface index but interface name provided
             // implies that a name change has been requested."
             let rename = ifname.filter(|_| req.ifindex > 0);
+            // `validate_linkmsg`.
+            let af_spec = find_attr(request, 16, IFLA_AF_SPEC);
+            let inet6 = af_spec.and_then(inet6_link::of_link);
+            let inet6 = inet6
+                .map(|raw| inet6_link::validate(authority.net_ns_id, &iface_name, raw))
+                .transpose()?;
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 change_own_loopback_link(request, net_ns_id, authority, rename)?;
+                if let Some(inet6) = inet6 {
+                    inet6_link::set_link_af(net_ns_id, "lo", inet6, msg)?;
+                }
                 events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
@@ -3405,6 +3424,9 @@ fn apply_mutation(
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
             set_group(request, admin.iface_name())?;
+            if let Some(inet6) = inet6 {
+                inet6_link::set_link_af(device_ns, admin.iface_name(), inet6, msg)?;
+            }
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
@@ -4696,6 +4718,8 @@ pub(crate) mod bridge;
 #[path = "netlink_route/dump.rs"]
 mod dump;
 mod getroute6;
+#[path = "netlink_route/inet6_link.rs"]
+pub(crate) mod inet6_link;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod multipath;

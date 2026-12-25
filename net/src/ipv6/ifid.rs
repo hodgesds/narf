@@ -9,7 +9,7 @@ use core::sync::atomic::Ordering;
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
 
-use super::addrs;
+use super::{addrs, conf};
 
 /// `ARPHRD_NONE`: a device without a hardware address.
 pub(super) fn has_no_address(iface: &str) -> bool {
@@ -65,6 +65,8 @@ pub(super) struct Made {
     pub(super) addr: [u8; 16],
     /// `IFA_F_STABLE_PRIVACY` or nothing.
     pub(super) flags: u32,
+    /// It ends with the token of the device.
+    pub(super) tokenized: bool,
 }
 
 /// `addrconf_prefix_rcv`: the address of `iface`, whose hardware address is `mac`, in the
@@ -80,6 +82,14 @@ pub(super) fn for_prefix(
         addr[8..].copy_from_slice(id);
         addr
     };
+    let token = conf::get(net_ns_id, iface).token;
+    if token != [0; 16] {
+        return Some(Made {
+            addr: with_id(&token[8..]),
+            flags: 0,
+            tokenized: true,
+        });
+    }
     let mode = sysctl::device_in(net_ns_id, iface, Key::AddrGenMode);
     // `is_addr_mode_generate_stable`.
     if matches!(
@@ -90,6 +100,7 @@ pub(super) fn for_prefix(
             return Some(Made {
                 addr,
                 flags: addrs::IFA_F_STABLE_PRIVACY,
+                tokenized: false,
             });
         }
     }
@@ -99,5 +110,9 @@ pub(super) fn for_prefix(
     } else {
         with_id(&addrs::ifid_eui48(iface, mac))
     };
-    Some(Made { addr, flags: 0 })
+    Some(Made {
+        addr,
+        flags: 0,
+        tokenized: false,
+    })
 }

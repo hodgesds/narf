@@ -14,7 +14,8 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config};
-use crate::ipv6::{conf, ndp, slaac};
+use crate::ipv6::slaac::{self, SlaacConfig};
+use crate::ipv6::{conf, ndp};
 use crate::netlink_route::{self as rt, netconf};
 
 type Outcome = Result<(), &'static str>;
@@ -382,3 +383,99 @@ fn each_mode_makes_its_link_local_address() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", each_mode_makes_its_link_local_address);
+
+/// `inet6_set_link_af`, `inet6_fill_link_af`: the mode and the token of a device are set
+/// and shown in its link messages, and its addresses in advertised prefixes end with the
+/// token.
+fn link_messages_have_and_set_ipv6() -> TestResult {
+    const IFLA_AF_SPEC: u16 = 26;
+    with_iface("v6conf-af", |name| {
+        let Some(ifindex) = iface::ifindex_of(name) else {
+            return Err("setup: no device");
+        };
+        let nest = |kind: u16, payload: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+            out.extend_from_slice(&kind.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(rt::rta_align(out.len()), 0);
+            out
+        };
+        let request = |kind: u16, attrs: &[u8]| {
+            let mut body = alloc::vec![0u8; 16];
+            body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+            body.extend_from_slice(attrs);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
+            out.extend_from_slice(&kind.to_ne_bytes());
+            out.extend_from_slice(&(rt::NLM_F_REQUEST | rt::NLM_F_ACK).to_ne_bytes());
+            out.extend_from_slice(&[0; 8]);
+            out.extend_from_slice(&body);
+            out
+        };
+        let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+        let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
+        let set = |attrs: &[u8]| {
+            let spec = nest(IFLA_AF_SPEC, &nest(u16::from(rt::AF_INET6), attrs));
+            let request = request(rt::RTM_SETLINK, &spec);
+            let replies = rt::build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
+            replies
+                .first()
+                .and_then(|m| m.get(16..20)?.try_into().ok())
+                .map(i32::from_ne_bytes)
+        };
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        if set(&[]) != Some(-22) || set(&nest(8, &[4])) != Some(-22) {
+            return Err("nothing, or a mode that is none, is not EINVAL");
+        }
+        sysctl::set_device(name, Key::AcceptRa, 0);
+        if set(&nest(7, &token)) != Some(-22) {
+            return Err("a device that listens to no router took a token");
+        }
+        sysctl::set_device(name, Key::AcceptRa, 1);
+        let attrs = [nest(7, &token), nest(8, &[1])].concat();
+        if set(&attrs) != Some(0) {
+            return Err("a token and a mode were refused");
+        }
+        let link = rt::build_dump_in(0, &request(rt::RTM_GETLINK, &[]));
+        let shown = |kind: u16| {
+            let spec = attr(link.first()?, 16, IFLA_AF_SPEC)?;
+            // As behind a header of no bytes.
+            let framed = [&[0u8; 16][..], spec].concat();
+            let own = attr(&framed, 0, u16::from(rt::AF_INET6))?;
+            let framed = [&[0u8; 16][..], own].concat();
+            attr(&framed, 0, kind).map(<[u8]>::to_vec)
+        };
+        if shown(7).as_deref() != Some(&token[..]) || shown(8).as_deref() != Some(&[1][..]) {
+            return Err("the link message has not what was set");
+        }
+        // `accept_ra` is the fourth of the values.
+        let values = shown(2).unwrap_or_default();
+        if values.len() != 4 * sysctl::DEVCONF_MAX || values[12..16] != 1i32.to_ne_bytes() {
+            return Err("the link message has not the settings of the device");
+        }
+        let pio = ndp::RaPrefix {
+            prefix: global(2, 0),
+            prefix_len: 64,
+            on_link: true,
+            autonomous: true,
+            valid_lifetime_s: 86_400,
+            preferred_lifetime_s: 3600,
+        };
+        let cfg = SlaacConfig {
+            privacy_extensions: false,
+            ..SlaacConfig::default()
+        };
+        let _ = slaac::process_pio(name, MAC, &pio, cfg, monotonic_ns());
+        let made = within(name, &pio.prefix[..8]);
+        if !matches!(&made[..], [ifa] if ifa.addr.addr[8..] == token[8..]) {
+            return Err("an address does not end with the token");
+        }
+        if set(&nest(7, &[0; 16])) != Some(0) || !within(name, &pio.prefix[..8]).is_empty() {
+            return Err("an address outlived its token");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", link_messages_have_and_set_ipv6);

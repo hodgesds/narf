@@ -191,6 +191,7 @@ pub fn process_pio(
         let made = Made {
             addr: temporary.addr,
             flags: 0,
+            tokenized: false,
         };
         if install(&temporary, made) {
             out.push(temporary);

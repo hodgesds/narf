@@ -10,11 +10,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
 use crate::iface::{self, NetIfaceSnapshot};
 
 use crate::netdev_notifier as nn;
+use crate::netlink_route::inet6_link;
 use crate::netlink_route::netconf::{self, Changed};
 use crate::per_net::PerNet;
 
@@ -24,14 +26,40 @@ const EACCES: i32 = narf_lib::errno::EACCES as i32;
 /// `IPV6_MIN_MTU`: a device that carries less has no IPv6.
 const IPV6_MIN_MTU: u32 = 1280;
 
+/// A router solicitation was sent since the device is up.
+const IF_RS_SENT: u32 = 0x10;
+/// A router advertisement came after that.
+const IF_RA_RCVD: u32 = 0x20;
 /// The device is up, and has had carrier since.
 const IF_READY: u32 = 0x8000_0000;
 
 /// `struct inet6_dev`: the state of IPv6 on a device.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Idev {
     /// `IF_*`.
     pub(crate) flags: u32,
+    /// The identifier that its automatic addresses have, all 0 for none.
+    pub(crate) token: [u8; 16],
+    /// The MTU that a router advertised, 0 for none.
+    pub(crate) ra_mtu: u32,
+    /// When the state last changed (`idev->tstamp`).
+    pub(crate) tstamp_ns: u64,
+    /// `NEIGH_VAR(idev->nd_parms, BASE_REACHABLE_TIME)` and `RETRANS_TIME`.
+    pub(crate) reachable_ms: u32,
+    pub(crate) retrans_ms: u32,
+}
+
+impl Default for Idev {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            token: [0; 16],
+            ra_mtu: 0,
+            tstamp_ns: 0,
+            reachable_ms: 30_000,
+            retrans_ms: 1000,
+        }
+    }
 }
 
 /// By the kernel's own name of the device. No other lock is taken while one of these is
@@ -57,6 +85,11 @@ fn with<R>(net_ns_id: u64, name: &str, change: impl FnOnce(&mut Idev) -> R) -> R
 
 fn has_room(dev: &NetIfaceSnapshot) -> bool {
     dev.mtu >= IPV6_MIN_MTU || dev.name == "lo"
+}
+
+/// `__in6_dev_get`: whether the device `name` has IPv6.
+pub(crate) fn is_there(net_ns_id: u64, name: &str) -> bool {
+    iface::lookup_in(net_ns_id, name).is_some_and(|dev| has_room(&dev))
 }
 
 /// `addrconf_add_dev`: whether the device may be given an address. One that is not
@@ -143,19 +176,25 @@ fn came_up(dev: &NetIfaceSnapshot) {
     if dev.no_carrier() {
         return;
     }
-    with(net_ns_id, name, |state| state.flags |= IF_READY);
+    with(net_ns_id, name, |state| {
+        state.flags |= IF_READY;
+        state.tstamp_ns = monotonic_ns();
+    });
     make_addresses(dev);
     addrs::dad_run(net_ns_id, name);
     // It may have changed while the device was down.
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    inet6_link::notify(net_ns_id, name);
 }
 
 /// `addrconf_ifdown` for the state of the device: it is down, or IPv6 is over on it.
 pub(super) fn went_down(net_ns_id: u64, name: &str) {
     let devices = IDEVS.of(net_ns_id);
     if let Some(state) = devices.lock().get_mut(name) {
-        state.flags &= !IF_READY;
+        state.flags &= !(IF_RS_SENT | IF_RA_RCVD | IF_READY);
+        state.ra_mtu = 0;
+        state.tstamp_ns = monotonic_ns();
     }
 }
 
@@ -225,6 +264,45 @@ pub(crate) fn check_gen_mode(net_ns_id: u64, name: &str, mode: i32) -> Result<()
         sysctl::GEN_MODE_EUI64 | sysctl::GEN_MODE_NONE | sysctl::GEN_MODE_RANDOM => Ok(()),
         sysctl::GEN_MODE_STABLE_PRIVACY if has_secret() => Ok(()),
         _ => Err(EINVAL),
+    }
+}
+
+/// `inet6_set_iftoken`: the addresses that the device makes from the prefixes of routers
+/// end with the last 8 bytes of `token` from now on, all 0 for as before. An error is
+/// what the request is refused with.
+pub(crate) fn set_token(net_ns_id: u64, name: &str, token: [u8; 16]) -> Result<(), &'static str> {
+    if name == "lo" {
+        return Err("ipv6: Device is loopback");
+    }
+    if addrs::asks_nobody(name) {
+        return Err("ipv6: Device does not do neighbour discovery");
+    }
+    if !sysctl::accept_ra(name) {
+        return Err("ipv6: Router advertisement is disabled on device");
+    }
+    if sysctl::device_in(net_ns_id, name, Key::RtrSolicits) == 0 {
+        return Err("ipv6: Router solicitation is disabled on device");
+    }
+    let mut own = [0u8; 16];
+    own[8..].copy_from_slice(&token[8..]);
+    let ready = with(net_ns_id, name, |state| {
+        state.token = own;
+        state.flags & IF_READY != 0
+    });
+    if token != [0; 16] && ready {
+        // Ask for the prefixes now, for their addresses.
+        solicit(net_ns_id, name);
+    }
+    addrs::drop_tokenized(net_ns_id, name);
+    inet6_link::notify(net_ns_id, name);
+    Ok(())
+}
+
+/// `ndisc_send_rs` from a link-local address of the device that is in use.
+fn solicit(net_ns_id: u64, name: &str) {
+    if let Some(source) = addrs::link_local_of(net_ns_id, name) {
+        crate::ipv6_stack::send_router_solicitation(net_ns_id, name, source);
+        with(net_ns_id, name, |state| state.flags |= IF_RS_SENT);
     }
 }
 
