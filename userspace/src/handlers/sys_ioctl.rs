@@ -315,6 +315,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn euid(&self) -> Option<u32> {
         Some(read_uidgid(current_task_id()).euid)
     }
+    fn uid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).uid)
+    }
     fn in_egroup(&self, gid: u32) -> bool {
         let task = current_task_id();
         read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)

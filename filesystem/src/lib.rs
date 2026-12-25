@@ -1414,6 +1414,12 @@ pub trait IoctlContext: Sync {
     fn euid(&self) -> Option<u32> {
         None
     }
+    /// Linux `current_uid()`, as an id of the initial user namespace: the user
+    /// that `current_user()` counts for. `None` when the context has no task
+    /// credentials.
+    fn uid(&self) -> Option<u32> {
+        None
+    }
     /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
     /// one of its supplementary groups. Fail-closed default.
     fn in_egroup(&self, _gid: u32) -> bool {
