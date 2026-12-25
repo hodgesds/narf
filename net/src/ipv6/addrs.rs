@@ -203,7 +203,7 @@ const DAD_WAIT_NS: u64 = 1_000_000_000;
 /// nodes have them.
 const REGEN_MAX_RETRY: u8 = 3;
 
-static ADDRS: PerNet<NamespacedAddr> = PerNet::new();
+static ADDRS: PerNet<Vec<NamespacedAddr>> = PerNet::new(Vec::new());
 
 /// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
 /// an address below two hours (RFC 4862 §5.5.3 e).

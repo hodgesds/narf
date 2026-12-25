@@ -1415,6 +1415,22 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `NLM_F_CREATE`. An invalid (multicast or all-zero) `IFLA_ADDRESS` returns
 `EADDRNOTAVAIL`.
 
+**Routing tables.** `route` keeps the IPv4 routes of a namespace in one trie
+over address prefixes for each table (`prefix_trie`), the routes of one prefix
+by metric. A lookup reads the local table, the tables of the fwmark rules that
+match in the order of their priority, main (32766) and default (32767), and the
+first one with a route answers (`fib_rules_lookup`); a table that no rule names
+is not read. Within a table the longest prefix wins, then the lowest metric. A
+lookup takes at most 33 steps however many routes there are, and allocates
+nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
+lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
+ascending, and of the prefixes that start with one address the longest first. A
+table exists from its first route until its namespace ends. Table 0 in a route
+request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
+local table's rule (`fib_default_rule_pref`), several rules may have one
+priority, and `RTM_DELRULE` takes the first rule with all that the request
+names (`rule_find`), else `ENOENT`.
+
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`

@@ -2590,6 +2590,82 @@ narf_kernel_test::kernel_test_in!(
     a_namespace_keeps_its_configuration_to_itself
 );
 
+/// `fib_nl_newrule`, `fib_nl_delrule`: a rule without a priority goes ahead of
+/// the others and takes none away, several have one priority, and a delete takes
+/// the first with all that it names. Table 0 in a route request is main.
+fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
+    const NET: u64 = 0x6e73_7275;
+    const DEV: &str = "nsrule0";
+    const EXCL: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    let rule = |table: u8, attrs: &[(u16, u32)]| {
+        let mut body = vec![AF_INET, 0, 0, 0, table, 0, 0, 1, 0, 0, 0, 0];
+        for (kind, value) in attrs {
+            push_rtattr(&mut body, *kind, &value.to_ne_bytes());
+        }
+        body
+    };
+    let rules = || -> Vec<(u32, u32, u8)> {
+        crate::route::fib_rules_in(NET)
+            .iter()
+            .map(|r| (r.priority, r.mark, r.table))
+            .collect()
+    };
+    let result = (|| {
+        crate::create_network_namespace(NET);
+        for mark in [1, 2] {
+            let body = rule(100, &[(FRA_FWMARK, mark)]);
+            if request_in(NET, RTM_NEWRULE, EXCL, &body) != 0 {
+                return Err("a rule without a priority was refused");
+            }
+        }
+        if rules() != [(32_764, 2, 100), (32_765, 1, 100)] {
+            return Err("a rule without a priority does not go ahead of the others");
+        }
+        let same = [(FRA_FWMARK, 3), (FRA_PRIORITY, 32_765)];
+        let answers = [
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(100, &same)),
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(101, &same)),
+            request_in(NET, RTM_NEWRULE, EXCL, &rule(0, &[(FRA_TABLE, 256)])),
+        ];
+        if answers != [0, -EEXIST, 0, -EINVAL] {
+            return Err("several rules of one priority, or the same one twice");
+        }
+        let answers = [
+            request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_FWMARK, 3)])),
+            request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 7)])),
+            request_in(NET, RTM_DELRULE, 0, &rule(0, &[(FRA_PRIORITY, 32_765)])),
+        ];
+        if answers != [0, -ENOENT, 0] || rules() != [(32_764, 2, 100), (32_765, 3, 101)] {
+            return Err("a delete takes another rule than the first it names");
+        }
+
+        let ops = link_ops::rtnl_link_ops_get("dummy").ok_or("dummy kind")?;
+        let req = link_ops::LinkReq {
+            ifname: Some(DEV),
+            net_ns_id: NET,
+            ..link_ops::LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map_err(|_| "dummy newlink")?;
+        let oif = crate::iface::ifindex_of(DEV).ok_or("no dummy")?;
+        let mut body = vec![AF_INET, 24, 0, 0, 0, 4, 253, 1, 0, 0, 0, 0];
+        push_rtattr(&mut body, RTA_DST, &[192, 0, 2, 0]);
+        push_rtattr(&mut body, RTA_OIF, &oif.to_ne_bytes());
+        if request_in(NET, RTM_NEWROUTE, EXCL, &body) != 0
+            || crate::route::snapshot_in(NET).len() != 1
+        {
+            return Err("a route for table 0 is not in the main table");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NET);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", rule_and_table_requests_do_as_in_linux);
+
 /// The initial namespace's devices come first in the registry, whatever order
 /// they and those of another namespace were made in.
 fn devices_of_the_initial_namespace_come_first() -> narf_kernel_test::TestResult {

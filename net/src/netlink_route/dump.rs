@@ -1307,11 +1307,10 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     let routes = ipv4_routes(d.net_ns_id);
     if filter.table_id != 0 {
         // `fib_get_table`: local and main always exist (the local table's
-        // creation creates main); other tables exist once a route uses them.
-        // LINUX-GAP: Linux keeps an emptied table until the netns exits.
-        let exists = filter.table_id == RT_TABLE_LOCAL
-            || filter.table_id == RT_TABLE_MAIN
-            || routes.iter().any(|r| r.table as u32 == filter.table_id);
+        // creation creates main); other tables exist from their first route
+        // until the namespace ends.
+        let exists = u8::try_from(filter.table_id)
+            .is_ok_and(|id| crate::route::table_exists_in(d.net_ns_id, id));
         if !exists {
             if d.family != AF_INET {
                 return Ok(());
@@ -1586,6 +1585,19 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const FIB_RULE_HDR_LEN: usize = 12;
 
+/// `fib_nl_fill_rule` for a rule that was added.
+fn push_rule(d: &mut Dump<'_>, rule: &crate::route::FibRule) {
+    let msg = build_newrule_fwmark(
+        AF_INET,
+        rule.table,
+        rule.priority,
+        Some((rule.mark, rule.mask)),
+        d.seq,
+        0,
+    );
+    d.push(msg, 0);
+}
+
 /// `fib_nl_dumprule` / `fib_valid_dumprule_req` (net/core/fib_rules.c).
 fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
@@ -1612,26 +1624,22 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     match d.family {
         0 | AF_INET => {
             // Linux installs these IPv4 policy-routing rules by default:
-            // priority 0 → local, 32766 → main, 32767 → default.
+            // priority 0 → local, 32766 → main, 32767 → default. The others
+            // are between them by priority.
+            let rules = crate::route::fib_rules_in(d.net_ns_id);
+            let mut rules = rules.iter().peekable();
             for (table, priority) in [
                 (crate::route::TABLE_LOCAL, 0),
                 (crate::route::TABLE_MAIN, 32_766),
                 (crate::route::TABLE_DEFAULT, 32_767),
             ] {
+                while let Some(rule) = rules.next_if(|r| r.priority < priority) {
+                    push_rule(d, rule);
+                }
                 d.push(build_newrule(AF_INET, table, priority, d.seq, 0), 0);
             }
-            for rule in crate::route::fib_rules_in(d.net_ns_id) {
-                d.push(
-                    build_newrule_fwmark(
-                        AF_INET,
-                        rule.table,
-                        rule.priority,
-                        Some((rule.mark, rule.mask)),
-                        d.seq,
-                        0,
-                    ),
-                    0,
-                );
+            for rule in rules {
+                push_rule(d, rule);
             }
             // LINUX-GAP: an AF_UNSPEC dump also walks the IPv6, IPMR, and
             // IP6MR rules_ops (their default rules); NARF has IPv4 rules only.

@@ -168,11 +168,14 @@ pub mod pkt_sctp;
 pub mod pkt_tcp;
 pub mod pkt_tftp;
 pub mod pkt_udp;
+mod prefix_trie;
 pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+#[cfg(any(test, feature = "kernel-test"))]
+mod route_tests;
 pub mod rps;
 pub mod rss;
 pub mod rtnl;

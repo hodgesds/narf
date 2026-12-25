@@ -155,7 +155,7 @@ impl NamespacedRoute {
     }
 }
 
-static ROUTES: PerNet<NamespacedRoute> = PerNet::new();
+static ROUTES: PerNet<Vec<NamespacedRoute>> = PerNet::new(Vec::new());
 
 /// `net->ipv6.sysctl.ip6_rt_gc_timeout`: a redirect that no packet has used
 /// for this long is forgotten (`rt6_age_examine_exception`).

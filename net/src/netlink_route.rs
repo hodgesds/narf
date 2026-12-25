@@ -3252,6 +3252,12 @@ fn apply_mutation(
             } else {
                 request[NLMSG_HDRLEN + 4]
             };
+            // `fib_new_table`, `fib_get_table`: RT_TABLE_UNSPEC is main.
+            let table = if table == 0 {
+                crate::route::TABLE_MAIN
+            } else {
+                table
+            };
             let oif = find_attr(request, 12, RTA_OIF).ok_or(EINVAL)?;
             if oif.len() != 4 {
                 return Err(EINVAL);
@@ -3487,27 +3493,40 @@ fn apply_mutation(
                     .filter(|raw| raw.len() == 4)
                     .map(|raw| u32::from_ne_bytes(raw.try_into().unwrap()))
             };
-            let priority = attr_u32(FRA_PRIORITY).unwrap_or(0);
+            let priority = attr_u32(FRA_PRIORITY);
+            let mark = attr_u32(FRA_FWMARK);
+            // `fib_nl2rule`: a mark without a mask is compared whole.
+            let whole = mark.map_or(0, |m| if m == 0 { 0 } else { u32::MAX });
+            let mask = attr_u32(FRA_FWMASK).unwrap_or(whole);
+            let table = attr_u32(FRA_TABLE).unwrap_or(u32::from(request[NLMSG_HDRLEN + 4]));
+            let table = u8::try_from(table).map_err(|_| EINVAL)?;
             if hdr.msg_type == RTM_DELRULE {
-                return if crate::route::fib_rule_delete(authority.net_ns_id, priority) {
+                // `rule_find`: the first with all that the request names.
+                let named = |r: &crate::route::FibRule| {
+                    priority.is_none_or(|asked| r.priority == asked)
+                        && mark.is_none_or(|asked| asked == 0 || r.mark == asked)
+                        && (mask == 0 || r.mask == mask)
+                        && (table == 0 || r.table == table)
+                };
+                return if crate::route::fib_rule_delete_if(authority.net_ns_id, named) {
                     Ok(())
                 } else {
                     Err(ENOENT)
                 };
             }
-            let mark = attr_u32(FRA_FWMARK).ok_or(EOPNOTSUPP)?;
-            let mask = attr_u32(FRA_FWMASK).unwrap_or(u32::MAX);
-            let table = attr_u32(FRA_TABLE)
-                .map(|t| t as u8)
-                .unwrap_or(request[NLMSG_HDRLEN + 4]);
-            crate::route::fib_rule_add(crate::route::FibRule {
+            let rule = crate::route::FibRule {
                 net_ns_id: authority.net_ns_id,
-                priority,
-                mark,
+                priority: 0,
+                mark: mark.ok_or(EOPNOTSUPP)?,
                 mask,
                 table,
-            });
-            Ok(())
+            };
+            let exclusive = hdr.flags & NLM_F_EXCL != 0;
+            if crate::route::fib_rule_insert(rule, priority, exclusive) {
+                Ok(())
+            } else {
+                Err(EEXIST)
+            }
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
