@@ -1858,14 +1858,16 @@ limited rights to a socket, which then decides in place of the capabilities.
 
 It accepts conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
-status, timeout, and flow ID from the canonical conntrack table. Dumps end
+status, timeout, flow ID and use count from the canonical conntrack table; that
+of a TCP connection has `CTA_PROTOINFO_TCP` with the state, window scales and
+flags of the tracker. Dumps end
 with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
 produces a zero-error acknowledgement after a successful query. A query without
 `NLM_F_DUMP` names one flow by `CTA_TUPLE_ORIG` or `CTA_TUPLE_REPLY`, in either
 direction (`ctnetlink_get_conntrack`): `EINVAL` without one, `EOPNOTSUPP` for a
 family other than IPv4 and IPv6, `ENOENT` when no flow has it. A dump lists the IPv4 or the IPv6 flows, of family `NFPROTO_UNSPEC` both,
 and of another nothing. A flow of ICMP or ICMPv6 has its identifier, type and
-code in place of ports. A dump ends with `NLMSG_DONE` and has no
+code in place of the ports of TCP and UDP, and one of another protocol neither. A dump ends with `NLMSG_DONE` and has no
 acknowledgement behind it (`netlink_dump_start`).
 
 A socket reads one dump at a time: while it does, another is `EBUSY`, and
@@ -1974,7 +1976,8 @@ first, and there are at most 1024 (`E2BIG`, `nf_hook_entries_grow`). They run
 before or after connection tracking (-200) and address translation (-100 at
 PRE_ROUTING, 100 at POST_ROUTING) as their priority says, and see the packet as
 it is there; at PRE_ROUTING and LOCAL_OUT one below -200 sees every packet as
-`ct state invalid`. IPv6 fragments are put together, where that is done, before
+`ct state invalid`, but for those that come in from `lo`, which have their flow
+from the way out. IPv6 fragments are put together, where that is done, before
 PRE_ROUTING, not at -400. `NFT_MSG_NEWRULE` needs
 `NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule last
 with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
@@ -2060,24 +2063,76 @@ read it. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
 or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP or ICMPv6 request,
 any other protocol. Multicast listener, neighbour and multicast router discovery
-have no flow and are `untracked` (`nf_conntrack_icmpv6_error`). Where IPv4 flows
-are tracked, received IPv4 fragments are reassembled first, at PRE_ROUTING
-priority -400 (`nf_defrag_ipv4`), and so are those a raw socket sends without
-`IP_NODEFRAG`: chains from there on see the datagram. The received fragments meet
-only chains of a lower priority one by one, a raw socket's none.
-`ct state` is `established` for every packet of a flow whose responder answered
-and for every answer, `related` for an ICMP error, or a Redirect from the link,
-to the sender of the packet of a known flow that it quotes
-(`nf_conntrack_inet_error`, `nf_conntrack_icmpv6_redirect`), `new` for a packet
-that may begin a flow, and `invalid` otherwise. Expired entries are not found,
+have no flow and are `untracked` (`nf_conntrack_icmpv6_error`). A TCP segment is held against the connection's windows
+(`conntrack::tcp`, `tcp_in_window`: sequence numbers, acknowledgements with SACK
+blocks, scaled windows) and moves it through `tcp_conntracks`. One that is out of
+the window, or has no place in the connection's state, is of no flow: it changes
+nothing and does not keep the connection alive. A SYN in a connection, a SYN/ACK
+or ACK in answer to it, and old data sent again pass as the connection's but do
+not keep it alive either (`TCP_CONNTRACK_IGNORE`), and what answers them brings
+the tracker back in step. A RST ends the connection where the peer expects the
+next segment; elsewhere in the window it stays, for a challenge ACK (RFC 5961),
+but no longer than `nf_conntrack_tcp_timeout_close` unless one comes. A SYN after
+the connection ended begins a new flow in its place. A connection that was open
+while nothing needed tracking goes on, by windows that its next segments tell
+(`nf_ct_tcp_fixup`): a flow notes how often rules began to need it
+(`Filter::conntrack_starts`, `Nat::starts`).
+`nf_conntrack_tcp_be_liberal` lets segments out of the window be the
+connection's, as they are in a connection that was picked up in the middle until
+its windows are known; `nf_conntrack_tcp_ignore_invalid_rst` does so for a RST
+below what the peer acknowledged. `nf_conntrack_tcp_max_retrans` ACKs in a row
+or a closed window, and data without an acknowledgement, shorten the timeout to
+`nf_conntrack_tcp_timeout_max_retrans` and `_unacknowledged`.
+Where IPv4 flows are tracked, received IPv4 fragments are reassembled first, at
+PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
+sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
+fragments meet only chains of a lower priority one by one, a raw socket's none.
+A packet is tracked once, at PRE_ROUTING or LOCAL_OUT priority -200, and carries
+its flow (`PktCtx::ct`, or `ct6` for IPv6, a `conntrack::CtRef`, Linux's
+`skb->_nfct`) through every later hook point and through loopback, where it is not
+tracked again. `ct state`
+is `established` for every packet of a flow whose responder answered and for
+every answer, `related` for an ICMP error, or a Redirect from the link, to the
+sender of the packet of a known flow that it quotes (`nf_conntrack_inet_error`,
+`nf_conntrack_icmpv6_redirect`), `new` for any other packet of a
+flow, and `invalid` for a packet that carries none: in chains before tracking
+unless it comes from loopback,
+where it may begin no flow, and where its transport header is no good
+(`tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`,
+`nf_conntrack_icmpv6_error`), which on the way in includes a wrong checksum unless
+`nf_conntrack_checksum` is 0. The checksum of an IPv4 packet summed up here is not
+summed up again. Address translation leaves packets without a flow
+alone, and translates back only answers in the flow. The mapping is the flow's
+reply tuple, so a port or ICMP identifier is taken as long as the flow lasts and
+towards its peer alone (`get_unique_tuple`). Flows of one sender leave from one
+port where they can (`find_appropriate_src`), and when free ones are hard to find
+that of a connection that is over will do (`nf_nat_used_tuple_harder`). A
+masqueraded flow ends with the first packet that leaves by another device
+(`nf_nat_oif_changed`). An ICMP error about a translated flow is translated with
+the packet it quotes, and a redirect is dropped (`nf_nat_icmp_reply_translation`).
+The errors that this host sends about packets it forwards pass LOCAL_OUT and
+POST_ROUTING as packets of the same flow (`nf_ct_attach`), but for redirects about
+a translated one, which it does not send. Where a masquerade rule exists, a flow
+that none translates keeps its address but not its port if the answers could be
+taken for those of another flow (`nf_nat_alloc_null_binding`). A UDP flow is a
+stream, with the longer timeout and assured, once it goes on two seconds after it
+began and an answer was seen. A protocol without a tracker of its own, SCTP and
+GRE included, has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, at
-boot sized by RAM as in `nf_conntrack_init_start`; that and the timeouts of each
-protocol and TCP state (`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one
-for all namespaces. When it is full the longest-idle unassured entry of those
-eight makes room, then one of eight of the other version, and with none the
-packet is dropped (`early_drop`). Assured flows are never evicted.
-`/proc/net/nf_conntrack` lists them as `ct_seq_show` does.
+namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, at boot
+sized by RAM as in `nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for
+all namespaces; the timeouts of each protocol and TCP state (`tcp_conntracks`)
+and the switches are the `Tunables` of `conntrack::of` that namespace, and end
+with it.
+When it is full the longest-idle entry of eight that may go makes room, then one of
+eight of the other version, and with none the packet is dropped where it is tracked, ahead of the filters
+(`early_drop`, `__nf_conntrack_alloc`). Assured flows do not go unless their TCP
+connection is ending (`tcp_can_early_drop`). Packets that begin one flow at once
+share it, from whichever side, but for TCP, ICMP and ICMPv6, where the first to pass the
+filters begins it and the others are dropped. One that was translated in another
+way than the first has an entry of its own by its reply alone, for a second or
+until the answer (`nf_ct_resolve_clash`).
+`/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack

@@ -82,40 +82,137 @@ pub mod core {
 /// `net.netfilter.nf_conntrack_*` tunables: connection tracking in `narf-net`
 /// obeys them.
 pub mod conntrack {
+    use alloc::collections::BTreeMap;
+    use alloc::sync::Arc;
+    use core::ops::Deref;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
-    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
-    /// is the least.
+    use crate::sync::IrqSafeSpinLock;
+
+    /// `nf_conntrack_max`: the most flows one network namespace tracks,
+    /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
+    /// (`nf_conntrack_init_start`); this is the least.
     pub static MAX: AtomicU32 = AtomicU32::new(1024);
 
     /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
     /// hash table to size by it.
     pub static BUCKETS: AtomicU32 = AtomicU32::new(1024);
 
-    /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in the
-    /// middle.
-    pub static TCP_LOOSE: AtomicU32 = AtomicU32::new(1);
+    /// What each network namespace has a value of its own for
+    /// (`nf_tcp_net`, `nf_udp_net` and so on). A timeout is how many seconds a
+    /// flow without packets is remembered.
+    #[derive(Debug)]
+    pub struct Tunables {
+        /// `nf_conntrack_checksum`: whether a received packet with a wrong
+        /// transport checksum is invalid.
+        pub checksum: AtomicU32,
+        /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in
+        /// the middle.
+        pub tcp_loose: AtomicU32,
+        /// `nf_conntrack_tcp_be_liberal`: whether a segment out of the window
+        /// is the connection's all the same.
+        pub tcp_be_liberal: AtomicU32,
+        /// `nf_conntrack_tcp_ignore_invalid_rst`: whether a RST from before
+        /// what the peer acknowledged is one all the same.
+        pub tcp_ignore_invalid_rst: AtomicU32,
+        /// `nf_conntrack_tcp_max_retrans`: how often an ACK may come again
+        /// before the connection has only
+        /// [`tcp_timeout_max_retrans`](Self::tcp_timeout_max_retrans).
+        pub tcp_max_retrans: AtomicU32,
+        /// `nf_conntrack_generic_timeout`, and so on for each.
+        pub generic: AtomicU32,
+        pub icmp: AtomicU32,
+        pub icmpv6: AtomicU32,
+        pub udp: AtomicU32,
+        /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
+        pub udp_stream: AtomicU32,
+        pub tcp_syn_sent: AtomicU32,
+        pub tcp_syn_recv: AtomicU32,
+        pub tcp_established: AtomicU32,
+        pub tcp_fin_wait: AtomicU32,
+        pub tcp_close_wait: AtomicU32,
+        pub tcp_last_ack: AtomicU32,
+        pub tcp_time_wait: AtomicU32,
+        pub tcp_close: AtomicU32,
+        /// `TCP_CONNTRACK_RETRANS`: at most this long for a connection with
+        /// `tcp_max_retrans` retransmissions or a closed window.
+        pub tcp_timeout_max_retrans: AtomicU32,
+        /// `TCP_CONNTRACK_UNACK`: at most this long for one with data that was
+        /// not acknowledged, or picked up in the middle with only one side
+        /// seen.
+        pub tcp_unacknowledged: AtomicU32,
+    }
 
-    // The timeouts, `nf_conntrack_generic_timeout` and so on: how many
-    // seconds a flow without packets is remembered.
-    pub static GENERIC: AtomicU32 = AtomicU32::new(600);
-    pub static ICMP: AtomicU32 = AtomicU32::new(30);
-    pub static ICMPV6: AtomicU32 = AtomicU32::new(30);
-    pub static UDP: AtomicU32 = AtomicU32::new(30);
-    /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
-    pub static UDP_STREAM: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_SYN_SENT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_SYN_RECV: AtomicU32 = AtomicU32::new(60);
-    pub static TCP_ESTABLISHED: AtomicU32 = AtomicU32::new(5 * 24 * 3600);
-    pub static TCP_FIN_WAIT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_CLOSE_WAIT: AtomicU32 = AtomicU32::new(60);
-    pub static TCP_LAST_ACK: AtomicU32 = AtomicU32::new(30);
-    pub static TCP_TIME_WAIT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_CLOSE: AtomicU32 = AtomicU32::new(10);
-    /// `TCP_CONNTRACK_UNACK`: at most this long for a connection picked up in
-    /// the middle of which only one side was seen.
-    pub static TCP_UNACKNOWLEDGED: AtomicU32 = AtomicU32::new(300);
+    impl Tunables {
+        /// What a new namespace begins with (`nf_conntrack_init_net`).
+        const fn defaults() -> Self {
+            Self {
+                checksum: AtomicU32::new(1),
+                tcp_loose: AtomicU32::new(1),
+                tcp_be_liberal: AtomicU32::new(0),
+                tcp_ignore_invalid_rst: AtomicU32::new(0),
+                tcp_max_retrans: AtomicU32::new(3),
+                generic: AtomicU32::new(600),
+                icmp: AtomicU32::new(30),
+                icmpv6: AtomicU32::new(30),
+                udp: AtomicU32::new(30),
+                udp_stream: AtomicU32::new(120),
+                tcp_syn_sent: AtomicU32::new(120),
+                tcp_syn_recv: AtomicU32::new(60),
+                tcp_established: AtomicU32::new(5 * 24 * 3600),
+                tcp_fin_wait: AtomicU32::new(120),
+                tcp_close_wait: AtomicU32::new(60),
+                tcp_last_ack: AtomicU32::new(30),
+                tcp_time_wait: AtomicU32::new(120),
+                tcp_close: AtomicU32::new(10),
+                tcp_timeout_max_retrans: AtomicU32::new(300),
+                tcp_unacknowledged: AtomicU32::new(300),
+            }
+        }
+    }
+
+    /// The initial namespace's.
+    pub static INITIAL: Tunables = Tunables::defaults();
+
+    /// Those of the other namespaces, by id, once something asked for them.
+    static PRIVATE: IrqSafeSpinLock<BTreeMap<u64, Arc<Tunables>>> =
+        IrqSafeSpinLock::new(BTreeMap::new());
+
+    /// The [`Tunables`] of one namespace. Tracking keeps them, so that a
+    /// packet takes no lock to read them.
+    #[derive(Clone, Debug)]
+    pub enum Namespace {
+        Initial,
+        Private(Arc<Tunables>),
+    }
+
+    impl Deref for Namespace {
+        type Target = Tunables;
+
+        fn deref(&self) -> &Tunables {
+            match self {
+                Self::Initial => &INITIAL,
+                Self::Private(tunables) => tunables,
+            }
+        }
+    }
+
+    /// The tunables of network namespace `net_ns_id`.
+    pub fn of(net_ns_id: u64) -> Namespace {
+        if net_ns_id == 0 {
+            return Namespace::Initial;
+        }
+        let mut namespaces = PRIVATE.lock();
+        let tunables = namespaces
+            .entry(net_ns_id)
+            .or_insert_with(|| Arc::new(Tunables::defaults()));
+        Namespace::Private(tunables.clone())
+    }
+
+    /// Network namespace `net_ns_id` is gone.
+    pub fn remove_namespace(net_ns_id: u64) {
+        PRIVATE.lock().remove(&net_ns_id);
+    }
 
     /// One of the timeouts, in nanoseconds.
     pub fn timeout_ns(seconds: &AtomicU32) -> u64 {

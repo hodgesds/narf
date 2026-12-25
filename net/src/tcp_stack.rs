@@ -720,7 +720,12 @@ fn dispatch_l3_proto(
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_name.unwrap_or(""), body);
+                let _ = crate::ip_forward::try_forward6_csum(
+                    net_ns_id,
+                    iface_name.unwrap_or(""),
+                    body,
+                    csum.l4,
+                );
             }
         }
         _ => {}
@@ -902,6 +907,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     )
     .with_net_ns(net_ns_id);
     ctx.csum_unnecessary = csum.l4;
+    if iface_in == "lo" {
+        ctx.ct = crate::netfilter::conntrack::looped(net_ns_id, body);
+    }
     // A fragment may stay in PRE_ROUTING, to come out as a whole datagram with
     // the last one.
     if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
@@ -945,6 +953,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     decided,
                     csum.rx_queue,
                     ctx.frag_max_size,
+                    ctx.ct.clone(),
                 );
                 return;
             }
@@ -986,7 +995,6 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     }
 
     ctx.hook = crate::netfilter::HookPoint::LocalIn;
-    ctx.conntrack_id = None;
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
@@ -1292,19 +1300,44 @@ pub fn nf_tx_filter_in(
     iface_out: &str,
     ipv4_packet: &mut [u8],
 ) -> crate::netfilter::Verdict {
-    {
+    nf_tx_filter_csum_in(net_ns_id, iface_out, ipv4_packet, false)
+}
+
+/// [`nf_tx_filter_in`] for a packet whose transport checksum the device will
+/// finish, if `csum_partial` ([`crate::TxMeta::csum_l4`]).
+pub(crate) fn nf_tx_filter_csum_in(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+) -> crate::netfilter::Verdict {
+    nf_tx_filter_ct_in(net_ns_id, iface_out, ipv4_packet, csum_partial, None)
+}
+
+/// [`nf_tx_filter_csum_in`] for a packet that is known to be of the flow `ct`, if
+/// any (`nf_ct_attach`).
+pub(crate) fn nf_tx_filter_ct_in(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+    ct: Option<crate::netfilter::conntrack::CtRef>,
+) -> crate::netfilter::Verdict {
+    let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
             "",
             iface_out,
             ipv4_packet,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
         let v = crate::netfilter::nf_dispatch(&mut ctx);
         if v != crate::netfilter::Verdict::Accept {
             return v;
         }
-    }
+        ctx.ct
+    };
     let v = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -1312,7 +1345,9 @@ pub fn nf_tx_filter_in(
             iface_out,
             ipv4_packet,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
+        ctx.csum_partial = csum_partial;
         crate::netfilter::nf_dispatch(&mut ctx)
     };
     // IPsec output: a packet an outbound policy covers leaves transformed.
