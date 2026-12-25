@@ -36,6 +36,18 @@ Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
 bus-error backoff/reset behavior and its immediate recovery retry remain intact.
 The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
+The SMBus RMI4 attention pump waits the same way: it sleeps until the
+attention GPIO signals, and an attention that arrived during a pass ends the
+next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
+two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
+pumps run on any CPU.
+
+The PS/2 mouse recovery task is an irq thread of IRQ 12's vector: it runs on
+the CPU that takes the interrupt and moves with it. A re-probe of a PS/2 port
+unpublishes the evdev nodes and waits for the handlers of both port interrupts
+(`synchronize_irq`) before it drops the nodes, as `serio_pause_rx` keeps the
+interrupt out in Linux.
+
 that the bits are finger count — and the keys are advertised under the same
 gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via
 `psmouse_report_standard_buttons` on v2/v3/v4 non-buttonpad packets) is
@@ -400,6 +412,37 @@ when it goes away are released there. A report is decoded with interrupts on;
 one that arrives meanwhile waits for it. Fingers that a touch device stops
 reporting are released after `STICKY_FINGERS_TIMEOUT_MS`, for the classes that
 have it. The differences from Linux are listed at the top of the file.
+
+### PlayStation controllers
+
+`playstation` is Linux v6.8 `drivers/hid/hid-playstation.c`: DualShock 4 (and
+its USB dongle), DualSense and DualSense Edge, over USB and Bluetooth.
+`hid_generic::probe` offers it every `HidDevice` first, so a controller that
+BlueZ makes through `/dev/uhid` gets it too; USB HID binds the devices for
+which `playstation::handles` is true and leaves all others to their own
+drivers.
+
+- **Starting** is a task, because the answers to its feature requests may come
+  from a process: address, versions, calibration, then the nodes. Reports that
+  come before it is done go to hidraw only. A failure closes the device and
+  registers nothing. An address that is already driven is refused, so one
+  controller on cable and radio is one controller.
+- **Nodes.** The game pad (`BTN_GAMEPAD` layout, `FF_RUMBLE`), "… Motion
+  Sensors" (`INPUT_PROP_ACCELEROMETER`, 1024 per degree a second, 8192 per g,
+  `MSC_TIMESTAMP` in microseconds) and "… Touchpad" (two slots, button pad).
+  Bit 15 of `version` marks the mapping, as in Linux.
+- **Output** is one report at a time, made from everything that changed since
+  the last one, by a task. Reports over Bluetooth carry a CRC-32 whose seed is
+  the transaction's type; one that does not match is dropped.
+- **Around it**: `inputN:rgb:indicator` and `inputN:white:player-1..5` (DualSense)
+  or `inputN:{red,green,blue,global}` (DualShock 4, whose `global` blinks in
+  hardware), `/sys/class/power_supply/ps-controller-battery-<address>`, and
+  `hardware_version` and `firmware_version` of the HID device.
+- **Removal** unregisters all of it before `HidDevice` unregistration returns.
+  If the controller is still starting, or another processor is decoding a
+  report of it, that happens as soon as it is done with it.
+
+The differences from Linux are listed at the top of `playstation/mod.rs`.
 
 ## 6. Dependencies and provenance
 

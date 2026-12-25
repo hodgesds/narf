@@ -262,18 +262,21 @@ fn schedule_detection() {
     if HOLD_DETECTION.load(Ordering::Acquire) {
         return;
     }
-    let _ = narf_scheduler::spawn(async { detect() });
+    let _ = narf_scheduler::spawn(detect());
 }
 
 /// `i915_hotplug_work_func` for the out-of-band pins: take the event
-/// bits, then detect each pin with no lock held.
-fn detect() {
+/// bits, then detect each pin with no spinlock held. The external-output pass
+/// comes first: a second detection on another CPU waits for this one and
+/// then acts on the newest state, as one work item never runs beside itself.
+async fn detect() {
+    let pass = crate::intel_gpu::external_pass().await;
     DETECTION_QUEUED.store(false, Ordering::Release);
     let (bits, state) = {
         let mut s = OOB.lock();
         (core::mem::take(&mut s.event_bits), s.last_state)
     };
-    let mut pass = false;
+    let mut poll = false;
     for port in 0..32u8 {
         let bit = 1u32 << port;
         if bits & bit == 0 {
@@ -281,13 +284,13 @@ fn detect() {
         }
         let tc = Ddi::try_from(port)
             .ok()
-            .and_then(|ddi| crate::intel_gpu_dp_bridge::oob_detect(ddi, state & bit != 0));
+            .and_then(|ddi| crate::intel_gpu_dp_bridge::oob_detect(ddi, state & bit != 0, &pass));
         if tc.is_none() {
-            pass = true;
+            poll = true;
         }
     }
-    if pass {
-        crate::intel_gpu::poll_dp_hpd_events();
+    if poll {
+        crate::intel_gpu::poll_dp_hpd_events_locked(&pass);
     }
 }
 

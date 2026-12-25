@@ -386,11 +386,16 @@ fn rtl8xxxu_unbind(controller: u8, slot_id: u8) -> Result<(), ()> {
     .into_iter()
     .flatten()
     {
-        narf_wireless::registry::unregister(&name);
-        crate::platform::net::registry().unregister(&name);
-        crate::platform::net::iface::unregister(&name);
+        unpublish(&name);
     }
     Ok(())
+}
+/// Take a station's netdev out of the registries `attach` entered.
+#[cfg(feature = "builtin")]
+fn unpublish(name: &str) {
+    narf_wireless::registry::unregister(name);
+    crate::platform::net::registry().unregister(name);
+    crate::platform::net::iface::unregister(name);
 }
 
 /// Entry point registered by `drivers/wireless/src/lib.rs`.

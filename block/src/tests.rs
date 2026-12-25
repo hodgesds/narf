@@ -2234,6 +2234,22 @@ fn smoke_block_disk_policy_root_follows_identity_not_names() -> TestResult {
             crate::unregister_block_device(name);
         }
 
+        // One that cannot be read when it is registered revokes as soon as it
+        // is looked at, and is not read before that.
+        rp_reset(Some(DiskPolicy::RootRw), Some(Some(&root_arg)));
+        disk_policy::designate_root("rp-renamed7n1p2", rp_uuid(RP_ROOT_UUID))
+            .map_err(|_| "another designation failed")?;
+        let root = crate::find_block_device("rp-renamed7n1p2").ok_or("no root")?;
+        crate::registry::register_block_device_unread("rp-clone0", root);
+        if !rp_writes("rp-renamed7n1p2") {
+            return Err("a disk that is not to be read was read");
+        }
+        crate::registry::check_block_device("rp-clone0");
+        if rp_writes("rp-renamed7n1p2") {
+            return Err("a clone that was read later must revoke root writes");
+        }
+        crate::unregister_block_device("rp-clone0");
+
         // Re-registration of the designated entry (same name, new device).
         rp_reset(Some(DiskPolicy::RootRw), Some(Some(&root_arg)));
         disk_policy::designate_root("rp-renamed7n1p2", rp_uuid(RP_ROOT_UUID))

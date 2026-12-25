@@ -1881,27 +1881,41 @@ impl AqNic {
                 );
             }
         }
-        if let Some((napi, gen)) = ptp {
+        if let Some((napi, gen, vector)) = ptp {
             // aq_ptp_ring_start's napi_enable → napi_hash_add.
             napi.napi_id
                 .store(narf_net::netdev_genl::napi_add(ifname), Ordering::Release);
             let nic = self.clone();
             let n = napi.clone();
-            let deferral = narf_net::napi::rx_deferral_spec(0).is_some();
-            narf_scheduler::spawn(async move {
-                crate::vec::aq_napi_poll_task(n, gen, deferral, || {
-                    crate::ptp::aq_ptp_napi_poll_work(&nic)
-                })
-                .await;
-            });
-            if deferral {
-                let nic = self.clone();
-                narf_scheduler::spawn(async move {
-                    crate::vec::aq_napi_deferral_task(napi, gen, || {
+            // On the CPU of the PTP vector, which `aq_ptp_irq_alloc` requires.
+            let cpu = self
+                .pdev
+                .as_ref()
+                .and_then(|p| p.pci_irq_vector(vector))
+                .and_then(narf_interrupts::affinity::irq_effective_cpu)
+                .map_or(0, |c| c as u32);
+            let deferral = narf_net::napi::rx_deferral_spec(cpu);
+            let has_deferral = deferral.is_some();
+            narf_scheduler::spawn_with_spec(
+                async move {
+                    crate::vec::aq_napi_poll_task(n, gen, has_deferral, || {
                         crate::ptp::aq_ptp_napi_poll_work(&nic)
                     })
                     .await;
-                });
+                },
+                narf_net::napi::rx_pump_spec(cpu),
+            );
+            if let Some(spec) = deferral {
+                let nic = self.clone();
+                narf_scheduler::spawn_with_spec(
+                    async move {
+                        crate::vec::aq_napi_deferral_task(napi, gen, || {
+                            crate::ptp::aq_ptp_napi_poll_work(&nic)
+                        })
+                        .await;
+                    },
+                    spec,
+                );
             }
         }
     }

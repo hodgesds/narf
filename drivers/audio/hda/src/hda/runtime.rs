@@ -122,6 +122,11 @@ pub struct IntelHda {
     /// cleared by reinit. The PCM bring-up paths reinit when they
     /// see it set; the service loops skip work while it is set.
     suspended: AtomicBool,
+    /// From the system suspend to the system resume, changed under the PM lock:
+    /// no runtime wake takes the controller out of its park in between (Linux
+    /// disables runtime PM for a suspended device, `pm_runtime_disable`), and
+    /// the resume finds a controller that may have lost its power.
+    system_sleep: AtomicBool,
     /// The stream service task, parked while no stream runs; a stream
     /// start (and teardown) wakes it.
     service_waker: IrqSafeSpinLock<Option<core::task::Waker>>,
@@ -555,6 +560,7 @@ impl IntelHda {
             hdmi_playback: IrqSafeSpinLock::new(Vec::new()),
             card: AtomicU32::new(u32::MAX),
             suspended: AtomicBool::new(false),
+            system_sleep: AtomicBool::new(false),
             service_waker: IrqSafeSpinLock::new(None),
             jack_dirty: AtomicBool::new(true),
             jack_waker: IrqSafeSpinLock::new(None),
@@ -1955,8 +1961,21 @@ impl IntelHda {
     /// and the resume's full reinit takes the controller from there. A park
     /// refused before that point (the PM or command lease, a codec power
     /// verb) leaves the controller live and is returned.
+    ///
+    /// A controller that runtime PM parked stays parked, and from here to
+    /// [`Self::system_resume`] nothing else wakes it.
     fn system_suspend(&self) -> Result<(), HdaError> {
         let _pm = self.lock_pm()?;
+        self.system_sleep.store(true, Ordering::Release);
+        let result = self.system_park();
+        if result.is_err() {
+            self.system_sleep.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    /// [`Self::system_suspend`] under the PM lock.
+    fn system_park(&self) -> Result<(), HdaError> {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2053,11 +2072,32 @@ impl IntelHda {
     /// failure: the rings were reset, so a pre-suspend verb timeout
     /// must not poison post-resume verbs (`exec_verb` refuses
     /// while `irq.failed` is set). Idempotent; serialised with
-    /// `quiesce` by the PM lock.
+    /// `quiesce` by the PM lock. `Suspended` while the system sleeps
+    /// (`pm_runtime_get_sync` with runtime PM disabled is `-EACCES`).
     fn reinit(&self) -> Result<(), HdaError> {
         // One wake at a time: a second caller that also found the
         // controller parked waits here, then finds it awake.
         let _pm = self.lock_pm()?;
+        if self.system_sleep.load(Ordering::Acquire) {
+            return Err(HdaError::Suspended);
+        }
+        self.wake()
+    }
+
+    /// Linux system resume (`azx_resume`): the controller is set up again,
+    /// whatever state it seems to be in, since the sleep may have cut its
+    /// power. Without a system suspend before it, only a parked one is.
+    fn system_resume(&self) -> Result<(), HdaError> {
+        let pm = self.lock_pm();
+        if self.system_sleep.swap(false, Ordering::AcqRel) {
+            self.suspended.store(true, Ordering::Release);
+        }
+        let _pm = pm?;
+        self.wake()
+    }
+
+    /// The wake of a parked controller, under the PM lock.
+    fn wake(&self) -> Result<(), HdaError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2483,7 +2523,7 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
                     dev.pm_state()
                 ));
                 for parked in &devs[i + 1..] {
-                    let _ = parked.reinit();
+                    let _ = parked.system_resume();
                 }
                 return Err(match error {
                     HdaError::Busy => E::Busy,
@@ -2501,10 +2541,21 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
             .iter()
             .map(|(_, dev, _)| dev.clone())
             .collect();
+        // `dpm_resume` goes on after a device that fails. One that is not
+        // reached here would refuse every wake until the next sleep.
+        let mut result = Ok(());
         for dev in devs {
-            dev.reinit().map_err(|_| E::DriverError)?;
+            if let Err(error) = dev.system_resume() {
+                narf_console::write_str(&alloc::format!(
+                    "hda: system resume of {:#x} failed: {:?}; {}\n",
+                    dev.bar0.phys.raw(),
+                    error,
+                    dev.pm_state()
+                ));
+                result = result.and(Err(E::DriverError));
+            }
         }
-        Ok(())
+        result
     }
 }
 
@@ -3023,8 +3074,10 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // timer, as Linux's interrupt-driven `azx_interrupt` arms none. A
     // controller without an interrupt route keeps the 2 ms service, which
     // is all that acknowledges its status.
+    // With one it runs where the interrupt arrives, as Linux tracks the
+    // streams in the interrupt itself.
     let weak = Arc::downgrade(&dev);
-    narf_scheduler::spawn(async move {
+    let streams = async move {
         loop {
             if StreamsIdle(&weak).await.is_none() {
                 break;
@@ -3035,7 +3088,15 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             };
             dev.service();
         }
-    });
+    };
+    match dev.irq_vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, streams);
+        }
+        None => {
+            narf_scheduler::spawn(streams);
+        }
+    }
     // The jack service is the bottom half of the controller's interrupt
     // (`azx_interrupt` queues `bus->unsol_work` with `schedule_work`, which
     // runs on the interrupted CPU), so it follows the vector; it reaches

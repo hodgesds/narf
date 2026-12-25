@@ -47,6 +47,8 @@ mod region_index;
 mod remote_access;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
+#[path = "vma_advice.rs"]
+mod vma_advice;
 #[path = "vma_lock.rs"]
 mod vma_lock;
 use crate::region_backing::RegionBacking;
@@ -67,6 +69,7 @@ pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
 pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
+pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
 /// Serializes creation and replacement of externally-owned shared aliases.
@@ -103,7 +106,7 @@ static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
 type AddressSpaceUnusedHook = fn(u64) -> bool;
 static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceUnusedHook>> =
     IrqSafeSpinLock::new(None);
-type AddressSpaceForkHook = fn(u64, u64);
+type AddressSpaceForkHook = fn(&AddressSpace, &AddressSpace) -> Result<(), AddressSpaceError>;
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
     IrqSafeSpinLock::new(None);
 /// Monotonic address-space incarnation allocator. Zero remains the lazy,
@@ -303,7 +306,8 @@ pub fn install_address_space_unused_hook(hook: AddressSpaceUnusedHook) {
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
-/// child while the parent's VMA transaction still excludes mutation.
+/// child while the parent's VMA transaction still excludes mutation. An error
+/// ends the fork.
 pub fn install_address_space_fork_hook(hook: AddressSpaceForkHook) {
     *ADDRESS_SPACE_FORK_HOOK.lock() = Some(hook);
 }
@@ -631,6 +635,19 @@ impl RegionPerms {
     pub const EXEC: RegionPerms = RegionPerms(1 << 0);
     pub const WRITE: RegionPerms = RegionPerms(1 << 1);
     pub const READ: RegionPerms = RegionPerms(1 << 2);
+
+    /// Linux `VM_DONTCOPY`, as `madvise(MADV_DONTFORK)` sets it: a fork child
+    /// does not get the mapping. Bit 3 is preserved by VMA splits, mprotect,
+    /// mremap, and fork like the other internal flags.
+    pub const DONT_FORK: RegionPerms = RegionPerms(1 << 3);
+
+    /// Linux `VM_WIPEONFORK` (`MADV_WIPEONFORK`): a fork child gets the mapping
+    /// without its contents. Bit 4, preserved as [`Self::DONT_FORK`] is.
+    pub const WIPE_ON_FORK: RegionPerms = RegionPerms(1 << 4);
+
+    /// Linux `VM_DONTDUMP`, as `madvise(MADV_DONTDUMP)` sets it: a core dump
+    /// leaves the contents out. Bit 5, preserved as [`Self::DONT_FORK`] is.
+    pub const DONT_DUMP: RegionPerms = RegionPerms(1 << 5);
 
     /// The opposite of Linux `VM_MAYWRITE`: `mprotect` may not make this
     /// mapping writable. Bit 6, preserved by VMA splits, mprotect, mremap, and
@@ -1497,8 +1514,11 @@ fn resident_count(phys: &RegionBacking) -> u64 {
 /// snapshot: concurrent DMA into the pinned page after this point is the
 /// parent's, exactly as Linux's copy_present_page.
 fn copy_pinned_for_child(source: PhysAddr) -> Result<PhysAddr, AddressSpaceError> {
-    let frame =
-        crate::frame::alloc_user_frame_urgent().map_err(|_| AddressSpaceError::AllocationFailed)?;
+    // Under the region lock, so it cannot wait as `copy_present_page` does. Pinned
+    // pages are few: what is missing comes from the kernel's reserve.
+    let frame = crate::frame::alloc_user_frame_urgent()
+        .or_else(|_| crate::frame::alloc_frame())
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
     let copy = frame.start_address();
     // SAFETY: both frames are resident RAM reached through the kernel map; the
     // source is retained by its pin and the destination is exclusively ours.
@@ -2461,11 +2481,13 @@ struct ForkHugeRegions(Vec<HugeRegion>);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl ForkHugeRegions {
-    /// Snapshot `regions`, whose table lock the caller holds.
+    /// Snapshot those of `regions`, whose table lock the caller holds, that
+    /// the child gets.
     fn retain_from(regions: &[HugeRegion]) -> Self {
         Self(
             regions
                 .iter()
+                .filter(|region| !region.perms.contains(RegionPerms::DONT_FORK))
                 .map(|region| {
                     for frame in &region.frames {
                         crate::hugepage::retain_hugepage(*frame);
@@ -3076,7 +3098,7 @@ pub enum AddressSpaceError {
     StackLimit,
     /// Anonymous demand backing hit the protected userspace-allocation
     /// reserve. The fault path may wake reclaim, park outside every
-    /// address-space/allocator lock, and retry once; this is distinct from a
+    /// address-space/allocator lock, and retry; this is distinct from a
     /// missing VMA (`Unmapped`) or invalid placement (`OutOfRange`).
     ReclaimPressure(crate::reclaim::ReclaimTicket),
     /// The requested NUMA node is outside the allocator's node table.
@@ -3230,9 +3252,7 @@ fn mlock_population_error(error: AddressSpaceError) -> AddressSpaceError {
             // explicitly scoped non-fault OOM path before returning, otherwise
             // the waiter requirement expires and repeated mlock failures can
             // leave every hog resident while kernel work drains the reserve.
-            if crate::reclaim::user_pressure_arms_oom() {
-                crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
-            }
+            crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
             AddressSpaceError::LockFailed
         }
         error => error,
@@ -10969,6 +10989,7 @@ impl AddressSpace {
                         if region.phys[i].raw() == 0
                             || table.swap_pages.contains_key(&va)
                             || swap_must_keep(region.phys[i])
+                            || !scan.covers(region.phys[i])
                             || !scope.takes(region.phys[i])
                         {
                             i += 1;
@@ -10995,6 +11016,7 @@ impl AddressSpace {
                             if region.phys[i].raw() == 0
                                 || table.swap_pages.contains_key(&cva)
                                 || swap_must_keep(region.phys[i])
+                                || !scan.covers(region.phys[i])
                                 || !scope.takes(region.phys[i])
                             {
                                 break;
@@ -12393,8 +12415,13 @@ impl AddressSpace {
         {
             grown_perms.0 |= above.perms.0 & RegionPerms::EXEC.0;
             if above.perms.contains(RegionPerms::STACK_SEGMENT) {
-                grown_perms.0 |=
-                    above.perms.0 & (RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
+                // On Linux it is that mapping which grows, flags and all.
+                grown_perms.0 |= above.perms.0
+                    & (RegionPerms::LOCKED.0
+                        | RegionPerms::LOCK_ONFAULT.0
+                        | RegionPerms::DONT_FORK.0
+                        | RegionPerms::WIPE_ON_FORK.0
+                        | RegionPerms::DONT_DUMP.0);
             }
         }
 
@@ -14648,8 +14675,16 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::OutOfRange)
         };
 
-        for region in parent.iter() {
-            let mut phys = match region.phys.try_clone() {
+        // `dup_mmap` leaves a VM_DONTCOPY mapping out, and copies no page of a
+        // VM_WIPEONFORK one.
+        let copied = |region: &&Region| !region.perms.contains(RegionPerms::DONT_FORK);
+        for region in parent.iter().filter(copied) {
+            let phys = if vma_advice::wiped_on_fork(region.perms) {
+                Ok(crate::region_backing::RegionBacking::new())
+            } else {
+                region.phys.try_clone()
+            };
+            let mut phys = match phys {
                 Ok(phys) => phys,
                 Err(_) => {
                     if !reserve_per_region {
@@ -15560,13 +15595,21 @@ impl AddressSpace {
             // transit, and the child is unpublished.
             unsafe { self.fork_swap_pages_into(&g, &child, &mut child_regions, swap_records) }?;
             // `copy_page_range` copies guard PTE markers into the child. Only
-            // markers inside a region the child actually received carry over.
-            if child_regions.len() == g.len() {
+            // markers inside a region whose pages the child received carry
+            // over.
+            if child_regions.len() == g.len()
+                && !child_regions
+                    .iter()
+                    .any(|region| vma_advice::wiped_on_fork(region.perms))
+            {
                 child_regions.guard_pages = g.guard_pages.clone();
             } else {
                 let mut copied = GuardRanges::new();
                 for (start, end) in g.guard_pages.iter() {
-                    for region in child_regions.overlapping(start, end) {
+                    for region in child_regions
+                        .overlapping(start, end)
+                        .filter(|region| !vma_advice::wiped_on_fork(region.perms))
+                    {
                         let base = region.base.as_u64();
                         copied.insert(base.max(start), base.saturating_add(region.len).min(end));
                     }
@@ -15589,7 +15632,7 @@ impl AddressSpace {
         // without the global hook lock or the IRQ-safe shared-owner shard.
         let fork_hook = *ADDRESS_SPACE_FORK_HOOK.lock();
         if let Some(fork_hook) = fork_hook {
-            fork_hook(self.identity(), child.identity());
+            fork_hook(self, &child)?;
         }
         child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
@@ -15747,7 +15790,8 @@ impl AddressSpace {
     /// `Bus` if the owner of a shared file page refuses the store.
     /// Returns `Ok(())` if the split succeeded OR if the frame
     /// already had refcount 1 (sole owner — no split needed,
-    /// just regain WRITE).
+    /// just regain WRITE). `ReclaimPressure`: no page for the copy above the
+    /// `min` watermark; the caller waits for reclaim and tries again.
     ///
     /// The x86_64 #PF handler in `frame/src/x86_64/trap.rs` calls
     /// this routine on user-mode write-to-RO faults (P+W+U bits
@@ -15766,6 +15810,33 @@ impl AddressSpace {
         unsafe { self.cow_split_mode(vaddr, false) }
     }
 
+    /// [`Self::cow_split_mode`] outside a page fault (`get_user_pages`): waits for
+    /// memory as the fault does.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_mode`].
+    pub(crate) unsafe fn cow_split_waiting(
+        &self,
+        vaddr: VirtAddr,
+        force: bool,
+    ) -> Result<(), AddressSpaceError> {
+        let mut waits = 0;
+        loop {
+            // SAFETY: the caller's contract.
+            match unsafe { self.cow_split_mode(vaddr, force) } {
+                Err(AddressSpaceError::ReclaimPressure(ticket))
+                    if crate::reclaim::wait_to_retry(
+                        crate::FrameAllocError::ReservePressure(ticket),
+                        waits,
+                    ) =>
+                {
+                    waits += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// [`Self::cow_split_on_write`] with Linux's `FOLL_FORCE | FOLL_WRITE`
     /// admission (`check_vma_flags`: a forced write to a `!VM_WRITE` VMA is
     /// allowed when `is_cow_mapping`, i.e. any private mapping). `force`
@@ -15774,54 +15845,12 @@ impl AddressSpace {
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
     ///
-    /// When the nodes the mapping's memory policy allows are full, this waits
-    /// for one reclaim cycle there if the caller may sleep.
-    ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
     pub(crate) unsafe fn cow_split_mode(
         &self,
         vaddr: VirtAddr,
         force: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        let first = unsafe { self.cow_split_attempt(vaddr, force, false) };
-        let Err(AddressSpaceError::ReclaimPressure(ticket)) = first else {
-            return first;
-        };
-        let pressure = crate::FrameAllocError::ReservePressure(ticket);
-        let _ = crate::reclaim::wait_to_retry(pressure, 0);
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, force, true) }
-    }
-
-    /// [`Self::cow_split_on_write`] for a page fault, which does its own
-    /// waiting: `ReclaimPressure` carries the ticket of a reclaim cycle on a
-    /// node the mapping's memory policy allows, and nothing has changed. After
-    /// the wait the fault asks again with `waited`, and that takes the copy from
-    /// any node before it fails.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    pub unsafe fn cow_split_for_fault(
-        &self,
-        vaddr: VirtAddr,
-        waited: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, false, waited) }
-    }
-
-    /// One try of [`Self::cow_split_mode`]; see [`Self::cow_split_for_fault`]
-    /// for `waited`.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    unsafe fn cow_split_attempt(
-        &self,
-        vaddr: VirtAddr,
-        force: bool,
-        waited: bool,
     ) -> Result<(), AddressSpaceError> {
         let splittable = |perms: RegionPerms| {
             if force {
@@ -15898,13 +15927,10 @@ impl AddressSpace {
             (ticket, old_phys)
         };
 
-        // A CoW break must not be refused at the `min` watermark: the faulting
-        // task already owns this shared page and is doing a legitimate write, so
-        // failing here would deliver a spurious SIGSEGV on writable memory.
-        // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
-        // but may consume the reserve, matching Linux's CoW-break policy.
-        // The copy goes where the mapping's memory policy puts it.
-        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v, waited) {
+        // As `wp_page_copy`, the copy leaves the kernel its reserve, and goes where
+        // the mapping's memory policy puts it. The caller waits for reclaim and tries
+        // again: the page is there, so a shortage of memory is no reason for a signal.
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v) {
             Ok(frame) => frame,
             Err(error) => {
                 let mut regions = self.regions.lock();
@@ -17029,10 +17055,10 @@ impl AddressSpace {
             // A clean shared file-cache page is read-only until its owner
             // records it dirty: the same call takes its write-notify path.
             // SAFETY: forwarded to the callees' documented contract.
-            if unsafe { self.cow_split_on_write(vaddr) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, false) }.is_err() {
                 return false;
             }
-            // SAFETY: cow_split_on_write just touched this region's page.
+            // SAFETY: cow_split_waiting just touched this region's page.
             match unsafe { self.remap_page(vaddr) } {
                 // Reclaim took the private copy: the write faults it back in,
                 // writable.
@@ -17123,7 +17149,7 @@ impl AddressSpace {
             // SAFETY: `pin_page` reports a shared page only for a live root,
             // which `self` keeps, and such a page came from the allocator
             // through a fork or a merge, so both and the direct map are up.
-            if unsafe { self.cow_split_mode(vaddr, true) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, true) }.is_err() {
                 return None;
             }
             // SAFETY: as above. Without a leaf the next access faults the
@@ -17663,7 +17689,9 @@ impl AddressSpace {
             for page in &pages[..found] {
                 // A guard marker is copied instead of what it replaces, which
                 // MADV_GUARD_INSTALL may not have dropped here yet.
-                if child_regions.containing(page.as_u64()).is_none()
+                if child_regions
+                    .containing(page.as_u64())
+                    .is_none_or(|region| vma_advice::wiped_on_fork(region.perms))
                     || regions.guard_pages.contains(page.as_u64())
                 {
                     continue;
@@ -18317,6 +18345,7 @@ const TEST_FAULT_TICKET: crate::reclaim::ReclaimTicket = crate::reclaim::Reclaim
     node: crate::frame::MAX_NUMA_NODES - 1,
     sequence: 77,
     memcg: false,
+    constraint: crate::reclaim::Constraint::None,
 };
 
 fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
@@ -19308,6 +19337,7 @@ fn smoke_memory_demand_pressure_is_distinct_from_range_failure() -> TestResult {
         node: 0,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if anonymous_demand_alloc_error(crate::FrameAllocError::ReservePressure(ticket))
         != AddressSpaceError::ReclaimPressure(ticket)
@@ -19337,6 +19367,7 @@ fn smoke_memory_mlock_population_error_is_typed() -> TestResult {
         node: NODE,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if mlock_population_error(AddressSpaceError::OutOfRange) != AddressSpaceError::LockFailed
         || mlock_population_error(AddressSpaceError::ReclaimPressure(ticket))

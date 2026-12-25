@@ -1,0 +1,33 @@
+# mptfusion — LSI Fusion-MPT host adapters (Linux mptspi and mptsas). Built in
+# only: the disk layer it feeds (storage-core scsi_disk) has no module ABI yet.
+[package]
+name         = "narf-drivers-storage-mptfusion"
+description  = "LSI Fusion-MPT SCSI and SAS host adapters."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+[lib]
+name = "narf_drivers_storage_mptfusion"
+path = "src/lib.rs"
+[features]
+kernel-test = []
+[dependencies]
+narf-arch         = { path = "../../../arch" }
+narf-drivers-storage-core = { path = "../core" }
+narf-block        = { path = "../../../block" }
+narf-bus          = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console      = { path = "../../../console" }
+narf-filesystem   = { path = "../../../filesystem" }
+narf-interrupts   = { path = "../../../interrupts" }
+narf-io           = { path = "../../../io" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-lib          = { path = "../../../lib" }
+narf-memory       = { path = "../../../memory" }
+narf-power        = { path = "../../../power" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+[lints]
+workspace = true

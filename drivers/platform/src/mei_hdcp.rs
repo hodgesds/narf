@@ -277,7 +277,11 @@ pub fn bind(dev: &Arc<MeiDevice>) {
                         bound.client.cl.me_addr,
                         bound.generation,
                     );
-                    *BOUND.lock() = Some(bound);
+                    // A second bind may have run beside this one.
+                    let earlier = BOUND.lock().replace(bound);
+                    if let Some(earlier) = earlier {
+                        let _ = remove(&earlier);
+                    }
                 } else {
                     let _ = remove(&bound);
                 }

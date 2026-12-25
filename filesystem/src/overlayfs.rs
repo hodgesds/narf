@@ -3417,6 +3417,12 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.inode().access(mask, real_ids).await })
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        // "Update mode": `ovl_fallocate` calls `file_remove_privs` before it asks
+        // the real file.
+        u32::MAX
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.ensure_copied_up()
