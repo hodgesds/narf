@@ -2478,7 +2478,11 @@ encapsulations).
   `if_id`, `XFRMA_SA_DIR`), the SPD (`policy.rs`: in/out/fwd, priorities,
   selectors, templates, `SETDEFAULT`, policy lifetimes) and the
   `LINUX_MIB_XFRM*` counters (`Mib`, `stat_snapshot`). `remove_namespace`
-  drops both. `replay.rs` is the legacy, bitmap and ESN windows.
+  drops both. A namespace other than the initial one has at most 4096
+  states and 4096 policies (`-ENOMEM`; Linux has no number). `alloc_spi`
+  gives an SPI of the range that no SA of the protocol has, as long as there is
+  one, else `-ENOENT`.
+  `replay.rs` is the legacy, bitmap and ESN windows.
   `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
   `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
   the SA.
