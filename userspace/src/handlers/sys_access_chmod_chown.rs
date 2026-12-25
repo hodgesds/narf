@@ -80,11 +80,28 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             // used to answer 0 for any open fd, so `access_fd(fd, X_OK)` on
             // a non-executable file said "executable" (Linux: -EACCES even
             // for root, whose CAP_DAC_OVERRIDE needs some x bit to exist).
-            let ops =
-                fd::with_table(task, |t| t.get(dirfd as u32).map(|e| e.ops.clone())).flatten();
-            match ops {
-                Some(file) => access_file(ctx, &file, mode, eaccess),
-                None => ctx.set_return(errno_ret(EBADF)),
+            let opened = fd::with_table(task, |t| {
+                Some((t.get(dirfd as u32)?.ops.clone(), t.description(dirfd as u32)))
+            })
+            .flatten();
+            let Some((file, description)) = opened else {
+                ctx.set_return(errno_ret(EBADF));
+                return;
+            };
+            if mode & ACCESS_X_OK != 0
+                && file.stat().mode.file_type == narf_filesystem::FileType::File
+                && path_noexec(&*file, description.as_deref())
+            {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
+            // `__mnt_is_readonly`, for the mount that it was opened on.
+            if access_file(ctx, &file, mode, eaccess)
+                && mode & ACCESS_W_OK != 0
+                && stored_on_mount(&*file)
+                && description.is_some_and(|opened| mnt_want_write_file(&opened).is_err())
+            {
+                ctx.set_return(errno_ret(EROFS));
             }
             return;
         } else if dirfd == -100 {
@@ -136,6 +153,11 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     }
     access_path(ctx, walked, mode, follow || dir_named, eaccess);
 }
+
+/// `W_OK`, which is `MAY_WRITE`.
+const ACCESS_W_OK: u32 = 2;
+/// `X_OK`, which is `MAY_EXEC`.
+const ACCESS_X_OK: u32 = 1;
 
 /// `access_override_creds`: the walk goes by the real ids, but for AT_EACCESS.
 fn access_creds(eaccess: bool) -> PtraceCreds {
@@ -203,7 +225,19 @@ fn access_path(
     // card0 did not exist (-ENODEV) and `TakeDevice` failed — kwin never got
     // the GPU. The final link, if any, was expanded above.
     if let Some(file) = resolve_file_absolute_ext(path, false) {
-        access_file(ctx, &file, mode, eaccess);
+        // "MAY_EXEC on regular files is denied if the fs is mounted with the
+        // "noexec" flag."
+        if mode & ACCESS_X_OK != 0
+            && narf_filesystem::any_restricted_mounts()
+            && current_mount_flags_at(path) & narf_filesystem::mnt_flags::NOEXEC != 0
+            && file.stat().mode.file_type == narf_filesystem::FileType::File
+        {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
+        access_on_mount(ctx, path, mode, stored_on_mount(&*file), |ctx| {
+            access_file(ctx, &file, mode, eaccess)
+        });
         return;
     }
 
@@ -213,12 +247,47 @@ fn access_path(
     // every directory (especially a mount root) as ENOENT makes systemd undo
     // the successful mount and abort PID 1.
     if let Some(dir) = resolve_dir_absolute(path) {
-        access_dir(ctx, &*dir, mode, eaccess);
+        access_on_mount(ctx, path, mode, true, |ctx| {
+            access_dir(ctx, &*dir, mode, eaccess)
+        });
     } else {
         // `user_path_at` failing: -ENOTDIR for a non-directory ancestor,
         // -ELOOP, -EACCES for an unsearchable ancestor, -ENAMETOOLONG —
         // not only -ENOENT, which is all this used to report.
         ctx.set_return(errno_ret(path_lookup_errno(path, None)));
+    }
+}
+
+/// Not a `special_file`, which is written to without writing to its mount.
+fn stored_on_mount(file: &dyn narf_filesystem::FileOps) -> bool {
+    use narf_filesystem::FileType;
+    matches!(
+        file.stat().mode.file_type,
+        FileType::File | FileType::Dir | FileType::Symlink
+    )
+}
+
+/// `W_OK` for what `path` leads to, `stored` on its mount: a read-only
+/// superblock refuses it before `inode` looks at the inode (`sb_permission`), and
+/// a read-only mount after that, as a no-op of `mnt_want_write`
+/// (`do_faccessat`).
+fn access_on_mount(
+    ctx: &mut dyn TrapContext,
+    path: &str,
+    mode: u32,
+    stored: bool,
+    inode: impl FnOnce(&mut dyn TrapContext) -> bool,
+) {
+    use narf_filesystem::sb_flags;
+    let writes = mode & ACCESS_W_OK != 0 && stored && narf_filesystem::any_restricted_mounts();
+    if writes
+        && current_fs_arc_at(path).is_some_and(|fs| sb_flags::of(&fs) & sb_flags::RDONLY != 0)
+    {
+        ctx.set_return(errno_ret(EROFS));
+        return;
+    }
+    if inode(ctx) && writes && mnt_want_write(path).is_err() {
+        ctx.set_return(errno_ret(EROFS));
     }
 }
 
@@ -229,37 +298,44 @@ fn access_dir(
     dir: &dyn narf_filesystem::DirOps,
     mode: u32,
     eaccess: bool,
-) {
+) -> bool {
     let answer = dir_server_access(dir, mode, !eaccess).unwrap_or_else(|| {
         // `DirOps` has no xattr surface, so a directory's ACL is not
         // reachable from here — see the LINUX-GAP note on `acl_of_file`
         // consumers in `filesystem/src/posix_acl.rs`.
-        dir_inode_permission(dir, || {
+        dir_inode_permission(dir, mode & ACCESS_W_OK != 0, || {
             access_permitted(mode, dir.dir_mode(), dir.dir_owners(), true, None, eaccess)
         })
     });
+    let allowed = answer.is_ok();
     ctx.set_return(match answer {
         Ok(()) => SyscallReturn::ok(0),
         Err(error) => errno_ret(copy_fs_errno(error)),
     });
+    allowed
 }
 
-/// `inode_permission(inode, mode | MAY_ACCESS)` on a resolved node.
+/// `inode_permission(inode, mode | MAY_ACCESS)` on a resolved node. Returns
+/// whether it is allowed.
 fn access_file(
     ctx: &mut dyn TrapContext,
     file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     mode: u32,
     eaccess: bool,
-) {
+) -> bool {
     // `fuse_permission` asks this even for F_OK, and of the caller's own
     // credential: the ids that access(2) puts in its place are not looked at.
     if !file.admits_caller() {
         ctx.set_return(errno_ret(EACCES));
-        return;
+        return false;
     }
     if let Some(dir) = served_dir(&**file) {
-        access_dir(ctx, &*dir, mode, eaccess);
-        return;
+        return access_dir(ctx, &*dir, mode, eaccess);
+    }
+    // "Nobody gets write access to an immutable file."
+    if mode & ACCESS_W_OK != 0 && file.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+        ctx.set_return(errno_ret(EPERM));
+        return false;
     }
     let st = file.stat();
     // `fs/namei.c::acl_permission_check` consults the inode's
@@ -279,11 +355,11 @@ fn access_file(
         // is not -EACCES straight out to the caller.
         Some(Err(narf_filesystem::FsError::Unsupported)) => {
             ctx.set_return(errno_ret(EOPNOTSUPP));
-            return;
+            return false;
         }
         Some(Err(_)) => {
             ctx.set_return(errno_ret(EINVAL));
-            return;
+            return false;
         }
         // `poll_blocking` gave up — the park failed or the
         // fallback poll budget ran out. Fall back to the mode
@@ -300,16 +376,20 @@ fn access_file(
     }
     if !access_permitted(mode, perms, owners, is_dir, acl.as_ref(), eaccess) {
         ctx.set_return(errno_ret(EACCES));
-        return;
+        return false;
     }
     // A filesystem with a check of its own (`fuse_access`, and `ovl_permission`
     // of the real inode) can refuse what the mode allows, not the reverse.
-    ctx.set_return(match poll_blocking(file.access(mode, !eaccess)) {
+    match poll_blocking(file.access(mode, !eaccess)) {
         Some(Ok(())) | Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
-            SyscallReturn::ok(0)
+            ctx.set_return(SyscallReturn::ok(0));
+            true
         }
-        Some(Err(error)) => errno_ret(copy_fs_errno(error)),
-    });
+        Some(Err(error)) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            false
+        }
+    }
 }
 
 /// `is_dir` selects Linux's directory override rules: CAP_DAC_READ_SEARCH

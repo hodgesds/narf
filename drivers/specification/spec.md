@@ -820,7 +820,8 @@ through the EC transaction gate. With `_GLK` set,
 the driver's, the `narf_aml::ec` facade's and AML EmbeddedControl field
 access — take the ACPI global lock before the gate, failing after
 `ACPI_EC_UDELAY_GLK` (1000 ms; `acquire_ec_txn_gate` returns
-`EcTxnTimeout`). `io` is 0400 and a write is `EINVAL`
+`EcTxnTimeout`). An EC command follows Linux's timing: 500 ms for an attempt,
+five attempts (`aml/specification/synchronization.md`). `io` is 0400 and a write is `EINVAL`
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 

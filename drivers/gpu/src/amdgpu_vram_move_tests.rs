@@ -680,3 +680,255 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
     lookup_promotion_does_not_misplace_no_cpu_access
 );
+
+/// A card engine whose jobs are on the hardware until the test says
+/// otherwise. `failed` reports an error for them while they still are.
+#[derive(Default)]
+struct Jobs {
+    done: AtomicBool,
+    failed: AtomicBool,
+}
+impl crate::amdgpu_cs::Submitter for Jobs {
+    fn submit<'a>(
+        &'a self,
+        _: &'a crate::amdgpu_vm::VmState,
+        _: &'a crate::amdgpu_cs::Submission,
+        _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+    ) -> core::pin::Pin<
+        alloc::boxed::Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>,
+    > {
+        alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn signalled(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.failed.load(Ordering::Acquire)
+    }
+    fn retired(&self, _: u64) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+    fn error(&self, _: u64) -> Option<FsError> {
+        self.failed
+            .load(Ordering::Acquire)
+            .then_some(FsError::TimedOut)
+    }
+    fn ring_for(&self, _: u32, _: u32, _: u32) -> Option<u32> {
+        None
+    }
+    fn wait(
+        &self,
+        ticket: u64,
+        _: u64,
+    ) -> core::pin::Pin<
+        alloc::boxed::Box<dyn core::future::Future<Output = Result<bool, FsError>> + Send + '_>,
+    > {
+        alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
+            if self.signalled(ticket) {
+                core::task::Poll::Ready(Ok(true))
+            } else {
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            }
+        }))
+    }
+}
+/// Withdraws a card's [`Jobs`]; no hardware exists, so every job ends here.
+struct JobsRegistered(u32);
+impl Drop for JobsRegistered {
+    fn drop(&mut self) {
+        crate::amdgpu_cs::unregister_submitter(self.0);
+        crate::amdgpu_cs::retire(self.0, &|_| true);
+    }
+}
+
+/// Map all of `handle`'s one page read/write at a fixed address of `vm`.
+fn map_page(state: &GemState, vm: &crate::amdgpu_vm::VmState, handle: u32) -> Result<u64, FsError> {
+    let mut va = [0u8; 40];
+    va[..4].copy_from_slice(&handle.to_le_bytes());
+    va[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_MAP.to_le_bytes());
+    va[12..16].copy_from_slice(
+        &(uapi::AMDGPU_VM_PAGE_READABLE | uapi::AMDGPU_VM_PAGE_WRITEABLE).to_le_bytes(),
+    );
+    va[16..24].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+    va[32..40].copy_from_slice(&4096u64.to_le_bytes());
+    crate::amdgpu_vm::dispatch(
+        drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA,
+        va.as_ptr() as usize,
+        vm,
+        state,
+        None,
+    )
+}
+
+/// A moved buffer's old backing stays allocated until every job of every
+/// address space that maps it has left the hardware: also a job that did not
+/// list the buffer, and one that reported an error before its ring stopped.
+/// With no such job left, a move frees the old backing with its own fence.
+fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
+    const CARD: u32 = 0x4b09;
+    let fx = setup(CARD);
+    let jobs = Arc::new(Jobs::default());
+    crate::amdgpu_cs::register_submitter(CARD, jobs.clone());
+    let _jobs_registered = JobsRegistered(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let vm = crate::amdgpu_vm::VmState::for_card(CARD);
+    let Ok((handle, object)) = fx.make(vram | gtt, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    if map_page(&fx.state, &vm, handle).is_err() {
+        return TestResult::Fail("mapping the buffer");
+    }
+    // A job of the space. The buffer's reservation does not name it.
+    vm.note_job(1);
+    let held = fx.pool.available();
+    let end_move = || {
+        if let Some(fence) = fx.engine.fence.lock().clone() {
+            fence.signal();
+        }
+        object.prune_retired();
+    };
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("a buffer of a running space did not move");
+    }
+    end_move();
+    if fx.pool.available() != held {
+        return TestResult::Fail("the old backing went while a job could reach it");
+    }
+    jobs.failed.store(true, Ordering::Release);
+    crate::amdgpu_cs::retire(CARD, &|ticket| {
+        crate::amdgpu_cs::Submitter::retired(&*jobs, ticket)
+    });
+    if fx.pool.available() != held {
+        return TestResult::Fail("the old backing went with an error, not with the job");
+    }
+    jobs.failed.store(false, Ordering::Release);
+    jobs.done.store(true, Ordering::Release);
+    crate::amdgpu_cs::retire(CARD, &|ticket| {
+        crate::amdgpu_cs::Submitter::retired(&*jobs, ticket)
+    });
+    if fx.pool.available() != held + 4096 {
+        return TestResult::Fail("the old backing outlived the last job");
+    }
+    if fx.relocate(&object, true).is_err() || object.system() {
+        return TestResult::Fail("the buffer did not move back");
+    }
+    end_move();
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("a buffer of an idle space did not move");
+    }
+    end_move();
+    if fx.pool.available() != held + 4096 {
+        return TestResult::Fail("an idle space's move kept the old backing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_moved_buffers_source_waits_for_the_jobs_of_its_spaces
+);
+
+/// A buffer that must land in a full heap waits for the jobs that can still
+/// reach what was evicted for it, and then takes that range.
+fn an_allocation_waits_for_the_jobs_of_what_it_evicts() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b0a;
+    let fx = setup(CARD);
+    let jobs = Arc::new(Jobs::default());
+    crate::amdgpu_cs::register_submitter(CARD, jobs.clone());
+    let _jobs_registered = JobsRegistered(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let vm = crate::amdgpu_vm::VmState::for_card(CARD);
+    let Ok((handle, object)) = fx.make(vram | gtt, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    if map_page(&fx.state, &vm, handle).is_err() {
+        return TestResult::Fail("mapping the buffer");
+    }
+    vm.note_job(1);
+    // The whole visible heap, in VRAM or not at all.
+    let mut request = [
+        fx.pool.size(),
+        4096,
+        vram,
+        u64::from(uapi::AMDGPU_GEM_CREATE_DISCARDABLE),
+    ];
+    let created = {
+        let mut create = core::pin::pin!(dispatch_async(
+            drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE,
+            request.as_mut_ptr() as usize,
+            &fx.state,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        if create.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("an allocation did not wait for the evicted range's job");
+        }
+        if !object.system() {
+            return TestResult::Fail("the mapped buffer was not evicted");
+        }
+        if let Some(fence) = fx.engine.fence.lock().clone() {
+            fence.signal();
+        }
+        jobs.done.store(true, Ordering::Release);
+        narf_scheduler::block_on_spin(create)
+    };
+    if created != Some(Ok(0)) {
+        return TestResult::Fail("the evicted range was not handed on after its job");
+    }
+    let placed = fx.state.get(request[0] as u32);
+    if placed.is_none_or(|new| new.system() || new.byte_len != fx.pool.size()) {
+        return TestResult::Fail("the new buffer is not in VRAM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    an_allocation_waits_for_the_jobs_of_what_it_evicts
+);
+
+/// The CPU copy that is left when no engine takes a move waits for the jobs
+/// as well: it is refused while one can still reach the buffer.
+fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
+    #[derive(Debug)]
+    struct Withdrawn;
+    impl VramTransfer for Withdrawn {
+        fn read<'a>(
+            &'a self,
+            _: Arc<GemObject>,
+            _: Arc<GemPlacement>,
+            _: &'a mut GemPlacement,
+        ) -> core::pin::Pin<
+            alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
+        > {
+            alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
+        }
+    }
+    const CARD: u32 = 0x4b0b;
+    let fx = setup(CARD);
+    let jobs = Arc::new(Jobs::default());
+    crate::amdgpu_cs::register_submitter(CARD, jobs.clone());
+    let _jobs_registered = JobsRegistered(CARD);
+    register_vram_transfer(CARD, Some(Arc::new(Withdrawn)));
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let vm = crate::amdgpu_vm::VmState::for_card(CARD);
+    let Ok((handle, object)) = fx.make(vram | gtt, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    if map_page(&fx.state, &vm, handle).is_err() {
+        return TestResult::Fail("mapping the buffer");
+    }
+    vm.note_job(1);
+    if fx.relocate(&object, false) != Err(FsError::Busy) || object.system() {
+        return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
+    }
+    jobs.done.store(true, Ordering::Release);
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("an idle buffer did not move by CPU copy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_move_no_engine_takes_is_refused_while_a_job_runs
+);

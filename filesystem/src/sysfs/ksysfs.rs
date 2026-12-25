@@ -110,6 +110,7 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
     // The `rcupdate.` parameters, before anything can read the knobs back.
     // Applied once per boot; a later sysfs write is never undone.
     gp_mode::apply_boot_params(narf_boot::cmdline());
+    super::rcutree::add_params();
     kobject_add_attr(kernel, "address_bits", address_bits);
     // Nothing can be staged yet (#4274): both slots read 0, never a
     // fabricated loaded image.

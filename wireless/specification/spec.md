@@ -1669,7 +1669,10 @@ Drivers which can create firmware vdevs opt in through
 `supports_virtual_interfaces`, `new_virtual_interface(name, iftype, mac)`,
 and `delete_virtual_interface`. `NL80211_CMD_NEW_INTERFACE` is addressed to
 the physical `WIPHY`; it validates the requested name, supported iftype and
-unicast MAC before delegating allocation. `NL80211_CMD_DEL_INTERFACE` is
+unicast MAC before delegating allocation. The name follows the rules of any new
+network device (`narf_net::iface::keep_name`), and nobody else gets it while the
+driver works; the driver registers the netdev with
+`narf_net::iface::register_requested`. `NL80211_CMD_DEL_INTERFACE` is
 addressed to the target `IFINDEX`. It removes the interface from generic
 discovery immediately; a driver whose teardown waits for firmware completes
 the vdev's asynchronous stop before releasing its hardware slot. The base

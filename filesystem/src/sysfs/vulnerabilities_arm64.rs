@@ -310,6 +310,8 @@ fn view(midr_part: u32, pfr0: u64, pfr1: u64, mmfr1: u64, ssbs: State) -> CpuVie
     CpuView {
         facts: CpuFacts {
             midr: midr_model(IMP_ARM, midr_part) | 0x1,
+            revidr: 0,
+            aidr: 0,
             pfr0,
             pfr1,
             mmfr1,

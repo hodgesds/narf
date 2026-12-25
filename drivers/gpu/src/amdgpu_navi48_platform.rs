@@ -583,6 +583,7 @@ pub async unsafe fn recover() -> Result<boot::Report, boot::Error> {
 async unsafe fn recover_placed(
     placement: crate::amdgpu_gem::PlacementGuard,
 ) -> Result<boot::Report, boot::Error> {
+    let _in_reset = crate::amdgpu_ctx::InReset::begin();
     let (_gc, mut owner) = gc_owner().await.map_err(|_| boot::Error::DeviceGone)?;
     // SAFETY: forwarded caller contract.
     let quiesced = unsafe { quiesce(&mut owner, boot::ColdBoot::prepare_reset, placement) }.await?;
@@ -1357,8 +1358,11 @@ async unsafe fn restart(
     publish_clearer(boot);
     if let Some(card) = boot::ColdBoot::drm_card() {
         // Reset stopped every emitted job. The successor also remembers
-        // which tickets never ran, including outstanding reservations.
-        crate::amdgpu_cs::retire(card, &|t| ticket_retired(&watches, done, t));
+        // which tickets never ran, including outstanding reservations; none
+        // of those can still be emitted.
+        crate::amdgpu_cs::retire(card, &|t| {
+            ticket_retired(&watches, done, t) || ticket_past(&watches, t)
+        });
     }
     register_submitter(boot, watches);
     *owner = retained.boot.take();
@@ -1637,6 +1641,12 @@ fn ticket_retired(
         .get(ring)
         .is_some_and(|watch| watch.retired(completed[ring], ticket as u32))
 }
+/// `RingWatch::past` of `ticket`'s ring.
+fn ticket_past(watches: &[crate::amdgpu_ring_watch::RingWatch; RINGS], ticket: u64) -> bool {
+    watches
+        .get((ticket >> 32) as usize)
+        .is_some_and(|watch| watch.past(ticket as u32))
+}
 impl Submitter {
     /// Each ring's last translated completed sequence, from the watch
     /// ledgers: the per-ring fence cache. Readers use it without touching
@@ -1682,7 +1692,7 @@ impl Submitter {
                     gangs.preserve_errors(&mut watches);
                     gangs.retire(|t| ticket_retired(&watches, completed, t));
                 }
-                crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
+                crate::amdgpu_cs::retire(self.card, &|t| self.complete_or_past(completed, t));
                 return Some(completed);
             }
         }
@@ -1752,7 +1762,7 @@ impl Submitter {
             gangs.preserve_errors(&mut watches);
             gangs.retire(|t| ticket_retired(&watches, completed, t));
         }
-        crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
+        crate::amdgpu_cs::retire(self.card, &|t| self.complete_or_past(completed, t));
         Some(completed)
     }
     /// One ring's completed sequence, sampled and adopted into the cache.
@@ -1822,7 +1832,7 @@ impl Submitter {
             gangs.preserve_errors(&mut watches);
             gangs.retire(|t| ticket_retired(&watches, completed, t));
         }
-        crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
+        crate::amdgpu_cs::retire(self.card, &|t| self.complete_or_past(completed, t));
         Some(completed[ring])
     }
     /// Time out the front job of every ring that has held it too long,
@@ -2008,7 +2018,7 @@ impl Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
@@ -2091,7 +2101,7 @@ impl Submitter {
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
         let entity = (request.owner, submission.ctx_id);
         loop {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
@@ -2170,14 +2180,6 @@ impl Submitter {
                     Err(_) => return Err(FsError::NoDevice),
                 }
             }
-            // The ring writes the user fence after the job fence when the
-            // slot is 8-byte aligned (a 64-bit RELEASE_MEM / two SDMA
-            // writes need it); otherwise the CPU fallback writes on
-            // retire. The ticket was reserved at queue time, so the packet
-            // carries exactly the ticket the ioctl returns.
-            if let Some(address) = submission.aligned_user_fence() {
-                job.user_fence = Some((address, ticket));
-            }
             // SAFETY: OWNER, the granted hub VMID and generic CS's
             // retained resource list cover synchronous publication.
             let result = unsafe { media_clients::publish_client(boot, ring, job) };
@@ -2206,6 +2208,16 @@ impl Submitter {
             let _ = self.progress();
             return Ok(());
         }
+    }
+}
+
+/// `amdgpu_fence_process` from the interrupt worker: the holds of a finished
+/// job go, and its user fence is stored, at the interrupt and not when a
+/// client next asks.
+pub(crate) fn fence_interrupt() {
+    let submitter = SUBMITTER.lock().clone();
+    if let Some(submitter) = submitter {
+        let _ = submitter.progress();
     }
 }
 
@@ -2273,6 +2285,9 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         let ring = (ticket >> 32) as usize;
         let _ = self.progress_ring(ring);
         self.complete(self.cached_completed(), ticket)
+    }
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.complete_or_past(self.cached_completed(), ticket)
     }
     fn error(&self, ticket: u64) -> Option<narf_filesystem::FsError> {
         self.gangs
@@ -2458,9 +2473,6 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
             }
         })
-    }
-    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
-        submission.aligned_user_fence().is_some()
     }
 }
 

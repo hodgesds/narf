@@ -30,6 +30,10 @@ mod pfnmap_tests;
 #[path = "abi_perf_rdpmc_tests.rs"]
 mod rdpmc_tests;
 
+#[path = "abi_perf_arm_pmu_tests.rs"]
+#[cfg(all(feature = "kernel-test", target_arch = "aarch64"))]
+mod arm_pmu_tests;
+
 #[path = "abi_perf_cgroup_tests.rs"]
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
@@ -78,21 +82,6 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             || !crate::perf_event::multiplex_quantum_due_for_test(1, 1_000_001)
         {
             return Err("perf multiplex timer quantum boundary is incorrect");
-        }
-        if crate::perf_event::remaining_sample_period_for_test(100_000, 25_000) != 75_000
-            || crate::perf_event::remaining_sample_period_for_test(100_000, 100_000) != 1
-            || crate::perf_event::remaining_sample_period_for_test(100_000, 125_000) != 1
-        {
-            return Err("perf sampled period-left accounting is incorrect");
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if crate::perf_event::frequency_period(20_000, 100_000, 10_000) != 20_000
-                || crate::perf_event::frequency_period(20_000, 100_000, 40_000) != 5_000
-                || crate::perf_event::frequency_period(20_000, 100_000, 2_500) != 80_000
-            {
-                return Err("perf frequency controller ratio or slew bounds are wrong");
-            }
         }
         if core::mem::size_of::<PerfEventAttr>() != 144
             || core::mem::offset_of!(PerfEventAttr, config) != 8
@@ -145,53 +134,22 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(invalid group_fd) did not return EBADF"),
         }
 
-        // Test 5: unsupported type/config -> expect EOPNOTSUPP (-95)
-        let bad_attr = PerfEventAttr {
-            type_: 9999, // invalid type
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            ..PerfEventAttr::default()
-        };
-
-        match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-        ) {
-            Some(EOPNOTSUPP) => {}
-            _ => return Err("perf_event_open(unsupported type) did not return EOPNOTSUPP"),
-        }
-
-        // aarch64 currently has only the cycle-counting backend. It must not
-        // accept programmable events and return plausible-looking zeroes.
-        #[cfg(target_arch = "aarch64")]
-        {
-            let instructions_attr = PerfEventAttr {
-                type_: 0,  // PERF_TYPE_HARDWARE
-                config: 1, // PERF_COUNT_HW_INSTRUCTIONS
-                ..attr
+        // Test 5: a type that is no PMU's and a software event that does not
+        // exist -> expect ENOENT (-2), with which perf_init_event ends when
+        // no PMU takes the event.
+        for (type_, config) in [(9999, 0), (PERF_TYPE_SOFTWARE, 12)] {
+            let bad_attr = PerfEventAttr {
+                type_,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                config,
+                ..PerfEventAttr::default()
             };
             match call(
                 Syscall::PerfEventOpen.raw(),
-                a3(
-                    &instructions_attr as *const _ as u64,
-                    0,
-                    -1i32 as u64,
-                    -1i32 as u64,
-                ),
+                a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
             ) {
-                Some(EOPNOTSUPP) => {}
-                _ => return Err("aarch64 accepted an unimplemented programmable PMU event"),
-            }
-            let raw_attr = PerfEventAttr {
-                type_: 4, // PERF_TYPE_RAW
-                config: 0x08,
-                ..attr
-            };
-            match call(
-                Syscall::PerfEventOpen.raw(),
-                a3(&raw_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-            ) {
-                Some(EOPNOTSUPP) => {}
-                _ => return Err("aarch64 accepted an unimplemented raw PMU event"),
+                Some(ENOENT) => {}
+                _ => return Err("perf_event_open(unknown type) did not return ENOENT"),
             }
         }
 
@@ -1207,7 +1165,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             #[cfg(target_arch = "x86_64")]
             let pmu_available = narf_arch::x86_64::pmu::detect().is_some();
             #[cfg(target_arch = "aarch64")]
-            let pmu_available = narf_arch::aarch64::pmu::available();
+            let pmu_available = narf_arch::aarch64::pmu::pmus().next().is_some();
             if !pmu_available {
                 return Ok(());
             }
@@ -1245,8 +1203,9 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
 
             #[cfg(target_arch = "x86_64")]
             let initial_period = 1000;
+            // Longer than the test runs, so that no overflow of its own counts.
             #[cfg(target_arch = "aarch64")]
-            let initial_period = 100_000;
+            let initial_period = 1 << 40;
             let sampling_hardware_attr = PerfEventAttr {
                 sample_period_or_freq: initial_period,
                 sample_type: 1, // PERF_SAMPLE_IP
@@ -1265,10 +1224,9 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 Some(fd) if fd >= 0 => fd as u32,
                 _ => return Err("disabled hardware sampling event was not admitted"),
             };
-            #[cfg(target_arch = "x86_64")]
-            let new_period = 4096u64;
-            #[cfg(target_arch = "aarch64")]
-            let new_period = 100_000u64;
+            // Too long to end while the test runs: the overflows below are its
+            // own.
+            let new_period = 1u64 << 40;
             if call(
                 Syscall::Ioctl.raw(),
                 a2(
@@ -1280,17 +1238,18 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             {
                 return Err("PERF_EVENT_IOC_PERIOD rejected an exact disabled update");
             }
-            let zero_period = 0u64;
-            if call(
-                Syscall::Ioctl.raw(),
-                a2(
-                    period_fd as u64,
-                    PERF_EVENT_IOC_PERIOD,
-                    &zero_period as *const u64 as u64,
-                ),
-            ) != Some(EINVAL)
-            {
-                return Err("PERF_EVENT_IOC_PERIOD accepted a zero period");
+            let set_period = |period: u64| {
+                call(
+                    Syscall::Ioctl.raw(),
+                    a2(
+                        period_fd as u64,
+                        PERF_EVENT_IOC_PERIOD,
+                        &period as *const u64 as u64,
+                    ),
+                )
+            };
+            if set_period(0) != Some(EINVAL) || set_period(1 << 63) != Some(EINVAL) {
+                return Err("PERF_EVENT_IOC_PERIOD accepted a period that is none");
             }
 
             if call(
@@ -1301,6 +1260,12 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                     != Some((true, 2, false))
             {
                 return Err("PERF_EVENT_IOC_REFRESH did not arm two overflows");
+            }
+            if set_period(1 << 41) != Some(0)
+                || crate::perf_event::event_refresh_state_for_test(period_fd)
+                    != Some((true, 2, false))
+            {
+                return Err("PERF_EVENT_IOC_PERIOD failed on a running event");
             }
             let task = crate::handlers::current_task_id();
             crate::perf_event::sample_from_irq_for_test(task, 0x1111);
@@ -1883,8 +1848,9 @@ fn smoke_perf_software_switch_migration() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_perf_software_switch_migration);
 
-/// An explicit cgroup move counts one cgroup switch for the moved task;
-/// a same-cgroup write counts nothing.
+/// A context switch to a task of another cgroup counts one cgroup switch, for
+/// the task that leaves the CPU (`perf_event_task_sched_out`). A switch within
+/// a cgroup counts none, nor does moving a task to another one.
 #[cfg(feature = "cgroup")]
 fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
     with_setup(|| {
@@ -1931,14 +1897,29 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
             }
             narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
                 .map_err(|_| "attaching the test task to the perf test cgroup failed")?;
-            if read_count()? != base + 1 {
-                return Err("explicit cgroup move did not count exactly one switch");
+            if read_count()? != base {
+                return Err("moving a task to another cgroup counted a cgroup switch");
             }
-            // A same-cgroup write is not a move: no count.
-            narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
-                .map_err(|_| "re-attaching to the same cgroup failed")?;
+            // `next` runs on this CPU after `prev`. With interrupts off, no
+            // switch of the scheduler's own comes in between.
+            let switch = |prev: u64, next: u64| {
+                narf_lib::sync::without_interrupts(|| {
+                    crate::perf_event::on_task_switch(prev, false);
+                    crate::perf_event::on_task_switch(next, true);
+                });
+            };
+            switch(FAKE_TASK, FAKE_TASK);
+            if read_count()? != base {
+                return Err("a switch within a cgroup counted a cgroup switch");
+            }
+            // The other task is in the root.
+            switch(FAKE_TASK, FAKE_TASK + 1);
             if read_count()? != base + 1 {
-                return Err("same-cgroup write counted a switch");
+                return Err("a switch to another cgroup did not count for the outgoing task");
+            }
+            switch(FAKE_TASK + 1, FAKE_TASK);
+            if read_count()? != base + 1 {
+                return Err("a switch from another cgroup counted for the incoming task");
             }
             Ok(())
         })();
@@ -2497,368 +2478,6 @@ fn smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable() -> TestResult {
 kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable
-);
-
-#[cfg(target_arch = "aarch64")]
-fn smoke_abi_perf_pmuv3_overflow_record() -> TestResult {
-    with_setup(|| {
-        let attr = PerfEventAttr {
-            type_: 0,
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            config: 0,
-            sample_period_or_freq: 200_000,
-            sample_type: 1,
-            flags: 1,
-            ..PerfEventAttr::default()
-        };
-        let fd = match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(
-                &attr as *const _ as u64,
-                -1i32 as u64,
-                narf_lib::percpu::current_cpu() as u64,
-                -1i32 as u64,
-            ),
-        ) {
-            Some(fd) if fd >= 0 => fd as u32,
-            _ => return Err("system-wide PMUv3 cycles event was not admitted"),
-        };
-        let ops = crate::fd::with_table(FAKE_TASK, |table| {
-            table.get(fd).map(|entry| entry.ops.clone())
-        })
-        .flatten()
-        .ok_or("PMUv3 fd missing")?;
-        let ring = ops
-            .mmap_backing(0, 3 * 4096)
-            .map_err(|_| "PMUv3 mmap failed")?;
-        let frames = ring.frames.clone();
-        if call(
-            Syscall::Ioctl.raw(),
-            a2(fd as u64, PERF_EVENT_IOC_REFRESH, 1),
-        ) != Some(0)
-        {
-            return Err("PMUv3 one-overflow refresh failed");
-        }
-        let live_period = 100_000u64;
-        if call(
-            Syscall::Ioctl.raw(),
-            a2(
-                fd as u64,
-                PERF_EVENT_IOC_PERIOD,
-                &live_period as *const u64 as u64,
-            ),
-        ) != Some(0)
-        {
-            return Err("PMUv3 live period update failed");
-        }
-        // SAFETY: kernel test executes at EL1 and owns the PMUv3 cycle counter.
-        if unsafe { narf_arch::aarch64::sysreg::read_pmcntenset_el0() } & (1 << 31) == 0 {
-            return Err("PMUv3 cycle enable bit was not set by ioctl enable");
-        }
-        struct IrqMaskRestore(bool);
-        impl Drop for IrqMaskRestore {
-            fn drop(&mut self) {
-                if self.0 {
-                    // SAFETY: restore the kernel-test harness's masked entry
-                    // state after the real PPI delivery window.
-                    unsafe { narf_arch::disable_interrupts() };
-                }
-            }
-        }
-        let restore_mask = !narf_arch::interrupts_enabled();
-        if restore_mask {
-            // SAFETY: the PMUv3 overflow PPI is configured and armed above;
-            // this opens a real IRQ-delivery window for the synchronous
-            // kernel-test harness, which normally runs with DAIF.I set.
-            unsafe { narf_arch::enable_interrupts() };
-        }
-        let _irq_mask_restore = IrqMaskRestore(restore_mask);
-        for _ in 0..200 {
-            for _ in 0..10_000 {
-                core::hint::black_box(());
-            }
-            crate::perf_event::drain_irq_samples();
-            // SAFETY: ops owns this mapped metadata frame.
-            if unsafe {
-                core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(frames[0] + 1024).kernel_ptr::<u64>(),
-                )
-            } != 0
-            {
-                if crate::perf_event::event_refresh_state_for_test(fd) != Some((false, 0, true)) {
-                    return Err("real PMUv3 overflow did not exhaust refresh budget");
-                }
-                // SAFETY: kernel test executes at EL1 and still owns the counter.
-                if unsafe { narf_arch::aarch64::sysreg::read_pmcntenset_el0() } & (1 << 31) != 0 {
-                    return Err("refresh exhaustion left PMUv3 cycle counter enabled");
-                }
-                let _ = call(Syscall::Close.raw(), a0(fd as u64));
-                return Ok(());
-            }
-        }
-        if narf_interrupts::fire_count(23) != 0 {
-            return Err("PMUv3 PPI dispatched without a drained sample");
-        }
-        // SAFETY: kernel test executes at EL1 and owns the PMUv3 cycle counter.
-        if unsafe { narf_arch::aarch64::sysreg::read_pmcntenset_el0() } & (1 << 31) == 0 {
-            return Err("PMUv3 cycle enable bit did not remain set");
-        }
-        // SAFETY: kernel test executes at EL1 and owns the PMUv3 cycle counter.
-        if unsafe { narf_arch::aarch64::sysreg::read_pmintenset_el1() } & (1 << 31) == 0 {
-            return Err("PMUv3 interrupt enable bit did not remain set");
-        }
-        // SAFETY: kernel test executes at EL1 and owns the PMUv3 cycle counter.
-        if unsafe { narf_arch::aarch64::sysreg::read_pmovsclr_el0() } & (1 << 31) != 0 {
-            return Err("PMUv3 overflow pending without PPI dispatch");
-        }
-        // SAFETY: kernel test executes at EL1 and owns the PMUv3 cycle counter.
-        let raw = unsafe { narf_arch::aarch64::sysreg::read_pmccntr_el0() };
-        let preload = 0u64.wrapping_sub(live_period);
-        if raw == preload {
-            return Err("PMUv3 cycle counter did not advance after enable");
-        }
-        if raw > preload {
-            return Err("PMUv3 cycle counter advanced but did not reach overflow");
-        }
-        Err("PMUv3 overflow produced no mmap sample")
-    })
-}
-#[cfg(target_arch = "aarch64")]
-kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_overflow_record);
-
-#[cfg(target_arch = "aarch64")]
-fn smoke_abi_perf_pmuv3_programmable_overflow_record() -> TestResult {
-    with_setup(|| {
-        let attr = PerfEventAttr {
-            type_: 4,     // PERF_TYPE_RAW
-            config: 0x11, // ARM PMUv3 CPU cycles
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            sample_period_or_freq: 100_000,
-            sample_type: 1,
-            flags: 1,
-            ..PerfEventAttr::default()
-        };
-        let fd = match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-        ) {
-            Some(fd) if fd >= 0 => fd as u32,
-            _ => return Err("PMUv3 programmable event was not admitted"),
-        };
-        let ops = crate::fd::with_table(FAKE_TASK, |table| {
-            table.get(fd).map(|entry| entry.ops.clone())
-        })
-        .flatten()
-        .ok_or("PMUv3 programmable fd missing")?;
-        let ring = ops
-            .mmap_backing(0, 3 * 4096)
-            .map_err(|_| "PMUv3 programmable mmap failed")?;
-        let frames = ring.frames.clone();
-        if call(
-            Syscall::Ioctl.raw(),
-            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
-        ) != Some(0)
-        {
-            return Err("PMUv3 programmable enable failed");
-        }
-        struct IrqMaskRestore(bool);
-        impl Drop for IrqMaskRestore {
-            fn drop(&mut self) {
-                if self.0 {
-                    // SAFETY: restore the kernel-test harness's masked entry state.
-                    unsafe { narf_arch::disable_interrupts() };
-                }
-            }
-        }
-        let restore_mask = !narf_arch::interrupts_enabled();
-        if restore_mask {
-            // SAFETY: the test has routed and armed the PMU PPI above.
-            unsafe { narf_arch::enable_interrupts() };
-        }
-        let _irq_mask_restore = IrqMaskRestore(restore_mask);
-        for _ in 0..200 {
-            for _ in 0..10_000 {
-                core::hint::black_box(());
-            }
-            crate::perf_event::drain_irq_samples();
-            // SAFETY: ops owns this mapped metadata frame for the test duration.
-            if unsafe {
-                core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(frames[0] + 1024).kernel_ptr::<u64>(),
-                )
-            } != 0
-            {
-                let _ = call(Syscall::Close.raw(), a0(fd as u64));
-                return Ok(());
-            }
-        }
-        let _ = call(Syscall::Close.raw(), a0(fd as u64));
-        Err("PMUv3 programmable overflow produced no mmap sample")
-    })
-}
-#[cfg(target_arch = "aarch64")]
-kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_abi_perf_pmuv3_programmable_overflow_record
-);
-
-#[cfg(target_arch = "aarch64")]
-fn smoke_abi_perf_pmuv3_frequency_record() -> TestResult {
-    with_setup(|| {
-        let attr = PerfEventAttr {
-            type_: 0,
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            config: 0,
-            sample_period_or_freq: 1_000,
-            sample_type: 1,
-            flags: 1 | (1 << 10),
-            ..PerfEventAttr::default()
-        };
-        let fd = match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-        ) {
-            Some(fd) if fd >= 0 => fd as u32,
-            _ => return Err("PMUv3 frequency event was not admitted"),
-        };
-        let ops = crate::fd::with_table(FAKE_TASK, |table| {
-            table.get(fd).map(|entry| entry.ops.clone())
-        })
-        .flatten()
-        .ok_or("PMUv3 frequency fd missing")?;
-        let ring = ops
-            .mmap_backing(0, 3 * 4096)
-            .map_err(|_| "PMUv3 frequency mmap failed")?;
-        let frames = ring.frames.clone();
-        if call(
-            Syscall::Ioctl.raw(),
-            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
-        ) != Some(0)
-        {
-            return Err("PMUv3 frequency enable failed");
-        }
-        let restore_mask = !narf_arch::interrupts_enabled();
-        if restore_mask {
-            // SAFETY: the test has routed and armed the PMU PPI above.
-            unsafe { narf_arch::enable_interrupts() };
-        }
-        for _ in 0..400 {
-            for _ in 0..10_000 {
-                core::hint::black_box(());
-            }
-            crate::perf_event::drain_irq_samples();
-            // SAFETY: ops owns this mapped metadata frame for the test duration.
-            if unsafe {
-                core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(frames[0] + 1024).kernel_ptr::<u64>(),
-                )
-            } >= 32
-            {
-                if restore_mask {
-                    // SAFETY: restore the kernel-test harness's masked entry state.
-                    unsafe { narf_arch::disable_interrupts() };
-                }
-                let _ = call(Syscall::Close.raw(), a0(fd as u64));
-                return Ok(());
-            }
-        }
-        if restore_mask {
-            // SAFETY: restore the kernel-test harness's masked entry state.
-            unsafe { narf_arch::disable_interrupts() };
-        }
-        let _ = call(Syscall::Close.raw(), a0(fd as u64));
-        Err("PMUv3 frequency overflow produced no mmap sample")
-    })
-}
-#[cfg(target_arch = "aarch64")]
-kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_frequency_record);
-
-#[cfg(target_arch = "aarch64")]
-fn smoke_abi_perf_pmuv3_frequency_adaptation_gate() -> TestResult {
-    with_setup(|| {
-        // #987: the frequency-adaptation decision for cycle-counter
-        // events, exercised through the same pure composition
-        // adjust_frequency_period applies. Reference rate shaped like
-        // QEMU virt's CNTFRQ; target 1000 Hz, so the architectural
-        // anchor period is 62_500 ticks and the backend floor 10_000.
-        const REF_HZ: u64 = 62_500_000;
-        const FREQ: u64 = 1_000;
-        const MINIMUM: u64 = 10_000;
-        const ANCHOR: u64 = REF_HZ / FREQ;
-        let gated = |current: u64, loaded: u64, elapsed: u64| {
-            crate::perf_event::frequency_next_period(
-                current, loaded, FREQ, elapsed, REF_HZ, MINIMUM,
-            )
-        };
-        // The pre-fix composition: raw ratio + floor, no consistency
-        // gate. Included so the fixture proves its distorted inputs
-        // really are the livelock inputs.
-        let ungated = |current: u64, elapsed: u64| {
-            crate::perf_event::frequency_period(current, FREQ, elapsed).max(MINIMUM)
-        };
-
-        // Consistency predicate: implied rate exactly at reference / 4
-        // is still consistent; one ns past it is not. A pair with no
-        // recorded period carries no evidence.
-        if !crate::perf_event::frequency_elapsed_consistent(ANCHOR, 4_000_000, REF_HZ)
-            || crate::perf_event::frequency_elapsed_consistent(ANCHOR, 4_000_001, REF_HZ)
-            || crate::perf_event::frequency_elapsed_consistent(0, 1_000_000, REF_HZ)
-        {
-            return Err("perf frequency consistency bound is wrong");
-        }
-
-        // Clocks agree: steady state, a legitimate shrink from a grown
-        // period back to the anchor, a growth step, and a shrink at the
-        // consistency boundary all reproduce the pre-fix values exactly.
-        if gated(ANCHOR, ANCHOR, 1_000_000) != ungated(ANCHOR, 1_000_000)
-            || gated(250_000, 250_000, 4_000_000) != ungated(250_000, 4_000_000)
-            || gated(ANCHOR, ANCHOR, 250_000) != ungated(ANCHOR, 250_000)
-            || gated(ANCHOR, ANCHOR, 4_000_000) != ungated(ANCHOR, 4_000_000)
-            || gated(ANCHOR, ANCHOR, 1_000_000) != ANCHOR
-            || gated(250_000, 250_000, 4_000_000) != ANCHOR
-        {
-            return Err("perf frequency gate changed matched-clock adaptation");
-        }
-
-        // Mismatched clocks: the pair claims the counter needed 8 ms to
-        // advance one anchor period (implied rate REF_HZ / 8). The raw
-        // composition shrinks a full 4x step on it; the gate holds.
-        if ungated(ANCHOR, 8_000_000) != ANCHOR / 4 || gated(ANCHOR, ANCHOR, 8_000_000) != ANCHOR {
-            return Err("perf frequency gate did not refuse a distorted shrink");
-        }
-
-        // A persistent distortion collapses the ungated composition to
-        // the 10_000 floor within a few samples — the #987 livelock
-        // state — while the gated composition never moves.
-        let mut raw = ANCHOR;
-        let mut held = ANCHOR;
-        for _ in 0..100 {
-            raw = ungated(raw, 8_000_000);
-            held = gated(held, held, 8_000_000);
-        }
-        if raw != MINIMUM || held != ANCHOR {
-            return Err("perf frequency gate did not stop the walk to the floor");
-        }
-
-        // The floor binds even when a consistent pair demands less
-        // (100 kHz target against a 62.5 MHz counter anchors at 625),
-        // and an uncalibrated reference (0 Hz) fails open to the
-        // pre-fix composition rather than wedging adaptation.
-        if crate::perf_event::frequency_next_period(
-            MINIMUM, MINIMUM, 100_000, 160_000, REF_HZ, MINIMUM,
-        ) != MINIMUM
-            || crate::perf_event::frequency_next_period(ANCHOR, ANCHOR, FREQ, 8_000_000, 0, MINIMUM)
-                != ungated(ANCHOR, 8_000_000)
-        {
-            return Err("perf frequency floor or uncalibrated-reference path is wrong");
-        }
-        Ok(())
-    })
-}
-#[cfg(target_arch = "aarch64")]
-kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_abi_perf_pmuv3_frequency_adaptation_gate
 );
 
 /// `perf_check_permission`: paranoid gates kernel/CPU-wide/raw events and
