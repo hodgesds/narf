@@ -135,6 +135,9 @@ pub struct PmuModel {
     /// `x86_pmu.events_maskl` (CPUID.0AH:EBX): bit N set = architectural
     /// event N is unavailable.
     pub events_maskl: u32,
+    /// `x86_pmu.intel_cap.perf_metrics` (IA32_PERF_CAPABILITIES bit 15) of a
+    /// part whose CPUs are all alike; on a hybrid one the PMU decides.
+    pub perf_metrics: bool,
 }
 
 impl PmuModel {
@@ -176,6 +179,8 @@ impl PmuModel {
             model,
             version: (eax & 0xff) as u8,
             events_maskl: ebx,
+            perf_metrics: !amd
+                && super::pmu::perf_capabilities(narf_lib::percpu::current_cpu()) & (1 << 15) != 0,
         }
     }
 }
@@ -794,15 +799,35 @@ const fn use_fixed_pseudo_encoding(code: u64) -> bool {
     code & 0xff == 0
 }
 
+/// `intel_pmu_has_cap(event, PERF_CAP_METRICS_IDX)`.
+fn has_perf_metrics(model: PmuModel, pmu: CorePmu) -> bool {
+    match pmu {
+        CorePmu::Core => true,
+        CorePmu::Atom => false,
+        CorePmu::Cpu => model.perf_metrics,
+    }
+}
+
+/// Whether the slots and metric events of `pmu` read PERF_METRICS
+/// (`x86_pmu.num_topdown_events`, and the capability).
+fn has_metric_events(model: PmuModel, pmu: CorePmu) -> bool {
+    has_perf_metrics(model, pmu)
+        && (pmu == CorePmu::Core
+            || matches!(
+                intel_uarch(model),
+                IntelUarch::Icelake | IntelUarch::SapphireRapids
+            ))
+}
+
 /// The counter class of `evtsel` on `pmu` (Linux
 /// `x86_get_event_constraints`: the first matching constraint, else
 /// `unconstrained`), in its static form: a non-pseudo fixed event may also
 /// use any GP counter (`intel_pmu_check_event_constraints` extends the mask
 /// with `cntr_mask`), a topdown constraint never does.
 ///
-/// Slots and metric constraints only become [`CounterClass::Slots`] /
-/// [`CounterClass::Metric`] on `cpu_core`, the one core PMU with
-/// PERF_METRICS; the generic v5 slots constraint is a plain fixed-3 event.
+/// A slots constraint only becomes [`CounterClass::Slots`] on a PMU with
+/// PERF_METRICS whose tables have the metric events too; the generic v5 one is a
+/// plain fixed-3 event.
 pub fn constraint_class(model: PmuModel, pmu: CorePmu, evtsel: u64) -> CounterClass {
     let Some(c) = constraint_table(model, pmu)
         .iter()
@@ -820,7 +845,7 @@ pub fn constraint_class(model: PmuModel, pmu: CorePmu, evtsel: u64) -> CounterCl
     let fixed_bits = (c.idxmsk >> INTEL_PMC_IDX_FIXED) & 0xffff;
     if fixed_bits != 0 {
         let n = fixed_bits.trailing_zeros() as u8;
-        if pmu == CorePmu::Core && c.idxmsk & INTEL_PMC_MSK_TOPDOWN != 0 {
+        if has_metric_events(model, pmu) && c.idxmsk & INTEL_PMC_MSK_TOPDOWN != 0 {
             return CounterClass::Slots;
         }
         let gp_mask = if c.idxmsk & INTEL_PMC_MSK_TOPDOWN != 0 || use_fixed_pseudo_encoding(c.code)
@@ -1676,7 +1701,7 @@ pub fn resolve_raw(
 ///   config1;
 /// - config2 is ignored (no auto-counter-reload on these PMUs), except on
 ///   a topdown event;
-/// - on `cpu_core` (the PMU with `PERF_CAP_METRICS`), the slots event
+/// - on a PMU with `PERF_CAP_METRICS` (`cpu_core`, or `cpu`), the slots event
 ///   (0x0400) and the metric events (0x8000..=0x8700) are topdown events:
 ///   config1 is `-EINVAL` unless it is `INTEL_TD_CFG_METRIC_CLEAR` on the
 ///   slots event, config2 is `-EINVAL`, and any `X86_ALL_EVENT_FLAGS`
@@ -1718,7 +1743,7 @@ pub fn resolve_raw_on(
         }
         extra = config1;
     }
-    if pmu == CorePmu::Core && (is_metric_event(config) || is_slots_event(config)) {
+    if has_perf_metrics(model, pmu) && (is_metric_event(config) || is_slots_event(config)) {
         // The metrics_clear can only be set for the slots event.
         if config1 != 0 && (!is_slots_event(config) || config1 & !INTEL_TD_CFG_METRIC_CLEAR != 0) {
             return Err(ResolveError::Inval);
@@ -1748,6 +1773,7 @@ mod tests {
         model: 0x9a,
         version: 5,
         events_maskl: 0,
+        perf_metrics: false,
     };
 
     fn class_of(r: Result<HwEvent, ResolveError>) -> Option<CounterClass> {
@@ -1858,6 +1884,7 @@ mod tests {
             model: 0x1e,
             version: 3,
             events_maskl: 1 << 6,
+            perf_metrics: false,
         };
         if resolve_hardware_on(nehalem, CorePmu::Cpu, 5).map(|e| e.evtsel) != Ok(0x7f89) {
             return TestResult::Fail("intel_nehalem_quirk AAJ80");
@@ -1965,6 +1992,19 @@ mod tests {
             && atom(0x0400) == gp(ANY_GP, None)
             && atom(0x8000) == gp(ANY_GP, None)
             && constraint_class(ADL, CorePmu::Cpu, 0x0400) == gp(0, Some(3))
+            // Of a non-hybrid part, Ice Lake and Sapphire Rapids have them, if
+            // the capability is there.
+            && [(0x7e, 0x8300), (0x8f, 0x8300), (0x8f, 0x8700)].into_iter().all(|(model, metric)| {
+                let with = PmuModel { model, perf_metrics: true, ..ADL };
+                let without = PmuModel { model, ..ADL };
+                constraint_class(with, CorePmu::Cpu, 0x0400) == CounterClass::Slots
+                    && matches!(
+                        constraint_class(with, CorePmu::Cpu, metric),
+                        CounterClass::Metric(_)
+                    )
+                    && constraint_class(without, CorePmu::Cpu, 0x0400) == gp(0, Some(3))
+                    && resolve_raw_on(with, CorePmu::Cpu, 0x0400, 2, 0) == Err(ResolveError::Inval)
+            })
             && constraint_class(PmuModel { version: 4, ..ADL }, CorePmu::Cpu, 0x0400)
                 == gp(ANY_GP, None);
         if !ok {

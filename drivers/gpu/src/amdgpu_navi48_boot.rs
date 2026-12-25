@@ -1219,6 +1219,10 @@ impl ColdBoot {
             publish_heap(card, heap, self.hdp_flusher());
         }
     }
+    /// The GMC owner's free VMID 0 entries, for `amdgpu_gart`.
+    pub(crate) fn gart_window(&self) -> Option<crate::amdgpu_gart::Table> {
+        self.sequence.backend.gmc.as_ref()?.gart_window()
+    }
     /// The GMC owner's HDP flush, for client page-table updates.
     fn hdp_flusher(&self) -> Option<alloc::sync::Arc<dyn crate::amdgpu_vm::HdpFlush>> {
         self.sequence.backend.gmc.as_ref().map(|gmc| {

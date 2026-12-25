@@ -1948,18 +1948,14 @@ unsafe fn mint_shared_ring_pair(
 /// numeric convention so a libc consumer's `<fcntl.h>` lines up.
 pub const O_CREAT: u64 = 0o100;
 
-/// Shared open path. Resolves `path_owned_raw` (relative paths against the
-/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
-/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
-/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
-/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
-/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+/// The process and the namespace that `path` names when it is
+/// `/proc/<pid>/ns/<flavour>`, for a `caller` whose procfs is at `proc_prefix`.
 #[cfg(feature = "container")]
-fn proc_namespace_fd_from_path(
+fn proc_namespace_link(
     caller: u64,
     path: &str,
     proc_prefix: &str,
-) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
+) -> Option<(u64, crate::namespaces::NsFlavour)> {
     use crate::namespaces::NsFlavour;
 
     let relative = path.strip_prefix(proc_prefix)?.strip_prefix('/')?;
@@ -2011,7 +2007,26 @@ fn proc_namespace_fd_from_path(
     if components.next().is_some() {
         return None;
     }
-    namespace_fd_for_task(target_task, flavour)
+    Some((target_task, flavour))
+}
+
+/// The namespace that the link `/proc/<pid>/ns/<flavour>` at `path` leads to;
+/// `Ok(None)` when `path` is no such link. `proc_ns_get_link`: following it
+/// takes ptrace access to its process, `EACCES` otherwise.
+#[cfg(feature = "container")]
+fn proc_namespace_fd_from_path(
+    caller: u64,
+    path: &str,
+    proc_prefix: &str,
+    creds: PtraceCreds,
+) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+    let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(caller, owner, creds) {
+        return Err(EACCES);
+    }
+    Ok(namespace_fd_for_task(owner, flavour))
 }
 
 /// `fs/open.c::build_open_how` + the flag half of `build_open_flags`, as the
@@ -2057,6 +2072,13 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// Shared open path. Resolves `path_owned_raw` (relative paths against the
+/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
+/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
+/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
+/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
+/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+///
 /// `start` is where the walk starts: see [`walk_path`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
@@ -2569,7 +2591,15 @@ fn open_impl_reserved(
     #[cfg(feature = "container")]
     if mnt_len == 0 && flags & 0o400000 == 0 {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
+        let found = proc_namespace_fd_from_path(task, path, &proc_prefix, PtraceCreds::Fs);
+        let nsfd = match found {
+            Ok(nsfd) => nsfd,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        if let Some(nsfd) = nsfd {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops,
@@ -5443,10 +5473,17 @@ fn stat_linux_path(
     #[cfg(feature = "container")]
     if follow_final {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
-            let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
-            stat_linux_ops(ctx, &ops, out_ptr);
-            return;
+        match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
+            Ok(Some(nsfd)) => {
+                let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                stat_linux_ops(ctx, &ops, out_ptr);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
     }
     let walked = if follow_final && !dir_named {
@@ -17086,6 +17123,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         child_tid.raw(),
         flags,
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), flags);
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
     // == TaskId.raw() for THREAD where TID and PID diverge). For a new
@@ -20798,6 +20836,7 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         true
     });
     drop(mutation);
+    crate::task_events::note_ids(task_raw, pid_raw, pid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -20823,6 +20862,7 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
     drop(mutation);
+    crate::task_events::note_ids(task_raw, tid_raw, tgid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -21289,6 +21329,9 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (1) Reap entry — for wait4.
     let told = told_with(&entry);
     let autoreap = queue_zombie(parent, entry, Some(told));
+    if !autoreap && pid_to_task_raw(child_pid) == Some(child_tid) {
+        crate::task_events::became_zombie(child_tid);
+    }
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,

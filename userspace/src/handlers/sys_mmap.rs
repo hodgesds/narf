@@ -1422,6 +1422,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // the mapping: a clean page is mapped read-only and its
                 // first store is reported.
                 crate::mapped_file::track_shared_writes();
+                let writable = if perms.may(RegionPerms::WRITE) {
+                    match ops.mmap_map_writable() {
+                        Ok(writable) => writable,
+                        Err(error) => {
+                            ctx.set_return(errno_ret(copy_fs_errno(error)));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,
@@ -1453,7 +1464,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     len,
                                     file_offset: offset,
                                     ops: Arc::clone(ops),
-                                    lifetime: None,
+                                    lifetime: writable.clone(),
                                     writeback_phys: None,
                                     futex_identity,
                                     private_copy: false,
