@@ -3544,6 +3544,9 @@ pub(crate) fn open_file_permission(
     file: &dyn narf_filesystem::FileOps,
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
+    if file.as_dir().is_none() && file.admits_caller() {
+        update_permission(file)?;
+    }
     let mode = file.stat().mode;
     let (uid, gid) = file.owners();
     let is_dir = mode.file_type == narf_filesystem::FileType::Dir;
@@ -3764,9 +3767,10 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
-    /// The metadata is for a caller of stat(2), so what a directory shows is
-    /// brought up to date first ([`update_dir_attributes`]).
-    getattr: bool,
+    /// The metadata is for a caller of stat(2), so what a file shows is
+    /// brought up to date first ([`update_attributes`]), with these `AT_STATX_*`
+    /// flags.
+    getattr: Option<u32>,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
@@ -3790,9 +3794,10 @@ fn stat_ino_path_dir_aware_ext(
 fn stat_path_landing(
     path: &str,
     follow_final: bool,
+    flags: u32,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding {
-        getattr: true,
+        getattr: Some(flags),
         ..Default::default()
     };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
@@ -3800,23 +3805,25 @@ fn stat_path_landing(
 }
 
 /// [`stat_path_landing`] of a path that was walked: the link of a descriptor is
-/// one in any procfs, wherever that is mounted.
+/// one in any procfs, wherever that is mounted. `flags` as for
+/// [`update_attributes`].
 fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
+    flags: u32,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
-                getattr: true,
+                getattr: Some(flags),
                 ..Default::default()
             };
             let stat = stat_open_file(&*ops, &mut landing)?;
             Ok((stat, landing))
         }
         Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
-        _ => stat_path_landing(walked, follow_final),
+        _ => stat_path_landing(walked, follow_final, flags),
     }
 }
 
@@ -3826,10 +3833,8 @@ fn stat_open_file(
     found: &mut StatLanding,
 ) -> Result<PathStat, narf_filesystem::FsError> {
     found.refused = !ops.admits_caller();
-    if found.getattr && !found.refused {
-        if let Some(dir) = ops.as_dir() {
-            update_dir_attributes(&*dir)?;
-        }
+    if let Some(flags) = found.getattr.filter(|_| !found.refused) {
+        update_attributes(ops, flags)?;
     }
     Ok(path_stat_of(ops))
 }
@@ -3876,6 +3881,7 @@ fn stat_ino_path_dir_aware_depth(
     // The first walk's error, if it failed.
     let mut first: Option<narf_filesystem::FsError> = None;
     let mut refused_link = false;
+    let mut failed_getattr = false;
     let file = current_resolve_absolute(path, |fs, root, rel| {
         // Inspect the final inode before following its link text, as
         // namei's step_into/pick_link does. This is the ordinary file's
@@ -3918,8 +3924,9 @@ fn stat_ino_path_dir_aware_depth(
                         }
                     }
                     found.mount = Some((target.mount_id, target.mount_root));
-                    found.refused = !target.ops.admits_caller();
-                    return Some(path_stat_of(&*target.ops));
+                    let stat = stat_open_file(&*target.ops, found);
+                    failed_getattr = stat.is_err();
+                    return stat.map_err(|error| first = Some(error)).ok();
                 }
                 Err(error) => {
                     first = Some(error);
@@ -3941,18 +3948,19 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| {
-                found.refused = !target.admits_caller();
-                path_stat_of(&*target)
+            .and_then(|target| {
+                let stat = stat_open_file(&*target, found);
+                failed_getattr = stat.is_err();
+                stat.map_err(|error| first = Some(error)).ok()
             });
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
-        found.refused = !ops.admits_caller();
-        let (uid, gid) = ops.owners();
-        Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
+        let stat = stat_open_file(&*ops, found);
+        failed_getattr = stat.is_err();
+        stat.map_err(|error| first = Some(error)).ok()
     })
     .flatten();
     if let Some(file) = file {
@@ -3963,6 +3971,7 @@ fn stat_ino_path_dir_aware_depth(
     // turn it into a wrong ENOENT.
     if let Some(error) = first.filter(|error| {
         refused_link
+            || failed_getattr
             || error.stops_lookup()
             || *error == narf_filesystem::FsError::PermissionDenied
     }) {
@@ -4001,8 +4010,8 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
-        if found.getattr && !found.refused {
-            update_dir_attributes(&*dir)?;
+        if let Some(flags) = found.getattr.filter(|_| !found.refused) {
+            update_dir_attributes(&*dir, flags)?;
         }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();

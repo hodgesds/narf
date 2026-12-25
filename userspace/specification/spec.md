@@ -775,8 +775,8 @@ The mount listings show `user_id`, `group_id`, `default_permissions`,
 them (LINUX-GAP: Linux refuses them from fsconfig(2), EINVAL), and sync(2) sends
 the daemon no FUSE_SYNCFS. Owners in what the daemon says are
 kernel-global ids (LINUX-GAP: Linux takes them as the mounter's user namespace
-has them), and without `default_permissions` stat(2) of a directory shows the
-attributes it has rather than ask for new ones (LINUX-GAP). The overlay
+has them). stat(2) asks for attributes that have expired with FUSE_GETATTR
+(`fuse_getattr`), of a directory too. The overlay
 adapter looks its layers up as the caller (EACCES below a directory that may not
 be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
 a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),

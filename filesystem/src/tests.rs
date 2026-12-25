@@ -5084,6 +5084,16 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         ..Default::default()
     };
 
+    // Nodes 1 and 3 are the directories, and 5 is a symlink.
+    let node_attr = |nodeid: u64| match nodeid {
+        FUSE_ROOT_ID | 3 => dir_attr,
+        5 => FuseAttr {
+            mode: S_IFLNK | 0o777,
+            ..file_attr
+        },
+        _ => file_attr,
+    };
+
     match opcode {
         // FUSE_INIT (26): echo version + a plausible negotiated reply.
         26 => {
@@ -5138,12 +5148,11 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         }
         // FUSE_GETATTR (3).
         3 => {
-            let attr = if hdr.nodeid == 2 { file_attr } else { dir_attr };
             let out = FuseAttrOut {
                 attr_valid: 0,
                 attr_valid_nsec: 0,
                 dummy: 0,
-                attr,
+                attr: node_attr(hdr.nodeid),
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
@@ -5463,7 +5472,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         // FUSE_SETATTR (4): return refreshed attributes.
         4 => {
             let input: FuseSetattrIn = pod_from_bytes(body)?;
-            let mut attr = file_attr;
+            let mut attr = node_attr(hdr.nodeid);
             if input.valid & FATTR_SIZE != 0 {
                 attr.size = input.size;
             }
@@ -5506,9 +5515,15 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             if opcode == 8 {
                 // The node is of the type that was asked for.
                 attr.mode = pod_from_bytes::<FuseMknodIn>(body)?.mode;
+            } else if opcode == 6 {
+                attr.mode = S_IFLNK | 0o777;
             }
             let entry = FuseEntryOut {
-                nodeid: if is_dir { 3 } else { 4 },
+                nodeid: match opcode {
+                    9 => 3,
+                    6 => 5,
+                    _ => 4,
+                },
                 generation: 1,
                 attr,
                 ..Default::default()

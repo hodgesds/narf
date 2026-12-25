@@ -3208,6 +3208,18 @@ impl FileOps for OverlayFile {
         }
     }
 
+    /// `ovl_getattr` asks the file below.
+    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
+        let inode = self.inode();
+        inode.refresh_attrs(flags)?;
+        Some(Box::pin(async move {
+            match inode.refresh_attrs(flags) {
+                Some(refresh) => refresh.await,
+                None => Ok(()),
+            }
+        }))
+    }
+
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         Box::pin(async move {
             let Some(stub) = self.stub() else {

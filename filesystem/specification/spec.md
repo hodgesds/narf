@@ -4246,16 +4246,27 @@ reclaimed like any other). A daemon's notification about any other node is
   backing does not use them.
 - An attribute reply that was asked for before a later change of the size does not
   count (`fuse_inode::attr_version`); the reply to a `SETATTR` always does.
+- Attributes hold for the time that came with them (`attr_valid`), for all that refers
+  to the inode, less what is known to have changed: a write makes size and times out of
+  date, a name made or removed those of the directory. `FileOps::refresh_attrs` and
+  `DirOps::refresh_attrs` send a `GETATTR` before stat(2) shows attributes that do not
+  hold (`fuse_update_get_attr`), with statx(2)'s `AT_STATX_FORCE_SYNC` always and with
+  `AT_STATX_DONT_SYNC` never; the VFS does the same before it checks a mode under
+  `default_permissions`. Impossible attributes, or those of another type of node, are
+  `EIO` and make the inode unusable (`fuse_make_bad`).
+- A name holds for its `entry_valid`, and one that is not there for that of an answer
+  with node 0. The connection keeps up to 16384 of them, the least recently used go
+  first. One that no longer holds is asked for again, and its node stays what it was if
+  the server says so. An answer that was on its way when a name was invalidated, made or
+  removed is used, but not kept.
 - A node id that comes back with another generation or type gets a new inode, and a
-  daemon sees the `FORGET` of a file only once the inode it was the last user of is
-  gone. A `LOOKUP` answered with node 0 is `ENOENT`.
-- `INVAL_INODE` also puts the attributes out of date that `default_permissions` goes by.
+  daemon sees the `FORGET` of a node, with the number of answers that named it, only once
+  the inode is gone. A `LOOKUP` answered with node 0 is `ENOENT`.
+- `INVAL_INODE` also puts the attributes out of date.
 - `INVAL_ENTRY` and `DELETE` check the message and the parent (`ENOTDIR` if it is no
-  directory). No directory entry is kept, so there is none to drop, and the answer is
-  `ENOENT`, as in Linux for a name that is not in the dentry cache. A dentry cache must
-  attach the invalidation here before it is enabled.
-- `PRUNE` checks its list of nodes; an unused node is never kept. `INC_EPOCH` counts,
-  and `RESEND` is only checked.
+  directory), and drop the name; the answer is `ENOENT` for one that is not kept, and for
+  a `DELETE` whose node has not that name. `PRUNE` drops the names of its nodes, and with
+  `INC_EPOCH` no name holds that was known before.
 
 A read or write of a `/dev/fuse` on which nothing was mounted yet is `EPERM`, and a
 read is `ENODEV` once the connection has ended; `poll` reports `POLLERR` for both.

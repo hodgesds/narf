@@ -4178,6 +4178,64 @@ fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
     [stat, open]
 }
 
+/// The connection whose server says that its root is a directory with mode 0755,
+/// while a system call waits for that.
+static FUSE_ROOT_SERVER: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn serve_fuse_root() {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseOutHeader, S_IFDIR,
+    };
+    let Some(conn) = FUSE_ROOT_SERVER.lock().clone() else {
+        return;
+    };
+    while let Some(request) = conn.dequeue_request() {
+        let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
+            return;
+        };
+        if header.opcode != FuseOpcode::Getattr as u32 {
+            continue;
+        }
+        let body = pod_as_bytes(&FuseAttrOut {
+            attr: FuseAttr {
+                ino: header.nodeid,
+                mode: S_IFDIR | 0o755,
+                nlink: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut reply = pod_as_bytes(&FuseOutHeader {
+            len: (core::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
+            error: 0,
+            unique: header.unique,
+        });
+        reply.extend_from_slice(&body);
+        let _ = conn.complete_reply(&reply);
+    }
+}
+
+/// Run `calls` with [`serve_fuse_root`] for `conn`.
+fn with_fuse_root_served<T>(
+    conn: &alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    calls: impl FnOnce() -> T,
+) -> T {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SERVES: AtomicBool = AtomicBool::new(false);
+    if !SERVES.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(serve_fuse_root);
+    }
+    conn.__test_end_init();
+    *FUSE_ROOT_SERVER.lock() = Some(alloc::sync::Arc::clone(conn));
+    let result = calls();
+    let served = FUSE_ROOT_SERVER.lock().take();
+    drop(served);
+    result
+}
+
 /// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
 /// user gets into the filesystem, and root is no exception. The daemon behind
 /// the mount answers nothing, so a refused call that asked it would hang.
@@ -4233,7 +4291,10 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-owner\0";
         let child = b"/abi-fuse-owner/file\0";
-        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
             return Err("could not mount the fuse filesystem");
         }
         let outcome = (|| {
@@ -4268,7 +4329,7 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
             refused_everywhere(root, child)?;
 
             crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 return Err("the mounting user cannot use the mount");
             }
             Ok(())
@@ -4301,6 +4362,7 @@ fn fuse_lookup(
     };
 
     const FUSE_LOOKUP: u32 = 1;
+    conn.__test_end_init();
     let mut lookup = dir.lookup_async(name);
     let mut cx = Context::from_waker(Waker::noop());
     if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
@@ -4542,13 +4604,16 @@ fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-other\0";
         let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
-        if mount_fuse(root, options) != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, options) != Some(0) {
             return Err("could not mount the fuse filesystem with allow_other");
         }
         let mut outcome = Ok(());
         for id in [0, 1000, 2000] {
             crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 outcome = Err("a mount with allow_other refused somebody");
             }
         }

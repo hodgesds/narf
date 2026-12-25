@@ -2066,6 +2066,15 @@ pub trait FileOps: Send + Sync {
         true
     }
 
+    /// Bring what [`Self::stat`], [`Self::owners`] and [`Self::inode_attrs`]
+    /// show up to date, for `flags` of `statx(2)` (`AT_STATX_*`). `None` if it is:
+    /// only a filesystem that has a server for them keeps some that expire
+    /// (`fuse_update_get_attr`). A file that shows another one's inode has to
+    /// forward it.
+    fn refresh_attrs<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
     /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
@@ -3670,6 +3679,11 @@ pub trait DirOps: Send + Sync {
     /// [`Self::mode_check`] asks for it.
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// [`FileOps::refresh_attrs`] for a directory.
+    fn refresh_attrs<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, ()>> {
+        None
     }
 
     /// [`FileOps::access`] for a directory, `Unsupported` unless

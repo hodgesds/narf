@@ -343,6 +343,10 @@ impl DirOps for IdmappedDir {
         self.inner.refresh_mode()
     }
 
+    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
+        self.inner.refresh_attrs(flags)
+    }
+
     fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         self.inner.dir_access(mask, real_ids)
     }
@@ -839,6 +843,10 @@ impl FileOps for IdmappedFile {
 
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         self.inner.show_fdinfo(out)
+    }
+
+    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
+        self.inner.refresh_attrs(flags)
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {

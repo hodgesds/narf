@@ -3652,14 +3652,26 @@ pub(crate) fn may_open_inode(
         // `inode_permission`: "Nobody gets write access to an immutable file",
         // before its mode. What the mode allows is refused later
         // ([`inode_flags_refuse_open`]).
-        None => mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
-            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
-                EPERM
-            } else {
-                errno
-            }
-        }),
+        None => {
+            update_permission(ops)?;
+            mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
+                if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                    EPERM
+                } else {
+                    errno
+                }
+            })
+        }
     }
+}
+
+/// `fuse_permission`: where the VFS alone checks the mode of `file`, which is no
+/// directory, it goes by one that has not expired. The error is a positive errno.
+pub(crate) fn update_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    if file.setattr_forced() {
+        return Ok(());
+    }
+    finish_refresh(file.refresh_attrs(0)).map_err(copy_fs_errno)
 }
 
 /// [`may_open_inode`] by what `ops` shows as its owners, mode and ACL.
@@ -5463,7 +5475,7 @@ fn stat_linux_path(
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
     // `fuse_getattr` refuses after the lookup.
-    let found = match stat_walked(&walked, follow_final) {
+    let found = match stat_walked(&walked, follow_final, 0) {
         Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
         found => found,
     };
@@ -23145,16 +23157,35 @@ fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesy
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
 
-/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
-/// ones that it shows may have expired.
+/// `fuse_update_get_attr` ahead of a look at the attributes of a file: the ones
+/// that it shows may have expired. `flags` are the `AT_STATX_*` of the call.
+fn update_attributes(
+    file: &dyn narf_filesystem::FileOps,
+    flags: u32,
+) -> Result<(), narf_filesystem::FsError> {
+    match file.as_dir() {
+        Some(dir) => update_dir_attributes(&*dir, flags),
+        None => finish_refresh(file.refresh_attrs(flags)),
+    }
+}
+
+/// [`update_attributes`] of a directory.
 fn update_dir_attributes(
     dir: &dyn narf_filesystem::DirOps,
+    flags: u32,
 ) -> Result<(), narf_filesystem::FsError> {
-    if dir.mode_check() == narf_filesystem::ModeCheck::Refresh {
-        refresh_dir_mode(dir)
-    } else {
-        Ok(())
-    }
+    finish_refresh(dir.refresh_attrs(flags))
+}
+
+fn finish_refresh(
+    refresh: Option<narf_filesystem::FsFuture<'_, ()>>,
+) -> Result<(), narf_filesystem::FsError> {
+    let Some(refresh) = refresh else {
+        return Ok(());
+    };
+    poll_blocking(refresh).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
 }
 
 /// `vfs_getattr` and `notify_change` as far as the filesystem has its own say:
@@ -23162,11 +23193,19 @@ fn update_dir_attributes(
 /// even on an open file. Where the VFS goes by the owners and the mode that
 /// `file` shows, they are up to date afterwards. The error is a positive errno.
 fn attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
-    match file.as_dir() {
-        Some(dir) => dir_attr_permission(&*dir),
-        None if file.admits_caller() => Ok(()),
-        None => Err(EACCES),
+    getattr_permission(file, 0)
+}
+
+/// [`attr_permission`] for `statx(2)` with these `AT_STATX_*` flags.
+fn getattr_permission(file: &dyn narf_filesystem::FileOps, flags: u32) -> Result<(), i64> {
+    let admitted = match file.as_dir() {
+        Some(dir) => dir.admits_caller(),
+        None => file.admits_caller(),
+    };
+    if !admitted {
+        return Err(EACCES);
     }
+    update_attributes(file, flags).map_err(copy_fs_errno)
 }
 
 /// [`attr_permission`] for a directory.
@@ -23174,7 +23213,7 @@ fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
     if !dir.admits_caller() {
         return Err(EACCES);
     }
-    update_dir_attributes(dir).map_err(copy_fs_errno)
+    update_dir_attributes(dir, 0).map_err(copy_fs_errno)
 }
 
 /// [`attr_permission`] where the attributes are more than shown: a chown puts

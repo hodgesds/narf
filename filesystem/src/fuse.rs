@@ -271,6 +271,9 @@ pub struct FuseGetattrIn {
     pub fh: u64,
 }
 
+/// `getattr_flags`: `fh` is of the open file.
+pub const FUSE_GETATTR_FH: u32 = 1;
+
 /// `struct fuse_open_in` — OPEN / OPENDIR request body. 8 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]

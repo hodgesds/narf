@@ -231,3 +231,169 @@ fn smoke_fs_fuse_requests_wait_for_the_init() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_requests_wait_for_the_init);
+
+/// What a server says to a request: the body of its answer or its error, `None`
+/// for no answer.
+type Answer = Option<Result<Vec<u8>, i32>>;
+
+/// Drive `future` while `server` answers what it is sent.
+fn serve<F: Future>(
+    conn: &FuseConnection,
+    future: F,
+    server: &dyn Fn(&FuseInHeader, &[u8]) -> Answer,
+) -> Result<F::Output, &'static str> {
+    let mut future = core::pin::pin!(future);
+    for _ in 0..1000 {
+        if let Poll::Ready(output) = poll_once(future.as_mut()) {
+            return Ok(output);
+        }
+        serve_queued(conn, server);
+    }
+    Err("a served request did not end")
+}
+
+/// Have `server` answer what is queued.
+fn serve_queued(conn: &FuseConnection, server: &dyn Fn(&FuseInHeader, &[u8]) -> Answer) {
+    while let Some((header, body)) = next_message(conn) {
+        if let Some(answer) = server(&header, &body) {
+            let (error, body) = match answer {
+                Ok(body) => (0, body),
+                Err(errno) => (-errno, Vec::new()),
+            };
+            let _ = reply(conn, header.unique, error, &body);
+        }
+    }
+}
+
+/// The attributes of a node of 5 bytes.
+fn node_attr(nodeid: u64, mode: u32) -> FuseAttr {
+    FuseAttr {
+        ino: nodeid,
+        size: 5,
+        mode,
+        nlink: 1,
+        ..Default::default()
+    }
+}
+
+/// `fuse_dentry_revalidate` and `fuse_update_get_attr`: a name and attributes
+/// that the server gave a time for are not asked for again while they hold, nor
+/// is a name that is not there. A notification ends that, and so does what is
+/// done to the name here. The server is told how often it named a node once
+/// nothing uses it.
+fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
+    use core::cell::Cell;
+
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-names", Arc::clone(&conn));
+        let root = fs.root();
+        let (lookups, getattrs, forgotten) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let valid = Cell::new(1000);
+        // `file` is node 2, and `gone` is not there for as long.
+        let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+            let attr = node_attr(2, S_IFREG | 0o644);
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            if is(FuseOpcode::Lookup) {
+                lookups.set(lookups.get() + 1);
+                return Some(Ok(pod_as_bytes(&FuseEntryOut {
+                    nodeid: if body == b"file\0" { 2 } else { 0 },
+                    entry_valid: valid.get(),
+                    attr_valid: valid.get(),
+                    attr,
+                    ..Default::default()
+                })));
+            }
+            if is(FuseOpcode::Getattr) {
+                getattrs.set(getattrs.get() + 1);
+                return Some(Ok(pod_as_bytes(&FuseAttrOut {
+                    attr_valid: valid.get(),
+                    attr,
+                    ..Default::default()
+                })));
+            }
+            if is(FuseOpcode::BatchForget) {
+                let one = body.get(core::mem::size_of::<FuseBatchForgetIn>()..)?;
+                forgotten.set(pod_from_bytes::<FuseForgetOne>(one)?.nlookup);
+                return None;
+            }
+            is(FuseOpcode::Unlink).then(|| Ok(Vec::new()))
+        };
+        let look = |name: &'static str| serve(&conn, root.lookup_async(name), &server);
+        let asked = |expected: i32, why: &'static str| check(lookups.replace(0) == expected, why);
+
+        let first = look("file")?.map_err(|_| "no file")?;
+        let again = look("file")?.map_err(|_| "no file the second time")?;
+        asked(1, "a name that holds was asked for again")?;
+        check(
+            look("gone")?.is_err() && look("gone")?.is_err(),
+            "a name that is not there was found",
+        )?;
+        asked(1, "a missing name that holds was asked for again")?;
+        serve(&conn, again.stat_async(), &server)?.map_err(|_| "stat failed")?;
+        check(
+            getattrs.get() == 0 && again.refresh_attrs(AT_STATX_FORCE_SYNC).is_some(),
+            "attributes that hold were asked for, or not even where statx wants it",
+        )?;
+        drop(again);
+
+        // The server takes back what it said of a name, of all, and of the node.
+        let entry = |flags: u32| {
+            let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
+                parent: FUSE_ROOT_ID,
+                namelen: 4,
+                flags,
+            });
+            body.extend_from_slice(b"file\0");
+            reply(&conn, 0, FUSE_NOTIFY_INVAL_ENTRY, &body)
+        };
+        check(
+            entry(0) == Ok(()) && entry(0) == Err(FsError::NotFound),
+            "a known name was not invalidated, or an unknown one was",
+        )?;
+        look("file")?.map_err(|_| "no file after FUSE_NOTIFY_INVAL_ENTRY")?;
+        asked(1, "an invalidated name was not asked for")?;
+        reply(&conn, 0, FUSE_NOTIFY_INC_EPOCH, &[]).map_err(|_| "no epoch")?;
+        look("file")?.map_err(|_| "no file after FUSE_NOTIFY_INC_EPOCH")?;
+        asked(1, "a name of an earlier epoch was not asked for")?;
+        let inval = pod_as_bytes(&FuseNotifyInvalInodeOut {
+            ino: 2,
+            offset: -1,
+            len: 0,
+        });
+        reply(&conn, 0, FUSE_NOTIFY_INVAL_INODE, &inval).map_err(|_| "no invalidation")?;
+        serve(&conn, first.stat_async(), &server)?.map_err(|_| "stat failed")?;
+        check(getattrs.get() == 1, "invalidated attributes were shown")?;
+
+        // An answer from before an invalidation is not kept.
+        entry(0).map_err(|_| "the name is not known")?;
+        let mut late = root.lookup_async("file");
+        check(poll_once(late.as_mut()).is_pending(), "no lookup")?;
+        let (header, body) = next_message(&conn).ok_or("no FUSE_LOOKUP")?;
+        let answer = server(&header, &body)
+            .and_then(Result::ok)
+            .ok_or("no answer")?;
+        reply(&conn, header.unique, 0, &answer).map_err(|_| "a refused answer")?;
+        let _ = entry(0);
+        check(poll_once(late.as_mut()).is_ready(), "the lookup goes on")?;
+        drop(late);
+        look("file")?.map_err(|_| "no file after a late answer")?;
+        asked(2, "a name was kept that was invalidated on its way")?;
+
+        // Gone by our own doing, and with no time given.
+        serve(&conn, root.unlink("file"), &server)?.map_err(|_| "unlink failed")?;
+        valid.set(0);
+        look("file")?.map_err(|_| "no file after an unlink")?;
+        look("file")?.map_err(|_| "no file after an unlink")?;
+        asked(2, "a name without a time was not asked for each time")?;
+
+        // Seven answers named the node.
+        drop(first);
+        serve_queued(&conn, &server);
+        check(
+            forgotten.get() == 7,
+            "the server was not told how often it had named the node",
+        )
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_names_and_attributes_hold);

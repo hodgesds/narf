@@ -134,7 +134,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         refused = !ops.admits_caller();
         if !refused {
-            if let Err(errno) = attr_permission(&*ops) {
+            if let Err(errno) = getattr_permission(&*ops, flags) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -279,7 +279,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let follow_final = walked.follows(follow_final || dir_named);
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_walked(&walked, follow_final) {
+            None => match stat_walked(&walked, follow_final, flags) {
                 Ok((st, landing)) => {
                     refused = landing.refused;
                     (Ok(st), landing.mount)
