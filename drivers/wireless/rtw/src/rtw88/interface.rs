@@ -1101,22 +1101,25 @@ impl<I: Io + 'static> Device<I> {
             // A previous callback may have reentered native progress and
             // changed the key/port epoch. Refresh the actual retained owner,
             // then release it before the callback (ARP/ND may enqueue/drain).
-            let ready = {
-                let Some(mut storage) = self.lifecycle.retained.try_lock() else {
-                    continue;
-                };
-                let Some(owner) = storage.as_mut() else {
-                    continue;
-                };
-                if owner.station_check().is_err() {
-                    self.close();
-                    if !self.admission.teardown_pending() {
-                        let _ = owner.station_stop();
+            // An owner that is busy on another CPU (the watchdog, a sender)
+            // is no reason to lose the frame: `authority` is retired with the
+            // key/port epoch and looked at again below.
+            let ready = match self.lifecycle.retained.try_lock() {
+                Some(mut storage) => {
+                    let Some(owner) = storage.as_mut() else {
+                        continue;
+                    };
+                    if owner.station_check().is_err() {
+                        self.close();
+                        if !self.admission.teardown_pending() {
+                            let _ = owner.station_stop();
+                        }
+                        false
+                    } else {
+                        owner.station_receive_open()
                     }
-                    false
-                } else {
-                    owner.station_receive_open()
                 }
+                None => true,
             };
             if !ready || !authority.current() {
                 continue;
@@ -1735,7 +1738,8 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     narf_wireless::registry::register(device.clone());
     device.published.store(true, Ordering::Release);
     crate::watchdog_work::start(&device, WATCHDOG_PERIOD_MS);
-    narf_scheduler::spawn(async move {
+    // The worker polls for received frames, so it stays on one CPU.
+    let worker = async move {
         while !device.withdrawn() {
             if I::SYNCHRONOUS {
                 device.drain();
@@ -1744,7 +1748,8 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
             }
             narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
         }
-    });
+    };
+    narf_scheduler::spawn_with_spec(worker, narf_net::napi::polled_pump_spec());
     Ok(())
 }
 

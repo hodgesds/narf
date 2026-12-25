@@ -807,17 +807,27 @@ impl DirOps for MqueueDir {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `mqueue_create` -> `mqueue_create_attr`: a queue with the default limits,
+    /// its creator's.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             open(
                 self.namespace,
                 &format!("/{name}"),
                 MqueueOpenOptions {
-                    flags: O_CREAT | O_RDWR,
-                    mode: 0o666,
-                    umask: 0o022,
-                    // A create through the mounted filesystem has no syscall
-                    // context: root, no groups, no DAC override.
-                    accessor: Accessor::new(0, 0),
+                    flags: O_CREAT | O_EXCL | O_RDWR,
+                    mode: perms,
+                    umask: 0,
+                    accessor: Accessor::new(uid, gid),
                     attr: None,
                     // A create through the mounted filesystem has no syscall
                     // context to read the namespace's limits or the caller's

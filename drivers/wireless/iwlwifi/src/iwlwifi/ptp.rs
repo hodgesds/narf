@@ -21,6 +21,8 @@ const WRAP_THRESHOLD_USEC: u32 = 5000;
 /// `IWL_PTP_WRAP_TIME`: GP2 is read at least this often (the counter
 /// wraps every ~71.6 minutes).
 pub(super) const WRAP_TIME_MS: u64 = 3600 * 1000;
+/// Before the next try of a read that found the device in use.
+const BUSY_RETRY_MS: u64 = 100;
 /// `iwl_base_params.gp2_reg_addr`: cfg/22000.c, and ax210/bz/sc/dr.
 pub(super) const GP2_REG_22000: u32 = 0x00a0_2c68;
 pub(super) const GP2_REG_AX210: u32 = 0x00d0_2c68;
@@ -121,10 +123,15 @@ impl Phc {
     fn gp2(&self) -> Result<u32, i32> {
         self.device.upgrade().ok_or(19)?.read_gp2()
     }
-    /// `iwl_mld_ptp_work`: keep the wrap counter current.
-    pub(super) fn sample(&self) {
-        if let Ok(gp2) = self.gp2() {
-            self.clock.lock().update_new_read(gp2);
+    /// `iwl_mld_ptp_work`: keep the wrap counter current. `false` if the
+    /// device was in use, which passes.
+    pub(super) fn sample(&self) -> bool {
+        match self.gp2() {
+            Ok(gp2) => {
+                self.clock.lock().update_new_read(gp2);
+                true
+            }
+            Err(error) => error != 16,
         }
     }
 }
@@ -188,8 +195,14 @@ pub(super) fn register(device: &Arc<dyn Gp2>) -> u32 {
             if watch.upgrade().is_none() {
                 break;
             }
-            if let Some(phc) = clock.as_ref().and_then(Weak::upgrade) {
-                phc.sample();
+            // Linux waits for the device here. The pump uses it on the CPU of
+            // the vector; a read that is left out would miss a wrap.
+            while let Some(phc) = clock.as_ref().and_then(Weak::upgrade) {
+                if phc.sample() {
+                    break;
+                }
+                drop(phc);
+                narf_time::sleep_ms(BUSY_RETRY_MS).await;
             }
         }
     });

@@ -142,14 +142,14 @@ impl Native {
         if slot.is_some() {
             return Err(WirelessError::Busy);
         }
-        let (features, delivered) = {
+        let (features, (wake, delivered)) = {
             let radio = self.radio.try_lock().ok_or(WirelessError::Busy)?;
             if radio.ap_exists() || !radio.p2p_supported() {
                 return Err(WirelessError::Busy);
             }
             (
                 RadioFeatures::observed(&radio),
-                radio.htt.wmi.htc.transport.interrupt().1,
+                radio.htt.wmi.htc.transport.interrupt(),
             )
         };
         if !features.ap {
@@ -190,12 +190,12 @@ impl Native {
         narf_net::iface::set_link_state(name, false);
         narf_net::iface::set_link_metadata(name, false, None, None);
         narf_wireless::registry::register(device.clone());
-        let signal = super::super::irq::Signal::new();
+        let signal = wake.sibling();
         *device.wake.lock() = Some(signal.clone());
         *device.ap_host.wake.signal.lock() = Some(signal.clone());
         *slot = Some(device.clone());
         drop(slot);
-        narf_scheduler::spawn(serve(device.clone(), signal, delivered));
+        super::super::irq::spawn_service(&wake, Box::pin(serve(device.clone(), signal, delivered)));
         Ok(device)
     }
 

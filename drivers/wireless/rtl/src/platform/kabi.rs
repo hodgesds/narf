@@ -337,6 +337,12 @@ pub mod time {
     }
 }
 
+/// Start a station worker that polls for received frames without an
+/// interrupt. The kernel's poller task of this module runs it.
+pub fn spawn_polled<F: Future<Output = ()> + Send + 'static>(future: F) {
+    scheduler::spawn(future);
+}
+
 /// `narf_scheduler` names.
 pub mod scheduler {
     use super::*;
