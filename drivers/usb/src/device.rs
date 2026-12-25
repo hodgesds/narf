@@ -88,6 +88,13 @@ pub enum UsbError {
 }
 
 impl UsbError {
+    /// Whether nothing was done because something else holds the device's
+    /// endpoints for the moment, such as the stop of a transfer. Trying again
+    /// helps.
+    pub const fn is_busy(self) -> bool {
+        matches!(self, Self::HardwareError(0xFE))
+    }
+
     /// Translate the controller-level [`XhciError`] into a class-driver
     /// friendly [`UsbError`]. Completion-code 0x06 is Stall; 0x07
     /// Babble; 0x04 USB Transaction Error; everything else falls into
@@ -527,6 +534,20 @@ impl USBDevice {
         match (&self.backend, token) {
             (Backend::Legacy(c), BulkToken::Legacy(t)) => c.stop_unfinished(t).await,
             _ => self.stop_bulk(token).await,
+        }
+    }
+
+    /// Take a bulk or interrupt transfer back, whether it is under way or its
+    /// endpoint has halted (`Xhci::retire_bulk`). Waits for others' use of the
+    /// device.
+    pub async fn retire_bulk(&self, token: &BulkToken) -> Result<(), UsbError> {
+        self.validate_bulk_token(token)?;
+        match (&self.backend, token) {
+            (Backend::Xhci(c), BulkToken::Xhci(t)) => {
+                c.retire_bulk(t).await.map_err(UsbError::from_xhci)
+            }
+            (Backend::Legacy(c), BulkToken::Legacy(t)) => c.stop_token(t).await,
+            _ => Err(UsbError::StaleSlot),
         }
     }
 

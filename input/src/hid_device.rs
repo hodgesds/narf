@@ -242,8 +242,18 @@ impl HidDevice {
         let Some(driver) = probe.and_then(|probe| probe(self)) else {
             return false;
         };
-        *self.driver.lock() = Some(driver);
-        true
+        // `unregister` says that the device is gone before it takes the
+        // driver, so one that comes later is dropped here.
+        let late = {
+            let mut slot = self.driver.lock();
+            if self.is_alive() {
+                *slot = Some(driver);
+                None
+            } else {
+                Some(driver)
+            }
+        };
+        late.is_none()
     }
 
     /// `hid_hw_open`: someone reads the device; the first one opens it.

@@ -672,7 +672,9 @@ also consult upstream Linux GPL sources.
   or TRB publication. Dropping a token or compatibility `bulk_in/out` future,
   and timeout/error returns, do not cancel or release that ownership. A second
   submission fails before touching the scratch page or ring. Recovery requires
-  an explicit stop/drain/reset contract. `USBDevice::stop_bulk(token)` is the
+  an explicit stop/drain/reset contract. `USBDevice::retire_bulk(token)` takes
+  a bulk or interrupt TD back whether its endpoint runs or has halted, and
+  waits for others' use of the slot. `USBDevice::stop_bulk(token)` is the
   one-shot non-stream bulk cancellation path: it reserves slot configuration
   and the endpoint before awaiting Stop Endpoint and Set TR Dequeue Pointer.
   Both commands require their exact originating TRB/slot Success completion;
@@ -834,6 +836,41 @@ also consult upstream Linux GPL sources.
   and Enable command waits match originating command pointers. Evaluate
   Context also retains its Input Context across error/cancellation. EP0 Link
   initialization follows zeroing so the ring can wrap.
+- `asix` drives the ASIX USB 2.0 Ethernet adapters of Linux's `asix`
+  module: AX88172, AX88772 / A / B / C, AX88172A and AX88178, by the 39
+  ids of its table. It is a derived work of Linux v6.8 `asix_devices.c`,
+  `asix_common.c`, `ax88172a.c` and `usbnet.c`, with the parts of phylib
+  and `mii.c` they rest on (`src/asix/phy.rs`, DP83TD510E 10BASE-T1L
+  included). `asix::register()` adds it to the class registry;
+  `asix::detach_all(controller)` drops the adapters of a controller that
+  is reset.
+  - **Tasks.** One task owns the chip: every register access, link
+    change, filter, address and `ethtool` request goes through it, so
+    endpoint 0 has one user. Two more move received and sent frames, one
+    transfer at a time on each endpoint, and a fourth listens to the
+    status endpoint where there is one.
+  - **Configuration.** `DeviceControl::configure` checks the change and
+    returns; the chip's task carries it out. MTUs whose frames are a
+    whole number of packets are refused, as `usbnet_change_mtu` does.
+    The AX88178 takes an MTU of up to 16366, the others 1500.
+    Transfers longer than the 4096 bytes a controller takes at once go
+    out and come in as several.
+  - **Trouble.** A stalled endpoint is cleared. More than 20
+    failures among 30 received transfers make the receiving pause. A
+    transmit that takes five seconds is stopped and its queue dropped. An
+    interface that does not come up is opened again every second.
+  - **ethtool.** Link settings, pause frames, Wake-on-LAN (magic packet,
+    link change), the EEPROM (read and write, magic `0xdeadbeef`) and,
+    where phylink runs the PHY, Linux's seven self-tests.
+  - **Differences from Linux.** `ax88172_link_reset` clears the
+    full-duplex bit at half duplex, where Linux sets every other bit.
+    The AX88178's jumbo frames are measured with all 16 bits of the
+    length field. The AX88172A gets a random address when its own is
+    invalid, and the HG20F9 stops its PHY on close, like the others. Every
+    chip is opened anew on resume. A frame sent without a link is
+    dropped. The hub does not suspend the port of a bound adapter.
+  - Tests (`drivers/usb/asix`) run it against an adapter in software;
+    QEMU emulates none.
 - `Xhci::reset_endpoint(slot, generation, dci)` recovers a halted endpoint
   (DCI 1 and bulk DCIs; interrupt/isochronous are refused). Under the slot's
   configuration claim it quarantines the endpoint's retained TD (the EP0
@@ -1682,6 +1719,7 @@ also consult upstream Linux GPL sources.
     leading 0 ID not sent but counted) and `usbhid_raw_request`
     (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted). Its
     `request_output` puts that 0 in front of a report without an ID.
+    Interrupt-OUT reports go one at a time: the endpoint has one buffer.
   - A boot keyboard whose report descriptor cannot be used is switched to
     the boot protocol and has that protocol's report descriptor.
   - Raw-bound devices stay out of idle suspend.

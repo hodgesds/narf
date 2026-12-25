@@ -250,8 +250,10 @@ pub struct UsbHidTransport {
     out_ep: Option<EndpointConfig>,
     /// `hdev->quirks`.
     flags: u32,
-    /// Held for one transfer: the endpoint takes one at a time.
-    out_turn: Mutex<()>,
+    /// Held for an interrupt-OUT transfer: the endpoint has one buffer, and
+    /// a driver's reports may meet those of a hidraw client. The length of a
+    /// report whose sender gave up on it, which still has that buffer.
+    sending: Mutex<u32>,
     /// Closed when the interface is unbound.
     gate: PumpGate,
 }
@@ -272,7 +274,7 @@ impl UsbHidTransport {
             iface,
             out_ep,
             flags,
-            out_turn: Mutex::new(()),
+            sending: Mutex::new(0),
             gate: PumpGate::new(),
         }
     }
@@ -282,6 +284,36 @@ impl UsbHidTransport {
             Ok(&self.usb)
         } else {
             Err(HidIoError::NoDevice)
+        }
+    }
+
+    /// Wait for the report of `left` bytes that is under way on `ep`.
+    async fn finish_out(&self, ep: &EndpointConfig, left: &mut u32) -> Result<usize, HidIoError> {
+        let dci = ep.dci();
+        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
+        loop {
+            // The interface may be unbound, and the slot belong to another
+            // device, after a wait.
+            let usb = match self.device() {
+                Ok(usb) => usb,
+                Err(gone) => {
+                    self.usb.disarm_interrupt(dci).await;
+                    return Err(gone);
+                }
+            };
+            if let Some(sent) = usb.poll_interrupt_out(dci, *left).transpose() {
+                *left = 0;
+                return sent.map_err(io_error);
+            }
+            if now_ns() >= deadline {
+                if usb.is_legacy() {
+                    // Take the transfer back, so that the next one has room.
+                    let _ = usb.clear_endpoint_halt(ep.ep_addr).await;
+                    *left = 0;
+                }
+                return Err(HidIoError::Timeout);
+            }
+            narf_scheduler::yield_now().await;
         }
     }
 }
@@ -304,30 +336,20 @@ impl HidTransport for UsbHidTransport {
         if payload.is_empty() || payload.len() > MAX_TRANSFER {
             return Err(HidIoError::InvalidArgs);
         }
-        let dci = ep.dci();
-        let _turn = self.out_turn.lock().await;
-        let usb = self.device()?;
-        usb.arm_interrupt_out(dci, payload).map_err(io_error)?;
-        let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
-        loop {
-            match usb.poll_interrupt_out(dci, payload.len() as u32) {
-                Ok(Some(n)) => return Ok(n + skipped),
-                Ok(None) => {}
-                Err(e) => return Err(io_error(e)),
+        let mut left = self.sending.lock().await;
+        if *left != 0 {
+            // What became of it is nobody's concern any more, if it is over.
+            if let Err(why @ (HidIoError::Timeout | HidIoError::NoDevice)) =
+                self.finish_out(&ep, &mut left).await
+            {
+                return Err(why);
             }
-            if self.gate.held(PumpGate::UNBOUND) {
-                usb.disarm_interrupt(dci).await;
-                return Err(HidIoError::NoDevice);
-            }
-            if now_ns() >= deadline {
-                if usb.is_legacy() {
-                    // Take the transfer back, so that the next one has room.
-                    let _ = usb.clear_endpoint_halt(ep.ep_addr).await;
-                }
-                return Err(HidIoError::Timeout);
-            }
-            narf_scheduler::yield_now().await;
         }
+        self.device()?
+            .arm_interrupt_out(ep.dci(), payload)
+            .map_err(io_error)?;
+        *left = payload.len() as u32;
+        self.finish_out(&ep, &mut left).await.map(|n| n + skipped)
     }
 
     /// `usbhid_raw_request` → `usbhid_get_raw_report` /
@@ -786,8 +808,13 @@ impl RawBinding {
     /// the endpoints is taken back. On an xHCI it goes with the endpoints.
     async fn stop(&self) {
         self.unregister();
-        // A transfer that is on its way out sees that and gives up its turn.
-        drop(self.transport.out_turn.lock().await);
+        // A report that is on its way out sees that and gives up its turn. One
+        // whose sender has gone away is taken back here.
+        let left = self.transport.sending.lock().await;
+        if let (Some(ep), 1..) = (self.transport.out_ep, *left) {
+            self.usb.disarm_interrupt(ep.dci()).await;
+        }
+        drop(left);
         self.usb.disarm_interrupt(self.in_ep.dci()).await;
     }
 }

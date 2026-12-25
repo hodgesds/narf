@@ -434,6 +434,35 @@ layout, with the parameters `hid_apple.{fnmode,iso_layout,swap_opt_cmd,
 swap_ctrl_cmd,swap_fn_leftctrl}`. `hid.ignore_special_drivers` turns all of it
 off.
 
+### PlayStation controllers
+
+`playstation` is Linux v6.8 `drivers/hid/hid-playstation.c`: DualShock 4 (and
+its USB dongle), DualSense and DualSense Edge, over USB and Bluetooth.
+`hid_generic::probe` leaves the devices for which `playstation::handles` is
+true to it, whether they are on USB or BlueZ makes them through `/dev/uhid`.
+
+- **Starting** is a task, because the answers to its feature requests may come
+  from a process: address, versions, calibration, then the nodes. Reports that
+  come before it is done go to hidraw only. A failure closes the device and
+  registers nothing. An address that is already driven is refused, so one
+  controller on cable and radio is one controller.
+- **Nodes.** The game pad (`BTN_GAMEPAD` layout, `FF_RUMBLE`), "… Motion
+  Sensors" (`INPUT_PROP_ACCELEROMETER`, 1024 per degree a second, 8192 per g,
+  `MSC_TIMESTAMP` in microseconds) and "… Touchpad" (two slots, button pad).
+  Bit 15 of `version` marks the mapping, as in Linux.
+- **Output** is one report at a time, made from everything that changed since
+  the last one, by a task. Reports over Bluetooth carry a CRC-32 whose seed is
+  the transaction's type; one that does not match is dropped.
+- **Around it**: `inputN:rgb:indicator` and `inputN:white:player-1..5` (DualSense)
+  or `inputN:{red,green,blue,global}` (DualShock 4, whose `global` blinks in
+  hardware), `/sys/class/power_supply/ps-controller-battery-<address>`, and
+  `hardware_version` and `firmware_version` of the HID device.
+- **Removal** unregisters all of it before `HidDevice` unregistration returns.
+  If the controller is still starting, or another processor is decoding a
+  report of it, that happens as soon as it is done with it.
+
+The differences from Linux are listed at the top of `playstation/mod.rs`.
+
 ## 6. Dependencies and provenance
 
 narf_lib readiness/synchronization, narf_time sleep, the GPIO and I2C registries,
