@@ -4905,7 +4905,8 @@ local addresses of that namespace only: any other destination is
 set of names for all namespaces whose `net.vsock.ns_mode` is "global", and one
 of its own for each "local" one. A new namespace gets the `child_ns_mode` of the
 one it was made from, which can be set once (`EBUSY`), and to "global" from a
-"global" one only (`EPERM`). AF_VSOCK ports below 1024 need
+"global" one only (`EPERM`); it is written in the namespace itself, a `net.*`
+sysctl like `ip_local_port_range`. AF_VSOCK ports below 1024 need
 CAP_NET_BIND_SERVICE (`EACCES`).
 
 What waits at a receiver is limited. An MPTCP stream holds half of the
