@@ -2919,6 +2919,9 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
         for addr in crate::ipv6::addrs::list_iface_in(net_ns_id, "lo") {
             crate::ipv6::addrs::remove_in(net_ns_id, "lo", &addr.addr);
         }
+        if changed {
+            crate::route::device_down(net_ns_id, "lo");
+        }
     }
     Some(changed)
 }
@@ -3085,26 +3088,23 @@ impl Ipv4Egress {
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
-    ethernet_route_marked_in(net_ns_id, dst, oif, 0)
+    let flow = crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst));
+    ethernet_route_for(flow, oif)
 }
 
-/// [`ethernet_route_in`] with `flowi4_mark` (SO_MARK fwmark policy
-/// routing, #4093).
-pub(crate) fn ethernet_route_marked_in(
-    net_ns_id: u64,
-    dst: [u8; 4],
-    oif: u32,
-    mark: u32,
-) -> Option<Ipv4Egress> {
+/// [`ethernet_route_in`] for packets with a mark (SO_MARK fwmark policy
+/// routing, #4093) or a type of service, or to the link only.
+pub(crate) fn ethernet_route_for(flow: crate::route::Flow4<'_>, oif: u32) -> Option<Ipv4Egress> {
+    let (net_ns_id, dst) = (flow.net_ns_id, flow.dst.0);
     if oif != 0 {
         let dev = by_index_in(net_ns_id, oif)?;
-        let route =
-            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
+        let route = crate::route::route_lookup_flow(&crate::route::Flow4 {
+            oif: Some(&dev.name),
+            ..flow
+        })?;
         return Some(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) =
-        crate::route::route_lookup_marked_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), mark)
-    {
+    if let Some(route) = crate::route::route_lookup_flow(&flow) {
         if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
             if dev.link_layer == LinkLayer::Ethernet {
                 return Some(Ipv4Egress::from_route(dev, route));
@@ -3221,6 +3221,11 @@ pub(crate) struct Ipv4Flow {
 }
 
 impl NetIfaceSnapshot {
+    /// `!netif_carrier_ok`: the driver has said that there is no carrier.
+    pub(crate) fn no_carrier(&self) -> bool {
+        self.carrier_known && !self.carrier
+    }
+
     /// The driver's transmit-queue contract, if it implements one.
     pub fn tx_backpressure(&self) -> Option<&Arc<dyn crate::txq::TxBackpressure>> {
         self.tx_backpressure.as_ref()
@@ -4843,6 +4848,7 @@ pub fn set_link_metadata(
     };
     let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -4873,6 +4879,7 @@ pub fn set_link_metadata_for(
     };
     let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -4920,6 +4927,7 @@ pub fn withdraw_link_metadata_for(expected: &NetIfaceSnapshot) -> bool {
     };
     let changed = update_link_metadata(entry, false, None, None);
     drop(guard);
+    tell_routes(changed.as_ref());
     drop(_capture);
     notify_state_change(changed);
     true
@@ -5030,15 +5038,23 @@ pub(crate) fn registration_owner_matches(
     }
 }
 
-/// Returns the device for a NETDEV_CHANGE when the carrier changed while
-/// the device is up (`linkwatch_do_dev` → `netif_state_change`).
+/// A device whose carrier is another one than before, or known only now.
+struct CarrierChange {
+    dev: NetIfaceSnapshot,
+    /// Whether it is one of an up device, which others hear of
+    /// (`linkwatch_do_dev` → `netif_state_change`).
+    notify: bool,
+}
+
+/// Store what a driver tells of the link of its device.
 fn update_link_metadata(
     entry: &mut NetIfaceEntry,
     carrier: bool,
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
-) -> Option<NetIfaceSnapshot> {
+) -> Option<CarrierChange> {
     let changed = entry.carrier != carrier;
+    let told = changed || !entry.carrier_known;
     entry.carrier_known = true;
     if entry.carrier != carrier {
         entry.carrier = carrier;
@@ -5051,15 +5067,26 @@ fn update_link_metadata(
     }
     entry.speed_mbps = carrier.then_some(speed_mbps).flatten();
     entry.duplex = carrier.then_some(duplex).flatten();
-    (changed && entry.link_up).then(|| snapshot(entry))
+    told.then(|| CarrierChange {
+        dev: snapshot(entry),
+        notify: changed && entry.link_up,
+    })
+}
+
+/// The routes out of a device follow its carrier. Under PUBLISH, as the change
+/// itself, so that they hear of changes in their order.
+fn tell_routes(change: Option<&CarrierChange>) {
+    if let Some(CarrierChange { dev, .. }) = change {
+        crate::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
+    }
 }
 
 /// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
 /// reported on an up device: `dev_activate` / `dev_deactivate`, then
 /// `netif_state_change`: NETDEV_CHANGE and the `RTM_NEWLINK` multicast
 /// (`rtmsg_ifinfo`) that tells netlink listeners the new carrier.
-fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
-    if let Some(dev) = dev {
+fn notify_state_change(change: Option<CarrierChange>) {
+    if let Some(CarrierChange { dev, notify: true }) = change {
         crate::txq::linkwatch_do_dev(&dev);
         crate::netdev_notifier::call_netdevice_notifiers(
             crate::netdev_notifier::NETDEV_CHANGE,
@@ -5342,9 +5369,22 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// [`add_addr`]; `prefix_route` false is an address added with
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
-    crate::ifaddr::iface_add_addr_with(
+    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route);
+}
+
+/// [`add_addr_with`] for an address whose link leads to `peer`
+/// (`ip addr add ADDR peer PEER`).
+pub(crate) fn add_peer_addr(
+    iface_name: &str,
+    addr: [u8; 4],
+    peer: [u8; 4],
+    prefix_len: u8,
+    prefix_route: bool,
+) {
+    crate::ifaddr::iface_add_peer(
         iface_name,
         crate::ipv4::Ipv4Addr(addr),
+        crate::ipv4::Ipv4Addr(peer),
         prefix_len,
         prefix_route,
     );

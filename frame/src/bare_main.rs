@@ -7900,6 +7900,15 @@ fn boot_userspace_init() {
                     "sigwake_wait_glibc",
                     narf_verification::NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF,
                 ),
+                // SA_RESTART for a wait for a child, and sa_mask.
+                (
+                    "sigaction_wait_smoke",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_ELF,
+                ),
+                (
+                    "sigaction_wait_glibc",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF,
+                ),
                 // flock(2) release on last close / exec CLOEXEC / fork share,
                 // per-inode conflicts (fish's history lock), musl + glibc.
                 (
