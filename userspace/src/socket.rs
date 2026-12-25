@@ -3315,6 +3315,7 @@ impl SocketFile {
             register_uevent_readiness(&self.uevent_readiness);
         }
         self.netlink_uevent_subscribed.store(on, Ordering::Release);
+        self.listen_to_uevents();
     }
 
     /// The uevents of this socket's network namespace.
@@ -3330,9 +3331,9 @@ impl SocketFile {
             .as_ref()
             .is_some_and(|ns| ns.owner_user_ns().is_initial())
         {
-            return UeventScope::Untagged;
+            return UeventScope::Namespace(self.net_ns_id());
         }
-        UeventScope::Nothing
+        UeventScope::OwnDevices(self.net_ns_id())
     }
 
     fn bind_netlink(&self, addr: &SockAddr) -> SocketOpResult {
@@ -9751,16 +9752,16 @@ impl SocketFile {
                     match &mut *g {
                         SocketState::NetlinkUevent { reader } => {
                             if flags & MSG_PEEK != 0 {
-                                reader.peek(1).into_iter().next()
+                                reader.peek_heard(1).into_iter().next()
                             } else {
-                                reader.drain(1).into_iter().next()
+                                reader.drain_heard(1).into_iter().next()
                             }
                         }
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
                 };
                 match ev {
-                    Some(env) => {
+                    Some((env, nsid)) => {
                         // Boot-bringup diagnostic: WHO consumes each coldplug
                         // uevent. "udevd was never handed the DRM add" and
                         // "udevd read it and wrote no database" are the two
@@ -9798,6 +9799,7 @@ impl SocketFile {
                             }
                         }
                         self.record_kernel_netlink_group(1);
+                        self.record_netlink_nsid(nsid);
                         // Kernel netlink uevent wire format (NUL-separated,
                         // `action@devpath` header) so libudev/udevd parse it.
                         let bytes = env.to_netlink_bytes();

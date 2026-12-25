@@ -1153,7 +1153,8 @@ pub(crate) fn is_wireless(name: &str) -> bool {
         || lookup(name).is_some_and(|dev| dev.link_layer == LinkLayer::Ieee80211Radiotap)
 }
 
-/// Sysfs publication event for post-boot interface lifecycle transitions.
+/// Sysfs publication event for post-boot interface lifecycle transitions, with the
+/// [`sysfs_key`] of the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetSysfsEvent<'a> {
     Added(&'a str),
@@ -1840,10 +1841,6 @@ fn register_inner(
     // this lock.
     dev_conf_event(&name, true);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
-    // Sysfs makes the queues of the initial namespace's devices.
-    if net_ns_id != 0 {
-        crate::rps::register_queues(net_ns_id, ifindex, &name);
-    }
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;
         let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
@@ -1919,7 +1916,7 @@ fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
 /// The RPS and XPS state of a gone device's queues.
 #[inline(never)]
 fn forget_queues(ifindex: u32) {
-    crate::rps::remove_device(ifindex);
+    crate::rps::remove_device(ifindex.into());
     crate::xps::netdev_xps_release(ifindex);
 }
 
@@ -2634,8 +2631,7 @@ pub(crate) fn dev_change_net_namespace_as(
     if !move_net_ns(name, net_ns_id, &ifname) {
         return Err(19);
     }
-    // KOBJ_REMOVE in the old namespace and KOBJ_ADD in the new one: sysfs has the
-    // devices of the initial namespace.
+    // KOBJ_REMOVE in the old namespace and KOBJ_ADD in the new one.
     net_sysfs_notify(NetSysfsEvent::Updated(name));
     // `inetdev_destroy`, then `inetdev_init` in the new namespace.
     reset_dev_conf(name);
@@ -2708,6 +2704,8 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
     let loopback = NAMESPACE_LOOPBACKS.lock().remove(&net_ns_id);
     if let Some(mut lo) = loopback {
         lo.entry.retire_native().notify();
+        crate::rps::remove_device(crate::rps::queue_dev(net_ns_id, LOOPBACK_IFINDEX));
+        net_sysfs_notify(NetSysfsEvent::Removed(&sysfs_key(net_ns_id, "lo")));
     }
     let _capture = monitor::PUBLISH.lock();
     let mut retired = Vec::new();
@@ -2853,6 +2851,36 @@ pub(crate) fn create_namespace_loopback(net_ns_id: u64) {
             entry: namespace_loopback_entry(net_ns_id),
             ipv4: Vec::new(),
         });
+    net_sysfs_notify(NetSysfsEvent::Added(&sysfs_key(net_ns_id, "lo")));
+}
+
+/// What sysfs calls the device `key` of namespace `net_ns_id`
+/// ([`NetSysfsEvent`]): every namespace has a device of the key `lo`, and there is
+/// one sysfs.
+pub fn sysfs_key(net_ns_id: u64, key: &str) -> alloc::borrow::Cow<'_, str> {
+    if net_ns_id != 0 && key == "lo" {
+        // No key has two colons in a row ([`names`]).
+        alloc::format!("lo::{net_ns_id}").into()
+    } else {
+        key.into()
+    }
+}
+
+/// The device that sysfs calls `key` ([`sysfs_key`]).
+pub fn snapshot_by_sysfs_key(key: &str) -> Option<NetIfaceSnapshot> {
+    match key.strip_prefix("lo::").and_then(|id| id.parse().ok()) {
+        Some(net_ns_id) => namespace_loopback_snapshot(net_ns_id),
+        None => lookup(key),
+    }
+}
+
+/// The devices of every namespace that sysfs shows, the loopback devices of the
+/// others among them.
+pub fn snapshot_for_sysfs() -> Vec<NetIfaceSnapshot> {
+    let mut devices = snapshot_every_namespace();
+    let loopbacks = NAMESPACE_LOOPBACKS.lock();
+    devices.extend(loopbacks.values().map(|lo| snapshot(&lo.entry)));
+    devices
 }
 
 /// `net_ns_id`'s own `lo`, or `None` for the initial namespace (whose `lo`

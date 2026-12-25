@@ -4504,10 +4504,25 @@ it.
 An event takes its variables from the lines of the device's `uevent` attribute.
 `uevent::uevent_value(text)` makes a string that a device, its firmware or user
 space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+Every network namespace has its own network devices in sysfs (`net_class.namespace`):
+`NetIfaceInfo::net_ns` tags a device's directory and its link in `/sys/class/net`, and
+a sysfs shows the untagged directories and those of the namespace of the task that
+mounted it (`SysFs::new`, `install_mounter_net_ns`; `SysFs::of_net_ns` for a given
+one). The functions of `Kobject` see it as the initial namespace does. A device that
+moves is removed from the old namespace and added to the new one, with the queues'
+settings as they were.
 `uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
-the network namespace of its socket: `Initial` all of them; `Untagged`, for another
-namespace that the initial user namespace owns, all but those of the classes `net`
-and `ieee80211`; `Nothing` for the rest.
+the network namespace of its socket: `Initial` and `Namespace`, for one that the
+initial user namespace owns, those of its network devices and of everything that has
+no network namespace; `OwnDevices`, for the rest, those of its network devices. The
+events of a namespace's devices are kept apart while a reader listens there, so many
+of them push out none of another namespace. `UeventReader::listen_all(ear)` is for a
+socket with `NETLINK_LISTEN_ALL_NSID`: the `UeventEar` says from which namespaces an
+event is heard, and `drain_heard` gives it once for each with the id of the
+namespace. What was unread before goes into its queue, up to 512 events; the reader is
+told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
+device by its key. `bonding_masters` is an attribute that every namespace has for
+itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,

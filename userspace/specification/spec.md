@@ -4715,7 +4715,9 @@ A netlink socket hears the multicasts of its own network namespace. With
 its opener has CAP_NET_BROADCAST over (`do_one_broadcast`). `recvmsg(2)` then tells
 the id in a `SOL_NETLINK` control message of that type; a message of the own
 namespace has none, unless the namespace has an id for itself. Route, generic, XFRM
-and user messages are covered.
+and user messages are covered, and the kernel's uevents: one about something that has
+no network namespace comes once for each namespace that the initial user namespace
+owns.
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,

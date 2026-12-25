@@ -101,6 +101,12 @@ pub fn peernet2id(net: u64, peer: u64) -> i32 {
     find(&IDS.lock(), net, peer).unwrap_or(NOT_ASSIGNED)
 }
 
+/// The namespaces that `net` has an id for.
+pub fn peers_of(net: u64) -> Vec<u64> {
+    let ids = IDS.lock();
+    ids_of(&ids, net).iter().map(|at| at.peer).collect()
+}
+
 /// `peernet2id_alloc(net, peer)`: `peer` gets an id in `net` if it has none, which
 /// `net` is told of. None is given by or to a namespace that ends.
 pub fn peernet2id_alloc(net: u64, peer: u64) -> i32 {

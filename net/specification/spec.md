@@ -745,9 +745,10 @@ nothing else gets it.
 empty one or one of more than 15 bytes is -ERANGE, and the name ends at the first
 NUL. `try_register_with_context` makes the device in the network namespace
 `net_ns_id`: no other one, the initial one included, sees it, hears of it by
-`NETDEV_REGISTER` or gets an event. Sysfs has the devices of the initial
-namespace, so a device that leaves it is removed there and one that returns is
-added.
+`NETDEV_REGISTER` or gets an event. Sysfs has the devices of every namespace, each
+in the view of its own (`snapshot_for_sysfs`, `snapshot_by_sysfs_key`). It calls them
+by `sysfs_key`, the key but for the `lo` of a namespace. `rps::queue_dev` tells the
+receive queues of that `lo` from those of the others.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -3422,8 +3423,8 @@ egress map's PCP for `skb->priority`.
 
 `ip link add <name> type bond [options]` (`bonding::BOND_LINK_OPS`, default
 name `bond%d`) or `+<name>` written to `/sys/class/net/bonding_masters`
-creates a bond in the caller's network namespace, or in the one the link
-request names: carrier off, a random
+creates a bond in the network namespace of the caller, or in the one that the link
+request names, or in that of the sysfs which the file is in: carrier off, a random
 locally administered address (`NET_ADDR_RANDOM`), mode balance-rr, driver
 info "bonding" with firmware version 2. A bond never changes its namespace
 (-EINVAL) and goes with it. `RTM_DELLINK` and `-<name>` close it, release

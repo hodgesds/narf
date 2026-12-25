@@ -7,7 +7,7 @@
 //! nothing in the kernel has to follow; programs see the new name at once, in
 //! every place that they see one.
 
-use super::{lookup_in, names, net_sysfs_notify, NetSysfsEvent};
+use super::{lookup_in, names, net_sysfs_notify, sysfs_key, NetSysfsEvent};
 use crate::netdev_notifier as nn;
 use crate::netdev_printk::{netdev_printk_in, Level};
 
@@ -58,7 +58,7 @@ pub fn dev_change_name(net_ns_id: u64, key: &str, want: &str) -> Result<(), i32>
 /// `device_rename` (the uevent `move`), then `NETDEV_CHANGENAME`, for which
 /// `rtnetlink_event` sends an `RTM_NEWLINK`.
 fn announce(net_ns_id: u64, key: &str) -> Result<(), i32> {
-    net_sysfs_notify(NetSysfsEvent::Updated(key));
+    net_sysfs_notify(NetSysfsEvent::Updated(&sysfs_key(net_ns_id, key)));
     let dev = lookup_in(net_ns_id, key).ok_or(ENODEV)?;
     crate::netlink_route::rtnetlink_event(nn::NETDEV_CHANGENAME, &dev);
     let ret = nn::call_netdevice_notifiers(nn::NETDEV_CHANGENAME, &dev);
