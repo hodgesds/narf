@@ -35,16 +35,12 @@ use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::local_ports::LocalPorts;
 use crate::pkt::{
     ip_checksum, set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4,
     ETH_HDR_LEN, IPV4_HDR_LEN, IP_PROTO_UDP,
 };
 use crate::pkt_udp::{UdpHeader, UDP_HDR_LEN};
-
-// ── Linux ephemeral range (32768-60999, net/ipv4/inet_connection_sock.c) ──
-// The same range as the userspace `ephemeral_port.rs` and `tcp::core`.
-pub const UDP_EPHEMERAL_MIN: u16 = 32768;
-pub const UDP_EPHEMERAL_MAX: u16 = 60999;
 
 /// Largest UDP payload an IPv4 datagram can carry: 65535 - 20 (IPv4 header)
 /// - 8 (UDP header). See the EMSGSIZE check in `udp_send_inner`.
@@ -363,16 +359,10 @@ fn port_taken(port: u16, net_ns_id: u64) -> bool {
         .any(|(p, socket)| *p == port && socket.net_ns_id == net_ns_id)
 }
 
-/// Allocate a free ephemeral port for `net_ns_id`, looking from a random one
-/// on (`udp_lib_get_port`), so one port says nothing about the next.
+/// Allocate a free port of `net_ns_id`'s `ip_local_port_range`
+/// (`udp_lib_get_port`).
 fn alloc_ephemeral(net_ns_id: u64) -> Option<u16> {
-    let span = u32::from(UDP_EPHEMERAL_MAX - UDP_EPHEMERAL_MIN) + 1;
-    let mut b = [0u8; 4];
-    crate::ip_output::get_random_bytes(&mut b);
-    let first = crate::rps::reciprocal_scale(u32::from_ne_bytes(b), span);
-    (0..span)
-        .map(|i| UDP_EPHEMERAL_MIN + ((first + i) % span) as u16)
-        .find(|&port| !port_taken(port, net_ns_id))
+    LocalPorts::of(net_ns_id, 0).udp_port(|port| port_taken(port, net_ns_id))
 }
 
 // ── Public API ─────────────────────────────────────────────────────
@@ -535,11 +525,11 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
-    crate::icmp_sock::deliver_error_in(net_ns_id, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
+    crate::icmp_sock::deliver_error_in(net_ns_id, 0, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
 }
 
-/// Bind a new UDP socket to `local`. If `local.port == 0`, an
-/// ephemeral port in 32768-60999 is allocated. Returns `Arc<UdpSocket>`.
+/// Bind a new UDP socket to `local`. If `local.port == 0`, a
+/// port of `ip_local_port_range` is allocated. Returns `Arc<UdpSocket>`.
 /// Mirrors Linux `udp_lib_get_port` (net/ipv4/udp.c:253+).
 pub fn udp_bind(local: SocketAddrV4, options: UdpOptions) -> Result<Arc<UdpSocket>, UdpError> {
     udp_bind_in(0, local, options)
@@ -1338,8 +1328,9 @@ fn smoke_udp_bind_ephemeral_port_range() -> TestResult {
     };
     let p = sock.local.port;
     udp_close(&sock);
-    if !(UDP_EPHEMERAL_MIN..=UDP_EPHEMERAL_MAX).contains(&p) {
-        return TestResult::Fail("ephemeral port outside Linux 32768-60999 range");
+    let (low, high) = crate::local_ports::range(0);
+    if !(low..=high).contains(&p) {
+        return TestResult::Fail("port outside ip_local_port_range");
     }
     TestResult::Pass
 }

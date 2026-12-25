@@ -487,6 +487,37 @@ pub fn lookup(dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
     lookup_in(0, dst, scope_iface)
 }
 
+/// What an output device (`flowi6_oif`) means to a lookup.
+#[derive(Clone, Copy)]
+enum Oif<'a> {
+    /// None was given.
+    Any,
+    /// Of the routes that are equally good, one out of this device
+    /// (`rt6_score_route`).
+    Prefer(&'a str),
+    /// No route out of another device counts (`RT6_LOOKUP_F_IFACE`).
+    Only(&'a str),
+}
+
+/// [`lookup_in`] for a socket bound to the device `oif`: the most specific
+/// route out of that device (`ip6_route_output_flags` with
+/// `sk_bound_dev_if`). Without one, `dst` is not reachable.
+pub fn lookup_on_in(net_ns_id: u64, dst: &[u8; 16], oif: &str) -> NextHop {
+    if super::addrs::scope_of(dst) == AddrScope::LinkLocal || dst[0] == 0xFF {
+        return NextHop::Direct(String::from(oif));
+    }
+    first_hop(net_ns_id, dst, Oif::Only(oif))
+}
+
+/// [`lookup_in`] for an answer that no socket sends (`tcp_v6_send_response`):
+/// `oif` decides between routes that are equally good.
+pub(crate) fn lookup_preferring_in(net_ns_id: u64, dst: &[u8; 16], oif: &str) -> NextHop {
+    if super::addrs::scope_of(dst) == AddrScope::LinkLocal || dst[0] == 0xFF {
+        return NextHop::Direct(String::from(oif));
+    }
+    first_hop(net_ns_id, dst, Oif::Prefer(oif))
+}
+
 pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
     // Link-local — always direct, scope required.
     if super::addrs::scope_of(dst) == AddrScope::LinkLocal {
@@ -510,7 +541,12 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
             }
         };
     }
-    let Some((iface, gateway)) = table_lookup(net_ns_id, dst) else {
+    first_hop(net_ns_id, dst, Oif::Any)
+}
+
+/// The next hop of the route to `dst`, or where a redirect moved it.
+fn first_hop(net_ns_id: u64, dst: &[u8; 16], oif: Oif<'_>) -> NextHop {
+    let Some((iface, gateway)) = table_lookup(net_ns_id, dst, oif) else {
         return NextHop::Unreachable;
     };
     let Some(router) = gateway else {
@@ -530,12 +566,16 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
 }
 
 /// `fib6_table_lookup`: the interface and gateway of the route to `dst`.
-fn table_lookup(net_ns_id: u64, dst: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
+fn table_lookup(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+) -> Option<(String, Option<[u8; 16]>)> {
     let mut ask = false;
     let found = {
         let routes = ROUTES.of(net_ns_id);
         let mut g = routes.lock();
-        choose(&mut g, net_ns_id, dst, &mut ask)
+        choose(&mut g, net_ns_id, dst, oif, &mut ask)
             .map(|at| (g[at].route.iface.clone(), g[at].route.gateway))
     };
     if ask {
@@ -555,25 +595,28 @@ fn choose(
     routes: &mut [NamespacedRoute],
     net_ns_id: u64,
     dst: &[u8; 16],
+    oif: Oif<'_>,
     ask: &mut bool,
 ) -> Option<usize> {
     let now = monotonic_ns();
     let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
-        find_rr_leaf(routes, net_ns_id, dst, now, Some(ask))
+        find_rr_leaf(routes, net_ns_id, dst, oif, now, Some(ask))
     } else {
         None
     };
-    answering.or_else(|| find_rr_leaf(routes, net_ns_id, dst, now, None))
+    answering.or_else(|| find_rr_leaf(routes, net_ns_id, dst, oif, now, None))
 }
 
 /// `rt6_select` for one prefix length after the other: of the routes with the
 /// lowest metric, else of all others, the first of the highest preference that
-/// has not expired. With `ask`, one whose router is silent does not count, and
-/// `ask` is set if that router is to be asked again (`rt6_probe`).
+/// has not expired, one out of the device that `oif` prefers before others.
+/// With `ask`, one whose router is silent does not count, and `ask` is set if
+/// that router is to be asked again (`rt6_probe`).
 fn find_rr_leaf(
     routes: &mut [NamespacedRoute],
     net_ns_id: u64,
     dst: &[u8; 16],
+    oif: Oif<'_>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<usize> {
@@ -593,6 +636,9 @@ fn find_rr_leaf(
             Some((l, _)) if l == len => Some((len, None)),
             _ => Some((len, Some(metric))),
         };
+        if matches!(oif, Oif::Only(name) if r.route.iface != name) {
+            continue;
+        }
         // `fib6_check_expired`.
         if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
             continue;
@@ -606,7 +652,8 @@ fn find_rr_leaf(
             continue;
         }
         // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
-        let score = r.route.pref ^ 2;
+        let preferred = matches!(oif, Oif::Prefer(name) if r.route.iface == name);
+        let score = ((r.route.pref ^ 2) << 1) | u8::from(preferred);
         if best.is_none_or(|(_, highest)| score > highest) {
             best = Some((at, score));
         }
@@ -768,7 +815,7 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
         }
     }
     for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
-        let Some(at) = choose(&mut routes, net_ns_id, &dst, &mut false) else {
+        let Some(at) = choose(&mut routes, net_ns_id, &dst, Oif::Any, &mut false) else {
             continue;
         };
         let from = &routes[at].route;
@@ -847,7 +894,7 @@ mod silent_router_tests {
             (SINCE + ROUTER_PROBE_NS + 1, false),
         ] {
             let mut ask = false;
-            let found = find_rr_leaf(&mut routes, NS, &[0x20; 16], now, Some(&mut ask));
+            let found = find_rr_leaf(&mut routes, NS, &[0x20; 16], Oif::Any, now, Some(&mut ask));
             if found.is_some() {
                 return TestResult::Fail("a silent router counted as one that answers");
             }
@@ -855,7 +902,7 @@ mod silent_router_tests {
                 return TestResult::Fail("a silent router is not asked again once a minute");
             }
         }
-        if find_rr_leaf(&mut routes, NS, &[0x20; 16], SINCE, None) != Some(0) {
+        if find_rr_leaf(&mut routes, NS, &[0x20; 16], Oif::Any, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");
         }
         TestResult::Pass
