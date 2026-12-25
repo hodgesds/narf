@@ -61,8 +61,6 @@ pub const METHODID_DEVS: u32 = 0x5356_4544;
 pub const UNSUPPORTED_METHOD: u32 = 0xFFFF_FFFE;
 /// `ASUS_WMI_DSTS_PRESENCE_BIT`.
 pub const DSTS_PRESENCE_BIT: u32 = 0x0001_0000;
-/// `ASUS_FAN_BOOST_MODES_MASK`: the overboost and silent mode bits.
-const FAN_BOOST_MODES_MASK: u32 = 0x03;
 
 // ── Thermal throttle policy ───────────────────────────────────────────
 
@@ -503,14 +501,6 @@ pub fn init() {
             set: profile_set,
         });
         let _ = set_throttle_policy(ThrottlePolicy::Balanced);
-    }
-    // `fan_boost_mode_check_present`: present with at least one mode
-    // bit. The fan boost mode is exposed as a CoolingDevice so the
-    // thermal governor can drive it (#911).
-    if get_devstate(DEVID_FAN_BOOST)
-        .is_ok_and(|v| v & DSTS_PRESENCE_BIT != 0 && v & FAN_BOOST_MODES_MASK != 0)
-    {
-        crate::fan::register_asus_fan();
     }
     // `asus_wmi_battery_init`: the RSOC charge threshold.
     if let Some(wm) = g.method_path() {

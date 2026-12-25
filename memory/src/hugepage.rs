@@ -619,7 +619,8 @@ fn plan_policy(policy: Mempolicy, local: usize) -> Result<HugePolicyPlan, HugeAl
         policy.home_node as usize
     };
     let preferred = match policy.mode {
-        MPOL_BIND | MPOL_PREFERRED if requested != 0 => requested.trailing_zeros() as usize,
+        MPOL_PREFERRED if requested != 0 => requested.trailing_zeros() as usize,
+        MPOL_BIND => crate::mempolicy::nearest_node(requested, anchor).unwrap_or(anchor),
         MPOL_PREFERRED_MANY if requested != 0 => anchor,
         MPOL_INTERLEAVE if requested != 0 => {
             crate::mempolicy::next_interleave_node(requested, policy.interleave_index)
@@ -629,9 +630,9 @@ fn plan_policy(policy: Mempolicy, local: usize) -> Result<HugePolicyPlan, HugeAl
         }
         _ => anchor,
     };
-    let candidates = if policy.mode == MPOL_BIND
-        || (matches!(policy.mode, MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE) && requested != 0)
-    {
+    // `huge_node`: only a binding filters the nodes. An interleave policy
+    // names the first one to try.
+    let candidates = if policy.mode == MPOL_BIND {
         requested
     } else {
         allowed
