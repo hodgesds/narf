@@ -354,6 +354,15 @@ impl MountObject {
             if n == target.len() {
                 return Err(ENAMETOOLONG);
             }
+            // `pick_link`.
+            let (link_fs, mnt_flags) = match base.covering(&selected_path) {
+                Some(mount) => (&mount.fs, mount.flags),
+                None => (&base.fs, base.flags),
+            };
+            narf_filesystem::atime::touch_atime(&*file, mnt_flags, || {
+                use narf_filesystem::sb_flags;
+                sb_flags::of(link_fs) & sb_flags::RDONLY == 0
+            });
             let target = core::str::from_utf8(&target[..n]).map_err(|_| ENOENT)?;
             if target.is_empty() {
                 return Err(ENOENT);
@@ -2081,6 +2090,19 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     ctx.set_return(ok(0));
 }
 
+/// `touch_atime` of `dir`, the root of the detached mount `id`. LINUX-GAP: once
+/// `move_mount` has attached it, its descriptor does not know the mount, and
+/// reads through that move no time.
+pub(crate) fn detached_root_accessed(id: u64, dir: &dyn narf_filesystem::DirOps) {
+    use narf_filesystem::sb_flags;
+    let mount = with_mounts(|m| m.get(&id).map(|mount| (mount.flags, mount.fs.clone())));
+    if let Some((flags, fs)) = mount {
+        narf_filesystem::atime::touch_dir_atime(dir, flags, || {
+            sb_flags::of(&fs) & sb_flags::RDONLY == 0
+        });
+    }
+}
+
 /// `open_tree(dfd, path, flags)` → an O_PATH fd to `path`, or a detached
 /// mount fd when `OPEN_TREE_CLONE` requests a clone for `move_mount`.
 pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
@@ -2428,9 +2450,7 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
 /// This used to validate and then return 0 without touching anything, which
 /// is the worst of the three possible answers: a caller that asked for
 /// `MOUNT_ATTR_RDONLY` was told it succeeded and got a writable mount. The
-/// four attributes NARF's mount table carries are applied now; the rest are
-/// accepted-and-unapplied for the reason stated below, which is the same
-/// reason `mount(2)` already documents for `MS_RELATIME`.
+/// attributes are applied to the mount now ([`apply_mount_attr`]).
 ///
 /// The target is found as `user_path_at(dfd, path, ...)` then
 /// `do_mount_setattr`'s `if (!path_mounted(path)) return -EINVAL;`: a
@@ -2546,9 +2566,8 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
 /// carries the whole `MOUNT_ATTR__ATIME` (validated above), both
 /// `MNT_RELATIME` and `MNT_NOATIME` are cleared and exactly the one
 /// `attr_set` names is set — nothing for `STRICTATIME`. `NODIRATIME` is an
-/// ordinary bit. They are recorded and reported (mountinfo, statmount);
-/// LINUX-GAP: NARF's filesystems do not maintain `atime` from reads, so the
-/// policy has nothing to relax.
+/// ordinary bit. They are reported (mountinfo, statmount), and each read goes by
+/// them (`narf_filesystem::atime`).
 fn apply_mount_attr(path: &str, attr: &MountAttr, recursive: bool) -> Result<(), i64> {
     current_change_mount_flags(path, recursive, &|flags| {
         mount_attr_to_mnt_flags(flags, attr)

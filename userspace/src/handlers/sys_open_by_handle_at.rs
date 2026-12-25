@@ -9,7 +9,13 @@ use super::*;
 /// `len` bytes at `fid` names, on the cgroupfs that the directory `mount_fd` is
 /// of. `ESTALE` when it is gone, or when that mount does not show it.
 #[cfg(feature = "cgroup")]
-fn open_kernfs_handle(task: u64, mount_fd: i64, fid: u64, len: usize) -> Result<u32, i64> {
+fn open_kernfs_handle(
+    task: u64,
+    mount_fd: i64,
+    fid: u64,
+    len: usize,
+    flags: u64,
+) -> Result<u32, i64> {
     use narf_filesystem::cgroupfs::{cgroup_by_id, cgroup_path};
     if len < 8 {
         return Err(ESTALE);
@@ -37,7 +43,7 @@ fn open_kernfs_handle(task: u64, mount_fd: i64, fid: u64, len: usize) -> Result<
     };
     let path = path.trim_end_matches('/');
     match stat_ino_path_dir_aware_ext(path, false) {
-        Ok((_, ino, ..)) if ino == id => fanotify_open_object(task, path),
+        Ok((_, ino, ..)) if ino == id => fanotify_open_object(task, path, flags),
         _ => Err(ESTALE),
     }
 }
@@ -138,7 +144,7 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
     }
     #[cfg(feature = "cgroup")]
     if htype == FILEID_KERNFS {
-        let opened = open_kernfs_handle(current_task_id(), mount_fd, a.arg1 + 8, hbytes);
+        let opened = open_kernfs_handle(current_task_id(), mount_fd, a.arg1 + 8, hbytes, a.arg2);
         ctx.set_return(match opened {
             Ok(fd) => SyscallReturn::ok(u64::from(fd)),
             Err(errno) => errno_ret(errno),
@@ -164,7 +170,7 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    ctx.set_return(match fanotify_open_object(current_task_id(), &path) {
+    ctx.set_return(match fanotify_open_object(current_task_id(), &path, a.arg2) {
         Ok(fd) => SyscallReturn::ok(u64::from(fd)),
         Err(errno) => errno_ret(errno),
     });

@@ -535,6 +535,14 @@ nanoseconds, btrfs nanoseconds, FAT 2 s, exFAT 10 ms with UTC offset, udf
 microseconds with timezone, iso9660 recording date with GMT offset, whole
 seconds for minix/squashfs/jffs2/9P2000, nanoseconds for ubifs). Times before the epoch clamp to 0.
 
+`atime::touch_atime` moves the access time. The VFS calls it where Linux does
+(read, splice, mmap, getdents, readlink, a followed link, exec), with the flags
+of the mount: `noatime`, `nodiratime`, `relatime` (the default of every mount)
+or `strictatime`. `O_NOATIME`, `chattr +A` and a read-only mount or superblock
+keep it. A filesystem answers `FileOps::atime_needs_update` and
+`update_atime`, and their `DirOps` twins, or has no access times. ext2/3/4 and
+tmpfs do; `FileOps::read` alone never moves one.
+
 `devfs::register_provider(DeviceProvider)` registers a named device family with
 file lookup, directory lookup and enumeration callbacks. Replacement is
 idempotent; `unregister_provider` removes the family from every devtmpfs view.

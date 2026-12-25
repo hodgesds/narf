@@ -811,6 +811,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // the shared-page cache and `truncate_file_mappings`' identity match
     // all name the one file this mapping will ever fault from. Files
     // that are not switchable wrappers return their own reference.
+    let opened_ops = file.as_ref().map(|(ops, _)| Arc::clone(ops));
     let file = file.map(|(ops, status_flags)| {
         let pinned = ops.mmap_pinned_file(Arc::clone(&ops));
         (pinned, status_flags)
@@ -828,6 +829,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let description = file.as_ref().and_then(|_| {
         fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten()
     });
+    // Every `->mmap` of a file in the page cache ends in `file_accessed`.
+    let accessed = || {
+        if let (Some(description), Some(ops)) = (&description, &opened_ops) {
+            description.accessed(&**ops);
+        }
+    };
     // Held until the mapping has it.
     let writer = (description.as_ref()).and_then(|description| description.write_count());
     let provenance = file.as_ref().map(|(ops, _)| {
@@ -1384,6 +1391,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
+                accessed();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -1495,6 +1503,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // still reach them.
                 // Registration was committed atomically with VMA publication
                 // by `publish_current_mapping` above.
+                accessed();
                 crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
@@ -2048,6 +2057,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // page-aligned range remains registered.
         let _ = unsafe { as_ref.materialize_range(VirtAddr::new(base), len) };
     }
+    accessed();
     crate::perf_event::on_mmap(
         current_task_id(),
         if anonymous { -1 } else { fd },
