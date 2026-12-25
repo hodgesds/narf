@@ -28,6 +28,7 @@
 //! (`__xfrm_policy_check`) against the SAs a packet was decapsulated
 //! with.
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -352,6 +353,8 @@ impl Default for Spd {
 impl Spd {
     /// `xfrm_gen_index` (`dir` 0..5: socket policies use `3 + dir`).
     pub fn gen_index(&mut self, dir: u8, mut index: u32) -> u32 {
+        // Read once, when the first index tried is taken.
+        let mut held: Option<BTreeSet<u32>> = None;
         loop {
             let idx = if index == 0 {
                 let i = self.idx_generator | u32::from(dir);
@@ -363,10 +366,16 @@ impl Spd {
                 i
             };
             let idx = if idx == 0 { 8 } else { idx };
-            let taken = self.pols.iter().flatten().any(|p| p.index() == idx)
-                || super::sock::index_in_use(idx);
-            if !taken {
+            let all = || self.pols.iter().flatten().map(|p| p.index());
+            let taken = match &held {
+                Some(held) => held.contains(&idx),
+                None => all().any(|i| i == idx),
+            };
+            if !taken && !super::sock::index_in_use(idx) {
                 return idx;
+            }
+            if held.is_none() {
+                held = Some(all().collect());
             }
         }
     }
@@ -384,8 +393,9 @@ impl Spd {
 impl NetXfrm {
     /// `xfrm_policy_insert`: `excl` (NEWPOLICY) refuses a policy with the
     /// same type, `if_id`, selector and mark (`-EEXIST`); otherwise
-    /// (UPDPOLICY) it replaces it and keeps its index. Returns the
-    /// replaced policy.
+    /// (UPDPOLICY) it replaces it and keeps its index. `-ENOMEM` when the
+    /// namespace is full ([`super::MAX_ENTRIES`]). Returns the replaced
+    /// policy.
     pub fn policy_insert(
         &self,
         dir: u8,
@@ -410,6 +420,7 @@ impl NetXfrm {
         let index = match &old {
             Some(o) => o.index(),
             None => {
+                super::check_room(self.net_ns_id, spd.pols.iter().map(Vec::len).sum())?;
                 let want = pol.index();
                 spd.gen_index(dir, want)
             }
@@ -498,6 +509,31 @@ impl NetXfrm {
     /// `xfrm_policy_delete`.
     pub fn policy_delete(&self, dir: u8, pol: &Arc<XfrmPolicy>) -> bool {
         self.policy_unlink(dir, pol)
+    }
+
+    /// [`NetXfrm::policy_delete`] of all of `gone` in one pass over the SPD.
+    /// Returns those that this call removed, with their direction.
+    fn policies_delete(&self, gone: Vec<Arc<XfrmPolicy>>) -> Vec<(u8, Arc<XfrmPolicy>)> {
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let ids: BTreeSet<usize> = gone.iter().map(|p| Arc::as_ptr(p) as usize).collect();
+        let mut removed = Vec::with_capacity(gone.len());
+        for (dir, v) in (0u8..).zip(self.spd.lock().pols.iter_mut()) {
+            v.retain(|p| {
+                let keep = !ids.contains(&(Arc::as_ptr(p) as usize));
+                if !keep {
+                    removed.push((dir, p.clone()));
+                }
+                keep
+            });
+        }
+        for (_, p) in &removed {
+            p.kill();
+            super::device::policy_release(p);
+        }
+        super::active_sub(removed.len());
+        removed
     }
 
     /// `xfrm_policy_byid`.
@@ -616,6 +652,7 @@ impl NetXfrm {
 /// `xfrm_policy_timer` for every policy of `n` at `now`.
 pub(crate) fn policy_tick(n: &NetXfrm, now: u64) {
     const XFRM_KM_TIMEOUT: u64 = 30;
+    let mut gone = Vec::new();
     for (dir, p) in n.policies() {
         if p.is_dead() || !p.lft.has_time() {
             continue;
@@ -633,9 +670,7 @@ pub(crate) fn policy_tick(n: &NetXfrm, now: u64) {
         let hard = (lft.hard_add_expires_seconds != 0 && lft.hard_add_expires_seconds + add <= now)
             || (lft.hard_use_expires_seconds != 0 && lft.hard_use_expires_seconds + used <= now);
         if hard {
-            if n.policy_delete(dir, &p) {
-                super::netlink::notify_polexpire(n.net_ns_id, &p, dir, true);
-            }
+            gone.push(p);
             continue;
         }
         let soft = (lft.soft_add_expires_seconds != 0 && lft.soft_add_expires_seconds + add <= now)
@@ -654,6 +689,9 @@ pub(crate) fn policy_tick(n: &NetXfrm, now: u64) {
                 super::netlink::notify_polexpire(n.net_ns_id, &p, dir, false);
             }
         }
+    }
+    for (dir, p) in n.policies_delete(gone) {
+        super::netlink::notify_polexpire(n.net_ns_id, &p, dir, true);
     }
 }
 

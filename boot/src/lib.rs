@@ -46,6 +46,7 @@ pub use firmware::{
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
 pub use narf_boot_protocol::kexec;
+pub use narf_boot_protocol::kexec_admission;
 
 /// Bootloader-supplied kernel command-line as a `&'static str`.
 /// Empty before the per-arch `parse_raw` runs, or when the loader

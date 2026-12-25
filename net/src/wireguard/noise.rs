@@ -507,14 +507,15 @@ impl Handshake {
     }
 
     /// Build a handshake initiation (MACs left zero for the cookie layer)
-    /// with `local_index` as its sender index and `timestamp` (TAI64N).
+    /// with `local_index` as its sender index and `timestamp` (TAI64N). `None`
+    /// also until the random pool is seeded.
     pub fn create_initiation(
         &mut self,
         identity: &StaticIdentity,
         local_index: u32,
         timestamp: &[u8; TIMESTAMP_LEN],
     ) -> Option<[u8; INIT_LEN]> {
-        self.create_initiation_with(identity, local_index, timestamp, dh_generate())
+        self.create_initiation_with(identity, local_index, timestamp, dh_generate()?)
     }
 
     /// [`Self::create_initiation`] with a given ephemeral private key
@@ -617,9 +618,10 @@ impl Handshake {
         true
     }
 
-    /// Build the response to a consumed initiation (MACs left zero).
+    /// Build the response to a consumed initiation (MACs left zero). `None`
+    /// also until the random pool is seeded: the initiator asks again.
     pub fn create_response(&mut self, local_index: u32) -> Option<[u8; RESP_LEN]> {
-        self.create_response_with(local_index, dh_generate())
+        self.create_response_with(local_index, dh_generate()?)
     }
 
     /// [`Self::create_response`] with a given ephemeral private key

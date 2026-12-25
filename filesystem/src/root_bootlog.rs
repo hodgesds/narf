@@ -83,8 +83,7 @@ async fn open(fs: &dyn FsInstance) -> Result<Log, FsError> {
             Err(FsError::NotFound) => {}
             Err(e) => return Err(e),
         }
-        let file = dir.create(&name).await?;
-        file.set_perms(0o600).await?;
+        let file = dir.create_with_attrs(&name, 0o600, 0, 0).await?;
         let mut log = Log {
             file,
             offset: 0,

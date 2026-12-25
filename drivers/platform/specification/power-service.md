@@ -25,7 +25,12 @@ bounded attempt per install; unrelated address spaces, other controllers and
 broad `_INI` execution are excluded. Missing `_REG` is allowed; evaluation
 failure is logged and does not fabricate successful telemetry. Repeated EC
 initialization returns without reconnecting regions or replacing the EC.
+It first turns every GPE off. `ec::enable_gpes()`, the last ACPI initcall,
+enables those with a method (`narf_aml::gpe::update_all_gpes`).
 
+The EC's own GPE does not queue work by itself: its interrupt advances the
+command in progress, and only `SCI_EVT` has the drain task ask for events, one
+query for each (`narf_aml::ec_transaction`).
 
 `power_service::init` delegates its already-issued Power grant to
 `power::pci_wake::install_authority`, alongside the existing service action
@@ -34,8 +39,8 @@ executor and state providers. Wireless drivers receive no ambient Power grant.
 `ec::dispatch_sci` reads real fixed-FADT status and calls the allocation-free
 `power::pci_wake::note_gpe_irq` for each observed GPE before its deferred
 dispatch. It turns the GPE off until the task has served it, and the handler
-reports `IrqStatus::None` when no enabled event was found. Ordinary EC/AML/subscriber work retains its task-context path;
-entering a parked CPU does not depend on that task being scheduled.
+reports `IrqStatus::None` when no enabled event was found. Ordinary
+EC/AML/subscriber work retains its task-context path; entering a parked CPU does not depend on that task being scheduled.
 
 Platform suspend/freeze service actions schedule the corresponding async
 power coordinator with the composition root's existing Invoke authority.

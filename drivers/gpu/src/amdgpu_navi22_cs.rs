@@ -546,7 +546,7 @@ impl Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, FsError::Canceled);
@@ -635,7 +635,7 @@ impl Submitter {
         let vm = &job.vm;
         let submission = &job.submission;
         let health = &job.health;
-        if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+        if health.lost_vram() {
             health.mark_canceled();
             return Err(FsError::Canceled);
         }
@@ -716,7 +716,7 @@ impl Submitter {
                     return Err(FsError::Canceled);
                 }
                 let boot = owner.owner().ok_or(FsError::NoDevice)?;
-                if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+                if health.lost_vram() {
                     health.mark_canceled();
                     return Err(FsError::Canceled);
                 }
@@ -852,7 +852,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }

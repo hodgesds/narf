@@ -11,10 +11,12 @@ use crate::mt7921::firmware_transport::{RadioInfo, ScanBss};
 use alloc::vec::Vec;
 use narf_wireless::{scan::BssInfo, AssociateRequest, ScanRequest, WirelessError};
 
+/// Ethernet II or 802.3 data of this station that its data path sends. An
+/// 802.3 frame (a length in place of the type) needs a body.
 pub(crate) fn transmit_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
     (14..=1514).contains(&bytes.len())
         && bytes[6..12] == local
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
+        && (bytes.len() > 14 || u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600)
         && bytes[12..14] != [0x88, 0x8e]
 }
 

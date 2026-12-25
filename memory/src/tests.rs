@@ -4917,6 +4917,7 @@ fn smoke_memory_grow_region_refuses_huge_tail() -> TestResult {
     if unsafe {
         a.map_huge_region(HugeRegion {
             base: VirtAddr::new(HUGE_VA),
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -7251,6 +7252,7 @@ fn smoke_hugepage_1g_reserve_picks_aligned_chunk() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 0,
             len: HUGEPAGE_1G_BYTES,
             perms: RegionPerms::READ,
             size: crate::hugepage::HugeSize::G1,
@@ -7361,6 +7363,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 0,
             len: 2 * HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: crate::hugepage::HugeSize::M2,
@@ -7409,6 +7412,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 5,
             len: 2 * HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: crate::hugepage::HugeSize::M2,
@@ -7442,7 +7446,37 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if aspace.mapped_page_size(probe) != Some(HUGEPAGE_2M_BYTES) {
         return TestResult::Fail("2M mapping reported the wrong leaf size");
     }
-    if aspace.unmap_huge_region(VirtAddr::new(USER_VA)).is_err() {
+    // A policy finds each huge page by its place in the mapped file, in a part
+    // cut off too. No node takes the pages, so nothing moves.
+    if aspace
+        .mprotect_range(conflict_va, HUGEPAGE_2M_BYTES, RegionPerms::READ)
+        .is_err()
+    {
+        return TestResult::Fail("splitting the 2M mapping failed");
+    }
+    let places = core::cell::Cell::new((0u64, 0u64));
+    let place = |_: VirtAddr, index: Option<u64>| {
+        places.set((places.get().1, index.unwrap_or(0)));
+        (crate::FRAME_MAX_NUMA_NODES, 0u64)
+    };
+    // SAFETY: `aspace` owns the live root, and a node that does not exist is
+    // refused before a page is touched.
+    let stayed = unsafe {
+        aspace.conform_range_to_nodes(
+            VirtAddr::new(USER_VA),
+            2 * HUGEPAGE_2M_BYTES,
+            0,
+            crate::Conform::Move(&place, &|_, _| false),
+        )
+    };
+    if places.get() != (5, 6) || stayed != 2 * (HUGEPAGE_2M_BYTES as usize >> 12) {
+        return TestResult::Fail("a huge page lost its place in the mapped file");
+    }
+    if aspace
+        .unmap_huge_region(VirtAddr::new(USER_VA))
+        .and(aspace.unmap_huge_region(conflict_va))
+        .is_err()
+    {
         return TestResult::Fail("hardware 2M unmap failed");
     }
     if node_stats(node).free_2m != before_map.free_2m {
@@ -7971,6 +8005,41 @@ fn smoke_context_initial_state_sleepable() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory/context", smoke_context_initial_state_sleepable);
+
+/// With interrupts off a lock held is seen, on aarch64 by the count of locks,
+/// because a system call has them off there without a lock.
+fn smoke_context_sees_a_held_spinlock() -> TestResult {
+    use crate::context::may_hold_spinlock;
+    use narf_lib::sync::{irq_safe_locks_held, IrqSafeSpinLock, IrqSafeTicketSpinLock};
+
+    let lock = IrqSafeSpinLock::new(());
+    let ticket_lock = IrqSafeTicketSpinLock::new(());
+    narf_lib::sync::without_interrupts(|| {
+        let before = irq_safe_locks_held();
+        let more = |locks: u32| before.map(|held| held + locks);
+        if cfg!(target_arch = "aarch64") != before.is_some() {
+            return TestResult::Fail("locks are counted where a system call has interrupts off");
+        }
+        if may_hold_spinlock() != (before != Some(0)) {
+            return TestResult::Fail("no lock is held, but one was seen");
+        }
+        let guard = lock.lock();
+        let ticket_guard = ticket_lock.lock();
+        if !may_hold_spinlock() || irq_safe_locks_held() != more(2) {
+            return TestResult::Fail("a held lock was not seen");
+        }
+        if lock.try_lock().is_some() || irq_safe_locks_held() != more(2) {
+            return TestResult::Fail("a refused try_lock counted as a lock");
+        }
+        drop(guard);
+        drop(ticket_guard);
+        if irq_safe_locks_held() != before {
+            return TestResult::Fail("a lock let go is still counted");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("memory/context", smoke_context_sees_a_held_spinlock);
 
 fn smoke_context_enter_exit_round_trip() -> TestResult {
     // enter_irq increments, in_irq becomes true, is_sleepable
@@ -14406,7 +14475,15 @@ fn smoke_numa_migrate_page_preserves_contents() -> TestResult {
     let node1_free_before = crate::node_free(1);
     // SAFETY: root/direct map are live, the range is fully mapped, and the
     // region is private.
-    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, true) } != Ok(0) {
+    if unsafe {
+        a.conform_range_to_nodes(
+            va,
+            4096,
+            0b10,
+            crate::Conform::Move(&|_, _| (1, 0b10), &|_, _| false),
+        )
+    } != 0
+    {
         return TestResult::Fail("range node 0 -> node 1 migration failed");
     }
     // SAFETY: a.root remains valid and no concurrent mutation occurs.
@@ -14576,12 +14653,12 @@ fn smoke_mempolicy_allowed_mask_is_hard_boundary() -> TestResult {
 kernel_test_in!("memory", smoke_mempolicy_allowed_mask_is_hard_boundary);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
+fn smoke_mempolicy_interleave_goes_to_its_node() -> TestResult {
     if !crate::is_numa_aware() || crate::node_free(1) == 0 {
         return TestResult::Skip("requires two NUMA memory nodes");
     }
     // Unconstrained allowed mask: interleave {1} must still land
-    // on node 1, never spill to node 0.
+    // on node 1 while that has room.
     let before = crate::node_free(1);
     let policy = crate::Mempolicy {
         mode: crate::MPOL_INTERLEAVE,
@@ -14595,7 +14672,7 @@ fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
         Err(_) => return TestResult::Fail("interleave allocation failed"),
     };
     if crate::node_free(1) + 1 != before {
-        return TestResult::Fail("interleave escaped its nodemask");
+        return TestResult::Fail("interleave passed over its node");
     }
     let _leaked_frame = frame;
     // Empty BIND mask allocates nowhere.
@@ -14612,7 +14689,91 @@ fn smoke_mempolicy_interleave_mask_is_hard_boundary() -> TestResult {
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_mempolicy_interleave_mask_is_hard_boundary);
+kernel_test_in!("memory", smoke_mempolicy_interleave_goes_to_its_node);
+
+/// `policy_nodemask` gives the allocator no mask under either interleave mode:
+/// when the node whose turn it is has nothing, the page comes from another
+/// node of the cpuset, in the policy or not. A binding stays inside its mask.
+fn smoke_mempolicy_interleave_falls_back_past_its_mask() -> TestResult {
+    // The last node id has no memory on any machine the tests boot.
+    let empty = crate::FRAME_MAX_NUMA_NODES - 1;
+    if crate::node_free(empty) != 0 {
+        return TestResult::Skip("requires a node without memory");
+    }
+    let policy = |mode| crate::Mempolicy {
+        mode,
+        nodemask: 1 << empty,
+        allowed: (1 << empty) | 1,
+        home_node: u32::MAX,
+        interleave_index: 0,
+    };
+    for mode in [crate::MPOL_INTERLEAVE, crate::MPOL_WEIGHTED_INTERLEAVE] {
+        match crate::mempolicy::alloc_frame_with(policy(mode), 0) {
+            Ok(frame) => crate::free_frame(frame),
+            Err(_) => return TestResult::Fail("interleave did not fall back past its node mask"),
+        }
+    }
+    if let Ok(frame) = crate::mempolicy::alloc_frame_with(policy(crate::MPOL_BIND), 0) {
+        crate::free_frame(frame);
+        return TestResult::Fail("a binding fell back past its node mask");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_mempolicy_interleave_falls_back_past_its_mask
+);
+
+/// A node that is alone in a binding serves it from whatever zone its memory
+/// is in: on a machine whose node 0 ends below 4 GiB that is Dma32, while the
+/// default zone is Normal. So it does when a policy only prefers it.
+fn smoke_strict_allocation_uses_the_nodes_own_zone() -> TestResult {
+    use crate::buddy::Zone;
+    let mut low_only = 0;
+    for node in crate::online_nodes() {
+        if crate::frame::node_zone_total(node, Zone::Normal) != 0
+            || crate::frame::node_zone_total(node, Zone::Dma32) == 0
+            || crate::frame::default_zone() != Zone::Normal
+        {
+            continue;
+        }
+        low_only += 1;
+        let Ok(frame) = crate::alloc_frame_on_strict(node) else {
+            return TestResult::Fail("a node with only low memory served no strict request");
+        };
+        let low = frame.start_address().raw() < Zone::DMA32_LIMIT_BYTES;
+        crate::free_frame(frame);
+        if !low {
+            return TestResult::Fail("a strict request left its node");
+        }
+        for (mode, nodemask) in [
+            (crate::MPOL_PREFERRED, 1 << node),
+            (crate::MPOL_INTERLEAVE, 1 << node),
+            (crate::MPOL_LOCAL, 0),
+        ] {
+            let policy = crate::Mempolicy {
+                mode,
+                nodemask,
+                allowed: u64::MAX,
+                home_node: u32::MAX,
+                interleave_index: 0,
+            };
+            let Ok(frame) = crate::mempolicy::alloc_frame_with(policy, node) else {
+                return TestResult::Fail("a policy for a node with only low memory got no page");
+            };
+            let low = frame.start_address().raw() < Zone::DMA32_LIMIT_BYTES;
+            crate::free_frame(frame);
+            if !low {
+                return TestResult::Fail("a policy passed over a node with only low memory");
+            }
+        }
+    }
+    if low_only == 0 {
+        return TestResult::Skip("requires a node below 4 GiB beside one above");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_strict_allocation_uses_the_nodes_own_zone);
 
 fn smoke_mempolicy_active_default_sentinel_round_trip() -> TestResult {
     let custom = crate::Mempolicy {
@@ -15897,6 +16058,7 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCKED,
             size: HugeSize::M2,
@@ -16030,6 +16192,7 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     if unsafe {
         parent.map_huge_region(HugeRegion {
             base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
             size: HugeSize::M2,
@@ -16137,6 +16300,7 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     if unsafe {
         owner.map_huge_region(HugeRegion {
             base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -16227,6 +16391,7 @@ fn smoke_memory_huge_intersects_sees_hugetlb_mappings() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -16349,6 +16514,7 @@ fn smoke_memory_range_fully_mapped_spans_regular_and_huge() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
