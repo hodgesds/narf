@@ -1579,11 +1579,9 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// node of this volume's trees — each bumps before it mutates —
     /// through the write engine when an inode is destroyed (a final
     /// `unlink`, a rename whose destination is destroyed, both bump
-    /// there), or at `create`, which bumps the new inode's key
-    /// because inode numbers are issued max+1 and a freed number is
-    /// reissued. Snapshots and subvolume creation mint a new tree
-    /// (no entries under it: a tree id is given once), and COW
-    /// guarantees a write never
+    /// there), or at `create`, which bumps the new inode's key.
+    /// Inode numbers and tree ids are given once while the
+    /// filesystem is mounted, and COW guarantees a write never
     /// mutates a shared extent in place, so no path changes one
     /// file's bytes under another file's key. Every node of one
     /// inode reports the same value, so a mutation through any one

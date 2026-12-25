@@ -1312,6 +1312,87 @@ kernel_test_in!(
     smoke_abi_pty_orphaned_stopped_job_is_hung_up
 );
 
+/// `vhangup(2)`, `TIOCVHANGUP` and the exit of the leader on a virtual
+/// terminal, as `getty@.service` and login(1) need them: the files that are open
+/// on it are hung up, and the terminal is free for the next session.
+fn smoke_abi_pty_console_hangup() -> TestResult {
+    const TIOCVHANGUP: u64 = 0x5437;
+    with_sessions(|| {
+        let port = narf_filesystem::console_tty::vt_port(1);
+        let saved = port.fg_pgrp();
+        narf_filesystem::vt::__reset_for_test();
+        let open = |flags: u64| {
+            call_open(c"/dev/tty1".as_ptr() as u64, flags)
+                .and_then(|fd| u64::try_from(fd).ok())
+                .ok_or("open(/dev/tty1) failed")
+        };
+        let mut byte = 0u8;
+        let byte = &mut byte as *mut u8 as u64;
+        let hung_up = |fd: u64| {
+            call(Syscall::Read.raw(), a2(fd, byte, 1)) == Some(0)
+                && call(Syscall::Write.raw(), a2(fd, byte, 1)) == Some(EIO)
+                && call(Syscall::Write.raw(), a2(fd, byte, 0)) == Some(EIO)
+                && foreground(fd) == Some(EIO)
+                && set_foreground(fd, LEADER) == Some(ENOTTY)
+        };
+        let outcome = (|| {
+            set_task(LEADER);
+            let old = open(O_RDWR)?;
+            crate::handlers::ctty_fork(LEADER, JOB);
+            if foreground(old) != Some(LEADER as i64) || set_foreground(old, JOB) != Some(0) {
+                return Err("the leader did not get the free terminal");
+            }
+            if call(Syscall::Vhangup.raw(), a0(0)) != Some(0) || !hung_up(old) {
+                return Err("vhangup left a file of the terminal in use");
+            }
+            if !has_sighup(LEADER) || has_sighup(JOB) || port.fg_pgrp() != 0 {
+                return Err("vhangup must send SIGHUP to the leader alone");
+            }
+            if !is_detached(JOB) || !is_detached(LEADER) {
+                return Err("vhangup left the terminal with the session");
+            }
+
+            crate::handlers::__test_signal_reset();
+            let new = open(O_RDWR)?;
+            crate::handlers::ctty_fork(LEADER, JOB);
+            if foreground(new) != Some(LEADER as i64) || set_foreground(new, JOB) != Some(0) {
+                return Err("the terminal cannot be opened again after vhangup");
+            }
+            if call(Syscall::Write.raw(), a2(new, byte, 0)) != Some(0) {
+                return Err("a write of no bytes to a terminal in use must be 0");
+            }
+            set_task(JOB);
+            let kept = open(O_RDWR | O_NOCTTY)?;
+            crate::handlers::disassociate_ctty(LEADER, true);
+            if !hung_up(kept) || !has_sighup(JOB) || has_sighup(LEADER) {
+                return Err("the leader's exit must hang up the terminal and its group");
+            }
+
+            set_task(OTHER);
+            let next = open(O_RDWR)?;
+            if foreground(next) != Some(OTHER as i64) {
+                return Err("the terminal of a session that ended is not free");
+            }
+            crate::handlers::__test_set_caps(OTHER, 0, 0);
+            if tty_ioctl(next, TIOCVHANGUP, 0) != Some(EPERM)
+                || foreground(next) != Some(OTHER as i64)
+            {
+                return Err("TIOCVHANGUP worked without CAP_SYS_ADMIN");
+            }
+            const CAP_SYS_ADMIN: u64 = 1 << 21;
+            crate::handlers::__test_set_caps(OTHER, CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+            if tty_ioctl(next, TIOCVHANGUP, 0) != Some(0) || !hung_up(next) {
+                return Err("TIOCVHANGUP left the terminal's file in use");
+            }
+            Ok(())
+        })();
+        port.set_fg_pgrp(saved);
+        narf_filesystem::vt::__reset_for_test();
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_hangup);
+
 /// `vhangup(2)` on a pty, as login(1) uses it: the files open on the slave are
 /// hung up, and the leader has the terminal again once it opens it again.
 fn smoke_abi_pty_vhangup_then_open_again() -> TestResult {
@@ -1328,6 +1409,7 @@ fn smoke_abi_pty_vhangup_then_open_again() -> TestResult {
             || foreground(old) != Some(EIO)
             || set_foreground(old, LEADER) != Some(ENOTTY)
             || tty_ioctl(old, TIOCSCTTY, 0) != Some(EIO)
+            || call(Syscall::Write.raw(), a2(old, termios, 0)) != Some(EIO)
         {
             return Err("vhangup left a file of the terminal in use");
         }

@@ -1763,7 +1763,7 @@ pub fn init_per_task_state() {
         // a fn pointer to avoid a userspace→filesystem dep cycle.
         narf_filesystem::devfs_pty::set_controlling_tty_hook(set_controlling_tty);
         // A hangup of the slave takes it from the session that has it.
-        narf_filesystem::devfs_pty::install_pty_hangup_hook(pty_session_hung_up);
+        narf_filesystem::devfs_pty::install_pty_hangup_hook(tty_session_hung_up);
         // Route /dev/console TIOCSCTTY / TIOCNOTTY / TIOCGSID into the same
         // per-task CTTY + session tables so getty/login can claim the console
         // as their session's controlling terminal via /dev/console (or
@@ -15125,7 +15125,9 @@ pub(crate) fn terminate_current_task(
             if core_dumped {
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_EXITED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -15152,7 +15154,9 @@ pub(crate) fn terminate_current_task(
                 ctx.save_user_state(uc.state.get() as *mut u8);
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
         }
     }
@@ -15996,12 +16000,14 @@ fn clone_parent_link(parent_task: u64, flags: u64, requested_signal: u8) -> Resu
         return Ok(ChildLink {
             parent: parent_task,
             exit_signal: requested_signal,
+            parent_exec_id: self_exec_id(parent_task),
         });
     }
 
     // Linux copy_process reuses current->real_parent and inherits the
-    // caller's group-leader exit_signal. A namespace init has no reusable
-    // parent and Linux rejects CLONE_PARENT with EINVAL.
+    // caller's group-leader exit_signal, and parent_exec_id with them. A
+    // namespace init has no reusable parent and Linux rejects CLONE_PARENT with
+    // EINVAL.
     if signal_unkillable(parent_task) {
         return Err(EINVAL as u64);
     }
@@ -16591,7 +16597,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // below, well past the point the spawned child could already be running).
     if !share_thread {
         let link = child_wait_link.expect("non-thread clone must have a wait-parent link");
-        parent_of_set_with_signal(child_visible_pid, link.parent, link.exit_signal);
+        child_link_set(child_visible_pid, link);
     }
 
     // CLONE_VFORK: register the parent as suspended on this child BEFORE the
@@ -17178,6 +17184,9 @@ pub(crate) fn wake_fifo_io_waiters(ops: &dyn narf_filesystem::FileOps) {
 struct ChildLink {
     parent: u64,
     exit_signal: u8,
+    /// [`self_exec_id`] of the parent's process when it made the child: a later
+    /// program of the parent did not choose `exit_signal`.
+    parent_exec_id: u32,
 }
 
 static PARENT_OF: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, ChildLink>>> =
@@ -18277,6 +18286,15 @@ pub fn stage_pending_termination(task: u64, status: i32) {
     }
 }
 
+/// No core was made of process `pid`, so its staged status does not say that
+/// there is one: `coredump_finish` sets `0x80` only for a core.
+pub(crate) fn stage_no_core(pid: u64) {
+    let mut g = PENDING_TERMINATION.lock();
+    if let Some(slot) = g.as_mut().and_then(|m| m.get_mut(&pid)) {
+        slot.status &= !0x80;
+    }
+}
+
 /// Stage a thread's plain exit(2) code for process `pid`. Only the group
 /// leader's code can become the process status (`wait_task_zombie` reads the
 /// leader's `exit_code` when no group exit happened), and never over a group
@@ -19301,19 +19319,35 @@ fn mirror_parent_of_row(child_visible_pid: u64, parent_task: u64) {
     }
 }
 
+/// `child` gets a parent that wants `exit_signal` from it, as of the program it
+/// runs now.
 fn parent_of_set_with_signal(child: u64, parent: u64, exit_signal: u8) {
+    child_link_set(
+        child,
+        ChildLink {
+            parent,
+            exit_signal,
+            parent_exec_id: self_exec_id(parent),
+        },
+    );
+}
+
+fn child_link_set(child: u64, new: ChildLink) {
     {
         let mut links = PARENT_OF.lock();
         if let Some(m) = links.as_mut() {
-            let new = ChildLink {
-                parent,
-                exit_signal,
-            };
             let old = m.insert(child, new);
             adjust_parent_child_count(old, Some(new));
         }
     }
-    mirror_parent_of_row(child, parent);
+    mirror_parent_of_row(child, new.parent);
+}
+
+/// `task->self_exec_id`, which the threads of a process have in common. 0 for a
+/// task that is gone.
+fn self_exec_id(task: u64) -> u32 {
+    crate::task::with_task_ref(task, |t| t.group_exec.self_exec_id.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -19708,11 +19742,27 @@ fn find_process_reaper(dying: u64) -> Option<u64> {
 /// looks for some while there are any.
 static TRACED_ZOMBIES: AtomicUsize = AtomicUsize::new(0);
 
-/// Put the zombie `entry` where a wait of `parent` finds it. With `may_autoreap`,
-/// a parent that ignores SIGCHLD or set SA_NOCLDWAIT does not get it: the child is
-/// nobody's any more, and the caller has to release it if this returns true.
-fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
-    if may_autoreap && !entry.ptraced && entry.exit_signal == SIGCHLD {
+/// The signal that tells the parent of the zombie `entry`: the child's own, but
+/// SIGCHLD if the parent's process has "changed security domain" since it made
+/// the child, that is, if it has run another program (`do_notify_parent`). What
+/// a wait looks at stays the child's own. Asked under `TASKLIST`, like the exec.
+fn told_with(entry: &PendingExit) -> u8 {
+    let chosen_before_exec = entry.exit_signal != SIGCHLD
+        && child_link_get(entry.child_pid)
+            .is_some_and(|link| link.parent_exec_id != self_exec_id(link.parent));
+    if chosen_before_exec {
+        SIGCHLD
+    } else {
+        entry.exit_signal
+    }
+}
+
+/// Put the zombie `entry` where a wait of `parent` finds it. A parent that is
+/// told with SIGCHLD (`told` is [`told_with`]), and ignores it or set
+/// SA_NOCLDWAIT, does not get it: the child is nobody's any more, and the caller
+/// has to release it if this returns true. None if the parent had it before.
+fn queue_zombie(parent: u64, entry: PendingExit, told: Option<u8>) -> bool {
+    if told == Some(SIGCHLD) && !entry.ptraced {
         let action = sigaction_lookup_full(parent, SIGCHLD as usize);
         if action.is_some_and(|a| a.handler == 1 || a.flags & SA_NOCLDWAIT != 0) {
             parent_of_remove(entry.child_pid);
@@ -19732,9 +19782,10 @@ fn queue_zombie(parent: u64, entry: PendingExit, may_autoreap: bool) -> bool {
     false
 }
 
-/// Send `parent` the exit signal of the zombie `entry`, and wake its waits. One
-/// that sleeps may find its child, or that no child is left.
-fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
+/// Tell `parent` of the zombie `entry` with the signal `told` ([`told_with`]),
+/// and wake its waits. One that sleeps may find its child, or that no child is
+/// left.
+fn signal_parent_of_exit(parent: u64, entry: &PendingExit, told: u8) {
     // `do_notify_parent` -> `__send_signal_locked(sig, &info, tsk->parent,
     // PIDTYPE_TGID)`: the exit signal goes to the parent PROCESS's shared
     // pending set, and any of its threads that does not block it takes it
@@ -19743,13 +19794,12 @@ fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
     // (`prepare_signal`), and its notify fires every signalfd of the group
     // (systemd reaps through a signalfd on its epoll set). It leaves a blocked
     // signal pending, though, and an ignored SIGCHLD is not even sent.
-    let ignored = entry.exit_signal == SIGCHLD
+    let ignored = told == SIGCHLD
         && !entry.ptraced
         && sigaction_lookup_full(parent, SIGCHLD as usize).is_some_and(|a| a.handler == 1);
-    if entry.exit_signal != 0 && !ignored {
+    if told != 0 && !ignored {
         let info = sigchld_exit_info(parent, entry.child_pid, entry.status);
-        let signum = u32::from(entry.exit_signal);
-        let _ = raise_group_signal(parent, signum, GroupSigInfo::Queued(info));
+        let _ = raise_group_signal(parent, u32::from(told), GroupSigInfo::Queued(info));
     }
     wake_wait_child_group(parent);
 }
@@ -19758,8 +19808,9 @@ fn signal_parent_of_exit(parent: u64, entry: &PendingExit) {
 /// True if the parent does not care; then the caller has to release the child.
 /// `TASKLIST` is held, so a release must wait until it is not.
 fn notify_parent_of_exit(parent: u64, entry: PendingExit) -> bool {
-    let autoreap = queue_zombie(parent, entry, true);
-    signal_parent_of_exit(parent, &entry);
+    let told = told_with(&entry);
+    let autoreap = queue_zombie(parent, entry, Some(told));
+    signal_parent_of_exit(parent, &entry, told);
     autoreap
 }
 
@@ -19845,7 +19896,7 @@ fn move_children(
             if link.parent != parent_tid {
                 let dead = if same_thread_group(link.parent, parent_tid) {
                     wake_wait_child_group(link.parent);
-                    queue_zombie(link.parent, entry, true)
+                    queue_zombie(link.parent, entry, Some(told_with(&entry)))
                 } else {
                     notify_parent_of_exit(link.parent, entry)
                 };
@@ -19867,7 +19918,7 @@ fn move_children(
         if !reset_exit_signal {
             // Another thread of the same process can wait for it as before: no
             // need to tell anyone.
-            let _ = queue_zombie(reaper, entry, false);
+            let _ = queue_zombie(reaper, entry, None);
             moved = true;
         } else if notify_parent_of_exit(reaper, entry) {
             release_after.push(child);
@@ -19919,16 +19970,12 @@ fn move_children(
     match reaper {
         Some(r) => {
             for &child_pid in &children {
-                if let Some(link) = child_link_get(child_pid) {
-                    parent_of_set_with_signal(
-                        child_pid,
-                        r,
-                        if reset_exit_signal {
-                            SIGCHLD
-                        } else {
-                            link.exit_signal
-                        },
-                    );
+                if let Some(mut link) = child_link_get(child_pid) {
+                    link.parent = r;
+                    if reset_exit_signal {
+                        link.exit_signal = SIGCHLD;
+                    }
+                    child_link_set(child_pid, link);
                 }
             }
         }
@@ -19948,14 +19995,19 @@ fn move_children(
     release_after
 }
 
-/// `de_thread`: "we have changed execution domain", so the process tells its
-/// parent of its exit with SIGCHLD, whatever clone(2) asked for.
-pub(crate) fn exec_reset_exit_signal(pid: u64) {
-    if child_link_get(pid).is_none_or(|link| link.exit_signal == SIGCHLD) {
-        return;
-    }
+/// The process of `task` is about to run another program ("we have changed
+/// execution domain"). It tells its parent of its exit with SIGCHLD, whatever
+/// clone(2) asked for (`de_thread`), and its children, whose exit signals the
+/// old program chose, tell it with SIGCHLD (`begin_new_exec`, [`told_with`]).
+/// An exit signal that is already pending was sent to the old program. Before
+/// the new credential is installed.
+pub(crate) fn exec_reset_exit_signals(task: u64) {
+    let pid = task_to_pid_raw(task).unwrap_or(task);
     let _tasklist = TASKLIST.lock();
-    if let Some(link) = child_link_get(pid) {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.self_exec_id.fetch_add(1, Ordering::AcqRel)
+    });
+    if let Some(link) = child_link_get(pid).filter(|link| link.exit_signal != SIGCHLD) {
         parent_of_set_with_signal(pid, link.parent, SIGCHLD);
     }
 }
@@ -21094,7 +21146,8 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
         ptraced,
     };
     // (1) Reap entry — for wait4.
-    let autoreap = queue_zombie(parent, entry, true);
+    let told = told_with(&entry);
+    let autoreap = queue_zombie(parent, entry, Some(told));
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -21126,7 +21179,7 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // deliberately sends no signal, while the zombie remains waitable via
     // __WCLONE. Linux do_notify_parent follows the same rule.
     // (3) Wake any parent task parked in a blocking wait4.
-    signal_parent_of_exit(parent, &entry);
+    signal_parent_of_exit(parent, &entry, told);
     drop(tasklist);
     if autoreap {
         release_unwaited(&[child_pid]);
@@ -21570,10 +21623,9 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
 
 /// `disassociate_ctty`: the session of `leader`, which is its leader, gives up
 /// its controlling terminal, because the leader asked for it or `on_exit`.
-/// The foreground process group is told.
-///
-/// LINUX-GAP: the files that are still open on a console tty are not hung up
-/// when its session leader exits (`tty_vhangup_session`).
+/// The foreground process group is told. When the leader exits, the files that
+/// are still open on a console tty are hung up (`tty_vhangup_session`), those of
+/// a pty are not.
 pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
     let exiting = on_exit.then_some(leader);
     let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
@@ -21587,9 +21639,12 @@ pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
         None => {}
         Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
             Some(port) => {
-                session_clear_tty(leader, tty_id);
                 let pgrp = port.fg_pgrp();
-                port.set_fg_pgrp(0);
+                if on_exit {
+                    port.hang_up();
+                }
+                port.clear_fg_pgrp(pgrp);
+                session_clear_tty(leader, tty_id);
                 hang_up_pgrp(pgrp, !on_exit, exiting);
             }
             None => {
@@ -21611,11 +21666,28 @@ fn no_tty(task: u64) {
     detach_controlling_tty(task);
 }
 
-/// `tty_signal_session_leader`: pty `tty_id`, the controlling terminal of the
+/// `tty_vhangup` of a console tty, for `vhangup(2)` and `TIOCVHANGUP`: the files
+/// that are open on it are hung up, and the session that has it loses it. It is
+/// free for the next `open` then.
+pub(crate) fn console_vhangup(port: &narf_filesystem::console_tty::TtyPort) {
+    let tty_id = port.tty_id();
+    // Session 0 is nobody's.
+    let leader = console_other_leaders(0, tty_id)
+        .into_iter()
+        .find(|&leader| crate::task::task_get(leader).is_some());
+    let pgrp = port.fg_pgrp();
+    port.hang_up();
+    port.clear_fg_pgrp(pgrp);
+    if let Some(leader) = leader {
+        tty_session_hung_up(tty_id, leader, pgrp);
+    }
+}
+
+/// `tty_signal_session_leader`: `tty_id`, the controlling terminal of the
 /// session of `leader`, was hung up. `pgrp` was its foreground process group,
 /// which hears of it when the leader exits, or now if the leader is gone.
 /// Installed in `init_per_task_state`.
-fn pty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
+fn tty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
     session_clear_tty(leader, tty_id);
     let alive = crate::task::task_get(leader).is_some();
     let left_to_leader = alive && {
