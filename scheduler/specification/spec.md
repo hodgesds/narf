@@ -341,8 +341,8 @@ through `install_memory_pid_resolver` before charging: cgroup membership is
 keyed by the outer userspace ProcessId, never by a numerically coincident task
 id. Kernel tasks and unmapped bootstrap tasks remain unattributed.
 The cgroup-v2 `cpu` controller publishes each member's effective config
-(hierarchical `cpu.weight`, any-ancestor `cpu.idle`, one `cpu.max` quota
-group per ancestor) keyed by outer pid — or Linux tid for a threaded
+(hierarchical `cpu.weight`, any-ancestor `cpu.idle`, the quota group of the
+nearest `cpu.max`) keyed by outer pid — or Linux tid for a threaded
 override, resolved through `install_task_tid_resolver` — and every thread
 folds it into `TaskSpec.cgroup` at enqueue/dispatch/charge boundaries,
 separately from nice and the `Priority(-rt_priority)` encoding, which a
@@ -350,10 +350,23 @@ weight write never rewrites. Fair-class vruntime is charged at the
 entity weight — nice weight scaled by `cpu.weight / 100` — and a
 weight change reweights preserving lag, as a nice change does;
 `cpu.idle` demotes fair picks below non-idle
-fair peers; quota groups are charged real elapsed by every member and
-report throttled eligibility with a period-end replenishment deadline
-once a window's quota (+burst carry) is spent. Detach clears the key and
-restores the default config.
+fair peers. `set_cgroup_quota_group` publishes one quota group per level with
+a `cpu.max`, and `link_cgroup_quota_groups` names the next one above it, so
+that every level of any hierarchy limits a member. Before each run a member
+takes `kernel.sched_cfs_bandwidth_slice_us` from the pool of its group and of
+all above it, or as much as the least of them has, and the run ends with that
+time; one that gets nothing goes on inside the kernel and stops where it would
+return to user mode. What a run left goes back, and what it ran beyond is owed
+by the pool and paid by later periods. Runs on many CPUs therefore share one
+quota. Each group has a lock of its own, and no two are held at once, so the
+depth of a hierarchy costs its own members time and no others. A pool
+with nothing left reports throttled eligibility with the deadline of the
+period that brings time again, or 5 ms while runs under way may give some
+back. It holds a task only where that stopped on its way to user mode, or
+between two turns of a virtual machine it runs (`throttle_cfs_rq_work`): a task
+that stopped inside the kernel goes on, as it may own what others wait for, and
+its groups owe the time. Realtime and deadline tasks are outside `cpu.max`, as on Linux. Detach
+clears the key and restores the default config.
 An own-stack task may publish one opaque owner-defined context pointer in its
 private `KernelTask`. The scheduler never dereferences it and returns it only
 while that same task is current on the calling CPU. The publishing future must

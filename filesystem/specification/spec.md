@@ -1972,10 +1972,13 @@ normalised product `100 * Π (w_level / 100)` down its ancestor chain
 subtree-wide on any level's write, so neither the root's default nor a
 later ancestor write overwrites the leaf. Sibling-sum group-entity
 normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
-shared scheduler quota group per level; members charge it collectively
-and throttle for the rest of the period when quota (+burst carry) is
-spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+shared scheduler quota group per level; members take their time from the
+groups of all levels above them, on however many CPUs they run,
+and throttle on their way to user mode for the rest of the period when quota
+(+burst carry) is
+spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` and
+`nr_bursts`/`burst_usec` in `cpu.stat` and `cpu.stat.local`. Limits on a
+write are those of `tg_set_cfs_bandwidth`. Every `cpu.stat` has Linux's
 `core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
 idle while the members ran, with the same best effort as `usage_usec`.
 `cpu.idle` on any ancestor demotes

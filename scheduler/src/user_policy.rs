@@ -1194,8 +1194,8 @@ pub(crate) fn authority_live(slot: &crate::TaskSlot) -> bool {
 }
 
 /// Whether `slot` has no CPU time left at `now`, as a look at another CPU's
-/// queue may ask: unlike [`budget_view`] it does not wait for the lock that all
-/// `cpu.max` groups share.
+/// queue may ask: unlike [`budget_view`] it does not wait for the lock of a
+/// `cpu.max` group.
 pub(crate) fn throttled_hint(slot: &crate::TaskSlot, now: u64) -> bool {
     #[cfg(feature = "cgroup")]
     if crate::cgroup::cgroup_quota_exhausted_hint(slot, now) {
@@ -1318,6 +1318,8 @@ pub(crate) mod tests {
             class_fifo_cpu: crate::CLASS_FIFO_UNCOUNTED,
             #[cfg(feature = "cgroup")]
             cgroup_generation: 0,
+            #[cfg(feature = "cgroup")]
+            quota_group: None,
         };
         // Test-fixture slot: keep the maintained live-task count
         // balanced — `Drop for TaskSlot` decrements it (issue #2134).

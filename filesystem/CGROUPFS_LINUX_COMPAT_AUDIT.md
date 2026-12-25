@@ -68,9 +68,10 @@ conformance.
 
 ### High priority
 
-1. **CPU bandwidth enforcement.** `cpu.max` and `cpu.max.burst` parse and
-   round-trip, but the cooperative scheduler has no CFS-style quota/throttle
-   seam. Throttling counters therefore remain zero.
+1. **CPU bandwidth details.** `cpu.max` and `cpu.max.burst` are enforced at
+   every level. `throttled_usec` counts the time of the group once, where
+   Linux adds up that of each CPU, and a CPU keeps no unused time from one run
+   to the next.
 2. **I/O control beyond `io.max`.** `io.weight` and `io.latency` retain
    policy but nothing acts on them (no proportional or latency controller).
    `io.max` paces without Linux's slice carry-over, accepts rows for

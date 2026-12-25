@@ -2334,6 +2334,8 @@ fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
             "nr_periods",
             "nr_throttled",
             "throttled_usec",
+            "nr_bursts",
+            "burst_usec",
         ] {
             if !stat.contains(field) {
                 return TestResult::Fail("cpu.stat missing a required field");
@@ -2378,7 +2380,9 @@ fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
         if attach_pid(&b, pid).is_err() {
             return Some("attach pid to leaf failed");
         }
-        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        // Without a config of its own a task has the default one.
+        let config = || narf_scheduler::cgroup_cpu_config_for_key(pid).unwrap_or_default();
+        let cfg = config();
         if cfg.weight != 400 {
             return Some("hierarchical effective weight != 400 (root overwrote leaf?)");
         }
@@ -2397,12 +2401,25 @@ fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
         {
             return Some("set cpu.idle/cpu.max failed");
         }
-        let cfg = narf_scheduler::cgroup_cpu_config_for_key(pid)?;
+        let cfg = config();
         if !cfg.idle {
             return Some("cpu.idle not in effective config");
         }
-        if cfg.quotas.iter().filter(|&&g| g != 0).count() != 2 {
+        let levels = narf_scheduler::cgroup::__quota_levels_for_test;
+        if levels(cfg.quota) != 2 {
             return Some("ancestor+leaf cpu.max quota groups not both published");
+        }
+        // The one between a task and an outer limit goes, and that one stays.
+        if write_attr(&b, "cpu.max", b"max").is_err() || levels(config().quota) != 1 {
+            return Some("the ancestor's cpu.max did not outlive the leaf's");
+        }
+        if write_attr(&b, "cpu.max", b"17592186044416 100000").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"18446744073709552").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"1000").is_err()
+            || write_attr(&b, "cpu.max", b"17592186044000 100000").is_ok()
+            || write_attr(&b, "cpu.max.burst", b"0").is_err()
+        {
+            return Some("cpu.max does not end at what tg_set_cfs_bandwidth allows");
         }
         // Detach restore: moving to the root clears the config.
         if attach_pid(root, pid).is_err() {
@@ -2430,6 +2447,65 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_cpu_hierarchy_effective_config
 );
+
+/// A task answers to the `cpu.max` of every level above it, whatever their
+/// number, order in time and ratios.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_cpu_max_of_every_level() -> TestResult {
+    use crate::cgroupfs::controller::{Controller, ControllerState};
+
+    const DEPTH: usize = 8;
+    const PID: u64 = 4_100_371_102;
+    let controller = crate::cgroupfs::cpu::CpuController;
+    let mut levels: alloc::vec::Vec<Arc<dyn ControllerState>> = alloc::vec::Vec::new();
+    for _ in 0..DEPTH {
+        levels.push(controller.new_state(levels.last().cloned()));
+    }
+    let limited = || {
+        narf_scheduler::cgroup_cpu_config_for_key(PID).map_or(0, |config| {
+            narf_scheduler::cgroup::__quota_levels_for_test(config.quota)
+        })
+    };
+    for level in levels.iter().rev() {
+        level.on_attach(PID);
+    }
+    let outcome = (|| {
+        // The outermost last, and the least strict.
+        for (count, level) in levels.iter().rev().enumerate() {
+            let quota = alloc::format!("{} 100000", 50_000 + count * 1_000);
+            if level.write("cpu.max", quota.as_bytes()).is_err() || limited() != count + 1 {
+                return Err("a task does not answer to every cpu.max above it");
+            }
+        }
+        let middle = levels.get(DEPTH / 2).ok_or("no level in the middle")?;
+        if middle.write("cpu.max", b"max").is_err() || limited() != DEPTH - 1 {
+            return Err("taking one limit away left the wrong ones");
+        }
+        // A limit that is set again is another group, or a task could keep the old one.
+        let group = || narf_scheduler::cgroup_cpu_config_for_key(PID).map_or(0, |cfg| cfg.quota);
+        let inner = levels.last().ok_or("no innermost level")?;
+        let before = group();
+        let again = inner.write("cpu.max", b"max").is_ok()
+            && inner.write("cpu.max", b"50000 100000").is_ok();
+        if !again || before == 0 || group() == 0 || group() == before {
+            return Err("a limit that was set again is the group that went");
+        }
+        if limited() != DEPTH - 1 {
+            return Err("a limit that was set again left out those above it");
+        }
+        Ok(())
+    })();
+    for level in levels.iter().rev() {
+        level.on_detach(PID);
+    }
+    match outcome {
+        Err(message) => TestResult::Fail(message),
+        Ok(()) if limited() != 0 => TestResult::Fail("a detached task still has a quota group"),
+        Ok(()) => TestResult::Pass,
+    }
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_max_of_every_level);
 
 // ── cpuset: mems round-trip + effective reflects parent when unset ──
 //
