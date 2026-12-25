@@ -207,6 +207,119 @@ kernel_test_in!(
     execve_of_a_script_needs_an_executable_interpreter
 );
 
+/// `AT_EXECVE_CHECK` says whether the caller may execute a file, by name or by
+/// descriptor, and executes nothing: what is in the file does not matter.
+fn execveat_check_executes_nothing() -> TestResult {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_EXECVE_CHECK: u64 = 0x10000;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    let files: [(&str, &[u8]); 3] = [
+        ("prog", &NO_IMAGE),
+        ("script", b"#!/xp/missing\n"),
+        ("empty", b""),
+    ];
+    with_memfs("/xp", "exec-check", &files, || {
+        for path in [c"/xp/prog", c"/xp/script", c"/xp/empty"] {
+            for (mode, wanted) in [(0o644, EACCES), (0o755, 0)] {
+                set_owner(path, 0, 0, mode)?;
+                let named = a4(AT_FDCWD, path.as_ptr() as u64, 0, 0, AT_EXECVE_CHECK);
+                if call(Syscall::Execveat.raw(), named) != Some(wanted) {
+                    return Err("a check by name did not go by the mode of the file");
+                }
+                let Some(fd) = call_open(path.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
+                    return Err("fixture: no descriptor");
+                };
+                let flags = AT_EMPTY_PATH | AT_EXECVE_CHECK;
+                let opened = a4(fd as u64, c"".as_ptr() as u64, 0, 0, flags);
+                let got = call(Syscall::Execveat.raw(), opened);
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                if got != Some(wanted) {
+                    return Err("a check by descriptor did not go by the mode of the file");
+                }
+            }
+        }
+        let missing = a4(
+            AT_FDCWD,
+            c"/xp/missing".as_ptr() as u64,
+            0,
+            0,
+            AT_EXECVE_CHECK,
+        );
+        if call(Syscall::Execveat.raw(), missing) != Some(ENOENT) {
+            return Err("a check of a missing file was not ENOENT");
+        }
+        // Neither does it in a file that no path leads to.
+        let name = c"image".as_ptr() as u64;
+        let Some(fd) = call(Syscall::MemfdCreate.raw(), a1(name, 0)).filter(|fd| *fd >= 0) else {
+            return Err("fixture: no memfd");
+        };
+        let exec = |flags: u64| {
+            let opened = a4(fd as u64, c"".as_ptr() as u64, 0, 0, AT_EMPTY_PATH | flags);
+            call(Syscall::Execveat.raw(), opened)
+        };
+        let script = b"#!/bin/sh\n";
+        let mut got = alloc::vec![exec(AT_EXECVE_CHECK), exec(0)];
+        let written = a2(fd as u64, script.as_ptr() as u64, script.len() as u64);
+        if call(Syscall::Write.raw(), written) != Some(script.len() as i64) {
+            return Err("fixture: write to the memfd failed");
+        }
+        got.push(exec(AT_EXECVE_CHECK));
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if got != [Some(0), Some(ENOEXEC), Some(0)] {
+            return Err("a check of a memfd looked at what it holds");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/exec_path", execveat_check_executes_nothing);
+
+/// `AT_SYMLINK_NOFOLLOW`: a path that names a symlink is ELOOP (`may_open`), and
+/// so is a descriptor of the symlink itself.
+fn execveat_nofollow_refuses_a_symlink() -> TestResult {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_EXECVE_CHECK: u64 = 0x10000;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const O_PATH_NOFOLLOW: u64 = 0o10_400_000;
+    with_memfs("/xp", "exec-nofollow", &[("prog", &NO_IMAGE)], || {
+        set_owner(c"/xp/prog", 0, 0, 0o755)?;
+        let target = c"/xp/prog".as_ptr() as u64;
+        let args = a2(target, AT_FDCWD, c"/xp/link".as_ptr() as u64);
+        if call(Syscall::Symlinkat.raw(), args) != Some(0) {
+            return Err("fixture: symlink failed");
+        }
+        let exec_at = |dirfd: u64, path: &CStr, flags: u64| {
+            let args = a4(dirfd, path.as_ptr() as u64, 0, 0, flags);
+            call(Syscall::Execveat.raw(), args)
+        };
+        let nofollow = AT_SYMLINK_NOFOLLOW;
+        for (path, flags, wanted) in [
+            (c"/xp/link", 0, ENOEXEC),
+            (c"/xp/link", nofollow, ELOOP),
+            (c"/xp/link", AT_EXECVE_CHECK, 0),
+            (c"/xp/link", nofollow | AT_EXECVE_CHECK, ELOOP),
+            (c"/xp/prog", nofollow, ENOEXEC),
+            (c"/xp/prog", nofollow | AT_EXECVE_CHECK, 0),
+            (c"/xp/missing", nofollow, ENOENT),
+        ] {
+            if exec_at(AT_FDCWD, path, flags) != Some(wanted) {
+                return Err("execveat did not go by AT_SYMLINK_NOFOLLOW");
+            }
+        }
+        let link = call_open(c"/xp/link".as_ptr() as u64, O_PATH_NOFOLLOW);
+        let Some(fd) = link.filter(|fd| *fd >= 0) else {
+            return Err("fixture: no descriptor of the symlink");
+        };
+        let got = exec_at(fd as u64, c"", AT_EMPTY_PATH);
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        if got != Some(ELOOP) {
+            return Err("a descriptor of a symlink was followed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/exec_path", execveat_nofollow_refuses_a_symlink);
+
 /// `execveat(fd, "", AT_EMPTY_PATH)` executes an open file by its mode, whether
 /// it still has a name or not. The mount that it was opened on still counts.
 fn execveat_of_a_descriptor_needs_execute_permission() -> TestResult {

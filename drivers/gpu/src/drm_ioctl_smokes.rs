@@ -2895,7 +2895,7 @@ fn smoke_drm_virtgpu_prime_import_survives_handle_close() -> TestResult {
     let mut card = make_test_card();
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x44, 4 * 4096);
     if card
-        .register_virtgpu_import(7, Arc::clone(&resource))
+        .register_virtgpu_import(SMOKE_MASTER_ID, 7, Arc::clone(&resource))
         .is_err()
     {
         return TestResult::Fail("failed to register VirtGPU PRIME import");
@@ -3235,14 +3235,17 @@ fn smoke_drm_second_gem_close_keeps_a_framebuffers_resource() -> TestResult {
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4 * 4096);
     let fb = {
         let mut card = ms.lock();
-        if card.register_virtgpu_import(7, resource).is_err() {
+        if card
+            .register_virtgpu_import(SMOKE_MASTER_ID, 7, resource)
+            .is_err()
+        {
             return TestResult::Fail("failed to register the VirtGPU import");
         }
         let Ok(fb) = card.addfb2(64, 64, 0x3432_5258, 256, 7) else {
             return TestResult::Fail("ADDFB2 of the VirtGPU import");
         };
         // The driver's own GEM_CLOSE: the handle's reference goes.
-        card.remove_virtgpu_import(7);
+        card.close_virtgpu_handle(7);
         fb
     };
     let mut close = [7u32, 0];
@@ -3267,6 +3270,62 @@ fn smoke_drm_second_gem_close_keeps_a_framebuffers_resource() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_ioctl",
     smoke_drm_second_gem_close_keeps_a_framebuffers_resource
+);
+
+/// ADDFB2 names one of the calling open's own handles: a virtio-gpu resource
+/// that another open holds is ENOENT there, and its holder's framebuffer works.
+/// So is one whose handle was closed, though a framebuffer keeps it.
+fn smoke_drm_addfb2_of_another_opens_resource_is_enoent() -> TestResult {
+    let idx = register_test_card();
+    let Some(ms) = crate::drm_registry::mode_state(idx) else {
+        return TestResult::Fail("no mode state");
+    };
+    let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x47, 4 * 4096);
+    let registered = ms
+        .lock()
+        .register_virtgpu_import(SMOKE_MASTER_ID, 7, resource)
+        .is_ok();
+    let addfb2 = |open: u64| {
+        let mut arg = [0u8; 104];
+        arg[4..8].copy_from_slice(&64u32.to_le_bytes());
+        arg[8..12].copy_from_slice(&64u32.to_le_bytes());
+        arg[12..16].copy_from_slice(&0x3432_5258u32.to_le_bytes());
+        arg[20..24].copy_from_slice(&7u32.to_le_bytes());
+        arg[36..40].copy_from_slice(&256u32.to_le_bytes());
+        let result = crate::drm_ioctl_bridge::dispatch_card(
+            idx,
+            open,
+            crate::drm_uapi::DRM_IOCTL_MODE_ADDFB2,
+            arg.as_mut_ptr() as usize,
+            /*render*/ false,
+        );
+        let fb = u32::from_le_bytes(arg[0..4].try_into().unwrap());
+        (result, fb)
+    };
+    let (other, _) = addfb2(SMOKE_MASTER_ID + 1);
+    let (own, fb) = addfb2(SMOKE_MASTER_ID);
+    ms.lock().close_virtgpu_handle(7);
+    let (closed, _) = addfb2(SMOKE_MASTER_ID);
+    let removed = ms.lock().rmfb(fb).is_ok();
+    let gone = ms.lock().virtgpu_import(7).is_none();
+    crate::drm_registry::unplug(idx);
+    if !registered {
+        return TestResult::Fail("failed to register the VirtGPU import");
+    }
+    if other != Err(FsError::NotFound) {
+        return TestResult::Fail("ADDFB2 took another open's resource");
+    }
+    if closed != Err(FsError::NotFound) {
+        return TestResult::Fail("ADDFB2 took a resource by a closed handle");
+    }
+    if own != Ok(0) || !removed || !gone {
+        return TestResult::Fail("ADDFB2 of the open's own resource");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_addfb2_of_another_opens_resource_is_enoent
 );
 
 // ── 15c. Dumb backing is refcounted: survives GEM_CLOSE while fb-held ──
@@ -3392,6 +3451,113 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
     }
 }
 kernel_test_in!("drivers/gpu/drm_ioctl", smoke_drm_setcrtc_with_fb_succeeds);
+
+/// SETCRTC, PAGE_FLIP, DIRTYFB and an atomic commit each hold the dumb
+/// buffer they copy to the screen while they copy it, and no longer.
+fn smoke_drm_shown_dumb_buffer_is_held_while_copied() -> TestResult {
+    use crate::drm_ioctl_bridge::COPIED_DUMB_REFS;
+    use crate::drm_uapi::{DrmModeCrtcUapi, DrmModePageFlipUapi, DRM_IOCTL_MODE_PAGE_FLIP};
+    use core::sync::atomic::Ordering;
+
+    const ORDER: u8 = 2;
+    let Ok(page) = narf_memory::frame::alloc_pages_on(0, ORDER) else {
+        return TestResult::Fail("no pages for the dumb buffer");
+    };
+    let phys = page.start_address().raw();
+    // SAFETY: the 16 KiB just allocated, which nothing else uses.
+    unsafe {
+        core::ptr::write_bytes(
+            narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>(),
+            0,
+            4096 << ORDER,
+        );
+    }
+    let mut card = make_test_card();
+    // The state takes atomic commits; the registered driver's screen is the
+    // generic scanout copy.
+    card.driver_name = "virtio_gpu";
+    card.crtcs[0].enabled = true;
+    let handle = card
+        .register_dumb_backing(phys, 4096 << ORDER, ORDER)
+        .unwrap();
+    let fb_id = card.addfb2(64, 64, 0x3432_5258, 256, handle).unwrap();
+    card.master_open(SMOKE_MASTER_ID);
+    let name = format!("card{}", crate::drm_registry::count());
+    let idx =
+        crate::drm_registry::register_drm_card_with_state(Arc::new(BochsCard::new(name)), card);
+    let ms = crate::drm_registry::mode_state(idx).unwrap();
+    let console_owned = narf_console::fb_user_owned();
+
+    // The handle's and the framebuffer's reference, and one more meanwhile.
+    let held = |cmd: u32, arg: usize| {
+        COPIED_DUMB_REFS.store(0, Ordering::Relaxed);
+        dispatch_card(idx, cmd, arg, false) == Ok(0)
+            && COPIED_DUMB_REFS.load(Ordering::Relaxed) == 3
+            && ms.lock().dumb_backing(handle).map(|b| b.refcount) == Some(2)
+    };
+    let mut set = DrmModeCrtcUapi {
+        crtc_id: 11,
+        fb_id,
+        ..Default::default()
+    };
+    let setcrtc = held(DRM_IOCTL_MODE_SETCRTC, &mut set as *mut _ as usize);
+    let mut flip = DrmModePageFlipUapi {
+        crtc_id: 11,
+        fb_id,
+        ..Default::default()
+    };
+    let page_flip = held(DRM_IOCTL_MODE_PAGE_FLIP, &mut flip as *mut _ as usize);
+    let mut dirty = [fb_id, 0, 0, 0, 0, 0];
+    let dirtyfb = held(iowr(DRM_IOCTL_BASE, 0xB1, 24), dirty.as_mut_ptr() as usize);
+    let objects = [0x40u32]; // the synthetic primary plane of CRTC 11
+    let prop_counts = [2u32];
+    let props = [0x55u32, 0x56]; // FB_ID, CRTC_ID
+    let values = [u64::from(fb_id), 11];
+    let mut commit = DrmModeAtomicUapi {
+        flags: 0x0200, // NONBLOCK
+        count_objs: 1,
+        objs_ptr: objects.as_ptr() as u64,
+        count_props_ptr: prop_counts.as_ptr() as u64,
+        props_ptr: props.as_ptr() as u64,
+        prop_values_ptr: values.as_ptr() as u64,
+        ..Default::default()
+    };
+    let atomic = held(DRM_IOCTL_MODE_ATOMIC, &mut commit as *mut _ as usize);
+
+    // The pages go with the last of the two references, once.
+    let freed = {
+        let mut card = ms.lock();
+        let early = card.remove_dumb_backing(handle);
+        (early, card.rmfb(fb_id).ok().flatten())
+    };
+    if let (None, Some((phys, order))) = freed {
+        crate::drm_ioctl_bridge::free_backing_pages(phys, order);
+    }
+    crate::drm_registry::unplug(idx);
+    if !console_owned {
+        narf_console::fb_release_from_user();
+    }
+    if !setcrtc {
+        return TestResult::Fail("SETCRTC did not hold the buffer while it copied it");
+    }
+    if !page_flip {
+        return TestResult::Fail("PAGE_FLIP did not hold the buffer while it copied it");
+    }
+    if !dirtyfb {
+        return TestResult::Fail("DIRTYFB did not hold the buffer while it copied it");
+    }
+    if !atomic {
+        return TestResult::Fail("an atomic commit did not hold the buffer while it copied it");
+    }
+    if freed != (None, Some((phys, ORDER))) {
+        return TestResult::Fail("the buffer's pages did not go with its last reference");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_shown_dumb_buffer_is_held_while_copied
+);
 
 // ── DRM master arbitration ─────────────────────────────────────────────
 

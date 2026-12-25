@@ -20,8 +20,14 @@ pub(super) fn ethernet(
         || ethernet[..6] == [0; 6]
         || ethernet[6..12] == [0; 6]
         || ethernet[6] & 1 != 0
-        || u16::from_be_bytes([ethernet[12], ethernet[13]]) < 0x600
     {
+        return Err(Error::Bounds);
+    }
+    let (encapsulation, skip) = super::join::encapsulation(ethernet);
+    let mut body = Vec::with_capacity(encapsulation.len() + ethernet.len() - skip);
+    body.extend_from_slice(encapsulation);
+    body.extend_from_slice(&ethernet[skip..]);
+    if body.is_empty() {
         return Err(Error::Bounds);
     }
     let mut header = vec![0; 24];
@@ -30,8 +36,6 @@ pub(super) fn ethernet(
     header[4..10].copy_from_slice(&ethernet[..6]);
     header[10..16].copy_from_slice(&own);
     header[16..22].copy_from_slice(&ethernet[6..12]);
-    let mut body = vec![0xaa, 0xaa, 3, 0, 0, 0];
-    body.extend_from_slice(&ethernet[12..]);
     Ok((header, body))
 }
 
@@ -135,16 +139,14 @@ pub(super) fn to_ethernet(
         || header[4..10] != own
         || header[10..16] != peer
         || header[16..22] == [0; 6]
-        || body.len() < 8
-        || body[..6] != [0xaa, 0xaa, 3, 0, 0, 0]
-        || u16::from_be_bytes([body[6], body[7]]) < 0x600
-        || body.len() > 1508
     {
         return None;
     }
-    let mut out = Vec::with_capacity(6 + 6 + body.len() - 6);
+    let (type_or_length, payload) = super::join::decapsulate(body)?;
+    let mut out = Vec::with_capacity(14 + payload.len());
     out.extend_from_slice(&header[16..22]);
     out.extend_from_slice(&peer);
-    out.extend_from_slice(&body[6..]);
+    out.extend_from_slice(&type_or_length);
+    out.extend_from_slice(payload);
     Some(out)
 }

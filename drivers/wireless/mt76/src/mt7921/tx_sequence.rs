@@ -7,7 +7,9 @@
 //! mt76_connac_mac.c:579..587 (HOST TXS disables hardware A-MSDU).
 //! Linux retires a requested MPDU HOST TXS once (tx.c idr_remove). Reuse
 //! follows that terminal-report contract only after DMA+TX_FREE also retire;
-//! cancellation/timeouts quarantine the PID until verified firmware reset.
+//! cancellation/timeouts quarantine the PID until verified firmware reset. A
+//! freed management frame without a report gives its PID back later instead
+//! (MT_TX_STATUS_SKB_TIMEOUT).
 use super::{firmware_transport::Error, packet_tx};
 use alloc::vec::Vec;
 
@@ -139,6 +141,13 @@ impl Owner {
         if self.mlme.is_some() {
             return Err(Error::Busy);
         }
+        self.expire_retired(now);
+        let pid = self.reserve_pid();
+        self.mlme = pid.map(|pid| (wcid, pid, None));
+        Ok(pid)
+    }
+    /// Free the PIDs whose late report can no longer come.
+    fn expire_retired(&mut self, now: u64) {
         self.retired_mlme.retain(|&(_, pid, expires)| {
             if expires > now {
                 return true;
@@ -146,9 +155,21 @@ impl Owner {
             self.occupied[usize::from(pid) / 64] &= !(1u64 << (pid % 64));
             false
         });
-        let pid = self.reserve_pid();
-        self.mlme = pid.map(|pid| (wcid, pid, None));
-        Ok(pid)
+    }
+    /// `mt76_tx_status_skb_get` past `MT_TX_STATUS_SKB_TIMEOUT`: a freed
+    /// management frame whose report did not come counts as not
+    /// acknowledged. Its PID stays reserved for as long again, for a late
+    /// report.
+    pub fn give_up_management_ack(&mut self, now: u64) {
+        self.expire_retired(now);
+        if let Some(sample) = self
+            .sample
+            .filter(|sample| sample.management && sample.terminal.is_some())
+        {
+            self.sample = None;
+            self.retired_mlme
+                .push((sample.wcid, sample.pid, now.saturating_add(250_000_000)));
+        }
     }
     pub fn mlme_ack(&self) -> Option<bool> {
         self.mlme.and_then(|(_, _, ack)| ack)

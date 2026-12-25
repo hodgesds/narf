@@ -1948,18 +1948,14 @@ unsafe fn mint_shared_ring_pair(
 /// numeric convention so a libc consumer's `<fcntl.h>` lines up.
 pub const O_CREAT: u64 = 0o100;
 
-/// Shared open path. Resolves `path_owned_raw` (relative paths against the
-/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
-/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
-/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
-/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
-/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+/// The process and the namespace that `path` names when it is
+/// `/proc/<pid>/ns/<flavour>`, for a `caller` whose procfs is at `proc_prefix`.
 #[cfg(feature = "container")]
-fn proc_namespace_fd_from_path(
+fn proc_namespace_link(
     caller: u64,
     path: &str,
     proc_prefix: &str,
-) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
+) -> Option<(u64, crate::namespaces::NsFlavour)> {
     use crate::namespaces::NsFlavour;
 
     let relative = path.strip_prefix(proc_prefix)?.strip_prefix('/')?;
@@ -2011,7 +2007,26 @@ fn proc_namespace_fd_from_path(
     if components.next().is_some() {
         return None;
     }
-    namespace_fd_for_task(target_task, flavour)
+    Some((target_task, flavour))
+}
+
+/// The namespace that the link `/proc/<pid>/ns/<flavour>` at `path` leads to;
+/// `Ok(None)` when `path` is no such link. `proc_ns_get_link`: following it
+/// takes ptrace access to its process, `EACCES` otherwise.
+#[cfg(feature = "container")]
+fn proc_namespace_fd_from_path(
+    caller: u64,
+    path: &str,
+    proc_prefix: &str,
+    creds: PtraceCreds,
+) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+    let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(caller, owner, creds) {
+        return Err(EACCES);
+    }
+    Ok(namespace_fd_for_task(owner, flavour))
 }
 
 /// `fs/open.c::build_open_how` + the flag half of `build_open_flags`, as the
@@ -2057,6 +2072,13 @@ fn open_build_flags(flags: u64) -> Result<u64, i64> {
     Ok(flags)
 }
 
+/// Shared open path. Resolves `path_owned_raw` (relative paths against the
+/// task cwd + chroot in the absolute-mount form) and installs the fd. Split
+/// out of `sys_open` so `sys_openat` can prepend a directory-fd's path and
+/// reuse the exact same resolution / permission / O_CREAT / directory-fd /
+/// inotify logic — a real `dirfd` is what sd-device's `chase_symlinks` (behind
+/// libudev / elogind seat enumeration) walks with, one `openat` per component.
+///
 /// `start` is where the walk starts: see [`walk_path`].
 fn open_impl(
     ctx: &mut dyn TrapContext,
@@ -2569,7 +2591,15 @@ fn open_impl_reserved(
     #[cfg(feature = "container")]
     if mnt_len == 0 && flags & 0o400000 == 0 {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, path, &proc_prefix) {
+        let found = proc_namespace_fd_from_path(task, path, &proc_prefix, PtraceCreds::Fs);
+        let nsfd = match found {
+            Ok(nsfd) => nsfd,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        if let Some(nsfd) = nsfd {
             let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops,
@@ -2621,43 +2651,13 @@ fn open_impl_reserved(
                         return;
                     }
                 }
-                // Linux `vfs_tmpfile`: the anonymous inode is born with the
-                // CALLER's requested mode (& ~umask) and `inode_init_owner`
-                // ownership — the creating task's fsuid/fsgid — NOT a hardcoded
-                // root:0600. Qt's QSaveFile/QTemporaryFile (KConfig's atomic
-                // config writer) creates via O_TMPFILE then `linkat()`s the node
-                // into place; a root:0600 temp made the plasmalogin greeter's own
-                // ~/.config/kdedefaults/* files unreadable to it (uid 957) once
-                // linked — KConfig reported "inaccessible config location" and the
-                // greeter never rendered.
-                let tmp_mode = if create_mode & 0o7777 != 0 {
-                    (create_mode & !current_umask()) & 0o7777
-                } else {
-                    0o600
-                };
-                let node = match poll_blocking(dir.tmpfile(tmp_mode)) {
-                    Some(Ok(node)) => node,
-                    // `may_o_create`'s answers, and a server's that is gone.
-                    Some(Err(
-                        error @ (narf_filesystem::FsError::PermissionDenied
-                        | narf_filesystem::FsError::OperationNotPermitted
-                        | narf_filesystem::FsError::Overflow
-                        | narf_filesystem::FsError::NotConnected),
-                    )) => {
-                        ctx.set_return(errno_ret(copy_fs_errno(error)));
-                        return;
-                    }
-                    // The filesystem has no such operation after all, as a
-                    // server that answers `ENOSYS` to FUSE_TMPFILE.
-                    _ => {
-                        ctx.set_return(errno_ret(EOPNOTSUPP));
+                let node = match make_tmpfile(&*dir, (create_mode & 0o7777) as u16) {
+                    Ok(node) => node,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
                         return;
                     }
                 };
-                // inode_init_owner: stamp the creating task's fsuid/fsgid so a
-                // later `linkat` materialises a file the creator actually owns.
-                let accessor = current_accessor(task);
-                let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
@@ -2911,6 +2911,10 @@ fn open_impl_reserved(
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                if noatime_refuses_open(task, flags, dirops.dir_owners()) {
+                    ctx.set_return(errno_ret(EPERM));
+                    return;
+                }
                 let dir = crate::landlock::Found::Dir(&*dirops);
                 match crate::landlock::file_open(task, path, dir, landlock_open) {
                     Ok(denied) => reservation.deny_landlock(denied),
@@ -3159,6 +3163,7 @@ fn open_impl_reserved(
                         | narf_filesystem::FsError::Restart => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
+                        narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
@@ -3362,7 +3367,7 @@ fn open_impl_reserved(
             );
             if !special {
                 let active = mount_active_at(task, path);
-                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, flags)));
+                ctx.set_return(errno_ret(read_only_mount_errno(task, &ops, active, flags)));
                 return;
             }
         }
@@ -3409,7 +3414,9 @@ fn open_impl_reserved(
 
     // `do_open` asks for nothing of a file that this open has made, so one that
     // starts out immutable (`efivarfs`) can be filled.
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3728,6 +3735,8 @@ fn mode_permits_open(
 ///                 return -EPERM;
 /// }
 /// ```
+///
+/// [`noatime_refuses_open`] is the last of them.
 fn inode_flags_refuse_open(
     ops: &dyn narf_filesystem::FileOps,
     flags: u64,
@@ -3740,6 +3749,11 @@ fn inode_flags_refuse_open(
     (may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0)
         || (iflags & narf_filesystem::FS_APPEND_FL != 0
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
+}
+
+/// "O_NOATIME can only be set by the owner or superuser."
+fn noatime_refuses_open(task: u64, flags: u64, (uid, gid): (u32, u32)) -> bool {
+    flags & u64::from(crate::fd::O_NOATIME) != 0 && !inode_owner_or_capable(task, uid, gid)
 }
 
 /// `handle_truncate` for an `O_TRUNC` open of the file `ops` on the superblock
@@ -3788,6 +3802,7 @@ fn truncate_on_open(
 /// the mount comes before all of these (`do_open`).
 #[inline(never)]
 fn read_only_mount_errno(
+    task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     flags: u64,
@@ -3797,7 +3812,9 @@ fn read_only_mount_errno(
     if flags & O_TRUNC != 0 || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
         return EROFS;
     }
-    if inode_flags_refuse_open(&**ops, flags, true, true) {
+    if inode_flags_refuse_open(&**ops, flags, true, true)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return EPERM;
     }
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
@@ -3846,7 +3863,7 @@ fn may_reopen(
         // The mount that it was opened on, which the path need not lead to.
         if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let active = source.mount_reference();
-            return Err(read_only_mount_errno(file, active, flags));
+            return Err(read_only_mount_errno(task, file, active, flags));
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
@@ -3873,7 +3890,9 @@ fn may_reopen(
                 .map_err(|errno| -errno)?;
         }
     }
-    if inode_flags_refuse_open(ops, flags, want_w, may_write) {
+    if inode_flags_refuse_open(ops, flags, want_w, may_write)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return Err(EPERM);
     }
     Ok(())
@@ -4222,6 +4241,7 @@ fn fanotify_read_to_user(
         return Ok(0);
     }
     let events = crate::mqueue::fanotify_drain(gid, cap);
+    let file_flags = crate::mqueue::fanotify_file_flags(gid);
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
     for event in events {
@@ -4280,7 +4300,7 @@ fn fanotify_read_to_user(
                     ops,
                     offset: 0,
                     flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
+                    status_flags: crate::fd::O_RDONLY | file_flags & crate::fd::O_NOATIME,
                 };
                 (fd, entry, denied)
             })
@@ -4369,7 +4389,9 @@ fn fanotify_landlock(
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
 /// is looked up in the caller's mount namespace, where `name_to_handle_at`
 /// found it and where the descriptor's name is read. `Err` is a positive errno.
-fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
+///
+/// LINUX-GAP: of the flags that the caller gives, only `O_NOATIME` counts.
+fn fanotify_open_object(task: u64, abs: &str, flags: u64) -> Result<u32, i64> {
     // Without symlinks, as the descriptor is to have it for a name.
     let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
     let abs = abs.as_str();
@@ -4383,8 +4405,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
     })
     .ok_or(ESTALE)?;
-    // `do_open_by_handle_at` opens through `path_openat`, with its
-    // `security_file_open`.
+    // `do_open_by_handle_at` opens through `path_openat`, with its `may_open`
+    // and `security_file_open`.
+    if noatime_refuses_open(task, flags, ops.owners()) {
+        return Err(EPERM);
+    }
     let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
     let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
@@ -4393,7 +4418,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         ops,
         offset: 0,
         flags: 0,
-        status_flags: crate::fd::O_RDONLY,
+        status_flags: crate::fd::O_RDONLY | flags as u32 & crate::fd::O_NOATIME,
     };
     let fd = reservation.install(entry).ok_or(EMFILE)?;
     crate::mqueue::notify_open(abs, is_dir);
@@ -4678,6 +4703,28 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
         }
     }
     mknod_create(path_ref, &*parent, &leaf, mode, fmt, dev)
+}
+
+/// `vfs_tmpfile`: `vfs_prepare_mode`, then `inode_init_owner` and
+/// `posix_acl_create`, as for a file with a name. The inode is born with the
+/// caller's mode and ids or not at all: Qt's QSaveFile/QTemporaryFile (KConfig's
+/// atomic config writer) `linkat()`s it into place and has to be able to read it
+/// there. `Err` is a positive errno.
+#[inline(never)]
+fn make_tmpfile(
+    dir: &dyn narf_filesystem::DirOps,
+    mode: u16,
+) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+    let inherited = inherit_acls_from_parent(dir, mode, false);
+    poll_blocking(dir.tmpfile(u32::from(inherited.mode), inherited.uid, inherited.gid))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+        .and_then(|node| init_access_acl(&*node, &inherited).map(|()| node))
+        .map_err(|error| match error {
+            // The filesystem has no such operation after all, as a server that
+            // answers `ENOSYS` to FUSE_TMPFILE.
+            narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
+            error => copy_fs_errno(error),
+        })
 }
 
 /// `fs/namei.c::may_mknod` — the node-type screen `do_mknodat` runs before
@@ -5426,10 +5473,17 @@ fn stat_linux_path(
     #[cfg(feature = "container")]
     if follow_final {
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
-            let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
-            stat_linux_ops(ctx, &ops, out_ptr);
-            return;
+        match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
+            Ok(Some(nsfd)) => {
+                let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                stat_linux_ops(ctx, &ops, out_ptr);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
     }
     let walked = if follow_final && !dir_named {
@@ -6101,9 +6155,12 @@ fn unix_inode_key(
 /// if (!S_ISSOCK(inode->i_mode)) err = -ECONNREFUSED;
 /// ```
 ///
-/// That nothing is there is for the caller to find out. Errors are positive
-/// errnos.
-pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
+/// That nothing is there is for the caller to find out, and so is whether the
+/// socket is of its type, and with that whether its inode was accessed. Errors
+/// are positive errnos.
+pub(crate) fn unix_find_path(
+    path: &str,
+) -> Result<(Option<UnixNodeKey>, Option<UnixInode>), i64> {
     let task = current_task_id();
     // Kept until the end: what follows is looked up where this walk ended.
     let walked = walk_path(task, path, WalkStart::default())
@@ -6129,7 +6186,13 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Err(ECONNREFUSED);
         }
         if key.is_some() {
-            return Ok(key);
+            // Not again within a tick, whatever the mount.
+            let inode = node.atime_needs_update(false).then(|| UnixInode {
+                mnt_flags: current_mount_flags_at(&walked),
+                active: mount_active_at(task, &walked),
+                node,
+            });
+            return Ok((key, inode));
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
         dir_inode_permission(&*dir, true, || {
@@ -6146,7 +6209,24 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
     // one by now, nobody has checked it.
     match unix_node_key(&walked) {
         Some((_, _, _, name)) if name.is_empty() => Err(ECONNREFUSED),
-        key => Ok(key),
+        key => Ok((key, None)),
+    }
+}
+
+/// The inode of a socket that [`unix_find_path`] found, on its mount.
+pub(crate) struct UnixInode {
+    node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    mnt_flags: u64,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+}
+
+impl UnixInode {
+    /// `unix_find_bsd`: `if (sk->sk_type == type) touch_atime(&path);`
+    pub(crate) fn accessed(&self) {
+        narf_filesystem::atime::touch_atime(&*self.node, self.mnt_flags, || {
+            let active = self.active.as_ref();
+            active.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        });
     }
 }
 
@@ -6390,6 +6470,44 @@ fn cross_dir_rename(
     }
 }
 
+/// `may_linkat`: whether `task` may give `file` another name. The error is a
+/// positive errno.
+///
+/// "Inode writeback is not safe when the uid or gid are invalid." And with
+/// `fs.protected_hardlinks`, a file of another owner has to pass
+/// `safe_hardlink_source`: an ordinary file, neither set-user-ID nor an
+/// executable set-group-ID one, that the caller may read and write.
+#[inline(never)]
+fn may_linkat(task: u64, file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
+    let (uid, gid) = file.owners();
+    if narf_filesystem::has_unmapped_id((uid, gid)) {
+        return Err(EOVERFLOW);
+    }
+    if !narf_filesystem::procfs::sys_fs::protected_hardlinks()
+        || inode_owner_or_capable(task, uid, gid)
+    {
+        return Ok(());
+    }
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o0010;
+    let mode = file.stat().mode;
+    let read_write = narf_filesystem::AccessRequest {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let safe = mode.file_type == narf_filesystem::FileType::File
+        && mode.perms & S_ISUID == 0
+        && mode.perms & (S_ISGID | S_IXGRP) != S_ISGID | S_IXGRP
+        && node_permission(task, Some(file), mode.perms, uid, gid, false, read_write).is_ok();
+    if safe {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 // ── link / linkat — hard links ─────────────────────────────────────
 //
 // Cross-parent links are routed through `DirOps::link_to` when both
@@ -6467,13 +6585,11 @@ fn link_impl(
         ctx.set_return(errno_ret(EXDEV));
         return;
     }
-    // `may_linkat`: "Inode writeback is not safe when the uid or gid are
-    // invalid."
-    if resolve_file_absolute_ext(&old_path, false)
-        .is_some_and(|file| narf_filesystem::has_unmapped_id(file.owners()))
-    {
-        ctx.set_return(errno_ret(EOVERFLOW));
-        return;
+    if let Some(file) = resolve_file_absolute_ext(&old_path, false) {
+        if let Err(errno) = may_linkat(task, &*file) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     }
     // `/` is in no directory, and is refused as one.
     let sides = probe_rename_side(&old_path).zip(probe_rename_side(&new_path));
@@ -6732,9 +6848,8 @@ fn link_fd_node_impl(
         // ENOTDIR for a file component) as `link_path_walk` does.
         return -path_lookup_errno(new_path, None);
     };
-    // `may_linkat`.
-    if narf_filesystem::has_unmapped_id(node.owners()) {
-        return -EOVERFLOW;
+    if let Err(errno) = may_linkat(task, &*node) {
+        return -errno;
     }
     // `security_path_link`, before `vfs_link`.
     if let Err(errno) = landlock_link_fd(task, &description, &*node, new_path, &*dir) {
@@ -6891,6 +7006,9 @@ fn readlink_impl(
             return;
         }
     };
+    if file.stat().mode.file_type == narf_filesystem::FileType::Symlink {
+        accessed_at(&*file, &path);
+    }
     readlink_node(ctx, &file, buf_ptr, buf_len);
 }
 
@@ -7196,6 +7314,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Interrupted | narf_filesystem::FsError::Restart => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
+        narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
@@ -7226,6 +7345,10 @@ fn read_pipe_user(
     loop {
         match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
+                // An anonymous pipe has no access time to show.
+                if n != 0 && matches!(pipe, crate::pipe::Endpoint::Named(_)) {
+                    endpoint.description.accessed(&*endpoint.ops);
+                }
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
             }
@@ -8091,6 +8214,12 @@ fn copy_fd_to_fd(
     if total != 0 {
         crate::mqueue::notify_modify_description(&output.description, &*output.ops);
     }
+
+    // `filemap_splice_read`; `pipe_read` where it gave something.
+    if total != 0 || !input.ops.is_stream() {
+        input.description.accessed(&*input.ops);
+    }
+
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams
@@ -14282,7 +14411,13 @@ fn transfer_iovecs_at(
             .with_sb_flags(endpoint.description.sb_flags())
             .with_inode_flags(endpoint.ops.inode_flags())
             .with_rwf(rwf);
-            match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
+            match crate::killable_wait::write(
+                &endpoint.ops,
+                Some(endpoint.description.clone()),
+                off,
+                &mut payload,
+                sync,
+            ) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => return Err(EINTR),
             }
@@ -14357,7 +14492,9 @@ fn transfer_iovecs_at(
         }
     }
 
-    if is_write && total != 0 {
+    if !is_write {
+        endpoint.description.accessed(&*endpoint.ops);
+    } else if total != 0 {
         crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
     }
     Ok(total)
@@ -15500,6 +15637,14 @@ pub fn __test_set_clear_child_tid_scoped(task_id_raw: u64, uaddr: u64, futex_nam
     );
 }
 
+/// Test-only: take the clear_child_tid slot of a task and return the key that its
+/// exit would have woken.
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn __test_take_clear_child_tid_key(task_id_raw: u64) -> Option<FutexKey> {
+    take_clear_child_tid(task_id_raw).map(|entry| entry.shared_key)
+}
+
 /// Test-only: the namespace a SHARED futex op on a PRIVATE mapping of the mm
 /// whose private namespace is `private_ns` is keyed under.
 #[doc(hidden)]
@@ -16620,7 +16765,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // clear_child_tid futex word after the slot is reaped.
     let child_ctid_space = Arc::downgrade(&child_as);
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
-    let child_ctid_shared_key = clear_child_tid_shared_key(&child_as, ca.child_tid);
+    // The child's System V attachments are recorded further down
+    // (`shm_fork_process`), so a shared word is asked for in the parent, where it
+    // is the same object.
+    let parent_ctid_key = clear_child_tid_shared_key(&parent_as, ca.child_tid);
+    let child_ctid_shared_key = if futex_ns_is_mm_scoped(parent_ctid_key.namespace) {
+        clear_child_tid_shared_key(&child_as, ca.child_tid)
+    } else {
+        parent_ctid_key
+    };
     // A new thread joins the group — bump `signal->live` BEFORE the
     // child is spawned/enqueued. Under SMP another CPU can pick up and
     // EXIT the child the instant it's runnable; a not-yet-counted first
@@ -16959,7 +17112,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Threads are not waitpid-reapable, but perf inheritance still observes
     // them as tasks in the parent's process.
     let parent_visible_pid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-    crate::perf_event::on_fork(
+    crate::perf_event::on_clone(
         parent_visible_pid,
         if share_thread {
             parent_visible_pid
@@ -16968,7 +17121,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         },
         parent_pid,
         child_tid.raw(),
+        flags,
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), flags);
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
     // == TaskId.raw() for THREAD where TID and PID diverge). For a new
@@ -18061,7 +18216,7 @@ pub fn wait_init() {
     // Perf snapshots final user + kernel software-clock time before the master
     // table sweep and the task's release. Register it ahead of that sweep; the
     // retired total then remains readable after every inherited task exits.
-    crate::user_task::register_thread_exit_observer(crate::perf_event::on_thread_exit);
+    crate::user_task::register_thread_exit_observer(crate::perf_event::exit_task);
     crate::user_task::register_thread_exit_observer(task_tables_exit_observer);
     // Writeback throttle: release the exiting thread's per-task throttle
     // slot, so its dirty-page accounting does not linger for the next
@@ -18073,7 +18228,6 @@ pub fn wait_init() {
     // reaps the pid exactly once (was per-thread → double `release_pid`,
     // the OCI teardown #UD).
     crate::user_task::register_process_exit_observer(process_tables_exit_observer);
-    crate::user_task::register_process_exit_observer(crate::perf_event::on_process_exit);
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
@@ -20682,6 +20836,7 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         true
     });
     drop(mutation);
+    crate::task_events::note_ids(task_raw, pid_raw, pid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -20707,6 +20862,7 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
     drop(mutation);
+    crate::task_events::note_ids(task_raw, tid_raw, tgid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -21173,6 +21329,9 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (1) Reap entry — for wait4.
     let told = told_with(&entry);
     let autoreap = queue_zombie(parent, entry, Some(told));
+    if !autoreap && pid_to_task_raw(child_pid) == Some(child_tid) {
+        crate::task_events::became_zombie(child_tid);
+    }
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,
@@ -25145,6 +25304,9 @@ struct ShmAttachment {
     /// Original address passed to `shmdt`. `SHM_REMAP` may punch this mapping
     /// into fragments, which remain one logical attachment.
     base: u64,
+    /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
+    /// an attachment that `mremap` made of the middle of another.
+    offset: u64,
     fragments: alloc::vec::Vec<(u64, u64)>,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
     /// transaction mutates page tables. The per-address-space SysV mapping
@@ -25397,9 +25559,6 @@ fn shm_mapping_transaction(as_key: u64) -> alloc::sync::Arc<narf_lib::sync::IrqS
         .clone()
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
 /// `ns->shm_rmid_forced` (`/proc/sys/kernel/shm_rmid_forced`): with it set,
 /// `shm_close` destroys a segment whose last attachment goes away even
 /// though nothing called IPC_RMID (`shm_mark_orphan` → `shm_destroy`), so a
@@ -25435,7 +25594,11 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
     }
 }
 
-/// `shm_nattch`.
+/// Mirror Linux `shm_open` across fork. A separate address space gets one
+/// additional logical attachment for every inherited mapping; `CLONE_VM`
+/// merely adds another process owner of the same mm and does not change
+/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
+/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
 fn shm_fork_process(
     parent_as: &Arc<AddressSpace>,
     child_as: &Arc<AddressSpace>,
@@ -25458,6 +25621,7 @@ fn shm_fork_process(
         return;
     }
 
+    let absent = crate::mapped_file::dont_fork_ranges(child_key);
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -25468,7 +25632,12 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .map(|entry| (*base, entry))
+                    .filter_map(|mut entry| {
+                        for &(start, len) in &absent {
+                            shm_clip_attachment_prepared(&mut entry, start, start + len);
+                        }
+                        (!entry.fragments.is_empty()).then_some((*base, entry))
+                    })
                     .collect::<alloc::vec::Vec<_>>()
             })
             .collect();
@@ -25479,11 +25648,17 @@ fn shm_fork_process(
         }
         inherited
     };
+    // `__shm_open`: the parent is the last to operate on the segment.
+    let caller = current_task_id();
+    let lpid = task_to_pid_raw(caller).unwrap_or(caller);
+    let now = shm_now_seconds();
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
         if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
             seg.nattch = seg.nattch.saturating_add(1);
+            seg.lpid = lpid;
+            seg.atime = now;
         }
     }
 }
@@ -25712,6 +25887,31 @@ fn shm_attachment_covers(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     false
 }
 
+/// What the System V attachment at `uaddr` shows: the segment, by the handle of
+/// its backing, which is given once, and the byte of it. For
+/// [`futex_shared_key_in`], where Linux has the inode of `shm_file_data::file`.
+/// An attachment that a running `mremap` is about to publish counts where there
+/// is no other.
+fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
+    let (object, offset) = {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let attachment = attachments
+            .as_ref()?
+            .as_slice(as_key)
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .filter(|attachment| shm_attachment_covers(attachment, uaddr, uaddr + 1))
+            .min_by_key(|attachment| attachment.pending_mremap.is_some())?;
+        (
+            (attachment.ipc_ns, attachment.shmid),
+            attachment.offset + (uaddr - attachment.base),
+        )
+    };
+    let segments = SHM_SEGMENTS.lock();
+    let segment = segments.as_ref()?.get(&object)?;
+    Some((segment.handle, offset))
+}
+
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     attachment.fragments.iter().any(|&(base, len)| {
         let end = base.saturating_add(len);
@@ -25929,7 +26129,8 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                         continue;
                     }
                     let object = (attachment.ipc_ns, attachment.shmid);
-                    if source.replace(object).is_some() {
+                    let offset = attachment.offset + (old_base - attachment.base);
+                    if source.replace((object, offset)).is_some() {
                         return Err(ShmMremapPrepareError::AmbiguousSysvSource);
                     }
                 }
@@ -25941,7 +26142,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         source
     };
 
-    let Some(object) = source else {
+    let Some((object, offset)) = source else {
         return Ok(PreparedShmMremapAlias {
             as_key,
             new_base,
@@ -25990,6 +26191,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                 ipc_ns: object.0,
                 shmid: object.1,
                 base: new_base,
+                offset,
                 fragments,
                 pending_mremap: Some(token),
             },
@@ -26286,6 +26488,7 @@ mod shm_mremap_registry_tests {
             ipc_ns: object.0,
             shmid: object.1,
             base,
+            offset: 0,
             fragments,
             pending_mremap: None,
         };
@@ -26360,6 +26563,27 @@ mod shm_mremap_registry_tests {
                 .is_some_and(|segment| segment.nattch == 2 && segment.lpid == 77);
             if !committed || !accounted {
                 return Err("commit did not publish and account one destination attachment");
+            }
+            // An alias of the second page shows the second page of the segment.
+            // SAFETY: as above.
+            let middle = unsafe {
+                shm_prepare_mremap_shared_alias_locked(
+                    AS_KEY,
+                    TARGET + 0x1000,
+                    0x1000,
+                    TARGET + 0x10_0000,
+                    77,
+                )
+            }
+            .map_err(|_| "prepare rejected the second page as a source")?;
+            middle.commit(false);
+            let source = shm_object_at(AS_KEY, SOURCE + 0x1008);
+            if source.map(|(_, offset)| offset) != Some(0x1008)
+                || shm_object_at(AS_KEY, TARGET + 0x1008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_0008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_1008).is_some()
+            {
+                return Err("an alias does not show the byte of the segment that its source does");
             }
             Ok(())
         })();

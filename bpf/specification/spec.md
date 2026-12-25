@@ -349,8 +349,11 @@ an interpreted program reports length zero. The caller supplies capacities in
 `xlated_prog_len` / `jited_prog_len`; each buffer receives at most that prefix,
 while both returned lengths report the complete images. Zero capacity performs
 a sizing query without touching its pointer, and a non-zero copy to an invalid
-pointer returns `EFAULT`. The syscall-wide privileged BPF credential gate also
-guards native dumps, which can contain resolved kernel addresses.
+pointer returns `EFAULT`. A native dump can contain resolved kernel addresses,
+so it is copied only where the `/proc/kallsyms` policy shows those to the opener
+of the descriptor (Linux `bpf_dump_raw_ok`, by the credential that loaded the
+program or opened it by id or pin), whoever asks; otherwise `jited_prog_insns`
+returns zero, with the length still reported and no error.
 
 ### 3.8 Program tags
 
@@ -432,6 +435,19 @@ does not resolve by itself. The link retains the name and caller cookie for
 buffer, true-length, truncation, and `EFAULT` behavior. Raw and id-selected
 attaches both claim the resolved dispatch id in the single-owner table, so the
 two ABIs cannot attach independently to one physical hook.
+
+`BPF_PROG_TYPE_TRACEPOINT` (5) is an atomic program too, attached with
+`PERF_EVENT_IOC_SET_BPF` to a tracepoint event. Its context is the event's
+record as tracefs' `format` describes it, up to `TRACEPOINT_CTX` bytes. The
+first 8 bytes, the common fields, are not readable (`tp_prog_is_valid_access`),
+and `VerifiedProgram::ctx_reads` tells the attach how far the program reads:
+beyond the record's fixed fields is `EACCES`. `BpfProg::run_tracepoint(record)`
+runs it; `run_atomic` refuses it. The kfuncs that act on an XDP frame
+(`kfuncs::is_xdp_only`) are refused as `bpf_tracing_func_proto` has it.
+
+A ring buffer record that is committed with interrupts masked, as a tracepoint's
+program may do, wakes the readers from `deferred_wake::Work::BpfRecords`
+(`bpf_ringbuf_commit`'s `irq_work_queue`).
 
 ### 3.13 Program recursion misses
 
@@ -788,6 +804,13 @@ uninitialised) into room reserved behind each message
 `narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
 raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
+### 3.22 Memory cgroup charge
+
+A map (its footprint) and a program (its object and instructions, in whole
+pages) are charged to the memory cgroup of the task that makes them until they
+go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+(`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
@@ -888,7 +911,7 @@ the objects a task holds descriptors of needs more, as in Linux
 | Operation | Capability |
 |---|---|
 | load XDP, `CGROUP_DEVICE`, `SK_SKB`, `SK_MSG` (`is_net_admin_prog_type`) | `CAP_NET_ADMIN` |
-| load `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
+| load `TRACEPOINT`, `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
 | create a sockmap, sockhash, devmap or xskmap | `CAP_NET_ADMIN` |
 | `BPF_PROG_QUERY`; `BPF_PROG_DETACH` from an interface, or of a cgroup's program without its descriptor | `CAP_NET_ADMIN` |
 | `BPF_PROG_DETACH` from a probe | `CAP_PERFMON` |
@@ -897,8 +920,13 @@ the objects a task holds descriptors of needs more, as in Linux
 Each refusal is `EPERM`. The commands about ids check their attributes first: a
 `start_id` of `INT_MAX` or more is `EINVAL` for every caller. A program's
 capability is asked at load and not at attach: attaching takes the program's
-descriptor. `PERF_EVENT_IOC_SET_BPF` takes only the types that see the
-system's events, `RAW_TRACEPOINT` and `TRACING`; another is `EINVAL`.
+descriptor. `PERF_EVENT_IOC_SET_BPF` takes `TRACEPOINT` for the tracepoints that
+tracefs lists, and `RAW_TRACEPOINT` and `TRACING` for those of `narf-tracing`;
+another is `EINVAL`.
+
+`prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when
+its last reference goes, wherever that is; perf events hear of an unloaded program
+through it.
 
 **4.11 — The verifier fails closed.** Any construct it cannot prove safe is
 rejected. `VerifyError` carries an instruction index wherever one exists.

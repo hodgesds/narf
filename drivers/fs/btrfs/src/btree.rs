@@ -90,6 +90,62 @@ pub fn internal_ptr_gen(buf: &[u8], i: usize) -> Result<u64, FsError> {
     le64(buf, off)
 }
 
+/// The structure of a node by itself (`btrfs_check_node`, `btrfs_check_leaf`):
+/// what every walk and every search in it relies on. A checksum only says that
+/// the block is as somebody wrote it.
+///
+/// * the items or child pointers fit the node, and a node with children has one;
+/// * keys strictly increase;
+/// * a child's address is a multiple of the sector size and not 0;
+/// * the first body of a leaf ends where the node does, each next one where the
+///   one before begins, and none reaches into the item table.
+///
+/// LINUX-GAP: what the items say (`check_leaf_item`) is checked where they are
+/// decoded, and `BTRFS_HEADER_FLAG_WRITTEN` is not asked for.
+pub(crate) fn check_node(buf: &[u8], sectorsize: u32) -> Result<(), FsError> {
+    let n = nritems(buf)? as usize;
+    let level = level(buf)?;
+    if usize::from(level) >= MAX_LEVEL {
+        return Err(FsError::InvalidData);
+    }
+    let area = buf
+        .len()
+        .checked_sub(HEADER_SIZE)
+        .ok_or(FsError::InvalidData)?;
+    let fits = if level > 0 {
+        (1..=area / KEY_PTR_SIZE).contains(&n)
+    } else {
+        n <= area / LEAF_ITEM_SIZE
+    };
+    if !fits {
+        return Err(FsError::InvalidData);
+    }
+    let table_end = n * LEAF_ITEM_SIZE;
+    let mut last = None;
+    let mut body_end = area;
+    for slot in 0..n {
+        let key = if level > 0 {
+            let child = internal_blockptr(buf, slot)?;
+            if child == 0 || child % u64::from(sectorsize.max(1)) != 0 {
+                return Err(FsError::InvalidData);
+            }
+            internal_key(buf, slot)?
+        } else {
+            let (offset, size) = leaf_item_span(buf, slot)?;
+            if offset < table_end || offset.checked_add(size) != Some(body_end) {
+                return Err(FsError::InvalidData);
+            }
+            body_end = offset;
+            leaf_item_key(buf, slot)?
+        };
+        if last.is_some_and(|last| last >= key) {
+            return Err(FsError::InvalidData);
+        }
+        last = Some(key);
+    }
+    Ok(())
+}
+
 /// Linux `verify_parent_transid` + `btrfs_verify_level_key`: the child a
 /// parent pointer leads to must carry the generation the pointer records, sit
 /// exactly one level below the parent, and begin with the pointer's key.
@@ -108,15 +164,18 @@ pub fn verify_child(parent: &[u8], slot: usize, child: &[u8]) -> Result<(), FsEr
     if parent_level == 0 || level(child)? != parent_level - 1 {
         return Err(FsError::InvalidData);
     }
-    if nritems(child)? > 0 {
-        let first = if level(child)? == 0 {
-            leaf_item_key(child, 0)?
-        } else {
-            internal_key(child, 0)?
-        };
-        if first != internal_key(parent, slot)? {
-            return Err(FsError::InvalidData);
-        }
+    // The parent has a first key for it, so it must have an item: only the root
+    // of a tree may be empty.
+    if nritems(child)? == 0 {
+        return Err(FsError::InvalidData);
+    }
+    let first = if level(child)? == 0 {
+        leaf_item_key(child, 0)?
+    } else {
+        internal_key(child, 0)?
+    };
+    if first != internal_key(parent, slot)? {
+        return Err(FsError::InvalidData);
     }
     Ok(())
 }
@@ -288,7 +347,19 @@ impl<'v, B: BlockDevice + 'static> Cursor<'v, B> {
 
     /// Climb to the nearest ancestor with an unvisited child subtree, then
     /// descend to its leftmost leaf. Leaves the path empty (exhausted) if none.
+    ///
+    /// The next leaf begins above the last key of this one. Two neighbours
+    /// whose keys overlap would each pass [`check_node`] and [`verify_child`];
+    /// refused, no walk meets a leaf twice, and it ends after as many steps as
+    /// the tree has blocks.
     async fn advance_to_next_leaf(&mut self) -> Result<(), FsError> {
+        let last = match self.path.last() {
+            Some((leaf, _)) => match nritems(leaf)? as usize {
+                0 => None,
+                n => Some(leaf_item_key(leaf, n - 1)?),
+            },
+            None => None,
+        };
         loop {
             self.path.pop();
             let idx = self.path.len();
@@ -310,6 +381,9 @@ impl<'v, B: BlockDevice + 'static> Cursor<'v, B> {
             // Descend to the leftmost leaf of the sibling subtree.
             for _ in 0..=MAX_LEVEL {
                 if level(&cbuf)? == 0 {
+                    if last >= Some(leaf_item_key(&cbuf, 0)?) {
+                        return Err(FsError::InvalidData);
+                    }
                     self.path.push((cbuf, 0));
                     return Ok(());
                 }

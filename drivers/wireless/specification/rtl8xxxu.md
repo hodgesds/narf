@@ -238,7 +238,8 @@ poll the same USB receipts/RSNA/crypto path; the latter uses `try_lock`, never
 `block_on` or another task's progress. Stack receive callbacks run after all
 driver/ring guards are released, so ARP/ND may reenter transmit safely. Native
 plaintext crosses to Ethernet only through checked RFC1042/address/profile
-admission. Packet queues and per-step RX processing are bounded.
+admission. Packet queues and per-step RX processing are bounded; a received
+frame or Block Ack request beyond them is dropped and the link goes on.
 
 The composed Open/WPA2 fixture now drives the production `Device`, `Service`,
 `Station`, register initialization and native bulk descriptor/receipt owners

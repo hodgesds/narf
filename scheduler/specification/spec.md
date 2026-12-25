@@ -234,6 +234,8 @@ pub fn active_user_as_identity(cpu: usize) -> u64;
 /// barrier only on the CPUs returned (`membarrier(2)`).
 pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
+/// In that hook, when a task leaves the CPU: whether it was preempted.
+pub fn stackful::perf_switch_preempted() -> bool;
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]
@@ -627,7 +629,10 @@ borrowed. Thus both hardware-root transitions retain the outgoing page tables
 without extra Arc clones, nested IRQ-lock operations, or an observable
 ownerless interval. When the global perf gate is off, switch
 attribution stops before the cross-crate callback; an enabled gate still
-reaches the perf registry's authoritative live-event check.
+reaches the perf registry's authoritative live-event check. While the gate is
+on, each slice start says whether its task last ran on another CPU
+(`narf_lib::perf::slice_starts`), which the switch hook that follows counts as
+the task's migration.
 Syscall-frequency per-CPU wake, urgent-handoff, and runnable-peer cells occupy
 separate cache lines; independent CPUs never serialize their local scheduling
 hints through false sharing. This is a representation rule only: the same
@@ -668,7 +673,10 @@ original inbox owner keeps its notification so it can drain the pinned node.
 Independent wakes retain the pending-bit and halt-handshake checks.
 Scheduler wakers invoked with interrupts masked publish the awake bit and
 activation node and notify its owner, but skip optional placement callbacks
-and migration. This includes direct hard-hrtimer expiry before architecture
+and migration. An owner that is not rescheduling is notified without an IPI, and
+an idle CPU is asked to pull the task instead; an owner found halted by then is
+kicked, since a notification set on a halted CPU stands for a kick under way.
+This includes direct hard-hrtimer expiry before architecture
 IRQ-depth accounting begins. The executor or safe user-return boundary performs
 activation where queue growth and policy callbacks are permitted.
 Both channels and the pending queues participate in the idle-halt handshake.
@@ -1534,7 +1542,8 @@ pub struct TaskSpec {
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
   to pull it instead of IPI-ing the stalled target. Each wake or enqueue sends
-  at most one reschedule IPI.
+  at most one reschedule IPI, and a wake one more to the target if that went
+  idle while the other CPU was being asked.
 - **Steal policies see staged wakes.** The hints the core hands a
   `StealStrategy` (`StealContext`) count them: a CPU with wakes staged is not
   reported idle whatever its executor state, is reported as possibly having a
@@ -1893,7 +1902,8 @@ pub fn realtime_bandwidth(cpu: CpuId) -> RealtimeBandwidth;
 A CPU committing to idle in its executor publishes a per-CPU idle word before
 `CPU_HALTED` and its Dekker fence: `IDLE_EXEC` always, and `IDLE_POLLING` when
 the prepared idle plan polls (power §3.1). Every remote kick of a halted CPU
-(`notify_wake_cpu`, `resched_remote`, `resched_remote_force`) first tries Linux
+(`notify_wake_cpu`, `notify_pulled_wake`, `resched_remote`,
+`resched_remote_force`) first tries Linux
 `set_nr_if_polling`: if `IDLE_POLLING` is set it stores `IDLE_KICKED` into the
 monitored word and sends no IPI. A wake to a CPU halted in its executor whose
 `WAKE_PENDING` is already set sends no second IPI (the setter that took the
@@ -2118,6 +2128,10 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   The target sees to those objects before it acknowledges, and takes no RCU
   lock from the acknowledgement on while it is `Draining`: the CPU that asked
   may take the objects over, or stop the target at any instruction.
+- Before a CPU goes offline, and before `stop_parked` stops one, it leaves its
+  perf counters (`narf_lib::perf::cpu_down`); once it runs again its events go
+  back on them (`cpu_up`). Going offline also ends the perf events of that CPU
+  (Linux `perf_event_exit_cpu`); parking and stopping alone does not.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.
@@ -2177,15 +2191,17 @@ This is hibernation's `freeze_secondary_cpus`, without a hot-unplug.
 `cpu_park` moves an online CPU to `Draining` and waits, up to 100 ms, for
 the same between-polls acknowledgement `cpu_take_offline` waits for. It
 does not drain the queue. The CPU's tasks, pinned per-CPU work included,
-stay where they are, so no subsystem needs an offline callback. The online
-mask is untouched.
+stay where they are, so no subsystem but perf (above) needs an offline
+callback. The online mask is untouched.
 
-A parked CPU holds no lock and runs no task. `stop_parked` INITs it there,
-and `restart_parked` starts it from the top. `run_forever` clears the
-park's idle marks (`CPU_HALTED`, the TLB-shootdown idle bit) on entry, and
-the restarted executor picks up its queue. A restart works in a restored
-hibernation image too: the trampoline is reinstalled first, because low
-memory may hold the boot kernel's copy.
+A CPU does the `deferred_wake` work that is left to it before it acknowledges
+(`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
+it may be stopped. So a parked CPU holds no lock and runs no task.
+`stop_parked` INITs it there, and `restart_parked` starts it from the top.
+`run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
+idle bit) on entry, and the restarted executor picks up its queue. A restart
+works in a restored hibernation image too: the trampoline is reinstalled
+first, because low memory may hold the boot kernel's copy.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 
@@ -2219,6 +2235,7 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 
 The kernel is built with frame pointers (`-C force-frame-pointers=yes`, Linux
@@ -2229,6 +2246,42 @@ interrupted on this CPU. It takes no lock, does not allocate and cannot fault:
 it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
 upwards in each, does not return to one it left, and stops at an address that is
 not kernel text.
+
+`read_kernel_text` copies the code at an address for such a handler that has to
+look at an instruction. It says how much of it there is, 0 for any address outside
+the image's text, so the address need not be trusted.
+
+### 3.8 Scheduler tracepoints (`narf_scheduler::task_trace`)
+
+The events of Linux's `include/trace/events/sched.h` that the scheduler makes
+itself (`narf_lib::tracepoint`). Everything they say of a task is in atomics of
+its `TaskCputime`, so an event takes no lock:
+
+- `sched_waking` and `sched_wakeup`, with `sched_stat_sleep`,
+  `sched_stat_iowait` and `sched_stat_blocked`, right before a wake makes a task
+  runnable that slept. Of racing wakers one tells of it. A wake that raced with
+  the task going to sleep is told of when the task comes to a CPU.
+- `sched_wakeup_new` when a task is first queued, and `sched_migrate_task` when
+  it is queued on another CPU than before.
+- `sched_stat_wait` when a task gets its CPU, while the task before it is the
+  running one still, and `sched_stat_runtime` at the tick and when a task leaves,
+  each since the last one, and each with the call chain of that moment.
+- `sched_switch` when a CPU goes from one task, or the idle task, to another.
+  The executor runs in between; what the event says of the task that left, and
+  the call chain it left with (`tracepoint::keep_context`), are kept for the CPU
+  meanwhile. `prev_state` is `R`, `R+` for a preempted kernel, `S`, `D` for a
+  recorded uninterruptible wait or I/O, or `X` or `Z` for a task that is done.
+
+`set_task_ids`, `set_task_comm`, `set_task_zombie`: the process layer tells what
+user space calls a task. A kernel task is `ktask/<id>`, the idle task
+`swapper/<cpu>`. `current_info` names the running task in any context, and
+`context_flags(irqs_off)` gives the `common_flags` and `common_preempt_count` of
+a record made here (`tracing_gen_ctx_irq_test`). A pending reschedule is both
+`TRACE_FLAG_NEED_RESCHED` and `TRACE_FLAG_PREEMPT_RESCHED`.
+
+The idle path reports `power:cpu_idle` around the wait, with the number that the
+state has in sysfs. An event of that path can raise work for the CPU after its
+last check for work; the CPU then does not halt.
 
 ### Live Linux user-thread policies
 

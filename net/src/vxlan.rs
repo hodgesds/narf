@@ -517,14 +517,15 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     let pattern = req.ifname.unwrap_or("vxlan%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
-    let name = iface::try_register_with_context(pattern, mac, id, vxlan_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(
+        req.dev_net(),
+        pattern,
+        mac,
+        id,
+        vxlan_xmit_ctx,
+        req.ifindex,
+    )?;
     iface::set_send_info(&name, id, vxlan_hard_start_xmit);
-    if req.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {
-            iface::unregister(&name);
-            return Err(e);
-        }
-    }
     // Default MTU is underlay MTU minus 50; without an underlay
     // lookup at create time use 1450 (1500 - 50) unless requested.
     let mtu = req.mtu.unwrap_or(1450);

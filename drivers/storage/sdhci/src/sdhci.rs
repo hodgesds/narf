@@ -3068,6 +3068,14 @@ impl narf_block::registry::BlockDeviceSync for SdhciBlockDevice {
         self.capacity_blocks
     }
 
+    /// A card in a slot; soldered eMMC is `EmmcBlockDevice`.
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            external: true,
+            ..Default::default()
+        }
+    }
+
     fn read(
         &self,
         lba: u64,

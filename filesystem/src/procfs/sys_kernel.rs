@@ -20,7 +20,7 @@
 //! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
 //! `boot_id` one generated at first read and then fixed for the boot
 //! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
-//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! `csprng` pool (`csprng::fill`) and always answer, also while
 //! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
@@ -99,7 +99,7 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
 /// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
 fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    crate::csprng::random_id_bytes(&mut bytes);
+    crate::csprng::fill(&mut bytes);
     fmt_uuid(bytes)
 }
 

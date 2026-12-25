@@ -595,7 +595,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         entries: Vec<ExtentLeaf>,
         fresh: Option<u64>,
     ) -> Result<(), FsError> {
-        let _change = self.map_change(inode_no);
+        let _change = self.map_change(inode_no).await;
         let spb = (self.block_size() / 512) as u32;
         let fresh_count = u32::from(fresh.is_some());
         let fresh_blocks: Vec<u64> = fresh.into_iter().collect();
@@ -797,7 +797,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .saturating_add(u64::from((blocks.len() as u32 + fresh_count) * spb));
         let commit_block = path[at].block;
         // Entries leave the old nodes.
-        let _move = self.map_move(inode_no);
+        let _move = self.map_move(inode_no).await;
         let result = async {
             self.write_path_node(inode_no, inode, &mut path[at]).await?;
             if at == 0 {
@@ -1135,7 +1135,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !fit {
             return Err(FsError::InvalidData);
         }
-        let _change = self.map_move(inode_no);
+        let _change = self.map_move(inode_no).await;
         self.extent_shift_node(inode_no, *inode, (&mut root, hdr), from, delta, LOGICAL_END)
             .await?;
         store_root(inode, &root);

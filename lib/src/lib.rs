@@ -47,11 +47,14 @@ pub mod panic_cpu;
 pub mod percpu;
 pub mod perf;
 pub mod perf_limits;
+pub mod perf_pmu;
 pub mod readiness;
 pub mod smp;
 pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
+pub mod tracepoint;
 pub mod zeroed;
+pub mod zstd;
 
 mod tests;
