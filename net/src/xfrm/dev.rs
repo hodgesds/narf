@@ -255,9 +255,6 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     let net = req.net_ns_id;
     check_new(net, &p)?;
     let pattern = req.ifname.unwrap_or("xfrm%d");
-    if !pattern.contains("%d") && crate::iface::lookup_in(net, pattern).is_some() {
-        return Err(EEXIST);
-    }
     ensure_notifier();
     // The underlying device's address, else a random one (it never leaves
     // the host: the interface has no link-layer header on Linux).

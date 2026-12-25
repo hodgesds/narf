@@ -19,7 +19,8 @@
 //! [`MAX_AUTOMATIC_RECOVERIES`] times per boot: each Navi22 recovery
 //! quarantines (leaks) the old owners' VRAM, so a card that keeps hanging is
 //! left stopped rather than recovered until VRAM runs out. Raphael re-arms
-//! its owners in place, but keeps the same budget.
+//! its owners in place, but keeps the same budget. So do Phoenix's queues,
+//! which have their own watcher (`amdgpu_gfx11_submit`).
 //!
 //! Client media rings (VCN decode/encode, JPEG) are timed the same way,
 //! each on its own, with Linux's `video_timeout` (also 2 s). A VCN timeout
