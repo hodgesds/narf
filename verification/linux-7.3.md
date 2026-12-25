@@ -53,7 +53,7 @@ For this pass run
 ```sh
 cargo narf test test --arch=x86_64 --features cgroup-all,container \
   --kernel-tests-only --hw-profile=minimal \
-  --subsystem syscall_abi/fchroot,syscall_abi/ns-root,syscall_abi/signalfd,userspace/syscall
+  --subsystem syscall_abi/fchroot,syscall_abi/ns-root,syscall_abi/signalfd,userspace/syscall,syscall_abi/async,syscall_abi/udp,syscall_abi/nft
 ```
 
 Repeat with `--arch=aarch64` for the generic ABI. The i386 and legacy
@@ -68,12 +68,24 @@ need guest tests.
   An unlinked directory worked on Linux, as did `FD_FAILFS_ROOT` with a
   subsequent lookup returning `EOPNOTSUPP`. NARF still needs a matching
   host path and mount, and has no failfs. See userspace §3.
+* [Linux fs/namei.c](https://github.com/torvalds/linux/blob/v7.3/fs/namei.c)
+  checks the task root at every `..` step. With cwd at the namespace root,
+  a marker at `/mark` and a subsequent `chroot("/sub")`, Linux 7.3.9
+  found `../mark` but returned `ENOENT` for `sub/../../../mark`. The
+  second walk had reached the task root before its first `..`.
 * [Linux fs/signalfd.c](https://github.com/torvalds/linux/blob/v7.3/fs/signalfd.c)
   distinguishes three-argument `signalfd` from `signalfd4`. Linux 7.3.9
   accepted x86_64 number 282 with garbage flags in register four and
   rejected 289 with those flags. With a null mask, an incorrect size
   gave `EINVAL`, while the correct size and bad flags gave `EFAULT`.
   With a valid mask, fd -2 gave `EBADF`.
+* Linux checks routing before broadcast permission for
+  [connect](https://github.com/torvalds/linux/blob/v7.3/net/ipv4/datagram.c#L49-L59)
+  and [sendto](https://github.com/torvalds/linux/blob/v7.3/net/ipv4/udp.c#L1431-L1442).
+  With only loopback up, Linux 7.3.9 returned `ENETUNREACH` for a UDP
+  connect to `255.255.255.255` with `SO_BROADCAST`. Binding to `lo`
+  first made it succeed. The delivery tests supply missing interfaces
+  for the duration of the test so they can exercise the packet filters.
 
 Track ioctl commands, socket options, procfs and sysfs contents, device
 driver behavior and boot separately. None is counted by this inventory.
