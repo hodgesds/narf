@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The ipvlan devices of one lower device (`struct ipvl_port`) and the packets
-//! that go between them, it and the wire (`drivers/net/ipvlan/ipvlan_core.c`).
+//! that go between them, it and the wire (`drivers/net/ipvlan/ipvlan_core.c`,
+//! `ipvlan_l3s.c`).
 //!
 //! The address tables of the IP stacks say which device has an address; there is
 //! no second table (`port->hlhead`) to keep equal to them.
@@ -23,10 +24,13 @@ use super::{
 use crate::iface::{self, DevUid, NetIfaceSnapshot, RxHandlerResult, TxSkbInfo};
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::addrs;
+use crate::ipv6::route::NextHop;
 use crate::macvlan::filter::{McFilter, RxMode};
 use crate::macvlan::port::{completed, count_rx, dev_forward_skb, mac_at, xmit_lower, Skb, Target};
+use crate::netfilter::Verdict;
 use crate::pkt::{ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::rx_core::eth_proto;
+use crate::softnet;
 
 /// `IPVLAN_QBACKLOG_LIMIT`.
 const IPVLAN_QBACKLOG_LIMIT: usize = 1000;
@@ -275,7 +279,7 @@ impl Port {
         if mode != IPVLAN_MODE_L2 {
             return match self.lookup(frame_addr(frame, true)).filter(|_| near) {
                 Some(target) => self.deliver(&target, frame, &meta),
-                None => xmit_lower(&lower, frame, meta, info),
+                None => ipvlan_process_outbound(&lower, frame, &meta, info),
             };
         }
         if near && frame[..6] == frame[6..12] {
@@ -462,4 +466,168 @@ fn process_backlogs() {
 #[doc(hidden)]
 pub(crate) fn __process_for_test() {
     process_backlogs();
+}
+
+// ── The routed modes ────────────────────────────────────────────────
+
+/// `ipvlan_process_outbound`: the namespace of the lower device routes what the
+/// frame carries, out of that device. "In this mode we dont care about multicast
+/// and broadcast traffic".
+fn ipvlan_process_outbound(
+    lower: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    info: TxSkbInfo,
+) -> Result<(), ()> {
+    if frame[0] & 1 != 0 {
+        return Err(());
+    }
+    for frame in completed(frame, meta) {
+        match frame_addr(&frame, true) {
+            Some(Addr::V4(dst)) if eth_proto(&frame, 12) == ETHERTYPE_IPV4 => {
+                ipvlan_process_v4_outbound(lower, dst, &frame[ETH_HDR_LEN..], info)?;
+            }
+            Some(Addr::V6(_)) => {
+                ipvlan_process_v6_outbound(lower, &frame[ETH_HDR_LEN..], info)?;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// `ipvlan_process_v4_outbound`, with `ip_local_out` and `ip_output`.
+#[inline(never)]
+fn ipvlan_process_v4_outbound(
+    lower: &NetIfaceSnapshot,
+    dst: [u8; 4],
+    packet: &[u8],
+    info: TxSkbInfo,
+) -> Result<(), ()> {
+    let ns = lower.net_ns_id;
+    // Only RTN_UNICAST and RTN_LOCAL go on.
+    if crate::ip_local::is_broadcast_or_multicast_on(&lower.name, dst) {
+        return Err(());
+    }
+    let local = crate::ifaddr::iface_addrs(&lower.name)
+        .iter()
+        .any(|a| a.addr.0 == dst);
+    let (dev, nexthop) = if local {
+        (iface::lookup_in(ns, "lo").ok_or(())?, dst)
+    } else {
+        let flow = crate::route::Flow4 {
+            tos: packet[1],
+            ..crate::route::Flow4::to(ns, Ipv4Addr(dst))
+        };
+        let route = iface::ethernet_route_for(flow, lower.ifindex).ok_or(())?;
+        (route.dev, route.nexthop)
+    };
+    let mut frame = alloc::vec![0u8; ETH_HDR_LEN];
+    frame[6..12].copy_from_slice(&dev.mac);
+    frame[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    let len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    frame.extend_from_slice(&packet[..len]);
+    match crate::tcp_stack::nf_tx_filter_in(ns, &dev.name, &mut frame[ETH_HDR_LEN..]) {
+        Verdict::Accept => {}
+        // IPsec sent it.
+        Verdict::Stolen => return Ok(()),
+        _ => return Err(()),
+    }
+    if local {
+        softnet::netif_rx(&dev, frame, softnet::Entry::Loopback);
+        return Ok(());
+    }
+    let (name, len, mtu) = (dev.name.clone(), frame.len(), dev.mtu);
+    let send = move |mac: Option<[u8; 6]>| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let output = |f: &[u8]| dev.xmit_meta_info(f, crate::TxMeta::plain(), info);
+            let _ = crate::ip_output::ip_finish_output(ns, &frame, ETH_HDR_LEN, mtu, false, output);
+        }
+    };
+    let send = alloc::boxed::Box::new(send);
+    crate::tcp_stack::neigh_output_on(ns, &name, nexthop, len, send);
+    Ok(())
+}
+
+/// `ipvlan_process_v6_outbound`, with `ip6_local_out` and `ip6_output`.
+#[inline(never)]
+fn ipvlan_process_v6_outbound(
+    lower: &NetIfaceSnapshot,
+    packet: &[u8],
+    info: TxSkbInfo,
+) -> Result<(), ()> {
+    let ns = lower.net_ns_id;
+    let packet = &packet[..40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]))];
+    let (mut src, mut dst) = ([0u8; 16], [0u8; 16]);
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    if addrs::is_local_on_in(ns, &lower.name, &dst) {
+        let lo = iface::lookup_in(ns, "lo").ok_or(())?;
+        softnet::netif_rx(&lo, packet.to_vec(), softnet::Entry::Ipv6);
+        return Ok(());
+    }
+    let oif = Some(lower.name.as_str());
+    let nexthop = match crate::ipv6::route::lookup_from_in(ns, &dst, oif, src, packet[6]) {
+        NextHop::Direct(name) if name == lower.name => dst,
+        NextHop::Gateway { iface, gateway } if iface == lower.name => gateway,
+        _ => return Err(()),
+    };
+    if crate::xfrm::active()
+        && crate::xfrm::output::local_out(ns, packet, lower.mtu)
+            == crate::xfrm::output::Out::Consumed
+    {
+        return Ok(());
+    }
+    if packet.len() > lower.mtu as usize {
+        return Err(());
+    }
+    let mut frame = alloc::vec![0u8; ETH_HDR_LEN];
+    frame[6..12].copy_from_slice(&lower.mac);
+    frame[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+    frame.extend_from_slice(packet);
+    // `ndisc_solicit` asks from an address of the device.
+    let asker = addrs::pick_source_in(ns, &lower.name, &nexthop).unwrap_or(src);
+    let (dev, len) = (lower.clone(), frame.len());
+    let send = move |mac: Option<[u8; 6]>| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = dev.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
+        }
+    };
+    let send = alloc::boxed::Box::new(send);
+    crate::ipv6_stack::neigh_output6(ns, &lower.name, asker, nexthop, len, send);
+    Ok(())
+}
+
+/// The ipvlan device that a packet is for in mode `l3s`: its namespace and the
+/// kernel's own name of it.
+pub(crate) type L3s = (u64, Arc<str>);
+
+/// `ipvlan_l3_rcv`, once a packet that the device `iface_in` received has passed
+/// PRE_ROUTING there: the ipvlan device in whose namespace it is routed.
+pub(crate) fn l3_rcv(iface_in: &str, proto: u16, packet: &[u8]) -> Option<L3s> {
+    if NR_PORTS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    l3s_target(iface_in, proto, packet)
+}
+
+#[inline(never)]
+fn l3s_target(iface_in: &str, proto: u16, packet: &[u8]) -> Option<L3s> {
+    let port = port_of(iface::uid_of(iface_in)?)?;
+    if port.mode().0 != IPVLAN_MODE_L3S {
+        return None;
+    }
+    let (_, name) = port.lookup(l3_addr(proto, packet, true))?;
+    Some((iface::net_ns_of(&name)?, name))
+}
+
+/// `ipvlan_nf_input`: a packet of `len` bytes has passed LOCAL_IN of the lower
+/// device's namespace too, and the ipvlan device `dev`, if it is for one,
+/// receives it.
+pub(crate) fn nf_input(dev: Option<&L3s>, len: usize) {
+    if let Some((_, name)) = dev {
+        count_rx(name, len + ETH_HDR_LEN, true, false);
+    }
 }

@@ -18,7 +18,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface;
 use crate::ipvlan::{
     self, IFLA_IPVLAN_FLAGS, IFLA_IPVLAN_MODE, IPVLAN_F_PRIVATE, IPVLAN_F_VEPA, IPVLAN_LINK_OPS,
-    IPVLAN_MODE_L2, IPVLAN_MODE_L3,
+    IPVLAN_MODE_L2, IPVLAN_MODE_L3, IPVLAN_MODE_L3S,
 };
 use crate::netlink_route::link_ops::LinkReq;
 
@@ -188,7 +188,7 @@ fn smoke_ipvlan_kind() -> TestResult {
             return Err("an ipvlan without a lower device not -EINVAL");
         }
         below.add(A, &below.0, &[]).map_err(|_| "newlink")?;
-        if (IPVLAN_LINK_OPS.fill_info)(A) != Some(l3.clone()) {
+        if (IPVLAN_LINK_OPS.fill_info)(A) != Some(l3.clone()) || !ipvlan::is_noarp(A) {
             return Err("the mode is not l3 by default");
         }
         // On an ipvlan device it means the lower device of that.
@@ -208,7 +208,7 @@ fn smoke_ipvlan_kind() -> TestResult {
         let change = IPVLAN_LINK_OPS.changelink.ok_or("changelink")?;
         let private = data(IPVLAN_MODE_L2, IPVLAN_F_PRIVATE);
         change(A, Some(&private)).map_err(|_| "change")?;
-        if (IPVLAN_LINK_OPS.fill_info)(B) != Some(private) {
+        if (IPVLAN_LINK_OPS.fill_info)(B) != Some(private) || ipvlan::is_noarp(B) {
             return Err("the mode is not one for all devices");
         }
         let on = |link: &str| LinkReq {
@@ -287,6 +287,67 @@ fn smoke_ipvlan_l2_goes_by_the_ip_address() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipvlan", smoke_ipvlan_l2_goes_by_the_ip_address);
+
+/// `ipvlan_xmit_mode_l3` and `ipvlan_process_outbound`: the lower device's
+/// namespace routes what no device here has the address of, and nothing that is a
+/// broadcast.
+fn smoke_ipvlan_l3_is_routed_by_the_lower_device() -> TestResult {
+    let below = Below::new();
+    result((|| {
+        below.pair(IPVLAN_MODE_L3, 0)?;
+        address(&below.0, [198, 51, 100, 1]).map_err(|_| "address of the lower device")?;
+        crate::arp_cache::insert(&below.0, IP_FAR, OUTSIDE);
+        let _ = wire();
+        let near = (LOWER_MAC, LOWER_MAC);
+        let got = during(|| send(&packet(near, IP_A, IP_B, false)))?;
+        if got != (0, 1) || !wire().is_empty() {
+            return Err("a packet between two devices went elsewhere");
+        }
+        let far = packet(near, IP_A, IP_FAR, true);
+        if during(|| send(&far))? != (0, 0) {
+            return Err("a packet for another host was received here");
+        }
+        let sent = wire();
+        let mut want = far.to_vec();
+        want[..6].copy_from_slice(&OUTSIDE);
+        if sent.len() != 1 || sent[0][..34] != want[..34] {
+            return Err("the packet did not leave by the lower device's route");
+        }
+        send(&broadcast(LOWER_MAC))?;
+        if !wire().is_empty() {
+            return Err("a broadcast left in a routed mode");
+        }
+        let from_outside = (LOWER_MAC, OUTSIDE);
+        let back = packet(from_outside, IP_FAR, IP_A, false);
+        if during(|| below.receive(&back))? != (1, 0) {
+            return Err("the answer did not reach the sender");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/ipvlan", smoke_ipvlan_l3_is_routed_by_the_lower_device);
+
+/// `ipvlan_l3_rcv` and `ipvlan_nf_input`: in mode `l3s` a packet reaches the
+/// device by way of the lower device's IP receive path, which drops one whose
+/// header is wrong.
+fn smoke_ipvlan_l3s_receives_after_the_lower_device() -> TestResult {
+    let below = Below::new();
+    result((|| {
+        below.pair(IPVLAN_MODE_L3S, 0)?;
+        let to_a = |sound| packet((LOWER_MAC, OUTSIDE), IP_OUTSIDE, IP_A, sound);
+        if during(|| below.receive(&to_a(false)))? != (0, 0) {
+            return Err("a packet with a wrong header checksum was received");
+        }
+        if during(|| below.receive(&to_a(true)))? != (1, 0) {
+            return Err("a packet did not reach the device with its address");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/ipvlan",
+    smoke_ipvlan_l3s_receives_after_the_lower_device
+);
 
 /// `ipvlan_addr4_validator_event` and `ipvlan_addr6_validator_event`: no two
 /// devices on one lower device have one address.

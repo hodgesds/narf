@@ -3733,6 +3733,31 @@ of its own on another one, as `drivers/net/macvlan.c`
 - The MTU is at least 68, at most the lower device's (`EINVAL`), and shrinks with
   it. Carrier, offloads and VLAN filter are the lower device's.
 
+`ip link add link <lower> type ipvlan` makes a device that shares the address of
+another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
+(`ipvlan::IPVLAN_LINK_OPS`):
+
+- `IFLA_IPVLAN_MODE` is `l2`, `l3` (the default) or `l3s`, and
+  `IFLA_IPVLAN_FLAGS` `private` or `vepa`, not both (`EINVAL`). Both belong to the
+  lower device: a new device or a change sets them for all of its ipvlan devices.
+  Who changes them must administer the namespace of the lower device (`EPERM`).
+- The lower device has one `rx_handler` for them (`EBUSY`), and an ipvlan device can
+  have none (`EINVAL`) and no VLAN device (`EOPNOTSUPP`). A packet goes to the
+  running device that has the address which it, its ARP request or its Neighbor
+  Solicitation is for (`ifaddr::position_of`, `ipv6::addrs::holders_in`), with the
+  packet type it had: the IP stack there drops one for another station.
+- An address that another ipvlan device of the lower device has is `EADDRINUSE`
+  for `add_ipv4`, `set_primary_ipv4` and `add_ipv6`.
+- In `l2`, groups and broadcasts of both directions wait for a work in a queue of
+  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` (`ipvlan::is_noarp`),
+  what it sends is routed out of the lower device in that one's namespace, after
+  LOCAL_OUT and POST_ROUTING there, and a broadcast is dropped. In `l3s` what
+  arrives passes PRE_ROUTING and LOCAL_IN of the lower device's namespace, and is
+  routed and delivered in the ipvlan device's.
+- The MAC address cannot be set (`EOPNOTSUPP`). `dev_id` tells the devices apart, and
+  is in the middle of the interface identifier of an autoconfigured IPv6 address.
+  MTU, carrier and offloads follow the lower device, and the device goes with it.
+
 Software devices give received frames back to the stack through
 `softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or
 WireGuard device's inner frame, a packet an SA hands to loopback or to an xfrm

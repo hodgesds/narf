@@ -715,13 +715,20 @@ fn dispatch_l3_proto(
             // lives on open draft #2038 and does not exist on main
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
+            let iface_in = iface_name.unwrap_or("");
+            // `l3mdev_ip6_rcv`, as in `handle_ipv4`.
+            let l3s = crate::ipvlan::l3_rcv(iface_in, ETHERTYPE_IPV6, body);
+            crate::ipvlan::nf_input(l3s.as_ref(), body.len());
+            let (net_ns_id, iface_in) = l3s
+                .as_ref()
+                .map_or((net_ns_id, iface_in), |(ns, name)| (*ns, &**name));
             if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
+                let _ = crate::ipv6_stack::rx_frame_csum(iface_in, body, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_name.unwrap_or(""), body);
+                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_in, body);
             }
         }
         _ => {}
@@ -783,6 +790,9 @@ fn handle_arp_input(
         }
     };
     let Some(dev) = dev else { return };
+    if crate::ipvlan::is_noarp(&dev.name) {
+        return; // `arp_rcv`: IFF_NOARP.
+    }
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {
         return; // arp_rcv ignores PACKET_OTHERHOST (including promiscuous taps).
     }
@@ -923,6 +933,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     // which routes it on when `net.ipv4.ip_forward` allows and otherwise
     // drops. Without this step every packet reaching the stack was
     // delivered as if addressed to us.
+    //
+    // `l3mdev_ip_rcv`: what is for an ipvlan device in mode `l3s` is routed and
+    // delivered in that device's namespace, after LOCAL_IN of this one.
+    let l3s = crate::ipvlan::l3_rcv(iface_in, ETHERTYPE_IPV4, ctx.packet());
+    let (to_ns, to_dev) = l3s
+        .as_ref()
+        .map_or((net_ns_id, iface_in), |(ns, name)| (*ns, &**name));
     {
         use crate::ip_local::{handle_martian, martian, Martian};
         let decided = ctx.packet();
@@ -931,21 +948,21 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
             let (src, dst) = (ip.src_ip, ip.dst_ip);
-            if let Some(why) = martian(net_ns_id, iface_in, src, dst, ip.protocol) {
+            if let Some(why) = martian(to_ns, to_dev, src, dst, ip.protocol) {
                 handle_martian(why, iface_in, eth, src, dst);
                 return;
             }
-            if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
+            if !reverse_path_ok(to_ns, to_dev, ip.src_ip) {
                 RP_FILTER_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
-            if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
+            if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
                 crate::ip_forward::try_forward_from(
-                    net_ns_id,
-                    iface_in,
+                    to_ns,
+                    to_dev,
                     decided,
                     csum.rx_queue,
                     ctx.frag_max_size,
@@ -986,7 +1003,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         // `inet_frag_reasm_finish`: the datagram is `CHECKSUM_UNNECESSARY`
         // only when every fragment was, else `CHECKSUM_NONE` and the
         // transport verifies its checksum over the whole payload.
-        local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum_unnecessary);
+        crate::ipvlan::nf_input(l3s.as_ref(), ctx.packet().len());
+        local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), csum_unnecessary);
         return;
     }
 
@@ -994,7 +1012,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), ctx.csum_unnecessary);
+    crate::ipvlan::nf_input(l3s.as_ref(), ctx.packet().len());
+    local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,

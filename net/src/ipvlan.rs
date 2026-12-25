@@ -12,7 +12,10 @@
 //!
 //! * `l2`: the device's own stack resolves neighbours, and its frames go out as
 //!   they are; groups and broadcasts are copied to every device by a work.
-//! * `l3` and `l3s`: the device receives no broadcasts.
+//! * `l3`: the device's packets are routed by the lower device's namespace. It
+//!   asks for no neighbours and receives no broadcasts.
+//! * `l3s`: as `l3`, and what arrives passes the netfilter hooks of the lower
+//!   device's namespace first.
 //!
 //! In `bridge` mode, which has no flag, the devices reach each other directly;
 //! with `private` they do not, and with `vepa` through a switch outside.
@@ -32,7 +35,7 @@ use crate::macvlan::filter::{OwnMode, RxMode};
 use crate::macvlan::{attr, put, transfer_features, transfer_operstate, validate_mtu};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkNets, LinkReq, NetNsRef, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, rtnetlink_event, RTM_DELLINK};
+use crate::netlink_route::{rtmsg_ifinfo, rtnetlink_event, RTM_DELLINK, RTM_NEWLINK};
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
 use crate::rx_mode;
 
@@ -40,6 +43,7 @@ mod data;
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use data::__process_for_test;
+pub(crate) use data::{l3_rcv, nf_input};
 use data::{port_of, Port, Slave};
 
 const EPERM: i32 = 1;
@@ -100,6 +104,18 @@ pub fn is_ipvlan(name: &str) -> bool {
 /// `ipvlan->phy_dev`.
 fn lower_uid(name: &str) -> Option<DevUid> {
     by_name(name).map(|(_, dev)| dev.port.dev)
+}
+
+/// `IFF_NOARP` for the neighbour layers: the address that every neighbour of the
+/// device `name` has if that is an ipvlan device which resolves none.
+pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
+    is_noarp(name).then(|| iface::lookup(name).map(|dev| dev.mac))?
+}
+
+/// `IFF_NOARP`: whether the device `name` is an ipvlan device in a mode where the
+/// lower device's namespace routes.
+pub fn is_noarp(name: &str) -> bool {
+    by_name(name).is_some_and(|(_, dev)| dev.port.mode().0 != IPVLAN_MODE_L2)
 }
 
 /// `ipvlan_addr4_validator_event`: whether an ipvlan device on the lower device
@@ -255,9 +271,17 @@ fn ipvlan_xmit_ctx(id: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()>
     data::ipvlan_start_xmit(id, frame, meta, iface::TxSkbInfo::default())
 }
 
-/// `ipvlan_set_port_mode`.
+/// `ipvlan_set_port_mode`: with the mode, `IFF_NOARP` changes on every device.
 fn ipvlan_set_port_mode(port: &Port, mode: u16) {
-    port.state.lock().mode = mode;
+    let old = core::mem::replace(&mut port.state.lock().mode, mode);
+    if (old == IPVLAN_MODE_L2) == (mode == IPVLAN_MODE_L2) {
+        return;
+    }
+    for name in port.names() {
+        if let Some(net_ns_id) = iface::net_ns_of(&name) {
+            rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK);
+        }
+    }
 }
 
 /// `ipvlan_nl_changelink`, after [`may_change`].

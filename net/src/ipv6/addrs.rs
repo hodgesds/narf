@@ -155,6 +155,7 @@ impl Dad {
             || crate::tun_pi::noarp_ha(iface).is_some()
             || crate::wireguard::device::noarp_ha(iface).is_some()
             || crate::xfrm::dev::noarp_ha(iface).is_some()
+            || crate::ipvlan::is_noarp(iface)
         {
             return None;
         }

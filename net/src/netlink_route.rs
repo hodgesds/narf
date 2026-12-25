@@ -223,6 +223,7 @@ pub const IFF_BROADCAST: u32 = 0x2;
 pub const IFF_LOOPBACK: u32 = 0x8;
 pub const IFF_RUNNING: u32 = 0x40;
 pub const IFF_MULTICAST: u32 = 0x1000;
+pub const IFF_NOARP: u32 = 0x80;
 /// Driver signals L1 up (carrier). `dev_get_flags` reports it for a running
 /// device with carrier; NetworkManager reads carrier from it.
 pub const IFF_LOWER_UP: u32 = 0x1_0000;
@@ -1232,6 +1233,11 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
                 | if nic.link_up { IFF_UP } else { 0 }
                 | if nic.link_up && nic.carrier {
                     IFF_RUNNING
+                } else {
+                    0
+                }
+                | if crate::ipvlan::is_noarp(&nic.name) {
+                    IFF_NOARP
                 } else {
                     0
                 },
