@@ -626,7 +626,9 @@ kernel_test_in!(
 fn name_args<'a>(comm: &'a str, exe: Option<&'a str>) -> CoreNameArgs<'a> {
     CoreNameArgs {
         tgid: 454,
+        own_tgid: 7,
         tid: 584,
+        own_tid: 9,
         uid: 1000,
         gid: 100,
         dumpable: 1,
@@ -718,7 +720,7 @@ fn smoke_coredump_pipe_argv_expands_like_linux() -> TestResult {
         CoreTarget::Pipe {
             argv,
             needs_pidfd: false,
-        } if argv_matches(&argv, &["/bin/true", "454"]) => {}
+        } if argv_matches(&argv, &["/bin/true", "7"]) => {}
         _ => return TestResult::Fail("a pipe pattern with doubled spaces mis-split"),
     }
     TestResult::Pass
@@ -900,18 +902,20 @@ kernel_test_in!(
 /// `coredump_parse`'s template expansion, specifier by specifier.
 fn smoke_coredump_file_pattern_expands_like_linux() -> TestResult {
     let args = name_args("my/comm", Some("/usr/bin/tool"));
-    let cases: [(&str, bool, &str); 9] = [
+    let cases: [(&str, bool, &str); 10] = [
         ("core", false, "core"),
-        // core_uses_pid appends .<tgid> only when the pattern has no %p.
-        ("core", true, "core.454"),
-        ("core.%p", true, "core.454"),
+        // core_uses_pid appends what %p stands for, only when the pattern has no
+        // %p. That is the id in the PID namespace of the process.
+        ("core", true, "core.7"),
+        ("core.%p", true, "core.7"),
+        ("core.%P", true, "core.454.7"),
         (
             "/var/crash/%e.%s.%u.%g.%t",
             false,
             "/var/crash/my!comm.6.1000.100.1700000000",
         ),
         ("%h-%f-%E", false, "host!name-tool-!usr!bin!tool"),
-        ("%P.%i.%I.%d.%C", false, "454.584.584.1.3"),
+        ("%P.%i.%I.%d.%C", false, "454.9.584.1.3"),
         ("%c", false, "18446744073709551615"),
         // %% is a percent; an unknown specifier, %F and a trailing % vanish.
         ("a%%b%Zc%F", false, "a%bc"),
@@ -926,6 +930,17 @@ fn smoke_coredump_file_pattern_expands_like_linux() -> TestResult {
     match core_target("%f|%E", false, &name_args("comm", None)) {
         CoreTarget::File(name) if name == "comm (path unknown)|comm (path unknown)" => {}
         _ => return TestResult::Fail("an unknown executable path was not reported as such"),
+    }
+    // Every component stays one, and one that is a name.
+    for (comm, expected) in [
+        ("..", "/crash/!./core"),
+        (".", "/crash/!/core"),
+        ("", "/crash/!/core"),
+    ] {
+        match core_target("/crash/%e/core", false, &name_args(comm, None)) {
+            CoreTarget::File(name) if name == expected => {}
+            _ => return TestResult::Fail("a substituted name moved the core to another directory"),
+        }
     }
     TestResult::Pass
 }

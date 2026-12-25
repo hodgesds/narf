@@ -2118,12 +2118,14 @@ impl GemState {
 
     /// `i915_gem_userptr_ioctl`: allocate a GEM buffer object over user-provided
     /// memory addresses. The range must be page-aligned and within user virtual
-    /// address limits.
+    /// address limits. READ_ONLY is ENODEV without `has_read_only`: the GPU
+    /// could not be kept from writing the pages. UNSYNCHRONIZED always is.
     pub fn userptr(
         &self,
         user_ptr: u64,
         user_size: u64,
         flags: u32,
+        has_read_only: bool,
         user: &dyn IoctlContext,
     ) -> Result<u32, FsError> {
         use crate::intel_gpu_uapi as abi;
@@ -2141,25 +2143,29 @@ impl GemState {
         if !userptr_range_ok(user_ptr, user_size) {
             return Err(FsError::BadAddress);
         }
+        // A mapping that the kernel does not follow is not offered.
+        if flags & abi::I915_USERPTR_UNSYNCHRONIZED != 0 {
+            return Err(FsError::NoDevice);
+        }
+        let read_only = flags & abi::I915_USERPTR_READ_ONLY != 0;
+        if read_only && !has_read_only {
+            return Err(FsError::NoDevice);
+        }
         let handles = self.handles.lock();
         if !self.capacity(&handles, user_size) {
             return Err(FsError::OutOfMemory);
         }
         drop(handles);
 
-        let read_only = flags & abi::I915_USERPTR_READ_ONLY != 0;
         let pages = user_size / PAGE;
 
-        let notifier = if flags & abi::I915_USERPTR_UNSYNCHRONIZED == 0 {
-            user.mmu_interval_notifier(
+        let notifier = user
+            .mmu_interval_notifier(
                 user_ptr,
                 user_size,
                 Arc::new(crate::intel_gpu_xe_vm::UserptrNotifier),
             )
-            .ok()
-        } else {
-            None
-        };
+            .ok();
 
         // Pinning a page that a fork still shares copies it, and that moves
         // the notifier's sequence itself. The next round finds the copy.

@@ -213,6 +213,15 @@ pub fn iface_addrs(iface_name: &str) -> Vec<IfaceAddr> {
         .unwrap_or_default()
 }
 
+/// The interfaces that have the address `addr`.
+pub(crate) fn holders(addr: Ipv4Addr) -> Vec<String> {
+    let g = IFACE_ADDRS.lock();
+    g.iter()
+        .filter(|ia| ia.addrs.iter().any(|b| b.address.addr == addr))
+        .map(|ia| ia.iface_name.clone())
+        .collect()
+}
+
 /// Return the first address on the named interface, or `None`.
 pub fn iface_primary_addr(iface_name: &str) -> Option<IfaceAddr> {
     let g = IFACE_ADDRS.lock();

@@ -3,8 +3,9 @@
 //! Slice 1 of #4054 is "one thread, anon+file VMAs, regs/TLS/FPU, signal
 //! mask/handlers, creds = caller's own; restorer blob + sigreturn
 //! resume". The executor for that (fork → map → populate → resume at
-//! saved RIP) needs `mm-<pid>.img` / `core-<tid>.img` decoding plus the
-//! restorer blob, which are the next sub-slices. This module is the
+//! saved RIP) is [`crate::executor`] over the production backend
+//! ([`crate::production`]), consuming the `mm-<pid>.img` /
+//! `core-<tid>.img` decoding in [`crate::mm_core`]. This module is the
 //! gate in front of it, and it is deliberately the first thing built:
 //! restore is all-or-nothing, so every refusal must be decidable
 //! *before* any tree is built, from the images slice 0 already decodes

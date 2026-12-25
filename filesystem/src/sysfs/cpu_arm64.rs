@@ -5,23 +5,40 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The aarch64 parts of `/sys/devices/system/cpu/`: `vulnerabilities/`,
-//! the (driverless) `cpufreq/`, `cpu<N>/cpu_capacity` and `cpu<N>/cache/`.
+//! the (driverless) `cpufreq/`, `cpu<N>/cpu_capacity`, `cpu<N>/cache/` and
+//! `cpu<N>/regs/identification/`.
 //!
 //! Per-CPU identification (MIDR, ID registers, CLIDR, the firmware's
 //! Spectre answers) can only be read on the CPU it describes, so the boot
 //! populate spawns one task pinned to each online CPU that records the
-//! CPU's facts and then registers its `cache/`. A later populate (a sysfs
-//! rebuild) registers `cache/` straight from the record.
+//! CPU's facts and then registers its `cache/` and `regs/`. A later populate (a
+//! sysfs rebuild) registers them straight from the record.
 
 use super::{
-    arch_topology, cacheinfo_arm64, get_or_create_child, get_root, vulnerabilities_arm64, Kobject,
+    arch_topology, cacheinfo_arm64, get_or_create_child, get_root, kobject_add_attr,
+    vulnerabilities_arm64, Kobject,
 };
 use alloc::{format, sync::Arc};
+use narf_arch::aarch64::cpu_facts::{self, CpuFacts};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
 
-/// The files that need no per-CPU task, and `cache/` for every CPU that
-/// has already recorded.
+/// `cpu<N>/regs/identification/` (arch/arm64/kernel/cpuinfo.c
+/// `cpuregs_attr_group`). perf chooses its event tables by `midr_el1`.
+fn populate_regs(cpu_kobj: &Arc<Kobject>, facts: &CpuFacts) {
+    let regs = get_or_create_child(cpu_kobj, "regs");
+    let dir = get_or_create_child(&regs, "identification");
+    for (name, value) in [
+        ("midr_el1", u64::from(facts.midr)),
+        ("revidr_el1", facts.revidr),
+        ("aidr_el1", facts.aidr),
+    ] {
+        kobject_add_attr(&dir, name, move || format!("0x{value:016x}\n"));
+    }
+}
+
+/// The files that need no per-CPU task, and `cache/` and `regs/` for every CPU
+/// that has already recorded.
 pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> CpuMask) {
     vulnerabilities_arm64::populate(cpu_dir, online_mask);
     arch_topology::populate(cpu_dir, n);
@@ -34,6 +51,9 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> CpuM
         if cacheinfo_arm64::recorded(cpu) {
             let kobj = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
             cacheinfo_arm64::populate_cpu(&kobj, cpu, n, online_mask);
+            if let Some(facts) = cpu_facts::facts(cpu as usize) {
+                populate_regs(&kobj, &facts);
+            }
         }
     }
 }
@@ -51,13 +71,14 @@ pub(super) fn record_online(n: u32) {
                 if narf_arch::aarch64::cpu::current_cpu() != cpu {
                     return;
                 }
-                let facts = narf_arch::aarch64::cpu_facts::record_current();
+                let facts = cpu_facts::record_current();
                 cacheinfo_arm64::record(cpu, &facts);
                 let devices = get_or_create_child(&get_root(), "devices");
                 let system = get_or_create_child(&devices, "system");
                 let cpu_dir = get_or_create_child(&system, "cpu");
                 let kobj = get_or_create_child(&cpu_dir, &format!("cpu{cpu}"));
                 cacheinfo_arm64::populate_cpu(&kobj, cpu, n, smp::online_bitmap);
+                populate_regs(&kobj, &facts);
             },
             spec,
         );
@@ -87,6 +108,18 @@ fn smoke_sysfs_cpu_arm64_layout() -> narf_kernel_test::TestResult {
         // A CPU that recorded its facts has its cache leaves.
         if cacheinfo_arm64::recorded(cpu) != kobj.get_child("cache").is_some() {
             return TestResult::Fail("cache/ must follow the per-CPU record");
+        }
+        let midr = kobj
+            .get_child("regs")
+            .and_then(|regs| regs.get_child("identification"))
+            .and_then(|dir| dir.attr_show("midr_el1"));
+        let recorded = if cacheinfo_arm64::recorded(cpu) {
+            cpu_facts::facts(cpu as usize).map(|facts| format!("0x{:016x}\n", facts.midr))
+        } else {
+            None
+        };
+        if midr != recorded {
+            return TestResult::Fail("regs/identification/midr_el1 must be the CPU's own");
         }
     }
     TestResult::Pass

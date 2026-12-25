@@ -1316,6 +1316,37 @@ packet stop. Dropping a cancelled reservation leaves admission closed and allows
 the next worker to stop the retained packet owner. No disconnect or error
 reopens the one-shot radio. Deauthentication, peer liveness/security deadline,
 native failure and policy/cap revocation close the data port and carrier.
+Missed beacons alone do not close the link. `station.rs` runs
+`narf_wireless::conn_monitor` (mac80211's `ieee80211_mgd_probe_ap`): after seven
+missed beacons, or 30 s without a frame to this station or an ACK, it sends a
+Null frame, on a WMM link a QoS Null frame of TID 7. The frame goes out at the
+lowest rate with a CCX report, on the VO ring when `N2xQ` opened it and on BE
+otherwise; `classify_profile` admits only this Null form and `transmit_profile`
+refuses it without a report. An ACK for any reported frame, a beacon or a probe
+response keeps the link. A data frame without a report counts for nothing. Two
+Null frames without an ACK, or 500 ms without a report, close the link as
+`Error::ConnectionLost`, event reason 4. Missed beacons also raise the CQM
+beacon-loss event. No poll starts while an announced channel switch waits or
+its retune runs (`ieee80211_is_csa_in_progress`); the switch restarts the
+monitor. During the retune replies and up to 512 received frames, as many as
+the receive ring holds, wait in the station
+(`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After
+a switch that stops TX until the first beacon only that beacon ends a poll, as
+Linux drops frames of the stopped queues. No LPS window opens during a poll. A
+missing report ends the link only when the receive ring has been read, or
+after 16 steps with frames left in it (`status_may_be_unread`).
+
+This is what mac80211 does for rtw88 firmware without the beacon filter. For
+firmware with `FW_FEATURE_BCN_FILTER` Linux sets
+`IEEE80211_VIF_BEACON_FILTER`: the firmware counts the missed beacons, and its
+report ends the link through `ieee80211_connection_loss` without a Null frame.
+NARF does not use that filter, so the host watches the beacons for every
+firmware and always asks first. One difference is wanted: `rtw_pci_tx_isr`
+reports every frame without `REQ_TX_STATUS` as acknowledged as soon as DMA is
+done, so in Linux any uplink data ends a poll and moves the 30 s. Here only a
+CCX report counts. The station asks more often, and finds sooner that the
+access point is gone.
+
 Temporary WPA2 rekey closure preserves established carrier while blocking
 ordinary data. New frames and returned RX are suppressed after terminal close.
 Hardware carrier publication changes only the carrier metadata, preserving
@@ -3033,16 +3064,20 @@ shell by a cold system resume, as cfg80211 keeps `wiphy->wowlan_config`.
 (`rtw_ops_suspend`) holds the `lifecycle.retained` mutex for the whole
 sequence, re-checks a published, admitted, unwithdrawn `StationReady`
 shell with a linked peer and an acceptable plan (otherwise `Ok(None)`,
-nothing touched), then drops `admitted` (closing `control_ready`,
-`enqueue`, `progress`, `watchdog`; `set_rts_threshold` refuses `EBUSY`),
-clears the host TX rings and runs `Owner::wow_suspend` (WoW image from the
+nothing touched). Before that it stops the TX queue (`QueueStop`: the frames
+of the stack stay in the ring until the call ends) and gives a frame in
+flight, such as the Null frame of a connection poll, up to 100 ms with the
+mutex free, as `__ieee80211_suspend` stops and flushes the queues first
+(`smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight`). It then drops
+`admitted` (closing `control_ready`, `enqueue`, `progress`, `watchdog`;
+`set_rts_threshold` refuses `EBUSY`), clears the host TX rings and runs `Owner::wow_suspend` (WoW image from the
 registry, `wow::suspend`). The interface stays published and the link
 metadata is untouched (no `withdraw_for_rebind`). `Device::wow_resume`
 (`rtw_ops_resume`) runs `Owner::wow_resume` (freshly registered normal
 image, `wow::resume`), records the report, and reopens `admitted` and the
 link publication only if the restore succeeded, the reason `keeps_link`,
-the shell is still open and `station_check` passes; the station's 5 s
-link-loss window restarts (`State::wow_resumed`), as mac80211's
+the shell is still open and `station_check` passes; the station's
+connection monitor restarts (`State::wow_resumed`), as mac80211's
 jiffies-based monitors do not advance across suspend.
 
 `system_pm_native::Parked` is `Cold(..)` (the previous MAC-off park) or

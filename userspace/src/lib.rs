@@ -169,6 +169,7 @@ mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
+mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
@@ -242,6 +243,7 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_new_inode_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
@@ -534,6 +536,7 @@ pub fn release_pid(pid: ProcessId) {
     // state, and a row left behind hands the next occupant of this pid a
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
+    handlers::cad_pid_released(raw);
     PID_IDR.lock().remove(raw);
 }
 
