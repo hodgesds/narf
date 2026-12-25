@@ -544,8 +544,9 @@ static MASKBITS: narf_lib::sync::IrqSafeSpinLock<[Maskbit; 256]> =
         }; 256],
     );
 
-/// Register the per-vector mask of every vector `cfg` delivers (`base_irq`
-/// + i), for whoever masks a line at its source (Linux `pci_msi_mask_irq`).
+/// Register the per-vector mask of every vector `cfg` delivers, which are the
+/// ones from `base_irq` on, for whoever masks a line at its source (Linux
+/// `pci_msi_mask_irq`).
 /// They start unmasked, as `irq_startup` leaves them.
 fn register_maskbits(cfg: &MsiConfig, base_irq: u8) {
     let mask_off = cfg.cap_offset + if cfg.is_64bit { 0x10 } else { 0x0C };
