@@ -89,9 +89,9 @@ pub mod conntrack {
 
     use crate::sync::IrqSafeSpinLock;
 
-    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
-    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
-    /// is the least.
+    /// `nf_conntrack_max`: the most flows one network namespace tracks,
+    /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
+    /// (`nf_conntrack_init_start`); this is the least.
     pub static MAX: AtomicU32 = AtomicU32::new(1024);
 
     /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
@@ -122,6 +122,7 @@ pub mod conntrack {
         /// `nf_conntrack_generic_timeout`, and so on for each.
         pub generic: AtomicU32,
         pub icmp: AtomicU32,
+        pub icmpv6: AtomicU32,
         pub udp: AtomicU32,
         /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
         pub udp_stream: AtomicU32,
@@ -153,6 +154,7 @@ pub mod conntrack {
                 tcp_max_retrans: AtomicU32::new(3),
                 generic: AtomicU32::new(600),
                 icmp: AtomicU32::new(30),
+                icmpv6: AtomicU32::new(30),
                 udp: AtomicU32::new(30),
                 udp_stream: AtomicU32::new(120),
                 tcp_syn_sent: AtomicU32::new(120),
@@ -218,6 +220,60 @@ pub mod conntrack {
     }
 }
 
+/// `net.{ipv4,ipv6}.fib_multipath_*`: which of the next hops of a route a packet
+/// takes, `narf-net` decides by them.
+pub mod multipath {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
+    /// flow label, and 0 is the addresses alone. Linux default 0.
+    pub static IPV4_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.fib_multipath_hash_fields`.
+    pub static IPV4_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `net.ipv4.fib_multipath_use_neigh`: give no flow to a next hop whose
+    /// neighbour has not answered. Linux default 0.
+    pub static IPV4_USE_NEIGH: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.fib_multipath_hash_seed`, for IPv6 too: what the hashes of flows
+    /// start from, so that hosts with one seed hash alike. Linux default 0: a
+    /// random number of this boot.
+    pub static HASH_SEED: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_policy`: the hash of a flow is that of its
+    /// addresses, flow label and protocol (0), of its addresses, protocol and
+    /// ports (1), as 0 but of what a tunnel carries (2), or of
+    /// [`IPV6_HASH_FIELDS`] (3). Linux default 0.
+    pub static IPV6_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv6.fib_multipath_hash_fields`.
+    pub static IPV6_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `FIB_MULTIPATH_HASH_FIELD_DEFAULT_MASK`: the addresses and the protocol.
+    const DEFAULT_FIELDS: u32 = 0x7;
+    /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
+    pub const ALL_FIELDS: u32 = 0xfff;
+
+    /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of an address
+    /// family.
+    pub fn hash_policy(v6: bool) -> (u32, u32) {
+        let (policy, fields) = if v6 {
+            (&IPV6_HASH_POLICY, &IPV6_HASH_FIELDS)
+        } else {
+            (&IPV4_HASH_POLICY, &IPV4_HASH_FIELDS)
+        };
+        (
+            policy.load(Ordering::Relaxed),
+            fields.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn ipv4_uses_neigh() -> bool {
+        IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::collections::BTreeMap;
@@ -270,6 +326,14 @@ pub mod ipv4 {
 
     /// `net.ipv4.conf.default.accept_local`, seeding new devices.
     pub static ACCEPT_LOCAL_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.src_valid_mark`: the way back that `rp_filter` asks
+    /// for is looked up with the packet's mark. On for a device when this or its
+    /// own value is (`IN_DEV_ORCONF`). Linux default 0.
+    pub static SRC_VALID_MARK_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.src_valid_mark`, seeding new devices.
+    pub static SRC_VALID_MARK_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.conf.all.route_localnet`: 127.0.0.0/8 is not martian on a
     /// device other than `lo`. On for a device when this or its own value is
@@ -334,6 +398,7 @@ pub mod ipv4 {
         send_redirects: u32,
         rp_filter: u32,
         accept_local: u32,
+        src_valid_mark: u32,
         route_localnet: u32,
         log_martians: u32,
         ignore_linkdown: u32,
@@ -347,6 +412,7 @@ pub mod ipv4 {
                 send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
                 rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+                src_valid_mark: SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
                 log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
                 ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
@@ -437,6 +503,72 @@ pub mod ipv4 {
     /// connection may leave in a device queue (TCP Small Queues). Linux
     /// default 4 MiB.
     pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
+
+    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
+    /// route is looked up again and the segment size doubted. Default 3.
+    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
+    /// connection gets, taken as the time they need when the timeout starts
+    /// at 200 ms and doubles. Default 15, which is 924.6 s.
+    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
+
+    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
+    /// application closed. Default 0, which stands for 8.
+    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
+    /// unless `TCP_SYNCNT` sets them. Default 6.
+    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+
+    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
+    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
+    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
+
+    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
+    /// starts, on top of `tcp_syn_retries`. Default 4.
+    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
+
+    /// `net.ipv4.tcp_early_retrans`: 3 or 4 enables tail loss probes.
+    /// Default 3.
+    pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
+    /// reordering window at a quarter of the round trip, 4 leaves the count
+    /// of SACKed segments out of it. Default 1.
+    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
+    /// sender (RFC 2883). Default 1.
+    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
+    /// it counts as lost, until a connection finds more. Default 3.
+    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
+    /// Default 300.
+    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
+
+    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
+    /// spurious (RFC 5682). Default 2.
+    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
+
+    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
+    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
+    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
+    /// Default 200 ms.
+    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
+
+    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
+    /// Default 120 s, which is also the most.
+    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
+
+    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
+    /// segments never get through try smaller ones. Default 0.
+    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
     /// buffer to match what the application reads per round trip.
@@ -663,6 +795,35 @@ pub mod ipv4 {
         }
     }
 
+    /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
+    pub fn src_valid_mark(iface: &str) -> bool {
+        SRC_VALID_MARK_ALL.load(Ordering::Relaxed) != 0 || device_src_valid_mark_value(iface) != 0
+    }
+
+    /// The raw per-interface `src_valid_mark` value, as procfs prints it.
+    pub fn device_src_valid_mark_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.src_valid_mark,
+            None => SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.src_valid_mark`.
+    pub fn set_device_src_valid_mark(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.src_valid_mark = v,
+            None => {
+                let conf = DevConf {
+                    src_valid_mark: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+    }
+
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
     pub fn route_localnet(iface: &str) -> bool {
         ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
@@ -754,12 +915,30 @@ pub mod ipv4 {
         TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
         TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
         TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+        TCP_RETRIES1.store(3, Ordering::Relaxed);
+        TCP_RETRIES2.store(15, Ordering::Relaxed);
+        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
+        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
+        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
+        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
+        TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+        TCP_RECOVERY.store(1, Ordering::Relaxed);
+        TCP_DSACK.store(1, Ordering::Relaxed);
+        TCP_REORDERING.store(3, Ordering::Relaxed);
+        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
+        TCP_FRTO.store(2, Ordering::Relaxed);
+        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
+        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
+        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
+        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);
         RP_FILTER_DEFAULT.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_ALL.store(0, Ordering::Relaxed);
         ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_ALL.store(0, Ordering::Relaxed);
+        SRC_VALID_MARK_DEFAULT.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
@@ -802,9 +981,11 @@ pub mod ipv6 {
         MaxAddresses,
         AcceptDad,
         DadTransmits,
+        KeepAddrOnDown,
+        IgnoreRoutesWithLinkdown,
     }
 
-    const KEYS: usize = 12;
+    const KEYS: usize = 14;
 
     impl Key {
         /// Every key, in procfs order.
@@ -821,6 +1002,8 @@ pub mod ipv6 {
             Key::MaxAddresses,
             Key::AcceptDad,
             Key::DadTransmits,
+            Key::KeepAddrOnDown,
+            Key::IgnoreRoutesWithLinkdown,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -838,6 +1021,8 @@ pub mod ipv6 {
                 Key::MaxAddresses => "max_addresses",
                 Key::AcceptDad => "accept_dad",
                 Key::DadTransmits => "dad_transmits",
+                Key::KeepAddrOnDown => "keep_addr_on_down",
+                Key::IgnoreRoutesWithLinkdown => "ignore_routes_with_linkdown",
             }
         }
 
@@ -874,6 +1059,7 @@ pub mod ipv6 {
                 Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
                 Key::AcceptDad | Key::DadTransmits => 1,
                 Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
+                Key::KeepAddrOnDown | Key::IgnoreRoutesWithLinkdown => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
                 // IPV6_MAX_ADDRESSES.
@@ -896,6 +1082,8 @@ pub mod ipv6 {
             AtomicI32::new(Key::MaxAddresses.linux_default()),
             AtomicI32::new(Key::AcceptDad.linux_default()),
             AtomicI32::new(Key::DadTransmits.linux_default()),
+            AtomicI32::new(Key::KeepAddrOnDown.linux_default()),
+            AtomicI32::new(Key::IgnoreRoutesWithLinkdown.linux_default()),
         ]
     }
 
@@ -918,10 +1106,14 @@ pub mod ipv6 {
     /// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
     /// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
     /// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
-    /// every device's `cnf.forwarding` and the default).
+    /// every device's `cnf.forwarding` and the default), and
+    /// `ignore_routes_with_linkdown` (`addrconf_fixup_linkdown`).
     pub fn set_all(key: Key, v: i32) {
         ALL[key.index()].store(v, Ordering::Relaxed);
-        if key == Key::DisableIpv6 || key == Key::Forwarding {
+        if matches!(
+            key,
+            Key::DisableIpv6 | Key::Forwarding | Key::IgnoreRoutesWithLinkdown
+        ) {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
             for values in DEV_CONF.lock().values_mut() {
                 values[key.index()] = v;
@@ -1003,6 +1195,23 @@ pub mod ipv6 {
     /// does not arise until the forwarding datapath lands.
     pub fn accept_ra(iface: &str) -> bool {
         device(iface, Key::AcceptRa) != 0
+    }
+
+    /// Whether the addresses of `iface` without an end stay when it is set down:
+    /// `keep_addr_on_down` for all or, where that is 0, of the device is above 0,
+    /// and IPv6 is not disabled for it (`addrconf_ifdown`).
+    pub fn keep_addr_on_down(iface: &str) -> bool {
+        let keep = match all(Key::KeepAddrOnDown) {
+            0 => device(iface, Key::KeepAddrOnDown),
+            keep => keep,
+        };
+        keep > 0 && device(iface, Key::DisableIpv6) == 0
+    }
+
+    /// `ip6_ignore_linkdown`: whether IPv6 routes out of `iface` go unused while it
+    /// has no carrier.
+    pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
+        device(iface, Key::IgnoreRoutesWithLinkdown) != 0
     }
 
     /// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.

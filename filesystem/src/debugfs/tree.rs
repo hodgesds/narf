@@ -290,7 +290,7 @@ impl DebugDir {
     }
 
     fn reserved(&self, name: &str) -> bool {
-        self.is_root() && name == "sched"
+        self.is_root() && (name == "sched" || name == super::TRACING)
     }
 
     /// The directory's inode number.

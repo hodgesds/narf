@@ -349,6 +349,83 @@ kernel_test_in!(
     smoke_ipvlan_l3s_receives_after_the_lower_device
 );
 
+/// `ipvlan_process_v6_outbound` and `ipvlan_l3_rcv`: an IPv6 packet of a device
+/// in mode `l3s` leaves by the route of the lower device's namespace, and each way
+/// it meets the hooks of that namespace.
+fn smoke_ipvlan_l3s_ipv6_meets_the_hooks() -> TestResult {
+    use crate::ipv6::ndp;
+    use crate::netfilter::filter;
+    const NFPROTO_INET: u8 = 1;
+    let ip = |net: u8, host: u8| {
+        let mut addr = [0u8; 16];
+        addr[..5].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, net]);
+        addr[15] = host;
+        addr
+    };
+    let (own, lower, far) = (ip(1, 1), ip(2, 1), ip(2, 7));
+    // Of an experimental protocol.
+    let packet = |macs: ([u8; 6], [u8; 6]), src: [u8; 16], dst: [u8; 16]| {
+        let mut frame = [0u8; 62];
+        frame[..6].copy_from_slice(&macs.0);
+        frame[6..12].copy_from_slice(&macs.1);
+        frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        frame[14] = 0x60;
+        (frame[19], frame[20], frame[21]) = (8, 253, 64);
+        frame[22..38].copy_from_slice(&src);
+        frame[38..54].copy_from_slice(&dst);
+        frame
+    };
+    let sent = packet((LOWER_MAC, LOWER_MAC), own, far);
+    let arriving = packet((LOWER_MAC, OUTSIDE), far, own);
+    let below = Below::new();
+    crate::netfilter::__reset_all_for_test();
+    filter::init_all_default_hooks();
+    let run = (|| {
+        below.pair(IPVLAN_MODE_L3S, 0)?;
+        for (name, addr) in [(A, own), (below.0.as_str(), lower)] {
+            let admin = crate::stack::kernel_admin(name).ok_or("no device")?;
+            let added = admin.add_ipv6(addr, 64, Default::default());
+            added.map_err(|_| "IPv6 address")?;
+        }
+        ndp::neigh_upsert(ndp::Neigh {
+            iface: below.0.clone(),
+            ip: far,
+            mac: Some(OUTSIDE),
+            state: ndp::NeighState::Reachable,
+            is_router: false,
+            deadline_ns: 0,
+        });
+        // The hook of a chain that drops everything, and whether a packet still
+        // arrives and leaves. Hooks 0, 1, 3 and 4: prerouting, input, output and
+        // postrouting.
+        for (hook, arrives, leaves) in [
+            (None, true, true),
+            (Some(0), false, true),
+            (Some(1), false, true),
+            (Some(3), true, false),
+            (Some(4), true, false),
+        ] {
+            filter::__reset_for_test();
+            if hook.is_some_and(|hook| !crate::netlink_nft_tests::drop_all(0, NFPROTO_INET, hook)) {
+                return Err("no chain that drops");
+            }
+            if during(|| below.receive(&arriving))? != (u64::from(arrives), 0) {
+                return Err("a packet did not go by the hooks on its way in");
+            }
+            let _ = wire();
+            send(&sent)?;
+            let left = wire().iter().any(|frame| frame[..6] == OUTSIDE);
+            if left != leaves {
+                return Err("a packet did not go by the hooks on its way out");
+            }
+        }
+        Ok(())
+    })();
+    crate::netfilter::__reset_all_for_test();
+    result(run)
+}
+kernel_test_in!("net/ipvlan", smoke_ipvlan_l3s_ipv6_meets_the_hooks);
+
 /// `ipvlan_addr4_validator_event` and `ipvlan_addr6_validator_event`: no two
 /// devices on one lower device have one address.
 fn smoke_ipvlan_addresses_are_unique() -> TestResult {

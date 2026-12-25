@@ -69,6 +69,12 @@ fn exit_current_thread_status(
         );
     }
     stage_thread_exit_termination(pid, tid, wstatus);
+    // `do_exit` runs `perf_event_exit_task` before `exit_mm`, where
+    // `mm_release` wakes who waits for this thread: a joiner finds its records
+    // in the ring. Only on the diverging path, as below.
+    if crate::user_task::current_user_task().is_some() && crate::user_task::exit_hook().is_some() {
+        crate::perf_event::exit_task(pid, tid);
+    }
     // Robust-futex owner-died walk — in-task context, before teardown
     // (see terminate_current_task).
     futex_exit_release(tid);

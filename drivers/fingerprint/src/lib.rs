@@ -136,6 +136,7 @@ pub mod transport_select;
 pub const VALIDITY_VID: u16 = 0x138A;
 pub const ELAN_VID: u16 = 0x04F3;
 pub mod binding;
+pub mod bus_bind;
 pub mod i2c_frame;
 
 /// Master VID/PID table covering the common laptop fingerprint
@@ -489,6 +490,13 @@ pub fn probe_from_descriptors(
 /// `register_initcalls` symbol exist for `frame::bare_main`'s wire-up.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // SPI/I2C reader binding (#924): register with the bus cores
+    // at Subsys so DT/ACPI clients created by controller probes
+    // are offered to this driver.
+    narf_init::register(Stage::Subsys, "fingerprint-bus-bind", || {
+        bus_bind::register();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Device, "fingerprint", || {
         use core::fmt::Write as _;
         let _ = writeln!(

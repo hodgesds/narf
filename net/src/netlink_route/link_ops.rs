@@ -24,6 +24,8 @@ pub const IFLA_LINK: u16 = 5;
 pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_INFO_KIND: u16 = 1;
 pub const IFLA_INFO_DATA: u16 = 2;
+pub const IFLA_INFO_SLAVE_KIND: u16 = 4;
+pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
 /// The attributes that name a network namespace.
 pub(super) const IFLA_NET_NS_PID: u16 = 19;
 pub(super) const IFLA_NET_NS_FD: u16 = 28;
@@ -57,6 +59,23 @@ pub trait LinkNets: core::fmt::Debug {
     /// `get_net_ns_by_pid` (`ESRCH`), `get_net_ns_by_fd` (`EBADF`, `EINVAL` for a
     /// file that is no network namespace) and `maybe_get_net` (`EINVAL`).
     fn link_net(&self, which: NetNsRef) -> Result<LinkNet, i32>;
+
+    /// `make_kuid(current_user_ns(), uid)` for a rule by user: `None` for one that
+    /// the sender's namespace has not, `EPERM` when the network namespace belongs
+    /// to another user namespace than the sender's.
+    fn uid_from_user(&self, uid: u32) -> Result<Option<u32>, i32> {
+        Ok((uid != u32::MAX).then_some(uid))
+    }
+
+    /// `current_uid()` of the sender, as the kernel numbers it.
+    fn sender_uid(&self) -> u32 {
+        0
+    }
+
+    /// `from_kuid_munged(current_user_ns(), uid)`.
+    fn uid_to_user(&self, uid: u32) -> u32 {
+        uid
+    }
 }
 
 /// The `rtnl_create_link` attributes a kind's `newlink` sees.
@@ -258,6 +277,68 @@ pub struct RtnlLinkOps {
     pub get_link_net: fn(&str) -> Option<u64>,
 }
 
+/// `ops->slave_changelink(dev, slave_dev, tb, data)` with the kind's
+/// `slave_policy` parse: the master, the slave and `IFLA_INFO_SLAVE_DATA`.
+pub type SlaveChangeFn = fn(&str, &str, &[u8]) -> Result<(), i32>;
+
+/// The `slave_*` operations of a kind whose devices are masters.
+#[derive(Debug)]
+pub struct RtnlSlaveOps {
+    pub kind: &'static str,
+    pub slave_changelink: SlaveChangeFn,
+    /// `ops->fill_slave_info(skb, dev, slave_dev)`: the
+    /// `IFLA_INFO_SLAVE_DATA` attributes.
+    pub fill_slave_info: fn(&str, &str) -> Option<Vec<u8>>,
+    /// The attributes `ops->fill_info` leaves out for a reader without
+    /// `capable(CAP_NET_ADMIN)`.
+    pub admin_info: &'static [u16],
+    /// `ops->fill_linkxstats(skb, dev, prividx, attr)`: the statistics of a
+    /// device of this kind, or with `true` of a slave of one.
+    pub fill_linkxstats: fn(&str, bool) -> Option<Vec<u8>>,
+}
+
+/// The kinds that have them.
+static SLAVE_KINDS: &[&RtnlSlaveOps] = &[
+    &crate::bonding::BOND_SLAVE_OPS,
+    &crate::bridge::BRIDGE_SLAVE_OPS,
+];
+
+fn slave_ops_of(kind: &str) -> Option<&'static RtnlSlaveOps> {
+    SLAVE_KINDS.iter().find(|ops| ops.kind == kind).copied()
+}
+
+/// `netdev_master_upper_dev_get(dev)` and its `rtnl_link_ops`.
+fn master_of(name: &str) -> Option<(String, &'static RtnlLinkOps)> {
+    let dev = crate::iface::uid_of(name)?;
+    let master = crate::netdev_adj::netdev_master_upper_dev_get(dev)?;
+    let master = crate::iface::lookup_uid(master)?.name;
+    let ops = ops_of(&master)?;
+    Some((master, ops))
+}
+
+/// `IFLA_STATS_LINK_XSTATS` of device `name`; `None` for a kind without.
+pub fn linkxstats(name: &str) -> Option<Vec<u8>> {
+    let ops = slave_ops_of(ops_of(name)?.kind)?;
+    (ops.fill_linkxstats)(name, false)
+}
+
+/// `IFLA_STATS_LINK_XSTATS_SLAVE` of device `name`: from its master's kind.
+pub fn linkxstats_slave(name: &str) -> Option<Vec<u8>> {
+    let ops = slave_ops_of(master_of(name)?.1.kind)?;
+    (ops.fill_linkxstats)(name, true)
+}
+
+/// `rtnl_changelink` with `IFLA_INFO_SLAVE_DATA`: it goes to the kind of
+/// `name`'s master, -EOPNOTSUPP without a master or for a kind whose slaves
+/// have no options.
+pub fn slave_changelink(name: &str, data: &[u8]) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    crate::iface::uid_of(name).ok_or(19)?;
+    let (master, ops) = master_of(name).ok_or(95)?;
+    let ops = slave_ops_of(ops.kind).ok_or(95)?;
+    (ops.slave_changelink)(&master, name, data)
+}
+
 static KINDS: IrqSafeSpinLock<Vec<&'static RtnlLinkOps>> = IrqSafeSpinLock::new(Vec::new());
 
 /// `rtnl_link_register`: -EEXIST for a kind already registered.
@@ -351,41 +432,87 @@ pub fn net_of_link(link: Option<DevUid>) -> Option<u64> {
     crate::iface::lookup_uid(link?).map(|dev| dev.net_ns_id)
 }
 
-/// `rtnl_fill_link_netnsid` + `rtnl_link_fill` for device `name` (`ifindex`) of
-/// namespace `dev_net` in a message to `src_net`: `IFLA_LINK_NETNSID` when the
-/// device's link is in another namespace, `IFLA_LINK` then or when the device has
-/// another link, and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`. Empty for
-/// a device of no registered kind.
-pub fn fill_link(name: &str, ifindex: u32, (dev_net, src_net): (u64, u64)) -> Vec<u8> {
-    let mut out = Vec::new();
-    let Some(ops) = ops_of(name) else {
-        return out;
-    };
-    let link_net = (ops.get_link_net)(name).filter(|net| *net != dev_net);
-    if let Some(link_net) = link_net {
-        let id = nsid::peernet2id_alloc(src_net, link_net);
-        push(&mut out, IFLA_LINK_NETNSID, &id.to_ne_bytes());
+/// The attributes of `raw` except those of `types`.
+fn without_attrs(raw: &[u8], types: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut rest = raw;
+    while rest.len() >= 4 {
+        let len = usize::from(u16::from_ne_bytes([rest[0], rest[1]])).max(4);
+        let ty = u16::from_ne_bytes([rest[2], rest[3]]);
+        let (attr, tail) = rest.split_at(((len + 3) & !3).min(rest.len()));
+        if !types.contains(&ty) {
+            out.extend_from_slice(attr);
+        }
+        rest = tail;
     }
-    let iflink = (ops.get_iflink)(name).unwrap_or(ifindex);
-    if link_net.is_some() || iflink != ifindex {
-        push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
-    }
-    let mut info = Vec::new();
-    let mut kind = Vec::from(ops.kind.as_bytes());
-    kind.push(0);
-    push(&mut info, IFLA_INFO_KIND, &kind);
-    if let Some(data) = (ops.fill_info)(name) {
-        push(&mut info, IFLA_INFO_DATA, &data);
-    }
-    push(&mut out, IFLA_LINKINFO, &info);
     out
 }
 
+/// `rtnl_fill_link_netnsid` + `rtnl_link_fill` for device `name` (`ifindex`) of
+/// namespace `dev_net` in a message to `src_net`: `IFLA_LINK_NETNSID` when the
+/// device's link is in another namespace, `IFLA_LINK` then or when the device has
+/// another link, and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`, with
+/// `IFLA_INFO_SLAVE_KIND` and `IFLA_INFO_SLAVE_DATA` for a device with a
+/// master (`rtnl_link_slave_info_fill`). Empty for a device of no registered
+/// kind without a master of one.
+/// A reader without `net_admin` does not get [`RtnlSlaveOps::admin_info`].
+pub fn fill_link(
+    name: &str,
+    ifindex: u32,
+    (dev_net, src_net): (u64, u64),
+    net_admin: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut info = Vec::new();
+    let push_kind = |info: &mut Vec<u8>, ty: u16, kind: &str| {
+        let mut kind = Vec::from(kind.as_bytes());
+        kind.push(0);
+        push(info, ty, &kind);
+    };
+    if let Some(ops) = ops_of(name) {
+        let link_net = (ops.get_link_net)(name).filter(|net| *net != dev_net);
+        if let Some(link_net) = link_net {
+            let id = nsid::peernet2id_alloc(src_net, link_net);
+            push(&mut out, IFLA_LINK_NETNSID, &id.to_ne_bytes());
+        }
+        let iflink = (ops.get_iflink)(name).unwrap_or(ifindex);
+        if link_net.is_some() || iflink != ifindex {
+            push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
+        }
+        push_kind(&mut info, IFLA_INFO_KIND, ops.kind);
+        if let Some(mut data) = (ops.fill_info)(name) {
+            if let Some(ops) = slave_ops_of(ops.kind).filter(|_| !net_admin) {
+                data = without_attrs(&data, ops.admin_info);
+            }
+            push(&mut info, IFLA_INFO_DATA, &data);
+        }
+    }
+    if let Some((master, ops)) = master_of(name) {
+        push_kind(&mut info, IFLA_INFO_SLAVE_KIND, ops.kind);
+        let data = slave_ops_of(ops.kind).and_then(|ops| (ops.fill_slave_info)(&master, name));
+        if let Some(data) = data {
+            push(&mut info, IFLA_INFO_SLAVE_DATA, &data);
+        }
+    }
+    if !info.is_empty() {
+        push(&mut out, IFLA_LINKINFO, &info);
+    }
+    out
+}
+
+/// What a request's `IFLA_LINKINFO` holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinkInfoReq<'a> {
+    pub kind: Option<&'a str>,
+    pub data: Option<&'a [u8]>,
+    pub slave_data: Option<&'a [u8]>,
+}
+
 /// `nla_parse_nested_deprecated(linkinfo, IFLA_INFO_MAX, tb[IFLA_LINKINFO],
-/// ifla_info_policy)`: the kind (`NLA_STRING`) and data of a request.
-pub fn parse_linkinfo(raw: &[u8]) -> Result<(Option<&str>, Option<&[u8]>), i32> {
-    let mut kind = None;
-    let mut data = None;
+/// ifla_info_policy)`: the kind (`NLA_STRING`), data and slave data of a
+/// request. Linux takes `IFLA_INFO_SLAVE_KIND` and does not look at it.
+pub fn parse_linkinfo(raw: &[u8]) -> Result<LinkInfoReq<'_>, i32> {
+    let mut info = LinkInfoReq::default();
     let mut off = 0;
     while off + 4 <= raw.len() {
         let len = usize::from(u16::from_ne_bytes([raw[off], raw[off + 1]]));
@@ -403,17 +530,21 @@ pub fn parse_linkinfo(raw: &[u8]) -> Result<(Option<&str>, Option<&[u8]>), i32> 
                     .iter()
                     .position(|b| *b == 0)
                     .unwrap_or(payload.len());
-                kind = Some(core::str::from_utf8(&payload[..end]).map_err(|_| 22)?);
+                info.kind = Some(core::str::from_utf8(&payload[..end]).map_err(|_| 22)?);
             }
-            IFLA_INFO_DATA => {
+            IFLA_INFO_DATA | IFLA_INFO_SLAVE_DATA => {
                 if !payload.is_empty() && payload.len() < 4 {
                     return Err(34);
                 }
-                data = Some(payload);
+                if ty == IFLA_INFO_DATA {
+                    info.data = Some(payload);
+                } else {
+                    info.slave_data = Some(payload);
+                }
             }
             _ => {}
         }
         off += (len + 3) & !3;
     }
-    Ok((kind, data))
+    Ok(info)
 }

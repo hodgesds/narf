@@ -257,6 +257,11 @@ pub struct PacketRecord {
     charge: usize,
 }
 
+/// The most memberships of one socket: what 56 bytes each (`struct packet_mclist`)
+/// take of the default `net.core.optmem_max`, which bounds a socket's IPv6
+/// memberships. Linux does not bound these.
+pub(crate) const MAX_MEMBERSHIPS: usize = 128 * 1024 / 56;
+
 /// One `packet_mclist` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct McEntry {
@@ -681,6 +686,7 @@ impl PacketSock {
     /// `packet_mc_add`, under `rtnl_lock` like Linux's. The socket's own lock
     /// is not held while the device is told: its operations may take locks
     /// whose holder is on its way to this socket ([`netdev_event`]).
+    /// `ENOBUFS` with [`MAX_MEMBERSHIPS`] different ones.
     pub fn mc_add(&self, mreq: &PacketMreq) -> Result<(), i32> {
         let _rtnl = crate::rtnl::rtnl_lock();
         let Some(dev) = (mreq.ifindex > 0)
@@ -705,8 +711,11 @@ impl PacketSock {
         let alen = usize::from(mreq.alen);
         let mut g = self.inner.lock();
         if let Some(ml) = g.mclist.iter_mut().find(|ml| ml.is(mreq)) {
-            ml.count += 1;
+            ml.count = ml.count.saturating_add(1);
             return Ok(());
+        }
+        if g.mclist.len() >= MAX_MEMBERSHIPS {
+            return Err(errno::ENOBUFS);
         }
         drop(g);
         let mut addr = [0u8; MAX_ADDR_LEN];

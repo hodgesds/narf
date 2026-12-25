@@ -102,6 +102,8 @@ pub const fn name_for(did: u16) -> &'static str {
 
 pub(crate) const REG_IDR0: u64 = 0x00;
 pub(crate) const REG_MAR0: u64 = 0x08;
+/// `RTL_GIGA_MAC_VER_70`, for the parts of r8169_main.c that ask for it.
+pub(crate) const VER: u32 = 70;
 pub(crate) const REG_TNPDS: u64 = 0x20;
 pub(crate) const REG_CR: u64 = 0x37;
 pub(crate) const REG_INT_CFG0_8125: u64 = 0x34;
@@ -138,8 +140,6 @@ pub(crate) const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
 pub(crate) const TCR_IFG_STD: u32 = 0b11 << 24;
 
 // RCR bits (shared with rtl8125).
-/// "Accept all packets with destination address".
-pub(crate) const RCR_AAP: u32 = 1 << 0;
 pub(crate) const RCR_APM: u32 = 1 << 1;
 pub(crate) const RCR_AM: u32 = 1 << 2;
 pub(crate) const RCR_AB: u32 = 1 << 3;
@@ -758,6 +758,9 @@ pub struct Rtl8126Nic {
     /// advertisement. The [`Rtl8126MtuControl`] hook is the only
     /// writer after bring-up.
     mtu: IrqSafeSpinLock<u32>,
+    /// What the device receives: the accept bits of RxConfig and the
+    /// multicast hash, also after a reset.
+    rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Last WoL option set programmed via [`Rtl8126Nic::set_wol_opts`].
     wol_opts: IrqSafeSpinLock<crate::features::WolOpts>,
     /// True when PHYStatus.LinkSts read 1 at bring-up.
@@ -921,9 +924,6 @@ impl Rtl8126Nic {
         //     vs RTL8125A's VER_61 path).
         // SAFETY: identity-mapped MMIO.
         unsafe {
-            // Every group, as rtl8125: `RCR_AM` goes by this hash.
-            mmio.write32(REG_MAR0 + 4, u32::MAX);
-            mmio.write32(REG_MAR0, u32::MAX);
             mmio.write32(
                 REG_RCR,
                 RX_FETCH_DFLT_8125
@@ -933,6 +933,12 @@ impl Rtl8126Nic {
                     | RCR_MXDMA_UNLIMITED
                     | RX_PAUSE_SLOT_ON,
             );
+        }
+        let rx_mode = crate::r8169::default_rx_mode(VER);
+        // SAFETY: the caller owns BAR2.
+        unsafe {
+            let mut regs = crate::features::MmioRegs(&mmio);
+            crate::rtl8168::mac::set_rx_mode(&mut regs, VER, &rx_mode);
         }
 
         // 7. Disable interrupt aggregation (same as rtl8125 Stage 1).
@@ -976,6 +982,7 @@ impl Rtl8126Nic {
             xid,
             mac_version,
             mtu: IrqSafeSpinLock::new(1500),
+            rx_mode: IrqSafeSpinLock::new(rx_mode),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up,
             suspended: AtomicBool::new(false),
@@ -1519,26 +1526,24 @@ impl Rtl8126Nic {
         result
     }
 
-    /// `rtl_set_rx_mode` for `IFF_PROMISC`: accept frames for every address,
-    /// or only those for this station, multicast and broadcast.
-    fn set_promiscuous(&self, on: bool) {
-        // SAFETY: this controller owns BAR2; RCR is a 32-bit register of it.
-        unsafe {
-            let old = self.mmio.read32(REG_RCR);
-            let new = if on { old | RCR_AAP } else { old & !RCR_AAP };
-            if new != old {
-                self.mmio.write32(REG_RCR, new);
-            }
-        }
+    /// Linux `rtl_set_rx_mode`: receive what the stack asks for from now
+    /// on, also after a reset ([`Rtl8126Nic::recover`]).
+    pub fn set_rx_filter(&self, promisc: bool, allmulti: bool, multicast: &[[u8; 6]]) {
+        *self.rx_mode.lock() = crate::r8169::rx_mode_for(VER, promisc, allmulti, multicast);
+        self.program_rx_mode();
+    }
+
+    fn program_rx_mode(&self) {
+        let mode = self.rx_mode.lock();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe { crate::rtl8168::mac::set_rx_mode(&mut regs, VER, &mode) };
     }
 
     fn reset_work(&self) -> Result<(), NicError> {
         // Linux `rtl_reset_work` -> `rtl8169_cleanup`: stop interrupts,
         // close RX, gate RXDV and drain the TX/RX FIFOs before the chip
         // reset, so the reset never lands on DMA still in flight.
-        // The reset drops promiscuous mode, which the stack set.
-        // SAFETY: this controller owns BAR2; RCR is a 32-bit register of it.
-        let accept_all = unsafe { self.mmio.read32(REG_RCR) } & RCR_AAP;
         // SAFETY: this controller owns BAR2; `recovering` gates the
         // datapath while the reset runs.
         unsafe {
@@ -1597,12 +1602,9 @@ impl Rtl8126Nic {
             self.mmio
                 .write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
             self.mmio.write16(REG_RMS, RX_BUF_LEN as u16);
-            self.mmio.write32(REG_MAR0 + 4, u32::MAX);
-            self.mmio.write32(REG_MAR0, u32::MAX);
             self.mmio.write32(
                 REG_RCR,
                 RX_FETCH_DFLT_8125
-                    | accept_all
                     | RCR_APM
                     | RCR_AM
                     | RCR_AB
@@ -1614,6 +1616,7 @@ impl Rtl8126Nic {
             self.mmio.write32(REG_ISR_8125, 0xFFFF_FFFF);
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
         }
+        self.program_rx_mode();
         Ok(())
     }
 }
@@ -2203,10 +2206,10 @@ const EINVAL: i32 = 22;
 /// `iface::DeviceControl` for the RTL8126 family: a proposed MTU
 /// change validates against the version range, programs the
 /// hardware switch, and republishes the offload advertisement
-/// so it always matches the programmed hardware. Promiscuous
-/// mode is programmed too. Any other
-/// metadata change passes through untouched (same MTU ⇒
-/// no-op Ok), and a rejected MTU leaves registry metadata
+/// so it always matches the programmed hardware. The receive
+/// mode is programmed with `rtl_set_rx_mode`. LINUX-GAP: a new
+/// MAC address passes through untouched (`rtl_set_mac_address`).
+/// A rejected MTU leaves registry metadata
 /// unchanged (the `configure_device` contract: the hook runs
 /// before commit). The hook compares against the controller's
 /// programmed MTU, not the registry's, so a commit that lost a
@@ -2220,16 +2223,24 @@ pub struct Rtl8126MtuControl {
 
 impl narf_net::iface::DeviceControl for Rtl8126MtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        self.controller.set_promiscuous(config.promiscuous);
-        if config.mtu == *self.controller.mtu.lock() {
-            return Ok(());
+        // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
+        if config.mtu != *self.controller.mtu.lock() {
+            let program =
+                crate::features::mtu_transition(self.controller.mac_version_opt(), config.mtu)
+                    .map_err(|_| EINVAL)?;
+            self.controller.program_mtu(program);
+            *self.controller.mtu.lock() = program.mtu;
+            narf_net::iface::set_offloads(self.name, offloads_for_program(program));
         }
-        let program =
-            crate::features::mtu_transition(self.controller.mac_version_opt(), config.mtu)
-                .map_err(|_| EINVAL)?;
-        self.controller.program_mtu(program);
-        *self.controller.mtu.lock() = program.mtu;
-        narf_net::iface::set_offloads(self.name, offloads_for_program(program));
+        // ndo_set_rx_mode (`rtl_set_rx_mode`).
+        let multicast: alloc::vec::Vec<[u8; 6]> = config
+            .addresses
+            .iter()
+            .filter(|a| !a.unicast)
+            .map(|a| a.addr)
+            .collect();
+        self.controller
+            .set_rx_filter(config.promiscuous, config.all_multicast, &multicast);
         Ok(())
     }
 }

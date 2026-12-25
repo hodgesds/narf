@@ -211,7 +211,8 @@ const LOWER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x10];
 const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x11];
 const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x12];
 const OUTSIDE: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x99];
-const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0x6d, 0x01];
+/// A group that is not one of IP, whose devices get every one.
+const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x21];
 const BROADCAST: [u8; 6] = [0xff; 6];
 const A: &str = "mvta";
 const B: &str = "mvtb";
@@ -853,8 +854,12 @@ fn smoke_macvlan_broadcasts_wait_in_a_bounded_queue() -> TestResult {
         if dumped(B, macvlan::IFLA_MACVLAN_BC_CUTOFF) != Some((-1i32).to_ne_bytes().to_vec()) {
             return Err("the dump does not have the cutoff");
         }
-        if during(|| below.arrive(&frame(BROADCAST, OUTSIDE), &meta))? != (1, 1) {
-            return Err("a negative cutoff still queues");
+        // The lists of the devices do not say what their sockets joined.
+        let ip_group = [0x01, 0x00, 0x5e, 0, 0, 0xfb];
+        for group in [BROADCAST, ip_group] {
+            if during(|| below.arrive(&frame(group, OUTSIDE), &meta))? != (1, 1) {
+                return Err("a negative cutoff still queues");
+            }
         }
         Ok(())
     })())

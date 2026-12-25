@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 
 use super::main::slave_dev_is_up;
 use super::{
-    alb, bond_by_id, bond_of_uid, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
-    BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB, BOND_MODE_XOR,
-    BOND_TX_QUEUES,
+    ad, alb, arp, bond_by_id, bond_of_uid, hash, BondDev, BondState, BOND_LINK_UP,
+    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB,
+    BOND_MODE_XOR, BOND_TX_QUEUES,
 };
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::pkt::ETH_HDR_LEN;
@@ -189,19 +189,40 @@ fn roundrobin_slave_get(bond: &BondDev, frame: &[u8]) -> Option<NetIfaceSnapshot
     None
 }
 
-/// `bond_xmit_broadcast`: a copy on every slave whose link is up; one that
-/// took it is enough.
+/// `bond_should_broadcast_neighbor`: with `broadcast_neighbor` an 802.3ad
+/// bond sends ARP and IPv6 neighbour solicitations and advertisements on
+/// every port of the active aggregator.
+fn should_broadcast_neighbor(bond: &BondDev, frame: &[u8]) -> bool {
+    if bond.state.lock().params.broadcast_neighbor == 0 {
+        return false;
+    }
+    match frame[12..14] {
+        [0x08, 0x06] => true,
+        // IPPROTO_ICMPV6 with NDISC_NEIGHBOUR_SOLICITATION or
+        // NDISC_NEIGHBOUR_ADVERTISEMENT right behind the IPv6 header.
+        [0x86, 0xdd] => {
+            frame.get(ETH_HDR_LEN + 6) == Some(&58)
+                && matches!(frame.get(ETH_HDR_LEN + 40), Some(135 | 136))
+        }
+        _ => false,
+    }
+}
+
+/// `bond_xmit_broadcast`: a copy on every slave whose link is up
+/// (`usable_only`: of the usable ones); one that took it is enough.
 fn xmit_broadcast(
     bond: &BondDev,
     frame: &[u8],
     meta: crate::TxMeta,
     info: iface::TxSkbInfo,
+    usable_only: bool,
 ) -> Result<(), ()> {
     let slaves: Vec<DevUid> = {
         let s = bond.state.lock();
         s.slaves
             .iter()
             .filter(|sl| sl.link == BOND_LINK_UP)
+            .filter(|sl| !usable_only || s.usable.contains(&sl.uid))
             .map(|sl| sl.uid)
             .collect()
     };
@@ -243,7 +264,10 @@ pub(super) fn bond_hard_start_xmit(
     }
     let mode = bond.state.lock().params.mode;
     let slave = match mode {
-        BOND_MODE_BROADCAST => return xmit_broadcast(&bond, frame, meta, info),
+        BOND_MODE_BROADCAST => return xmit_broadcast(&bond, frame, meta, info, false),
+        BOND_MODE_8023AD if should_broadcast_neighbor(&bond, frame) => {
+            return xmit_broadcast(&bond, frame, meta, info, true);
+        }
         BOND_MODE_ACTIVEBACKUP => {
             let chosen = {
                 let s = bond.state.lock();
@@ -253,17 +277,11 @@ pub(super) fn bond_hard_start_xmit(
         }
         BOND_MODE_XOR | BOND_MODE_8023AD => hashed_slave(&bond, frame, &meta),
         BOND_MODE_TLB | BOND_MODE_ALB => {
-            let least_loaded = {
-                let s = bond.state.lock();
-                // `bond_is_nondyn_tlb`: without dynamic balancing the flows
-                // are hashed over the slaves.
-                (mode == BOND_MODE_ALB || s.params.tlb_dynamic_lb != 0)
-                    .then(|| alb::least_loaded(&s))
+            let Some((slave, changed)) = alb::choose(&bond, frame, &meta) else {
+                return tx_drop(&bond);
             };
-            match least_loaded {
-                Some(chosen) => chosen.and_then(live),
-                None => hashed_slave(&bond, frame, &meta),
-            }
+            let frame = changed.as_deref().unwrap_or(frame);
+            return bond_dev_queue_xmit(&slave, frame, meta, info);
         }
         _ => {
             let by_queue = slave_override(&bond.state.lock(), &info);
@@ -275,11 +293,7 @@ pub(super) fn bond_hard_start_xmit(
     let Some(slave) = slave else {
         return tx_drop(&bond);
     };
-    let result = bond_dev_queue_xmit(&slave, frame, meta, info);
-    if result.is_ok() && matches!(mode, BOND_MODE_TLB | BOND_MODE_ALB) {
-        alb::account(&mut bond.state.lock(), slave.uid, frame.len());
-    }
-    result
+    bond_dev_queue_xmit(&slave, frame, meta, info)
 }
 
 /// `bond_xmit_3ad_xor_slave_get`: the slave the frame's hash picks among the
@@ -317,19 +331,26 @@ pub(super) fn bond_handle_frame(
     if frame.len() < ETH_HDR_LEN {
         return Consumed;
     }
-    let (mode, inactive) = {
+    let (mode, inactive, probe) = {
         let s = bond.state.lock();
         let Some(sl) = s.slave(slave.uid) else {
             return Pass(None);
         };
-        (s.params.mode, sl.inactive)
+        let mode = s.params.mode;
+        let probes = matches!(mode, BOND_MODE_8023AD | BOND_MODE_ALB) || s.params.arp_interval != 0;
+        (mode, sl.inactive, s.open && probes)
     };
-    // `bond_3ad_lacpdu_recv`: slow protocols are not delivered up.
-    if mode == BOND_MODE_8023AD
-        && frame[12..14] == [0x88, 0x09]
-        && super::ad::lacp_pdu_decode(&frame[ETH_HDR_LEN..]).is_some()
-    {
-        return Consumed;
+    // `bond->recv_probe`, set while the bond is up.
+    if probe {
+        match mode {
+            BOND_MODE_ALB => alb::rlb_arp_recv(&bond, frame),
+            BOND_MODE_8023AD => {
+                if ad::bond_3ad_lacpdu_recv(&bond, slave.uid, frame) {
+                    return Consumed;
+                }
+            }
+            _ => arp::rcv_validate(&bond, slave, frame),
+        }
     }
     let multicast = frame[0] & 1 != 0;
     // balance-alb takes unicast on every slave.
@@ -346,6 +367,13 @@ pub(super) fn bond_handle_frame(
     if !dev.link_up {
         iface::note_rx_drop(&bond.name, 1);
         return Consumed;
+    }
+    if mode == BOND_MODE_ALB && frame[..6] == slave.mac && slave.mac != dev.mac {
+        // The clients of a balance-alb bond send to its slaves' addresses.
+        // Linux keeps `skb->pkt_type` from the slave and gives a bridge above
+        // the bond the bond's address; here the receive core looks at the
+        // address again, so every such frame gets it.
+        frame[..6].copy_from_slice(&dev.mac);
     }
     let bytes = (frame.len() - ETH_HDR_LEN) as u64;
     crate::tcp_stack::rx_handler_meta(Some(&dev), &bond.name, frame, meta, queue, false);

@@ -43,7 +43,7 @@ mod data;
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use data::__process_for_test;
-pub(crate) use data::{l3_rcv, nf_input};
+pub(crate) use data::{l3_rcv, nf_input, L3s};
 use data::{port_of, Port, Slave};
 
 const EPERM: i32 = 1;

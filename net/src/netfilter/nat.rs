@@ -16,7 +16,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -67,6 +67,8 @@ pub struct Nat {
     rules: IrqSafeSpinLock<Vec<MasqRule>>,
     /// Whether `rules` holds any, or did.
     has_rules: AtomicBool,
+    /// How often there began to be rules.
+    starts: AtomicU32,
 }
 
 impl Default for Nat {
@@ -80,6 +82,7 @@ impl Nat {
         Self {
             rules: IrqSafeSpinLock::new(Vec::new()),
             has_rules: AtomicBool::new(false),
+            starts: AtomicU32::new(0),
         }
     }
 
@@ -87,7 +90,11 @@ impl Nat {
     pub fn masquerade_add(&self, rule: MasqRule) {
         let mut rules = self.rules.lock();
         rules.push(rule);
-        self.has_rules.store(true, Ordering::Release);
+        if !self.has_rules() {
+            // Ahead of `has_rules`, which lets packets read it.
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            self.has_rules.store(true, Ordering::Release);
+        }
     }
 
     /// Remove a masquerade rule by iface name. The flows it translated go on, and
@@ -100,6 +107,11 @@ impl Nat {
     /// tracking.
     pub(crate) fn has_rules(&self) -> bool {
         self.has_rules.load(Ordering::Acquire)
+    }
+
+    /// How often translation began to need connection tracking.
+    pub(super) fn starts(&self) -> u32 {
+        self.starts.load(Ordering::Relaxed)
     }
 
     /// Find the rule for an outbound packet, if any.

@@ -4056,6 +4056,19 @@ fn smoke_tcp_bound_device_matches_only_its_own_arrivals() -> TestResult {
             payload: &[],
         })
     };
+    // `tcp_v4_err` looks by the arrival device too: an unreachable that
+    // arrives on A is not about this connection.
+    let mut unreachable = alloc::vec![0u8; 8 + IPV4_HDR_LEN + 8];
+    unreachable[..2].copy_from_slice(&[3, 1]);
+    unreachable[8] = 0x45;
+    unreachable[17] = IP_PROTO_TCP;
+    unreachable[20..24].copy_from_slice(&A_IP);
+    unreachable[24..28].copy_from_slice(&REMOTE);
+    unreachable[28..30].copy_from_slice(&port.to_be_bytes());
+    unreachable[30..32].copy_from_slice(&443u16.to_be_bytes());
+    unreachable[32..36].copy_from_slice(&iss.to_be_bytes());
+    let a_index = iface::ifindex_of(A).unwrap_or(0);
+    crate::icmp_sock::deliver_error_in(0, a_index, A_GW, 3, 1, &unreachable);
     // The answer to A's address comes back on A.
     crate::tcp_stack::rx_handler(A, &mut syn_ack(A_MAC));
     let after_a = lookup_tcb(id).map(|t| t.lock().state);
@@ -4069,7 +4082,7 @@ fn smoke_tcp_bound_device_matches_only_its_own_arrivals() -> TestResult {
     let after_b = lookup_tcb(id).map(|t| t.lock().state);
     let _ = close(id);
     if after_a != Some(TcpState::SynSent) {
-        return TestResult::Fail("a SYN-ACK arriving on A completed a connection bound to B");
+        return TestResult::Fail("a connection bound to B took a segment or an error from A");
     }
     if !rst {
         return TestResult::Fail("the SYN-ACK that found no socket on A was not reset");
@@ -4307,6 +4320,16 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
         if !sent(mac, gateway, IP_PROTO_ICMP) {
             return TestResult::Fail("ICMP output missed the metric-selected gateway");
         }
+    }
+    // `ip_local_out`: an output chain sees the ICMP errors of the host.
+    crate::netfilter::__reset_all_for_test();
+    crate::netfilter::filter::init_all_default_hooks();
+    let hooked = crate::netlink_nft_tests::drop_all(0, crate::netfilter::NFPROTO_IPV4, 3);
+    crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+    let dropped = !sent(MAC_A, GW_A, IP_PROTO_ICMP);
+    crate::netfilter::__reset_all_for_test();
+    if !hooked || !dropped {
+        return TestResult::Fail("an ICMP error passed an output chain that drops it");
     }
     TestResult::Pass
 }

@@ -1211,6 +1211,14 @@ fn vlan_reinsert_tag(buf: &mut [u8], len: usize, tci: u16) -> Option<usize> {
     Some(len + 4)
 }
 
+#[path = "e1000_rx_mode.rs"]
+mod rx_mode;
+pub use rx_mode::RxMode;
+
+/// LINUX-GAP: the stack does not put every multicast group it listens to on the
+/// device's list, so all of them are received.
+const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
+
 // ── Multicast filtering ─────────────────────────────────────────────
 // 8254x SDM §3.2.1: exact match = the 16-entry RAL/RAH array; hash
 // match = the 4096-bit MTA vector indexed by 12 bits of the
@@ -1254,6 +1262,8 @@ fn mta_bit(hash: u16) -> u32 {
 pub struct MulticastFilter {
     words: [u32; MTA_WORDS],
     count: usize,
+    /// How many of the lower bits of the hash the device does not look at.
+    shift: u8,
 }
 
 // NOTE: arrays implement Default only up to 32 elements, so the 128-word
@@ -1269,11 +1279,31 @@ impl MulticastFilter {
         Self {
             words: [0; MTA_WORDS],
             count: 0,
+            shift: 0,
         }
     }
 
+    /// The table of a PCH part, which has 32 words (`mac->mta_reg_count`): the
+    /// upper 10 bits of the hash name a bit (`e1000_hash_mc_addr`).
+    pub const fn pch() -> Self {
+        Self {
+            words: [0; MTA_WORDS],
+            count: 0,
+            shift: 2,
+        }
+    }
+
+    /// How many words the device has.
+    pub const fn table_words(&self) -> usize {
+        MTA_WORDS >> self.shift
+    }
+
+    fn hash(&self, mac: &[u8; 6]) -> u16 {
+        multicast_hash12(mac, 0) >> self.shift
+    }
+
     pub fn add(&mut self, mac: &[u8; 6]) -> bool {
-        let hash = multicast_hash12(mac, 0);
+        let hash = self.hash(mac);
         if self.words[mta_word(hash)] & mta_bit(hash) != 0 {
             return false;
         }
@@ -1283,7 +1313,7 @@ impl MulticastFilter {
     }
 
     pub fn remove(&mut self, mac: &[u8; 6]) -> bool {
-        let hash = multicast_hash12(mac, 0);
+        let hash = self.hash(mac);
         if self.words[mta_word(hash)] & mta_bit(hash) == 0 {
             return false;
         }
@@ -1293,7 +1323,7 @@ impl MulticastFilter {
     }
 
     pub fn contains(&self, mac: &[u8; 6]) -> bool {
-        let hash = multicast_hash12(mac, 0);
+        let hash = self.hash(mac);
         self.words[mta_word(hash)] & mta_bit(hash) != 0
     }
 
@@ -1323,13 +1353,6 @@ fn rar_encode(mac: &[u8; 6]) -> (u32, u32) {
         mac[0] as u32 | ((mac[1] as u32) << 8) | ((mac[2] as u32) << 16) | ((mac[3] as u32) << 24);
     let rah = mac[4] as u32 | ((mac[5] as u32) << 8) | RAH_AV;
     (ral, rah)
-}
-
-/// Runtime-programmable RAL slots are 1..=15. Slot 0 is the station
-/// address, programmed once at bring-up from the value firmware
-/// left in RAL0/RAH0; runtime callers must not overwrite it.
-fn rar_slot_ok(slot: usize) -> bool {
-    (1..=15).contains(&slot)
 }
 
 impl TxContextDesc {
@@ -2332,10 +2355,9 @@ pub struct E1000 {
     /// CTRL.VME; the last VID removed clears RCTL.VFE (CTRL.VME
     /// stays set — see `vlan_filter_remove`).
     vlan_filter: IrqSafeSpinLock<VlanFilter>,
-    /// Shadow of the hardware multicast hash table (MTA).
-    /// Filtering is the bring-up default (no UPE|MPE); the stack
-    /// adds addresses explicitly or requests promiscuous mode.
-    multicast_filter: IrqSafeSpinLock<MulticastFilter>,
+    /// What the device receives beside its own address and broadcast
+    /// ([`E1000::set_rx_mode`]).
+    rx_mode: IrqSafeSpinLock<RxMode>,
     /// PCI device id this controller was probed for. Selects the
     /// jumbo ceiling (`crate::mtu::max_mtu`): classic 8254x parts
     /// take 16110, e1000e parts 9000.
@@ -2720,15 +2742,18 @@ impl E1000 {
                 mmio.write32(REG_MTA_BASE + word as u64 * 4, 0);
             }
             // RCTL: enable, accept broadcast + exact-match unicast
-            // (RAL0, re-programmed above) + hash multicast, strip
-            // CRC, 2K buffers at the initial MTU 1500. Unicast/multicast
-            // promiscuous are OFF by default — the old accept-all
-            // behavior is available explicitly via
-            // `set_promiscuous(true)`.
+            // (RAL0, re-programmed above) + multicast, strip CRC, 2K
+            // buffers at the initial MTU 1500. The stack changes the
+            // filters through `set_rx_mode`.
             // RCTL.MO bits are 0 in this value (window [47:36]).
+            let all_multicast = if ALWAYS_ALL_MULTICAST { RCTL_MPE } else { 0 };
             mmio.write32(
                 REG_RCTL,
-                RCTL_EN | RCTL_BAM | RCTL_SECRC | rctl_bsize_lpe(crate::mtu::STD_MTU),
+                RCTL_EN
+                    | RCTL_BAM
+                    | RCTL_SECRC
+                    | rctl_bsize_lpe(crate::mtu::STD_MTU)
+                    | all_multicast,
             );
         }
 
@@ -2852,7 +2877,10 @@ impl E1000 {
             rx_head: IrqSafeSpinLock::new(0),
             rx_discarding: AtomicBool::new(false),
             vlan_filter: IrqSafeSpinLock::new(VlanFilter::new()),
-            multicast_filter: IrqSafeSpinLock::new(MulticastFilter::new()),
+            rx_mode: IrqSafeSpinLock::new(RxMode {
+                all_multicast: ALWAYS_ALL_MULTICAST,
+                ..RxMode::default()
+            }),
             did: device.id.device,
             mtu: IrqSafeSpinLock::new(crate::mtu::STD_MTU),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
@@ -3243,8 +3271,11 @@ impl E1000 {
         // register offsets within BAR0.
         unsafe {
             self.mmio.write32(REG_VET, VET_8021Q);
-            let rctl = self.mmio.read32(REG_RCTL);
-            self.mmio.write32(REG_RCTL, rctl | RCTL_VFE);
+            // `e1000_vlan_filter_on_off`: not while the device is promiscuous.
+            if !self.rx_mode.lock().promiscuous {
+                let rctl = self.mmio.read32(REG_RCTL);
+                self.mmio.write32(REG_RCTL, rctl | RCTL_VFE);
+            }
             let ctrl = self.mmio.read32(REG_CTRL);
             self.mmio.write32(REG_CTRL, ctrl | CTRL_VME);
         }
@@ -3325,99 +3356,6 @@ impl E1000 {
         self.tx_enqueue(frame, true, Some(tci))
     }
 
-    /// Add a multicast address to the hardware hash filter (MTA
-    /// shadow + the one MTA word). Returns `true` iff the address
-    /// is now accepted (duplicate adds — same hash bit — are
-    /// no-ops returning `true`). Filtering is already the
-    /// bring-up default, so no RCTL change is needed here.
-    pub fn multicast_add(&self, mac: &[u8; 6]) -> bool {
-        let mut filter = self.multicast_filter.lock();
-        let changed = filter.add(mac);
-        if !changed {
-            return filter.contains(mac);
-        }
-        let hash = multicast_hash12(mac, 0);
-        let word = mta_word(hash);
-        let value = filter.word(word);
-        drop(filter);
-        // SAFETY: mapped MMIO; MTA word `word` is within the
-        // 128-word table for any 12-bit hash.
-        unsafe {
-            self.mmio.write32(REG_MTA_BASE + word as u64 * 4, value);
-        }
-        true
-    }
-
-    /// Remove a multicast address from the hash filter. Returns
-    /// `true` iff its hash bit was set (and is now cleared). NOTE:
-    /// hash collisions share a bit — removing one of two colliding
-    /// addresses clears the bit for both (see `MulticastFilter`).
-    pub fn multicast_remove(&self, mac: &[u8; 6]) -> bool {
-        let mut filter = self.multicast_filter.lock();
-        if !filter.remove(mac) {
-            return false;
-        }
-        let hash = multicast_hash12(mac, 0);
-        let word = mta_word(hash);
-        let value = filter.word(word);
-        drop(filter);
-        // SAFETY: mapped MMIO; see `multicast_add`.
-        unsafe {
-            self.mmio.write32(REG_MTA_BASE + word as u64 * 4, value);
-        }
-        true
-    }
-
-    /// Clear the whole hash filter (all 128 MTA words to zero).
-    /// Used by detach/reset paths.
-    pub fn multicast_clear(&self) {
-        let mut filter = self.multicast_filter.lock();
-        filter.clear();
-        drop(filter);
-        // SAFETY: mapped MMIO; MTA spans 128 words from REG_MTA_BASE.
-        unsafe {
-            for word in 0..MTA_WORDS {
-                self.mmio.write32(REG_MTA_BASE + word as u64 * 4, 0);
-            }
-        }
-    }
-
-    /// Program an exact-match RAL slot (1..=15) with `mac`.
-    /// Returns `false` for slot 0 (station address, bring-up owned)
-    /// or slot > 15. Exact-match slots complement the hash filter:
-    /// they accept one address each, with no collision sharing.
-    pub fn rar_program(&self, slot: usize, mac: &[u8; 6]) -> bool {
-        if !rar_slot_ok(slot) {
-            return false;
-        }
-        let (ral, rah) = rar_encode(mac);
-        // SAFETY: mapped MMIO; slot 1..=15 maps to RAL offsets
-        // REG_RAL0 + 8*slot (+4 for RAH), within the 16-entry array.
-        unsafe {
-            self.mmio
-                .write32(REG_RAL0 + slot as u64 * REG_RAL_STRIDE, ral);
-            self.mmio
-                .write32(REG_RAL0 + slot as u64 * REG_RAL_STRIDE + 4, rah);
-        }
-        true
-    }
-
-    /// Clear an exact-match RAL slot (drops its AV bit). Same slot
-    /// validation as `rar_program`.
-    pub fn rar_clear(&self, slot: usize) -> bool {
-        if !rar_slot_ok(slot) {
-            return false;
-        }
-        // SAFETY: mapped MMIO; see `rar_program`.
-        unsafe {
-            self.mmio
-                .write32(REG_RAL0 + slot as u64 * REG_RAL_STRIDE, 0);
-            self.mmio
-                .write32(REG_RAL0 + slot as u64 * REG_RAL_STRIDE + 4, 0);
-        }
-        true
-    }
-
     /// Program a new interface MTU (issue #802), via the
     /// `DeviceControl` hook. Validates against the per-device
     /// ceiling before touching hardware (EINVAL 22); same-MTU is a
@@ -3465,55 +3403,43 @@ impl E1000 {
         }
     }
 
-    /// Explicit promiscuous fallback: `true` restores the old
-    /// UPE|MPE accept-all behavior; `false` returns to real
-    /// filtering (exact-match RAL + MTA hash + broadcast).
-    pub fn set_promiscuous(&self, enable: bool) {
-        self.accept_all(enable, enable);
-    }
-
-    /// Frames for every station (RCTL.UPE) and for every group (RCTL.MPE), or
-    /// only those that the filters let through. RCTL is written if it changes.
-    fn accept_all(&self, stations: bool, groups: bool) {
-        // SAFETY: mapped MMIO; RCTL is a valid 32-bit register.
-        unsafe {
-            let old = self.mmio.read32(REG_RCTL);
-            let mut rctl = old & !(RCTL_UPE | RCTL_MPE);
-            if stations {
-                rctl |= RCTL_UPE;
-            }
-            if groups {
-                rctl |= RCTL_MPE;
-            }
-            if rctl != old {
-                self.mmio.write32(REG_RCTL, rctl);
-            }
+    /// Linux `e1000_set_rx_mode` / `e1000e_set_rx_mode`: receive what `mode`
+    /// says from now on, also after a reset ([`E1000::recover`]).
+    pub fn set_rx_mode(&self, mode: RxMode) {
+        *self.rx_mode.lock() = mode;
+        if !self.detached.load(Ordering::Acquire) {
+            self.program_rx_mode();
         }
     }
 
-    /// Linux `e1000_set_rx_mode`: the groups of `config` go into the hash
-    /// filter. It has no slots for more station addresses here, so the stack
-    /// asks for promiscuous mode when there are some.
-    fn set_rx_mode(&self, config: &narf_net::iface::DeviceConfig) {
-        let mut wanted = MulticastFilter::new();
-        for group in config.addresses.iter().filter(|a| !a.unicast) {
-            wanted.add(&group.addr);
+    /// Program the receive mode the stack asked for last.
+    fn program_rx_mode(&self) {
+        let mut bank = pm::MmioBank::new(&self.mmio);
+        // `e1000_rar_set_pch_lpt` claims the slots of a PCH part, which the
+        // management engine uses too. Without them the filter opens.
+        let mut slots = rx_mode::free_slots(&bank, self.did);
+        let mut owned = false;
+        if self.pch_part && !self.rx_mode.lock().unicast.is_empty() {
+            match acquire_phy_swflag(&self.mmio) {
+                Ok(o) => owned = o,
+                Err(_) => slots = 0,
+            }
         }
+        let vlan = !self.vlan_filter.lock().is_empty();
         {
-            let mut filter = self.multicast_filter.lock();
-            for word in 0..MTA_WORDS {
-                if filter.word(word) != wanted.word(word) {
-                    // SAFETY: mapped MMIO; MTA spans 128 words from REG_MTA_BASE.
-                    unsafe {
-                        self.mmio
-                            .write32(REG_MTA_BASE + word as u64 * 4, wanted.word(word));
-                    }
-                }
-            }
-            *filter = wanted;
+            let mode = self.rx_mode.lock();
+            rx_mode::program(&mut bank, self.did, &mode, slots, vlan);
         }
-        let groups = config.promiscuous || config.all_multicast;
-        self.accept_all(config.promiscuous, groups);
+        release_phy_swflag(&self.mmio, owned);
+    }
+
+    /// Promiscuity alone; the rest of the receive mode stays.
+    pub fn set_promiscuous(&self, enable: bool) {
+        let mode = RxMode {
+            promiscuous: enable,
+            ..self.rx_mode.lock().clone()
+        };
+        self.set_rx_mode(mode);
     }
 
     /// Zero-copy synchronous compatibility path. The caller retains the DMA
@@ -4007,14 +3933,15 @@ impl E1000 {
     /// configuration, for every path that rewrites RCTL whole
     /// (suspend, resume, recovery): the bring-up bits, BSIZE/LPE
     /// from the programmed MTU, VFE while the VLAN filter holds a
-    /// VID, and the promiscuous bits (UPE|MPE) taken from `live` —
-    /// `set_promiscuous` keeps no shadow, so the caller passes the
-    /// RCTL value read before the register was lost or rewritten.
+    /// VID and the device is not promiscuous, and the filter bits
+    /// (UPE|MPE) that `program_rx_mode` left in `live`, the RCTL
+    /// value read before the register was lost or rewritten.
     /// Linux rebuilds the same word in `e1000_configure`
     /// (`e1000_set_rx_mode`, `e1000_restore_vlan`,
     /// `e1000_setup_rctl` from the MTU).
     fn rctl_config(&self, live: u32) -> u32 {
-        let vfe = if self.vlan_filter.lock().is_empty() {
+        let promiscuous = self.rx_mode.lock().promiscuous;
+        let vfe = if promiscuous || self.vlan_filter.lock().is_empty() {
             0
         } else {
             RCTL_VFE
@@ -4045,7 +3972,7 @@ impl E1000 {
         // bank (issue #793); the live path runs it via `MmioBank`.
         // The suspend word is the configured RCTL with EN clear:
         // BSIZE/LPE follow the programmed MTU, VFE the VLAN filter,
-        // and UPE/MPE stay as `set_promiscuous` left them, so resume
+        // and UPE/MPE stay as `set_rx_mode` left them, so resume
         // finds the runtime receive mode in RCTL.
         // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
         let live = unsafe { self.mmio.read32(REG_RCTL) };
@@ -4077,7 +4004,7 @@ impl E1000 {
         // RCTL is the configured receive word plus EN — BSIZE/LPE
         // from the programmed MTU (issue #802), VFE from the VLAN
         // filter, and UPE/MPE as suspend saved them in RCTL, never
-        // forced on (bring-up filters; `set_promiscuous` opts in).
+        // forced on (`set_rx_mode` opts in).
         // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
         let live = unsafe { self.mmio.read32(REG_RCTL) };
         pm::resume_plan(
@@ -4188,14 +4115,8 @@ impl E1000 {
     }
 
     fn recover_inner(&self) -> Result<(), E1000Error> {
-        // Preserve runtime receive state across the reset: bring-up
-        // programs RCTL without UPE/MPE and `set_promiscuous` adds
-        // them later, so the live RCTL feeds `rctl_config`, which
-        // also restores BSIZE/LPE (MTU) and VFE (VLAN filter).
         // CTRL.RST clears CTRL.VME (and VET); keep whether VLAN
         // tag strip/insert was on so it is restored with VET below.
-        // SAFETY: identity-mapped MMIO.
-        let rctl_live = unsafe { self.mmio.read32(REG_RCTL) };
         // SAFETY: identity-mapped MMIO.
         let vme_live = unsafe { self.mmio.read32(REG_CTRL) } & CTRL_VME != 0;
         // Linux `e1000_restore_vlan` re-enables VLAN mode whenever a
@@ -4294,20 +4215,19 @@ impl E1000 {
                     self.vlan_filter.lock().word(word),
                 );
             }
-            for word in 0..MTA_WORDS {
-                self.mmio.write32(
-                    REG_MTA_BASE + word as u64 * 4,
-                    self.multicast_filter.lock().word(word),
-                );
-            }
+            // The reset cleared the hash table and the address slots.
+            self.program_rx_mode();
             // VET before the enable bits (as `vlan_mode_enable`), so
             // no frame is filtered or stripped against a stale
             // ethertype.
             if vme {
                 self.mmio.write32(REG_VET, VET_8021Q);
             }
+            // UPE and MPE as they are now: they may differ from those before
+            // the reset (`set_rx_mode` meanwhile, or no address slots).
+            let rctl = self.mmio.read32(REG_RCTL);
             self.mmio
-                .write32(REG_RCTL, RCTL_EN | self.rctl_config(rctl_live));
+                .write32(REG_RCTL, RCTL_EN | self.rctl_config(rctl));
             // Flow-control defaults (bring-up step 6b): thresholds
             // zero, RFCE/TFCE clear. CTRL.VME back on if it was.
             self.mmio.write32(REG_FCRTL, 0);
@@ -4495,10 +4415,9 @@ fn live_controller(index: usize) -> Option<Arc<E1000>> {
         .cloned()
 }
 
-/// `DeviceControl` hook for the runtime MTU switch (issue #802).
-/// Mirrors r8169's `RtlMtuControl`: the MTU and the receive mode are
-/// acted on; MAC changes pass through untouched (the same-MTU no-op
-/// keeps `try_set_mac` metadata-only, as before).
+/// `DeviceControl` hook: the runtime MTU switch (issue #802) and the
+/// receive mode. LINUX-GAP: a new MAC address passes through untouched
+/// (`e1000_set_mac`), as before.
 #[derive(Debug)]
 pub struct E1000MtuControl {
     controller: Arc<E1000>,
@@ -4507,10 +4426,22 @@ pub struct E1000MtuControl {
 impl narf_net::iface::DeviceControl for E1000MtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
         self.controller.set_mtu(config.mtu)?;
-        if !self.controller.detached.load(Ordering::Acquire) {
-            self.controller.set_rx_mode(config);
-        }
+        let addresses = |unicast: bool| {
+            let list = config.addresses.iter();
+            list.filter(|a| a.unicast == unicast)
+                .map(|a| a.addr)
+                .collect()
+        };
+        self.controller.set_rx_mode(RxMode {
+            promiscuous: config.promiscuous,
+            all_multicast: config.all_multicast || ALWAYS_ALL_MULTICAST,
+            unicast: addresses(true),
+            multicast: addresses(false),
+        });
         Ok(())
+    }
+    fn unicast_filter(&self) -> bool {
+        true
     }
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
@@ -6020,12 +5951,11 @@ mod tests {
 
     use super::pm::RegBank;
     use super::{
-        alloc_coherent, channel, mta_bit, mta_word, multicast_hash12, rar_encode, rar_slot_ok,
-        vfta_bit, vfta_word, vlan_reinsert_tag, vlan_tci_parts, DmaBuffer, DmaPool, EthtoolPause,
-        Frame, IrqSafeSpinLock, MmioRegion, MulticastFilter, PtpState, RxDesc, TxDesc,
-        TxQueueState, VlanFilter, E1000, RX_RING_LEN, RX_RING_N, TXD_CMD_EOP, TXD_CMD_IFCS,
-        TXD_CMD_RS, TXD_CMD_VLE, TXD_STAT_DD, TX_RING_LEN, TX_RING_N, TX_RING_USABLE,
-        TX_TIMEOUT_NS,
+        alloc_coherent, channel, mta_bit, mta_word, multicast_hash12, rar_encode, vfta_bit,
+        vfta_word, vlan_reinsert_tag, vlan_tci_parts, DmaBuffer, DmaPool, EthtoolPause, Frame,
+        IrqSafeSpinLock, MmioRegion, MulticastFilter, PtpState, RxDesc, TxDesc, TxQueueState,
+        VlanFilter, E1000, RX_RING_LEN, RX_RING_N, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_CMD_RS,
+        TXD_CMD_VLE, TXD_STAT_DD, TX_RING_LEN, TX_RING_N, TX_RING_USABLE, TX_TIMEOUT_NS,
     };
 
     fn smoke_partial_tso_ring_requires_deferred_batch_flush() -> TestResult {
@@ -6366,10 +6296,6 @@ mod tests {
         let (ral, rah) = rar_encode(&[0x01, 0xAA, 0x00, 0x12, 0x34, 0x56]);
         if ral != 0x1200_AA01 || rah != 0x8000_5634 {
             return TestResult::Fail("e1000 RAR encoding wrong (byte order or AV bit)");
-        }
-        // Slot validation: 0 is bring-up owned, 16 is out of range.
-        if rar_slot_ok(0) || !rar_slot_ok(1) || !rar_slot_ok(15) || rar_slot_ok(16) {
-            return TestResult::Fail("e1000 RAL slot validation wrong");
         }
         TestResult::Pass
     }
@@ -7073,7 +6999,7 @@ mod tests {
                 rx_head: IrqSafeSpinLock::new(0),
                 rx_discarding: AtomicBool::new(false),
                 vlan_filter: IrqSafeSpinLock::new(VlanFilter::new()),
-                multicast_filter: IrqSafeSpinLock::new(MulticastFilter::new()),
+                rx_mode: IrqSafeSpinLock::new(super::RxMode::default()),
                 // Fixture device: the fake BAR0 is an 8254x window,
                 // so the classic 82540EM id (jumbo ceiling 16110).
                 did: super::E1000_DEV_82540EM,
@@ -7503,8 +7429,9 @@ mod tests {
             | super::RCTL_SECRC
             | super::RCTL_UPE
             | super::RCTL_MPE
-            | super::RCTL_VFE
             | super::rctl_bsize_lpe(9000);
+        // `e1000_set_rx_mode`: a promiscuous device filters no VLANs.
+        let filtering = (want & !(super::RCTL_UPE | super::RCTL_MPE)) | super::RCTL_VFE;
         // SAFETY: fixture-owned fake MMIO.
         let (rctl, ctrl, vet) = unsafe {
             (
@@ -7525,9 +7452,7 @@ mod tests {
             return TestResult::Fail("e1000 fixture suspend/resume failed");
         }
         // SAFETY: fixture-owned fake MMIO.
-        if unsafe { device.mmio.read32(super::REG_RCTL) }
-            != want & !(super::RCTL_UPE | super::RCTL_MPE)
-        {
+        if unsafe { device.mmio.read32(super::REG_RCTL) } != filtering {
             return TestResult::Fail("e1000 resume forced promiscuous or lost RCTL config");
         }
         // ...and keeps promiscuous when it is on.
@@ -7546,49 +7471,77 @@ mod tests {
         smoke_recover_and_resume_keep_rx_config_fixture
     );
 
-    fn smoke_rx_mode_programs_groups_fixture() -> TestResult {
-        let fixture = TxTimeoutFixture::new();
-        let device = fixture.device.as_ref().expect("fixture device");
-        let group = [0x33, 0x33, 0xff, 0x12, 0x34, 0x56];
-        let hash = super::multicast_hash12(&group, 0);
-        // SAFETY: fixture-owned fake MMIO.
-        let read = |reg| unsafe { device.mmio.read32(reg) };
-        let mta = || read(super::REG_MTA_BASE + super::mta_word(hash) as u64 * 4);
-        let accepted = || read(super::REG_RCTL) & (super::RCTL_UPE | super::RCTL_MPE);
-        let mut config = narf_net::iface::DeviceConfig {
-            mac: device.mac,
-            mtu: 1500,
-            promiscuous: false,
-            all_multicast: false,
-            addresses: alloc::vec![narf_net::iface::HwAddr {
-                addr: group,
-                unicast: false,
-                refcount: 1,
-            }],
+    /// The stack's receive mode reaches the registers through the
+    /// `DeviceControl` hook, and comes back after a reset.
+    fn smoke_e1000_configure_rx_mode_fixture() -> TestResult {
+        use narf_net::iface::{DeviceConfig, DeviceControl, HwAddr};
+        const VLAN: [u8; 6] = [0x02, 0, 0, 0, 0, 9];
+        const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
+        let mut fixture = TxTimeoutFixture::new();
+        let device = alloc::sync::Arc::new(fixture.device.take().expect("fixture device"));
+        let control = super::E1000MtuControl {
+            controller: device.clone(),
         };
-        device.set_rx_mode(&config);
-        if mta() != super::mta_bit(hash) || accepted() != 0 {
-            return TestResult::Fail("e1000 did not program a group of the device");
-        }
-        config.all_multicast = true;
-        device.set_rx_mode(&config);
-        if accepted() != super::RCTL_MPE {
-            return TestResult::Fail("e1000 does not accept every group");
-        }
-        config.promiscuous = true;
-        device.set_rx_mode(&config);
-        if accepted() != super::RCTL_UPE | super::RCTL_MPE {
-            return TestResult::Fail("e1000 is not promiscuous");
-        }
-        (config.promiscuous, config.all_multicast) = (false, false);
-        config.addresses.clear();
-        device.set_rx_mode(&config);
-        if mta() != 0 || accepted() != 0 {
-            return TestResult::Fail("e1000 kept a group that the device left");
+        let slot = super::REG_RAL0 + super::REG_RAL_STRIDE;
+        let hash = multicast_hash12(&GROUP, 0);
+        let word = super::REG_MTA_BASE + mta_word(hash) as u64 * 4;
+        // The filter bits, the first free address slot and the group's bit.
+        let programmed = || {
+            // SAFETY: fixture-owned fake MMIO.
+            unsafe {
+                (
+                    device.mmio.read32(super::REG_RCTL) & (super::RCTL_UPE | super::RCTL_MPE),
+                    device.mmio.read32(slot),
+                    device.mmio.read32(slot + 4),
+                    device.mmio.read32(word) & mta_bit(hash) != 0,
+                )
+            }
+        };
+        let (ral, rah) = rar_encode(&VLAN);
+        let multicast = if super::ALWAYS_ALL_MULTICAST {
+            super::RCTL_MPE
+        } else {
+            0
+        };
+        let address = |addr, unicast| HwAddr {
+            addr,
+            unicast,
+            refcount: 1,
+        };
+        for (promiscuous, all_multicast, rctl) in [
+            (true, false, super::RCTL_UPE | super::RCTL_MPE),
+            (false, true, super::RCTL_MPE),
+            (false, false, multicast),
+        ] {
+            let config = DeviceConfig {
+                mac: device.mac,
+                mtu: 1500,
+                promiscuous,
+                all_multicast,
+                addresses: alloc::vec![address(VLAN, true), address(GROUP, false)],
+            };
+            if control.configure(&config).is_err() || programmed() != (rctl, ral, rah, true) {
+                return TestResult::Fail("e1000 did not take the receive mode of the stack");
+            }
+            // CTRL.RST clears the filters on silicon; the fake BAR does not.
+            // SAFETY: fixture-owned fake MMIO.
+            unsafe {
+                device.mmio.write32(slot, 0);
+                device.mmio.write32(slot + 4, 0);
+                device.mmio.write32(word, 0);
+                // What RCTL held before the reset does not count: the mode may
+                // change during it.
+                let stale = device.mmio.read32(super::REG_RCTL);
+                let filters = super::RCTL_UPE | super::RCTL_MPE;
+                device.mmio.write32(super::REG_RCTL, stale ^ filters);
+            }
+            if device.recover().is_err() || programmed() != (rctl, ral, rah, true) {
+                return TestResult::Fail("e1000 recovery lost the receive mode");
+            }
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/net/e1000", smoke_rx_mode_programs_groups_fixture);
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_configure_rx_mode_fixture);
 
     fn smoke_e1000_pm_suspend_stops_dma() -> TestResult {
         // Bring-up state: DMA engines on, interrupts armed.

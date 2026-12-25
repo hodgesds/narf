@@ -116,6 +116,8 @@ pub struct UdpOptions {
     pub edt_ns: u64,
     /// `sk_mark` (SO_MARK): fwmark policy routing + nft meta mark.
     pub mark: u32,
+    /// `sk_uid`: the user of the socket, by which the rules may route.
+    pub uid: u32,
     /// SO_DONTROUTE (`SOCK_LOCALROUTE`): only a route without a gateway.
     pub dontroute: bool,
 }
@@ -141,6 +143,7 @@ impl Default for UdpOptions {
             edt_ns: 0,
             mark: 0,
             dontroute: false,
+            uid: 0,
         }
     }
 }
@@ -399,6 +402,77 @@ pub enum UdpError {
     /// `udp_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `SO_NO_CHECK` set.
     GsoInvalid,
+    /// A netfilter rule dropped the datagram on its way out (-EPERM).
+    NotPermitted,
+}
+
+/// Whether the netfilter hooks let a UDP datagram from this host to itself
+/// through, which the socket layer hands over without sending a packet on
+/// `lo`: out of `lo`, and back in. `Err` when it does not get out.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_passes_loopback(
+    net_ns_id: u64,
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    ttl: u8,
+    tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    udp_copy_passes(
+        net_ns_id,
+        iface::LOOPBACK_IFINDEX,
+        source,
+        destination,
+        source_port,
+        destination_port,
+        ttl,
+        tos,
+        payload,
+    )
+}
+
+/// [`udp_passes_loopback`] through the device `ifindex`: the copy of a
+/// datagram to a group, or to all, that comes back to this host
+/// (`ip_mc_output`, `dev_loopback_xmit`).
+#[allow(clippy::too_many_arguments)]
+pub fn udp_copy_passes(
+    net_ns_id: u64,
+    ifindex: u32,
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    ttl: u8,
+    tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    use crate::netfilter::{ipv4_passes, HOOKS_IN, HOOKS_OUT};
+
+    if !crate::netfilter::filter::meets_ipv4(net_ns_id) {
+        return Ok(true);
+    }
+    let device = iface::name_of_in(net_ns_id, ifindex);
+    let udp_len = UDP_HDR_LEN + payload.len();
+    let Ok(total) = u16::try_from(IPV4_HDR_LEN + udp_len) else {
+        return Err(UdpError::MsgTooLong);
+    };
+    let mut packet = alloc::vec![0u8; IPV4_HDR_LEN];
+    write_ipv4_header(&mut packet, total, IP_PROTO_UDP, source, destination);
+    packet[1] = tos;
+    packet[8] = ttl;
+    set_ipv4_checksum(&mut packet);
+    packet.extend_from_slice(&source_port.to_be_bytes());
+    packet.extend_from_slice(&destination_port.to_be_bytes());
+    packet.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    // As lo leaves it: no checksum yet (CHECKSUM_PARTIAL).
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(payload);
+    if !ipv4_passes(net_ns_id, &HOOKS_OUT, "", &device, &packet) {
+        return Err(UdpError::NotPermitted);
+    }
+    Ok(ipv4_passes(net_ns_id, &HOOKS_IN, &device, "", &packet))
 }
 
 /// Hand one frame of a datagram — the whole of it, a fragment, or a GSO
@@ -457,7 +531,7 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
-    crate::icmp_sock::deliver_error_in(net_ns_id, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
+    crate::icmp_sock::deliver_error_in(net_ns_id, 0, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, a
@@ -639,14 +713,26 @@ fn udp_send_inner(
         src,
     } = iface::ethernet_route_for(
         crate::route::Flow4 {
-            mark: options.mark,
-            tos: options.ip_tos,
             onlink: options.dontroute,
-            ..crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst.ip))
+            ..crate::route::Flow4::sent(
+                net_ns_id,
+                dst.ip,
+                &crate::route::SocketFlow {
+                    by: crate::route::RouteBy {
+                        mark: options.mark,
+                        uid: options.uid,
+                        tos: options.ip_tos,
+                    },
+                    src: options.ip_src_override.unwrap_or([0; 4]),
+                    proto: IP_PROTO_UDP,
+                    sport: src_port,
+                    dport: dst.port,
+                },
+            )
         },
         options.bind_to_device,
     )
-    .ok_or(UdpError::NoInterface)?;
+    .map_err(|_| UdpError::NoInterface)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
@@ -815,13 +901,18 @@ fn udp_send_inner(
 
     // LOCAL_OUT / POST_ROUTING see the whole datagram; `ip_finish_output`
     // fragments after them.
-    if crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
-        != crate::netfilter::Verdict::Accept
-    {
+    let verdict =
+        crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..]);
+    if verdict != crate::netfilter::Verdict::Accept {
         if let Some(f) = pooled {
             iface.tx_return(f);
         }
-        return Ok(payload.len());
+        // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
+        return if verdict == crate::netfilter::Verdict::Drop {
+            Err(UdpError::NotPermitted)
+        } else {
+            Ok(payload.len())
+        };
     }
     if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {

@@ -60,6 +60,8 @@ pub fn dev_change_name(net_ns_id: u64, key: &str, want: &str) -> Result<(), i32>
 fn announce(net_ns_id: u64, key: &str) -> Result<(), i32> {
     net_sysfs_notify(NetSysfsEvent::Updated(&sysfs_key(net_ns_id, key)));
     let dev = lookup_in(net_ns_id, key).ok_or(ENODEV)?;
+    crate::netdev_adj::sysfs_resync(&dev);
+    crate::bridge::sysfs_renamed(key);
     crate::netlink_route::rtnetlink_event(nn::NETDEV_CHANGENAME, &dev);
     let ret = nn::call_netdevice_notifiers(nn::NETDEV_CHANGENAME, &dev);
     match nn::notifier_to_errno(ret) {

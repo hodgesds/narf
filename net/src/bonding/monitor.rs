@@ -3,8 +3,11 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The delayed works of `drivers/net/bonding/bond_main.c`: the MII link
-//! monitor (`bond_mii_monitor`) and the resending of IGMP joins
-//! (`bond_resend_igmp_join_requests_delayed`).
+//! monitor (`bond_mii_monitor`), the timers of the ARP monitor
+//! (`bond_arp_monitor`, in `arp`), of the load balancing
+//! (`bond_alb_monitor`, in `alb`) and of the 802.3ad state machines
+//! (`bond_3ad_state_machine_handler`, in `ad`), and the resending of IGMP
+//! joins (`bond_resend_igmp_join_requests_delayed`).
 //!
 //! Each bond has an ordered workqueue, as in Linux, so that no bond waits for
 //! another one's works. A queued work holds a strong reference on its
@@ -22,11 +25,11 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
 use super::main::{
     bond_peer_notify_may_events, bond_select_active_slave, bond_set_carrier, bond_update_slave_arr,
-    lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex,
+    lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex, UpSet,
 };
 use super::{
-    netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP,
-    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
+    ad, alb, arp, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
+    BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
 };
 use crate::iface;
 use crate::netdev_notifier as nn;
@@ -59,6 +62,21 @@ pub fn __free_workqueues_for_test() -> usize {
 /// `INIT_DELAYED_WORK(&bond->mii_work, bond_mii_monitor)`.
 pub(super) fn mii_work() -> DelayedWork {
     DelayedWork::new(WorkFn::Sync(mii_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->arp_work, bond_arp_monitor)`.
+pub(super) fn arp_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(arp_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->alb_work, bond_alb_monitor)`.
+pub(super) fn alb_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(alb_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->ad_work, bond_3ad_state_machine_handler)`.
+pub(super) fn ad_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(ad_work_fn), false)
 }
 
 /// `INIT_DELAYED_WORK(&bond->mcast_work,
@@ -127,6 +145,21 @@ pub(super) fn queue_mii_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.mii_work, delay_jiffies);
 }
 
+/// Queue the ARP monitor.
+pub(super) fn queue_arp_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.arp_work, delay_jiffies);
+}
+
+/// Queue the load balancing.
+pub(super) fn queue_alb_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.alb_work, delay_jiffies);
+}
+
+/// Queue the 802.3ad state machines.
+pub(super) fn queue_ad_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.ad_work, delay_jiffies);
+}
+
 /// Queue the IGMP resend.
 pub(super) fn queue_mcast_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.mcast_work, delay_jiffies);
@@ -137,9 +170,17 @@ pub(super) fn cancel_mii_work(bond: &Arc<BondDev>) {
     cancel(bond, &bond.mii_work);
 }
 
+/// Take the ARP monitor off its timer.
+pub(super) fn cancel_arp_work(bond: &Arc<BondDev>) {
+    cancel(bond, &bond.arp_work);
+}
+
 /// `bond_work_cancel_all`.
 pub(super) fn bond_work_cancel_all(bond: &Arc<BondDev>) {
     cancel_mii_work(bond);
+    cancel_arp_work(bond);
+    cancel(bond, &bond.alb_work);
+    cancel(bond, &bond.ad_work);
     cancel(bond, &bond.mcast_work);
 }
 
@@ -148,6 +189,30 @@ fn mii_work_fn(work: WorkRef) {
     let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, mii_work)) };
     if let Some(delay) = bond_mii_monitor(&bond) {
         queue_mii_work(&bond, delay);
+    }
+}
+
+fn arp_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::arp_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, arp_work)) };
+    if let Some(delay) = arp::bond_arp_monitor(&bond) {
+        queue_arp_work(&bond, delay);
+    }
+}
+
+fn alb_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::alb_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, alb_work)) };
+    if let Some(delay) = alb::bond_alb_monitor(&bond) {
+        queue_alb_work(&bond, delay);
+    }
+}
+
+fn ad_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::ad_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, ad_work)) };
+    if let Some(delay) = ad::bond_3ad_state_machine_handler(&bond) {
+        queue_ad_work(&bond, delay);
     }
 }
 
@@ -182,7 +247,7 @@ fn bond_resend_igmp_join_requests_delayed(bond: &Arc<BondDev>) {
 /// up) with its link state and propose the next one, counting the up and
 /// down delays in monitor intervals. Returns whether there is something to
 /// commit.
-fn bond_miimon_inspect(s: &mut BondState, up: &[iface::DevUid]) -> bool {
+fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
     let (updelay, downdelay) = (s.params.updelay, s.params.downdelay);
     // With no slave to send on, one that comes up is used at once.
     let mut ignore_updelay = if s.params.mode == BOND_MODE_ACTIVEBACKUP {
@@ -193,7 +258,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[iface::DevUid]) -> bool {
     let mut commit = false;
     for sl in &mut s.slaves {
         sl.link_new_state = None;
-        let link_state = up.contains(&sl.uid);
+        let link_state = up.has(sl.uid);
         match sl.link {
             BOND_LINK_UP | BOND_LINK_FAIL => {
                 if sl.link == BOND_LINK_UP {
@@ -207,6 +272,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[iface::DevUid]) -> bool {
                 if link_state {
                     // "recovered before downdelay expired"
                     sl.link_new_state = Some(BOND_LINK_UP);
+                    sl.arp.last_link_up = arp::now();
                     commit = true;
                 } else if sl.delay == 0 {
                     sl.link_new_state = Some(BOND_LINK_DOWN);
@@ -245,11 +311,11 @@ fn bond_miimon_inspect(s: &mut BondState, up: &[iface::DevUid]) -> bool {
     commit
 }
 
-/// `bond_miimon_commit`: take over what [`bond_miimon_inspect`] proposed,
-/// choose another active slave where that calls for it, and set the bond's
-/// carrier. rtnl held.
-fn bond_miimon_commit(bond: &Arc<BondDev>) {
-    let devs: Vec<iface::NetIfaceSnapshot> = {
+/// `bond_miimon_commit`: take over what [`bond_miimon_inspect`] proposed
+/// (`up`: the slaves whose device is up), choose another active slave where
+/// that calls for it, and set the bond's carrier. rtnl held.
+fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
+    let mut devs: Vec<iface::NetIfaceSnapshot> = {
         let ids: Vec<iface::DevUid> = {
             let s = bond.state.lock();
             s.slaves
@@ -260,20 +326,31 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
         };
         ids.into_iter().filter_map(iface::lookup_uid).collect()
     };
+    devs.sort_unstable_by_key(|dev| dev.uid);
+    let mut actions = ad::Actions::default();
+    let mut lb_changes: Vec<(iface::DevUid, bool)> = Vec::new();
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let mut do_failover = false;
         let mut changed: Vec<String> = Vec::new();
+        let mut ad_changes: Vec<(usize, bool)> = Vec::new();
         let mode = s.params.mode;
         let active_prio = s.slave(s.curr_active).map(|sl| sl.prio);
-        for sl in &mut s.slaves {
+        for at in 0..s.slaves.len() {
+            let sl = &mut s.slaves[at];
             let Some(mut new) = sl.link_new_state.take() else {
+                // "check current slave speed and duplex again in case its
+                // port was disabled after invalid speed/duplex reporting"
+                if mode == BOND_MODE_8023AD && sl.link == BOND_LINK_UP {
+                    ad::adapter_speed_duplex_changed(sl);
+                }
                 continue;
             };
             let before = (sl.link, sl.backup);
             if new == BOND_LINK_UP {
-                let dev = devs.iter().find(|d| d.uid == sl.uid);
+                let dev = devs.binary_search_by_key(&sl.uid, |dev| dev.uid);
+                let dev = dev.ok().map(|at| &devs[at]);
                 if !update_speed_duplex(sl, dev) && s.params.needs_speed_duplex() {
                     // "failed to get link speed/duplex": a slave in use goes
                     // through the whole down path, another stays down.
@@ -291,7 +368,11 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
             match new {
                 BOND_LINK_UP => {
                     sl.link = BOND_LINK_UP;
-                    if mode != BOND_MODE_ACTIVEBACKUP {
+                    sl.arp.last_link_up = arp::now();
+                    if mode == BOND_MODE_8023AD {
+                        // "prevent it from being the active one"
+                        sl.backup = true;
+                    } else if mode != BOND_MODE_ACTIVEBACKUP {
                         // "make it immediately active"
                         sl.backup = false;
                     }
@@ -315,17 +396,23 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
             if before != (sl.link, sl.backup) {
                 changed.push(sl.name.clone());
             }
-        }
-        if mode == BOND_MODE_8023AD {
-            // Without the state machines that would open it again, a port
-            // that is up receives.
-            for sl in s.slaves.iter_mut().filter(|sl| sl.link == BOND_LINK_UP) {
-                sl.inactive = false;
+            // `bond_miimon_link_change`.
+            if matches!(new, BOND_LINK_UP | BOND_LINK_DOWN) {
+                let link_up = new == BOND_LINK_UP;
+                if s.params.is_lb() {
+                    lb_changes.push((sl.uid, link_up));
+                } else if mode == BOND_MODE_8023AD {
+                    ad_changes.push((at, link_up));
+                }
             }
         }
+        ad::handle_link_changes(s, &ad_changes, up, &mut actions);
         (do_failover, s.params.can_use_xmit_hash(), changed)
     };
-    // `bond_miimon_link_change`.
+    actions.run(bond);
+    for (uid, link_up) in lb_changes {
+        alb::handle_link_change(bond, uid, link_up);
+    }
     if hashes {
         bond_update_slave_arr(bond);
     }
@@ -357,7 +444,7 @@ fn bond_mii_monitor(bond: &Arc<BondDev>) -> Option<u64> {
             return None;
         }
         if commit {
-            bond_miimon_commit(bond);
+            bond_miimon_commit(bond, &up);
         }
         let notify = bond.state.lock().send_peer_notif != 0;
         if notify {
@@ -375,6 +462,30 @@ pub fn __mii_monitor_for_test(bond_name: &str) -> Option<u64> {
     bond_mii_monitor(&bond)
 }
 
+/// Run one round of the ARP monitor of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __arp_monitor_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    arp::bond_arp_monitor(&bond)
+}
+
+/// Run one tick (100 ms) of the load balancing of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __alb_monitor_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    alb::bond_alb_monitor(&bond)
+}
+
+/// Run one tick of the 802.3ad state machines of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __ad_work_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    ad::bond_3ad_state_machine_handler(&bond)
+}
+
 /// Leave the works to the test (`true`) or to their timers.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
@@ -386,6 +497,15 @@ pub fn __set_manual_works_for_test(on: bool) {
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
 pub fn __works_pending_for_test(bond_name: &str) -> bool {
-    super::bond_by_name(bond_name)
-        .is_some_and(|b| b.mii_work.is_pending() || b.mcast_work.is_pending())
+    super::bond_by_name(bond_name).is_some_and(|b| {
+        [
+            &b.mii_work,
+            &b.arp_work,
+            &b.alb_work,
+            &b.ad_work,
+            &b.mcast_work,
+        ]
+        .iter()
+        .any(|work| work.is_pending())
+    })
 }

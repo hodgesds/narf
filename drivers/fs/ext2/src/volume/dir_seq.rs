@@ -53,8 +53,8 @@ struct Bucket {
 
 /// Directory change state of a volume, by directory inode number (hashed:
 /// a change to one directory also sends readers of the others in its
-/// bucket round again, which is only a retry). On the heap, as in
-/// [`super::map_seq::MapChanges`].
+/// bucket round again, which is only a retry). On the heap, as a volume is
+/// put together on the kernel stack.
 #[derive(Debug)]
 pub(crate) struct DirChanges {
     /// [`BUCKETS`] of them.

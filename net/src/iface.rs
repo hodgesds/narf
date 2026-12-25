@@ -129,6 +129,15 @@ pub struct DeviceConfig {
     pub addresses: Vec<HwAddr>,
 }
 
+/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
+/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
+/// solicited node), but not 224.0.0.1 nor the groups sockets join
+/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). r8169, rtl8126, rtl8127, e1000 and
+/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
+/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
+/// hear the groups that are missing from it.
+pub const STACK_REGISTERS_MC_GROUPS: bool = false;
+
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
     /// Whether [`Self::configure`] changes other devices, which needs
@@ -1331,7 +1340,10 @@ pub(crate) fn registry_locks() -> u64 {
 /// queueing to a softirq; NARF delivers inline, so without a guard a
 /// request/reply exchange recurses until the kernel stack is gone. One level
 /// in flight is enough for the deliver-and-reply pattern; anything deeper is
-/// a loop, and dropping is what Linux's backlog overflow does too.
+/// a loop, and dropping is what Linux's backlog overflow does too. As there,
+/// the sender is not told (`loopback_xmit` returns `NETDEV_TX_OK` whatever
+/// `netif_rx` said): an error is a drop by the local queue to TCP, which
+/// answers it with a smaller window.
 ///
 /// The guard is PER-CPU. Recursion is a property of one call stack, so a
 /// single global flag would make two CPUs transmitting on lo at the same
@@ -1348,23 +1360,23 @@ fn lo_send_fn(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         let mut buf = frame.to_vec();
         record_rx_frame("lo", &buf);
         crate::tcp_stack::rx_handler("lo", &mut buf);
-    })
+    });
+    Ok(())
 }
 
 /// Run one loopback delivery under the per-CPU reentrancy guard described on
-/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped (`Err`).
-fn loopback_guarded(deliver: impl FnOnce()) -> Result<(), ()> {
+/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped.
+pub(crate) fn loopback_guarded(deliver: impl FnOnce()) {
     use core::sync::atomic::AtomicBool;
     const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
     static IN_LOOPBACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
     let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
     if IN_LOOPBACK[cpu].swap(true, Ordering::AcqRel) {
-        return Err(());
+        return;
     }
     deliver();
     IN_LOOPBACK[cpu].store(false, Ordering::Release);
-    Ok(())
 }
 
 /// Register the loopback interface in the routing/dispatch registry.
@@ -1811,10 +1823,11 @@ fn register_inner(
     Ok(name)
 }
 
-/// What was configured on the device `name`, which is gone: its place in a
-/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
-/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
-/// [`unregister`], which is on the kernel's deepest call path.
+/// What was configured on the device `name`, which is gone or leaves its
+/// namespace: its place in a bridge (`br_device_event` NETDEV_UNREGISTER), and
+/// its addresses, routes and neighbours (`inetdev_destroy`,
+/// `addrconf_ifdown`). Not part of [`unregister`], which is on the kernel's
+/// deepest call path.
 #[inline(never)]
 pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
@@ -1901,6 +1914,8 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 /// whose stack is given back before the next one runs.
 #[inline(never)]
 pub fn unregister(name: &str) -> bool {
+    // While the device is still there: `del_nbp` tells about the port.
+    crate::bridge::port_unregister(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2059,6 +2074,15 @@ pub fn net_ns_of(name: &str) -> Option<u64> {
     let entries = g.as_deref().unwrap_or(&[]);
     let dev = entries.iter().find(|entry| entry.name == name)?;
     Some(dev.net_ns_id)
+}
+
+/// `dev->group` of the device `name`. It is only read while the lock of the
+/// routes is held, so nothing here takes that one under the lock of the devices.
+pub(crate) fn group_of(name: &str) -> Option<u32> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    let dev = entries.iter().find(|entry| entry.name == name)?;
+    Some(dev.netdev_group)
 }
 
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
@@ -2461,6 +2485,29 @@ pub fn ifindex_of(iface_name: &str) -> Option<u32> {
         .map(|e| e.ifindex)
 }
 
+/// [`ifindex_of`] the device of this name in namespace `net_ns_id`.
+pub fn ifindex_of_in(net_ns_id: u64, iface_name: &str) -> Option<u32> {
+    if iface_name == "lo" {
+        return Some(1);
+    }
+    let g = IFACES.lock();
+    g.as_ref()?
+        .iter()
+        .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+        .map(|e| e.ifindex)
+}
+
+/// The name of device `ifindex` of namespace `net_ns_id`, empty when there is
+/// none.
+pub(crate) fn name_of_in(net_ns_id: u64, ifindex: u32) -> alloc::string::String {
+    if ifindex == LOOPBACK_IFINDEX {
+        return "lo".into();
+    }
+    by_index_in(net_ns_id, ifindex)
+        .map(|entry| entry.name)
+        .unwrap_or_default()
+}
+
 /// First interface visible in `net_ns_id`.
 pub fn primary_in(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     let g = IFACES.lock();
@@ -2559,8 +2606,20 @@ pub(crate) fn dev_change_net_namespace_as(
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+        crate::netdev_adj::sysfs_resync(&moved);
     }
     Ok(())
+}
+
+/// `fib_disable_ip`, `rt6_disable_ip`: the routes out of the device `name`, which
+/// leaves its namespace, are the namespace's and do not go with it, and neither do
+/// the IPv6 neighbours it knew there.
+#[inline(never)]
+fn forget_routes(name: &str) {
+    crate::route::remove_interface(name);
+    crate::ipv6::route::remove_interface(name);
+    crate::ipv6::ndp::remove_interface(name);
+    crate::ipv6_stack::remove_interface(name);
 }
 
 /// The initial namespace's devices before the others, as [`register_inner`]
@@ -2602,10 +2661,10 @@ fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
         initial_first(ifaces);
     }
     drop(g);
-    crate::route::move_iface_routes(name, net_ns_id);
     // `dev_change_net_namespace` unregisters the device from its old
     // namespace (NETDEV_UNREGISTER there).
     if old_ns != net_ns_id {
+        forget_routes(name);
         // A frame built in the old namespace must never cross the ownership
         // boundary after ARP completes in the new one. It also cannot be
         // resolved there because pending entries include the old namespace,
@@ -2669,7 +2728,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(&entry.name);
         crate::tcp_stack::neigh_del_timers_on(&entry.name);
         crate::raw_sock::netdev_unregister_moved(net_ns_id, *old_ifindex, entry);
-        crate::route::move_iface_routes(&entry.name, 0);
+        forget_routes(&entry.name);
     }
     drop(_capture);
     for key in &retired {
@@ -2890,15 +2949,17 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
             }
         }
     };
-    if change == LoopbackChange::Link(false) {
-        // `addrconf_ifdown` without keep_addr_on_down drops every IPv6
-        // address of a device that goes down (IPv4 addresses stay).
-        for addr in crate::ipv6::addrs::list_iface_in(net_ns_id, "lo") {
-            crate::ipv6::addrs::remove_in(net_ns_id, "lo", &addr.addr);
+    match change {
+        LoopbackChange::Link(false) => {
+            crate::ipv6::addrs::device_down(net_ns_id, "lo");
+            if changed {
+                crate::route::device_down(net_ns_id, "lo");
+            }
         }
-        if changed {
-            crate::route::device_down(net_ns_id, "lo");
+        LoopbackChange::Link(true) if changed => {
+            crate::ipv6::addrs::device_up(net_ns_id, "lo");
         }
+        _ => {}
     }
     Some(changed)
 }
@@ -3025,7 +3086,8 @@ fn namespace_loopback_send(net_ns_id: u64, frame: &[u8], _meta: crate::TxMeta) -
             lo.entry.stats.rx_bytes = lo.entry.stats.rx_bytes.saturating_add(buf.len() as u64);
         }
         crate::tcp_stack::rx_handler_native_resolved(&dev, &mut buf, None);
-    })
+    });
+    Ok(())
 }
 
 /// Pick the egress iface for a destination IPv4 address by consulting
@@ -3067,32 +3129,67 @@ impl Ipv4Egress {
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
     let flow = crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst));
-    ethernet_route_for(flow, oif)
+    ethernet_route_for(flow, oif).ok()
 }
 
-/// [`ethernet_route_in`] for packets with a mark (SO_MARK fwmark policy
-/// routing, #4093) or a type of service, or to the link only.
-pub(crate) fn ethernet_route_for(flow: crate::route::Flow4<'_>, oif: u32) -> Option<Ipv4Egress> {
+/// [`ethernet_route_in`] for the packets of `flow`, or the errno for their
+/// sender. A rule or a route that refuses them is no lack of a route.
+pub(crate) fn ethernet_route_for(
+    flow: crate::route::Flow4<'_>,
+    oif: u32,
+) -> Result<Ipv4Egress, i32> {
+    use crate::route::{no_route_errno, route_output, Flow4};
     let (net_ns_id, dst) = (flow.net_ns_id, flow.dst.0);
     if oif != 0 {
-        let dev = by_index_in(net_ns_id, oif)?;
-        let route = crate::route::route_lookup_flow(&crate::route::Flow4 {
+        let dev = by_index_in(net_ns_id, oif).ok_or(narf_lib::errno::ENODEV as i32)?;
+        let route = route_output(&Flow4 {
             oif: Some(&dev.name),
             ..flow
-        })?;
-        return Some(Ipv4Egress::from_route(dev, route));
+        })
+        .map_err(no_route_errno)?;
+        return Ok(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) = crate::route::route_lookup_flow(&flow) {
-        if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
-            if dev.link_layer == LinkLayer::Ethernet {
-                return Some(Ipv4Egress::from_route(dev, route));
+    match route_output(&flow) {
+        Ok(route) => {
+            if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
+                if dev.link_layer == LinkLayer::Ethernet {
+                    return Ok(Ipv4Egress::from_route(dev, route));
+                }
             }
         }
+        Err(Some(errno)) => return Err(errno),
+        Err(None) => {}
     }
-    primary_in(net_ns_id).map(|dev| Ipv4Egress {
+    let dev = primary_in(net_ns_id).ok_or(no_route_errno(None))?;
+    Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
         nexthop: dst,
+    })
+}
+
+/// Where a socket's datagrams go (`struct rtable`).
+#[derive(Copy, Clone, Debug)]
+pub struct OutputRoute {
+    /// The source that they take where the socket has none.
+    pub src: [u8; 4],
+    pub ifindex: u32,
+    pub mtu: u32,
+}
+
+/// `ip_route_output_flow` for the datagrams `sent` to `dst`, out of the device
+/// `oif` if that is not 0.
+pub fn output_route_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    oif: u32,
+    sent: &crate::route::SocketFlow,
+) -> Result<OutputRoute, i32> {
+    let flow = crate::route::Flow4::sent(net_ns_id, dst, sent);
+    ethernet_route_for(flow, oif).map(|egress| OutputRoute {
+        src: egress.src,
+        ifindex: egress.dev.ifindex,
+        mtu: egress.dev.mtu,
     })
 }
 
@@ -4723,6 +4820,72 @@ pub fn dev_hw_addr_del(
     )
 }
 
+/// A reference on the promiscuity of a device, or with `allmulti` on that, for
+/// a caller that cannot fail: `ndo_set_rx_mode` returns nothing, so in Linux
+/// only a count at its limit refuses `dev_set_promiscuity`. What the driver
+/// refuses, or is too busy for, is counted all the same, and the driver is
+/// asked once more later ([`crate::rx_mode`]).
+pub(crate) fn dev_rx_mode_ref(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    let step = || dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc);
+    if crate::rx_mode::retry_busy(step).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+/// [`dev_rx_mode_ref`] that does not wait for a busy driver: it is told later.
+pub(crate) fn dev_rx_mode_ref_now(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    if dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+fn dev_rx_mode_step(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    if allmulti {
+        dev_set_allmulti(net_ns_id, ifindex, inc)
+    } else {
+        dev_set_promiscuity(net_ns_id, ifindex, inc)
+    }
+}
+
+/// Count a reference that the driver did not take, and ask it later.
+fn dev_rx_mode_count(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    let uid = {
+        let mut g = IFACES.lock();
+        let e = g
+            .as_mut()
+            .and_then(|v| {
+                v.iter_mut()
+                    .find(|e| e.net_ns_id == net_ns_id && e.ifindex == ifindex)
+            })
+            .ok_or(19)?;
+        let count = if allmulti {
+            &mut e.allmulti
+        } else {
+            &mut e.promiscuity
+        };
+        let next = count.wrapping_add_signed(inc);
+        if next == 0 && inc > 0 {
+            return Err(crate::raw_sock::errno::EOVERFLOW);
+        }
+        *count = next;
+        e.uid
+    };
+    crate::rx_mode::defer_busy(uid);
+    Ok(())
+}
+
 /// The hardware addresses on a device's lists (tests and diagnostics).
 #[must_use]
 pub fn dev_hw_addrs(net_ns_id: u64, ifindex: u32) -> Vec<HwAddr> {
@@ -5003,6 +5166,7 @@ fn update_link_metadata(
 fn tell_routes(change: Option<&CarrierChange>) {
     if let Some(CarrierChange { dev, .. }) = change {
         crate::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
+        crate::ipv6::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
     }
 }
 

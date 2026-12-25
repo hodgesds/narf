@@ -5,6 +5,9 @@
 //! Linux syscall ABI conformance — socket group.
 use crate::abi_test_support::*;
 
+#[cfg(feature = "kernel-test")]
+mod tcp6_device;
+
 // ── Linux socket constants (subset the NARF handlers understand) ──
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -8652,7 +8655,7 @@ fn smoke_abi_netlink_route_point_lookup() -> TestResult {
         req[8..12].copy_from_slice(&14u32.to_ne_bytes());
         req[16] = AF_INET as u8;
         req[17] = 32;
-        req[20] = narf_net::route::TABLE_MAIN;
+        req[20] = narf_net::route::TABLE_MAIN as u8;
         // RTA_DST { len=8, type=1, address=198.19.7.42 }.
         req[28..30].copy_from_slice(&8u16.to_ne_bytes());
         req[30..32].copy_from_slice(&1u16.to_ne_bytes());
@@ -8714,11 +8717,12 @@ fn smoke_abi_netlink_route_getrule_dump() -> TestResult {
         if netlink_send(fd, &req).ok_or("send status")? != req.len() as i64 {
             return Err("send(RTM_GETRULE) did not echo the request length");
         }
-        for expected_priority in [0u32, 32_766, 32_767] {
+        // Those of IPv4, then those of IPv6.
+        for expected_priority in [0u32, 32_766, 32_767, 0, 32_766] {
             let mut buf = [0u8; 512];
             let n = netlink_recv(fd, &mut buf).ok_or("recv status")?;
             if n < (NLMSG_HDRLEN + 12) as i64 || nlmsg_type_of(&buf) != RTM_NEWRULE {
-                return Err("RTM_GETRULE did not return three RTM_NEWRULE entries");
+                return Err("RTM_GETRULE did not return the default RTM_NEWRULE entries");
             }
             if !window_contains(&buf[..n as usize], &expected_priority.to_ne_bytes()) {
                 return Err("RTM_NEWRULE priority was missing");
@@ -12731,6 +12735,47 @@ fn smoke_abi_socket_sockopt_ipv6_multicast_pos() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_sockopt_ipv6_multicast_pos
+);
+
+/// A socket's IPv6 memberships take 56 bytes each of its option memory, which
+/// stays below `net.core.optmem_max` (`sock_kmalloc`): then ENOMEM, before the
+/// device is looked at and after EADDRINUSE; leaving a group makes room.
+fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
+    with_setup(|| {
+        let u = sockopt_socket(so::AF_INET6, SOCK_DGRAM)?;
+        let nth = |n: usize, ifindex| {
+            let mut group = so::MDNS_V6;
+            group[8..16].copy_from_slice(&(n as u64 + 0x1000).to_be_bytes());
+            ipv6_mreq(group, ifindex)
+        };
+        let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
+        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        for n in 0..most {
+            if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
+                return Err("a membership within optmem_max was refused");
+            }
+        }
+        for (m, want, what) in [
+            (nth(most, 1), ENOMEM, "one membership too many"),
+            (nth(most, so::NO_IFINDEX), ENOMEM, "ENOMEM before ENODEV"),
+            (nth(0, 1), EADDRINUSE, "EADDRINUSE before ENOMEM"),
+        ] {
+            if set(so::IPV6_ADD_MEMBERSHIP, &m)? != want {
+                return Err(what);
+            }
+        }
+        if set(so::IPV6_DROP_MEMBERSHIP, &nth(0, 1))? != 0
+            || set(so::IPV6_ADD_MEMBERSHIP, &nth(most, 1))? != 0
+        {
+            return Err("leaving a group did not make room for another");
+        }
+        sockopt_close(&[u]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_ipv6_memberships_are_bounded
 );
 
 /// The IPv6-level errno contract (`do_ipv6_setsockopt` / `ipv6_setsockopt`).

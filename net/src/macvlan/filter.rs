@@ -30,6 +30,10 @@ const EOPNOTSUPP: i32 = 95;
 pub(crate) struct McFilter {
     /// `IFF_PROMISC` or `IFF_ALLMULTI`.
     all: bool,
+    /// Every group of IPv4 and IPv6: the lists of a device lack those that its
+    /// sockets joined ([`iface::STACK_REGISTERS_MC_GROUPS`]). The IP stack drops
+    /// what is for a group that it did not join.
+    ip_groups: bool,
     /// In order.
     groups: Vec<Mac>,
 }
@@ -39,11 +43,17 @@ impl McFilter {
     fn compute(all: bool, groups: impl Iterator<Item = Mac>) -> Self {
         let mut groups: Vec<Mac> = groups.chain(core::iter::once([0xff; 6])).collect();
         groups.sort_unstable();
-        Self { all, groups }
+        Self {
+            all,
+            ip_groups: false,
+            groups,
+        }
     }
 
     pub(crate) fn contains(&self, addr: &Mac) -> bool {
-        self.all || self.groups.binary_search(addr).is_ok()
+        self.all
+            || (self.ip_groups && matches!(addr, [0x01, 0x00, 0x5e, ..] | [0x33, 0x33, ..]))
+            || self.groups.binary_search(addr).is_ok()
     }
 }
 
@@ -170,7 +180,10 @@ impl OwnMode {
 
     /// What a device with this mode receives.
     pub(crate) fn filter(&self) -> McFilter {
-        McFilter::compute(self.promisc || self.allmulti, groups(&self.addrs))
+        McFilter {
+            ip_groups: !iface::STACK_REGISTERS_MC_GROUPS,
+            ..McFilter::compute(self.promisc || self.allmulti, groups(&self.addrs))
+        }
     }
 }
 
@@ -197,13 +210,14 @@ impl Port {
     /// wait for the lock of the state, so it covers no more than a copy of the
     /// lists; `rtnl_lock` keeps them as they are until the filter is stored.
     fn bc_filter(&self, lower: &OwnMode) -> McFilter {
-        let (cutoff, mut joined) = {
+        let (cutoff, running, mut joined) = {
             let state = self.state.lock();
             let mut joined = Vec::new();
             for vlan in &state.vlans {
                 joined.extend(groups(&vlan.held.addrs));
             }
-            (state.bc_cutoff, joined)
+            let running = state.vlans.iter().filter(|vlan| vlan.up).count();
+            (state.bc_cutoff, running, joined)
         };
         let Ok(cutoff) = usize::try_from(cutoff) else {
             return McFilter::default();
@@ -211,7 +225,11 @@ impl Port {
         joined.sort_unstable();
         let many = joined.chunk_by(|a, b| a == b);
         let many = many.filter(|same| same.len() > cutoff).map(|same| same[0]);
-        McFilter::compute(lower.promisc || lower.allmulti, many)
+        McFilter {
+            // Any of them may have joined one that the lists lack.
+            ip_groups: !iface::STACK_REGISTERS_MC_GROUPS && running > cutoff,
+            ..McFilter::compute(lower.promisc || lower.allmulti, many)
+        }
     }
 
     /// `update_port_bc_cutoff`.

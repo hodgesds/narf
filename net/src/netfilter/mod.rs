@@ -5,7 +5,7 @@
 //! Netfilter — hook points, verdict dispatch, packet context.
 //!
 //! Modeled after Linux's `net/netfilter/core.c`. Five hook points per
-//! family (IPv4 here; the same shapes extend to IPv6):
+//! family, IPv4 and IPv6:
 //!
 //! - `NF_INET_PRE_ROUTING`   — after RX, before routing decision
 //! - `NF_INET_LOCAL_IN`      — destined for local socket
@@ -51,6 +51,13 @@ pub const NF_IP_PRI_NAT_SRC: i32 = 100;
 pub use namespace::{
     NetfilterAdminCap, NetfilterAdminHandle, NetfilterAuthorityError, NetfilterRights,
 };
+
+/// `NFPROTO_*` (`include/uapi/linux/netfilter.h`): the families of packets
+/// and rules.
+pub const NFPROTO_UNSPEC: u8 = 0;
+pub const NFPROTO_INET: u8 = 1;
+pub const NFPROTO_IPV4: u8 = 2;
+pub const NFPROTO_IPV6: u8 = 10;
 
 /// Hook point identifiers. Matches `enum nf_inet_hooks` in Linux
 /// `include/uapi/linux/netfilter.h:42-49`.
@@ -116,7 +123,7 @@ pub enum Verdict {
     Repeat,
 }
 
-/// L3 protocol. Stage-3 only needs IPv4; IPv6 is wired the same way.
+/// L3 protocol of a packet.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum L3Proto {
     Ipv4,
@@ -224,6 +231,8 @@ pub struct PktCtx<'a> {
     /// hooks and rules go by it, whatever the packet's addresses are by then;
     /// without one the packet is invalid.
     pub(crate) ct: Option<conntrack::CtRef>,
+    /// The same of an IPv6 packet.
+    pub(crate) ct6: Option<conntrack::CtRef<[u8; 16]>>,
     /// Packet mark (`skb->mark`; SO_MARK on the sending socket,
     /// matched by nft `meta mark` and fwmark policy routing).
     pub mark: u32,
@@ -256,6 +265,7 @@ impl<'a> PktCtx<'a> {
             packet: PktBuf::Mut(packet),
             netfilter: None,
             ct: None,
+            ct6: None,
             mark: 0,
             csum_unnecessary: false,
             csum_partial: false,
@@ -283,10 +293,24 @@ impl<'a> PktCtx<'a> {
             packet: PktBuf::Ref(packet),
             netfilter: None,
             ct: None,
+            ct6: None,
             mark: 0,
             csum_unnecessary: false,
             csum_partial: false,
             frag_max_size: 0,
+        }
+    }
+
+    /// The context of an IPv6 packet, which no hook changes.
+    pub fn new_ipv6_ref(
+        hook: HookPoint,
+        iface_in: &'a str,
+        iface_out: &'a str,
+        packet: &'a [u8],
+    ) -> Self {
+        Self {
+            l3_proto: L3Proto::Ipv6,
+            ..Self::new_ipv4_ref(hook, iface_in, iface_out, packet)
         }
     }
 
@@ -307,7 +331,16 @@ impl<'a> PktCtx<'a> {
 
     /// The id of the flow that the packet is of.
     pub fn conntrack_id(&self) -> Option<u64> {
-        self.ct.as_ref().map(conntrack::CtRef::id)
+        let ipv6 = || self.ct6.as_ref().map(conntrack::CtRef::id);
+        self.ct.as_ref().map(conntrack::CtRef::id).or_else(ipv6)
+    }
+
+    /// Whether the hooks at each of `points` in turn let the packet go on.
+    fn passes(&mut self, points: &[HookPoint]) -> bool {
+        points.iter().all(|point| {
+            self.hook = *point;
+            nf_dispatch(self) == Verdict::Accept
+        })
     }
 
     /// Go on with the datagram that the packet was the last fragment of.
@@ -331,10 +364,13 @@ impl<'a> PktCtx<'a> {
         self.packet.to_mut()
     }
 
-    /// The state of the packet's namespace, if it has any yet. Looked up once
-    /// for all the filter's parts of a hook point.
+    /// The state of the packet's namespace, if it has any yet; `None` for the
+    /// initial one. Looked up once for all hooks of a hook point.
     fn netfilter(&mut self) -> Option<alloc::sync::Arc<namespace::NetfilterNamespace>> {
         let id = self.net_ns_id;
+        if id == 0 {
+            return None;
+        }
         self.netfilter
             .get_or_insert_with(|| namespace::lookup(id))
             .clone()
@@ -488,36 +524,41 @@ pub fn __reset_all_for_test() {
 
 // ── Helpers — IPv4 header introspection ─────────────────────────────
 
-/// 5-tuple lifted from the IPv4 + L4 header.
+/// 5-tuple lifted from the IPv4 (or, with addresses `A` of 16 bytes, IPv6)
+/// and L4 headers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Tuple {
-    pub src_ip: [u8; 4],
-    pub dst_ip: [u8; 4],
+pub struct Tuple<A = [u8; 4]> {
+    pub src_ip: A,
+    pub dst_ip: A,
     pub src_port: u16,
     pub dst_port: u16,
     pub proto: u8,
 }
 
-impl Tuple {
+impl<A: Copy> Tuple<A> {
     /// "Invert" the tuple — what the *reply* tuple should look like
     /// for a normal bidirectional flow. Used by conntrack to find a
     /// matching reply. The ICMP "ports" are the message and the identifier
     /// ([`parse_tuple_ipv4`]): the answer carries the same identifier
-    /// (`nf_conntrack_invert_icmp_tuple`).
-    pub fn invert(&self) -> Tuple {
-        if self.proto == L4Proto::Icmp.as_u8() {
-            let kind = match self.src_port >> 8 {
-                0 => 8,
-                8 => 0,
-                13 => 14,
-                14 => 13,
-                15 => 16,
-                16 => 15,
-                17 => 18,
-                18 => 17,
-                other => other,
+    /// (`nf_conntrack_invert_icmp_tuple`, `nf_conntrack_invert_icmpv6_tuple`).
+    pub fn invert(&self) -> Self {
+        if matches!(self.proto, IPPROTO_ICMP | IPPROTO_ICMPV6) {
+            let kind = match (self.proto, self.src_port >> 8) {
+                (IPPROTO_ICMP, 0) => 8,
+                (IPPROTO_ICMP, 8) => 0,
+                (IPPROTO_ICMP, 13) => 14,
+                (IPPROTO_ICMP, 14) => 13,
+                (IPPROTO_ICMP, 15) => 16,
+                (IPPROTO_ICMP, 16) => 15,
+                (IPPROTO_ICMP, 17) => 18,
+                (IPPROTO_ICMP, 18) => 17,
+                (IPPROTO_ICMPV6, 128) => 129,
+                (IPPROTO_ICMPV6, 129) => 128,
+                (IPPROTO_ICMPV6, 139) => 140,
+                (IPPROTO_ICMPV6, 140) => 139,
+                (_, other) => other,
             };
-            return Tuple {
+            return Self {
                 src_ip: self.dst_ip,
                 dst_ip: self.src_ip,
                 src_port: (kind << 8) | (self.src_port & 0xff),
@@ -525,7 +566,7 @@ impl Tuple {
                 proto: self.proto,
             };
         }
-        Tuple {
+        Self {
             src_ip: self.dst_ip,
             dst_ip: self.src_ip,
             src_port: self.dst_port,
@@ -533,6 +574,250 @@ impl Tuple {
             proto: self.proto,
         }
     }
+}
+
+const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_ICMPV6: u8 = 58;
+
+/// The addresses of a version of IP, and how to read its packets.
+pub trait Address: Copy + Ord + core::fmt::Debug {
+    /// Its name in `/proc/net/nf_conntrack`, and `NFPROTO_*`.
+    const FAMILY: (&'static str, u8);
+
+    /// The packet's L4 protocol, where its header is and whether the packet
+    /// is a fragment without it. `None` when the headers are malformed.
+    fn transport(packet: &[u8]) -> Option<(u8, usize, bool)>;
+
+    /// The tuple of the packet's flow, which a later fragment does not show.
+    /// `None` when the packet is cut short.
+    fn tuple(packet: &[u8]) -> Option<Tuple<Self>>;
+
+    /// The packet without the padding of the link behind it.
+    fn datagram(packet: &[u8]) -> &[u8];
+
+    /// Whether the packet is a part of a datagram that does not show its flow.
+    fn is_part(packet: &[u8]) -> bool;
+
+    /// The checksum over `body`, all that is behind the IP headers of a packet
+    /// with `tuple`: 0 when the one in it is right (`nf_checksum`).
+    fn checksum(tuple: &Tuple<Self>, body: &[u8]) -> u16;
+
+    /// The flow of the packet in `ctx`.
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef<Self>>;
+}
+
+impl Address for [u8; 4] {
+    const FAMILY: (&'static str, u8) = ("ipv4", NFPROTO_IPV4);
+
+    fn transport(packet: &[u8]) -> Option<(u8, usize, bool)> {
+        let offset = ipv4_l4_offset(packet)?;
+        Some((
+            packet[IPV4_OFF_PROTO],
+            offset,
+            ipv4_is_later_fragment(packet),
+        ))
+    }
+
+    fn tuple(packet: &[u8]) -> Option<Tuple> {
+        parse_tuple_ipv4(packet)
+    }
+
+    fn datagram(packet: &[u8]) -> &[u8] {
+        ipv4_datagram(packet)
+    }
+
+    /// `ipv4_conntrack_local`: any fragment, as those that are to be
+    /// reassembled were (`IP_NODEFRAG`).
+    fn is_part(packet: &[u8]) -> bool {
+        crate::ip_fragment::is_fragment(packet)
+    }
+
+    fn checksum(tuple: &Tuple, body: &[u8]) -> u16 {
+        if tuple.proto == IPPROTO_ICMP {
+            return crate::pkt::ip_checksum(body);
+        }
+        let Tuple { src_ip, dst_ip, .. } = *tuple;
+        crate::pkt_tcp::ipv4_pseudo_checksum_proto(src_ip, dst_ip, tuple.proto, body)
+    }
+
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef> {
+        &mut ctx.ct
+    }
+}
+
+impl Address for [u8; 16] {
+    const FAMILY: (&'static str, u8) = ("ipv6", NFPROTO_IPV6);
+
+    fn transport(packet: &[u8]) -> Option<(u8, usize, bool)> {
+        // NEXTHDR_NONE: nothing follows.
+        ipv6_transport(packet, true).filter(|(proto, ..)| *proto != 59)
+    }
+
+    /// `nf_ct_get_tuple` behind `ipv6_skip_exthdr`.
+    fn tuple(packet: &[u8]) -> Option<Tuple<Self>> {
+        let (proto, offset, later_fragment) = Self::transport(packet)?;
+        let src_ip = *packet.get(8..)?.first_chunk()?;
+        let dst_ip = *packet.get(24..)?.first_chunk()?;
+        let word = |at: usize| {
+            let raw = packet.get(offset + at..)?.first_chunk::<2>()?;
+            Some(u16::from_be_bytes(*raw))
+        };
+        let (src_port, dst_port) = match proto {
+            _ if later_fragment => (0, 0),
+            6 | 17 => (word(0)?, word(2)?),
+            // Type and code, and the identifier.
+            IPPROTO_ICMPV6 => (word(0)?, word(4)?),
+            _ => (0, 0),
+        };
+        Some(Tuple {
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            proto,
+        })
+    }
+
+    fn datagram(packet: &[u8]) -> &[u8] {
+        match packet {
+            [_, _, _, _, high, low, ..] => match usize::from(u16::from_be_bytes([*high, *low])) {
+                // A jumbogram.
+                0 => packet,
+                len => packet.get(..40 + len).unwrap_or(packet),
+            },
+            _ => packet,
+        }
+    }
+
+    /// `ipv6_skip_exthdr` tells of a fragment behind the first one alone.
+    fn is_part(packet: &[u8]) -> bool {
+        Self::transport(packet).is_some_and(|(_, _, later_fragment)| later_fragment)
+    }
+
+    fn checksum(tuple: &Tuple<Self>, body: &[u8]) -> u16 {
+        crate::pkt_ipv6::pseudo_checksum(tuple.src_ip, tuple.dst_ip, tuple.proto, body)
+    }
+
+    fn flow<'a>(ctx: &'a mut PktCtx<'_>) -> &'a mut Option<conntrack::CtRef<Self>> {
+        &mut ctx.ct6
+    }
+}
+
+/// `ipv6_find_hdr` for the first header that is no extension: its protocol,
+/// its offset and whether the packet is a fragment behind the first one. The
+/// authentication header is such a header, unless `skip_auth`
+/// (`ipv6_skip_exthdr`). `None` when the packet ends before it.
+pub fn ipv6_transport(packet: &[u8], skip_auth: bool) -> Option<(u8, usize, bool)> {
+    const HOP: u8 = 0;
+    const ROUTING: u8 = 43;
+    const FRAGMENT: u8 = 44;
+    const AUTH: u8 = 51;
+    const DEST: u8 = 60;
+
+    let mut next = *packet.get(6)?;
+    let mut offset = 40;
+    packet.get(..offset)?;
+    // Every extension header has at least 8 bytes.
+    loop {
+        let header = packet
+            .get(offset..)
+            .and_then(|rest| rest.first_chunk::<2>());
+        let len = match (next, header) {
+            (HOP | ROUTING | DEST, Some([_, len])) => (usize::from(*len) + 1) * 8,
+            (AUTH, Some([_, len])) if skip_auth => (usize::from(*len) + 2) * 4,
+            (FRAGMENT, Some([inner, _])) => {
+                let [high, low] = *packet.get(offset + 2..)?.first_chunk::<2>()?;
+                if u16::from_be_bytes([high, low]) & 0xfff8 != 0 {
+                    return Some((*inner, offset + 8, true));
+                }
+                8
+            }
+            (HOP | ROUTING | DEST | FRAGMENT, None) => return None,
+            (AUTH, None) if skip_auth => return None,
+            _ => return Some((next, offset, false)),
+        };
+        // `header` is there.
+        next = header?[0];
+        offset += len;
+    }
+}
+
+/// `NF_HOOK` for an IPv6 packet, its header first, at each of `points` in
+/// turn. False when a hook does not let it go on. Its checksums need not be
+/// right: this host made it.
+pub(crate) fn ipv6_passes(
+    net_ns_id: u64,
+    points: &[HookPoint],
+    iface_in: &str,
+    iface_out: &str,
+    packet: &[u8],
+) -> bool {
+    ipv6_hooks(net_ns_id, points, iface_in, iface_out, packet, true, None).is_some()
+}
+
+/// [`ipv6_passes`] for a packet that earlier points found to be of the flow
+/// `ct`, if any, or that comes from the wire, its transport checksum known to
+/// be right if `csum_unnecessary`. `None` when a hook does not let it go on, or
+/// else its flow, for the points after these.
+pub(crate) fn ipv6_hooks(
+    net_ns_id: u64,
+    points: &[HookPoint],
+    iface_in: &str,
+    iface_out: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+    ct: Option<conntrack::CtRef<[u8; 16]>>,
+) -> Option<Option<conntrack::CtRef<[u8; 16]>>> {
+    if !filter::meets_ipv6(net_ns_id) {
+        return Some(ct);
+    }
+    let first = *points.first()?;
+    let mut ctx = PktCtx::new_ipv6_ref(first, iface_in, iface_out, packet).with_net_ns(net_ns_id);
+    ctx.csum_unnecessary = csum_unnecessary;
+    ctx.ct6 = ct;
+    if first == HookPoint::PreRouting && iface_in == "lo" {
+        ctx.ct6 = conntrack::looped6(net_ns_id, packet);
+    }
+    ctx.passes(points).then_some(ctx.ct6)
+}
+
+/// [`ipv6_passes`] for an IPv4 packet. Its checksums need not be right: it is
+/// not sent.
+pub(crate) fn ipv4_passes(
+    net_ns_id: u64,
+    points: &[HookPoint],
+    iface_in: &str,
+    iface_out: &str,
+    packet: &[u8],
+) -> bool {
+    let Some(first) = points.first() else {
+        return true;
+    };
+    let mut ctx = PktCtx::new_ipv4_ref(*first, iface_in, iface_out, packet).with_net_ns(net_ns_id);
+    ctx.csum_unnecessary = true;
+    if *first == HookPoint::PreRouting && iface_in == "lo" {
+        ctx.ct = conntrack::looped(net_ns_id, packet);
+    }
+    ctx.passes(points)
+}
+
+/// Where a packet that this host sends meets the hooks.
+pub(crate) const HOOKS_OUT: [HookPoint; 2] = [HookPoint::LocalOut, HookPoint::PostRouting];
+/// Where a packet for this host meets them.
+pub(crate) const HOOKS_IN: [HookPoint; 2] = [HookPoint::PreRouting, HookPoint::LocalIn];
+
+/// Whether the hooks let a packet of this host to itself out of `lo` and back
+/// in.
+pub(crate) fn loopback_passes(net_ns_id: u64, packet: &[u8]) -> bool {
+    let is_ipv6 = packet.first().is_some_and(|byte| byte >> 4 == 6);
+    let passes = |points: &[HookPoint], iface_in: &str, iface_out: &str| {
+        if is_ipv6 {
+            ipv6_passes(net_ns_id, points, iface_in, iface_out, packet)
+        } else {
+            ipv4_passes(net_ns_id, points, iface_in, iface_out, packet)
+        }
+    };
+    passes(&HOOKS_OUT, "", "lo") && passes(&HOOKS_IN, "lo", "")
 }
 
 /// Fixed IPv4 header offsets. These precede any options, so they hold for

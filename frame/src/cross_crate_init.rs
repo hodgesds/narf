@@ -24,14 +24,14 @@ use narf_console as console;
 /// init_per_task_state) have run.
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 pub fn install_all_hooks() {
-    // Cgroup membership is keyed by userspace ProcessId, whereas the executor
+    // Cgroup membership is keyed by Linux pid and tid, whereas the executor
     // only knows its private TaskId. Install the translation before any cgroup
     // controller activates allocator charging, so memory.max observes the
     // same process identity as cgroup.procs.
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_memory_pid_resolver(narf_userspace::handlers::task_to_pid_raw);
     #[cfg(feature = "cgroup")]
-    narf_scheduler::install_process_task_resolver(narf_userspace::handlers::pid_to_task_raw);
+    narf_scheduler::install_process_task_resolver(narf_userspace::handlers::linux_id_to_task_raw);
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_task_tid_resolver(narf_userspace::handlers::task_to_linux_tid_raw);
     // Page cache, tmpfs and copy-on-write pages follow the task's memory
@@ -557,12 +557,9 @@ fn install_procfs_net_hooks() {
     // filesystem owns the proc registry.
     fn bond_proc_add(name: &str, net_ns_id: u64) {
         let path = alloc::format!("net/bonding/{name}");
-        narf_filesystem::procfs::net::register_named_table(
-            &path,
-            name,
-            net_ns_id,
-            narf_net::bonding::proc_dev_show,
-        );
+        narf_filesystem::procfs::net::register_named_table(&path, name, net_ns_id, |name| {
+            narf_net::bonding::proc_dev_show(name, caller_net_admin())
+        });
     }
     fn bond_proc_remove(name: &str) {
         let path = alloc::format!("net/bonding/{name}");
@@ -582,7 +579,40 @@ fn install_procfs_net_hooks() {
         store: |bond, attr, buf| {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
+        flags: |name| {
+            let noarp = if narf_net::ipvlan::is_noarp(name) {
+                narf_net::netlink_route::IFF_NOARP
+            } else {
+                0
+            };
+            let uid = narf_net::iface::uid_of(name);
+            noarp | uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
+        },
+        slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
+        slave_show: narf_net::bonding::bonding_slave_sysfs_show,
     });
+    narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
+    let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
+    narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
+    // /sys/class/net/<port>/brport (br_sysfs_if.c).
+    let _ = narf_filesystem::sysfs::install_bridge_port_attrs(Some(
+        narf_filesystem::sysfs::BridgePortHooks {
+            is_bridge: narf_net::bridge::is_bridge_master,
+            bridge_of: narf_net::bridge::bridge_of_port,
+            attrs: narf_net::bridge::BRPORT_SYSFS_ATTRS,
+            show: narf_net::bridge::brport_sysfs_show,
+            store: |port, attr, buf| {
+                if !caller_net_admin() {
+                    return Err(narf_filesystem::FsError::OperationNotPermitted);
+                }
+                narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {
+                    34 => narf_filesystem::FsError::OutOfRange,
+                    errno => bond_store_errno(errno),
+                })
+            },
+        },
+    ));
+    narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
         set_iff: |name, flags, caller| {
@@ -825,28 +855,34 @@ fn ipv6_route_adapter(
 fn conntrack_adapter(
     net_ns_id: u64,
 ) -> alloc::vec::Vec<narf_filesystem::procfs::net::ConntrackSnapshot> {
-    narf_net::netfilter::conntrack::snapshot_in(net_ns_id)
-        .into_iter()
-        .map(|c| narf_filesystem::procfs::net::ConntrackSnapshot {
+    use narf_net::netfilter::conntrack;
+
+    fn row<A: Into<core::net::IpAddr>>(
+        c: conntrack::ConntrackSnapshot<A>,
+    ) -> narf_filesystem::procfs::net::ConntrackSnapshot {
+        narf_filesystem::procfs::net::ConntrackSnapshot {
             l3proto: c.l3proto,
             l3proto_num: c.l3proto_num,
             l4proto: c.l4proto,
             l4proto_num: c.l4proto_num,
             timeout: c.timeout,
             state: c.state,
-            orig_src: c.orig_src,
-            orig_dst: c.orig_dst,
+            orig_src: c.orig_src.into(),
+            orig_dst: c.orig_dst.into(),
             orig_sport: c.orig_sport,
             orig_dport: c.orig_dport,
-            reply_src: c.reply_src,
-            reply_dst: c.reply_dst,
+            reply_src: c.reply_src.into(),
+            reply_dst: c.reply_dst.into(),
             reply_sport: c.reply_sport,
             reply_dport: c.reply_dport,
             seen_reply: c.seen_reply,
             assured: c.assured,
             use_count: c.use_count,
-        })
-        .collect()
+        }
+    }
+    let flows = conntrack::snapshot_in(net_ns_id).into_iter().map(row);
+    let flows6 = conntrack::snapshot6_in(net_ns_id).into_iter().map(row);
+    flows.chain(flows6).collect()
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
@@ -871,6 +907,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
+        tcp_ext: narf_net::tcp::mib::snapshot(net_ns_id),
         ..Default::default()
     }
 }

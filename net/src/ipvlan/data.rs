@@ -24,10 +24,10 @@ use super::{
 use crate::iface::{self, DevUid, NetIfaceSnapshot, RxHandlerResult, TxSkbInfo};
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::addrs;
-use crate::ipv6::route::NextHop;
+use crate::ipv6::route::{find_preferring_in, Flow6, NextHop};
 use crate::macvlan::filter::{McFilter, RxMode};
 use crate::macvlan::port::{completed, count_rx, dev_forward_skb, mac_at, xmit_lower, Skb, Target};
-use crate::netfilter::Verdict;
+use crate::netfilter::{ipv6_passes, Verdict, HOOKS_OUT};
 use crate::pkt::{ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::rx_core::eth_proto;
 use crate::softnet;
@@ -516,10 +516,11 @@ fn ipvlan_process_v4_outbound(
         (iface::lookup_in(ns, "lo").ok_or(())?, dst)
     } else {
         let flow = crate::route::Flow4 {
+            src: Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]),
             tos: packet[1],
             ..crate::route::Flow4::to(ns, Ipv4Addr(dst))
         };
-        let route = iface::ethernet_route_for(flow, lower.ifindex).ok_or(())?;
+        let route = iface::ethernet_route_for(flow, lower.ifindex).map_err(drop)?;
         (route.dev, route.nexthop)
     };
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN];
@@ -562,33 +563,57 @@ fn ipvlan_process_v6_outbound(
     let (mut src, mut dst) = ([0u8; 16], [0u8; 16]);
     src.copy_from_slice(&packet[8..24]);
     dst.copy_from_slice(&packet[24..40]);
-    if addrs::is_local_on_in(ns, &lower.name, &dst) {
+    let passes = |out: &str| ipv6_passes(ns, &HOOKS_OUT, "", out, packet);
+    // An address of any device there; a link-local one counts on its link alone.
+    let local = match addrs::scope_of(&dst) {
+        addrs::AddrScope::LinkLocal => addrs::is_local_on_in(ns, &lower.name, &dst),
+        _ => addrs::is_local_in(ns, &dst),
+    };
+    if local {
         let lo = iface::lookup_in(ns, "lo").ok_or(())?;
+        if !passes("lo") {
+            return Err(());
+        }
         softnet::netif_rx(&lo, packet.to_vec(), softnet::Entry::Ipv6);
         return Ok(());
     }
-    let oif = Some(lower.name.as_str());
-    let nexthop = match crate::ipv6::route::lookup_from_in(ns, &dst, oif, src, packet[6]) {
-        NextHop::Direct(name) if name == lower.name => dst,
-        NextHop::Gateway { iface, gateway } if iface == lower.name => gateway,
+    let word = u32::from_be_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let flow = Flow6 {
+        by: crate::route::RouteBy {
+            tos: (word >> 20) as u8,
+            ..Default::default()
+        },
+        src,
+        label: word & 0xf_ffff,
+        proto: packet[6],
+        ..Flow6::default()
+    };
+    // `ip6_route_output` with a source: of equally good routes one out of the
+    // lower device, else the best.
+    let (out, nexthop) = match find_preferring_in(ns, &dst, &lower.name, &flow) {
+        Ok(NextHop::Direct(name)) => (name, dst),
+        Ok(NextHop::Gateway { iface, gateway }) => (iface, gateway),
         _ => return Err(()),
     };
+    let dev = iface::lookup_in(ns, &out).ok_or(())?;
+    if !passes(&dev.name) {
+        return Err(());
+    }
     if crate::xfrm::active()
-        && crate::xfrm::output::local_out(ns, packet, lower.mtu)
-            == crate::xfrm::output::Out::Consumed
+        && crate::xfrm::output::local_out(ns, packet, dev.mtu) == crate::xfrm::output::Out::Consumed
     {
         return Ok(());
     }
-    if packet.len() > lower.mtu as usize {
+    if packet.len() > dev.mtu as usize {
         return Err(());
     }
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN];
-    frame[6..12].copy_from_slice(&lower.mac);
+    frame[6..12].copy_from_slice(&dev.mac);
     frame[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
     frame.extend_from_slice(packet);
     // `ndisc_solicit` asks from an address of the device.
-    let asker = addrs::pick_source_in(ns, &lower.name, &nexthop).unwrap_or(src);
-    let (dev, len) = (lower.clone(), frame.len());
+    let asker = addrs::pick_source_in(ns, &dev.name, &nexthop).unwrap_or(src);
+    let (name, len) = (dev.name.clone(), frame.len());
     let send = move |mac: Option<[u8; 6]>| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
@@ -596,7 +621,7 @@ fn ipvlan_process_v6_outbound(
         }
     };
     let send = alloc::boxed::Box::new(send);
-    crate::ipv6_stack::neigh_output6(ns, &lower.name, asker, nexthop, len, send);
+    crate::ipv6_stack::neigh_output6(ns, &name, asker, nexthop, len, send);
     Ok(())
 }
 
@@ -623,11 +648,8 @@ fn l3s_target(iface_in: &str, proto: u16, packet: &[u8]) -> Option<L3s> {
     Some((iface::net_ns_of(&name)?, name))
 }
 
-/// `ipvlan_nf_input`: a packet of `len` bytes has passed LOCAL_IN of the lower
-/// device's namespace too, and the ipvlan device `dev`, if it is for one,
-/// receives it.
-pub(crate) fn nf_input(dev: Option<&L3s>, len: usize) {
-    if let Some((_, name)) = dev {
-        count_rx(name, len + ETH_HDR_LEN, true, false);
-    }
+/// `ipvlan_nf_input`: a packet of `len` bytes for the ipvlan device `name` has
+/// passed LOCAL_IN of the lower device's namespace too, and that one receives it.
+pub(crate) fn nf_input(name: &str, len: usize) {
+    count_rx(name, len + ETH_HDR_LEN, true, false);
 }
