@@ -530,6 +530,13 @@ pub fn either(net_ns_id: u64, iface: &str, key: Key) -> i32 {
     all.max(state.device(net_ns_id, iface, key))
 }
 
+/// Whether `key` is set for all or for the device.
+pub fn is_on(net_ns_id: u64, iface: &str, key: Key) -> bool {
+    let state = STATE.lock();
+    let all = state.net(net_ns_id).all.values[key as usize];
+    all != 0 || state.device(net_ns_id, iface, key) != 0
+}
+
 /// `in6_dev->cnf.forwarding`: `iface` acts as a router towards its link.
 pub fn device_forwarding(iface: &str) -> bool {
     device(iface, Key::Forwarding) != 0
@@ -594,15 +601,6 @@ pub fn max_addresses(iface: &str) -> i32 {
     device(iface, Key::MaxAddresses)
 }
 
-/// How many probes duplicate address detection sends on `iface`
-/// (`dad_transmits`, kept in a u8: `ifp->dad_probes`); `None` if it does
-/// not run there: `accept_dad` is below 1 for the device and for all
-/// (`addrconf_dad_begin`).
-pub fn dad_probes(net_ns_id: u64, iface: &str) -> Option<u8> {
-    (either(net_ns_id, iface, Key::AcceptDad) >= 1)
-        .then(|| device_in(net_ns_id, iface, Key::DadTransmits) as u8)
-}
-
 /// Turn RFC 8981 addresses off for `iface`: no random identifier was
 /// free (`ipv6_create_tempaddr` past `regen_max_retry`).
 pub fn give_up_tempaddr(iface: &str) {
@@ -611,10 +609,12 @@ pub fn give_up_tempaddr(iface: &str) {
 
 /// What the kernel's own tests run with: they count the frames, addresses and routes
 /// of their devices, which therefore take no link-local address by themselves, in
-/// namespaces made later neither, unless a test sets `addr_gen_mode`.
+/// namespaces made later neither, unless a test sets `addr_gen_mode`, and ask at once
+/// whether another node has an address.
 pub fn configure_for_tests() {
     super::core::DEVCONF_INHERIT_INIT_NET.store(1, Ordering::Relaxed);
     set_default(0, Key::AddrGenMode, GEN_MODE_NONE);
+    set_default(0, Key::RtrSolicitDelay, 0);
 }
 
 /// Every value of the initial namespace and of the devices back where the tests

@@ -33,6 +33,34 @@ fn result(outcome: Outcome) -> TestResult {
     }
 }
 
+/// The frames that a device of [`with_wire`] sent.
+static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn keep(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    SENT.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// The ICMPv6 messages of type `kind` that were sent since the last look.
+fn sent(kind: u8) -> Vec<Vec<u8>> {
+    let frames = core::mem::take(&mut *SENT.lock());
+    frames
+        .into_iter()
+        .filter(|f| f.get(12..14) == Some(&[0x86, 0xdd][..]) && f.get(54) == Some(&kind))
+        .map(|f| f[54..].to_vec())
+        .collect()
+}
+
+/// [`with_iface`] for a device whose frames [`sent`] shows.
+fn with_wire(name: &str, body: impl FnOnce(&str) -> Outcome) -> TestResult {
+    iface::register(name, MAC, keep);
+    SENT.lock().clear();
+    let outcome = body(name);
+    iface::unregister(name);
+    SENT.lock().clear();
+    result(outcome)
+}
+
 /// Run `body` with a device `name` of the initial namespace.
 fn with_iface(name: &str, body: impl FnOnce(&str) -> Outcome) -> TestResult {
     iface::register(name, MAC, discard);
@@ -479,3 +507,224 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", link_messages_have_and_set_ipv6);
+
+const NS: u8 = 135;
+const NA: u8 = 136;
+const RS: u8 = 133;
+const NODAD: u32 = addrs::IFA_F_NODAD;
+const SECOND_NS: u64 = 1_000_000_000;
+
+fn link_local(last: u8) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[..2].copy_from_slice(&LINK_LOCAL);
+    a[15] = last;
+    a
+}
+
+/// `addrconf_dad_completed`, `addrconf_rs_timer`: with its first link-local address a
+/// device asks for routers, as often as `router_solicitations` says, less and less
+/// often, until one has answered.
+fn a_device_looks_for_a_router() -> TestResult {
+    with_wire("v6conf-rs", |name| {
+        iface::set_link_state(name, true);
+        // The stack's own timer never gets to it: the first pause is an hour.
+        sysctl::set_device(name, Key::RtrSolicitInterval, 3600);
+        sysctl::set_device(name, Key::RtrSolicitMaxInterval, 5400);
+        sysctl::set_device(name, Key::RtrSolicits, 3);
+        let start = monotonic_ns();
+        if configure(name, link_local(1), NODAD).is_err() || sent(RS).len() != 1 {
+            return Err("the first solicitation did not go out with the address");
+        }
+        let asked = |after: u64| {
+            let _ = conf::timer_pass(start + after * SECOND_NS);
+            sent(RS).len()
+        };
+        // 0.9 to 1.1 of the interval.
+        if asked(3200) != 0 || asked(4000) != 1 {
+            return Err("the second one did not come after the interval");
+        }
+        // Twice that is above the maximum: 0.9 to 1.1 of it.
+        if asked(4000 + 4800) != 0 || asked(4000 + 6000) != 1 {
+            return Err("the third one did not come after the longest interval");
+        }
+        if asked(40_000) != 0 || asked(80_000) != 0 {
+            return Err("more were sent than router_solicitations");
+        }
+        iface::set_link_state(name, false);
+        sysctl::set_device(name, Key::RtrSolicits, 0);
+        iface::set_link_state(name, true);
+        let _ = configure(name, link_local(1), NODAD);
+        if !sent(RS).is_empty() {
+            return Err("a device that is to ask nobody did");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_device_looks_for_a_router);
+
+/// `addrconf_dad_work` with `accept_dad` 2: a device whose hardware address another node
+/// has too loses IPv6, but not for any other address.
+fn a_duplicate_hardware_address_ends_ipv6() -> TestResult {
+    with_iface("v6conf-dup", |name| {
+        sysctl::set_device(name, Key::AcceptDad, 2);
+        // Asked for long after the test.
+        sysctl::set_device(name, Key::DadTransmits, 200);
+        iface::set_link_state(name, true);
+        let own = addrs::link_local_from_mac(MAC);
+        if configure(name, link_local(2), 0).is_err() || configure(name, own, 0).is_err() {
+            return Err("setup: the addresses were refused");
+        }
+        let after = |addr: [u8; 16]| {
+            slaac::dad_failed(name, &addr);
+            let _ = conf::timer_pass(monotonic_ns());
+            sysctl::device(name, Key::DisableIpv6)
+        };
+        if after(link_local(2)) != 0 {
+            return Err("another duplicate address ended IPv6");
+        }
+        // The stack's own timer may be at it.
+        let _ = after(own);
+        let ended = || {
+            let disabled = sysctl::device(name, Key::DisableIpv6) == 1;
+            (disabled && within(name, &[]).is_empty()).then_some(())
+        };
+        crate::rtnl::wait_for(5_000, ended)
+            .ok_or("IPv6 did not end on a device with a duplicate hardware address")
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_duplicate_hardware_address_ends_ipv6);
+
+/// RFC 4429, `ndisc_send_na`: an optimistic address is used while others are asked for
+/// it, and overrides nothing that a neighbour knows. A solicitation to our own address
+/// is answered with the hardware address only where `force_tllao` is set.
+fn answers_to_solicitations_follow_the_sysctls() -> TestResult {
+    with_iface("v6conf-na", |name| {
+        sysctl::set_device(name, Key::OptimisticDad, 1);
+        sysctl::set_device(name, Key::DadTransmits, 200);
+        iface::set_link_state(name, true);
+        let (sure, hopeful) = (global(3, 1), global(3, 2));
+        let _ = configure(name, sure, NODAD);
+        let _ = configure(name, hopeful, addrs::IFA_F_OPTIMISTIC);
+        if within(name, &hopeful).first().map(|a| a.flags) != Some(0xc4)
+            || !addrs::is_local(&hopeful)
+        {
+            return Err("an optimistic address is not used while it is asked for");
+        }
+        // The flags and whether the hardware address is there.
+        let answer = |target: [u8; 16], to_group: bool| {
+            let ask = ndp::build_ns(target, [2, 0, 0, 0, 0, 9]);
+            match ndp::on_ns_in(0, name, link_local(9), None, to_group, &ask) {
+                ndp::NdRxResult::SendBody { body, .. } => Some((body[4], body.len() > 24)),
+                _ => None,
+            }
+        };
+        const S: u8 = 0x40;
+        const O: u8 = 0x20;
+        const R: u8 = 0x80;
+        if answer(sure, true) != Some((S | O, true)) || answer(sure, false) != Some((S, false)) {
+            return Err("an answer has not the flags or the option that it should");
+        }
+        if answer(hopeful, true) != Some((S, true)) {
+            return Err("the answer for an optimistic address overrides");
+        }
+        sysctl::set_device(name, Key::ForceTllao, 1);
+        sysctl::set_device(name, Key::Forwarding, 1);
+        if answer(sure, false) != Some((S | R, true)) {
+            return Err("force_tllao or forwarding does not show in the answer");
+        }
+        let both = NODAD | addrs::IFA_F_OPTIMISTIC;
+        sysctl::set_device(name, Key::OptimisticDad, 0);
+        let _ = configure(name, global(3, 3), addrs::IFA_F_OPTIMISTIC);
+        let _ = configure(name, global(3, 4), both);
+        let flags = |addr: [u8; 16]| within(name, &addr).first().map(|a| a.flags);
+        if flags(global(3, 3)) != Some(0xc0) || flags(global(3, 4)) != Some(0x82) {
+            return Err("an address is optimistic although optimistic_dad is off");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", answers_to_solicitations_follow_the_sysctls);
+
+/// `ndisc_recv_na`: what an advertisement that nobody asked for does, as
+/// `drop_unsolicited_na` and `accept_untracked_na` say, and what becomes of neighbours
+/// without carrier.
+fn unasked_advertisements_follow_the_sysctls() -> TestResult {
+    use crate::pkt_ipv6::{neighbor_advertisement, NA_FLAG_OVERRIDE};
+    with_iface("v6conf-un", |name| {
+        let carrier = |on: bool| iface::set_link_metadata(name, on, None, None);
+        iface::set_link_state(name, true);
+        carrier(true);
+        let _ = configure(name, global(4, 1), NODAD);
+        let says = |target: [u8; 16], last: u8| {
+            let option = [2, 1, 2, 0, 0, 0, 0, last];
+            let na = neighbor_advertisement(NA_FLAG_OVERRIDE, target, &option);
+            let _ = ndp::on_na_in(0, name, target, &na);
+            ndp::neigh_lookup(name, &target).map(|mac| mac[5])
+        };
+        let (near, far) = (global(4, 2), global(5, 2));
+        if says(near, 1).is_some() {
+            return Err("a host entered a neighbour that it did not ask for");
+        }
+        sysctl::set_device(name, Key::Forwarding, 1);
+        sysctl::set_device(name, Key::AcceptUntrackedNa, 2);
+        if says(near, 1) != Some(1) || says(far, 1).is_some() {
+            return Err("a router did not enter the neighbours of its prefixes alone");
+        }
+        sysctl::set_device(name, Key::AcceptUntrackedNa, 1);
+        sysctl::set_device(name, Key::DropUnsolicitedNa, 1);
+        if says(far, 1).is_some() || says(near, 2) != Some(1) {
+            return Err("an unasked advertisement was taken although they are dropped");
+        }
+        sysctl::set_device(name, Key::DropUnsolicitedNa, 0);
+        if says(far, 1) != Some(1) || says(near, 2) != Some(2) {
+            return Err("an unasked advertisement was not taken");
+        }
+        ndp::neigh_upsert(ndp::Neigh {
+            iface: alloc::string::String::from(name),
+            ip: global(4, 3),
+            mac: Some(MAC),
+            state: ndp::NeighState::Reachable,
+            is_router: false,
+            deadline_ns: 0,
+        });
+        sysctl::set_device(name, Key::NdiscEvictNocarrier, 0);
+        carrier(false);
+        if ndp::neigh_lookup(name, &near).is_none() {
+            return Err("a neighbour was forgotten although ndisc_evict_nocarrier is 0");
+        }
+        carrier(true);
+        sysctl::set_device(name, Key::NdiscEvictNocarrier, 1);
+        carrier(false);
+        if ndp::neigh_lookup(name, &near).is_some()
+            || ndp::neigh_lookup(name, &global(4, 3)).is_none()
+        {
+            return Err("without carrier other neighbours stay than those for ever");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", unasked_advertisements_follow_the_sysctls);
+
+/// `ndisc_send_unsol_na`: with `ndisc_notify` the link is told of the addresses of a
+/// device that comes up or has another hardware address.
+fn the_link_is_told_of_a_new_hardware_address() -> TestResult {
+    with_wire("v6conf-ntf", |name| {
+        iface::set_link_state(name, true);
+        let _ = configure(name, global(6, 1), NODAD);
+        let _ = sent(NA);
+        let change = |last: u8| {
+            let _ = iface::set_mac(name, [2, 0, 0, 0, 0x6e, last]);
+            sent(NA)
+        };
+        if !change(1).is_empty() {
+            return Err("the link was told although ndisc_notify is off");
+        }
+        sysctl::set_device(name, Key::NdiscNotify, 1);
+        let told = change(2);
+        if !matches!(&told[..], [na] if na.ends_with(&[2, 1, 2, 0, 0, 0, 0x6e, 2])) {
+            return Err("the link was not told of the new hardware address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", the_link_is_told_of_a_new_hardware_address);

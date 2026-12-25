@@ -5,7 +5,8 @@
 //! The clock of the IPv6 state that ends by itself.
 //!
 //! Linux gives each neighbour (`neigh_timer_handler`), each tentative address
-//! (`addrconf_dad_work`) and each reassembly (`ip6_frag_expire`) a timer, one
+//! (`addrconf_dad_work`), each device that looks for a router
+//! (`addrconf_rs_timer`) and each reassembly (`ip6_frag_expire`) a timer, one
 //! more to the address lifetimes (`addrconf_verify_work`), and collects idle
 //! neighbours and expired routes periodically (`neigh_periodic_work`,
 //! `fib6_run_gc`). Here one work runs at the earliest deadline of all the
@@ -18,9 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_scheduler::narf_time::{monotonic_ns, timer::ns_to_jiffies};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
-/// How often tentative addresses are looked at: `ND_RETRANS_TIMER`, one
-/// second, which is also the longest a probe waits before it is sent
-/// (`MAX_RTR_SOLICITATION_DELAY`).
+/// How soon lifetimes that have just been given are looked at.
 const TICK_NS: u64 = 1_000_000_000;
 
 /// The longest the work sleeps with something left to wait for.
@@ -72,7 +71,7 @@ pub(crate) fn arm_at(deadline_ns: u64) {
     }
 }
 
-/// An address is tentative.
+/// An address has got an end.
 pub(crate) fn arm_tick() {
     arm_at(monotonic_ns().saturating_add(TICK_NS));
 }
@@ -102,16 +101,17 @@ fn deadline_fn(_: WorkRef) {
     for probe in &probes {
         crate::ipv6_stack::send_neigh_probe(probe);
     }
-    let (dad_probes, tentative_left) = super::addrs::dad_pass(now);
+    let (dad_probes, next_probe) = super::addrs::dad_pass(now);
     for probe in &dad_probes {
         crate::ipv6_stack::send_dad_probe(probe);
     }
-    if tentative_left {
-        arm_tick();
-    }
-    let next_address = super::addrs::age_tick(now);
-    let next_reassembly = crate::ipv6_stack::expire_reassemblies(now);
-    let next = [next_neighbour, next_address, next_reassembly];
+    let next = [
+        next_neighbour,
+        next_probe,
+        super::conf::timer_pass(now),
+        super::addrs::age_tick(now),
+        crate::ipv6_stack::expire_reassemblies(now),
+    ];
     if let Some(deadline_ns) = next.into_iter().flatten().min() {
         arm_at(deadline_ns);
     }

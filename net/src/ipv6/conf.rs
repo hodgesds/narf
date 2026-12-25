@@ -8,13 +8,13 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
 use crate::iface::{self, NetIfaceSnapshot};
-
 use crate::netdev_notifier as nn;
 use crate::netlink_route::inet6_link;
 use crate::netlink_route::netconf::{self, Changed};
@@ -47,6 +47,14 @@ pub(crate) struct Idev {
     /// `NEIGH_VAR(idev->nd_parms, BASE_REACHABLE_TIME)` and `RETRANS_TIME`.
     pub(crate) reachable_ms: u32,
     pub(crate) retrans_ms: u32,
+    /// Router solicitations sent since the first (`rs_probes`), how long to wait after
+    /// the last (`rs_interval`), and when the next one is due, `u64::MAX` for none.
+    rs_probes: i32,
+    rs_interval_ns: u64,
+    rs_next_ns: u64,
+    /// Another node has the link-local address that the hardware address makes, and
+    /// `accept_dad` is above 1: IPv6 is to end on the device.
+    failed: bool,
 }
 
 impl Default for Idev {
@@ -58,6 +66,10 @@ impl Default for Idev {
             tstamp_ns: 0,
             reachable_ms: 30_000,
             retrans_ms: 1000,
+            rs_probes: 0,
+            rs_interval_ns: 0,
+            rs_next_ns: u64::MAX,
+            failed: false,
         }
     }
 }
@@ -142,8 +154,22 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 came_up(dev);
             }
         }
-        nn::NETDEV_UP => came_up(dev),
+        nn::NETDEV_UP => {
+            came_up(dev);
+            tell_link(net_ns_id, name);
+        }
+        nn::NETDEV_CHANGEADDR => {
+            super::ndp::forget_neighbours(net_ns_id, name, true);
+            tell_link(net_ns_id, name);
+        }
         nn::NETDEV_CHANGE => {
+            // `neigh_carrier_down`.
+            if dev.no_carrier()
+                && sysctl::all(net_ns_id, Key::NdiscEvictNocarrier) != 0
+                && sysctl::device_in(net_ns_id, name, Key::NdiscEvictNocarrier) != 0
+            {
+                super::ndp::forget_neighbours(net_ns_id, name, false);
+            }
             if get(net_ns_id, name).flags & IF_READY == 0 {
                 came_up(dev);
             } else {
@@ -159,6 +185,14 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         _ => return nn::NOTIFY_DONE,
     }
     nn::NOTIFY_OK
+}
+
+/// `ndisc_netdev_event`: the device is up or has another hardware address, which its
+/// neighbours are told of where `ndisc_notify` asks for that.
+fn tell_link(net_ns_id: u64, name: &str) {
+    if sysctl::is_on(net_ns_id, name, Key::NdiscNotify) {
+        crate::ipv6_stack::send_unsolicited_na_in(net_ns_id, name);
+    }
 }
 
 /// `addrconf_notify` for a device that is up now, or has carrier: it takes the addresses
@@ -194,6 +228,7 @@ pub(super) fn went_down(net_ns_id: u64, name: &str) {
     if let Some(state) = devices.lock().get_mut(name) {
         state.flags &= !(IF_RS_SENT | IF_RA_RCVD | IF_READY);
         state.ra_mtu = 0;
+        state.rs_next_ns = u64::MAX;
         state.tstamp_ns = monotonic_ns();
     }
 }
@@ -298,12 +333,129 @@ pub(crate) fn set_token(net_ns_id: u64, name: &str, token: [u8; 16]) -> Result<(
     Ok(())
 }
 
-/// `ndisc_send_rs` from a link-local address of the device that is in use.
-fn solicit(net_ns_id: u64, name: &str) {
-    if let Some(source) = addrs::link_local_of(net_ns_id, name) {
-        crate::ipv6_stack::send_router_solicitation(net_ns_id, name, source);
-        with(net_ns_id, name, |state| state.flags |= IF_RS_SENT);
+/// `n` times a random factor between `low` and `high` thousandths.
+fn about(n: u64, low: u64, high: u64) -> u64 {
+    let factor = low * 1000 + addrs::random_below((high - low) * 1000 + 1);
+    u64::try_from(u128::from(n) * u128::from(factor) / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// A key that is a time in seconds.
+fn seconds(net_ns_id: u64, name: &str, key: Key) -> u64 {
+    let s = sysctl::device_in(net_ns_id, name, key);
+    u64::try_from(s).unwrap_or(0) * 1_000_000_000
+}
+
+/// `addrconf_dad_completed` for the first link-local address of the device: it asks for
+/// routers until one answers, less and less often (RFC 7559), as
+/// `router_solicitations` and its like say.
+pub(super) fn solicit_routers(net_ns_id: u64, name: &str) {
+    if name != "lo"
+        && !ifid::has_no_address(name)
+        && sysctl::accept_ra(name)
+        && sysctl::device_in(net_ns_id, name, Key::RtrSolicits) != 0
+    {
+        solicit(net_ns_id, name);
     }
+}
+
+/// `ndisc_send_rs` from a link-local address of the device that is in use, for the first
+/// time.
+fn solicit(net_ns_id: u64, name: &str) {
+    let Some(source) = addrs::link_local_of(net_ns_id, name) else {
+        return;
+    };
+    crate::ipv6_stack::send_router_solicitation(net_ns_id, name, source);
+    // `rfc3315_s14_backoff_init`.
+    let interval = about(seconds(net_ns_id, name, Key::RtrSolicitInterval), 900, 1100);
+    let next = monotonic_ns().saturating_add(interval);
+    with(net_ns_id, name, |state| {
+        state.flags |= IF_RS_SENT;
+        state.rs_probes = 1;
+        state.rs_interval_ns = interval;
+        state.rs_next_ns = next;
+    });
+    super::timer::arm_at(next);
+}
+
+/// `addrconf_rs_timer`: the next router solicitation of the device is due.
+fn solicit_again(net_ns_id: u64, name: &str, now_ns: u64) {
+    let limit = sysctl::device_in(net_ns_id, name, Key::RtrSolicits);
+    let state = get(net_ns_id, name);
+    let wanted = state.flags & (IF_READY | IF_RA_RCVD) == IF_READY
+        && sysctl::accept_ra(name)
+        && (limit < 0 || state.rs_probes < limit);
+    let source = addrs::link_local_of(net_ns_id, name).filter(|_| wanted);
+    let Some(source) = source else {
+        return;
+    };
+    crate::ipv6_stack::send_router_solicitation(net_ns_id, name, source);
+    let probes = state.rs_probes.saturating_add(1);
+    // `rfc3315_s14_backoff_update`.
+    let longest = seconds(net_ns_id, name, Key::RtrSolicitMaxInterval);
+    let mut interval = about(state.rs_interval_ns, 1900, 2100);
+    if interval > longest {
+        interval = about(longest, 900, 1100);
+    }
+    // The wait after the last one is shorter.
+    let wait = if probes == limit {
+        seconds(net_ns_id, name, Key::RtrSolicitDelay)
+    } else {
+        interval
+    };
+    with(net_ns_id, name, |state| {
+        state.rs_probes = probes;
+        state.rs_interval_ns = interval;
+        state.rs_next_ns = now_ns.saturating_add(wait.max(1));
+    });
+}
+
+/// `addrconf_dad_work` for a duplicate: IPv6 ends on a device whose hardware address
+/// another node has too, where `accept_dad` is above 1.
+pub(super) fn address_failed(net_ns_id: u64, name: &str, addr: &[u8; 16]) {
+    if sysctl::either(net_ns_id, name, Key::AcceptDad) <= 1 || is_disabled(net_ns_id, name) {
+        return;
+    }
+    let mac = iface::lookup_in(net_ns_id, name).map_or([0; 6], |dev| dev.mac);
+    let own = addrs::ifid_eui48(name, mac);
+    if addr[..8] != [0xfe, 0x80, 0, 0, 0, 0, 0, 0] || addr[8..] != own {
+        return;
+    }
+    // Not in the middle of a received packet.
+    with(net_ns_id, name, |state| state.failed = true);
+    super::timer::arm_at(0);
+}
+
+/// The work of the devices that is due: returns when the next is.
+pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
+    let mut due = Vec::new();
+    IDEVS.for_each(|devices| {
+        for (name, state) in devices.iter_mut() {
+            let failed = core::mem::take(&mut state.failed);
+            if failed || state.rs_next_ns <= now_ns {
+                state.rs_next_ns = u64::MAX;
+                due.push((name.clone(), failed));
+            }
+        }
+    });
+    for (name, failed) in &due {
+        // Only `lo` is the name of more than one device, and it asks for no routers.
+        let net_ns_id = addrs::iface_namespace(name);
+        if *failed {
+            let _rtnl = crate::rtnl::rtnl_lock();
+            narf_console::klog!("{}: IPv6 being disabled!", iface::ifname_of(name));
+            sysctl::set_device_in(net_ns_id, name, Key::DisableIpv6, 1);
+            addrs::device_down(net_ns_id, name);
+        } else {
+            solicit_again(net_ns_id, name, now_ns);
+        }
+    }
+    let mut next = u64::MAX;
+    IDEVS.for_each(|devices| {
+        for state in devices.values() {
+            next = next.min(state.rs_next_ns);
+        }
+    });
+    (next != u64::MAX).then_some(next)
 }
 
 /// Set `key` of `target` to `v` in namespace `net_ns_id` as a write to the file does.

@@ -3627,6 +3627,24 @@ fn apply_mutation(
                 addrs
             };
             if hdr.msg_type == RTM_NEWADDR {
+                use crate::ipv6::addrs::{allows_optimistic, IFA_F_NODAD, IFA_F_OPTIMISTIC};
+                // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
+                // present.
+                let word = |raw: &[u8], at: usize| {
+                    let bytes: Option<[u8; 4]> =
+                        raw.get(at..at + 4).and_then(|v| v.try_into().ok());
+                    bytes.map(u32::from_ne_bytes)
+                };
+                let flags = find_attr(request, 8, IFA_FLAGS)
+                    .and_then(|raw| word(raw, 0))
+                    .unwrap_or(u32::from(request[NLMSG_HDRLEN + 2]));
+                if flags & IFA_F_NODAD != 0
+                    && flags & IFA_F_OPTIMISTIC != 0
+                    && allows_optimistic(authority.net_ns_id, admin.iface_name())
+                {
+                    *msg = Some("IFA_F_NODAD and IFA_F_OPTIMISTIC are mutually exclusive");
+                    return Err(EINVAL);
+                }
                 // `ipv6_get_ifaddr` matches the address alone.
                 let exists = configured(admin.iface_name())
                     .iter()
@@ -3641,13 +3659,6 @@ fn apply_mutation(
                     *msg = Some("ipv6: Invalid prefix length");
                     return Err(EINVAL);
                 }
-                // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
-                // present.
-                let word = |raw: &[u8], at: usize| {
-                    let bytes: Option<[u8; 4]> =
-                        raw.get(at..at + 4).and_then(|v| v.try_into().ok());
-                    bytes.map(u32::from_ne_bytes)
-                };
                 let lifetimes = find_attr(request, 8, IFA_CACHEINFO);
                 let lifetime = |at: usize| {
                     lifetimes
@@ -3655,9 +3666,7 @@ fn apply_mutation(
                         .unwrap_or(INFINITY_LIFE_TIME)
                 };
                 let config = crate::ipv6::addrs::Ifa6Config {
-                    flags: find_attr(request, 8, IFA_FLAGS)
-                        .and_then(|raw| word(raw, 0))
-                        .unwrap_or(u32::from(request[NLMSG_HDRLEN + 2])),
+                    flags,
                     // `struct ifa_cacheinfo`.
                     preferred_lft: lifetime(0),
                     valid_lft: lifetime(4),

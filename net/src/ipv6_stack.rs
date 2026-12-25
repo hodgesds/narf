@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv6::{device_in, Key};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
@@ -1506,12 +1507,21 @@ pub(crate) fn start_neighbor_resolution(
     source: [u8; 16],
     target: [u8; 16],
 ) {
+    // `ndisc_solicit`: an optimistic address is no source of a solicitation, which
+    // tells of our hardware address (RFC 4429 §3.2).
+    let source = if crate::ipv6::addrs::is_optimistic(net_ns_id, iface_name, &source) {
+        crate::ipv6::addrs::link_local_of(net_ns_id, iface_name)
+    } else {
+        Some(source)
+    };
     match ndp::begin_resolution(net_ns_id, iface_name, target) {
         // The solicitation itself goes out through the ICMPv6 transmit
         // surface (same frame as before: solicited-node multicast dst,
         // hop limit 255, Source LL Address option).
         ndp::Resolution::Started => {
-            let _ = send_ns_in(net_ns_id, iface_name, source, target);
+            if let Some(source) = source {
+                let _ = send_ns_in(net_ns_id, iface_name, source, target);
+            }
         }
         // It answered since the caller looked: send what was queued.
         ndp::Resolution::Known(mac) => neighbor_resolved(net_ns_id, iface_name, target, mac),
@@ -1547,12 +1557,17 @@ pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
 /// `ndisc_send_ns` from `addrconf_dad_work`: ask the link whether another node
 /// has the tentative address.
 pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
+    let body = if probe.nonce == [0; 6] {
+        ndp::build_dad_ns(probe.target)
+    } else {
+        ndp::build_dad_ns_nonce(probe.target, probe.nonce)
+    };
     let _ = send_icmp6_in(
         probe.net_ns_id,
         &probe.iface,
         [0; 16],
         crate::ipv6::addrs::solicited_node_multicast(&probe.target),
-        &ndp::build_dad_ns_nonce(probe.target, probe.nonce),
+        &body,
         ICMPV6_ND_HOP_LIMIT,
     );
 }
@@ -2085,7 +2100,7 @@ pub fn send_unsolicited_na_for_in(
 ) -> Result<(), Icmp6SendError> {
     let iface =
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
-    let body = ndp::build_unsolicited_na(target, iface.mac);
+    let body = ndp::own_unsolicited_na(net_ns_id, iface_name, target, iface.mac);
     send_icmp6_in(
         net_ns_id,
         iface_name,
@@ -2119,7 +2134,9 @@ pub fn send_unsolicited_na_in(net_ns_id: u64, iface_name: &str) -> usize {
     use crate::ipv6::addrs::AddrState;
     let mut sent = 0usize;
     for entry in crate::ipv6::addrs::list_iface_in(net_ns_id, iface_name) {
-        if !matches!(entry.state, AddrState::Preferred | AddrState::Deprecated) {
+        let in_use = matches!(entry.state, AddrState::Preferred | AddrState::Deprecated)
+            || crate::ipv6::addrs::is_optimistic(net_ns_id, iface_name, &entry.addr);
+        if !in_use {
             continue;
         }
         if send_unsolicited_na_for_in(net_ns_id, iface_name, entry.addr).is_ok() {
@@ -2906,10 +2923,12 @@ fn handle_icmp6(
 ) -> bool {
     // `ndisc_rcv`: neighbour discovery with a hop limit other than 255 came
     // through a router, so its sender is not on this link (RFC 4861 §6.1,
-    // §7.1, §8.1), and it is never fragmented (RFC 6980 §5). The raw sockets
+    // §7.1, §8.1), and it is never fragmented (RFC 6980 §5), unless
+    // `suppress_frag_ndisc` is off. The raw sockets
     // that read router messages see them even so (`raw6_local_deliver`) and
     // check the hop limit themselves.
-    let from_link = hop_limit == ICMPV6_ND_HOP_LIMIT && !ctx.fragmented;
+    let from_link = hop_limit == ICMPV6_ND_HOP_LIMIT
+        && !(ctx.fragmented && device_in(net_ns_id, iface, Key::SuppressFragNdisc) != 0);
     // Raw ICMPv6 sockets learn the ingress device and hop limit
     // (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`).
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
@@ -3032,53 +3051,55 @@ fn handle_icmp6(
         {
             true
         }
-        ICMPV6_NEIGHBOR_SOLICITATION => match ndp::on_ns_in(net_ns_id, iface, src_ip, None, body) {
-            ndp::NdRxResult::SendBody {
-                body: na_body,
-                src_ip: na_src,
-                dst_ip: na_dst,
-                dst_mac,
-            } => {
-                // Transmit the solicited NA (RFC 4861 §7.2.4). When the
-                // solicitation carried a Source LL Address option the
-                // link-layer destination is known and the NA goes
-                // straight to it; otherwise the transmit path resolves
-                // it via the neighbor cache (queueing + soliciting on
-                // a miss) or maps it for a multicast destination
-                // (the DAD-probe reply to ff02::1).
-                match dst_mac {
-                    Some(mac) => {
-                        if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
-                            let _ = emit_icmp6_frame(
-                                &snap,
-                                mac,
+        ICMPV6_NEIGHBOR_SOLICITATION => {
+            match ndp::on_ns_in(net_ns_id, iface, src_ip, None, dst_ip[0] == 0xff, body) {
+                ndp::NdRxResult::SendBody {
+                    body: na_body,
+                    src_ip: na_src,
+                    dst_ip: na_dst,
+                    dst_mac,
+                } => {
+                    // Transmit the solicited NA (RFC 4861 §7.2.4). When the
+                    // solicitation carried a Source LL Address option the
+                    // link-layer destination is known and the NA goes
+                    // straight to it; otherwise the transmit path resolves
+                    // it via the neighbor cache (queueing + soliciting on
+                    // a miss) or maps it for a multicast destination
+                    // (the DAD-probe reply to ff02::1).
+                    match dst_mac {
+                        Some(mac) => {
+                            if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
+                                let _ = emit_icmp6_frame(
+                                    &snap,
+                                    mac,
+                                    na_src,
+                                    na_dst,
+                                    ICMPV6_ND_HOP_LIMIT,
+                                    &na_body,
+                                );
+                            }
+                        }
+                        None => {
+                            let _ = send_icmp6_in(
+                                net_ns_id,
+                                iface,
                                 na_src,
                                 na_dst,
-                                ICMPV6_ND_HOP_LIMIT,
                                 &na_body,
+                                ICMPV6_ND_HOP_LIMIT,
                             );
                         }
                     }
-                    None => {
-                        let _ = send_icmp6_in(
-                            net_ns_id,
-                            iface,
-                            na_src,
-                            na_dst,
-                            &na_body,
-                            ICMPV6_ND_HOP_LIMIT,
-                        );
-                    }
+                    true
                 }
-                true
+                ndp::NdRxResult::Updated => true,
+                ndp::NdRxResult::DadConflict(addr) => {
+                    slaac::dad_failed(iface, &addr);
+                    true
+                }
+                ndp::NdRxResult::Ignored => false,
             }
-            ndp::NdRxResult::Updated => true,
-            ndp::NdRxResult::DadConflict(addr) => {
-                slaac::dad_failed(iface, &addr);
-                true
-            }
-            ndp::NdRxResult::Ignored => false,
-        },
+        }
         // RFC 4861 §7.1.2: an advertisement to a group answers nobody's
         // solicitation.
         ICMPV6_NEIGHBOR_ADVERTISEMENT
@@ -3089,7 +3110,7 @@ fn handle_icmp6(
         {
             true
         }
-        ICMPV6_NEIGHBOR_ADVERTISEMENT => match ndp::on_na_in(net_ns_id, iface, body) {
+        ICMPV6_NEIGHBOR_ADVERTISEMENT => match ndp::on_na_in(net_ns_id, iface, src_ip, body) {
             ndp::NdRxResult::DadConflict(addr) => {
                 slaac::dad_failed(iface, &addr);
                 true
@@ -3129,7 +3150,10 @@ fn handle_icmp6(
             true
         }
         ICMPV6_ROUTER_SOLICITATION => {
-            // Hosts do not respond; routers do. Stage-1 is host-only.
+            // Hosts do not respond, and that of a router is radvd's to give.
+            if from_link {
+                ndp::on_rs_in(net_ns_id, iface, src_ip, body);
+            }
             deliver_raw();
             true
         }

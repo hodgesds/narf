@@ -391,7 +391,7 @@ fn smoke_v6_neighbour_timer() -> TestResult {
         }
         // `ndisc_recv_na`: its answer comes too late, a new question does not.
         let late = neighbor_advertisement(NA_FLAG_SOLICITED, silent, &lladdr(2, peer_mac(3)));
-        if ndp::on_na_in(NS, IFACE, &late) != NdRxResult::Ignored || !failed() {
+        if ndp::on_na_in(NS, IFACE, [0; 16], &late) != NdRxResult::Ignored || !failed() {
             return Err("an answer after the last question was taken");
         }
         if ndp::begin_resolution(NS, IFACE, silent) != Resolution::Started {
@@ -996,7 +996,7 @@ fn smoke_v6_router_becomes_a_host() -> TestResult {
     };
     let advertise = |flags, mac| {
         let na = neighbor_advertisement(flags, router, &lladdr(2, peer_mac(mac)));
-        let _ = ndp::on_na_in(NS, IFACE, &na);
+        let _ = ndp::on_na_in(NS, IFACE, router, &na);
     };
     let ra = router_advertisement(64, 0, 1800, 0, 0, &lladdr(1, peer_mac(1)));
     let _ = ndp::on_ra_in(NS, IFACE, router, &ra, monotonic_ns());
