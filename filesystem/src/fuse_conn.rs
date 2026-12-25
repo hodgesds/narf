@@ -43,8 +43,8 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use crate::fuse::*;
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
-    FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, Mode, ModeCheck, NsOwner,
-    OpenedFile, Stat, POLL_IN, POLL_OUT,
+    FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageFetch, MessageOps,
+    Mode, ModeCheck, NsOwner, OpenedFile, Stat, POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -71,6 +71,78 @@ struct FuseReplySlot {
     waker: Option<Waker>,
     /// The caller got a signal (`FR_INTERRUPTED`).
     interrupted: bool,
+    /// [`answer_sizes`] of the request.
+    sizes: (usize, usize),
+}
+
+/// The most forgets that one read takes. They are collected under the lock of
+/// the queue.
+const MAX_FORGETS: usize = 4096;
+
+/// `XATTR_SIZE_MAX` and `XATTR_LIST_MAX`.
+const XATTR_MAX: u32 = 65536;
+
+/// The `out_args` of a request with its opcode and body: the least and the most
+/// bytes that an answer has after the header. They differ where Linux sets
+/// `out_argvar`.
+fn answer_sizes(opcode: FuseOpcode, body: &[u8]) -> (usize, usize) {
+    use core::mem::size_of;
+    let fixed = match opcode {
+        FuseOpcode::Lookup
+        | FuseOpcode::Symlink
+        | FuseOpcode::Mknod
+        | FuseOpcode::Mkdir
+        | FuseOpcode::Link => size_of::<FuseEntryOut>(),
+        FuseOpcode::Create | FuseOpcode::Tmpfile => {
+            size_of::<FuseEntryOut>() + size_of::<FuseOpenOut>()
+        }
+        FuseOpcode::Getattr | FuseOpcode::Setattr => size_of::<FuseAttrOut>(),
+        FuseOpcode::Open | FuseOpcode::OpenDir => size_of::<FuseOpenOut>(),
+        FuseOpcode::Write | FuseOpcode::CopyFileRange => size_of::<FuseWriteOut>(),
+        FuseOpcode::CopyFileRange64 => size_of::<FuseCopyFileRangeOut>(),
+        FuseOpcode::Statfs => size_of::<FuseStatfsOut>(),
+        FuseOpcode::Statx => size_of::<FuseStatxOut>(),
+        FuseOpcode::Getlk => size_of::<FuseLkOut>(),
+        FuseOpcode::Lseek => size_of::<FuseLseekOut>(),
+        FuseOpcode::Bmap => size_of::<FuseBmapOut>(),
+        FuseOpcode::Poll => size_of::<FusePollOut>(),
+        FuseOpcode::Init => return (0, size_of::<FuseInitOut>()),
+        // `fuse_readlink_folio`: a page without the NUL.
+        FuseOpcode::Readlink => return (0, 4095),
+        FuseOpcode::Read | FuseOpcode::ReadDir | FuseOpcode::ReadDirPlus => {
+            let input = pod_from_bytes::<FuseReadIn>(body);
+            return (0, input.map_or(0, |input| input.size as usize));
+        }
+        FuseOpcode::Getxattr | FuseOpcode::Listxattr => {
+            match pod_from_bytes::<FuseGetxattrIn>(body) {
+                Some(input) if input.size != 0 => return (0, input.size as usize),
+                _ => size_of::<FuseGetxattrOut>(),
+            }
+        }
+        FuseOpcode::Ioctl => {
+            let input = pod_from_bytes::<FuseIoctlIn>(body);
+            let data = input.map_or(0, |input| input.out_size as usize);
+            let fixed = size_of::<FuseIoctlOut>();
+            return (fixed, fixed + data);
+        }
+        _ => 0,
+    };
+    (fixed, fixed)
+}
+
+/// `len` bytes from `at` on, for which there may be no memory.
+fn fetch_bytes(at: usize, len: usize, fetch: &mut MessageFetch<'_>) -> Result<Vec<u8>, FsError> {
+    /// The most that one call of `fetch` is asked for.
+    const PIECE: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| FsError::OutOfMemory)?;
+    bytes.resize(len, 0);
+    for (piece, part) in bytes.chunks_mut(PIECE).enumerate() {
+        fetch(at + piece * PIECE, part)?;
+    }
+    Ok(bytes)
 }
 
 /// A file the server registered for passthrough (`struct fuse_backing`), with
@@ -120,13 +192,13 @@ struct NotifyCache {
 
 impl NotifyCache {
     /// An entry takes room for its key too, or many small ones would fit.
-    fn cost(data: &[u8]) -> usize {
-        core::mem::size_of::<((u64, u64), Vec<u8>)>() + data.len()
+    fn cost(len: usize) -> usize {
+        core::mem::size_of::<((u64, u64), Vec<u8>)>() + len
     }
 
     fn remove(&mut self, key: &(u64, u64)) {
         if let Some(old) = self.data.remove(key) {
-            self.used -= Self::cost(&old);
+            self.used -= Self::cost(old.len());
         }
     }
 
@@ -136,13 +208,13 @@ impl NotifyCache {
             let Some((_, old)) = self.data.pop_first() else {
                 return;
             };
-            self.used -= Self::cost(&old);
+            self.used -= Self::cost(old.len());
         }
     }
 
     fn store(&mut self, key: (u64, u64), data: Vec<u8>) {
         self.remove(&key);
-        let cost = Self::cost(&data);
+        let cost = Self::cost(data.len());
         if cost > NOTIFY_DATA_MAX {
             return;
         }
@@ -878,7 +950,11 @@ impl FuseConnection {
         };
         let mut msg = pod_as_bytes(&hdr);
         msg.extend_from_slice(body);
-        self.replies.lock().insert(unique, FuseReplySlot::default());
+        let slot = FuseReplySlot {
+            sizes: answer_sizes(opcode, body),
+            ..Default::default()
+        };
+        self.replies.lock().insert(unique, slot);
         self.queue_request(msg);
         unique
     }
@@ -1088,36 +1164,43 @@ impl FuseConnection {
         Some(request)
     }
 
+    /// The next message of at most `max_len` bytes, which are no fewer than
+    /// [`FUSE_MIN_READ_BUFFER`]. A request that is longer ends without the
+    /// daemon, as in `fuse_dev_do_read`, or it would keep those behind it.
     fn take_pending_request(&self, max_len: usize) -> Result<Option<Vec<u8>>, FsError> {
+        const EIO: i32 = 5;
+        const E2BIG: i32 = 7;
         if let Some(request) = self.take_interrupt() {
-            return if request.len() > max_len {
-                Err(FsError::InvalidData)
-            } else {
-                Ok(Some(request))
-            };
+            return Ok(Some(request));
         }
         let mut pending = self.pending.lock();
-        let Some(front) = pending.front() else {
-            return Ok(None);
-        };
-        let header: FuseInHeader = pod_from_bytes(front).ok_or(FsError::InvalidData)?;
-        if header.opcode != FuseOpcode::Forget as u32 {
-            if front.len() > max_len {
-                return Err(FsError::InvalidData);
+        let header = loop {
+            let Some(front) = pending.front() else {
+                return Ok(None);
+            };
+            let header: FuseInHeader = pod_from_bytes(front).ok_or(FsError::InvalidData)?;
+            if header.opcode == FuseOpcode::Forget as u32 {
+                break header;
             }
+            let fits = front.len() <= max_len;
             if header.opcode == FuseOpcode::NotifyReply as u32 {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
             }
-            return Ok(pending.pop_front());
-        }
+            let request = pending.pop_front();
+            if fits {
+                return Ok(request);
+            }
+            drop(pending);
+            let value_too_long = header.opcode == FuseOpcode::Setxattr as u32;
+            self.end_unread(&header, if value_too_long { E2BIG } else { EIO });
+            pending = self.pending.lock();
+        };
 
         let fixed =
             core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseBatchForgetIn>();
-        if max_len < fixed + core::mem::size_of::<FuseForgetOne>() {
-            return Err(FsError::InvalidData);
-        }
-        let max_entries = (max_len - fixed) / core::mem::size_of::<FuseForgetOne>();
+        let max_entries =
+            ((max_len - fixed) / core::mem::size_of::<FuseForgetOne>()).min(MAX_FORGETS);
         let mut entries = Vec::new();
         let mut index = 0;
         while index < pending.len() && entries.len() < max_entries {
@@ -1164,20 +1247,36 @@ impl FuseConnection {
         Ok(Some(request))
     }
 
-    /// Copy one complete request into a daemon buffer.
-    ///
-    /// Linux leaves an oversized request queued and returns `EINVAL`
-    /// when the daemon's read buffer is too small.
-    fn read_request(&self, buf: &mut [u8]) -> Result<Option<usize>, FsError> {
-        let Some(request) = self.take_pending_request(buf.len())? else {
-            return Ok(None);
-        };
-        let n = request.len();
-        buf[..n].copy_from_slice(&request);
-        if let Some(header) = pod_from_bytes::<FuseInHeader>(&request) {
-            self.note_delivered(&header);
+    /// `fuse_request_end` for a request that the daemon does not get.
+    fn end_unread(&self, header: &FuseInHeader, errno: i32) {
+        // Nobody waits for a FUSE_NOTIFY_REPLY, and the server chose its number.
+        if header.opcode != FuseOpcode::NotifyReply as u32 {
+            self.answered(header.unique, -errno, Vec::new());
         }
-        Ok(Some(n))
+    }
+
+    /// `fuse_dev_do_read`: `copy` gets one complete message. A buffer that has
+    /// no room for a write of the negotiated size is `EINVAL`, and the queue
+    /// stays as it is. A request that `copy` could not pass on is `EIO` to its
+    /// caller.
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError> {
+        const EIO: i32 = 5;
+        let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseWriteIn>();
+        if max < FUSE_MIN_READ_BUFFER.max(fixed + self.max_write() as usize) {
+            return Err(FsError::InvalidData);
+        }
+        let message = self.take_pending_request(max)?.ok_or(FsError::WouldBlock)?;
+        let header: FuseInHeader = pod_from_bytes(&message).ok_or(FsError::InvalidData)?;
+        if let Err(error) = copy(&message) {
+            self.end_unread(&header, EIO);
+            return Err(error);
+        }
+        self.note_delivered(&header);
+        Ok(message.len())
     }
 
     /// True when a request is queued for the daemon to read.
@@ -1237,44 +1336,103 @@ impl FuseConnection {
     /// Daemon side: complete the request identified by the reply's
     /// `fuse_out_header.unique`. `reply` is the full daemon write
     /// (`fuse_out_header` + body). Returns its length.
-    ///
-    /// `fuse_dev_do_write`: EINVAL for a malformed write, ENOENT for an answer
-    /// to a request that the daemon does not have. It has answered it, or the
-    /// connection is gone.
     pub fn complete_reply(&self, reply: &[u8]) -> Result<usize, FsError> {
-        /// `-ERESTARTSYS`, which no server may answer.
-        const FIRST_KERNEL_ERROR: i32 = 512;
-        let hdr: FuseOutHeader = pod_from_bytes(reply).ok_or(FsError::InvalidData)?;
-        if hdr.len as usize != reply.len() {
-            return Err(FsError::InvalidData);
-        }
-        let body = &reply[core::mem::size_of::<FuseOutHeader>()..];
-        if hdr.unique == 0 {
-            return self.notified(hdr.error, body).map(|()| reply.len());
-        }
-        let taken = if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
-            None
-        } else {
-            let request = hdr.unique & !FUSE_INT_REQ_BIT;
-            if !self.is_connected() || !self.delivered.lock().contains(&request) {
-                return Err(FsError::NotFound);
-            }
-            if hdr.unique & FUSE_INT_REQ_BIT != 0 {
-                self.interrupt_answered(request, hdr.error, body)
-            } else {
-                // Of two answers at once, one finds nothing.
-                if !self.delivered.lock().remove(&request) {
-                    return Err(FsError::NotFound);
-                }
-                self.answered(request, hdr.error, body)
-            }
-        };
-        taken.map(|()| reply.len()).ok_or(FsError::InvalidData)
+        self.write_message(reply.len(), &mut |at, part| {
+            part.copy_from_slice(&reply[at..at + part.len()]);
+            Ok(())
+        })
     }
 
-    /// `fuse_notify`: a message of the daemon's own, with its kind. EINVAL
-    /// if it is malformed.
-    fn notified(&self, kind: i32, body: &[u8]) -> Result<(), FsError> {
+    /// `fuse_dev_do_write`: take a message of `len` bytes. EINVAL for a
+    /// malformed one, ENOENT for an answer to a request that the daemon does not
+    /// have. It has answered it, or the connection is gone. The header decides,
+    /// and is fetched once; what follows it is fetched when it is known to be
+    /// asked for.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
+        /// `-ERESTARTSYS`, which no server may answer.
+        const FIRST_KERNEL_ERROR: i32 = 512;
+        const EIO: i32 = 5;
+        const FIXED: usize = core::mem::size_of::<FuseOutHeader>();
+        let body_len = len.checked_sub(FIXED).ok_or(FsError::InvalidData)?;
+        let mut header = [0u8; FIXED];
+        fetch(0, &mut header)?;
+        let hdr: FuseOutHeader = pod_from_bytes(&header).ok_or(FsError::InvalidData)?;
+        if hdr.len as usize != len {
+            return Err(FsError::InvalidData);
+        }
+        let body = &mut |at: usize, part: &mut [u8]| fetch(FIXED + at, part);
+        if hdr.unique == 0 {
+            return self.notified(hdr.error, body_len, body).map(|()| len);
+        }
+        if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
+            return Err(FsError::InvalidData);
+        }
+        let request = hdr.unique & !FUSE_INT_REQ_BIT;
+        if !self.is_connected() || !self.delivered.lock().contains(&request) {
+            return Err(FsError::NotFound);
+        }
+        if hdr.unique & FUSE_INT_REQ_BIT != 0 {
+            if body_len != 0 {
+                return Err(FsError::InvalidData);
+            }
+            self.interrupt_answered(request, hdr.error);
+            return Ok(len);
+        }
+        // Of two answers at once, one finds nothing.
+        if !self.delivered.lock().remove(&request) {
+            return Err(FsError::NotFound);
+        }
+        let answer = self.answer_body(request, hdr.error, body_len, body);
+        // The caller got ENOTCONN meanwhile.
+        if !self.is_connected() {
+            return Err(FsError::NotFound);
+        }
+        match answer {
+            Ok(answer) => {
+                self.answered(request, hdr.error, answer);
+                Ok(len)
+            }
+            Err(error) => {
+                self.answered(request, -EIO, Vec::new());
+                Err(error)
+            }
+        }
+    }
+
+    /// `fuse_copy_out_args`: the `len` bytes after the header of an answer to
+    /// request `unique`, which must be as many as were asked for.
+    fn answer_body(
+        &self,
+        unique: u64,
+        error: i32,
+        len: usize,
+        fetch: &mut MessageFetch<'_>,
+    ) -> Result<Vec<u8>, FsError> {
+        let (least, most) = if error != 0 || self.background_active.lock().contains(&unique) {
+            // Only a success has anything after the header, and a RELEASE has
+            // nothing then either.
+            (0, 0)
+        } else {
+            let sizes = self.replies.lock().get(&unique).map(|slot| slot.sizes);
+            let Some(sizes) = sizes else {
+                // Nobody waits for it: a FUSE_DESTROY, or the caller left.
+                return Ok(Vec::new());
+            };
+            sizes
+        };
+        if !(least..=most).contains(&len) {
+            return Err(FsError::InvalidData);
+        }
+        fetch_bytes(0, len, fetch)
+    }
+
+    /// `fuse_notify`: a message of the daemon's own, with its kind and the length
+    /// of what follows the header. EINVAL if it is malformed.
+    fn notified(&self, kind: i32, len: usize, fetch: &mut MessageFetch<'_>) -> Result<(), FsError> {
+        // The structure in front, or as much of it as there is. None is longer.
+        const FIXED_MAX: usize = 32;
+        let front = fetch_bytes(0, len.min(FIXED_MAX), fetch)?;
+        let body = front.as_slice();
         if kind == FUSE_NOTIFY_POLL {
             let notify: FuseNotifyPollWakeupOut =
                 pod_from_bytes(body).ok_or(FsError::InvalidData)?;
@@ -1287,14 +1445,14 @@ impl FuseConnection {
             FUSE_NOTIFY_INVAL_INODE => {
                 let notify: FuseNotifyInvalInodeOut =
                     pod_from_bytes(body).ok_or(FsError::InvalidData)?;
-                notify.ino != 0 && body.len() == core::mem::size_of::<FuseNotifyInvalInodeOut>()
+                notify.ino != 0 && len == core::mem::size_of::<FuseNotifyInvalInodeOut>()
             }
             FUSE_NOTIFY_INVAL_ENTRY => {
                 let notify: FuseNotifyInvalEntryOut =
                     pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 notify.parent != 0
                     && notify.namelen != 0
-                    && body.len()
+                    && len
                         == core::mem::size_of::<FuseNotifyInvalEntryOut>() + notify.namelen as usize
             }
             FUSE_NOTIFY_DELETE => {
@@ -1303,8 +1461,7 @@ impl FuseConnection {
                 notify.parent != 0
                     && notify.child != 0
                     && notify.namelen != 0
-                    && body.len()
-                        == core::mem::size_of::<FuseNotifyDeleteOut>() + notify.namelen as usize
+                    && len == core::mem::size_of::<FuseNotifyDeleteOut>() + notify.namelen as usize
             }
             FUSE_NOTIFY_STORE => {
                 let notify: FuseNotifyStoreOut =
@@ -1312,12 +1469,15 @@ impl FuseConnection {
                 let header_len = core::mem::size_of::<FuseNotifyStoreOut>();
                 let valid = notify.nodeid != 0
                     && notify.padding == 0
-                    && body.len() == header_len + notify.size as usize;
+                    && len == header_len + notify.size as usize;
                 if valid {
                     let key = (notify.nodeid, notify.offset);
-                    let data = &body[header_len..];
                     // One too large to keep still replaces what was there.
-                    let data = (NotifyCache::cost(data) <= NOTIFY_DATA_MAX).then(|| data.to_vec());
+                    let data = if NotifyCache::cost(len - header_len) <= NOTIFY_DATA_MAX {
+                        Some(fetch_bytes(header_len, len - header_len, fetch)?)
+                    } else {
+                        None
+                    };
                     let mut cache = self.notify_cache.lock();
                     match data {
                         Some(data) if self.is_connected() => cache.store(key, data),
@@ -1333,7 +1493,7 @@ impl FuseConnection {
                 if notify.notify_unique == 0
                     || notify.nodeid == 0
                     || notify.padding != 0
-                    || body.len() != core::mem::size_of::<FuseNotifyRetrieveOut>()
+                    || len != core::mem::size_of::<FuseNotifyRetrieveOut>()
                 {
                     false
                 } else {
@@ -1355,9 +1515,9 @@ impl FuseConnection {
                     true
                 }
             }
-            FUSE_NOTIFY_RESEND => body.is_empty(),
+            FUSE_NOTIFY_RESEND => len == 0,
             FUSE_NOTIFY_INC_EPOCH => {
-                if body.is_empty() {
+                if len == 0 {
                     self.notify_epoch.fetch_add(1, Ordering::AcqRel);
                     true
                 } else {
@@ -1367,7 +1527,7 @@ impl FuseConnection {
             FUSE_NOTIFY_PRUNE => {
                 let notify: FuseNotifyPruneOut =
                     pod_from_bytes(body).ok_or(FsError::InvalidData)?;
-                if body.len() != core::mem::size_of::<FuseNotifyPruneOut>()
+                if len != core::mem::size_of::<FuseNotifyPruneOut>()
                     || notify.padding != 0
                     || notify.spare != 0
                 {
@@ -1386,32 +1546,25 @@ impl FuseConnection {
         }
     }
 
-    /// The daemon answered request `unique`. `None` if the answer is malformed:
-    /// its caller gets EIO.
-    fn answered(&self, unique: u64, error: i32, body: &[u8]) -> Option<()> {
-        const EIO: i32 = 5;
-        // Only a success has anything after the header.
-        let valid = error == 0 || body.is_empty();
-        let error = if valid { error } else { -EIO };
+    /// `fuse_request_end`: request `unique` ends with `error`, or with this
+    /// answer.
+    fn answered(&self, unique: u64, error: i32, body: Vec<u8>) {
         if self.complete_background(unique) {
-            return valid.then_some(());
+            return;
         }
         if let Some((kh, readiness, registered)) = self.poll_requests.lock().remove(&unique) {
             self.replies.lock().remove(&unique);
-            if error == 0 {
-                let out: FusePollOut = pod_from_bytes(body)?;
+            let out = pod_from_bytes::<FusePollOut>(&body).filter(|_| error == 0);
+            if let Some(out) = out {
                 readiness.store(out.revents, Ordering::Release);
                 self.poll_handles.lock().insert(kh, (readiness, registered));
             }
-            return valid.then_some(());
+            return;
         }
         let mut g = self.replies.lock();
         let wake = match g.get_mut(&unique) {
             Some(slot) if slot.reply.is_none() => {
-                slot.reply = Some(FuseReply {
-                    error,
-                    body: body.to_vec(),
-                });
+                slot.reply = Some(FuseReply { error, body });
                 if slot.interrupted {
                     // It is too late to tell the daemon.
                     self.interrupts.lock().retain(|&other| other != unique);
@@ -1425,24 +1578,19 @@ impl FuseConnection {
         if let Some(waker) = wake {
             waker.wake();
         }
-        valid.then_some(())
     }
 
     /// The daemon answered a FUSE_INTERRUPT for request `unique`, which it need
     /// not do: it has no such operation, or it has not seen the request yet and
     /// wants to be told again.
-    fn interrupt_answered(&self, unique: u64, error: i32, body: &[u8]) -> Option<()> {
+    fn interrupt_answered(&self, unique: u64, error: i32) {
         const EAGAIN: i32 = 11;
         const ENOSYS: i32 = 38;
-        if !body.is_empty() {
-            return None;
-        }
         if error == -ENOSYS {
             self.no_interrupt.store(true, Ordering::Release);
         } else if error == -EAGAIN {
             self.interrupt_delivered(unique);
         }
-        Some(())
     }
 
     /// Submit a request and await its reply. On success returns the reply
@@ -1676,7 +1824,8 @@ impl FuseConnection {
         if out.size == 0 {
             return Ok(Vec::new());
         }
-        self.request(opcode, nodeid, body(out.size)).await
+        self.request(opcode, nodeid, body(out.size.min(XATTR_MAX)))
+            .await
     }
 
     /// `fuse_removexattr`.
@@ -1971,28 +2120,49 @@ impl Drop for DevFuse {
     }
 }
 
-impl FileOps for DevFuse {
+impl MessageOps for DevFuse {
     /// Daemon read: hand back exactly one complete queued request.
     /// The syscall layer parks blocking reads while the queue is empty.
-    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            match self.conn.read_request(buf)? {
-                Some(n) => Ok(n),
-                None => Err(FsError::WouldBlock),
-            }
-        })
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError> {
+        self.conn.read_message(max, copy)
     }
 
     /// Daemon write: parse a reply (`fuse_out_header` + body) and complete
     /// the matching in-flight request, waking its parked VFS caller.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
+        // `fuse_get_dev`: nothing is mounted on it yet.
+        if !self.conn.installed.load(Ordering::Acquire) {
+            return Err(FsError::OperationNotPermitted);
+        }
+        self.conn.write_message(len, fetch)
+    }
+}
+
+impl FileOps for DevFuse {
+    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            self.read_message(buf.len(), &mut |message| {
+                buf[..message.len()].copy_from_slice(message);
+                Ok(())
+            })
+        })
+    }
+
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            // `fuse_get_dev`: nothing is mounted on it yet.
-            if !self.conn.installed.load(Ordering::Acquire) {
-                return Err(FsError::OperationNotPermitted);
-            }
-            self.conn.complete_reply(buf)
+            self.write_message(buf.len(), &mut |at, part| {
+                part.copy_from_slice(&buf[at..at + part.len()]);
+                Ok(())
+            })
         })
+    }
+
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
+        Some(self)
     }
 
     fn stat(&self) -> Stat {

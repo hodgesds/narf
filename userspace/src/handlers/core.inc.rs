@@ -14446,6 +14446,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     let moved = transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf);
     let (start, total) = match moved {
         Ok(moved) => moved,
+        Err(errno) if !is_write && handler_sys_read::waits_for_message(&endpoint, errno) => {
+            handler_sys_read::wait_for_message(ctx, &endpoint);
+            return;
+        }
         Err(narf_lib::errno::ERESTARTSYS) => {
             handler_sys_read::restart_read(ctx);
             return;
@@ -14564,6 +14568,18 @@ fn transfer_iovecs_at(
     is_write: bool,
     rwf: u64,
 ) -> Result<(u64, usize), i64> {
+    if let Some(device) = endpoint.ops.message_ops() {
+        let moved = if is_write {
+            handler_sys_write::write_message(endpoint, device, count, |at, part| {
+                handler_sys_writev::fill_from_iovecs(iovecs, at, part)
+            })?
+        } else {
+            handler_sys_read::read_message(device, count, |message| {
+                handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)
+            })?
+        };
+        return Ok((pos, moved));
+    }
     // Bounded staging, as in readv/writev: `import_rw_iovecs` caps the whole
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.

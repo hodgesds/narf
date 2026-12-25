@@ -40,9 +40,9 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, OpenedFile,
-    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
-    WallNs,
+    IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
+    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat,
+    UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1415,6 +1415,10 @@ impl FileOps for IdmappedFile {
 
     fn user_io(&self) -> Option<&dyn UserIo> {
         self.inner.user_io()
+    }
+
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
+        self.inner.message_ops()
     }
 
     fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {

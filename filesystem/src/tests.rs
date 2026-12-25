@@ -6085,14 +6085,14 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
         while !daemon_conn.has_request() {
             narf_scheduler::yield_now().await;
         }
-        let mut short = [0u8; 1];
+        let mut short = alloc::vec![0u8; crate::fuse::FUSE_MIN_READ_BUFFER - 1];
         if daemon_dev.read(0, &mut short).await != Err(FsError::InvalidData)
             || !daemon_conn.has_request()
         {
             OUTCOME.store(2, Ordering::Relaxed);
             return;
         }
-        let mut full = [0u8; 512];
+        let mut full = alloc::vec![0u8; crate::fuse::FUSE_MIN_READ_BUFFER];
         let n = match daemon_dev.read(0, &mut full).await {
             Ok(n) => n,
             Err(_) => {
@@ -6126,6 +6126,198 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_short_read_preserves_request);
+
+/// `fuse_dev_do_read`: a request that does not fit the server's buffer fails for
+/// its caller, and so does one that could not be copied there. The server gets
+/// the next one.
+fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode, FUSE_MIN_READ_BUFFER};
+    use crate::fuse_conn::{DevFuse, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let dev = DevFuse::open_new();
+    let Some(conn) = DevFuse::connection_of(&dev) else {
+        return TestResult::Fail("/dev/fuse has no connection");
+    };
+    let Some(device) = dev.message_ops() else {
+        return TestResult::Fail("/dev/fuse does not pass whole messages");
+    };
+    let fs = FuseFs::new("fuse-undeliverable", Arc::clone(&conn));
+    let root = fs.root();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let value = alloc::vec![1u8; 64 * 1024];
+    let mut long = root.set_xattr("user.narf", &value, 0);
+    let mut next = Box::pin(conn.request_syncfs());
+    if long.as_mut().poll(&mut cx).is_ready() || next.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a request was done before its answer");
+    }
+    let mut opcode = 0;
+    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |message| {
+        opcode = pod_from_bytes::<FuseInHeader>(message).map_or(0, |header| header.opcode);
+        Err(FsError::BadAddress)
+    });
+    if read != Err(FsError::BadAddress) || opcode != FuseOpcode::Syncfs as u32 {
+        return TestResult::Fail("a request that is too long kept the one behind it");
+    }
+    if long.as_mut().poll(&mut cx) != Poll::Ready(Err(FsError::ArgumentListTooLong)) {
+        return TestResult::Fail("an attribute value too long for the server was not E2BIG");
+    }
+    if next.as_mut().poll(&mut cx) != Poll::Ready(Err(FsError::Io(narf_block::BlockError::IOError)))
+    {
+        return TestResult::Fail("a request that could not be copied was not EIO");
+    }
+    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_| Ok(()));
+    if empty != Err(FsError::WouldBlock) {
+        return TestResult::Fail("a request that ended is still queued");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_undeliverable_requests_end);
+
+/// `fuse_copy_out_args`: an answer is as long as the request asked for. Any
+/// other is EINVAL to the server and EIO to the caller, and so ends one that
+/// could not be copied from the server.
+fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseGetxattrIn, FuseGetxattrOut, FuseInHeader, FuseOutHeader,
+    };
+    use crate::fuse_conn::{DevFuse, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::task::{Context, Poll, Waker};
+    const EIO: Result<alloc::vec::Vec<u8>, FsError> =
+        Err(FsError::Io(narf_block::BlockError::IOError));
+
+    let dev = DevFuse::open_new();
+    let Some(conn) = DevFuse::connection_of(&dev) else {
+        return TestResult::Fail("/dev/fuse has no connection");
+    };
+    let Some(device) = dev.message_ops() else {
+        return TestResult::Fail("/dev/fuse does not pass whole messages");
+    };
+    let fs = FuseFs::new("fuse-answers", Arc::clone(&conn));
+    let root = fs.root();
+    let mut cx = Context::from_waker(Waker::noop());
+    let next = || {
+        let request = conn.dequeue_request()?;
+        let header: FuseInHeader = pod_from_bytes(&request)?;
+        let body = &request[core::mem::size_of::<FuseInHeader>()..];
+        Some((header.unique, pod_from_bytes::<FuseGetxattrIn>(body)?.size))
+    };
+
+    let size = pod_as_bytes(&FuseGetxattrOut {
+        size: 3,
+        padding: 0,
+    });
+    // An answer to the question for the size and one with the value, what the
+    // server is told about the second, and what the caller gets.
+    let cases: [(&[u8], Result<(), FsError>, _); 3] = [
+        (b"bar", Ok(()), Ok(b"bar".to_vec())),
+        (b"ba", Ok(()), Ok(b"ba".to_vec())),
+        (b"barn", Err(FsError::InvalidData), EIO),
+    ];
+    for (value, told, got) in cases {
+        let mut get = root.get_xattr("user.narf");
+        let mut pending = get.as_mut().poll(&mut cx).is_pending();
+        let Some((unique, 0)) = next() else {
+            return TestResult::Fail("the size of an attribute was not asked for");
+        };
+        pending &= conn.complete_reply(&fuse_reply(unique, 0, &size)).is_ok()
+            && get.as_mut().poll(&mut cx).is_pending();
+        let Some((unique, 3)) = next() else {
+            return TestResult::Fail("the value of an attribute was not asked for");
+        };
+        let said = conn.complete_reply(&fuse_reply(unique, 0, value));
+        if !pending || said.map(|_| ()) != told || get.as_mut().poll(&mut cx) != Poll::Ready(got) {
+            return TestResult::Fail("the length of an answer was not judged by its request");
+        }
+    }
+
+    // A structure has one length.
+    let mut get = root.get_xattr("user.narf");
+    let _ = get.as_mut().poll(&mut cx);
+    let Some((unique, 0)) = next() else {
+        return TestResult::Fail("no request for a structure");
+    };
+    if conn.complete_reply(&fuse_reply(unique, 0, &size[..4])) != Err(FsError::InvalidData)
+        || get.as_mut().poll(&mut cx) != Poll::Ready(EIO)
+    {
+        return TestResult::Fail("half a structure was taken for an answer");
+    }
+
+    // The body is copied once the header is known to answer something.
+    let fetched = core::cell::Cell::new(0);
+    let write = |unique: u64, len: usize| {
+        let header = pod_as_bytes(&FuseOutHeader {
+            len: len as u32,
+            error: 0,
+            unique,
+        });
+        fetched.set(0);
+        device.write_message(len, &mut |at, part| {
+            fetched.set(fetched.get() + 1);
+            match header.get(at..at + part.len()) {
+                Some(bytes) => {
+                    part.copy_from_slice(bytes);
+                    Ok(())
+                }
+                None => Err(FsError::BadAddress),
+            }
+        })
+    };
+    let mut get = root.get_xattr("user.narf");
+    let _ = get.as_mut().poll(&mut cx);
+    let Some((unique, 0)) = next() else {
+        return TestResult::Fail("no request for an answer that faults");
+    };
+    if write(0x1000, 1 << 30) != Err(FsError::NotFound) {
+        return TestResult::Fail("a long answer to no request must be ENOENT");
+    }
+    if write(unique, 24) != Err(FsError::BadAddress)
+        || get.as_mut().poll(&mut cx) != Poll::Ready(EIO)
+        || write(unique, 24) != Err(FsError::NotFound)
+    {
+        return TestResult::Fail("an answer that could not be copied did not end its request");
+    }
+    if fetched.get() != 1 {
+        return TestResult::Fail("more than the header of an answer to no request was copied");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_answers_are_as_long_as_asked);
+
+/// One read takes 4096 forgets at most, however long its buffer is.
+fn smoke_fs_fuse_one_read_takes_a_bounded_batch() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseBatchForgetIn, FuseForgetIn, FuseInHeader, FuseOpcode,
+    };
+    use crate::fuse_conn::FuseConnection;
+
+    let conn = FuseConnection::new();
+    let forget = pod_as_bytes(&FuseForgetIn { nlookup: 1 });
+    for nodeid in 0..5000 {
+        conn.submit_noreply(FuseOpcode::Forget, nodeid + 2, &forget);
+    }
+    for expected in [4096, 904] {
+        let request = conn.dequeue_request().unwrap_or_default();
+        let batch = request
+            .get(core::mem::size_of::<FuseInHeader>()..)
+            .and_then(pod_from_bytes::<FuseBatchForgetIn>);
+        if batch.map(|batch| batch.count) != Some(expected) {
+            return TestResult::Fail("a read took more or fewer forgets than one batch");
+        }
+    }
+    if conn.has_request() {
+        return TestResult::Fail("a forget was left over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_one_read_takes_a_bounded_batch);
 
 /// Cancelling an operation already read by the daemon emits FUSE_INTERRUPT
 /// naming the original request unique ID.
