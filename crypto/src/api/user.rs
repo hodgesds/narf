@@ -127,6 +127,50 @@ pub fn registered() -> Vec<UserAlgRecord> {
         .collect()
 }
 
+/// A place among the registrations, for a listing that is made in pieces: behind
+/// the one of `driver`, which was number `index`. The default is before the first.
+#[derive(Clone, Debug, Default)]
+pub struct RegisteredPlace {
+    index: usize,
+    driver: Option<String>,
+}
+
+/// The next few of [`registered`] behind `place`, each with the place behind it.
+/// None when there are no more.
+pub fn registered_behind(place: &RegisteredPlace) -> Vec<(RegisteredPlace, UserAlgRecord)> {
+    const TAKEN: usize = 16;
+    ensure_generic();
+    let algs = ALGS.lock();
+    let retired = RETIRED.lock();
+    let is_last = |e: &Entry| Some(e.info.driver.as_str()) == place.driver.as_deref();
+    let first = match place.driver {
+        None => 0,
+        Some(_) if algs.get(place.index).is_some_and(|e| is_last(e)) => place.index + 1,
+        // Those behind one that is gone moved up to its place.
+        Some(_) => algs
+            .iter()
+            .position(|e| is_last(e))
+            .map_or(place.index, |at| at + 1),
+    };
+    algs.iter()
+        .enumerate()
+        .skip(first)
+        .take(TAKEN)
+        .map(|(index, e)| {
+            let at = RegisteredPlace {
+                index,
+                driver: Some(e.info.driver.as_str().into()),
+            };
+            let record = UserAlgRecord {
+                info: e.info.clone(),
+                state: e.state,
+                users: users_locked(&algs, &retired, e),
+            };
+            (at, record)
+        })
+        .collect()
+}
+
 /// Use count of the registration `driver` (see [`UserAlgRecord::users`]).
 pub fn users(driver: &str) -> Option<u32> {
     let algs = ALGS.lock();

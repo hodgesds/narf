@@ -1364,6 +1364,32 @@ rather than changing the initial namespace.
 
 ### 3.6 Linux rtnetlink compatibility
 
+**Netlink dumps** (`netlink_dump`, Linux `net/netlink/af_netlink.c`). A listing of
+any family is made one datagram at a time, the next one when its reader has taken
+the one before. A family gives a `Walk`: `start(reader)` before the first pass,
+whose error is the `NLMSG_ERROR` to the request, and
+`pass(&mut Skb, &mut Callback, reader)`, which puts messages into the datagram and
+keeps the place of the last one, so that the next pass goes on behind it.
+`EMSGSIZE` says that there is more; any other error, like the end, is the i32 of
+`NLMSG_DONE`. `Dump::new(seq, walk)` is the callback of a socket, `start` begins,
+`next_datagram(max_recvmsg_len, portid, ext_ack, reader)` makes the next one and
+`ended` says that it was the last. A datagram has room for 3776 bytes
+(`NLMSG_GOODSIZE`), or for what the reader's largest buffer had, up to 32448; a
+message that is larger than that room gets the largest, and one that does not fit
+there ends the dump with `EMSGSIZE`. `Callback::seq` is the generation of what is
+listed: `Skb::put_checked` and `NLMSG_DONE` have `NLM_F_DUMP_INTR` when it moved
+since the last message (`nl_dump_check_consistent`). `NLMSG_DONE` has a datagram of
+its own where Linux gives it one (`Walk::done_apart`). `Reader` is the reading task:
+a scheduling point between pieces, and the namespace names of its socket.
+`Answer` is what a family answers a request with: `Messages` or a `Dump`, whose
+`into_messages(ext_ack, reader)` makes all of it for a caller that is no socket.
+A walk holds a table lock for a bounded number of entries and finds its place
+again without going over those before it: a trie by prefix, a sorted map by key, a
+list by the entry's number or, if the list changed, by the entry. An entry that is
+there all along is listed once, whatever comes or goes in between. LINUX-GAP: the
+devices of all namespaces are in one list, which a page of a dump looks through
+256 at a time.
+
 `NETLINK_ROUTE` provides Linux wire-compatible dumps for
 `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_GETNEIGH`, and
 `RTM_GETRULE`, plus `RTM_GETQDISC`. Replies expose the interface registry,
@@ -2725,7 +2751,7 @@ flag filter, as `struct crypto_user_alg` (module `kernel`, `cru_refcnt` = 2 +
 users: the lookup holds one; a dump reports 1 + users) plus `CRYPTOCFGA_PRIORITY_VAL` and the type's report attribute
 (`REPORT_HASH` for every hash, `REPORT_BLKCIPHER`, `REPORT_AEAD`,
 `REPORT_RNG`, `REPORT_AKCIPHER`, `REPORT_KPP`, `REPORT_SIG`; a KEM has
-none); with `NLM_F_DUMP` it reports every registration, one datagram each,
+none); with `NLM_F_DUMP` it reports every registration, as it is read,
 then `NLMSG_DONE`. `cru_flags` carries the `CRYPTO_ALG_TYPE_*` bits,
 `CRYPTO_ALG_TESTED` for a passed self-test, `CRYPTO_ALG_ASYNC |
 CRYPTO_ALG_KERN_DRIVER_ONLY` for an offload driver and `CRYPTO_ALG_INSTANCE`
@@ -3165,7 +3191,9 @@ encapsulations).
   does not bind an IPv6 outer route; ICMPv6 errors reach only a local
   sender through `lo`.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
-  `userspace/src/socket/xfrm.rs`. `sock::user_policy` is
+  `userspace/src/socket/xfrm.rs`; `netlink::answer` answers one request, and a
+  listing of SAs or policies is made as it is read, the newest first
+  (`xfrm_state_walk`, `xfrm_policy_walk`). `sock::user_policy` is
   `xfrm_user_policy`: the netlink key manager compiles
   `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY` (an `xfrm_userpolicy_info` and
   templates), then PF_KEY's `key::compile_policy` compiles

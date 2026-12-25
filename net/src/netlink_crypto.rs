@@ -43,18 +43,21 @@
 //! The four writes need `CAP_NET_ADMIN` in the initial user namespace held
 //! by both the socket's opener and the sender (`netlink_capable`).
 //!
-//! Each reply is its own datagram, a dump ends in `NLMSG_DONE`, and errors
+//! Each reply is its own datagram, a dump is read in pieces, and errors
 //! and requested acknowledgements are `NLMSG_ERROR` as `netlink_ack` builds
 //! them (the request echoed unless `NETLINK_CAP_ACK` is set).
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use narf_crypto::api::{
     user::{self as cuser, UserAlgRecord},
     CryptoError, Kind, TestState,
 };
+
+use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk};
 
 /// `NETLINK_CRYPTO`.
 pub const NETLINK_CRYPTO: u32 = 21;
@@ -101,6 +104,7 @@ const NLMSG_HDRLEN: usize = 16;
 const NLA_HDRLEN: usize = 4;
 const NLA_TYPE_MASK: u16 = !(0x8000 | 0x4000);
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(test, feature = "kernel-test"))]
 const NLMSG_DONE: u16 = 3;
 /// `NLMSG_MIN_TYPE`: types below it are netlink control messages.
 const NLMSG_MIN_TYPE: u16 = 0x10;
@@ -405,32 +409,44 @@ fn kinds_for(cru_type: u32, cru_mask: u32) -> impl Iterator<Item = Kind> {
     .filter(move |k| (type_bits(*k) ^ cru_type) & cru_mask & CRYPTO_ALG_TYPE_MASK == 0)
 }
 
+/// `crypto_dump_report`.
+struct Registrations {
+    seq: u32,
+    place: cuser::RegisteredPlace,
+}
+
+impl Walk for Registrations {
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        loop {
+            let records = cuser::registered_behind(&self.place);
+            if records.is_empty() {
+                return Ok(());
+            }
+            for (at, rec) in records {
+                // It walks the list without taking a reference: the
+                // registration's own plus the users'.
+                let refcnt = rec.users.saturating_add(1);
+                let report = report_payload(&rec, refcnt);
+                let message = frame(CRYPTO_MSG_GETALG, NLM_F_MULTI, self.seq, &report);
+                skb.put(&message, 0)?;
+                self.place = at;
+            }
+            reader.cond_resched();
+        }
+    }
+}
+
 /// One request's outcome: replies to queue, then the status `netlink_ack`
-/// reports (`None` for a dump, which is never acknowledged).
-fn handle(request: &[u8], ctx: RequestContext, out: &mut Vec<Vec<u8>>) -> Option<i32> {
+/// reports.
+fn handle(request: &[u8], ctx: RequestContext, out: &mut Vec<Vec<u8>>) -> i32 {
     let kind = u16::from_ne_bytes([request[4], request[5]]);
     let flags = u16::from_ne_bytes([request[6], request[7]]);
     let seq = u32::from_ne_bytes([request[8], request[9], request[10], request[11]]);
     if flags & NLM_F_REQUEST == 0 || kind < NLMSG_MIN_TYPE {
-        return Some(0);
+        return 0;
     }
     if kind > CRYPTO_MSG_MAX {
-        return Some(EINVAL);
-    }
-    if kind == CRYPTO_MSG_GETALG && flags & NLM_F_DUMP != 0 {
-        for rec in cuser::registered() {
-            // `crypto_dump_report` walks the list without taking a
-            // reference: the registration's own plus the users'.
-            let refcnt = rec.users.saturating_add(1);
-            out.push(frame(
-                CRYPTO_MSG_GETALG,
-                NLM_F_MULTI,
-                seq,
-                &report_payload(&rec, refcnt),
-            ));
-        }
-        out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
-        return None;
+        return EINVAL;
     }
     let payload = &request[NLMSG_HDRLEN..];
     let hdrlen = if kind == CRYPTO_MSG_DELRNG {
@@ -439,13 +455,13 @@ fn handle(request: &[u8], ctx: RequestContext, out: &mut Vec<Vec<u8>>) -> Option
         CRYPTO_USER_ALG_LEN
     };
     if payload.len() < hdrlen {
-        return Some(EINVAL);
+        return EINVAL;
     }
     let priority = match priority_attr(&payload[align(hdrlen).min(payload.len())..]) {
         Ok(p) => p,
-        Err(e) => return Some(e),
+        Err(e) => return e,
     };
-    Some(match kind {
+    match kind {
         CRYPTO_MSG_GETALG => report(payload, seq, out),
         CRYPTO_MSG_UPDATEALG => update(payload, priority, ctx),
         CRYPTO_MSG_DELALG => delete(payload, ctx),
@@ -455,7 +471,7 @@ fn handle(request: &[u8], ctx: RequestContext, out: &mut Vec<Vec<u8>>) -> Option
         CRYPTO_MSG_DELRNG if !ctx.admin => EPERM,
         CRYPTO_MSG_DELRNG => 0,
         _ => ENOTSUPP,
-    })
+    }
 }
 
 /// `crypto_report`.
@@ -577,16 +593,27 @@ pub fn build_replies(datagram: &[u8], ctx: RequestContext) -> Vec<Vec<u8>> {
         if len < NLMSG_HDRLEN || len > rest.len() {
             break;
         }
-        let request = &rest[..len];
-        let flags = u16::from_ne_bytes([request[6], request[7]]);
-        if let Some(err) = handle(request, ctx, &mut out) {
-            if flags & NLM_F_ACK != 0 || err != 0 {
-                out.push(ack(err, request, ctx.cap_ack));
-            }
-        }
+        out.append(&mut answer(&rest[..len], ctx).into_messages(false, &NoSocket));
         rest = &rest[align(len).min(rest.len())..];
     }
     out
+}
+
+/// The answer to `request`, one whole message.
+pub fn answer(request: &[u8], ctx: RequestContext) -> Answer {
+    let kind = u16::from_ne_bytes([request[4], request[5]]);
+    let flags = u16::from_ne_bytes([request[6], request[7]]);
+    if kind == CRYPTO_MSG_GETALG && flags & NLM_F_REQUEST != 0 && flags & NLM_F_DUMP != 0 {
+        let seq = u32::from_ne_bytes([request[8], request[9], request[10], request[11]]);
+        let place = cuser::RegisteredPlace::default();
+        return Answer::Dump(Dump::new(seq, Box::new(Registrations { seq, place })));
+    }
+    let mut out = Vec::new();
+    let err = handle(request, ctx, &mut out);
+    if flags & NLM_F_ACK != 0 || err != 0 {
+        out.push(ack(err, request, ctx.cap_ack));
+    }
+    Answer::Messages(out)
 }
 
 /// Build a request: `struct crypto_user_alg` naming `name` / `driver`, plus

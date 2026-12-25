@@ -159,8 +159,15 @@ impl Policies {
         }
         self.thresholds = thresholds;
         self.trees.clear();
-        for held in self.all.drain(|_| true) {
-            self.put(held.dir, held.rank, held.pol);
+        // They stay as old as they are.
+        for at in 0..self.all.len() as u32 {
+            let held = self.all.item_mut(at).clone();
+            let exact = self.exact(held.kind(), &Prefixes::of(&held.pol.sel));
+            self.all.item_mut(at).exact = exact;
+            self.all.rehash(at, BY_DST);
+            if exact.is_none() {
+                self.put_in_tree(&held);
+            }
         }
     }
 
@@ -192,34 +199,39 @@ impl Policies {
         ]))
     }
 
-    fn put(&mut self, dir: u8, rank: Rank, pol: Arc<XfrmPolicy>) {
-        let (kind, p) = (pol.kind(dir), Prefixes::of(&pol.sel));
+    /// Add `held`, which has no hash of its addresses, to the trees.
+    fn put_in_tree(&mut self, held: &Held) {
+        let (kind, p) = (held.kind(), Prefixes::of(&held.pol.sel));
         let held = Held {
-            exact: self.exact(kind, &p),
-            pol,
-            dir,
-            rank,
+            exact: None,
+            ..held.clone()
         };
-        if held.exact.is_none() {
-            let tree = self.trees.entry(kind).or_default();
-            if tree.find(p.daddr, p.dlen).is_none() {
-                tree.insert(p.daddr, p.dlen, BySource::new(), |_| 0);
-            }
-            if let Some(at) = tree.find(p.daddr, p.dlen) {
-                for by_source in tree.items_mut(at) {
-                    by_source.insert(p.saddr, p.slen, held.clone(), |there| {
-                        there.partition_point(|h| h.rank < rank)
-                    });
-                }
+        let tree = self.trees.entry(kind).or_default();
+        if tree.find(p.daddr, p.dlen).is_none() {
+            tree.insert(p.daddr, p.dlen, BySource::new(), |_| 0);
+        }
+        if let Some(at) = tree.find(p.daddr, p.dlen) {
+            for by_source in tree.items_mut(at) {
+                by_source.insert(p.saddr, p.slen, held.clone(), |there| {
+                    there.partition_point(|h| h.rank < held.rank)
+                });
             }
         }
-        self.all.insert(held);
     }
 
     /// Add `pol`, whose index and position are set.
     pub(super) fn add(&mut self, dir: u8, pol: Arc<XfrmPolicy>) {
         self.count[usize::from(dir)] += 1;
-        self.put(dir, rank(&pol), pol);
+        let held = Held {
+            exact: self.exact(pol.kind(dir), &Prefixes::of(&pol.sel)),
+            rank: rank(&pol),
+            pol,
+            dir,
+        };
+        if held.exact.is_none() {
+            self.put_in_tree(&held);
+        }
+        self.all.insert(held);
     }
 
     /// Where `pol` is in `all`.
@@ -396,6 +408,12 @@ impl Policies {
         self.all
             .chain(BY_INDEX, index_hash(index))
             .any(|(_, h)| h.pol.index() == index)
+    }
+
+    /// The policies that were added before the one with the number `than`, the
+    /// newest first, each with its number and direction (`xfrm_policy_walk`).
+    pub(super) fn older(&self, than: u64) -> impl Iterator<Item = (u64, u8, &Arc<XfrmPolicy>)> {
+        self.all.older(than).map(|(at, h)| (at, h.dir, &h.pol))
     }
 
     /// Every policy with its direction and rank, in no order.

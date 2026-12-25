@@ -482,6 +482,77 @@ fn smoke_xfrm_netlink_policy_round_trip() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_netlink_policy_round_trip);
 
+/// The messages of the dump that `request` starts, each datagram on its own;
+/// `between` runs behind the first.
+fn dumped(ns: u64, request: &[u8], between: impl FnOnce(&[Vec<u8>])) -> Vec<Vec<Vec<u8>>> {
+    use crate::netlink_dump::{messages, Answer, NoSocket};
+    let mut between = Some(between);
+    let mut datagrams = Vec::new();
+    if let Answer::Dump(mut dump) = super::netlink::answer(ns, true, 777, request) {
+        while !dump.ended() {
+            let datagram = dump.next_datagram(0, 777, false, &NoSocket);
+            let listed = messages(&datagram.messages).filter(|m| rd_u16(m, 4) != 3);
+            let listed: Vec<Vec<u8>> = listed.map(<[u8]>::to_vec).collect();
+            if let Some(between) = between.take() {
+                between(&listed);
+            }
+            datagrams.push(listed);
+        }
+    }
+    datagrams
+}
+
+/// A dump of SAs or of policies in several datagrams lists each once, the newest
+/// first, whatever is taken out, added or put elsewhere in between.
+fn smoke_xfrm_netlink_dump_goes_on_where_it_was() -> TestResult {
+    in_ns(97, |ns| {
+        const COUNT: u8 = 60;
+        let info = |n: u32| sa(IPPROTO_AH, 0x2000 + n, 0, AF_INET, &A, &B, 0, 0);
+        let hmac = alg("hmac(sha1)", AH_KEY, None);
+        for n in 0..u32::from(COUNT) {
+            let added = add_sa(ns, &info(n), &[(XFRMA_ALG_AUTH, &hmac)]);
+            check!(added == 0, "NEWSA");
+        }
+        let spi = |m: &Vec<u8>| u32::from_be_bytes([m[88], m[89], m[90], m[91]]) - 0x2000;
+        let request = msg(XFRM_MSG_GETSA, NLM_F_DUMP, &[], &[]);
+        let listed = dumped(ns, &request, |first| {
+            let last = first.last().map_or(0, spi);
+            if let Some(x) = state(ns, &info(last)) {
+                super::net(ns).state_delete(&x);
+            }
+            add_sa(ns, &info(1000), &[(XFRMA_ALG_AUTH, &hmac)]);
+        });
+        check!(listed.len() > 2, "more than one datagram of SAs");
+        let spis = listed.concat().iter().map(spi).collect::<Vec<_>>();
+        check!(
+            spis.iter().copied().eq((0..u32::from(COUNT)).rev()),
+            "each SA once, the newest first"
+        );
+
+        let t = esp_tmpl(XFRM_MODE_TRANSPORT, &[0; 4], &[0; 4]);
+        for n in 0..COUNT {
+            let mut p = policy_info(XFRM_POLICY_OUT, 100, 0);
+            p[..4].copy_from_slice(&[10, 0, 0, n]);
+            p[42] = 32;
+            let new = msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, &p, &[(XFRMA_TMPL, &t)]);
+            check!(errno(&req(ns, &new)) == 0, "NEWPOLICY");
+        }
+        let request = msg(XFRM_MSG_GETPOLICY, NLM_F_DUMP, &[], &[]);
+        let listed = dumped(ns, &request, |_| {
+            let mut spd = super::net(ns).spd.lock();
+            spd.pols.set_thresholds([(0, 32), (64, 64)]);
+        });
+        check!(listed.len() > 2, "more than one datagram of policies");
+        let hosts = listed.concat().iter().map(|m| m[19]).collect::<Vec<_>>();
+        check!(
+            hosts.iter().copied().eq((0..COUNT).rev()),
+            "each policy once, the newest first"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_netlink_dump_goes_on_where_it_was);
+
 /// ALLOCSPI makes a larval SA that UPDSA completes; an outbound packet
 /// with a policy but no SA sends ACQUIRE and leaves a larval SA.
 fn smoke_xfrm_allocspi_and_acquire() -> TestResult {
