@@ -117,6 +117,12 @@ impl PeerTimers {
         self.last_sent_handshake = None;
     }
 
+    /// `wg_noise_reset_last_sent_handshake`: the last initiation does not hold
+    /// the next one back.
+    pub fn forget_last_initiation(&mut self) {
+        self.last_sent_handshake = None;
+    }
+
     pub fn is_running(&self) -> bool {
         self.running
     }

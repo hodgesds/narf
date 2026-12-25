@@ -316,13 +316,12 @@ fn swap_clock_page(
     page: Option<PhysAddr>,
 ) -> Result<(), AddressSpaceError> {
     let is_vvar = |at: u64| {
-        space.lookup(VirtAddr::new(at)).is_some_and(|region| {
+        let at = VirtAddr::new(at);
+        space.mapping_at(at).is_some_and(|region| {
             // Its flags can have changed: mprotect(2), and what a tracer
             // does to follow writes.
-            region.len == 0x1000
-                && region.perms.contains(RegionPerms::SHARED)
-                && region.backing_at(0) == vvar
-        })
+            region.len == 0x1000 && region.perms.contains(RegionPerms::SHARED)
+        }) && space.page_backing(at).is_some_and(|(_, phys)| phys == vvar)
     };
     // The page that a program finds first: the vvar page or a namespace's. An
     // IA-32 program has neither, and any program may have unmapped it.
@@ -333,7 +332,7 @@ fn swap_clock_page(
     // A program can have changed the namespace's page and its flags. It has no
     // other way to a private mapping with LOCK_EXEMPT and COW.
     let is_timens = space
-        .lookup(VirtAddr::new(VVAR_VADDR))
+        .mapping_at(VirtAddr::new(VVAR_VADDR))
         .is_some_and(|region| {
             let special = RegionPerms(RegionPerms::COW.0 | RegionPerms::LOCK_EXEMPT.0);
             region.len == 0x1000
@@ -376,7 +375,7 @@ fn swap_clock_page(
     if !is_vvar(TIMENS_VVAR_VADDR) {
         // Outside where mmap(2) looks for room, so only MAP_FIXED can have put
         // something there. That stays.
-        if space.lookup(VirtAddr::new(TIMENS_VVAR_VADDR)).is_some() {
+        if space.mapping_at(VirtAddr::new(TIMENS_VVAR_VADDR)).is_some() {
             return Err(AddressSpaceError::Overlap);
         }
         place(TIMENS_VVAR_VADDR, VVAR_PERMS, vvar)?;

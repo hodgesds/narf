@@ -9,10 +9,17 @@
 //! overlay, unwind), executes the socket seams the same way
 //! ([`socket_exec`]: create at the exact fd, v6only, bind,
 //! sockname verification, listen, recorded shutdown, unwind),
-//! and builds the restorer blob's sigreturn frame
-//! ([`restorer`]). Fork/stdio/signals/resume integration is the
-//! remaining #4157 backend, so the crate alone still resumes no
-//! process by itself.
+//! builds the restorer blob's sigreturn frame
+//! ([`restorer`]), and resumes the process for real through
+//! the production backend ([`production`]: fork a stopped
+//! child, drive it step-by-step over a control pipe —
+//! stdio, mapped-file phases, sockets, signals — then a
+//! restorer blob that sets FS/GS and `rt_sigreturn`s into
+//! the checkpointed RIP, kill+reap on any failure). The
+//! acceptance fixture is generated in code ([`synthetic`]:
+//! a pinned-subset image set for a static process that
+//! prints its state digest on resume); a real `criu dump`
+//! fixture set is a follow-on validation, not claimed.
 //!
 //! Format grounding: upstream CRIU `criu/include/magic.h`,
 //! `criu/image.c` (`img_check_magic`/`img_write_magic`), and
@@ -49,12 +56,14 @@ pub mod mapped_exec;
 pub mod mapped_files;
 pub mod mm_core;
 pub mod pagemap;
+pub mod production;
 pub mod restore;
 pub mod restore_order;
 pub mod restore_seams;
 pub mod restorer;
 pub mod socket_exec;
 pub mod sockets;
+pub mod synthetic;
 pub mod tree_restore;
 
 use alloc::string::String;

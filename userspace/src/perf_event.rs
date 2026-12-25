@@ -23,7 +23,7 @@ use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::perf_limits::LIMITS;
 use narf_lib::sync::IrqSafeSpinLock;
 #[cfg(feature = "cgroup")]
-use narf_memory::KernelCharge;
+pub(crate) use narf_memory::KernelCharge;
 #[path = "perf_callchain.rs"]
 mod callchain;
 #[path = "perf_mmap.rs"]
@@ -144,11 +144,11 @@ static PERF_REGISTRY_STALE: AtomicBool = AtomicBool::new(false);
 /// Nothing is charged without memory cgroups.
 #[cfg(not(feature = "cgroup"))]
 #[derive(Debug, Default)]
-struct KernelCharge(());
+pub(crate) struct KernelCharge(());
 
 #[cfg(not(feature = "cgroup"))]
 impl KernelCharge {
-    fn current(_bytes: u64) -> Option<Self> {
+    pub(crate) fn current(_bytes: u64) -> Option<Self> {
         Some(Self(()))
     }
 }
