@@ -1455,6 +1455,18 @@ fn a_packed_context_admits_aligned_narrow_loads() {
 }
 
 #[test]
+fn the_context_bytes_a_program_loads_are_told() {
+    // `prog->aux->max_ctx_offset`.
+    let one = check_ctx(&[ldx(Size::W, 0, 1, 12), EXIT], PACKED).expect("one load");
+    assert_eq!(one.ctx_reads, 12..16);
+    let two = [ldx(Size::B, 0, 1, 9), ldx(Size::H, 0, 1, 2), EXIT];
+    let two = check_ctx(&two, PACKED).expect("two loads");
+    assert_eq!(two.ctx_reads, 2..10);
+    let none = check_ctx(&[mov(0, 0), EXIT], PACKED).expect("no load");
+    assert!(none.ctx_reads.is_empty());
+}
+
+#[test]
 fn a_packed_context_still_rejects_misaligned_and_out_of_range_loads() {
     for (size, off) in [
         (Size::W, 2),

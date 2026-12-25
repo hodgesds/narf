@@ -391,6 +391,7 @@ mod tests {
             cpus: topo.cpus_of(pmu),
             class: hw.class,
             hw,
+            branches: None,
         };
         let served = narf_lib::smp_call::serviced_count();
         let result = probe_counter(cpu, cycles, true, true, false);
