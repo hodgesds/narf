@@ -6038,6 +6038,37 @@ fn flush_irq_samples() {
     }
 }
 
+/// [`flush_irq_samples`] for the samples of `cpus` alone: waits for no drain that
+/// is at those of other CPUs.
+fn flush_samples_of(cpus: [usize; 2]) {
+    const WAIT_NS: u64 = 1_000_000;
+    if ACTIVE_PERF_EVENTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let marks = cpus.map(trace::Mark::of);
+    drain_irq_samples();
+    // Another drain may have taken these out of `SAMPLE_DRAIN_CPUS` and not have
+    // come to them yet.
+    let mask: CpuMask = cpus.into_iter().collect();
+    SAMPLE_DRAINERS.fetch_add(1, Ordering::AcqRel);
+    drain_irq_samples_active(&mask);
+    SAMPLE_DRAINERS.fetch_sub(1, Ordering::AcqRel);
+    // Whether somebody has a sample of `cpu` out of its slot now.
+    let is_at = |cpu: usize| {
+        sample_rings(cpu).is_some_and(|rings| {
+            (rings.samples.iter()).any(|pending| pending.state.load(Ordering::Acquire) == 1)
+        })
+    };
+    let start = narf_time::local_clock();
+    while !marks.iter().all(trace::Mark::drain) || cpus.into_iter().any(is_at) {
+        if narf_time::local_clock().saturating_sub(start) >= WAIT_NS {
+            return;
+        }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
 /// `ops`, taken from a descriptor, is about to be dropped. The samples that an
 /// event took go to its ring first, as Linux's overflow handler has put them
 /// there: the ring can outlast the event, in a mapping or as another event's.

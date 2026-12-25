@@ -23,7 +23,7 @@
 //! to every event with `defer_output` that hears of the task.
 
 use super::callchain::{frame_pointer, is_compat};
-use super::{copy_from_user, flush_irq_samples, records, SAMPLE_CPU_SLOTS};
+use super::{copy_from_user, flush_samples_of, records, SAMPLE_CPU_SLOTS};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_interrupts::InterruptedUserState;
@@ -103,6 +103,11 @@ impl Unwind {
                     .compare_exchange(known, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok())
     }
+}
+
+/// The CPU that gave `cookie`.
+fn cpu_of(cookie: u64) -> usize {
+    (cookie as u32).saturating_sub(1) as usize
 }
 
 /// An event with `attr` is being opened.
@@ -188,8 +193,9 @@ fn tell_pending(unwind: &Unwind, tid: u64) {
         );
     }
     // The samples with the cookie come first, as they do in Linux, whose
-    // overflow handler writes them itself.
-    flush_irq_samples();
+    // overflow handler writes them itself. They are of the CPU that gave it and
+    // of this one, but for a task that has been on a third since.
+    flush_samples_of([narf_lib::percpu::current_cpu(), cpu_of(cookie)]);
     records::on_deferred_callchain(tid, cookie, &frames);
 }
 
@@ -277,6 +283,9 @@ mod tests {
         let first = unwind.request(3, &count);
         if first != 4 | (3 << 32) || unwind.request(3, &count) != first {
             return TestResult::Fail("an entry to the kernel does not have one cookie");
+        }
+        if cpu_of(first) != 3 {
+            return TestResult::Fail("a cookie does not tell its CPU");
         }
         // It may be on another CPU by now.
         if unwind.request(5, &AtomicU32::new(0)) != first || unwind.reset() {

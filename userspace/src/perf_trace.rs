@@ -1529,6 +1529,46 @@ pub(super) fn drain() {
     }
 }
 
+/// How far the rings of a CPU were written at some time.
+pub(super) struct Mark {
+    cpu: usize,
+    head: u64,
+    outputs: [u64; 2],
+}
+
+impl Mark {
+    /// Those of `cpu` now.
+    pub(super) fn of(cpu: usize) -> Self {
+        Self {
+            cpu,
+            head: (CPUS.get(cpu)).map_or(0, |this| this.head.load(Ordering::SeqCst)),
+            outputs: output::heads(cpu),
+        }
+    }
+
+    /// Whether everything up to here is in the events' rings.
+    fn is_reached(&self) -> bool {
+        (CPUS.get(self.cpu)).is_none_or(|this| is_read(&this.tail, self.head))
+            && output::are_read(self.cpu, &self.outputs)
+    }
+
+    /// Put everything up to here in the events' rings. `false` if somebody else
+    /// still does. Callers as for [`drain`].
+    pub(super) fn drain(&self) -> bool {
+        if self.is_reached() {
+            return true;
+        }
+        drain_cpus(self.cpu..self.cpu + 1);
+        self.is_reached()
+    }
+}
+
+/// Whether a ring that is read up to `tail` is read up to `head`, or past it.
+/// Neither is ever set back.
+fn is_read(tail: &AtomicU64, head: u64) -> bool {
+    tail.load(Ordering::Acquire).wrapping_sub(head) as i64 >= 0
+}
+
 /// For a caller that holds no lock, after it made events: empty this CPU's ring
 /// if it is filling up.
 pub(crate) fn relieve() {

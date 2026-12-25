@@ -259,6 +259,22 @@ pub(super) fn pending() -> bool {
         .any(|outputs| !outputs.is_empty())
 }
 
+/// How far the rings of `cpu` are written.
+pub(super) fn heads(cpu: usize) -> [u64; 2] {
+    OUTPUTS.get(cpu).map_or([0; 2], |pair| {
+        (pair.each_ref()).map(|outputs| outputs.head.load(Ordering::SeqCst))
+    })
+}
+
+/// Whether the rings of `cpu` are read up to `heads`.
+pub(super) fn are_read(cpu: usize, heads: &[u64; 2]) -> bool {
+    OUTPUTS.get(cpu).is_none_or(|pair| {
+        pair.iter()
+            .zip(heads)
+            .all(|(outputs, &head)| is_read(&outputs.tail, head))
+    })
+}
+
 /// [`super::drain_cpu`] for the outputs of `cpu`.
 pub(super) fn drain_cpu(cpu: usize, files: &mut Files) -> bool {
     let Some(pair) = OUTPUTS.get(cpu) else {

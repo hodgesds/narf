@@ -3829,7 +3829,8 @@ the kernel share a cookie. The stack is walked once for it, with page faults, as
 `unwind_user` does: up to 510 frames, only upwards and aligned. One
 `PERF_RECORD_CALLCHAIN_DEFERRED` with the cookie and the frames goes to each event
 with `defer_output` of the task, and of its CPU if the event is one that hears
-other side-band records (`is_sb_event`). aarch64 accepts both flags as Linux does
+other side-band records (`is_sb_event`). It comes after the samples that the CPU
+which gave the cookie and the current one had staged (`flush_samples_of`). aarch64 accepts both flags as Linux does
 without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
