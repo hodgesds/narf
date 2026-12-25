@@ -13,8 +13,8 @@ Clean-room read/write MINIX filesystem driver for NARF. Supports V1
   chmod/chown/utimens, bitmap inode/zone allocation, cap-bound DMA
   via `narf_io`.
 - **Format limits:** owner ids are 16-bit (V1 gid 8-bit) and an id
-  the format cannot hold is refused rather than truncated: a
-  chown, and a create (`Overflow`), which then makes no file. Linux
+  the format cannot hold is refused (`Overflow`) rather than
+  truncated, by a chown and by a create, which then makes nothing. Linux
   stores 65534 for a uid above 65535;
   a new name with more bytes than an entry holds (14, 30 or 60) is
   `NameTooLong`; timestamps are whole seconds.

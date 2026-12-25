@@ -3830,6 +3830,17 @@ impl DirOps for FuseDir {
         })
     }
 
+    /// `fuse_symlink`. As with a file, the owner is the server's to give.
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink(name, target)
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }

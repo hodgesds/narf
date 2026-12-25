@@ -638,6 +638,20 @@ impl DirOps for IdmappedDir {
         Box::pin(async move { Ok(self.file(self.inner.symlink(name, target).await?)) })
     }
 
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            let made = self.inner.symlink_with_owner(name, target, uid, gid);
+            Ok(self.file(made.await?))
+        })
+    }
+
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         self.inner.rename(old_name, new_name)
     }
