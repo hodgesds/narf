@@ -155,11 +155,15 @@ impl Unit {
         }
     }
 
+    /// `ata_dev_same_device`, with the sizes that the disk was published
+    /// with: transfers are counted in them.
     fn same_device(&self, class: Class, new: &Id) -> bool {
         self.class == class
             && ata_id::identify_model_string(&self.id) == ata_id::identify_model_string(new)
             && ata_id::identify_serial(&self.id) == ata_id::identify_serial(new)
-            && (class != Class::Ata || id::sectors(&self.id) == id::sectors(new))
+            && (class != Class::Ata
+                || id::sectors(&self.id) == id::sectors(new)
+                    && sector_bytes(&self.id) == sector_bytes(new))
     }
 }
 

@@ -39,6 +39,12 @@ narf-power        = { path = "../power" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
 [features]
+# [drivers.sound] "n"/"m" suppression (#4080): the built-in
+# initcall registration is skipped so a loaded .ko (or nothing)
+# owns the match; the ALSA core stays built in.
+hda-no-builtin = []
+acp-no-builtin = []
+snd-dummy-no-builtin = []
 kernel-test = [
     "narf-drivers-sound/kernel-test",
     "narf-drivers-audio-core/kernel-test",

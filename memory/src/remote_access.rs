@@ -209,7 +209,7 @@ impl AddressSpace {
         let Some(region) = regions.containing(page) else {
             return false;
         };
-        if regions.guard_pages.contains(&page) {
+        if regions.guard_pages.contains(page) {
             return false;
         }
         let phys = region.backing_at(((page - region.base.as_u64()) >> 12) as usize);
@@ -275,7 +275,7 @@ impl AddressSpace {
                         }
                         // MADV_GUARD_INSTALL marker: handle_pte_marker →
                         // VM_FAULT_SIGSEGV, so GUP fails.
-                        if regions.guard_pages.contains(&page) {
+                        if regions.guard_pages.contains(page) {
                             return false;
                         }
                         let index = ((page - region.base.as_u64()) >> 12) as usize;

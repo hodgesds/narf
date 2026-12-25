@@ -38,6 +38,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use narf_abi as abi;
+use narf_lib::tracepoint::syscalls as tracepoint_calls;
 
 // ── TrapContext trait ───────────────────────────────────────────────
 //
@@ -3988,8 +3989,9 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
     #[cfg(target_arch = "aarch64")]
     let entry_pc = ctx.rip();
     #[cfg(target_arch = "aarch64")]
+    let reissued = ctx.returning_to_user() && svc_reissued(entry_pc);
+    #[cfg(target_arch = "aarch64")]
     let raw_n = if ctx.returning_to_user() {
-        let reissued = crate::ptrace::any_tracees() && svc_reissued(entry_pc);
         match crate::ptrace::syscall_entry(ctx, u64::from(raw_n), reissued) {
             crate::ptrace::Entry::Run(nr) => match u32::try_from(nr) {
                 Ok(nr) => nr,
@@ -4020,6 +4022,10 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
             svc_exit_work(ctx, raw_n, entry_pc);
             return;
         };
+        #[cfg(target_arch = "aarch64")]
+        if tracepoint_calls::enabled() {
+            crate::task_events::syscall_entered(ctx, nr, true, reissued);
+        }
         nr
     } else {
         raw_n
@@ -4113,19 +4119,26 @@ pub fn kernel_syscall_entry(num: u32, ctx: &mut dyn TrapContext) {
 #[cfg(target_arch = "aarch64")]
 fn svc_reissued(entry_pc: u64) -> bool {
     crate::user_task::current_user_task().is_some_and(|u| {
-        // SAFETY: the in-flight task's poller-pinned context; atomic swap.
-        unsafe { (*u).ptrace_reissue_pc.swap(0, Ordering::AcqRel) == entry_pc }
+        // SAFETY: the in-flight task's poller-pinned context; atomics only.
+        let reissue_pc = unsafe { &(*u).ptrace_reissue_pc };
+        // Only the task itself writes it.
+        let at = reissue_pc.load(Ordering::Acquire);
+        if at != 0 {
+            reissue_pc.store(0, Ordering::Release);
+        }
+        at == entry_pc && at != 0
     })
 }
 
-/// `syscall_exit_work`'s ptrace half for the `svc` call `nr` that returns to
-/// `entry_pc`: its exit stop. A call that parked and is rewound to run again
+/// `syscall_trace_exit` for the `svc` call `nr` that returns to `entry_pc`: its
+/// tracepoints, then its exit stop. A call that parked and is rewound to run again
 /// has not returned, unless a signal interrupts it: its tracer then sees the
 /// restart errno, and its next run is a new call. Signal delivery follows in
 /// the frame.
 #[cfg(target_arch = "aarch64")]
 fn svc_exit_work(ctx: &mut dyn TrapContext, nr: u32, entry_pc: u64) {
-    if !crate::ptrace::any_tracees() || !ctx.returning_to_user() {
+    let events = tracepoint_calls::enabled();
+    if !(events || crate::ptrace::any_tracees()) || !ctx.returning_to_user() {
         return;
     }
     let uctx = crate::user_task::current_user_task();
@@ -4139,12 +4152,19 @@ fn svc_exit_work(ctx: &mut dyn TrapContext, nr: u32, entry_pc: u64) {
         4,
     );
     if !restart_pending {
+        if events {
+            crate::task_events::syscall_exited(ctx, nr, true, None);
+        }
         crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
     } else if crate::handlers::has_interrupting_signal(crate::handlers::current_task_id()) {
         let kind = uctx.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
             // SAFETY: as above.
             unsafe { (*u).syscall_restart_kind.load(Ordering::Acquire) }
         });
+        if events {
+            let errno = crate::ptrace::restart_errno(u64::from(nr), kind);
+            crate::task_events::syscall_exited(ctx, nr, true, Some(errno));
+        }
         crate::ptrace::syscall_exit(ctx, u64::from(nr), Some(kind));
     } else if let Some(u) = uctx {
         // SAFETY: as above; atomic store only.
@@ -5049,6 +5069,9 @@ pub fn kernel_syscall_entry_plain_with_state(
             syscall_exit_work(&mut ctx, num, entry_rip, in_syscall);
             return ctx.ret;
         };
+        if tracepoint_calls::enabled() {
+            crate::task_events::syscall_entered(&ctx, nr, true, reissued_after_park());
+        }
         nr
     } else {
         num
@@ -5271,7 +5294,7 @@ pub fn kernel_syscall_entry_plain_with_state(
 }
 
 /// `syscall_exit_to_user_mode_work` for the system call `nr` that entered at
-/// `entry_rip`: its ptrace exit stop, then signal delivery. A call that parked
+/// `entry_rip`: its tracepoints, its ptrace exit stop, then signal delivery. A call that parked
 /// and is to run again (rewound to its instruction) has not returned, unless a
 /// signal or a stop interrupts it: its tracer then sees it return the restart
 /// errno, and its next run is a new call.
@@ -5285,7 +5308,8 @@ fn syscall_exit_work(
     entry_rip: u64,
     in_syscall: Option<*mut crate::user_task::UserTaskCtx>,
 ) {
-    // A dispatched call's ABI is the dispatcher's: no ptrace exit work.
+    let events = tracepoint_calls::enabled();
+    // A dispatched call's ABI is the dispatcher's: no trace exit work.
     let dispatched = crate::sud::take_on_dispatch();
     let restart_pending = !dispatched
         && syscall_frame_is_restart_pending(
@@ -5303,7 +5327,7 @@ fn syscall_exit_work(
     if dispatched {
         crate::handlers::default_signal_delivery_after_syscall(ctx, nr);
     } else if restart_pending {
-        if crate::ptrace::any_tracees()
+        if (events || crate::ptrace::any_tracees())
             && crate::handlers::has_interrupting_signal(crate::handlers::current_task_id())
         {
             let kind = in_syscall.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
@@ -5313,10 +5337,17 @@ fn syscall_exit_work(
                         .load(core::sync::atomic::Ordering::Acquire)
                 }
             });
+            if events {
+                let errno = crate::ptrace::restart_errno(u64::from(nr), kind);
+                crate::task_events::syscall_exited(ctx, nr, true, Some(errno));
+            }
             crate::ptrace::syscall_exit(ctx, u64::from(nr), Some(kind));
         }
         crate::handlers::default_signal_delivery_restart_pending(ctx, nr);
     } else {
+        if events {
+            crate::task_events::syscall_exited(ctx, nr, true, None);
+        }
         // What the call returns is what the tracer leaves in `ax`.
         crate::ptrace::syscall_exit(ctx, u64::from(nr), None);
         crate::handlers::default_signal_delivery_after_syscall(ctx, nr);

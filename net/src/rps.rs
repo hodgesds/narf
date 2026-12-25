@@ -191,27 +191,7 @@ fn flow_dissect(frame: &[u8], net_off: usize, protocol: u16, stop_at_label: bool
 }
 
 /// `hashrnd`: the boot-random siphash key (`net_get_random_once`).
-fn hashrnd() -> [u64; 2] {
-    static KEY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-    static READY: AtomicBool = AtomicBool::new(false);
-    if !READY.load(Ordering::Acquire) {
-        let mut b = [0u8; 16];
-        crate::ip_output::get_random_bytes(&mut b);
-        let k0 = u64::from_le_bytes(b[..8].try_into().unwrap());
-        let k1 = u64::from_le_bytes(b[8..].try_into().unwrap());
-        if KEY[0]
-            .compare_exchange(0, k0 | 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            KEY[1].store(k1, Ordering::Release);
-        }
-        READY.store(true, Ordering::Release);
-    }
-    [
-        KEY[0].load(Ordering::Acquire),
-        KEY[1].load(Ordering::Acquire),
-    ]
-}
+static HASHRND: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
 
 /// `__flow_hash_from_keys`: `__flow_hash_consistentify` (the lower
 /// address and port first, so both directions hash alike), siphash over
@@ -244,7 +224,7 @@ fn flow_hash_from_keys(mut k: FlowKeys) -> u32 {
         w[..chunk.len()].copy_from_slice(chunk);
         words.push(u64::from_le_bytes(w));
     }
-    let hash = crate::ip_output::siphash24(&hashrnd(), &words) as u32;
+    let hash = crate::ip_output::siphash24(&HASHRND.get(), &words) as u32;
     if hash == 0 {
         1
     } else {
@@ -582,6 +562,14 @@ pub fn rx_queue_default_mask(net_ns_id: u64, ifindex: u32, queue: u16) {
         .unwrap_or_default();
     if !mask.is_empty() {
         netdev_rx_queue_set_rps_mask(ifindex, queue, &mask);
+    }
+}
+
+/// `net_rx_queue_update_kobjects` for a new device that sysfs does not have.
+#[inline(never)]
+pub(crate) fn register_queues(net_ns_id: u64, ifindex: u32, name: &str) {
+    for queue in 0..real_num_rx_queues(name) {
+        rx_queue_default_mask(net_ns_id, ifindex, queue);
     }
 }
 

@@ -126,8 +126,7 @@ impl AddressSpace {
                     return KsmCursor::Resume(va);
                 }
                 budget -= 1;
-                if phys.raw() == 0 || g.swap_pages.contains_key(&va) || g.guard_pages.contains(&va)
-                {
+                if phys.raw() == 0 || g.swap_pages.contains_key(&va) || g.guard_pages.contains(va) {
                     continue;
                 }
                 return KsmCursor::Page(va, *phys);

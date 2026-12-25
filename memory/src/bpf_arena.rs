@@ -718,7 +718,6 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock();
         // Every frame goes back to the buddy, including frames a userspace
         // `MAP_SHARED` mapping aliased — and the reason that is safe is **not
         // local to this module**, so it is spelled out rather than assumed.
@@ -745,13 +744,19 @@ impl Drop for Arena {
         // `sys_mmap.rs`'s `smoke_bpf_arena_mapping_keeps_frames_alive_until_munmap`
         // drops every kernel-side handle under a live mapping and measures the
         // free-frame count, then measures it again across the `munmap`.
-        for (page, frame) in core::mem::take(&mut inner.frames) {
-            let va = self.kva + page * 4096;
+        //
+        // The pages go as Linux `arena_free` takes them down: the whole range
+        // is unmapped and invalidated once, then the frames are freed, with no
+        // lock held for either.
+        let frames = core::mem::take(&mut self.inner.lock().frames);
+        let first = frames.iter().map(|(page, _)| *page).min();
+        let last = frames.iter().map(|(page, _)| *page).max();
+        if let (Some(first), Some(last)) = (first, last) {
             // SAFETY: the arena is being destroyed, so no program and no
-            // userspace mapping holds a pointer into it (see above), and the
-            // VA is never reissued (bump cursor), so a stale TLB entry on a
-            // peer CPU cannot alias a later mapping.
-            unsafe { unmap_arena_page(va) };
+            // userspace mapping holds a pointer into it (see above).
+            unsafe { unmap_arena_pages(self.kva + first * 4096, last - first + 1) };
+        }
+        for (_, frame) in frames {
             crate::frame::free_frame(frame);
         }
     }
@@ -764,7 +769,7 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
     use crate::x86_64::paging::{map_4kb, PtFlags};
     let root = crate::bpf_text::kernel_root_for_mapping().ok_or(ArenaError::SlotsUnreserved)?;
     // RW, never executable, and NON-global. Arena pages are UNMAPPED at runtime
-    // (`unmap_arena_page`), so they must not be GLOBAL: the idle-CPU deferred
+    // (`unmap_arena_pages`), so they must not be GLOBAL: the idle-CPU deferred
     // flush and the no-PCID MOV-CR3 self-flush both retain global entries, which
     // would strand a stale translation on a peer after unmap (see the invariant
     // enforced by `unmap_4kb`'s debug_assert, and the note on
@@ -779,15 +784,13 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn unmap_arena_page(va: u64) {
+unsafe fn unmap_arena_pages(va: u64, pages: u64) {
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return;
     };
-    // SAFETY: caller guarantees the page is no longer reachable by any
-    // program.
-    unsafe {
-        let _ = crate::x86_64::paging::unmap_4kb(root, VirtAddr::new(va));
-    }
+    // SAFETY: caller guarantees the pages are no longer reachable by any
+    // program; they were mapped non-global by `map_arena_page`.
+    unsafe { crate::x86_64::paging::unmap_kernel_range(root, VirtAddr::new(va), pages) };
 }
 
 /// Write `tag` into the allocation tag of every 16-byte granule of the page,
@@ -886,14 +889,12 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn unmap_arena_page(va: u64) {
+unsafe fn unmap_arena_pages(va: u64, pages: u64) {
     let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
         return;
     };
-    // SAFETY: caller guarantees the page is no longer reachable.
-    unsafe {
-        let _ = crate::aarch64::paging::unmap_4kb(root, VirtAddr::new(va));
-    }
+    // SAFETY: caller guarantees the pages are no longer reachable.
+    unsafe { crate::aarch64::paging::unmap_kernel_range(root, VirtAddr::new(va), pages) };
 }
 
 /// No MTE outside aarch64: the tagged pointer is the plain VA.
@@ -907,7 +908,7 @@ unsafe fn map_arena_page(_va: u64, _phys: PhysAddr) -> Result<(), ArenaError> {
     Err(ArenaError::MapFailed)
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe fn unmap_arena_page(_va: u64) {}
+unsafe fn unmap_arena_pages(_va: u64, _pages: u64) {}
 
 // ── In-kernel smokes ───────────────────────────────────────────────────
 
@@ -1335,3 +1336,40 @@ fn smoke_bpf_arena_drop_returns_frames_to_the_buddy() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_bpf_arena_drop_returns_frames_to_the_buddy);
+
+/// A dropped arena leaves no translation behind and gives back every frame,
+/// also when it is larger than one page-by-page invalidation covers and has
+/// pages that were never populated.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_bpf_arena_drop_unmaps_its_range() -> TestResult {
+    const PAGES: usize = 96;
+    let cap = ArenaCap::bootstrap();
+    let Ok(arena) = Arena::new(&cap, PAGES) else {
+        return TestResult::Fail("Arena::new failed");
+    };
+    if arena.populate_range(1, 40).is_err() || arena.populate(PAGES - 1).is_err() {
+        return TestResult::Fail("populate failed");
+    }
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Fail("no kernel root");
+    };
+    let kva = arena.kva();
+    let mapped = |page: usize| {
+        // SAFETY: the kernel root is live, and nothing else maps in this range.
+        unsafe { crate::paging::translate(root, VirtAddr::new(kva + page as u64 * 4096)) }.is_some()
+    };
+    if !mapped(1) || !mapped(40) || !mapped(PAGES - 1) || mapped(0) || mapped(41) {
+        return TestResult::Fail("the arena is not mapped as it was populated");
+    }
+    let before = crate::frame::stats().free;
+    drop(arena);
+    if (0..PAGES).any(mapped) {
+        return TestResult::Fail("a dropped arena left a page mapped");
+    }
+    if crate::frame::stats().free.saturating_sub(before) < 41 {
+        return TestResult::Fail("a dropped arena kept frames");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("memory", smoke_bpf_arena_drop_unmaps_its_range);

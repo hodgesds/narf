@@ -519,6 +519,151 @@ kernel_test_in!(
     smoke_cov_ipv4_loopback_addresses_only_on_lo
 );
 
+// A datagram from a device whose source is no other host's address is dropped:
+// one of this host's own, a group, the limited broadcast, and the unspecified
+// address except where DHCP and local groups have it. So is one to the
+// unspecified address, unless it comes from there too. `accept_local` admits the
+// host's own again, and `route_localnet` the loopback block.
+fn smoke_cov_ipv4_source_must_be_another_host_s() -> TestResult {
+    use crate::udp_sock::{udp_bind, udp_close, SocketAddrV4};
+    const IFACE: &str = "cov-lo2";
+    const SECOND: [u8; 4] = [10, 0, 79, 16];
+    const PORT: u16 = 30_212;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    crate::iface::add_addr(IFACE, SECOND, 24);
+    let Ok(sock) = udp_bind(SocketAddrV4::new([0; 4], PORT), Default::default()) else {
+        return TestResult::Fail("setup: UDP bind failed");
+    };
+    let delivered = |iface: &str, src: [u8; 4], dst: [u8; 4]| {
+        receive_on(iface, &udp_packet(src, dst, PORT));
+        udp_queued(&sock) == 1
+    };
+    let result = (|| {
+        for (src, dst) in [
+            (LO_LOCAL, LO_LOCAL),
+            (SECOND, LO_LOCAL),
+            (LO_LOCAL, [255; 4]),
+            (LO_LOCAL, [224, 0, 0, 251]),
+            ([224, 0, 0, 1], LO_LOCAL),
+            ([239, 1, 2, 3], LO_LOCAL),
+            ([255; 4], LO_LOCAL),
+            ([0; 4], LO_LOCAL),
+            ([0; 4], [239, 1, 2, 3]),
+            (LO_PEER, [0; 4]),
+        ] {
+            if delivered(IFACE, src, dst) || delivered("", src, dst) {
+                return TestResult::Fail("a datagram that no other host can have sent came in");
+            }
+        }
+        for (src, dst) in [
+            (LO_PEER, LO_LOCAL),
+            (LO_PEER, SECOND),
+            ([0; 4], [255; 4]),
+            ([0; 4], [224, 0, 0, 251]),
+            ([0; 4], [0; 4]),
+        ] {
+            if !delivered(IFACE, src, dst) {
+                return TestResult::Fail("an ordinary datagram was dropped for its source");
+            }
+        }
+        if !delivered("lo", LO_LOCAL, LO_LOCAL) {
+            return TestResult::Fail("a datagram the host sent itself on lo was dropped");
+        }
+        // `lo` has 127.0.0.1 only; the rest of the block is nobody's address.
+        const UNCONFIGURED: [u8; 4] = [127, 0, 0, 5];
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 1);
+        if !delivered(IFACE, UNCONFIGURED, LO_LOCAL) {
+            return TestResult::Fail("route_localnet alone does not admit a loopback source");
+        }
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 0);
+        narf_lib::sysctl::ipv4::set_device_accept_local(IFACE, 1);
+        if !delivered(IFACE, LO_LOCAL, LO_LOCAL) || delivered(IFACE, [224, 0, 0, 1], LO_LOCAL) {
+            return TestResult::Fail(
+                "accept_local does not admit exactly the host's own addresses",
+            );
+        }
+        if delivered(IFACE, LO_PEER, LOOPBACK) {
+            return TestResult::Fail("accept_local opened the loopback block");
+        }
+        narf_lib::sysctl::ipv4::set_device_route_localnet(IFACE, 1);
+        if !delivered(IFACE, LO_PEER, LOOPBACK) {
+            return TestResult::Fail("route_localnet does not admit the loopback block");
+        }
+        TestResult::Pass
+    })();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    udp_close(&sock);
+    crate::iface::unregister(IFACE);
+    cov_drain();
+    result
+}
+kernel_test_in!(
+    "net/coverage/ipv4",
+    smoke_cov_ipv4_source_must_be_another_host_s
+);
+
+// Every packet dropped for its addresses is counted, and logged in Linux's
+// words where `log_martians` is on; one for a group is neither.
+fn smoke_cov_ipv4_log_martians() -> TestResult {
+    use crate::ip_local::{MARTIAN_DESTINATIONS, MARTIAN_SOURCES};
+    const IFACE: &str = "cov-lo3";
+    const PORT: u16 = 30_213;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    // What the packet logged, and what it added to the two counts.
+    let drop_one = |src: [u8; 4], dst: [u8; 4]| {
+        let counts = || {
+            (
+                MARTIAN_SOURCES.load(Ordering::Relaxed),
+                MARTIAN_DESTINATIONS.load(Ordering::Relaxed),
+            )
+        };
+        let (from, before) = (narf_console::klog::next_seq(), counts());
+        receive_on(IFACE, &udp_packet(src, dst, PORT));
+        let text = narf_console::klog::text_since(from);
+        let after = counts();
+        (
+            alloc::string::String::from_utf8_lossy(&text).into_owned(),
+            (after.0 - before.0, after.1 - before.1),
+        )
+    };
+    let result = (|| {
+        let (text, counted) = drop_one(LO_LOCAL, LO_LOCAL);
+        if counted != (1, 0) || text.contains("martian") {
+            return TestResult::Fail("without log_martians a packet is only counted");
+        }
+        narf_lib::sysctl::ipv4::set_device_log_martians(IFACE, 1);
+        let (text, counted) = drop_one(LO_LOCAL, LO_LOCAL);
+        if counted != (1, 0)
+            || !text
+                .contains("IPv4: martian source (src=10.0.79.15, dst=10.0.79.15, dev=cov-lo3)\n")
+            || !text.contains("ll header: 00000000: 02 00 00 00 7c 01 02 00 00 00 7c 02 08 00\n")
+        {
+            return TestResult::Fail("a martian source is not logged as on Linux");
+        }
+        let (text, counted) = drop_one(LO_PEER, LOOPBACK);
+        if counted != (0, 1)
+            || !text
+                .contains("IPv4: martian destination (src=10.0.79.2, dst=127.0.0.1, dev=cov-lo3)\n")
+        {
+            return TestResult::Fail("a martian destination is not logged as on Linux");
+        }
+        // 0.0.0.0 is looked at before the loopback block.
+        if drop_one([0; 4], LOOPBACK).1 != (1, 0) || drop_one(LOOPBACK, [0; 4]).1 != (0, 1) {
+            return TestResult::Fail("a packet was counted for the wrong address");
+        }
+        let (text, counted) = drop_one(LO_LOCAL, [239, 1, 2, 3]);
+        if counted != (0, 0) || text.contains("martian") {
+            return TestResult::Fail("a packet for a group was counted or logged");
+        }
+        TestResult::Pass
+    })();
+    crate::iface::unregister(IFACE);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    cov_drain();
+    result
+}
+kernel_test_in!("net/coverage/ipv4", smoke_cov_ipv4_log_martians);
+
 // Another namespace's own `lo` carries its loopback traffic.
 fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
     use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4};

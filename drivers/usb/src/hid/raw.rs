@@ -211,7 +211,12 @@ pub fn hid_phys(pci_slot: &str, dev: &UsbDev, iface: u8) -> String {
 
 /// The xHCI's PCI slot name (`0000:c6:00.4`), the HCD's `bus_name`.
 pub fn pci_slot_name(xhci: &Xhci) -> String {
-    match xhci.bus_addr() {
+    slot_name(xhci.bus_addr())
+}
+
+/// [`pci_slot_name`] of the controller at `addr`.
+pub(crate) fn slot_name(addr: narf_bus::BusAddr) -> String {
+    match addr {
         narf_bus::BusAddr::Pcie(a) => format!(
             "{:04x}:{:02x}:{:02x}.{}",
             a.segment, a.bus, a.device, a.function

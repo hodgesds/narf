@@ -1556,6 +1556,11 @@ impl Backend for Model {
         }
         self.sequence.take_ap_ack()
     }
+    fn give_up_management_ack(&mut self) -> Result<(), Error> {
+        let now = self.now_ns();
+        self.sequence.give_up_management_ack(now);
+        Ok(())
+    }
     fn arm_p2p_management(
         &mut self,
         vif: crate::mt7921::vif_slots::Vif,

@@ -877,8 +877,20 @@ fn smoke_module_wire_ap_tx_and_reports_round_trip() -> TestResult {
     if decode_ap_event(&control_event_bytes) != Some(control_event) {
         return TestResult::Fail("AP control event did not round-trip");
     }
+    let loss_event = ApEvent::PacketLoss {
+        peer: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        packets: 50,
+    };
+    let Some(loss_event_bytes) = encode_ap_event(&loss_event) else {
+        return TestResult::Fail("AP packet-loss event not encodable");
+    };
+    if decode_ap_event(&loss_event_bytes) != Some(loss_event)
+        || decode_ap_event(&loss_event_bytes[..loss_event_bytes.len() - 1]).is_some()
+    {
+        return TestResult::Fail("AP packet-loss event did not round-trip");
+    }
     let mut bad_kind = mgmt_event_bytes.clone();
-    bad_kind[0] = 2;
+    bad_kind[0] = 3;
     if decode_ap_event(&bad_kind).is_some()
         || decode_ap_event(&mgmt_event_bytes[..mgmt_event_bytes.len() - 1]).is_some()
     {

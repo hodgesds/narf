@@ -992,6 +992,11 @@ impl Gmc {
     pub fn gart(&self) -> Option<GartInfo> {
         self.engine.gart.as_ref().and_then(gart::Gart::info)
     }
+    /// The GART's last pages, for `amdgpu_gart`. `None` before `enable_gart`.
+    pub(crate) fn gart_window(&self) -> Option<crate::amdgpu_gart::Table> {
+        let hdp = alloc::sync::Arc::new(self.hdp_flusher());
+        self.engine.gart.as_ref()?.window(hdp)
+    }
     /// Map one pinned, contiguous system DMA buffer into VMID0's GART.
     /// The buffer is owned by the returned handle; a dropped handle or a
     /// failed unbind quarantines the pages because the GPU may still use them.

@@ -1274,6 +1274,7 @@ kernel_test_in!("net/e2e", smoke_e2e_proc_net_tcp_shows_connections);
 fn smoke_e2e_netfilter_conntrack_tracks_flow() -> TestResult {
     let result = conntrack_tracks_flow();
     crate::netfilter::filter::__reset_for_test();
+    narf_lib::sysctl::ipv4::__reset_for_test();
     crate::netfilter::conntrack::__reset_for_test();
     result
 }
@@ -1287,6 +1288,9 @@ fn conntrack_tracks_flow() -> TestResult {
     const CLIENT_PORT: u16 = 55900;
 
     full_reset(IFACE, LOCAL_IP, GW);
+    // Both ends of the flow have the same address, and the frames name no
+    // device.
+    narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL.store(1, ::core::sync::atomic::Ordering::Relaxed);
 
     // Netfilter tests share a global hook table and intentionally leave it in
     // whatever state their assertion required. Reset both the table and
@@ -2025,6 +2029,8 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
     use ::core::sync::atomic::Ordering::Relaxed;
     const PORT: u16 = 24081;
     full_reset(CSUM_IFACE, CSUM_LOCAL_IP, CSUM_LOCAL_IP);
+    // The frames come from the interface's own address.
+    narf_lib::sysctl::ipv4::set_device_accept_local(CSUM_IFACE, 1);
     crate::netfilter::__reset_all_for_test();
     if listen(CSUM_LOCAL_IP, PORT, 4).is_err() {
         return TestResult::Fail("listen failed");
@@ -2079,6 +2085,8 @@ fn smoke_rx_gro_path_still_drops_bad_checksum() -> TestResult {
     use ::core::sync::atomic::Ordering::Relaxed;
     const PORT: u16 = 24082;
     full_reset(CSUM_IFACE, CSUM_LOCAL_IP, CSUM_LOCAL_IP);
+    // The frames come from the interface's own address.
+    narf_lib::sysctl::ipv4::set_device_accept_local(CSUM_IFACE, 1);
     crate::netfilter::__reset_all_for_test();
     if !crate::iface::set_software_gro(CSUM_IFACE, true) {
         return TestResult::Fail("could not enable software GRO on the test iface");
@@ -2115,6 +2123,8 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
     use ::core::sync::atomic::Ordering::Relaxed;
     const PORT: u16 = 17801;
     full_reset(CSUM_IFACE, CSUM_LOCAL_IP, CSUM_LOCAL_IP);
+    // The frames come from the interface's own address.
+    narf_lib::sysctl::ipv4::set_device_accept_local(CSUM_IFACE, 1);
     crate::netfilter::__reset_all_for_test();
     let udp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
     let deliver = |frame: &mut Vec<u8>| -> Result<bool, &'static str> {
@@ -4229,6 +4239,16 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
         if !sent(mac, gateway, IP_PROTO_ICMP) {
             return TestResult::Fail("ICMP output missed the metric-selected gateway");
         }
+    }
+    // `ip_local_out`: an output chain sees the ICMP errors of the host.
+    crate::netfilter::__reset_all_for_test();
+    crate::netfilter::filter::init_all_default_hooks();
+    let hooked = crate::netlink_nft_tests::drop_all(0, crate::netfilter::NFPROTO_IPV4, 3);
+    crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+    let dropped = !sent(MAC_A, GW_A, IP_PROTO_ICMP);
+    crate::netfilter::__reset_all_for_test();
+    if !hooked || !dropped {
+        return TestResult::Fail("an ICMP error passed an output chain that drops it");
     }
     TestResult::Pass
 }

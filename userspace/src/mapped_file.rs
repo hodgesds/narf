@@ -527,6 +527,7 @@ pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
                     });
                 })
             });
+            release_retired(id);
         }
     }
 }
@@ -748,6 +749,29 @@ struct MappingOwnerTable {
     /// Some row has, or had, a [`MappingOwner::writer`]. Set under the lock of the
     /// rows.
     has_writers: AtomicBool,
+    /// Some row has, or had, a [`MappingOwner::lifetime`]. Set as `has_writers`
+    /// is.
+    has_lifetimes: AtomicBool,
+    /// Rows that an operation took off, with the task that runs it, until it
+    /// calls [`release_retired`]. A leaf lock.
+    retired: IrqSafeSpinLock<Vec<(u64, MappingOwner)>>,
+}
+
+/// The rows an operation takes off under its locks. What a row holds goes with
+/// it: a file, a driver's buffer, a perf ring with all its pages. Linux closes
+/// a VMA (`vm_ops->close`, `fput`) under `mmap_lock`, which may sleep and
+/// leaves interrupts on. The locks here do neither, so the rows are only put
+/// aside under them, and [`release_retired`] lets go of them after.
+#[derive(Default)]
+struct RetiredRows(Vec<MappingOwner>);
+
+impl RetiredRows {
+    /// Put `row` aside. Without memory for that it is let go here.
+    fn push(&mut self, row: MappingOwner) {
+        if self.0.try_reserve(1).is_ok() {
+            self.0.push(row);
+        }
+    }
 }
 
 impl MappingOwnerTable {
@@ -757,6 +781,20 @@ impl MappingOwnerTable {
             futex_view: futex_index::View::new(),
             unsplittable: IrqSafeSpinLock::new(()),
             has_writers: AtomicBool::new(false),
+            has_lifetimes: AtomicBool::new(false),
+            retired: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+
+    /// Keep `rows` for the calling task's [`release_retired`].
+    fn retire(&self, rows: RetiredRows) {
+        if rows.0.is_empty() {
+            return;
+        }
+        let task = crate::handlers::current_task_id();
+        let mut retired = self.retired.lock();
+        if retired.try_reserve(rows.0.len()).is_ok() {
+            retired.extend(rows.0.into_iter().map(|row| (task, row)));
         }
     }
 
@@ -825,6 +863,40 @@ static MAPPING_OWNER_BUCKETS: [MappingOwnerShard; MAPPING_OWNER_SHARDS] =
 #[inline]
 fn mapping_owner_shard(address_space_id: u64) -> &'static MappingOwnerShard {
     &MAPPING_OWNER_BUCKETS[address_space_id as usize & (MAPPING_OWNER_SHARDS - 1)]
+}
+
+/// `remove_vma` for what the calling task's last operation on the address space
+/// took off: close the mappings and put their files. The operation calls this
+/// once it holds no lock any more, before it returns to its caller, who then
+/// finds a perf ring detached and its pages given back. Rows still there when
+/// the address space goes, go with it.
+pub(crate) fn release_retired(address_space_id: u64) {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    let task = crate::handlers::current_task_id();
+    let mine: Vec<(u64, MappingOwner)> = {
+        let mut retired = bucket.retired.lock();
+        if !retired.iter().any(|(owner, _)| *owner == task) {
+            return;
+        }
+        let (mine, others) = core::mem::take(&mut *retired)
+            .into_iter()
+            .partition(|(owner, _)| *owner == task);
+        *retired = others;
+        mine
+    };
+    drop(mine);
+}
+
+/// [`release_retired`] for the address space it names when it goes. Declared
+/// ahead of an operation's guards, it goes after them.
+pub(crate) struct CloseRetired(pub(crate) u64);
+
+impl Drop for CloseRetired {
+    fn drop(&mut self) {
+        release_retired(self.0);
+    }
 }
 
 fn mapping_owners(address_space_id: u64) -> MappingOwners {
@@ -1062,6 +1134,19 @@ pub(crate) fn release_writers(address_space_id: u64) {
     }
 }
 
+/// Whether the address space maps something a driver gives out and takes back
+/// (a perf ring, which stays charged to its user while it is mapped), or did.
+/// Its last user then tears it down itself, as Linux's `mmput` does, and does
+/// not leave that to a worker.
+pub(crate) fn closes_promptly(address_space_id: u64) -> bool {
+    existing_mapping_owners(address_space_id)
+        .is_some_and(|bucket| bucket.has_lifetimes.load(Ordering::Acquire))
+}
+
+/// `exit_mmap`'s `remove_vma` for every mapping left, and the end of what else is
+/// kept for the address space. Runs once nothing is mapped in it any more, and
+/// again with its last reference, which finds nothing unless the first could not
+/// run.
 pub(crate) fn drop_address_space(address_space_id: u64) {
     // Nothing is written here. This runs wherever the last reference to an
     // address space happens to drop — for `exit`, a SIGKILL and the old
@@ -1193,11 +1278,15 @@ fn publish_mapping_owner(
     let owner_bucket = mapping_owners(address_space_id);
     let mut owners = owner_bucket.lock_mut();
     let receipt = publish()?;
+    let mut retired = RetiredRows::default();
     if replace {
-        punch_locked(&mut owners, base, len);
+        punch_locked(&mut owners, base, len, &mut retired);
     }
     if writer.is_some() {
         owner_bucket.has_writers.store(true, Ordering::Release);
+    }
+    if lifetime.is_some() {
+        owner_bucket.has_lifetimes.store(true, Ordering::Release);
     }
     insert_owner_sorted(
         &mut owners,
@@ -1227,10 +1316,11 @@ fn publish_mapping_owner(
     // which may walk many pages and must not serialize unrelated processes.
     drop(owners);
     if let Err(error) = finish(receipt) {
-        let mut owners = owner_bucket.lock_mut();
-        punch_locked(&mut owners, base, len);
+        punch_locked(&mut owner_bucket.lock_mut(), base, len, &mut retired);
+        owner_bucket.retire(retired);
         return Err(error);
     }
+    owner_bucket.retire(retired);
     if replace {
         // The range's previous mappings were retired by this
         // publication; batches recorded against them are stale (#737
@@ -1283,8 +1373,10 @@ pub(crate) fn publish_current_unowned_mapping<T: Copy>(
         return Ok(receipt);
     }
     let receipt = publish()?;
-    punch_locked(&mut owners, base, len);
+    let mut retired = RetiredRows::default();
+    punch_locked(&mut owners, base, len, &mut retired);
     drop(owners);
+    owner_bucket.retire(retired);
     finish(receipt)?;
     // The replaced range's batches described the retired owners
     // (#737 step 2).
@@ -1350,8 +1442,10 @@ fn publish_fixed_remap<T>(
     })?;
     let result = publish();
     if result.is_ok() || result.as_ref().is_err_and(|failure| failure.target_punched) {
-        commit_prepared_punch_locked(&mut owners, base, len, suffixes);
+        let mut retired = RetiredRows::default();
+        commit_prepared_punch_locked(&mut owners, base, len, suffixes, &mut retired);
         drop(owners);
+        owner_bucket.retire(retired);
         // The target range was retired or reshaped (#737 step 2).
         scrub_advice_range(address_space_id, base, len);
     }
@@ -1479,13 +1573,26 @@ fn publish_owner_relocation<T>(
         .map_err(|_| fail(AddressSpaceError::AllocationFailed))?;
 
     let result = publish();
+    let mut retired = RetiredRows::default();
     match &result {
         Ok(_) => {
             if fixed {
-                commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffixes);
+                commit_prepared_punch_locked(
+                    &mut owners,
+                    new_addr,
+                    new_len,
+                    target_suffixes,
+                    &mut retired,
+                );
             }
             if source_owned {
-                commit_prepared_punch_locked(&mut owners, old_addr, old_len, source_suffixes);
+                commit_prepared_punch_locked(
+                    &mut owners,
+                    old_addr,
+                    old_len,
+                    source_suffixes,
+                    &mut retired,
+                );
                 extend_owners_sorted(&mut owners, destination);
             }
             drop(owners);
@@ -1498,7 +1605,13 @@ fn publish_owner_relocation<T>(
             }
         }
         Err(failure) if failure.target_punched => {
-            commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffixes);
+            commit_prepared_punch_locked(
+                &mut owners,
+                new_addr,
+                new_len,
+                target_suffixes,
+                &mut retired,
+            );
             let shrunk = failure.source_shrunk && old_len > new_len && source_owned;
             if shrunk {
                 commit_prepared_punch_locked(
@@ -1506,6 +1619,7 @@ fn publish_owner_relocation<T>(
                     old_addr + new_len,
                     old_len - new_len,
                     shrink_suffixes,
+                    &mut retired,
                 );
             }
             drop(owners);
@@ -1516,6 +1630,7 @@ fn publish_owner_relocation<T>(
         }
         Err(_) => {}
     }
+    owner_bucket.retire(retired);
     result
 }
 
@@ -1552,9 +1667,11 @@ pub(crate) fn publish_current_owner_resize<T>(
         .map_err(|_| AddressSpaceError::AllocationFailed)?;
     let result = publish();
     if result.is_ok() {
-        commit_prepared_punch_locked(&mut owners, base, old_len, suffixes);
+        let mut retired = RetiredRows::default();
+        commit_prepared_punch_locked(&mut owners, base, old_len, suffixes, &mut retired);
         extend_owners_sorted(&mut owners, replacement);
         drop(owners);
+        owner_bucket.retire(retired);
         // The row's extent changed: a batch recorded against the old
         // extent is stale past the point the extents agree (#737
         // step 2).
@@ -1623,10 +1740,11 @@ fn publish_owner_alias<T>(
     };
 
     let result = publish();
+    let mut retired = RetiredRows::default();
     match &result {
         Ok(_) => {
             if let Some(suffixes) = suffixes {
-                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes);
+                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes, &mut retired);
             }
             extend_owners_sorted(&mut owners, aliases);
             drop(owners);
@@ -1638,7 +1756,7 @@ fn publish_owner_alias<T>(
         }
         Err(failure) if failure.target_punched => {
             if let Some(suffixes) = suffixes {
-                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes);
+                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes, &mut retired);
             }
             drop(owners);
             // `aliases` drops without publication: memory did not establish a
@@ -1650,6 +1768,7 @@ fn publish_owner_alias<T>(
             // target owner rows when memory failed before target retirement.
         }
     }
+    owner_bucket.retire(retired);
     result
 }
 
@@ -1668,8 +1787,10 @@ pub(crate) fn publish_current_punch(
     let suffixes = prepare_punch_locked(&mut owners, base, len, 0)?;
     let result = publish();
     if result.is_ok() {
-        commit_prepared_punch_locked(&mut owners, base, len, suffixes);
+        let mut retired = RetiredRows::default();
+        commit_prepared_punch_locked(&mut owners, base, len, suffixes, &mut retired);
         drop(owners);
+        owner_bucket.retire(retired);
         // The punched range's mappings are gone or reshaped; recorded
         // batches over it must not survive in their old shape (#737
         // step 2).
@@ -1736,7 +1857,9 @@ pub(crate) fn publish_current_zap(
     match &result {
         Ok(ZapOutcome::Retained) => zap_owner_rows_locked(&mut owners, base, len),
         Ok(ZapOutcome::RangeRemoved) => {
-            commit_prepared_punch_locked(&mut owners, base, len, suffixes)
+            let mut retired = RetiredRows::default();
+            commit_prepared_punch_locked(&mut owners, base, len, suffixes, &mut retired);
+            owner_bucket.retire(retired);
         }
         Err(_) => {}
     }
@@ -3521,19 +3644,18 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
 }
 
 /// Why a strict population — `MADV_POPULATE_READ` /
-/// `MADV_POPULATE_WRITE` — did not complete. The variants carry the
-/// syscall's errno mapping: `Invalid` is Linux's `EINVAL`,
-/// `NoMemory` its `ENOMEM`.
+/// `MADV_POPULATE_WRITE` — did not complete, by what `madvise_populate` makes
+/// of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PopulateError {
+    /// `EINVAL`: the mapping does not allow the access, or is a device's.
     Invalid,
+    /// `ENOMEM`: no mapping, or no memory.
     NoMemory,
-}
-
-fn note_populate_error(slot: &mut Option<PopulateError>, error: PopulateError) {
-    if slot.is_none() {
-        *slot = Some(error);
-    }
+    /// `EFAULT`: an access would be a SIGBUS or a SIGSEGV.
+    Fault,
+    /// `EINTR`: the task was killed.
+    Killed,
 }
 
 /// The owner-table class of one page, for the strict populate walk.
@@ -3630,6 +3752,52 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
     false
 }
 
+/// Pages populated between two looks at a pending kill.
+const POPULATE_BATCH: u64 = 512 * 4096;
+
+/// Fault in the missing pages of `[base, base + len)`, as far as that goes, until
+/// the task is killed: the best-effort population of `mmap` (`mm_populate`).
+/// Returns how many were installed.
+///
+/// The contract for `aspace` is that of [`populate_range`].
+pub(crate) fn populate_quietly(aspace: &AddressSpace, base: u64, len: u64) -> usize {
+    let mut installed = 0;
+    let mut done = 0;
+    while done < len && !crate::handlers::current_task_fatal_signal_pending() {
+        let part = (len - done).min(POPULATE_BATCH);
+        // SAFETY: the caller's own space, live on this CPU in syscall context.
+        // A racing unmap or a refused page leaves the page lazy.
+        installed +=
+            unsafe { aspace.demand_alloc_range(VirtAddr::new(base + done), part.div_ceil(4096)) };
+        done += part;
+    }
+    installed
+}
+
+/// Fault in the page at `va`, which a batch left out: it is in swap, there was
+/// no memory for it, or it cannot be had. Waits for memory as an access would.
+fn populate_page(aspace: &AddressSpace, va: u64) -> Result<(), PopulateError> {
+    let mut waits = 0;
+    loop {
+        // SAFETY: the caller's own space, live on this CPU in syscall context.
+        match unsafe { aspace.demand_alloc_page(VirtAddr::new(va)) } {
+            Ok(()) => return Ok(()),
+            Err(AddressSpaceError::ReclaimPressure(ticket))
+                if narf_memory::reclaim::wait_to_retry(
+                    narf_memory::FrameAllocError::ReservePressure(ticket),
+                    waits,
+                ) =>
+            {
+                waits += 1;
+            }
+            Err(AddressSpaceError::Bus | AddressSpaceError::GuardPage) => {
+                return Err(PopulateError::Fault);
+            }
+            Err(_) => return Err(PopulateError::NoMemory),
+        }
+    }
+}
+
 /// Populate `[base, base + len)` of the caller's own address space —
 /// the strict walk behind `MADV_POPULATE_READ` (`write == false`) and
 /// `MADV_POPULATE_WRITE` (`write == true`), #741.
@@ -3637,44 +3805,23 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
 /// Where `MADV_WILLNEED` populates the *cache* and stops, POPULATE
 /// must leave the pages *installed*: the successful return is the
 /// caller's guarantee that the whole range can be touched without a
-/// major fault. The walk is Linux-shaped (`mm/madvise.c::
-/// madvise_populate` over `madvise_walk_vmas`): segments are
-/// processed per VMA in address order, the first error in that order
-/// is the one returned, and processing continues past a failed
-/// segment — pages populated before (or after) a failure stay
-/// populated, which the man page states outright ("if population
-/// fails, some page tables might have been populated").
+/// major fault. As in Linux (`madvise_populate` over
+/// `faultin_page_range`), the range is worked off in address order, the
+/// first page that cannot be populated ends the call with its error, and
+/// a fatal signal ends it too. The pages before it stay populated.
 ///
-/// Per segment, in order:
+/// Per mapping: the permission rule ([`populate_perm_error`]) and the
+/// refusal of device memory. Then, [`POPULATE_BATCH`] at a time:
 ///
-/// 1. **Validate** — the permission rule ([`populate_perm_error`])
-///    and, for a `FILE_DEMAND` segment, the device refusal
-///    ([`classify_owner`]).
-/// 2. **Install** — one [`AddressSpace::demand_alloc_range`] batch
-///    for the segment's missing pages. The batch is advisory (it
-///    reports a count, never an error, and skips backed / in-flight /
-///    guarded / swap-owned pages), so its count is *not* the
-///    success criterion — step 4 is.
-/// 3. **Resolve** (`write` only) — every backed page of a `COW`
-///    segment is split to its private writable copy
-///    ([`resolve_cow_page`]); `POPULATE_READ` deliberately leaves
-///    COW sharing intact, as a read fault would.
-/// 4. **Verify** — every page of the segment must report resident
-///    backing through `AddressSpace::page_backing`. This single
-///    check is what turns the advisory batch into the all-or-nothing
-///    return: a hole in coverage, a fill the hook refused (a page at
-///    or past `i_size` — the batch hook answers it exactly as a
-///    fault does, with `Bus`, so a range extending past EOF fails
-///    here with `ENOMEM`; `madvise` itself never raises the
-///    `SIGBUS` a touch would), a swap-owned page, and a guard page
-///    all leave the slot empty and fail the range the same way.
-///
-/// Known limits, all deliberate: swap-owned pages are *not* swapped
-/// in by the walk (the single-fault path owns that transaction; a
-/// later touch faults them in), so a range containing one reports
-/// `ENOMEM` where Linux — which swaps in on populate — would
-/// succeed. Guard markers are checked separately from backing: a shared
-/// page can retain its frame while its leaf is deliberately inaccessible.
+/// 1. **Install** the missing pages with one
+///    [`AddressSpace::demand_alloc_range`] batch. It is advisory: it
+///    reports a count, never an error, and skips backed, in-flight,
+///    guarded and swapped pages.
+/// 2. **Settle** every page: a guard page is an error, a page the batch
+///    left out is faulted in on its own ([`populate_page`]), and for
+///    `write` a backed page of a `COW` mapping is split to its private
+///    writable copy ([`resolve_cow_page`]). `POPULATE_READ` leaves COW
+///    sharing intact, as a read fault would.
 ///
 /// # Safety contract
 /// `aspace` must be the caller's own address space with its root live
@@ -3689,99 +3836,84 @@ pub(crate) fn populate_range(
     write: bool,
 ) -> Result<(), PopulateError> {
     let address_space_id = aspace.identity();
-    // Pre-warm the shared cache for the generic owners in the range,
-    // exactly as MADV_WILLNEED does, so the batch fills below find
-    // their pages already canonical instead of re-reading them
-    // through the hook one by one. Advisory only — installation,
-    // not the cache, is this walk's guarantee.
-    populate_mapped_range(address_space_id, base, len);
     let end = base.saturating_add(len);
-    let mut first_error: Option<PopulateError> = None;
     let mut cur = base;
     while cur < end {
-        let Some(region) = aspace.lookup(VirtAddr::new(cur)) else {
-            // No ordinary region covers this page. A hardware-huge
-            // region is installed whole at mmap time, so a page it
-            // backs is populated by construction (its perms still
-            // take the permission rule); anything else is a hole.
-            match aspace.page_backing(VirtAddr::new(cur)) {
-                Some((perms, phys)) if phys.raw() != 0 => {
-                    if let Some(error) = populate_perm_error(perms, write) {
-                        note_populate_error(&mut first_error, error);
-                    }
-                }
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+        let at = VirtAddr::new(cur);
+        let Some(region) = aspace.mapping_at(at) else {
+            // A hugetlb mapping has all its pages from the start; anything else
+            // is a hole.
+            let (Some(size), Some((perms, phys))) =
+                (aspace.mapped_page_size(at), aspace.page_backing(at))
+            else {
+                return Err(PopulateError::NoMemory);
+            };
+            if let Some(error) = populate_perm_error(perms, write) {
+                return Err(error);
             }
-            cur = cur.saturating_add(4096);
+            if phys.raw() == 0 {
+                return Err(PopulateError::NoMemory);
+            }
+            if crate::handlers::current_task_fatal_signal_pending() {
+                return Err(PopulateError::Killed);
+            }
+            cur = (cur & !(size - 1)).saturating_add(size);
             continue;
         };
-        let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
         let perms = region.perms;
+        let file = perms.contains(RegionPerms::FILE_DEMAND);
         // `__get_user_pages` under `FOLL_MADV_POPULATE`: a VMA
         // `check_vma_flags` refuses, `VM_IO | VM_PFNMAP` (a perf ring)
         // among them, is `EINVAL`.
         if gup_refused_at(address_space_id, cur) {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+            return Err(PopulateError::Invalid);
         }
         if let Some(error) = populate_perm_error(perms, write) {
-            note_populate_error(&mut first_error, error);
-            cur = seg_end;
-            continue;
+            return Err(error);
         }
-        if perms.contains(RegionPerms::FILE_DEMAND)
-            && matches!(classify_owner(address_space_id, cur), OwnerClass::Device)
-        {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+        if file && matches!(classify_owner(address_space_id, cur), OwnerClass::Device) {
+            return Err(PopulateError::Invalid);
         }
-        // Install the segment's missing pages as one batch (#737):
-        // claim set taken atomically, fills outside the lock, each
-        // page published through the single fault's own transaction,
-        // so an installed page is indistinguishable from a faulted
-        // one. The count says nothing about errors — step 4 decides.
-        let file = perms.contains(RegionPerms::FILE_DEMAND);
-        account_populated(file, || {
-            // SAFETY: the caller's own space, live on this CPU in
-            // syscall context (see the contract above); the batch never
-            // serves a faulting page and cannot fail the caller.
-            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
-        });
-        if write && perms.contains(RegionPerms::COW) {
-            let mut va = cur;
-            while va < seg_end {
-                if !aspace.is_guard_page(VirtAddr::new(va))
-                    && aspace
-                        .page_backing(VirtAddr::new(va))
-                        .is_some_and(|(_, phys)| phys.raw() != 0)
-                    && !resolve_cow_page(aspace, va)
-                {
-                    note_populate_error(&mut first_error, PopulateError::NoMemory);
+        let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
+        while cur < seg_end {
+            if crate::handlers::current_task_fatal_signal_pending() {
+                return Err(PopulateError::Killed);
+            }
+            let stop = seg_end.min(cur.saturating_add(POPULATE_BATCH));
+            if file {
+                // Bring the pages into the shared cache first, as
+                // MADV_WILLNEED does, so that the batch finds them there
+                // instead of reading them through the hook one by one.
+                populate_mapped_range(address_space_id, cur, stop - cur);
+            }
+            account_populated(file, || {
+                // SAFETY: the caller's own space, live on this CPU in
+                // syscall context (see the contract above); the batch never
+                // serves a faulting page and cannot fail the caller.
+                unsafe {
+                    aspace.demand_alloc_range(VirtAddr::new(cur), (stop - cur).div_ceil(4096))
                 }
-                va = va.saturating_add(4096);
+            });
+            while cur < stop {
+                let page = VirtAddr::new(cur);
+                // First: a guarded page of a shared mapping keeps its frame.
+                if aspace.is_guard_page(page) {
+                    return Err(PopulateError::Fault);
+                }
+                if aspace
+                    .page_backing(page)
+                    .is_none_or(|(_, phys)| phys.raw() == 0)
+                {
+                    populate_page(aspace, cur)?;
+                }
+                if write && perms.contains(RegionPerms::COW) && !resolve_cow_page(aspace, cur) {
+                    return Err(PopulateError::NoMemory);
+                }
+                cur = cur.saturating_add(4096);
             }
         }
-        let mut va = cur;
-        while va < seg_end {
-            if aspace.is_guard_page(VirtAddr::new(va)) {
-                note_populate_error(&mut first_error, PopulateError::NoMemory);
-                va = va.saturating_add(4096);
-                continue;
-            }
-            match aspace.page_backing(VirtAddr::new(va)) {
-                Some((_, phys)) if phys.raw() != 0 => {}
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
-            }
-            va = va.saturating_add(4096);
-        }
-        cur = seg_end;
     }
-    match first_error {
-        None => Ok(()),
-        Some(error) => Err(error),
-    }
+    Ok(())
 }
 
 /// Idle pages a fault replaced with a fresh read that differed from them
@@ -4384,16 +4516,14 @@ fn register(
 pub(crate) fn unmap_current(base: u64) {
     if let Some(address_space_id) = current_address_space_id() {
         if let Some(owners) = existing_mapping_owners(address_space_id) {
-            let retired_len = {
+            let retired = {
                 let mut owners = owners.lock_mut();
-                let retired_len = owners
-                    .iter()
-                    .find(|mapping| mapping.base == base)
-                    .map(|mapping| mapping.len)
-                    .unwrap_or(0);
-                owners.retain(|mapping| mapping.base != base);
-                retired_len
+                let index = owners.iter().position(|mapping| mapping.base == base);
+                index.map(|index| owners.remove(index))
             };
+            let retired_len = retired.as_ref().map_or(0, |mapping| mapping.len);
+            // The file and what the mapping holds go outside the lock.
+            drop(retired);
             if retired_len != 0 {
                 scrub_advice_range(address_space_id, base, retired_len);
             }
@@ -4408,8 +4538,9 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let mut owners = owner_bucket.lock_mut();
-    punch_locked(&mut owners, base, len);
+    let mut retired = RetiredRows::default();
+    punch_locked(&mut owner_bucket.lock_mut(), base, len, &mut retired);
+    drop(retired);
 }
 
 /// Fallibly clone every file-owner slice intersecting the remap source. The
@@ -4765,12 +4896,13 @@ fn prepare_punch_locked(
 /// allocation infallible. Rows stay sorted by `base` for [`find_owner`]:
 /// a surviving row keeps its place, a split row's suffix is inserted in
 /// order, and a fully covered row is removed in place (not swapped with
-/// the last row).
+/// the last row) and put aside in `retired`.
 fn commit_prepared_punch_locked(
     owners: &mut Vec<MappingOwner>,
     base: u64,
     len: u64,
     suffixes: Vec<MappingOwner>,
+    retired: &mut RetiredRows,
 ) {
     let end = base
         .checked_add(len)
@@ -4817,7 +4949,7 @@ fn commit_prepared_punch_locked(
             }
             index += 1;
         } else {
-            owners.remove(index);
+            retired.push(owners.remove(index));
         }
     }
     assert!(suffixes.next().is_none(), "unused prepared owner suffix");
@@ -4827,7 +4959,7 @@ fn commit_prepared_punch_locked(
 /// row into a prefix and a suffix. Rebuilds in order — survivors keep
 /// their relative order and a split row's suffix follows its prefix —
 /// so the base-sorted order [`find_owner`] relies on is preserved.
-fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
+fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64, retired: &mut RetiredRows) {
     let Some(end) = base.checked_add(len) else {
         return;
     };
@@ -4892,6 +5024,8 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                 wb.phys = wb.phys.get(pages..).unwrap_or_default().to_vec();
             }
             owners.push(mapping);
+        } else {
+            retired.push(mapping);
         }
     }
 }
@@ -4907,7 +5041,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     let parent_bucket = existing_mapping_owners(parent_id);
     let has_writers = (parent_bucket.as_ref())
         .is_some_and(|parent_bucket| parent_bucket.has_writers.load(Ordering::Acquire));
-    let inherited: Vec<_> = match parent_bucket {
+    let inherited: Vec<MappingOwner> = match parent_bucket {
         None => Vec::new(),
         Some(parent_bucket) => parent_bucket
             .lock()
@@ -4941,10 +5075,15 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             })
             .collect(),
     };
+    // Most of what a driver takes back is VM_DONTCOPY and not here.
+    let has_lifetimes = inherited.iter().any(|mapping| mapping.lifetime.is_some());
     let child_bucket = mapping_owners(child_id);
     child_bucket.lock().extend(inherited);
     if has_writers {
         child_bucket.has_writers.store(true, Ordering::Release);
+    }
+    if has_lifetimes {
+        child_bucket.has_lifetimes.store(true, Ordering::Release);
     }
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
@@ -5000,6 +5139,16 @@ pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
             .map(|mapping| (mapping.base, mapping.len))
             .collect()
     })
+}
+
+/// The `(base, len)` ranges under `MADV_DONTFORK`. A fork child takes the set
+/// over, and until it runs those are the ranges that it was not given.
+pub(crate) fn dont_fork_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    MADV_DONTFORK_RANGES
+        .lock()
+        .get(&address_space_id)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
@@ -5223,7 +5372,7 @@ pub(crate) fn with_unsplittable_lock<R>(address_space_id: u64, body: impl FnOnce
 /// unmap of a perf ring is `perf_mmap_close`). The caller holds
 /// [`with_unsplittable_lock`] from before that unmap, so every such row in
 /// the range is one the unmap removed: none can be published or moved there
-/// meanwhile.
+/// meanwhile. They are closed by [`release_retired`].
 pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
@@ -5240,8 +5389,7 @@ pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end:
         *owners = kept;
         retired
     };
-    // Lifetimes (`perf_mmap_close`) drop outside the owner lock.
-    drop(retired);
+    bucket.retire(RetiredRows(retired));
     scrub_advice_range(address_space_id, start, end - start);
 }
 
@@ -5328,7 +5476,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     let (ranges, files) = {
         let owners = owner_bucket.lock();
         let mut ranges: Vec<(Arc<dyn FileOps>, u64, u64)> = Vec::new();
-        let mut files: Vec<Arc<dyn FileOps>> = Vec::new();
+        let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
         for mapping in owners
             .iter()
             .filter(|mapping| mapping.base < end && base < mapping.base.saturating_add(mapping.len))
@@ -5342,8 +5490,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
             }
-            if !mapping.private_copy && !files.iter().any(|file| Arc::ptr_eq(file, &mapping.ops)) {
-                files.push(Arc::clone(&mapping.ops));
+            if !mapping.private_copy
+                && !files
+                    .iter()
+                    .any(|(file, _)| Arc::ptr_eq(file, &mapping.ops))
+            {
+                files.push((Arc::clone(&mapping.ops), mapping.provenance.clone()));
             }
         }
         (ranges, files)
@@ -5354,12 +5506,12 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     // Direct page-cache mappings have no fallback frames to copy. Their
     // filesystem marks faulted folios dirty, so msync completes by driving
     // that inode's ordinary writeback path after all fallback copies.
-    for ops in files {
+    for (ops, provenance) in files {
         // A fatal signal ends the wait for the commit, which finishes
         // without the dying caller (`killable_wait::fsync`). `msync` reports
         // -EINTR for a flush a fatal signal cut short, here or between the
         // batches above.
-        match crate::killable_wait::fsync(&ops, false) {
+        match crate::killable_wait::fsync(&ops, provenance.map(|held| held as _), false) {
             Ok(Some(Ok(()))) => {}
             Ok(Some(Err(error))) => return Err(error),
             Ok(None) => return Err(FsError::Io(narf_block::BlockError::IOError)),
@@ -5455,6 +5607,7 @@ pub fn truncate_file_mappings(
                 Ok::<(), AddressSpaceError>(())
             })
         });
+        release_retired(id);
         result.map_err(|_| narf_filesystem::FsError::OutOfMemory)?;
     }
     // The file shrank: recorded batches against it are stale in every
@@ -5808,6 +5961,46 @@ mod tests {
     }
 
     kernel_test_in!("userspace/perf", smoke_mapped_file_owner_lifecycle);
+
+    /// What an unmap takes off is closed once the operation holds no lock any
+    /// more, and before it returns: `CloseRetired` is declared ahead of the
+    /// guards.
+    fn smoke_mapped_file_unmap_closes_after_its_locks() -> TestResult {
+        const SPACE: u64 = u64::MAX - 21;
+        drop_address_space(SPACE);
+        LIFETIME_DROPS.store(0, Ordering::Relaxed);
+        register(
+            SPACE,
+            0x1000,
+            0x3000,
+            0,
+            Arc::new(TestOwner),
+            Some(Arc::new(TestLifetime) as Arc<dyn MmapLifetime>),
+            None,
+        );
+        let under_locks = {
+            let _closing = CloseRetired(SPACE);
+            if publish_current_punch(SPACE, 0x1000, 0x3000, || Ok(())).is_err() {
+                return TestResult::Fail("the punch failed");
+            }
+            LIFETIME_DROPS.load(Ordering::Relaxed)
+        };
+        let after = LIFETIME_DROPS.load(Ordering::Relaxed);
+        let rows = owner_count(SPACE);
+        drop_address_space(SPACE);
+        if under_locks != 0 {
+            return TestResult::Fail("an unmap closed a mapping under its locks");
+        }
+        if after != 1 || rows != 0 {
+            return TestResult::Fail("an unmap returned before it closed the mapping");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!(
+        "userspace/perf",
+        smoke_mapped_file_unmap_closes_after_its_locks
+    );
 
     fn smoke_mapped_file_fixed_remap_mirrors_target_outcome() -> TestResult {
         const ADDRESS_SPACE: u64 = u64::MAX - 18;
