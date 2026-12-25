@@ -22,8 +22,8 @@
 //! `address_space::ksm_vm`). The stable tree holds one frame reference per
 //! KSM page, so a KSM page is never written in place.
 //!
-//! Linux keeps both trees ordered by page contents; here they are keyed by
-//! a 64-bit hash of the contents, and every match is confirmed by
+//! Linux keeps both trees ordered by page contents; here pages are found by
+//! a keyed 64-bit hash of the contents, and every match is confirmed by
 //! comparing the bytes, so the merges are the same.
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -139,6 +139,8 @@ struct AdvisorCtx {
 
 #[derive(Default)]
 struct State {
+    /// The key of [`page_hash`], drawn once.
+    hash_key: [u64; 2],
     slots: BTreeMap<u64, Slot>,
     /// `ksm_scan`: (slot, next address), `None` between scans.
     cursor: Option<(u64, u64)>,
@@ -162,24 +164,53 @@ static STATE: IrqSafeSpinLock<Option<State>> = IrqSafeSpinLock::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock();
-    f(g.get_or_insert_with(State::default))
+    f(g.get_or_insert_with(State::new))
 }
 
 fn words(p: PhysAddr) -> *const u64 {
     p.kernel_ptr::<u64>()
 }
 
-/// `calc_checksum`, widened to 64 bits.
-fn page_hash(p: PhysAddr) -> u64 {
+/// `calc_checksum`, widened to 64 bits and keyed: SipHash-1-3 of the page.
+///
+/// Linux orders its trees by the contents of the pages; here pages are found by
+/// this hash, so how many different ones share a value must not depend on what
+/// is in them.
+fn page_hash(key: &[u64; 2], p: PhysAddr) -> u64 {
     let w = words(p);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut v = [
+        key[0] ^ 0x736f_6d65_7073_6575,
+        key[1] ^ 0x646f_7261_6e64_6f6d,
+        key[0] ^ 0x6c79_6765_6e65_7261,
+        key[1] ^ 0x7465_6462_7974_6573,
+    ];
+    let round = |v: &mut [u64; 4]| {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13) ^ v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16) ^ v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21) ^ v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17) ^ v[2];
+        v[2] = v[2].rotate_left(32);
+    };
     for i in 0..512 {
         // SAFETY: `p` is a live RAM frame reached through the direct map;
         // a user may be writing it, hence the volatile reads.
-        let v = unsafe { core::ptr::read_volatile(w.add(i)) };
-        h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let word = unsafe { core::ptr::read_volatile(w.add(i)) };
+        v[3] ^= word;
+        round(&mut v);
+        v[0] ^= word;
     }
-    h
+    // The last block has the length's low byte, which is 0 for a page.
+    round(&mut v);
+    v[2] ^= 0xff;
+    for _ in 0..3 {
+        round(&mut v);
+    }
+    v[0] ^ v[1] ^ v[2] ^ v[3]
 }
 
 /// `pages_identical`.
@@ -269,6 +300,14 @@ enum Step {
 }
 
 impl State {
+    fn new() -> Self {
+        let random = || crate::kaslr::random_u64().0;
+        Self {
+            hash_key: [random(), random()],
+            ..Self::default()
+        }
+    }
+
     fn is_ksm_frame(&self, p: PhysAddr) -> bool {
         self.stable.contains_key(&p.raw()) || (self.zero_frame != 0 && self.zero_frame == p.raw())
     }
@@ -453,7 +492,7 @@ impl State {
             self.zero_pages += 1;
             return self.put_item(sid, va, item);
         }
-        let hash = page_hash(phys);
+        let hash = page_hash(&self.hash_key, phys);
         if let Some(k) = self.stable_search(hash, phys) {
             if merge_with_ksm_page(aspace, va, phys, PhysAddr::new(k)) {
                 self.append(sid, va, &mut item, k);
@@ -915,7 +954,7 @@ pub fn ksmd_scan(now_ns: &dyn Fn() -> u64) {
         let mut keep = Vec::new();
         let step = {
             let mut g = STATE.lock();
-            let st = g.get_or_insert_with(State::default);
+            let st = g.get_or_insert_with(State::new);
             let at_head = st.cursor.is_none();
             let step = st.scan_step(&mut keep);
             if at_head && advisor_scan_time() {
@@ -1036,4 +1075,40 @@ pub fn mm_stat(identity: u64) -> MmStat {
             && MERGE_ANY.lock().contains(&identity),
         mergeable,
     }
+}
+
+mod tests {
+    use super::{page_hash, words};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The hash of a page depends on its contents to the last word, and on the
+    /// key.
+    fn smoke_ksm_page_hash_is_keyed() -> TestResult {
+        const KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
+        let Ok(frame) = crate::frame::alloc_frame() else {
+            return TestResult::Skip("no frame");
+        };
+        let page = frame.start_address();
+        let word = words(page).cast_mut();
+        // SAFETY: the test owns the frame, which the direct map reaches.
+        unsafe { core::ptr::write_bytes(word, 0, 512) };
+        let zero = page_hash(&KEY, page);
+        let again = page_hash(&KEY, page);
+        let other_key = page_hash(&[KEY[0], KEY[1] ^ 1], page);
+        // SAFETY: as above; 511 is the last word of the page.
+        unsafe { word.add(511).write(1) };
+        let last_word = page_hash(&KEY, page);
+        crate::frame::free_frame(frame);
+        if zero != again {
+            return TestResult::Fail("one page has two hashes");
+        }
+        if zero == other_key {
+            return TestResult::Fail("the hash does not depend on the key");
+        }
+        if zero == last_word {
+            return TestResult::Fail("the hash does not depend on the last word");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/ksm", smoke_ksm_page_hash_is_keyed);
 }

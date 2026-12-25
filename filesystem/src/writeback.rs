@@ -366,8 +366,9 @@ pub trait InodeWritebackOps: Send + Sync {
     fn note_mapped_store(&self) {}
 
     /// Whether a store through a mapping must not change this inode's data:
-    /// it is an active swap area (Linux `do_page_mkwrite`'s `IS_SWAPFILE`
-    /// test). The store is then a `SIGBUS`. Called as
+    /// it is an active swap area, whose blocks the cached page no longer
+    /// describes (Linux `do_page_mkwrite`'s `IS_SWAPFILE` test), or immutable
+    /// (`ext4_page_mkwrite`). The store is then a `SIGBUS`. Called as
     /// [`Self::note_mapped_store`] is.
     fn refuses_mapped_stores(&self) -> bool {
         false

@@ -574,6 +574,15 @@ pub fn protect_mgmt_with_mic_len(f: &[u8], pn: u64, mic_len: usize) -> Vec<u8> {
     out
 }
 
+/// An SA Query Request with its transaction id.
+pub fn is_sa_query_request(f: &[u8]) -> bool {
+    let body = frame::MGMT_HDR_LEN;
+    f.len() >= body + 2 + WLAN_SA_QUERY_TR_ID_LEN
+        && f[0] == frame::stype::ACTION as u8
+        && f[body] == WLAN_CATEGORY_SA_QUERY
+        && f[body + 1] == WLAN_ACTION_SA_QUERY_REQUEST
+}
+
 /// mac80211 `ieee80211_process_sa_query_req`'s response: Action, DA =
 /// the AP, SA = us, BSSID = the AP, SA Query Response with the request's
 /// transaction identifier (protection added on transmit).
@@ -1462,7 +1471,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// the AP we are associated with) queues the Response; a Response →
     /// wpa_supplicant `sme_sa_query_rx` / `sme_process_sa_query_response`
     /// (unicast, a transaction id we sent) ends the SA Query.
-    pub(super) fn sa_query_rx(&mut self, f: &[u8]) {
+    pub(in crate::ath11k) fn sa_query_rx(&mut self, f: &[u8]) {
         let own = self.caps.mac_addr;
         let Some(l) = self.link.as_ref() else {
             return;

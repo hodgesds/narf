@@ -29,6 +29,7 @@
 //! links (`netdev_adjacent_sysfs_add`), the adjacency `private` pointer
 //! and lockdep's `nested_level`.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -370,6 +371,17 @@ pub fn netdev_master_upper_dev_link(
     upper_dev_link(dev, upper_dev, true)
 }
 
+/// What the notifiers of an unlink hear. On the heap and out of line: the
+/// caller is on the kernel's deepest call path.
+#[inline(never)]
+fn unlink_info(upper_dev: &NetIfaceSnapshot, master: bool) -> Box<ChangeUpperInfo> {
+    Box::new(ChangeUpperInfo {
+        upper_dev: upper_dev.clone(),
+        master,
+        linking: false,
+    })
+}
+
 /// Linux `netdev_upper_dev_unlink`: `NETDEV_PRECHANGEUPPER`, the link goes,
 /// `NETDEV_CHANGEUPPER` (`linking` false; neither can refuse), levels
 /// recomputed.
@@ -377,11 +389,7 @@ pub fn netdev_upper_dev_unlink(dev: &NetIfaceSnapshot, upper_dev: &NetIfaceSnaps
     let _rtnl = crate::rtnl::rtnl_lock();
     let (d, u) = (dev.ifindex, upper_dev.ifindex);
     let master = netdev_master_upper_dev_get(d) == Some(u);
-    let info = ChangeUpperInfo {
-        upper_dev: upper_dev.clone(),
-        master,
-        linking: false,
-    };
+    let info = unlink_info(upper_dev, master);
     changeupper(nn::NETDEV_PRECHANGEUPPER, dev, &info);
     unlink_neighbour(&mut GRAPH.lock(), d, u);
     changeupper(nn::NETDEV_CHANGEUPPER, dev, &info);
