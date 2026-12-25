@@ -45,6 +45,7 @@ pub mod gop;
 pub mod registry;
 pub mod status;
 pub mod vbe;
+pub mod vt_cursor;
 
 mod tests;
 pub use client::{allocate_singleton_ring, FbClient};

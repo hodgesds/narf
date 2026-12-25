@@ -198,6 +198,13 @@ pub struct vt::VtFontOps { font, set_font, set_named_font, map, set_map, glyph, 
 pub fn vt::set_font_ops(ops: &'static VtFontOps);
 pub fn vt::font_ops(vt: u32) -> Option<&'static VtFontOps>;
 pub fn vt::refresh(vt: u32);                      // after a change through them
+// The cursor of the text console: its timer's task waits here while nothing blinks.
+pub static vt::CURSOR_WAIT: WaitQueue;
+pub fn vt::cursor_may_blink() -> bool;            // /sys/class/graphics/fbcon/cursor_blink
+pub fn vt::set_cursor_blink(on: bool);
+pub fn vt::cursor_blink() -> i32;
+pub fn vt::set_cursor_timer(on: bool);            // by the console: the timer runs
+pub fn vt::want_cursor_timer();                   // by the console: it is to
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's

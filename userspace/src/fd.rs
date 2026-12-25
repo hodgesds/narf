@@ -1912,13 +1912,14 @@ pub fn console_winsize() -> Winsize {
 
 /// Set the console window size (TIOCSWINSZ); SIGWINCH to the foreground
 /// process group when it changed.
-pub fn set_console_winsize(ws: Winsize) {
-    console_port().resize(narf_filesystem::devfs_pty::WinSize {
+pub fn set_console_winsize(ws: Winsize) -> Result<(), FsError> {
+    let size = narf_filesystem::devfs_pty::WinSize {
         rows: ws.ws_row,
         cols: ws.ws_col,
         xpixel: ws.ws_xpixel,
         ypixel: ws.ws_ypixel,
-    });
+    };
+    narf_filesystem::console_tty::set_winsize(console_port(), size)
 }
 
 /// Reset terminal state — test hook. The console's foreground pgrp +
@@ -2192,7 +2193,7 @@ impl FileOps for ConsoleFile {
                 // round-trip from `[u8; 8]` is sound.
                 // SAFETY: Valid memory or trusted environment
                 let ws: Winsize = unsafe { core::mem::transmute(bytes) };
-                set_console_winsize(ws);
+                set_console_winsize(ws)?;
                 Ok(0)
             }
             FIONREAD => {

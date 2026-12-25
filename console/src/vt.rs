@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// `UNI_DIRECT_BASE`: a character that names a position in the font.
@@ -269,5 +270,52 @@ pub fn refresh(vt: u32) {
         size_changed(vt, cols, rows);
         crate::vt_text_changed(vt);
         crate::draw_vt();
+    }
+}
+
+/// `fbcon_cursor_noblink`.
+static CURSOR_STEADY: AtomicBool = AtomicBool::new(false);
+/// The cursor's timer runs.
+static CURSOR_TIMER: AtomicBool = AtomicBool::new(false);
+/// It is to start, once [`flush_cursor_wake`] can wake a task.
+static CURSOR_WAKE: AtomicBool = AtomicBool::new(false);
+/// Where the task of that timer waits while no cursor blinks.
+pub static CURSOR_WAIT: WaitQueue = WaitQueue::new();
+
+/// Whether `/sys/class/graphics/fbcon/cursor_blink` lets the cursor blink.
+pub fn cursor_may_blink() -> bool {
+    !CURSOR_STEADY.load(Ordering::Acquire)
+}
+
+/// Write `/sys/class/graphics/fbcon/cursor_blink`. A cursor that does not blink is on.
+pub fn set_cursor_blink(on: bool) {
+    CURSOR_STEADY.store(!on, Ordering::Release);
+    crate::draw_vt();
+}
+
+/// Read it: -1 without a framebuffer console, else whether the timer runs.
+pub fn cursor_blink() -> i32 {
+    match crate::vt_text_size(crate::shown_vt().0) {
+        Some(_) => i32::from(CURSOR_TIMER.load(Ordering::Acquire)),
+        None => -1,
+    }
+}
+
+/// The console's timer runs from now on, or not.
+pub fn set_cursor_timer(on: bool) {
+    CURSOR_TIMER.store(on, Ordering::Release);
+}
+
+/// A cursor that blinks was drawn: have the timer run. This may be the output of any code
+/// at all, so nobody is woken here.
+pub fn want_cursor_timer() {
+    if !CURSOR_TIMER.load(Ordering::Acquire) {
+        CURSOR_WAKE.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn flush_cursor_wake() {
+    if CURSOR_WAKE.load(Ordering::Acquire) && CURSOR_WAKE.swap(false, Ordering::AcqRel) {
+        CURSOR_WAIT.wake(1);
     }
 }

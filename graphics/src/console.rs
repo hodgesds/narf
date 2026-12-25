@@ -29,6 +29,7 @@ use crate::vt::unimap::UniMap;
 use crate::vt::vc::{Palette, Vc, PALETTE};
 use crate::{Framebuffer, Pixel32};
 
+pub mod cursor;
 mod draw;
 mod font;
 mod tests;
@@ -703,12 +704,17 @@ pub fn draw() {
     if narf_console::may_not_wait() || !narf_console::vt::drawing() {
         return;
     }
-    if narf_console::vt::take_returned() {
-        if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+    if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+        if narf_console::vt::take_returned() {
             c.forget_drawn();
             c.progress.margins = Some(0);
         }
+        c.show_cursor();
     }
+    draw_changed();
+}
+
+fn draw_changed() {
     while GLOBAL_FB_CONSOLE
         .lock()
         .as_mut()

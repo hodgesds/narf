@@ -1932,7 +1932,9 @@ none. `console_tty::COMPAT_VT_IOCTL` in the number of the three with a pointer i
 structure says that the structure is an i386 program's; the syscall layer sets it.
 `VT_RESIZE` and `VT_RESIZEX` give the text of every allocated VT a size, `EINVAL` for one
 that the screen has no room for (`vt::resize_all`); it is the VT's `winsize` then
-(`console_tty::vt_size_changed`).
+(`console_tty::vt_size_changed`). `TIOCSWINSZ` on a VT does the same for that VT alone
+(`console_tty::set_winsize`). `/sys/class/graphics/fbcon` (`sysfs::populate_fbcon`) says
+whether the cursor of the text console blinks.
 `VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
 (`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
 as `/dev/console` does (`console_tty::wait_ioctl`).

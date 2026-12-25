@@ -987,7 +987,10 @@ fn smoke_console_ioctl_tiocswinsz_round_trip() -> TestResult {
         },
         ret: None,
     };
+    // Without a text console any size will do.
+    let console = narf_console::__test_swap_vt_text_ops(None);
     kernel_syscall_entry(Syscall::Ioctl.raw(), &mut ctx);
+    let _ = narf_console::__test_swap_vt_text_ops(console);
     let set_ok = matches!(ctx.ret, Some(r) if r.status == SyscallReturn::OK && r.value == 0);
 
     let mut got = fd::Winsize::default();

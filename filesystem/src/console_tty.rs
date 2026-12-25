@@ -1709,6 +1709,19 @@ pub fn tiocgsid() -> u64 {
     hook()
 }
 
+/// `TIOCSWINSZ` on `port` (`tiocswinsz`). The text of a VT gets the size (`vt_resize`),
+/// 0 for the columns or rows it has, `EINVAL` if the screen has no room for them; its
+/// pixels are no matter. Any other tty takes what it is told.
+pub fn set_winsize(port: &TtyPort, ws: WinSize) -> Result<(), crate::FsError> {
+    match port.vt() {
+        Some(vt) => crate::vt::resize(vt, ws.cols, ws.rows),
+        None => {
+            port.resize(ws);
+            Ok(())
+        }
+    }
+}
+
 /// The framebuffer console's text grid changed (installed by the userspace
 /// crate as `narf_console`'s grid hook): it is the size of every VT. The serial
 /// line is unaffected.

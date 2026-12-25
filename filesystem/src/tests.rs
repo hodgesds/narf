@@ -8490,11 +8490,28 @@ fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::File
         .flatten()
 }
 
+/// No VT has a text for as long as the value is there.
+struct NoTextConsole(Option<&'static narf_console::VtTextOps>);
+
+impl NoTextConsole {
+    fn new() -> Self {
+        Self(narf_console::__test_swap_vt_text_ops(None))
+    }
+}
+
+impl Drop for NoTextConsole {
+    fn drop(&mut self) {
+        let _ = narf_console::__test_swap_vt_text_ops(self.0);
+    }
+}
+
 // /dev/tty1 exists and is VT 1's tty — getty@tty1 opens it. Also exercises TIOCGWINSZ + the
 // TIOCSWINSZ→TIOCGWINSZ round-trip glibc's `TIOCGWINSZ`/`resize` use.
 fn smoke_devfs_tty1_is_console_and_winsize_roundtrip() -> TestResult {
     use crate::devfs_pty::{TIOCGWINSZ, TIOCSWINSZ};
     crate::console_tty::__test_reset_cooked();
+    // Without a text console any size will do.
+    let _console = NoTextConsole::new();
     let tty1 = match open_dev_tty1_for_test() {
         Some(t) => t,
         None => return TestResult::Fail("resolve /dev/tty1 failed"),
@@ -8580,6 +8597,7 @@ fn smoke_console_resize_raises_sigwinch_once() -> TestResult {
     }
 
     crate::console_tty::__test_reset_cooked();
+    let _console = NoTextConsole::new();
     CALLS.store(0, Ordering::Release);
     LAST.store(0, Ordering::Release);
     install_pty_signal_hook(hook);

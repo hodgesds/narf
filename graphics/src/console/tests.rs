@@ -380,3 +380,45 @@ kernel_test_in!(
     "graphics/console",
     smoke_console_font_of_a_vt_decides_its_size
 );
+
+/// The cursor of the shown VT goes on and off with each [`cursor::blink`], and stays on if
+/// it is not to blink.
+fn smoke_console_cursor_blinks() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use narf_console::vt::{cursor_may_blink, set_cursor_blink};
+    if !narf_console::vt::drawing() {
+        return TestResult::Skip("a program has the display");
+    }
+    let mut pixels = blank();
+    let mut con = console(&mut pixels, Pixel32::WHITE);
+    write_tty(&mut con, 1, b"\x1b[16;300]");
+    let before = (cursor::SHOWN.load(Ordering::Acquire), cursor_may_blink());
+    cursor::SHOWN.store(false, Ordering::Release);
+    set_cursor_blink(true);
+    let original = GLOBAL_FB_CONSOLE.lock().replace(con);
+    // The lowest row of the first cell.
+    let at = ((TOP_PX_OFFSET + GLYPH - 1) * STRIDE) as usize;
+    let on = |pixels: &[u32]| pixels[at] == Pixel32::WHITE.raw();
+    draw();
+    let mut seen = vec![(None, on(&pixels))];
+    for _ in 0..3 {
+        let ms = cursor::blink();
+        seen.push((ms, on(&pixels)));
+    }
+    let _ = cursor::blink();
+    set_cursor_blink(false);
+    draw();
+    seen.push((cursor::blink(), on(&pixels)));
+    *GLOBAL_FB_CONSOLE.lock() = original;
+    cursor::SHOWN.store(before.0, Ordering::Release);
+    set_cursor_blink(before.1);
+    let blinks = [true, false, true].map(|on| (Some(300), on));
+    if seen[0] != (None, false) || seen[1..4] != blinks {
+        return TestResult::Fail("the cursor does not go on and off");
+    }
+    if seen[4] != (None, true) {
+        return TestResult::Fail("a cursor that does not blink is not on");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_cursor_blinks);

@@ -5944,6 +5944,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // TakeDevice, and the compositor cannot open /dev/dri/card0.
             narf_init::register(narf_init::Stage::Late, "sysfs-tty-class", || {
                 narf_filesystem::sysfs::populate_tty_class();
+                narf_filesystem::sysfs::populate_fbcon();
                 narf_init::InitResult::Ok
             });
 
@@ -7040,6 +7041,8 @@ fn boot_userspace_init() {
     // Alt+Fn, and ^C on a console, act when the key arrives.
     let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
     narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
+    let cursor = narf_fb::vt_cursor::spawn();
+    narf_userspace::handlers::set_proc_comm(cursor.raw(), "fbcon_cursor");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.

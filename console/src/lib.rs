@@ -913,6 +913,7 @@ pub fn vt_text_generation(vt: u32) -> u32 {
 /// Wake the pollers of `/dev/vcs*` if a text changed since the last call. Runs
 /// in task context, where a wake may take the scheduler's locks.
 pub fn flush_vt_text_wakeups() {
+    vt::flush_cursor_wake();
     /// `POLLPRI`, `POLLERR` and `POLLHUP`.
     const CHANGED: u32 = 0x02 | 0x08 | 0x10;
     if VT_TEXT_WAKE_PENDING.load(Ordering::Acquire)
