@@ -4978,8 +4978,12 @@ pub fn register_all();
 pub trait KeyTables: Sync {
     fn keys(&self) -> Arc<dyn ProcFile>;
     fn key_users(&self) -> Arc<dyn ProcFile>;
+    fn charge(&self, uid: u32, bytes: usize) -> bool; // one more key; false: over quota
+    fn uncharge(&self, uid: u32, bytes: usize);
 }
 pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub struct HeldKey;                            // a key held outside the service, in quota
+impl HeldKey { pub fn new(uid: u32, bytes: usize) -> Result<Self, FsError>; } // QuotaExceeded
 pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
 pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
 pub fn persistent_expiry() -> u32;             // boots 259200
@@ -5232,7 +5236,11 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
 ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
-on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+on its master key. Every claim on a v2 key is a key in the claiming user's
+quota (`procfs::keys::HeldKey`, `EDQUOT` when it is full; shared with the
+user's `add_key` keys and counted in `/proc/key-users`) until the claim goes.
+Lookups cost the logarithm of the number of keys.
+Key removal wipes the secret; the filesystem's `lock_files`
 then writes back, drops the dentries pinning the key's inodes and evicts every
 one nothing else uses (its key and plaintext page cache go). Inodes still in
 use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,
