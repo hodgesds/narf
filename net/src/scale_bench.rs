@@ -495,7 +495,6 @@ fn tune_tcb(id: u32, iss: u32, irs: u32, mss: u16, rcvbuf: usize) {
         t.iss = iss;
         t.snd_una = iss;
         t.snd_nxt = iss;
-        t.snd_high = iss;
         t.send_buf.unacked_head_seq = iss;
         t.irs = irs;
         t.rcv_nxt = irs;
@@ -953,6 +952,8 @@ fn hairpin_up(tso_bytes: u32, gro: bool, mtu: usize, ring: usize) {
     iface::set_link_state(HAIRPIN_IFACE, true);
     iface::add_addr(HAIRPIN_IFACE, HAIRPIN_A, 24);
     iface::add_addr(HAIRPIN_IFACE, HAIRPIN_B, 24);
+    // Both ends are addresses of the host's own.
+    narf_lib::sysctl::ipv4::set_device_accept_local(HAIRPIN_IFACE, 1);
     iface::set_offloads(
         HAIRPIN_IFACE,
         crate::OffloadCapabilities {

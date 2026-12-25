@@ -1264,11 +1264,6 @@ fn stored_ns(ns: WallNs) -> i64 {
     ns.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
-/// Linux `RELATIME_DISCARD_SECS`-equivalent: relatime refreshes an atime
-/// that is more than a day stale even when nothing else changed
-/// (`fs/inode.c::relatime_need_update`).
-const RELATIME_STALE_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
-
 /// An inode's three timestamps, in wall-clock nanoseconds.
 ///
 /// Kept as three atomics rather than a lock: a node exists for every file
@@ -1310,28 +1305,20 @@ impl Times {
         self.ctime_ns.store(wall_now_ns(), Ordering::Relaxed);
     }
 
-    /// `fs/inode.c::touch_atime` under the default `relatime` mount
-    /// policy, whose rule is `relatime_need_update`:
-    ///
-    /// ```text
-    /// if (inode_get_atime <= inode_get_mtime) return 1;
-    /// if (inode_get_atime <= inode_get_ctime) return 1;
-    /// if ((long)(now.tv_sec - atime.tv_sec) >= 24*60*60) return 1;
-    /// return 0;
-    /// ```
-    ///
-    /// i.e. atime is refreshed only when it is older than the last change
-    /// or a day stale — which is why a read loop over a warm file does not
-    /// keep dirtying its inode.
+    /// `atime_needs_update` of an inode with the flags `iflags`.
+    fn atime_needs_update(&self, iflags: u32, relatime: bool) -> bool {
+        iflags & crate::FS_NOATIME_FL == 0
+            && crate::atime::needs_update(
+                relatime,
+                self.atime(),
+                self.mtime(),
+                self.ctime(),
+                wall_now_ns().into(),
+            )
+    }
+
     fn touch_atime(&self) {
-        let atime = self.atime_ns.load(Ordering::Relaxed);
-        let now = wall_now_ns();
-        let needs_update = atime <= self.mtime_ns.load(Ordering::Relaxed)
-            || atime <= self.ctime_ns.load(Ordering::Relaxed)
-            || now.saturating_sub(atime) >= RELATIME_STALE_NS;
-        if needs_update {
-            self.atime_ns.store(now, Ordering::Relaxed);
-        }
+        self.atime_ns.store(wall_now_ns(), Ordering::Relaxed);
     }
 
     /// `simple_setattr` for a timestamp change: `None` leaves a time alone.
@@ -1942,7 +1929,7 @@ struct MemFile {
     /// epoch. Three 8-byte atomics per node — deliberately NOT a lock, per
     /// the heap-margin note above. mtime is stamped by `write` and set
     /// explicitly through `FileOps::set_times` (utimensat/utime/utimes);
-    /// ctime moves with every metadata change; atime follows relatime.
+    /// ctime moves with every metadata change; atime when the VFS says so.
     times: Times,
     /// `chattr` flags ([`SHMEM_FL_USER_MODIFIABLE`]). One more
     /// `AtomicU32` per node, and the same reasoning as the DAC atoms
@@ -1971,13 +1958,6 @@ struct MemFile {
 }
 
 impl MemFile {
-    /// `touch_atime`, but not with `chattr +A` (`atime_needs_update`).
-    fn accessed(&self) {
-        if self.iflags.load(Ordering::Acquire) & crate::FS_NOATIME_FL == 0 {
-            self.times.touch_atime();
-        }
-    }
-
     /// Mint a `MemFile` with default perms (0o666) and owner (0, 0).
     /// The filesystem instance this inode belongs to — NARF's `inode->i_sb`.
     /// Compared by `Arc` identity, never dereferenced for the comparison.
@@ -2506,7 +2486,6 @@ impl FileOps for MemFile {
         // physical retain and excludes truncate, hole punch and replacement.
         let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(phys) };
         drop(data);
-        self.accessed();
         Ok(Some(crate::pipe_buffer::SplicePage::new(pin, within, len)))
     }
 
@@ -2532,9 +2511,6 @@ impl FileOps for MemFile {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // `file_accessed()` -> `touch_atime()` on every read; the relatime
-        // test inside keeps a warm read loop from restamping the inode.
-        self.accessed();
         Box::pin(async move { Ok(self.data.lock().read(offset, buf)) })
     }
 
@@ -2580,6 +2556,14 @@ impl FileOps for MemFile {
             ..FileAttr::from_flags(flags)
         };
         store_fileattr(&self.iflags, &self.times, attr)
+    }
+
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.times.atime_needs_update(self.inode_flags(), relatime)
+    }
+
+    fn update_atime(&self) {
+        self.times.touch_atime()
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -3085,6 +3069,14 @@ impl FileOps for MemSymlink {
         Ok(())
     }
 
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.times.atime_needs_update(self.iflags, relatime)
+    }
+
+    fn update_atime(&self) {
+        self.times.touch_atime()
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         InodeAttrs {
             // A symlink is never hard-linked by NARF's namespace ops.
@@ -3212,6 +3204,15 @@ impl FileOps for MemSpecial {
         Ok(())
     }
 
+    // A socket has one, which a connect moves. That of a device is its driver's.
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.file_type == FileType::Socket && self.times.atime_needs_update(self.iflags, relatime)
+    }
+
+    fn update_atime(&self) {
+        self.times.touch_atime();
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         InodeAttrs {
             nlink: 1,
@@ -3304,6 +3305,14 @@ impl FileOps for MemFifo {
     fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
         self.times.set(atime_ns, mtime_ns);
         Ok(())
+    }
+
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.times.atime_needs_update(self.iflags, relatime)
+    }
+
+    fn update_atime(&self) {
+        self.times.touch_atime()
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -3621,6 +3630,45 @@ struct MemDir {
     xattrs: Xattrs,
 }
 
+impl Drop for MemDir {
+    /// `shrink_dcache_for_umount`: a directory goes with what is in it.
+    #[inline(never)]
+    fn drop(&mut self) {
+        drop_names(self.take_names());
+    }
+}
+
+/// Drop `names` and all that is below them, in a loop, as a tree can be as deep as
+/// there is memory. The names left to do are kept for each level that has any, a
+/// level at a time.
+///
+/// Out of line like the drop of a directory, which comes back here once, with no
+/// names: the stack-frame gate takes no function that calls itself.
+#[inline(never)]
+fn drop_names(mut names: BTreeMap<String, DirSlot>) {
+    let mut levels = alloc::collections::LinkedList::new();
+    loop {
+        let Some((_, slot)) = names.pop_last() else {
+            match levels.pop_back() {
+                Some(above) => names = above,
+                None => return,
+            }
+            continue;
+        };
+        let Entry::Dir(dir) = slot.entry else {
+            continue;
+        };
+        // Whoever else has it open keeps it, and what is in it.
+        let Some(dir) = Arc::into_inner(dir) else {
+            continue;
+        };
+        let below = core::mem::replace(&mut names, dir.take_names());
+        if !below.is_empty() {
+            levels.push_back(below);
+        }
+    }
+}
+
 impl fmt::Debug for MemDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemDir")
@@ -3630,6 +3678,13 @@ impl fmt::Debug for MemDir {
 }
 
 impl MemDir {
+    /// Everything in the directory, for its drop. The offsets go once the lock,
+    /// which keeps interrupts off, is free: there are as many as names.
+    fn take_names(&self) -> BTreeMap<String, DirSlot> {
+        let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
+        entries.by_name
+    }
+
     /// Re-read whether this directory now holds the ACL of kind `ty`, so
     /// the lock-free probes stay in step with the attribute map.
     fn refresh_acl_flags(&self, ty: AclType) {
@@ -3925,6 +3980,14 @@ impl DirOps for MemDir {
         self.ino
     }
 
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.superblock) as *const () as usize,
+            0,
+            self.ino,
+        )
+    }
+
     fn rcu_walkable(&self) -> bool {
         true
     }
@@ -4212,6 +4275,15 @@ impl DirOps for MemDir {
         self.xattrs.raw_get(XATTR_NAME_POSIX_ACL_DEFAULT)
     }
 
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        self.times
+            .atime_needs_update(self.dir_inode_flags(), relatime)
+    }
+
+    fn update_dir_atime(&self) {
+        self.times.touch_atime()
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         InodeAttrs {
             // Linux gives a directory one link for its name in the parent,
@@ -4484,11 +4556,14 @@ impl DirOps for MemDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let file = Arc::new(MemFile::new(&self.superblock, &[])?);
+            // `shmem_tmpfile` -> `shmem_get_inode`: the owner's quota is charged
+            // before there is an inode.
+            let perms = (mode & 0o7777) as u16;
+            let file = MemFile::new_with_attrs(&self.superblock, &[], perms, uid, gid)?;
             file.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            file.perms.store(mode & 0o7777, Ordering::Relaxed);
+            let file = Arc::new(file);
             // An O_TMPFILE inode has NO name: `shmem_tmpfile` reaches
             // `d_tmpfile`, which does `inode_dec_link_count(inode)` from 1
             // to 0. `fstat` on the fd reporting `st_nlink == 0` is how

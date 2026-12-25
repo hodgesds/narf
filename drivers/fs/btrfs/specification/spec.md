@@ -50,6 +50,11 @@ other registered block device `narf.disks=` lets it use:
   devid with its device UUID. The named device's chunk tree is read first, then
   that of a member it lists at a newer generation (the named device missed a
   commit), and so on. Only members choose the superblock generation to mount.
+- When the named device is internal, an external one (`BlockTopology::external`
+  or `removable`: USB, an SD card) never brings a newer commit: listed, it is a
+  member at the commit of the member whose chunk tree was read last or behind
+  it, and otherwise left out. Linux takes the newest superblock from any disk.
+  To mount the commit that only an external disk has, name that disk.
 - A device that is not listed, that differs in sector size, node size or
   checksum type, or that duplicates a member is left out with a console line;
   it neither replaces a member nor fails the mount. Of two devices with one
@@ -295,7 +300,10 @@ instead of decoding and re-tiling its items (`write::patch_leaf`,
 
 A compressed extent takes at most 128 KiB on disk and holds at most 128 KiB,
 and a zstd frame asks for a window of at most 128 KiB
-(`ZSTD_BTRFS_MAX_WINDOWLOG`); any other is `InvalidData`.
+(`ZSTD_BTRFS_MAX_WINDOWLOG`); any other is `InvalidData`. So is a zstd block
+whose sequences or whose literals come to more than the window or 128 KiB,
+whichever is smaller (RFC 8878 `Block_Maximum_Size`): the decoder never holds
+more than a window and a few blocks.
 
 Uncompressed reads covered entirely by valid data checksums retain windows up to
 128 KiB in the shared extent cache. Keys include shared-core identity,
@@ -345,8 +353,8 @@ accepted changes durable, leaving any unreaped orphan record for recovery.
 Read repair (`src/repair.rs`; Linux `btrfs_repair_io_failure`). A read of a
 mirrored range (DUP, RAID1/1C3/1C4, RAID10) that verified a good copy after
 a bad one rewrites the bad copy from it before returning: a tree block
-(`read_node*`) repairs the first copy that failed its bytenr, checksum or —
-for a child read through its parent (`btree::read_child_shared`,
+(`read_node*`) repairs the first copy that failed its bytenr, checksum,
+structure (`btree::check_node`) or — for a child read through its parent (`btree::read_child_shared`,
 `read_node_expecting`) — the parent's generation / level / first-key check,
 as `btrfs_read_extent_buffer` → `btrfs_repair_eb_io_failure`; a data sector
 read through its checksum (`read_logical_checked`, every ordinary file read)
@@ -1017,10 +1025,16 @@ FULL_BACKREF or relocation flag) before writing anything, and aborts
 read-only otherwise. A ROOT_ITEM's generation changes only when its root
 block moves. A superblock copy and every tree node reach the device as one
 request. Lock-free readers verify each child against its parent pointer
-(generation, level, first key) and retry from the live root; the root they
-sampled has no parent to check against, so it is pinned
-(`BtrfsVolume::pin_live_root`) and the allocator never hands it out while
-a reader walks from it. Under
+(generation, level, first key) and retry from the live root. Every node read
+from the device passes `btree::check_node` (Linux `btrfs_check_leaf` and
+`btrfs_check_node`: counts, key order, item bodies, child addresses), only a
+root may be empty, and a walk refuses a leaf that does not begin after the one
+it left, so it ends after at most as many steps as the tree has blocks. A
+commit's descent (`PathCow`) goes one level down with every step and checks
+each committed block against its parent as a reader does
+(`smoke_btrfs_commit_descends_to_a_leaf`). The root readers sampled has no
+parent to check against, so it is pinned (`BtrfsVolume::pin_live_root`) and
+the allocator never hands it out while a reader walks from it. Under
 `narf.disks=root-rw` the whole-tree growth/balance path never runs; a full
 space allocates one SINGLE/DUP chunk by path COW instead
 (`write::alloc_chunk`, Linux `btrfs_alloc_chunk`, placed below the device's
@@ -1159,8 +1173,8 @@ is released — the same exposure as any dropped write future.
 
 Relocation (balance, device removal) and device replace copy what they read
 verified, never the raw first copy (`read_chunk_verified`): a tree block by
-its bytenr and checksum, a data sector by its stored checksum, each from the
-first good copy, which repairs the bad one — Linux relocation reads extents
+its bytenr, checksum and structure, a data sector by its stored checksum, each
+from the first good copy, which repairs the bad one — Linux relocation reads extents
 through the verified paths, and `btrfs_dev_replace` copies through scrub. A
 replaced member's stripe of a striped profile (RAID0/10/5/6) is copied piece
 by piece through the logical addresses it holds (`copy_striped_member`): a

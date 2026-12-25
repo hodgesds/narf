@@ -67,6 +67,7 @@ use crate::tcp::core::{
     connect_errno_with_options_in, listen, lookup_tcb, recv, send, setsockopt_int, shutdown,
     tick_retransmit, ConnectOptions, TCP_DEFER_ACCEPT,
 };
+use crate::tcp::recovery::XmitTimer;
 use crate::tcp::state_machine::{Shutdown, TcpState};
 
 // ── Topology ────────────────────────────────────────────────────────────────
@@ -383,6 +384,24 @@ fn live_ids() -> Vec<u32> {
         .collect()
 }
 
+/// The clock jumps to the retransmission deadline of `t`: every time stamp
+/// giving up, RTT samples and RACK are counted from is that much older then.
+/// The deadline alone was forced once, and a connection that gives up after a
+/// time (`tcp_retries2`, 924.6 s) never did.
+fn age_clocks(t: &mut tcp_core::Tcb) {
+    let now = narf_scheduler::narf_time::now_cycles();
+    let skipped = t.retx_deadline_cycles.saturating_sub(now);
+    let older = |stamp: &mut u64| *stamp = stamp.wrapping_sub(skipped);
+    if let Some(stamp) = t.loss.retrans_stamp.as_mut() {
+        older(stamp);
+    }
+    older(&mut t.last_progress_cycles);
+    older(&mut t.rack.sent_at_cycles);
+    for r in t.retx_queue.iter_mut() {
+        older(&mut r.sent_at_cycles);
+    }
+}
+
 /// Jump to the next timer event. Delayed ACKs are the earliest timers a
 /// healthy connection has pending (40 ms vs a ≥200 ms RTO), so fire those
 /// first; only if none is pending, fire the retransmit / persist timers.
@@ -427,6 +446,7 @@ fn advance_clock() -> bool {
             t.last_oow_ack_cycles = 0;
             let mut due = false;
             if t.retx_deadline_cycles != 0 && !t.retx_queue.is_empty() {
+                age_clocks(t);
                 t.retx_deadline_cycles = 1;
                 due = true;
             }
@@ -514,6 +534,8 @@ fn reset() {
     iface::set_iface_ipv4_fields(IFACE, CLIENT_IP, [0, 0, 0, 0]);
     iface::add_addr(IFACE, CLIENT_IP, 24);
     iface::add_addr(IFACE, SERVER_IP, 24);
+    // Every frame on this wire comes from an address of the host's own.
+    narf_lib::sysctl::ipv4::set_device_accept_local(IFACE, 1);
 
     // Both addresses live on this one NIC, so both resolve to its MAC.
     for ip in [CLIENT_IP, SERVER_IP] {
@@ -1289,10 +1311,12 @@ kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_fast_retransmit_server_data);
 // ── 9. Lost tail segment → RTO ──────────────────────────────────────────────
 //
 // A single-segment message whose only segment is lost produces no
-// duplicate ACKs; only the retransmission timer can recover it.
+// duplicate ACKs; only a timer can recover it: the tail loss probe, or the
+// retransmission timeout where `tcp_early_retrans` turns probes off.
 
-fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
+fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
     reset();
+    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(early_retrans, Ordering::Relaxed);
     let c = open()?;
     settle();
     set_fault(Fault::DropNthData {
@@ -1305,7 +1329,11 @@ fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
     if FORCED_RTOS.load(Ordering::Relaxed) == 0 {
         return Err("tail loss recovered without an RTO firing — loss not injected?");
     }
-    let rto_count = __with_tcb(c.client, |t| t.rto_count).ok_or("client gone")?;
+    let (rto_count, total_rto) =
+        __with_tcb(c.client, |t| (t.rto_count, t.loss.total_rto)).ok_or("client gone")?;
+    if (total_rto == 0) != (early_retrans != 0) {
+        return Err("the segment was not repaired by the timer that should have");
+    }
     if rto_count != 0 {
         return Err("rto_count must reset once new data is ACKed");
     }
@@ -1316,16 +1344,22 @@ fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
 }
 
 fn smoke_tcp_e2e_tail_loss_rto() -> TestResult {
-    finish(tcp_e2e_tail_loss_rto())
+    let result = tcp_e2e_tail_loss(0);
+    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    finish(result)
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_rto);
 
-// An RTO rewinds the sender's `snd_nxt` to `snd_una` (go-back-N), but the
-// receiver already holds the whole burst and cumulatively ACKs past the
-// rewound `snd_nxt`. That ACK is in range — bounded by the highest sequence
-// ever sent (`snd_high`, Linux's never-rewound `tp->snd_nxt`) — so it ends
-// recovery at once, without resending the rest of the burst.
-fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
+fn smoke_tcp_e2e_tail_loss_probe() -> TestResult {
+    finish(tcp_e2e_tail_loss(3))
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_probe);
+
+// After an RTO the head alone is resent, but the receiver already holds the
+// whole burst and acknowledges all of it. That ACK is in range: an RTO does
+// not move SND.NXT. So it ends recovery at once, without resending the rest of
+// the burst.
+fn tcp_e2e_rto_ack_of_the_whole_burst() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
@@ -1345,17 +1379,17 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         Ok(data.len()),
         "server holds the burst",
     )?;
-    let high = __with_tcb(c.client, |t| t.snd_high).ok_or("client gone")?;
-    // A tail loss probe runs on the real clock and would resend the last
+    let high = __with_tcb(c.client, |t| t.snd_nxt).ok_or("client gone")?;
+    // The timer stands for a tail loss probe, which would resend the last
     // segment first. This test is about the RTO.
-    __with_tcb_mut(c.client, |t| t.tlp_deadline_cycles = 0).ok_or("client gone")?;
+    __with_tcb_mut(c.client, |t| t.loss.timer = XmitTimer::Rto).ok_or("client gone")?;
     set_fault(Fault::None);
     clear_log();
-    // The RTO fires, rewinds, resends the head; the server's ACK covers all.
+    // The RTO fires and resends the head; the server's ACK covers all.
     settle();
     sender_quiescent(c.client)?;
     if __with_tcb(c.client, |t| t.snd_una).ok_or("client gone")? != high {
-        return Err("the cumulative ACK past the rewound snd_nxt was not taken");
+        return Err("the cumulative ACK of the whole burst was not taken");
     }
     if FORCED_RTOS.load(Ordering::Relaxed) == 0 {
         return Err("no RTO fired — the ACK loss was not injected");
@@ -1365,7 +1399,7 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         .filter(|s| s.dir() == Dir::ToServer && s.payload_len > 0)
         .count();
     if resent != 1 {
-        narf_console::klog!("tcp_e2e rto-rewind: {} data segments resent", resent);
+        narf_console::klog!("tcp_e2e rto-ack: {} data segments resent", resent);
         return Err("recovery resent more than the head segment");
     }
     if total_retrans(c.client)? != 1 {
@@ -1374,10 +1408,10 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn smoke_tcp_e2e_rto_ack_past_rewound_snd_nxt() -> TestResult {
-    finish(tcp_e2e_rto_ack_past_rewound_snd_nxt())
+fn smoke_tcp_e2e_rto_ack_of_the_whole_burst() -> TestResult {
+    finish(tcp_e2e_rto_ack_of_the_whole_burst())
 }
-kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_rto_ack_past_rewound_snd_nxt);
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_rto_ack_of_the_whole_burst);
 
 // ── 10. Reordering ──────────────────────────────────────────────────────────
 //

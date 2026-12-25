@@ -138,6 +138,114 @@ fn autoload_params(requested_path: &str) -> Result<alloc::string::String, &'stat
         .unwrap_or_default())
 }
 
+/// Staged `.ko` paths that may provide filesystem type `name`, in
+/// preference order: the composition staging name
+/// (`lib/modules/narf_drivers_fs_<name>.ko`, package stem with
+/// `-` folded to `_`), the Linux `fs-<name>` alias shape, and the
+/// bare name; each also with the compressed `.ko.lz4` suffix the
+/// composition may stage. `vfat` is provided by the `fat` crate.
+/// Pure: the candidate list is the whole naming contract.
+pub fn fs_module_candidates(name: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let base = name.split('.').next().unwrap_or(name);
+    if base.is_empty()
+        || base.len() > 31
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return alloc::vec::Vec::new();
+    }
+    let stem = base.replace('-', "_");
+    let crate_stem = if stem == "vfat" { "fat" } else { &stem };
+    let mut out = alloc::vec::Vec::new();
+    for path in [
+        alloc::format!("lib/modules/narf_drivers_fs_{crate_stem}.ko"),
+        alloc::format!("lib/modules/fs-{base}.ko"),
+        alloc::format!("lib/modules/{base}.ko"),
+    ] {
+        out.push(alloc::format!("{path}.lz4"));
+        out.push(path);
+    }
+    out
+}
+
+/// Mount-time `fs-<name>` autoload (Linux `request_module` in
+/// `get_fs_type`, `fs/filesystems.c:400`, issue #3978): load the
+/// staged `.ko` that provides filesystem type `name` from the
+/// initramfs, through the same authenticated loader and domain
+/// policy as `modules_load=` autoload. Returns whether a module
+/// was loaded; the caller re-looks-up the type and reports
+/// `-ENODEV` if it is still absent. The root mount path never
+/// calls this: root filesystems stay built-in and root never
+/// autoloads.
+pub fn request_fs_module(name: &str) -> bool {
+    use core::fmt::Write as _;
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return false;
+    };
+    for candidate in fs_module_candidates(name) {
+        let Some((_, bytes)) = initramfs
+            .iter_files()
+            .find(|(path, _)| canonical_initramfs_name(path) == candidate)
+        else {
+            continue;
+        };
+        let params = match autoload_params(&candidate) {
+            Ok(params) => params,
+            Err(_) => return false,
+        };
+        match syscalls::sys_init_module_with_params(bytes, &params) {
+            Ok(module) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: fs autoloaded {} from {} in {:?}",
+                    module.name(),
+                    candidate,
+                    module.domain,
+                );
+                return true;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: fs autoload failed for {}: {:?}",
+                    candidate,
+                    error,
+                );
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod fs_autoload_tests {
+    use super::fs_module_candidates;
+
+    #[test]
+    fn candidates_cover_staging_alias_and_bare_names() {
+        let candidates = fs_module_candidates("squashfs");
+        assert!(candidates
+            .iter()
+            .any(|p| p == "lib/modules/narf_drivers_fs_squashfs.ko"));
+        assert!(candidates.iter().any(|p| p == "lib/modules/fs-squashfs.ko"));
+        assert!(candidates.iter().any(|p| p == "lib/modules/squashfs.ko"));
+    }
+
+    #[test]
+    fn vfat_maps_to_fat_crate_and_bad_names_refuse() {
+        assert!(fs_module_candidates("vfat")
+            .iter()
+            .any(|p| p == "lib/modules/narf_drivers_fs_fat.ko"));
+        assert!(fs_module_candidates("../etc/passwd").is_empty());
+        assert!(fs_module_candidates("").is_empty());
+        assert!(fs_module_candidates("ext4.subtype")
+            .iter()
+            .any(|p| p == "lib/modules/fs-ext4.ko"));
+    }
+}
+
 /// Load the comma-separated initramfs paths named by `modules_load=`.
 ///
 /// This runs after the KABI table is finalized but before `Stage::Device`, so
@@ -279,6 +387,21 @@ fn module_pci_probe_call_gate(
 /// reference for as long as it stays loaded, and is dropped by
 /// `drop_dependency_refs` on unload or init failure. Returns false
 /// when the provider is absent or no longer Live.
+/// Boot-flag polarity for the isolation defaults (#4165/#4011):
+/// on unless the cmdline opts out with `<name>=off|0|no|false`.
+/// The bare `<name>` flag (the old opt-in spelling) also enables.
+fn isolation_default_on(cmdline: &str, name: &str) -> bool {
+    let mut on = true;
+    for token in cmdline.split_whitespace() {
+        if token == name {
+            on = true;
+        } else if let Some(v) = token.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            on = !matches!(v, "off" | "0" | "no" | "false");
+        }
+    }
+    on
+}
+
 pub fn pin_module(id: crate::symbols::ModuleId) -> bool {
     let Some(module) = registry::lookup_by_id(id) else {
         return false;
@@ -529,16 +652,26 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
 
     narf_init::register(Stage::Subsys, "modules-abi", || {
-        // #4011 S5 slice 1: `frame_confinement` reclaims key 15
-        // (SCRATCH) as FRAME_TCB; undeclared modules then refuse to
-        // load instead of sharing the TCB key. Off by default until
-        // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
-        // hardware. Set before any module can resolve a domain.
-        domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
-        // #4165 slice 2: per-domain slab backing behind `domain_slab`.
-        // Off by default until footprint/throughput are measured; sysfs
-        // (/sys/kernel/mm/domain_slab/enabled) can toggle it at runtime.
-        narf_memory::slab::domain::set_enabled(narf_boot::args().has_flag("domain_slab"));
+        // #4011 S5: `frame_confinement` reclaims key 15 (SCRATCH)
+        // as FRAME_TCB, on by default (Daniel most-secure call;
+        // `frame_confinement=off` opts out): undeclared modules
+        // refuse to load instead of sharing the TCB key. TCB page
+        // tagging/alias audit remain the hardware-gated remainder
+        // in docs/FRAME_CONFINEMENT.md. Set before any module can
+        // resolve a domain.
+        domain::set_frame_confinement(isolation_default_on(
+            narf_boot::cmdline(),
+            "frame_confinement",
+        ));
+        // #4165: per-domain slab backing on by default (Daniel
+        // most-secure call); `domain_slab=off` opts out, sysfs
+        // (/sys/kernel/mm/domain_slab/enabled) toggles at runtime.
+        // Pages are segregated per domain; PKS/MTE keying of slab
+        // pages is the FRAME-close slice, not claimed here.
+        narf_memory::slab::domain::set_enabled(isolation_default_on(
+            narf_boot::cmdline(),
+            "domain_slab",
+        ));
         domain::install_standard_domains();
         // Domains exist now: open the domain-slab ready phase (before any
         // driver probe). Before this point domain allocation fails closed.

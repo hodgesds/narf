@@ -1127,10 +1127,12 @@ kernel_test_in!(
     gfx12_hdp_acknowledgement_precedes_execution_on_both_queues
 );
 
-/// The ring writes the user fence as one 64-bit RELEASE_MEM after the job
-/// fence: the full ticket in one packet, so a polling reader never sees a
-/// torn value. With no user fence the frame carries no such packet.
-fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
+/// The ring writes the user fence as one 64-bit RELEASE_MEM after the IBs
+/// and before the job fence: the full ticket in one packet, so a polling
+/// reader never sees a torn value, and nothing more once the job's end is
+/// seen. With no user fence the frame carries no such packet. A flush of
+/// VMID 0 and its report open the frame.
+fn gfx12_job_packets_write_the_user_fence_before_the_job_fence() -> TestResult {
     let (_pool, e, _mes, _aperture, _target) = fixture();
     let (gc, oss, nbio) = (
         (e.layout.gc / 4) as u32,
@@ -1171,8 +1173,9 @@ fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
     let Some(at_user) = words.windows(8).position(|w| w == user_fence) else {
         return TestResult::Fail("no 64-bit RELEASE_MEM user fence in the gfx frame");
     };
-    if at_user <= at_job {
-        return TestResult::Fail("the user fence was not written after the job fence");
+    let last_ib = words.iter().rposition(|&w| w == 0xc002_3f00);
+    if at_job != at_user + 8 || last_ib.is_none_or(|ib| ib > at_user) {
+        return TestResult::Fail("the user fence is not between the IBs and the job fence");
     }
     // Only the frame plus its NOP header is written to the ring: the NOP
     // at words[len - 1] covers every remaining slot dword by count, so
@@ -1200,11 +1203,49 @@ fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
     if plain.windows(8).any(|w| w == user_fence) {
         return TestResult::Fail("a frame without a user fence wrote one anyway");
     }
+    for pipe in [Pipe::Graphics, Pipe::Compute] {
+        let flush = Job {
+            gart_flush: Some((0xc_0000_2000, 5)),
+            ..job
+        };
+        let (Ok((flushed, _)), Ok((plain, len))) = (
+            job_packets(pipe, flush, gc, oss, nbio, 0x8_0000_5000, 7),
+            job_packets(pipe, job, gc, oss, nbio, 0x8_0000_5000, 7),
+        ) else {
+            return TestResult::Fail("a job that flushes VMID 0 was refused");
+        };
+        let hub = &crate::amdgpu_vmhub_regs::GFXHUB_V12_0;
+        let eng = hub.eng_distance * pipe.engine();
+        // WAIT_REG_MEM, write then wait, of VMID 0 alone, and its report.
+        if flushed[0] != 0xc005_3c00
+            || flushed[2..6]
+                != [
+                    gc + hub.inv_eng0_req + eng,
+                    gc + hub.inv_eng0_ack + eng,
+                    crate::amdgpu_vmhub_regs::invalidate_req(0, 0),
+                    1,
+                ]
+            || flushed[7..15] != [0xc006_4900, 0x0660_0514, 0x4000_0000, 0x2000, 0xc, 5, 0, 0]
+            || flushed[15..15 + len - 1] != plain[..len - 1]
+        {
+            return TestResult::Fail("the flush of VMID 0 and its report must open the frame");
+        }
+        // The largest job: every IB, everything a frame can carry.
+        let largest = Job {
+            mem_sync: true,
+            user_fence: job.user_fence,
+            gart_flush: flush.gart_flush,
+            ..Job::new(3, 0x42, 0x1_0000_8001, &[(0x2_0000_1000, 64); MAX_JOB_IBS]).unwrap()
+        };
+        if job_packets(pipe, largest, gc, oss, nbio, 0x8_0000_5000, 7).is_err() {
+            return TestResult::Fail("the largest job must fit its slot");
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/gfx12",
-    gfx12_job_packets_write_the_user_fence_after_the_job_fence
+    gfx12_job_packets_write_the_user_fence_before_the_job_fence
 );
 
 /// gfx_v12_0_reset_kcq's queue half: a reset dequeue and SPI queue reset

@@ -63,6 +63,23 @@ impl Screen {
             cur_row: 0,
         }
     }
+
+    /// The text `chars` of `from` columns, with the cursor at `(col, row)`, on a
+    /// screen of `(cols, rows)`, which has room for a character: the rows that fit,
+    /// as wide as fits, and those up to the cursor's before those at the top.
+    fn fitted(chars: &[u8], from: u32, (col, row): (u32, u32), (cols, rows): (u32, u32)) -> Self {
+        let width = from.min(cols) as usize;
+        // The rows above the cursor go first, what is below it stays.
+        let skip = (row + 1).saturating_sub(rows);
+        let mut screen = Self::blank(vec![0u8; (cols * rows) as usize]);
+        let kept = chars.chunks_exact(from as usize).skip(skip as usize);
+        for (new, old) in screen.chars.chunks_exact_mut(cols as usize).zip(kept) {
+            new[..width].copy_from_slice(&old[..width]);
+        }
+        screen.cur_col = col.min(cols);
+        screen.cur_row = row - skip;
+        screen
+    }
 }
 
 #[derive(Debug)]
@@ -397,33 +414,66 @@ impl FbConsole {
         }
     }
 
+    /// `vc_do_resize`: `cols` columns and `rows` rows for the text of every VT, 0 for
+    /// as many as it has, in the top left of what the console has of the screen.
+    /// `None` if there is no room for them (`fbcon_resize`).
+    fn resize(&mut self, cols: u32, rows: u32) -> Option<(u32, u32)> {
+        let or_same = |new: u32, old: u32| if new == 0 { old } else { new };
+        let (cols, rows) = (or_same(cols, self.cols), or_same(rows, self.rows));
+        let height = self
+            .fb
+            .height
+            .saturating_sub(self.text_top() + self.footer_px);
+        if cols > self.fb.width / GLYPH_W || rows > height / GLYPH_H {
+            return None;
+        }
+        if (cols, rows) == (self.cols, self.rows) || self.chars.is_empty() {
+            return Some((self.cols, self.rows));
+        }
+        let from = self.cols;
+        for s in self.hidden.iter_mut().flatten() {
+            *s = Screen::fitted(&s.chars, from, (s.cur_col, s.cur_row), (cols, rows));
+        }
+        let cursor = (self.cur_col, self.cur_row);
+        let shown = Screen::fitted(&self.chars, from, cursor, (cols, rows));
+        self.chars = shown.chars;
+        (self.cur_col, self.cur_row) = (shown.cur_col, shown.cur_row);
+        (self.cols, self.rows) = (cols, rows);
+        if self.painting {
+            self.clear_margins();
+        }
+        self.repaint_all();
+        Some((cols, rows))
+    }
+
+    /// `fbcon_clear_margins`: the part of the text region that the grid leaves free.
+    fn clear_margins(&mut self) {
+        let top = self.text_top();
+        let height = self.fb.height.saturating_sub(top + self.footer_px);
+        let (right, bottom) = (self.cols * GLYPH_W, self.rows * GLYPH_H);
+        let (width, bg) = (self.fb.width.saturating_sub(right), self.bg);
+        self.fb.fill_rect(right, top, width, height, bg);
+        self.fb
+            .fill_rect(0, top + bottom, right, height.saturating_sub(bottom), bg);
+    }
+
     /// Take over the text of every VT from `old`, a console of another size
     /// (`vc_do_resize`): of each the rows that fit, as wide as fits, and those up
     /// to the cursor's before those at the top.
     fn adopt(&mut self, old: &FbConsole) {
-        let (from, to) = (old.cols as usize, self.cols as usize);
-        let (width, cells) = (from.min(to), self.chars.len());
-        if width == 0 || cells == 0 || old.rows == 0 {
+        if old.chars.is_empty() || self.chars.is_empty() {
             return;
         }
-        let fit = |chars: &[u8], col: u32, row: u32| {
-            // The rows above the cursor go first, what is below it stays.
-            let skip = (row as usize + 1).saturating_sub(cells / to);
-            let mut screen = Screen::blank(vec![0u8; cells]);
-            let rows = chars.chunks_exact(from).skip(skip);
-            for (new, old) in screen.chars.chunks_exact_mut(to).zip(rows) {
-                new[..width].copy_from_slice(&old[..width]);
-            }
-            screen.cur_col = col.min(self.cols);
-            screen.cur_row = row - skip as u32;
-            screen
-        };
+        let (from, to) = (old.cols, (self.cols, self.rows));
         let hidden = old
             .hidden
             .iter()
-            .map(|s| s.as_ref().map(|s| fit(&s.chars, s.cur_col, s.cur_row)))
+            .map(|s| {
+                s.as_ref()
+                    .map(|s| Screen::fitted(&s.chars, from, (s.cur_col, s.cur_row), to))
+            })
             .collect();
-        let mut shown = fit(&old.chars, old.cur_col, old.cur_row);
+        let mut shown = Screen::fitted(&old.chars, from, (old.cur_col, old.cur_row), to);
         self.swap_screen(&mut shown);
         self.hidden = hidden;
         self.vt = old.vt;
@@ -756,6 +806,8 @@ pub fn repaint_installed(_vt: u32) {
         if !text || !c.painting {
             return;
         }
+        // A smaller grid (`VT_RESIZE`) does not cover all that was drawn over.
+        c.clear_margins();
         c.repaint_all();
         // The header band above the text region was drawn over too.
         if c.header_px > 0 {
@@ -885,6 +937,16 @@ pub static VT_TEXT_OPS: narf_console::VtTextOps = narf_console::VtTextOps {
             .as_mut()
             .and_then(|c| c.hidden.get_mut(vt as usize).and_then(Option::take));
         drop(freed);
+    },
+    resize: |cols, rows| {
+        let mut g = GLOBAL_FB_CONSOLE.lock();
+        let c = g.as_mut()?;
+        // Nothing is drawn while the VT is in graphics mode (`fbcon_is_inactive`).
+        let painting = c.painting;
+        c.painting &= narf_console::shown_vt().1;
+        let size = c.resize(cols, rows);
+        c.painting = painting;
+        size
     },
 };
 

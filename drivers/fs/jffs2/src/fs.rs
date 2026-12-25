@@ -648,7 +648,7 @@ impl Jffs2 {
             return Ok(n);
         }
         let size = u64::from(inode.isize());
-        if offset >= size {
+        if offset >= size || buf.is_empty() {
             return Ok(0);
         }
         let n = buf.len().min((size - offset) as usize);

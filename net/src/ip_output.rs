@@ -222,24 +222,97 @@ pub fn select_ident(net_ns_id: u64, iph: &mut [u8], inet_id: Option<&AtomicU16>,
 /// `narf-net` cannot depend on the crate that owns it, so the boot path
 /// hands it in, as it does every other cross-crate service.
 static RANDOM_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `crng_ready`, from the same crate.
+static RANDOM_READY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the CSPRNG fill function (`get_random_bytes`). Must be IRQ-safe:
-/// the ID generator runs on RX-driven send paths (ICMP echo replies).
-pub fn install_random_hook(fill: fn(&mut [u8])) {
+/// `add_device_randomness`, from the same crate.
+static DEVICE_RANDOMNESS_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Fills a buffer in any case, and says whether from the seeded pool.
+pub type RandomFill = fn(&mut [u8]) -> bool;
+
+/// Without the hooks there is no booted kernel around: a host unit test, or
+/// the kernel-test image, which does not run `install_net_stack`.
+const UNBOOTED: bool = cfg!(any(not(target_os = "none"), feature = "kernel-test"));
+
+/// Install the CSPRNG fill function (`get_random_bytes`), the test for a
+/// seeded pool (`crng_ready`) and the function that mixes bytes into the pool
+/// without credit (`add_device_randomness`). Must be IRQ-safe: the ID generator
+/// runs on RX-driven send paths (ICMP echo replies).
+pub fn install_random_hook(fill: RandomFill, ready: fn() -> bool, stir: fn(&[u8])) {
+    DEVICE_RANDOMNESS_HOOK.store(stir as usize, Ordering::Release);
+    RANDOM_READY_HOOK.store(ready as usize, Ordering::Release);
     RANDOM_HOOK.store(fill as usize, Ordering::Release);
 }
 
-/// `get_random_bytes`. Before the boot path installs the CSPRNG (host unit
-/// tests only) this falls back to a clock-seeded splitmix64 stream.
+/// Run `body` with these in place of the hooks.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_random_hooks<R>(
+    fill: RandomFill,
+    ready: fn() -> bool,
+    body: impl FnOnce() -> R,
+) -> R {
+    let fill = RANDOM_HOOK.swap(fill as usize, Ordering::AcqRel);
+    let ready = RANDOM_READY_HOOK.swap(ready as usize, Ordering::AcqRel);
+    let outcome = body();
+    RANDOM_READY_HOOK.store(ready, Ordering::Release);
+    RANDOM_HOOK.store(fill, Ordering::Release);
+    outcome
+}
+
+/// Run `body` with `stir` in place of the hook.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_device_randomness_hook(stir: fn(&[u8]), body: impl FnOnce()) {
+    let stir = DEVICE_RANDOMNESS_HOOK.swap(stir as usize, Ordering::AcqRel);
+    body();
+    DEVICE_RANDOMNESS_HOOK.store(stir, Ordering::Release);
+}
+
+/// `add_device_randomness`: what tells this machine from others goes into the
+/// random pool, without credit. Without the hook there is no pool.
+pub(crate) fn add_device_randomness(buf: &[u8]) {
+    let raw = DEVICE_RANDOMNESS_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: only `install_random_hook` stores here, and it stores a valid
+        // `fn(&[u8])`.
+        let stir: fn(&[u8]) = unsafe { core::mem::transmute::<usize, fn(&[u8])>(raw) };
+        stir(buf);
+    }
+}
+
+/// `crng_ready`: whether random bytes come from a seeded pool. It only looks;
+/// a draw is what tries to seed the pool.
+pub fn random_ready() -> bool {
+    let raw = RANDOM_READY_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return UNBOOTED;
+    }
+    // SAFETY: only `install_random_hook` stores here, and it stores a valid
+    // `fn() -> bool`.
+    let ready: fn() -> bool = unsafe { core::mem::transmute::<usize, fn() -> bool>(raw) };
+    ready()
+}
+
+/// `get_random_bytes`: bytes in any case, also before the pool is seeded. A
+/// secret that has to hold needs [`get_random_bytes_seeded`].
 pub fn get_random_bytes(buf: &mut [u8]) {
+    let _ = get_random_bytes_seeded(buf);
+}
+
+/// [`get_random_bytes`], and whether they are from the seeded pool. Linux waits
+/// until they are (`get_random_bytes_wait`); a caller here that makes a key of
+/// them gives up instead, and tries again later.
+#[must_use = "a key may only be made of bytes from the seeded pool"]
+pub fn get_random_bytes_seeded(buf: &mut [u8]) -> bool {
     let raw = RANDOM_HOOK.load(Ordering::Acquire);
     if raw != 0 {
         // SAFETY: only `install_random_hook` stores here, and it stores a
-        // valid `fn(&mut [u8])`.
-        let fill: fn(&mut [u8]) = unsafe { core::mem::transmute::<usize, fn(&mut [u8])>(raw) };
-        fill(buf);
-        return;
+        // valid `RandomFill`.
+        let fill: RandomFill = unsafe { core::mem::transmute::<usize, RandomFill>(raw) };
+        return fill(buf);
     }
+    // Before the boot path installs the CSPRNG: a clock-seeded splitmix64
+    // stream.
     static FALLBACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     for chunk in buf.chunks_mut(8) {
         let seed = FALLBACK
@@ -250,6 +323,44 @@ pub fn get_random_bytes(buf: &mut [u8]) {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
         chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    UNBOOTED
+}
+
+/// A hash key that is drawn on first use and then kept (`net_get_random_once`).
+/// One drawn before the pool is seeded serves until it is, so that what a hash
+/// protects does not go by it for the whole boot.
+pub(crate) struct OnceKey {
+    early: OnceLock<[u64; 2]>,
+    kept: OnceLock<[u64; 2]>,
+}
+
+impl OnceKey {
+    pub(crate) const fn new() -> Self {
+        Self {
+            early: OnceLock::new(),
+            kept: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> [u64; 2] {
+        match self.kept.get() {
+            Some(key) => *key,
+            None => self.draw(random_ready, get_random_bytes_seeded),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn draw(&self, ready: fn() -> bool, fill: RandomFill) -> [u64; 2] {
+        if let Some(early) = self.early.get().filter(|_| !ready()) {
+            return *early;
+        }
+        let (mut k0, mut k1) = ([0u8; 8], [0u8; 8]);
+        let seeded = fill(&mut k0) & fill(&mut k1);
+        let key = [u64::from_le_bytes(k0), u64::from_le_bytes(k1)];
+        let slot = if seeded { &self.kept } else { &self.early };
+        *slot.get_or_init(|| key)
     }
 }
 
@@ -297,7 +408,7 @@ static IP_IDENTS_INIT: Once = Once::new();
 /// as `__ip_select_ident` does. One key serves every namespace; the
 /// namespace id is hashed with the flow, which separates namespaces' ID
 /// streams the way Linux's per-netns keys do.
-static IP_ID_KEY: OnceLock<[u64; 2]> = OnceLock::new();
+static IP_ID_KEY: OnceKey = OnceKey::new();
 
 fn ip_idents_init() {
     IP_IDENTS_INIT.call_once(|| {
@@ -355,17 +466,8 @@ pub fn ip_select_ident_hashed(
     protocol: u8,
     segs: u32,
 ) -> u16 {
-    let key = IP_ID_KEY.get_or_init(|| {
-        let mut b = [0u8; 16];
-        get_random_bytes(&mut b);
-        let mut k0 = [0u8; 8];
-        let mut k1 = [0u8; 8];
-        k0.copy_from_slice(&b[..8]);
-        k1.copy_from_slice(&b[8..]);
-        [u64::from_le_bytes(k0), u64::from_le_bytes(k1)]
-    });
     let hash = siphash24(
-        key,
+        &IP_ID_KEY.get(),
         &[
             u64::from(daddr) | (u64::from(saddr) << 32),
             u64::from(protocol) | ((net_ns_id & 0xFFFF_FFFF) << 32),

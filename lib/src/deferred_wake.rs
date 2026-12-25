@@ -19,11 +19,16 @@
 //!
 //! Per-CPU storage avoids cross-CPU contention. Bounded size means
 //! no allocation in IRQ context.
+//!
+//! Besides wakers there are a few fixed jobs ([`Work`]), as Linux's `irq_work`
+//! has them: code that must not take a lock, because it may itself run under
+//! any lock, raises one, and the CPU does it at the same places where it wakes
+//! what is queued.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::task::Waker;
 
-use crate::sync::IrqSafeSpinLock;
+use crate::sync::{IrqSafeSpinLock, OnceLock};
 
 /// Max wakers stashed per CPU. 64 covers one burst of device-IRQ wakes
 /// without overflow. Bursts beyond
@@ -53,11 +58,73 @@ static QUEUES: [IrqSafeSpinLock<Queue>; N_CPUS] = {
     [Q; N_CPUS]
 };
 
-/// Published under the corresponding queue lock. Padding keeps independent
-/// IRQ producers from sharing the cache line read at every user return.
+/// Padding keeps independent IRQ producers from sharing the cache line read at
+/// every user return.
 #[repr(align(64))]
-struct PendingFlag(AtomicBool);
-static PENDING: [PendingFlag; N_CPUS] = [const { PendingFlag(AtomicBool::new(false)) }; N_CPUS];
+struct PendingFlag {
+    /// Published under the corresponding queue lock.
+    wakers: AtomicBool,
+    /// A bit for each [`Work`] that was raised.
+    work: AtomicU32,
+}
+static PENDING: [PendingFlag; N_CPUS] = [const {
+    PendingFlag {
+        wakers: AtomicBool::new(false),
+        work: AtomicU32::new(0),
+    }
+}; N_CPUS];
+
+/// A job that a CPU does as soon as it runs neither an interrupt nor anything
+/// that holds a lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Work {
+    /// Tell the reader of the staged tracepoint records of new ones.
+    TraceRecords = 0,
+    /// Tell the readers of BPF ring buffers of new records.
+    BpfRecords = 1,
+}
+const WORK_KINDS: usize = 2;
+static WORK: [OnceLock<fn()>; WORK_KINDS] = [const { OnceLock::new() }; WORK_KINDS];
+
+/// Set what [`raise_work`] has done, once.
+pub fn set_work(work: Work, run: fn()) {
+    let _ = WORK[work as usize].set(run);
+}
+
+/// Have this CPU do `work` soon (`irq_work_queue`). A single atomic operation,
+/// so for any context.
+pub fn raise_work(work: Work) {
+    if let Some(pending) = PENDING.get(crate::percpu::current_cpu()) {
+        pending.work.fetch_or(1 << work as u32, Ordering::Release);
+    }
+}
+
+/// Take back `work` if it is raised on this CPU, for a caller that does it.
+pub fn take_work(work: Work) -> bool {
+    let bit = 1 << work as u32;
+    PENDING
+        .get(crate::percpu::current_cpu())
+        .is_some_and(|pending| {
+            pending.work.load(Ordering::Relaxed) & bit != 0
+                && pending.work.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        })
+}
+
+/// Do what was raised on `cpu`, this CPU.
+fn run_work(cpu: usize) {
+    if PENDING[cpu].work.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let raised = PENDING[cpu].work.swap(0, Ordering::AcqRel);
+    for (index, work) in WORK.iter().enumerate() {
+        if raised & (1 << index) != 0 {
+            if let Some(run) = work.get() {
+                run();
+            }
+        }
+    }
+}
 
 /// Diagnostic: total wakers that overflowed (lost). Surfaced for
 /// debugging — non-zero suggests sleep deadlines are firing
@@ -89,7 +156,7 @@ pub fn push_pending_iter<I: IntoIterator<Item = Waker>>(wakers: I) {
         for slot in q.slots.iter_mut() {
             if slot.is_none() {
                 *slot = Some(w);
-                PENDING[cpu].0.store(true, Ordering::Release);
+                PENDING[cpu].wakers.store(true, Ordering::Release);
                 QUEUED_WAKERS.fetch_add(1, Ordering::Relaxed);
                 placed = true;
                 break;
@@ -122,7 +189,7 @@ pub fn try_push_one(w: Waker) -> Result<(), Waker> {
     for slot in q.slots.iter_mut() {
         if slot.is_none() {
             *slot = Some(w);
-            PENDING[cpu].0.store(true, Ordering::Release);
+            PENDING[cpu].wakers.store(true, Ordering::Release);
             QUEUED_WAKERS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -142,7 +209,8 @@ pub fn has_pending() -> bool {
     QUEUED_WAKERS.load(Ordering::Relaxed) != DRAINED_WAKERS.load(Ordering::Relaxed)
 }
 
-/// Whether THIS CPU's own deferred-wake queue holds an undrained waker.
+/// Whether THIS CPU's own deferred-wake queue holds an undrained waker, or a
+/// [`Work`] was raised here.
 ///
 /// Every push targets the pushing CPU's queue (an IRQ handler stashes into
 /// `current_cpu()`'s slots), and only that CPU can `drain_and_wake` it — so the
@@ -151,14 +219,15 @@ pub fn has_pending() -> bool {
 /// bug: an empty-queue CPU sees "pending" because a DIFFERENT CPU has an
 /// undrained waker it cannot reach, so it never halts and spins in `run_forever`
 /// (observed as a core stuck at CPL=0 in the steal loop). One acquire load of
-/// the queue's published presence flag; no lock, scan, or cross-CPU counter.
+/// each published presence flag; no lock, scan, or cross-CPU counter.
 pub fn has_pending_local() -> bool {
     let cpu = crate::percpu::current_cpu();
     let cpu = if cpu < N_CPUS { cpu } else { 0 };
-    PENDING[cpu].0.load(Ordering::Acquire)
+    PENDING[cpu].wakers.load(Ordering::Acquire) || PENDING[cpu].work.load(Ordering::Acquire) != 0
 }
 
-/// Drain this CPU's pending queue and call wake() on each. Must
+/// Drain this CPU's pending queue and call wake() on each, and do the raised
+/// [`Work`]. Must
 /// be called from non-IRQ context (the scheduler's
 /// `run_until_empty` idle path is the canonical caller).
 ///
@@ -166,6 +235,7 @@ pub fn has_pending_local() -> bool {
 pub fn drain_and_wake() -> usize {
     let cpu = crate::percpu::current_cpu();
     let cpu = if cpu < N_CPUS { cpu } else { 0 };
+    run_work(cpu);
     // Take the array out under the lock, then drop the lock
     // before calling wake() — wake() may itself want to register
     // a new pending entry (re-entrant scheduling), and the lock
@@ -178,7 +248,7 @@ pub fn drain_and_wake() -> usize {
         }
         // Clear before releasing the lock/calling wakers: a callback that
         // queues another wake publishes its own durable true for the next pass.
-        PENDING[cpu].0.store(false, Ordering::Release);
+        PENDING[cpu].wakers.store(false, Ordering::Release);
     }
     let mut n = 0usize;
     for w in taken.into_iter().flatten() {

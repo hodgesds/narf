@@ -8358,8 +8358,9 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
             return Err("empty NETLINK_LIST_MEMBERSHIPS probe reported nonzero length");
         }
 
-        // Join group 65 → highest group forces a 3-word (12-byte) bitmap.
-        let group = 65u32.to_ne_bytes();
+        // Join group 33: rtnetlink has more than 32 groups, so the bitmap has
+        // two words (8 bytes).
+        let group = 33u32.to_ne_bytes();
         if call(
             Syscall::SocketSetSockOpt.raw(),
             SyscallArgs {
@@ -8377,7 +8378,7 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
             return Err("NETLINK_ADD_MEMBERSHIP failed");
         }
 
-        // The NULL-optval probe now reports the required 12-byte length.
+        // The NULL-optval probe now reports the required 8-byte length.
         let mut probe_len = 0u32.to_ne_bytes();
         let r = call(
             Syscall::SocketGetSockOpt.raw(),
@@ -8394,13 +8395,13 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
         if r != 0 {
             return Err("NETLINK_LIST_MEMBERSHIPS probe after join did not return 0");
         }
-        if u32::from_ne_bytes(probe_len) != 12 {
+        if u32::from_ne_bytes(probe_len) != 8 {
             return Err("NETLINK_LIST_MEMBERSHIPS probe reported the wrong required length");
         }
 
         // A follow-up read of the reported length returns the bitmap with the
-        // group-65 bit set in the third word, and updates optlen to 12.
-        let mut bitmap = [0u8; 12];
+        // group-33 bit set in the second word, and updates optlen to 8.
+        let mut bitmap = [0u8; 8];
         let mut read_len = (bitmap.len() as u32).to_ne_bytes();
         let r = call(
             Syscall::SocketGetSockOpt.raw(),
@@ -8417,14 +8418,14 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
         if r != 0 {
             return Err("NETLINK_LIST_MEMBERSHIPS bitmap read did not return 0");
         }
-        if u32::from_ne_bytes(read_len) != 12 {
-            return Err("NETLINK_LIST_MEMBERSHIPS read did not update optlen to 12");
+        if u32::from_ne_bytes(read_len) != 8 {
+            return Err("NETLINK_LIST_MEMBERSHIPS read did not update optlen to 8");
         }
-        // group 65 → word 2 (bytes 8..12), bit (65-1) % 32 == 0.
-        if u32::from_ne_bytes(bitmap[8..12].try_into().unwrap()) != 1
+        // group 33 → word 1 (bytes 4..8), bit (33-1) % 32 == 0.
+        if u32::from_ne_bytes(bitmap[4..8].try_into().unwrap()) != 1
             || u32::from_ne_bytes(bitmap[0..4].try_into().unwrap()) != 0
         {
-            return Err("NETLINK_LIST_MEMBERSHIPS bitmap did not report group 65");
+            return Err("NETLINK_LIST_MEMBERSHIPS bitmap did not report group 33");
         }
 
         let _ = call(Syscall::Close.raw(), a0(fd));
@@ -12730,6 +12731,47 @@ fn smoke_abi_socket_sockopt_ipv6_multicast_pos() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_sockopt_ipv6_multicast_pos
+);
+
+/// A socket's IPv6 memberships take 56 bytes each of its option memory, which
+/// stays below `net.core.optmem_max` (`sock_kmalloc`): then ENOMEM, before the
+/// device is looked at and after EADDRINUSE; leaving a group makes room.
+fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
+    with_setup(|| {
+        let u = sockopt_socket(so::AF_INET6, SOCK_DGRAM)?;
+        let nth = |n: usize, ifindex| {
+            let mut group = so::MDNS_V6;
+            group[8..16].copy_from_slice(&(n as u64 + 0x1000).to_be_bytes());
+            ipv6_mreq(group, ifindex)
+        };
+        let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
+        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        for n in 0..most {
+            if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
+                return Err("a membership within optmem_max was refused");
+            }
+        }
+        for (m, want, what) in [
+            (nth(most, 1), ENOMEM, "one membership too many"),
+            (nth(most, so::NO_IFINDEX), ENOMEM, "ENOMEM before ENODEV"),
+            (nth(0, 1), EADDRINUSE, "EADDRINUSE before ENOMEM"),
+        ] {
+            if set(so::IPV6_ADD_MEMBERSHIP, &m)? != want {
+                return Err(what);
+            }
+        }
+        if set(so::IPV6_DROP_MEMBERSHIP, &nth(0, 1))? != 0
+            || set(so::IPV6_ADD_MEMBERSHIP, &nth(most, 1))? != 0
+        {
+            return Err("leaving a group did not make room for another");
+        }
+        sockopt_close(&[u]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_ipv6_memberships_are_bounded
 );
 
 /// The IPv6-level errno contract (`do_ipv6_setsockopt` / `ipv6_setsockopt`).

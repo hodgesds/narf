@@ -1929,6 +1929,16 @@ impl Backend for Hardware {
             .tx_sequence
             .take_ap_ack()
     }
+    fn give_up_management_ack(&mut self) -> Result<(), Error> {
+        let now = self.now_ns();
+        self.owner
+            .storage
+            .as_mut()
+            .ok_or(Error::Busy)?
+            .tx_sequence
+            .give_up_management_ack(now);
+        Ok(())
+    }
     fn arm_p2p_management(
         &mut self,
         vif: crate::mt7921::vif_slots::Vif,
@@ -2511,6 +2521,11 @@ impl Transport {
     }
     pub(crate) fn ap_receive_current(&self, epoch: u64) -> Result<bool, Error> {
         self.session.ap_receive_current(epoch)
+    }
+    /// `wcid->stats.tx_failed` of an AP peer.
+    pub(crate) fn ap_station_tx_failed(&self, peer: [u8; 6]) -> Option<u32> {
+        let owner = self.session.ap_owner.as_ref()?;
+        owner.peers.get(peer).map(|peer| peer.tx.failed)
     }
     pub(crate) fn ap_station_macs(&self) -> Result<Vec<[u8; 6]>, Error> {
         if !self
@@ -3116,6 +3131,9 @@ impl Transport {
     }
     pub(crate) fn go_state(&self) -> Option<(crate::mt7921::vif_slots::Vif, State)> {
         self.session.go_state()
+    }
+    pub(crate) fn go_station_tx_failed(&self, peer: [u8; 6]) -> Option<u32> {
+        self.session.go_station_tx_failed(peer)
     }
     pub(crate) fn go_station_macs(&self) -> Vec<[u8; 6]> {
         self.session.go_station_macs()
