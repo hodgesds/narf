@@ -157,10 +157,11 @@ pub fn send(
         frame.truncate(ETH_HDR_LEN);
         frame.extend_from_slice(&whole.packet);
     }
-    if nf_tx_filter_in(ns, &route.dev.name, &mut frame[ETH_HDR_LEN..])
-        != crate::netfilter::Verdict::Accept
-    {
-        return Ok(());
+    match nf_tx_filter_in(ns, &route.dev.name, &mut frame[ETH_HDR_LEN..]) {
+        crate::netfilter::Verdict::Accept => {}
+        // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
+        crate::netfilter::Verdict::Drop => return Err(IcmpError2::NotPermitted),
+        _ => return Ok(()),
     }
     if route.dev.name == "lo" {
         // Re-enter the RX path from process context on this namespace's lo,

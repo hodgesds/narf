@@ -28,6 +28,8 @@ pub struct TableDevice {
     pub devt: u64,
     /// The registration this handle was opened on.
     pub id: DevId,
+    /// The table has the device open (`dm_get_device`).
+    _opener: Option<crate::Opener>,
 }
 
 impl core::fmt::Debug for TableDevice {
@@ -57,6 +59,7 @@ impl TableDevice {
         id: DevId,
     ) -> Arc<Self> {
         Arc::new(Self {
+            _opener: dev.open(),
             dev,
             name,
             devt,
@@ -165,6 +168,9 @@ impl BlockDeviceSync for TableDevice {
     }
     fn is_read_only(&self) -> bool {
         self.dev.is_read_only()
+    }
+    fn open(&self) -> Option<crate::Opener> {
+        self.dev.open()
     }
     fn flush(&self) -> Result<(), BlockIoError> {
         self.dev.flush()

@@ -630,6 +630,18 @@ fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
     }
 }
 
+fn read_sched_cfs_bandwidth_slice_us() -> String {
+    format!("{}\n", narf_scheduler::tunables::cfs_bandwidth_slice_us())
+}
+fn write_sched_cfs_bandwidth_slice_us(v: &str) -> Result<(), FsError> {
+    let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
+    if narf_scheduler::tunables::set_cfs_bandwidth_slice_us(n) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
 //
 // The first field is LIVE: `syslog(2)`'s SYSLOG_ACTION_CONSOLE_{OFF,ON,LEVEL}
@@ -1259,6 +1271,12 @@ pub fn register_all() {
         path: "kernel/sched_rt_period_us",
         read: read_sched_rt_period_us,
         write: Some(write_sched_rt_period_us),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_cfs_bandwidth_slice_us",
+        read: read_sched_cfs_bandwidth_slice_us,
+        write: Some(write_sched_cfs_bandwidth_slice_us),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -2255,6 +2273,32 @@ fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_rt_period_us_default
+);
+
+/// `sched_cfs_bandwidth_slice_us`: 5000 unless set, and at least 1.
+fn smoke_kernel_sched_cfs_bandwidth_slice_us() -> TestResult {
+    use narf_scheduler::tunables;
+
+    let restore = tunables::set_cfs_bandwidth_slice_us;
+    register_all();
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    let default = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let refused = write_sched_cfs_bandwidth_slice_us("0").is_err();
+    let set = write_sched_cfs_bandwidth_slice_us("2500").is_ok();
+    let after = read_sys("kernel/sched_cfs_bandwidth_slice_us");
+    let _ = restore(tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US);
+    if default.as_deref() != Some("5000\n")
+        || !refused
+        || !set
+        || after.as_deref() != Some("2500\n")
+    {
+        return TestResult::Fail("kernel/sched_cfs_bandwidth_slice_us mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_cfs_bandwidth_slice_us
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

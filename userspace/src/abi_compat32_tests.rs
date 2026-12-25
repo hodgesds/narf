@@ -1343,6 +1343,40 @@ fn get_u64(va: u64) -> Result<u64, &'static str> {
     Ok(u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])))
 }
 
+/// `do_sys_poll`: a `pollfd` array that cannot be written is `EFAULT`, also
+/// when a descriptor is ready. The path is the native one.
+fn smoke_compat32_poll_array_that_cannot_be_written() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const PROT_R: u64 = 0x1;
+    const PROT_RW: u64 = 0x3;
+    with_p2_fixture(|base| {
+        // struct pollfd { int fd = 900; short events = POLLIN; short revents; }
+        let mut entry = 900u32.to_le_bytes().to_vec();
+        entry.extend_from_slice(&[1, 0, 0xFF, 0x7F]);
+        put_user(base, &entry)?;
+        for (protection, want, revents) in [
+            (PROT_R, EFAULT, 0x7FFF_0001),
+            // POLLNVAL
+            (PROT_RW, 1, 0x0020_0001),
+        ] {
+            if call32(125, [base, PAGE, protection, 0, 0, 0]) != 0 {
+                return Err("i386 mprotect failed");
+            }
+            if call32(168, [base, 1, 0, 0, 0, 0]) != want {
+                return Err("poll did not end by whether its array can be written");
+            }
+            if get_u32(base + 4)? != revents {
+                return Err("poll left wrong revents");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/compat32",
+    smoke_compat32_poll_array_that_cannot_be_written
+);
+
 /// The i386 stat family writes `struct stat64` (`arch/x86/include/asm/
 /// ia32.h`, packed, 96 bytes) through `cp_stat64`: `st_dev` at 0, the
 /// truncated `__st_ino` at 12, `st_mode` 16, `st_nlink` 20, `st_size` 44,
