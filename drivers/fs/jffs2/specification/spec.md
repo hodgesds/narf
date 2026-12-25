@@ -79,6 +79,13 @@ counts are 2 plus one per subdirectory, plus one for the root, as
 A hole node reads as zeros whatever its length. A data node that expands to
 more than 4 MiB is `ENOMEM`, as in Linux, whose `kmalloc` of the node fails.
 
+An inode that loses its last link while something has it open is deleted at its
+last close (`jffs2_evict_inode`): until then it reads and writes as before, and
+garbage collection moves its nodes. A directory has no names by then and gets
+none (`ENOENT`). Its nodes turn into dirt when the filesystem is locked next, or
+at the unmount; after a power cut the mount deletes it. The name cache holds no
+inode of a JFFS2. A remount read-only is `EBUSY` while a removed inode is open.
+
 ## 5. Not ported (LINUX-GAP)
 
 - The NAND write buffer and OOB cleanmarkers (`wbuf.c`): NAND is read-only.
@@ -89,7 +96,6 @@ more than 4 MiB is `ENOMEM`, as in Linux, whose `kmalloc` of the node fails.
 - The LZO and rubin compressors: such a node reads as `EIO`.
 - The background garbage-collection thread (`background.c`).
 - `rp_size=` is accepted and shown but does not hold space back for root.
-- An unlinked inode is deleted at once, not at its last close.
 
 ## 6. Tests
 

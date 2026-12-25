@@ -494,6 +494,9 @@ impl Jffs2 {
     }
 
     fn dir_mut(&mut self, dir: u32) -> Result<&mut Inode, FsError> {
+        if self.is_dead_dir(dir) {
+            return Err(FsError::NotFound);
+        }
         match self.inodes.get_mut(&dir) {
             Some(i) if i.is_dir() => Ok(i),
             Some(_) => Err(FsError::InvalidPath),
@@ -635,12 +638,10 @@ impl Jffs2 {
         Ok(())
     }
 
-    /// Drop one link to `ino`, deleting the inode with its last link.
-    /// LINUX-GAP: Linux keeps an unlinked inode until its last opener
-    /// closes it; NARF deletes it now.
+    /// Drop one link to `ino`, and remove the inode with its last link. A
+    /// directory has one.
     fn drop_link(&mut self, ino: u32) {
         let dead = match self.inodes.get_mut(&ino) {
-            Some(i) if i.is_dir() => true,
             Some(i) => {
                 i.nlink = i.nlink.saturating_sub(1);
                 i.nlink == 0
@@ -648,7 +649,7 @@ impl Jffs2 {
             None => false,
         };
         if dead {
-            kill_inode(self, ino);
+            self.remove_inode(ino);
         }
     }
 
