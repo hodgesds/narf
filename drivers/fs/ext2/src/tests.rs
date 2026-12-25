@@ -7756,7 +7756,6 @@ kernel_test_in!(
 /// A truncate has the page that holds the new end before it changes the file, so
 /// that it cannot stop half-way for want of that page.
 fn smoke_ext2_truncate_reads_the_last_page_first() -> TestResult {
-    use core::future::Future;
     use core::sync::atomic::Ordering;
     use core::task::{Context, Poll, Waker};
 
