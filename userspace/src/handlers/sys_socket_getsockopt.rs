@@ -54,18 +54,21 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
     // probe on every sd_netlink_open(); the generic `val_ptr==0 || in_len==0`
     // rejection below turned it into -1 (== -EPERM to libc), which surfaced as
     // systemd's "Failed to open netlink, ignoring: Operation not permitted".
-    if level == crate::socket::SOL_NETLINK && name == crate::socket::NETLINK_LIST_MEMBERSHIPS {
+    if sock.domain == crate::socket::AF_NETLINK
+        && level == crate::socket::SOL_NETLINK
+        && name == crate::socket::NETLINK_LIST_MEMBERSHIPS
+    {
         // The optlen out-parameter is mandatory (EFAULT without it).
         if len_ptr == 0 {
             ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
             return;
         }
         let required = sock.netlink_list_memberships_len();
-        // Fill the bitmap only up to the caller-provided buffer; the probe
+        // Fill the whole words that the caller-provided buffer holds; the probe
         // form (val_ptr == 0 or in_len == 0) writes nothing but still reports
         // the required length so the next call can size its allocation.
         let copy_len = if val_ptr != 0 {
-            core::cmp::min(required, in_len)
+            core::cmp::min(required, in_len) & !3
         } else {
             0
         };

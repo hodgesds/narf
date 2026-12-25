@@ -38,9 +38,8 @@ use narf_power::bootstrap_thermal_authority;
 pub fn init() {
     let cap = bootstrap_thermal_authority();
 
-    // The bridge applies the canonical warn/crit mapping
-    // (crit ← _CRT|_HOT, warn ← _PSV|_AC0) and skips sensorless
-    // zones; per-zone failures are logged inside it.
+    // The bridge reads the trip points and skips zones without a
+    // sensor; per-zone failures are logged inside it.
     let registered = register_with_generic_registry(&cap);
     let _ = writeln!(
         narf_console::Writer,

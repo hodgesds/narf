@@ -54,6 +54,8 @@ pub(in crate::rtw89) struct Controls {
     pub(in crate::rtw89) corrupt: AtomicBool,
     /// The next frame gets no ACK.
     pub(in crate::rtw89) nack: AtomicBool,
+    /// The access point is gone: it hears no frame and acknowledges none.
+    pub(in crate::rtw89) silent: AtomicBool,
     pub(in crate::rtw89) incoming: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
 }
 impl Default for Controls {
@@ -63,6 +65,7 @@ impl Default for Controls {
             release: AtomicBool::new(false),
             corrupt: AtomicBool::new(false),
             nack: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             incoming: IrqSafeSpinLock::new(VecDeque::new()),
         }
     }
@@ -358,6 +361,9 @@ impl Model {
             } else {
                 13
             }
+        } else if body[0] == 0xc8 {
+            // QoS Null: the same 26-byte header, on the management ring.
+            13
         } else {
             12
         };
@@ -436,10 +442,10 @@ impl Model {
         self.transmitted.push(body.clone());
         self.last = Some(submission);
         self.history.push(submission);
-        let (responses, hold) = if let Some(reaction) = self.reaction.clone() {
-            reaction(&body)?
-        } else {
-            (Vec::new(), false)
+        let silent = self.controls.silent.load(Ordering::Acquire);
+        let (responses, hold) = match self.reaction.clone() {
+            Some(reaction) if !silent => reaction(&body)?,
+            _ => (Vec::new(), false),
         };
         for bytes in responses {
             self.inject(&bytes)?;
@@ -451,7 +457,7 @@ impl Model {
             }
             if self.release {
                 // `RTW89_TX_RETRY_LIMIT` is 1.
-                let status = self.controls.nack.swap(false, Ordering::AcqRel);
+                let status = silent || self.controls.nack.swap(false, Ordering::AcqRel);
                 self.report(submission, u8::from(status))?;
             }
         }
