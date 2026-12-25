@@ -266,7 +266,7 @@ impl FuseInode {
     /// there, unless something is known of it since it had `version`.
     fn ends_early(&self, end: u64, version: u64) {
         let mut known = self.known.lock();
-        if version >= known.version && end < known.attr.size {
+        if version >= known.version && end < known.attr.size && !known.unstable {
             known.version = self.conn.next_attr_version();
             known.attr.size = end;
         }

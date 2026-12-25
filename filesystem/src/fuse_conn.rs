@@ -47,6 +47,7 @@ mod entry;
 mod open;
 mod request;
 mod tests;
+mod write;
 
 use open::{
     caller_keeps_suidgid, caller_lock_owner, FuseHandle, IoUse, O_EXCL, O_LARGEFILE, O_NOCTTY,
@@ -221,6 +222,8 @@ struct FuseInode {
     /// Made with `O_TMPFILE | O_EXCL`: never to be linked (no `I_LINKABLE`).
     unlinkable: AtomicBool,
     io: IrqSafeSpinLock<IoUse>,
+    /// `inode_lock` for what changes the file.
+    changes: narf_lib::mutex::Mutex<()>,
     /// `direct_io_waitq`: the last of what bypasses the page cache ended.
     io_wait: narf_lib::readiness::WaitQueue,
     /// `i_mapping`, once there is something in it: what the server stored with
@@ -243,6 +246,8 @@ struct KnownAttr {
     /// [`FuseConnection::attr_version`] as of the last change here
     /// (`fi->attr_version`).
     version: u64,
+    /// `FUSE_I_SIZE_UNSTABLE`: the size is about to change here.
+    unstable: bool,
     /// How often the server named the node in an answer (`nlookup`). It is told
     /// when nothing here refers to the node any more.
     lookups: u64,
@@ -436,8 +441,12 @@ impl FuseInode {
         }
         let reply = (self.conn)
             .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
-            .await?;
-        self.take_attr(&reply, 0)
+            .await;
+        if reply == Err(FsError::Interrupted) {
+            // Whether the server did it is not known.
+            self.outdate(STATX_BASIC_STATS);
+        }
+        self.take_attr(&reply?, 0)
     }
 
     /// `vfs_utimes`: the times to set, `now` for those of this moment, which the
@@ -500,7 +509,7 @@ impl FuseInode {
         let (size, mtime) = (attr.size, (attr.mtime, attr.mtimensec));
         let old = {
             let mut known = self.known.lock();
-            if version != 0 && known.version > version {
+            if version != 0 && (known.version > version || known.unstable) {
                 return;
             }
             known.version = self.conn.next_attr_version();
@@ -514,18 +523,24 @@ impl FuseInode {
         let explicit = !auto && flags & FuseInitFlag::ExplicitInvalData as u64 != 0;
         if old_size != size {
             // From the page on where the file ends or ended, if not all.
-            let from = if explicit { old_size.min(size) } else { 0 };
+            let from = match explicit && version != 0 {
+                true => old_size.min(size),
+                false => 0,
+            };
             self.invalidate(from, u64::MAX);
         } else if auto && old_mtime != mtime {
             self.invalidate(0, u64::MAX);
         }
     }
 
-    /// `fuse_write_update_attr`: something wrote up to `end`.
-    fn grow(&self, end: u64) {
+    /// `fuse_write_update_attr`: something wrote `written` bytes at `offset`.
+    fn grow(&self, offset: u64, written: u64) {
+        let end = offset.saturating_add(written).min(MAX_FILE_SIZE);
         let mut known = self.known.lock();
         known.version = self.conn.next_attr_version();
-        known.attr.size = known.attr.size.max(end.min(MAX_FILE_SIZE));
+        if written != 0 && end > known.attr.size {
+            known.attr.size = end;
+        }
         known.stale |= STATX_MODSIZE;
     }
 
@@ -537,16 +552,6 @@ impl FuseInode {
         }
     }
 
-    /// The server is about to change `len` bytes from `offset` on: a reader goes
-    /// to it once the request is over, however it ends.
-    fn changing(&self, offset: u64, len: u64) -> Changing<'_> {
-        Changing {
-            inode: self,
-            offset,
-            len,
-        }
-    }
-
     /// `fuse_notify_store`. As there, a page that is not in the cache gets there
     /// only whole, or from its start up to the end of the file. `fetch` gives the
     /// `len` bytes to store from an offset on.
@@ -554,7 +559,7 @@ impl FuseInode {
         let mut at = offset.min(MAX_FILE_SIZE);
         let end = at + (len as u64).min(MAX_FILE_SIZE - at);
         if end > self.size() {
-            self.grow(end);
+            self.grow(at, end - at);
         }
         let mut buffer = alloc::vec![0u8; PAGE_SIZE];
         while at < end {
@@ -666,19 +671,6 @@ impl Drop for FuseInode {
             self.conn
                 .submit_noreply(FuseOpcode::Forget, self.nodeid, &body);
         }
-    }
-}
-
-/// See [`FuseInode::changing`].
-struct Changing<'a> {
-    inode: &'a FuseInode,
-    offset: u64,
-    len: u64,
-}
-
-impl Drop for Changing<'_> {
-    fn drop(&mut self) {
-        self.inode.invalidate(self.offset, self.len);
     }
 }
 
@@ -990,6 +982,9 @@ pub struct FuseConnection {
     congestion_threshold: AtomicU32,
     request_timeout_secs: AtomicU16,
     no_open: AtomicBool,
+    /// The operations, a bit for each opcode, that the server does not have. See
+    /// [`Self::request_if_there`].
+    missing: AtomicU64,
     no_opendir: AtomicBool,
     no_flush: AtomicBool,
     no_syncfs: AtomicBool,
@@ -1072,6 +1067,7 @@ impl FuseConnection {
             congestion_threshold: AtomicU32::new(FUSE_DEFAULT_CONGESTION_THRESHOLD),
             request_timeout_secs: AtomicU16::new(0),
             no_open: AtomicBool::new(false),
+            missing: AtomicU64::new(0),
             no_opendir: AtomicBool::new(false),
             no_flush: AtomicBool::new(false),
             no_syncfs: AtomicBool::new(false),
@@ -1136,6 +1132,7 @@ impl FuseConnection {
                         bad: AtomicBool::new(false),
                         unlinkable: AtomicBool::new(false),
                         io: IrqSafeSpinLock::new(IoUse::default()),
+                        changes: narf_lib::mutex::Mutex::new(()),
                         io_wait: narf_lib::readiness::WaitQueue::new(),
                         pages: OnceLock::new(),
                     });
@@ -2376,7 +2373,7 @@ impl FuseConnection {
         body.extend_from_slice(name.as_bytes());
         body.push(0);
         body.extend_from_slice(value);
-        self.request(FuseOpcode::Setxattr, nodeid, body)
+        self.request_if_there(FuseOpcode::Setxattr, nodeid, body)
             .await
             .map(|_| ())
     }
@@ -2407,7 +2404,7 @@ impl FuseConnection {
             }
             body
         };
-        let reply = self.request(opcode, nodeid, body(0)).await?;
+        let reply = self.request_if_there(opcode, nodeid, body(0)).await?;
         let out: FuseGetxattrOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
         // A request with size 0 asks for the size again.
         if out.size == 0 {
@@ -2421,7 +2418,7 @@ impl FuseConnection {
     async fn remove_xattr(self: &Arc<Self>, nodeid: u64, name: &str) -> Result<(), FsError> {
         let mut body = name.as_bytes().to_vec();
         body.push(0);
-        self.request(FuseOpcode::Removexattr, nodeid, body)
+        self.request_if_there(FuseOpcode::Removexattr, nodeid, body)
             .await
             .map(|_| ())
     }
@@ -2971,50 +2968,7 @@ impl FileOps for FuseFile {
                 return Ok(0);
             }
             let handle = self.opened(true).await?;
-            let fh = handle.fh;
-            let _changing = self.inode.changing(offset, buf.len() as u64);
-            let direct = handle.has(FOPEN_DIRECT_IO);
-            if let Some(backing) = handle.backing.as_ref().filter(|_| !direct) {
-                let written = backing.write(offset, buf).await?;
-                self.inode.grow(offset.saturating_add(written as u64));
-                return Ok(written);
-            }
-            let kills = self.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
-            let page_limit = usize::from(self.conn.max_pages()) * 4096;
-            let max_write = core::cmp::min(self.conn.max_write() as usize, page_limit);
-            let mut written = 0usize;
-            while written < buf.len() {
-                let chunk_len = core::cmp::min(buf.len() - written, max_write);
-                let chunk_offset = offset
-                    .checked_add(written as u64)
-                    .ok_or(FsError::InvalidData)?;
-                let header = FuseWriteIn {
-                    fh,
-                    offset: chunk_offset,
-                    size: chunk_len as u32,
-                    write_flags: if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 },
-                    lock_owner: 0,
-                    flags: handle.flags(),
-                    padding: 0,
-                };
-                let mut body = pod_as_bytes(&header);
-                body.extend_from_slice(&buf[written..written + chunk_len]);
-                let reply = self
-                    .conn
-                    .request(FuseOpcode::Write, self.inode.nodeid, body)
-                    .await?;
-                let out: FuseWriteOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-                let chunk_written = out.size as usize;
-                if chunk_written > chunk_len {
-                    return Err(FsError::InvalidData);
-                }
-                written += chunk_written;
-                self.inode
-                    .grow(chunk_offset.saturating_add(chunk_written as u64));
-                if chunk_written < chunk_len {
-                    break;
-                }
-            }
+            let written = handle.write(offset, buf).await?;
             narf_block::stats::account_write(written as u64);
             Ok(written)
         })
@@ -3044,13 +2998,7 @@ impl FileOps for FuseFile {
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let old_size = self.stat().size;
-            let _changing = self.inode.changing(0, u64::MAX);
-            let input = FuseSetattrIn {
-                valid: FATTR_SIZE,
-                size: len,
-                ..Default::default()
-            };
-            self.inode.setattr(input, self.writable_fh()).await?;
+            self.inode.resize(len, self.writable_fh()).await?;
             if len < old_size {
                 // The daemon has the new size now; revoke the PTEs that
                 // were installed before it, or they keep serving pages the
@@ -3378,35 +3326,11 @@ impl FileOps for FuseFile {
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
-        /// `FALLOC_FL_PUNCH_HOLE` (linux/falloc.h) — forwarded raw in
-        /// `mode`, so it is matched by value here.
+        /// `linux/falloc.h`.
         const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
-        const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
-        const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
         Box::pin(async move {
-            // The others move what is behind the range (`fuse_file_fallocate`).
-            if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
-                return Err(FsError::Unsupported);
-            }
-            let fh = self.ensure_open().await?;
-            let _changing = self.inode.changing(offset, len);
-            self.conn
-                .request(
-                    FuseOpcode::Fallocate,
-                    self.inode.nodeid,
-                    pod_as_bytes(&FuseFallocateIn {
-                        fh,
-                        offset,
-                        length: len,
-                        mode,
-                        padding: 0,
-                    }),
-                )
-                .await
-                .map(|_| ())?;
-            if mode & FALLOC_FL_KEEP_SIZE == 0 {
-                self.inode.grow(offset.saturating_add(len));
-            }
+            let handle = self.opened(true).await?;
+            handle.fallocate(mode, offset, len).await?;
             if mode & FALLOC_FL_PUNCH_HOLE != 0 {
                 // The daemon deallocated the range: revoke installed PTEs
                 // from its first page, or a mapped page keeps serving the
@@ -3425,7 +3349,7 @@ impl FileOps for FuseFile {
             let fh = self.ensure_open().await?;
             let reply = self
                 .conn
-                .request(
+                .request_if_there(
                     FuseOpcode::Lseek,
                     self.inode.nodeid,
                     pod_as_bytes(&FuseLseekIn {
@@ -3457,43 +3381,9 @@ impl FileOps for FuseFile {
             if !Arc::ptr_eq(&self.conn, &target.conn) {
                 return Err(FsError::Unsupported);
             }
-            let fh_in = self.ensure_open().await?;
-            let fh_out = target.opened(true).await?.fh;
-            let _changing = target.inode.changing(off_out, len);
-            let opcode = if self.conn.negotiated_minor() >= 45 {
-                FuseOpcode::CopyFileRange64
-            } else {
-                FuseOpcode::CopyFileRange
-            };
-            let reply = self
-                .conn
-                .request(
-                    opcode,
-                    self.inode.nodeid,
-                    pod_as_bytes(&FuseCopyFileRangeIn {
-                        fh_in,
-                        off_in,
-                        nodeid_out: target.inode.nodeid,
-                        fh_out,
-                        off_out,
-                        len,
-                        flags,
-                    }),
-                )
-                .await?;
-            let copied = if opcode == FuseOpcode::CopyFileRange64 {
-                let out: FuseCopyFileRangeOut =
-                    pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-                out.bytes_copied
-            } else {
-                let out: FuseWriteOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-                u64::from(out.size)
-            };
-            if copied > len {
-                return Err(FsError::Io(narf_block::BlockError::IOError));
-            }
-            target.inode.grow(off_out.saturating_add(copied));
-            Ok(copied)
+            let from = self.opened(false).await?;
+            let to = target.opened(true).await?;
+            from.copy_to(off_in, &to, off_out, len, flags).await
         })
     }
 

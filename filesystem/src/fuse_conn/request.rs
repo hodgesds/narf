@@ -158,6 +158,27 @@ impl FuseConnection {
         }
     }
 
+    /// [`Self::request`] of an operation that a server need not have: its first
+    /// `-ENOSYS` is EOPNOTSUPP for this and all later ones (`fc->no_fallocate`,
+    /// `fc->no_setxattr` and so on).
+    pub(super) async fn request_if_there(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, FsError> {
+        const ENOSYS: i32 = 38;
+        let this = 1u64 << opcode as u32;
+        if self.missing.load(Ordering::Relaxed) & this != 0 {
+            return Err(FsError::Unsupported);
+        }
+        let reply = self.exchange(opcode, nodeid, &body).await?;
+        if reply.error == -ENOSYS {
+            self.missing.fetch_or(this, Ordering::Relaxed);
+        }
+        reply.into_result()
+    }
+
     /// The FUSE_INIT is on its way: from here on requests wait for its end.
     pub(super) fn init_started(&self) {
         if !self.initialized.load(Ordering::Acquire) {

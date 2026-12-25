@@ -2498,6 +2498,30 @@ impl FileMapping {
         (!fills.folios.is_empty()).then_some(fills)
     }
 
+    /// Wait for whoever fills page `page` now. `false` if nobody does.
+    pub async fn wait_fill(&self, page: u64) -> bool {
+        let filling = {
+            let g = self.cache.inner.lock();
+            PageCache::containing_key(&g, self.key(page)).and_then(|head| {
+                match g.folios.get(&head)?.state {
+                    SlotState::Filling { ticket, .. } => Some((head, ticket)),
+                    SlotState::Resident { .. } => None,
+                }
+            })
+        };
+        let Some((head, ticket)) = filling else {
+            return false;
+        };
+        let cache = &*self.cache;
+        WaitForFill {
+            cache,
+            head,
+            ticket,
+        }
+        .await;
+        true
+    }
+
     /// The resident page `page`, without filling.
     pub fn lookup(&self, page: u64) -> Option<FileFolio> {
         self.cache

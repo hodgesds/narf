@@ -4271,8 +4271,19 @@ reclaimed like any other). A daemon's notification about any other node is
   cache has from the offset on, within the file, `max_write` and `max_pages`. It is
   `ENOMEM` while the data of one request by Linux's default (32 pages) waits to be
   read, and `ENODEV` once the connection has ended.
-- Pages go with `INVAL_INODE` over their range, with a write, copy or fallocate that
-  touches them, with a truncation, whenever the daemon reports another size, and with
+- A write goes to the daemon before write(2) returns, up to `max_write` and `max_pages`
+  at once, or page by page without `FUSE_BIG_WRITES` (`fuse_perform_write`). The page
+  cache then has the pages that were written whole and those that it had before; a
+  reader of any page of the write waits for its end. What the daemon did not take goes
+  from the page cache. `FOPEN_DIRECT_IO` and `O_DIRECT` writes bypass it, name the owner
+  of the caller's record locks, and leave nothing of their range there.
+- What changes a file does so alone (`inode_lock`). Only `FOPEN_DIRECT_IO` writes go on
+  side by side, with `FOPEN_PARALLEL_DIRECT_WRITES`, inside the file, without
+  `O_APPEND`, and while no open file uses the page cache; one that will waits for them.
+- An operation that the daemon need not have (extended attributes, fallocate, lseek,
+  copy_file_range) is not sent again after its first `ENOSYS`.
+- Pages go with `INVAL_INODE` over their range, with a copy or a punched hole that
+  touches them, whenever the daemon reports another size, and with
   an open whose reply lacks `FOPEN_KEEP_CACHE`. With `FUSE_AUTO_INVAL_DATA` another
   `mtime` drops them too; with `FUSE_EXPLICIT_INVAL_DATA` another size drops only the
   page with the end and those after it. An open with `FOPEN_DIRECT_IO` or a passthrough

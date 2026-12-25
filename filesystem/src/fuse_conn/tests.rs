@@ -800,3 +800,192 @@ kernel_test_in!(
     "filesystem",
     smoke_fs_fuse_direct_reads_bypass_the_page_cache
 );
+
+/// What FUSE_WRITE brings: the number of the request, the offset and the data.
+fn next_write(conn: &FuseConnection) -> Option<(u64, u64, Vec<u8>)> {
+    let (header, body) = next_message(conn)?;
+    let input: FuseWriteIn = pod_from_bytes(&body)?;
+    let data = body.get(core::mem::size_of::<FuseWriteIn>()..)?.to_vec();
+    (header.opcode == FuseOpcode::Write as u32 && data.len() == input.size as usize).then_some((
+        header.unique,
+        input.offset,
+        data,
+    ))
+}
+
+/// The server took `size` bytes of the write `unique`.
+fn took(conn: &FuseConnection, unique: u64, size: usize) -> Checked {
+    let out = pod_as_bytes(&FuseWriteOut {
+        size: size as u32,
+        padding: 0,
+    });
+    reply(conn, unique, 0, &out).map_err(|_| "the answer to a write was refused")
+}
+
+/// `fuse_perform_write`: the page cache has a page that was written whole, a page
+/// that it had before is changed, and one that is written in part is read when
+/// it is needed. What the server did not take is not there.
+fn smoke_fs_fuse_writes_through_the_page_cache() -> TestResult {
+    const P: usize = PAGE_SIZE;
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let flags = FuseInitFlag::BigWrites as u64;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        conn.max_write.store(1 << 20, Ordering::Release);
+        let file = open_node(&conn, 4 * PAGE, 2, FOPEN_KEEP_CACHE)?;
+        let data = alloc::vec![7u8; P + P / 2];
+        let mut write = file.write(PAGE, &data);
+        check(
+            poll_once(write.as_mut()).is_pending(),
+            "a write ended early",
+        )?;
+        let (unique, at, sent) = next_write(&conn).ok_or("no FUSE_WRITE")?;
+        check(
+            at == PAGE && sent == data && !conn.has_request(),
+            "a write did not reach the server whole",
+        )?;
+        // A reader of the page waits for the write.
+        let mut buf = alloc::vec![0u8; P];
+        let mut read = file.read(PAGE, &mut buf);
+        check(
+            poll_once(read.as_mut()).is_pending() && !conn.has_request(),
+            "a page was read that a write was about to change",
+        )?;
+        took(&conn, unique, data.len())?;
+        check(
+            poll_once(write.as_mut()) == Poll::Ready(Ok(data.len()))
+                && poll_once(read.as_mut()) == Poll::Ready(Ok(P)),
+            "a write or a read of its page did not end",
+        )?;
+        drop((write, read));
+        check(
+            buf == data[..P] && !conn.has_request(),
+            "a written page did not come from the page cache",
+        )?;
+        let mut read = file.read(2 * PAGE, &mut buf);
+        check(
+            poll_once(read.as_mut()).is_pending(),
+            "half a page was kept",
+        )?;
+        let (unique, page, _) = next_read(&conn).ok_or("half a page was not read")?;
+        reply(&conn, unique, 0, &[1; P]).map_err(|_| "an answer was refused")?;
+        check(
+            page == 2 && poll_once(read.as_mut()) == Poll::Ready(Ok(P)),
+            "the read did not end",
+        )?;
+        drop(read);
+
+        // Pages 1 and 2 are there now. The server takes less than one page of a
+        // write past the end, and then nothing of another.
+        let data = alloc::vec![9u8; 4 * P];
+        let mut write = file.write(PAGE, &data);
+        check(
+            poll_once(write.as_mut()).is_pending(),
+            "a write ended early",
+        )?;
+        let (unique, ..) = next_write(&conn).ok_or("no FUSE_WRITE")?;
+        took(&conn, unique, P + 1)?;
+        check(
+            poll_once(write.as_mut()) == Poll::Ready(Ok(P + 1)),
+            "a short write did not end",
+        )?;
+        drop(write);
+        let mapping = |page: u64| {
+            let kept = fuse_node(&conn).map(|node| node.mapping().lookup(page).is_some());
+            kept == Some(true)
+        };
+        check(
+            file.stat().size == 4 * PAGE && mapping(1) && !mapping(2) && !mapping(3),
+            "the page cache has what the server did not take",
+        )?;
+        let mut write = file.write(PAGE, &data[..10]);
+        check(
+            poll_once(write.as_mut()).is_pending(),
+            "a write ended early",
+        )?;
+        let (unique, ..) = next_write(&conn).ok_or("no FUSE_WRITE")?;
+        reply(&conn, unique, -28, &[]).map_err(|_| "an error was refused")?;
+        check(
+            poll_once(write.as_mut()) == Poll::Ready(Err(FsError::NoSpace)) && !mapping(1),
+            "a write that failed left its data behind",
+        )
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_writes_through_the_page_cache);
+
+/// The inode of node 2.
+fn fuse_node(conn: &FuseConnection) -> Option<Arc<FuseInode>> {
+    conn.ilookup(2).ok()
+}
+
+/// `fuse_dio_lock`: with FOPEN_PARALLEL_DIRECT_WRITES writes inside the file go
+/// on side by side, and a file that uses the page cache opens after them. Other
+/// writes come one after the other.
+fn smoke_fs_fuse_direct_writes_side_by_side() -> TestResult {
+    result((|| {
+        const PARALLEL: u32 = FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES;
+        for (open_flags, at, beside) in [
+            (PARALLEL, 0, true),
+            (PARALLEL, PAGE, false),
+            (FOPEN_DIRECT_IO, 0, false),
+        ] {
+            let conn = Arc::new(FuseConnection::new());
+            let file = open_node(&conn, PAGE, 2, open_flags)?;
+            let mut one = file.write(at, b"one");
+            let mut two = file.write(at, b"two");
+            check(
+                poll_once(one.as_mut()).is_pending() && poll_once(two.as_mut()).is_pending(),
+                "a write ended early",
+            )?;
+            let first = next_write(&conn).ok_or("no FUSE_WRITE")?;
+            check(
+                conn.has_request() == beside,
+                "writes went on side by side, or did not",
+            )?;
+            let node = fuse_node(&conn).ok_or("no inode")?;
+            let mut open = Box::pin(node.open(0));
+            let opens = poll_once(open.as_mut()).is_pending();
+            took(&conn, first.0, 3)?;
+            check(
+                opens && poll_once(one.as_mut()) == Poll::Ready(Ok(3)),
+                "the first write did not end",
+            )?;
+            if !beside {
+                check(poll_once(two.as_mut()).is_pending(), "no second write")?;
+            }
+            let mut second = None;
+            let mut opening = None;
+            while let Some((header, _)) = next_message(&conn) {
+                match header.opcode == FuseOpcode::Open as u32 {
+                    true => opening = Some(header.unique),
+                    false => second = Some(header.unique),
+                }
+            }
+            let opening = opening.ok_or("no FUSE_OPEN")?;
+            let out = pod_as_bytes(&FuseOpenOut::default());
+            reply(&conn, opening, 0, &out).map_err(|_| "an open was refused")?;
+            // The open waits for the second write if that is one of those.
+            check(
+                poll_once(open.as_mut()).is_pending() == beside,
+                "the page cache was used during direct writes side by side",
+            )?;
+            let unique = second.ok_or("no second FUSE_WRITE")?;
+            took(&conn, unique, 3)?;
+            check(
+                poll_once(two.as_mut()) == Poll::Ready(Ok(3)),
+                "the second write did not end",
+            )?;
+            if beside {
+                let opened = poll_once(open.as_mut());
+                check(
+                    matches!(opened, Poll::Ready(Ok(_))),
+                    "the open did not end after the writes",
+                )?;
+            }
+            let end = PAGE.max(at + 3);
+            check(file.stat().size == end, "the file has another size")?;
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_direct_writes_side_by_side);

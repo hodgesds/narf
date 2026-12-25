@@ -4851,8 +4851,9 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::fuse::{
-        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut, FuseOpcode,
-        FuseOutHeader, FuseWriteOut, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut,
+        FuseNotifyInvalInodeOut, FuseOpcode, FuseOutHeader, FuseWriteOut,
+        FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_NOTIFY_INVAL_INODE,
     };
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection, FuseFs};
     use narf_filesystem::FsInstance;
@@ -4977,6 +4978,20 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
                 return Err("a write of 128 KiB failed");
             }
             drop(write);
+            // The page cache has what was written, unless the server says else.
+            let mut inval = pod_as_bytes(&FuseOutHeader {
+                len: 40,
+                error: FUSE_NOTIFY_INVAL_INODE,
+                unique: 0,
+            });
+            inval.extend(pod_as_bytes(&FuseNotifyInvalInodeOut {
+                ino: file.ino(),
+                offset: 0,
+                len: 0,
+            }));
+            if conn.complete_reply(&inval).is_err() {
+                return Err("FUSE_NOTIFY_INVAL_INODE was refused");
+            }
 
             let mut back = alloc::vec![0u8; LEN];
             let mut read = file.read(0, &mut back);

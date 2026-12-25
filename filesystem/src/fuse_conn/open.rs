@@ -21,6 +21,7 @@ use crate::FsError;
 const O_ACCMODE: u32 = 0o3;
 pub(super) const O_RDWR: u32 = 0o2;
 const O_CREAT: u32 = 0o100;
+pub(super) const O_APPEND: u32 = 0o2000;
 pub(super) const O_EXCL: u32 = 0o200;
 pub(super) const O_NOCTTY: u32 = 0o400;
 pub(super) const O_TRUNC: u32 = 0o1000;
@@ -43,7 +44,12 @@ const PASSTHROUGH_MASK: u32 =
 pub(super) struct IoUse {
     /// The open files that use the page cache, or, below 0, the uses that forbid
     /// that: a direct write beside others, or a file on a backing.
-    users: i64,
+    pub(super) users: i64,
+    /// How many of those are direct writes.
+    pub(super) parallel: u32,
+    /// `FUSE_I_CACHE_IO_MODE`: a file uses the page cache or waits for that, and
+    /// no more direct writes go on beside each other.
+    pub(super) cached: bool,
     /// The backing that every file open on the inode has to have.
     backing: Option<Arc<FuseBacking>>,
 }
@@ -253,6 +259,7 @@ impl FuseInode {
                 if *mode == IoMode::Cached {
                     return Ok(());
                 }
+                io.cached = true;
                 if io.users >= 0 {
                     io.users += 1;
                     *mode = IoMode::Cached;
@@ -263,7 +270,12 @@ impl FuseInode {
                 let io = self.io.lock();
                 io.users >= 0 || io.backing.is_some()
             };
-            self.conn.wait_until(&self.io_wait, &ready).await?;
+            let waited = self.conn.wait_until(&self.io_wait, &ready).await;
+            if waited.is_err() {
+                let mut io = self.io.lock();
+                io.cached = io.users > 0;
+            }
+            waited?;
         }
     }
 
@@ -280,6 +292,21 @@ impl FuseInode {
             io.backing = backing.cloned();
         }
         Ok(())
+    }
+
+    /// [`Self::start_uncached`] for a direct write that others go on beside.
+    pub(super) fn start_parallel(&self) -> bool {
+        let started = self.start_uncached(None).is_ok();
+        if started {
+            self.io.lock().parallel += 1;
+        }
+        started
+    }
+
+    pub(super) fn end_parallel(&self) {
+        self.io.lock().parallel -= 1;
+        self.end_uncached();
+        self.io_wait.wake(crate::POLL_IN);
     }
 
     /// `fuse_inode_uncached_io_end`.
@@ -300,7 +327,11 @@ impl FuseInode {
     fn io_release(&self, mode: IoMode) {
         match mode {
             IoMode::None => {}
-            IoMode::Cached => self.io.lock().users -= 1,
+            IoMode::Cached => {
+                let mut io = self.io.lock();
+                io.users -= 1;
+                io.cached = io.users > 0;
+            }
             IoMode::Uncached => self.end_uncached(),
         }
     }

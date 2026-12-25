@@ -4682,6 +4682,13 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         if fuse_served(&conn, file.write(3, b"new"), &answer)? != 3 {
             return Err("a write failed");
         }
+        reads.borrow_mut().clear();
+        let mut start = [0u8; 7];
+        let n = fuse_served(&conn, file.read(0, &mut start), &answer)?;
+        if n != 7 || start != *b"ZZZnewZ" || !reads.borrow().is_empty() {
+            return Err("a write did not go through the page cache");
+        }
+        inval(0, 1)?;
         read(&*file, &[(0, 1)], &[(0, 2 * PAGE)])?;
         // The file is as long as before, and then it is not.
         let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
