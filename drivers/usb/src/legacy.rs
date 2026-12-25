@@ -4525,6 +4525,16 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                         let _ = b.usb.arm_interrupt_in(dci, 8);
                     }
                 }
+                if let HidBinding::Keyboard(kbd) = hid {
+                    if let Some(leds) = kbd.leds_due() {
+                        // SET_REPORT, output report 0.
+                        let interface = u16::from(kbd.interface_num);
+                        let _ = b
+                            .usb
+                            .control_out(0x21, 0x09, 0x0200, interface, &[leds])
+                            .await;
+                    }
+                }
             }
         }
         // The ports of a deauthorized or hub-less root hub, and disabled

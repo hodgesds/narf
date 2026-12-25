@@ -3404,11 +3404,22 @@ fn smoke_ahci_publication_plan_multi_disk() -> TestResult {
     if plan_a[0].identity.serial == plan_a[1].identity.serial || plan_a[0].name == plan_a[1].name {
         return TestResult::Fail("same-model disks must still differ by serial and name");
     }
-    // Bus paths ride per-controller, not per-disk.
-    if plan_a.iter().any(|e| e.identity.bus_path != "0000:00:1f.2")
-        || plan_b.iter().any(|e| e.identity.bus_path != "0000:00:1f.3")
+    // udev `path_id`: the controller, then the port, counted from 1.
+    let paths = plan_a.iter().chain(plan_b.iter());
+    if !paths.map(|e| e.identity.bus_path.as_str()).eq([
+        "0000:00:1f.2-ata-1",
+        "0000:00:1f.2-ata-2",
+        "0000:00:1f.3-ata-1",
+        "0000:00:1f.3-ata-2",
+        "0000:00:1f.3-ata-3",
+    ]) {
+        return TestResult::Fail("bus path must name the controller and the port");
+    }
+    if plan_publication(&hba_a, "", 0x8086, 0)
+        .iter()
+        .any(|e| !e.identity.bus_path.is_empty())
     {
-        return TestResult::Fail("bus path must be the owning controller's");
+        return TestResult::Fail("a controller without an address must give no bus path");
     }
     TestResult::Pass
 }

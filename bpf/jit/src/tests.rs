@@ -43,6 +43,7 @@ pub(crate) fn verified(items: &[Decoded]) -> VerifiedProgram {
         fault_sites: Vec::new(),
         bare_access_sites: Vec::new(),
         typed_load_sites: Vec::new(),
+        ctx_reads: 0..0,
         subprogs: Vec::new(),
         uses_arena: false,
         kfunc_calls: Vec::new(),

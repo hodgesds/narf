@@ -132,6 +132,9 @@ pub struct VideoDevice {
     /// queue: from the `REQBUFS` that made the pool to the one that frees it,
     /// or to the last close.
     pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
+    /// Whoever sets the queue up, starts or stops it has it to themselves
+    /// (`vb2_queue::lock`).
+    pub(crate) queue_lock: Arc<narf_lib::mutex::Mutex<()>>,
     /// The last close of `owner` has happened, and a task is still stopping
     /// the stream or giving up the buffers.
     pub(crate) releasing: bool,
@@ -178,6 +181,7 @@ impl VideoDevice {
             stream_ops: None,
             buffers: Vec::new(),
             owner: None,
+            queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
             sequence: 0,
             readiness: Arc::new(Readiness::new(0)),
@@ -1114,6 +1118,36 @@ pub mod v4l2_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", reqbufs_querybuf_allocates_mmap);
+
+    /// A call that sets the queue up waits for the one before it.
+    fn reqbufs_calls_take_turns() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        let lock = dev.lock().queue_lock.clone();
+        let Some(turn) = lock.try_lock() else {
+            return TestResult::Fail("nobody should have the queue");
+        };
+        let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+        let mut call =
+            crate::v4l2_ioctl::dispatch(dev.clone(), ioc(DIR_WR, 8, 20), ARG, &m, events);
+        let mut cx = Context::from_waker(Waker::noop());
+        if call.as_mut().poll(&mut cx).is_ready() || !dev.lock().buffers.is_empty() {
+            return TestResult::Fail("REQBUFS should wait for its turn");
+        }
+        drop(turn);
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) {
+            return TestResult::Fail("REQBUFS should succeed when its turn comes");
+        }
+        drop(call);
+        if dev.lock().buffers.len() != 1 || lock.is_locked() {
+            return TestResult::Fail("REQBUFS should make the pool and end its turn");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", reqbufs_calls_take_turns);
 
     fn qbuf_dqbuf_delivers_frame() -> TestResult {
         let dev = fresh("c");

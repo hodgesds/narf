@@ -317,7 +317,8 @@ impl SocketFile {
         Some(r)
     }
 
-    /// `__ipv6_sock_mc_join` / `ipv6_sock_mc_drop`.
+    /// `__ipv6_sock_mc_join` / `ipv6_sock_mc_drop`. A join is `EADDRINUSE` for a
+    /// group the socket has, `ENOMEM` without option memory, then `ENODEV`.
     fn ipv6_mc_join_leave(&self, join: bool, group: [u8; 16], ifindex: u32) -> SocketOpResult {
         if !is_multicast_v6(&group) {
             return EINVAL_R;
@@ -326,16 +327,8 @@ impl SocketFile {
         let matches =
             |m: &Ip6McMembership| (ifindex == 0 || m.ifindex == ifindex) && m.group == group;
         if join {
-            {
-                let o = self.options.lock();
-                if o.ext.ipv6_mc_list.iter().any(matches) {
-                    return SocketOpResult::Err(SockError::AddrInUse);
-                }
-                if !self.optmem_has_room(&o, optmem::IPV6_MC_SOCKLIST) {
-                    return SocketOpResult::Err(SockError::NoMemory);
-                }
-            }
-            // `ip6_mc_find_dev`.
+            // `ip6_mc_find_dev`; what it finds counts after the checks of the
+            // socket's list, as in Linux.
             let dev = if ifindex == 0 {
                 route_dev_v6(ns)
             } else if ifindex_exists(ns, ifindex) {
@@ -343,16 +336,24 @@ impl SocketFile {
             } else {
                 None
             };
+            let mut o = self.options.lock();
+            if o.ext.ipv6_mc_list.iter().any(matches) {
+                return SocketOpResult::Err(SockError::AddrInUse);
+            }
+            if !self.optmem_has_room(&o, optmem::IPV6_MC_SOCKLIST) {
+                return SocketOpResult::Err(SockError::NoMemory);
+            }
             let Some(dev) = dev else {
                 return SocketOpResult::Err(SockError::NoDevice);
             };
-            self.options.lock().ext.ipv6_mc_list.insert(
+            o.ext.ipv6_mc_list.insert(
                 0,
                 Ip6McMembership {
                     group,
                     ifindex: dev,
                 },
             );
+            drop(o);
             mc_inc_v6(ns, dev, group);
             return OK;
         }

@@ -1148,3 +1148,31 @@ fn smoke_overlay_dir_xattrs_are_in_its_layers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_dir_xattrs_are_in_its_layers);
+
+/// A directory far down is held by itself, and goes with all that is above it:
+/// 20 000 levels, over a tmpfs as deep.
+fn smoke_overlay_drop_of_a_deep_directory() -> TestResult {
+    const DEPTH: usize = 20_000;
+    let lower = layer("ov-deep-lower");
+    let mut dir = Arc::clone(&lower);
+    for _ in 0..DEPTH {
+        dir = match now(dir.mkdir("d")) {
+            Ok(dir) => dir,
+            Err(_) => return TestResult::Fail("could not make a deep lower layer"),
+        };
+    }
+    drop(dir);
+    let mut dir = overlay(&layer("ov-deep-upper"), &[lower], "");
+    for _ in 0..DEPTH {
+        dir = match now(dir.lookup_dir_async("d")) {
+            Ok(dir) => dir,
+            Err(_) => return TestResult::Fail("a lower directory is not in the overlay"),
+        };
+    }
+    drop(dir);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/overlayfs",
+    smoke_overlay_drop_of_a_deep_directory
+);

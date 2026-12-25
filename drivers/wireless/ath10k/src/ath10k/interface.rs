@@ -12,6 +12,7 @@ use super::{
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use narf_drivers_wireless_core::future_heap;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -530,7 +531,9 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         if cleaned == Ok(false) && !(closed && self.closed.load(Ordering::Acquire)) {
             return Ok(false);
         }
-        match Box::pin(self.reuse_radio()).await {
+        // Polled in a frame of its own: the teardown's state is large, and this
+        // is part of the worker's poll.
+        match future_heap::build(|| self.reuse_radio()).await {
             Err(_) if self.retired.load(Ordering::Acquire) => Ok(true),
             result => result.map(|()| false),
         }
@@ -576,8 +579,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
     /// worker's, and the request then fails.
     async fn settle(&self) {
         if self.closed.load(Ordering::Acquire) && !self.retired.load(Ordering::Acquire) {
-            // Boxed: the teardown is rare, and its state is large.
-            let _ = Box::pin(self.reuse_radio()).await;
+            // In the heap: the teardown is rare, and its state is large.
+            let _ = future_heap::build(|| self.reuse_radio()).await;
         }
     }
     fn link(&self, peer: Option<[u8; 6]>) {
@@ -1775,9 +1778,11 @@ fn publish_with_mac(
     })
 }
 fn spawn_replay(device: Arc<Native>) {
-    narf_scheduler::spawn(async move {
+    // Built in the heap: the state of a scan and an association is large, and by
+    // value it would be on the stack of the worker's poll.
+    narf_scheduler::spawn(future_heap::build(move || async move {
         let _ = device.replay_retained().await;
-    });
+    }));
 }
 /// Called under ACTIVE for the entire registration transaction, so retirement
 /// either prevents publication or observes its complete registered generation.

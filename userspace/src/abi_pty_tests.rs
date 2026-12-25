@@ -775,6 +775,7 @@ fn console_job_control(
     const KDSETMODE: u64 = 0x4B3A;
     const KDSKBMODE: u64 = 0x4B45;
     const KDSKBENT: u64 = 0x4B47;
+    const KDSETKEYCODE: u64 = 0x4B4D;
     const KDSIGACCEPT: u64 = 0x4B4E;
     const KDSKBDIACRUC: u64 = 0x4BFB;
     const K_UNICODE: u64 = 3;
@@ -802,6 +803,9 @@ fn console_job_control(
     // `struct kbentry`: key 30 of the plain table.
     let mut entry = [0u8, 30, 0x61, 0];
     let entry = entry.as_mut_ptr() as u64;
+    // `struct kbkeycode`: a scancode that no keyboard has.
+    let mut keycode = [u32::MAX, 30];
+    let keycode = keycode.as_mut_ptr() as u64;
 
     set_task(owner);
     let mine = open_tty1(O_RDWR | O_NOCTTY)?;
@@ -830,8 +834,12 @@ fn console_job_control(
     {
         return Err("the console did not obey the session that has it");
     }
-    // The key map is every VT's, and a kbrequest signal needs CAP_KILL too.
-    if ioctl(mine, KDSKBENT, entry) != Some(EPERM) || ioctl(mine, KDSIGACCEPT, 28) != Some(EPERM) {
+    // The key map is every VT's, and so are the keyboards; a kbrequest signal needs
+    // CAP_KILL too.
+    if ioctl(mine, KDSKBENT, entry) != Some(EPERM)
+        || ioctl(mine, KDSETKEYCODE, keycode) != Some(EPERM)
+        || ioctl(mine, KDSIGACCEPT, 28) != Some(EPERM)
+    {
         return Err("having the terminal stood in for a capability");
     }
     if set_fg(mine, 0x6BFF_FFF0) != Some(ESRCH) || set_fg(mine, other) != Some(EPERM) {

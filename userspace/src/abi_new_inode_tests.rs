@@ -88,3 +88,68 @@ fn smoke_abi_mknod_regular_file_is_its_creators() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mknod_regular_file_is_its_creators);
+
+const O_RDWR: u64 = 0o2;
+const O_TMPFILE: u64 = 0o20_000_000 | 0o200_000;
+
+/// Open a file without a name in `dir`.
+fn tmpfile(dir: &core::ffi::CStr, mode: u64) -> Option<i64> {
+    let args = a3(AT_FDCWD, dir.as_ptr() as u64, O_TMPFILE | O_RDWR, mode);
+    call(Syscall::Openat.raw(), args)
+}
+
+/// Owner, group and mode bits of what `fd` has open.
+fn fd_owner_and_mode(fd: i64) -> Option<(u32, u32, u32)> {
+    let mut stat = Vec::from([0u8; STAT_SIZE]);
+    match call(
+        Syscall::Fstat.raw(),
+        a1(fd as u64, stat.as_mut_ptr() as u64),
+    ) {
+        Some(0) => Some((stat_uid(&stat), stat_gid(&stat), stat_mode(&stat) & 0o7777)),
+        _ => None,
+    }
+}
+
+/// `shmem_tmpfile`: an unnamed file is its creator's from the beginning and
+/// counts against their quota; over the quota there is none (EDQUOT). In a
+/// setgid directory it has the directory's group, and the mode is the one asked
+/// for, 0 too.
+fn smoke_abi_tmpfile_is_its_creators() -> TestResult {
+    with_tmpfs("/nit", "usrquota,size=1M,mode=1777", || {
+        limit_inodes(c"/nit", 2)?;
+        let ((own, none), over) = as_user(|| {
+            let made = (tmpfile(c"/nit", 0o4755), tmpfile(c"/nit", 0));
+            (made, tmpfile(c"/nit", 0o4755))
+        })?;
+        let (Some(own @ 0..), Some(none @ 0..)) = (own, none) else {
+            return Err("O_TMPFILE within the quota failed");
+        };
+        if fd_owner_and_mode(own) != Some((USER, 0, 0o4755)) {
+            return Err("the file is not its creator's, with the mode asked for");
+        }
+        if fd_owner_and_mode(none) != Some((USER, 0, 0)) {
+            return Err("a mode of 0 was not taken as it is");
+        }
+        if over != Some(EDQUOT) {
+            return Err("O_TMPFILE over the quota is not EDQUOT");
+        }
+        // Closed, the files count no more. A setgid directory of group 7.
+        for fd in [own, none] {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        if call_chown(c"/nit".as_ptr() as u64, 0, 7) != Some(0)
+            || call_chmod(c"/nit".as_ptr() as u64, 0o2777) != Some(0)
+        {
+            return Err("fixture: a setgid directory could not be made");
+        }
+        let shared = as_user(|| tmpfile(c"/nit", 0o640))?;
+        let Some(shared @ 0..) = shared else {
+            return Err("O_TMPFILE did not come back into the quota");
+        };
+        if fd_owner_and_mode(shared) != Some((USER, 7, 0o640)) {
+            return Err("the file does not have the group of its setgid directory");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_tmpfile_is_its_creators);
