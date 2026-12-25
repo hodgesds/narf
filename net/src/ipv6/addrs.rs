@@ -430,9 +430,14 @@ fn add_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr, metric: u32) {
         pref: route::PREF_MEDIUM,
     };
     route::add_in(net_ns_id, new.clone());
-    if own.is_none_or(|own| own.metric != new.metric) {
-        tell_prefix_route(net_ns_id, RTM_NEWROUTE, new);
+    if own.as_ref().is_some_and(|own| own.metric == new.metric) {
+        return;
     }
+    // `modify_prefix_route`: the one with the old metric is gone.
+    if let Some(own) = own {
+        tell_prefix_route(net_ns_id, RTM_DELROUTE, own);
+    }
+    tell_prefix_route(net_ns_id, RTM_NEWROUTE, new);
 }
 
 /// `inet6_rt_notify` for the kernel's own route to the prefix of an address.

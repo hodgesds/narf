@@ -9,8 +9,10 @@ use alloc::vec::Vec;
 
 use super::{
     asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, Hop6, LinkInfo,
-    Node6, EINVAL, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC, RTN_LOCAL,
+    Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
+    RTN_LOCAL,
 };
+use crate::ipv6::addrs::{pick_source_in, scope_of, AddrScope};
 use crate::ipv6::route::{taken_in, Flow6};
 use crate::route::no_route_errno;
 
@@ -67,7 +69,6 @@ pub(super) fn answer(
         0 => "",
         iif => name_of(iif).ok_or(ENODEV)?,
     };
-    // `ip6_route_output`: a device that is not there leaves the choice open.
     let bound = name_of(oif).filter(|_| iif == 0);
     let flow = Flow6 {
         by: sent.by,
@@ -80,6 +81,18 @@ pub(super) fn answer(
         packet: None,
     };
     let taken = taken_in(net_ns_id, &dst, bound, &flow).map_err(no_route_errno)?;
+    let kind = taken.whole.kind;
+    // RT6_LOOKUP_F_IFACE (`ip6_route_output_flags`, `rt6_need_strict`): packets
+    // without a source, to a group or to the link take no route out of another device.
+    let only_there = src == [0; 16] || dst[0] == 0xff || scope_of(&dst) == AddrScope::LinkLocal;
+    if iif == 0
+        && oif != 0
+        && only_there
+        && kind != RTN_LOCAL
+        && bound != Some(taken.own.iface.as_str())
+    {
+        return Err(ENETUNREACH);
+    }
     let index_of = |iface: &str| {
         let link = links.iter().find(|link| link.name == iface);
         link.map(|link| link.ifindex)
@@ -114,11 +127,14 @@ pub(super) fn answer(
     if hops.is_empty() {
         return Err(ENODEV);
     }
-    let kind = taken.whole.kind;
+    // One message has all of them, and an attribute holds 64 KiB.
+    if hops.len() > 1024 {
+        return Err(narf_lib::errno::EMSGSIZE as i32);
+    }
     // `ip6_route_get_saddr`.
     let prefsrc = match (iif, kind) {
         (0, RTN_LOCAL) => Some(dst),
-        (0, _) => crate::ipv6::addrs::pick_source_in(net_ns_id, &taken.own.iface, &dst),
+        (0, _) => pick_source_in(net_ns_id, &taken.own.iface, &dst),
         _ => None,
     };
     let packets = Packets {

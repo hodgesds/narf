@@ -526,12 +526,14 @@ impl Fib {
     /// `fib_new_table`.
     fn new_table(&mut self, id: u32) -> &mut PrefixTrie<FibAlias> {
         /// So many are kept although they may have no route any more, and those
-        /// that a rule names always.
+        /// that a rule names always. The others go each time that there are twice as
+        /// many, so that a request seldom looks at all of them.
         const KEPT: usize = 256;
-        if self.tables.len() >= KEPT && self.table(id).is_none() {
-            let rules = &self.rules;
+        let count = self.tables.len();
+        if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
+            let named = self.rules.named_tables();
             self.tables
-                .retain(|(id, table)| table.len() != 0 || rules.names_table(*id));
+                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
         }
         let at = match self.tables.binary_search_by_key(&id, |t| t.0) {
             Ok(at) => at,

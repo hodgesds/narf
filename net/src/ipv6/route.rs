@@ -277,15 +277,17 @@ impl Tables {
     /// `fib6_new_table`. One that had a route stays, while there are few.
     fn new_table(&mut self, id: u32) -> &mut Fib6 {
         /// So many are kept although they may have no route any more, and those
-        /// that a rule names always.
+        /// that a rule names always. The others go each time that there are twice as
+        /// many, so that a request seldom looks at all of them.
         const KEPT: usize = 256;
         if id == TABLE_MAIN {
             return &mut self.main;
         }
-        if self.others.len() >= KEPT && self.table(id).is_none() {
-            let rules = &self.rules;
+        let count = self.others.len();
+        if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
+            let named = self.rules.named_tables();
             self.others
-                .retain(|(id, table)| table.len() != 0 || rules.names_table(*id));
+                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
         }
         let at = match self.others.binary_search_by_key(&id, |t| t.0) {
             Ok(at) => at,

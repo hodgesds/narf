@@ -336,6 +336,10 @@ impl Way {
             NextHop::Gateway { iface, gateway } => (iface, gateway),
             NextHop::Unreachable => return None,
         };
+        // RT6_LOOKUP_F_IFACE (`ip6_route_output_flags`).
+        if self.src == [0; 16] && bound.is_some_and(|bound| bound != name) {
+            return None;
+        }
         Some((crate::iface::lookup_in(ns, &name)?, nexthop))
     }
 

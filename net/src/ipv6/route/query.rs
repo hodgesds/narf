@@ -28,7 +28,7 @@ pub(crate) struct Taken {
 }
 
 /// `ip6_route_output`, `ip6_route_input_lookup`: the route of the packets of `flow`
-/// to `dst`, or why there is none ([`find_in`]). `oif` is preferred.
+/// to `dst`, or why there is none ([`find_in`]). One out of `oif` is preferred.
 pub(crate) fn taken_in(
     net_ns_id: u64,
     dst: &[u8; 16],

@@ -297,16 +297,19 @@ fn ipv6_route_get_shows_the_way_of_the_packets() -> TestResult {
         };
         crate::ipv6::route::with_rules(NET, |rules| rules.insert(rule, None, false, &mut None))
             .map_err(|_| "a rule was refused")?;
-        let get = |dst: &[u8; 16], flags: u32, mark: u32| {
+        let get = |dst: &[u8; 16], flags: u32, mark: u32, oif: u32| {
             let mut body = alloc::vec![AF_INET6, 128, 0, 0, 0, 0, 0, 0];
             body.extend_from_slice(&flags.to_ne_bytes());
             push_rtattr(&mut body, RTA_DST, dst);
             push_rtattr(&mut body, RTA_MARK, &mark.to_ne_bytes());
+            if oif != 0 {
+                push_rtattr(&mut body, RTA_OIF, &oif.to_ne_bytes());
+            }
             let request = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 1, 1, &body);
             build_dump_in(NET, &request).remove(0)
         };
         for (mark, oif, table) in [(0, oifs[0], TABLE_MAIN), (5, oifs[1], 100)] {
-            let shown = get(&dst, 0, mark);
+            let shown = get(&dst, 0, mark, 0);
             let attr = |kind: u16| find_rtattr(&shown, 12, kind);
             if shown[4..6] != RTM_NEWROUTE.to_ne_bytes()
                 || shown[NLMSG_HDRLEN + 1] != 128
@@ -319,23 +322,27 @@ fn ipv6_route_get_shows_the_way_of_the_packets() -> TestResult {
             }
         }
         // RTM_F_FIB_MATCH.
-        let route = get(&dst, 0x2000, 0);
+        let route = get(&dst, 0x2000, 0, 0);
         if route[NLMSG_HDRLEN + 1] != 40
             || find_rtattr(&route, 12, RTA_DST).as_deref() != Some(&NEAR6[..])
         {
             return Err("the route itself is not shown");
         }
-        let own = get(&crate::ipv6::addrs::LOOPBACK, 0, 0);
+        let own = get(&crate::ipv6::addrs::LOOPBACK, 0, 0, 0);
         if own[NLMSG_HDRLEN + 7] != RTN_LOCAL {
             return Err("the address of lo is not one of this host");
         }
         let mut far = NEAR6;
         far[0] = 0x3f;
-        let none = get(&far, 0, 0);
-        if none[4..6] != NLMSG_ERROR.to_ne_bytes()
-            || none[NLMSG_HDRLEN..NLMSG_HDRLEN + 4] != (-ENETUNREACH).to_ne_bytes()
-        {
+        let nowhere = |answer: Vec<u8>| {
+            answer[4..6] == NLMSG_ERROR.to_ne_bytes()
+                && answer[NLMSG_HDRLEN..NLMSG_HDRLEN + 4] == (-ENETUNREACH).to_ne_bytes()
+        };
+        if !nowhere(get(&far, 0, 0, 0)) {
             return Err("a destination without a route has one");
+        }
+        if nowhere(get(&dst, 0, 0, oifs[0])) || !nowhere(get(&dst, 0, 0, oifs[1])) {
+            return Err("packets for a device are shown a route out of another");
         }
         Ok(())
     })

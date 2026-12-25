@@ -1453,8 +1453,8 @@ nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A
 table exists from its first route until its namespace ends; where there are 256,
-those without a route that no rule names go when another is made. Table numbers
-have 32 bits
+512 and so on, those without a route that no rule names go when another is made.
+Table numbers have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
@@ -1704,8 +1704,10 @@ packets take, as `rt6_fill_node` shows it: both lengths 128, `RTA_DST` and
 `RTA_SRC` as asked, `RTA_PREFSRC` or, for packets that came in, `RTA_IIF`, and the
 gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. An
 address of this host is an `RTN_LOCAL` route through lo and a group an
-`RTN_MULTICAST` one, both in the local table; an `RTA_OIF` that names no device
-leaves the choice open. A family other than these returns `EOPNOTSUPP`.
+`RTN_MULTICAST` one, both in the local table. Without a source, or to a group or a
+link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
+out of it is preferred. With `RTM_F_FIB_MATCH` a route with more than 1024 next hops
+is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -4427,8 +4429,8 @@ References (public-only, all IETF documents):
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
-  `EMSGSIZE`; `Icmp6Mtu`: from `IPV6_PMTUDISC_PROBE` on the device's MTU counts
-  and not the path's),
+  `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
+  MTU counts and not the path's),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one

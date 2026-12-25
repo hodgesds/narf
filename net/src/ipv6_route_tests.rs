@@ -348,3 +348,27 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/route", ipv6_siblings_share_what_is_sent_from_here);
+
+/// Tables without a route go where there are many, but for those that a rule names
+/// (`fib6_new_table`).
+fn ipv6_tables_that_a_rule_names_stay() -> TestResult {
+    use crate::fib_rules::FibRule;
+    use crate::ipv6::route::{make_table_in, table_exists_in, with_rules};
+    const NS: u64 = 0x5eed_0007_0000_0025;
+    const NAMED: u32 = 1000;
+    let rule = FibRule {
+        table: NAMED,
+        ..FibRule::default()
+    };
+    let added = with_rules(NS, |rules| rules.insert(rule, None, false, &mut None));
+    for id in NAMED..=NAMED + 256 {
+        make_table_in(NS, id);
+    }
+    let there = [0, 1, 256].map(|n| table_exists_in(NS, NAMED + n));
+    remove_namespace(NS);
+    if added.is_err() || there != [true, false, true] {
+        return TestResult::Fail("other tables stay than those that a rule names, and the new one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", ipv6_tables_that_a_rule_names_stay);

@@ -324,12 +324,14 @@ impl RuleSet {
         self.held.is_some()
     }
 
-    /// Whether a rule other than a default one leads to table `id`.
-    pub(crate) fn names_table(&self, id: u32) -> bool {
+    /// The tables that rules lead to, by their number; none while the rules are the
+    /// default ones.
+    pub(crate) fn named_tables(&self) -> Vec<u32> {
         let rules = self.held.as_deref().unwrap_or(&[]);
-        rules
-            .iter()
-            .any(|rule| rule.action == ACT_TO_TABLE && rule.table == id)
+        let to_table = rules.iter().filter(|rule| rule.action == ACT_TO_TABLE);
+        let mut named: Vec<u32> = to_table.map(|rule| rule.table).collect();
+        named.sort_unstable();
+        named
     }
 
     /// How many rules there are besides the default ones.

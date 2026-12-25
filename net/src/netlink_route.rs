@@ -801,9 +801,7 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         });
         multipath::push(&mut body, shown);
     }
-    if route.metric != 0 {
-        push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
-    }
+    push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
     push_rtattr(&mut body, RTA_TABLE, &table.to_ne_bytes());
     // `rtnl_put_cacheinfo`: an RTF_EXPIRES route's remaining lifetime in
     // clock_t (USER_HZ = 100); then RTA_PREF on every route.
