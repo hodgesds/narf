@@ -20,7 +20,7 @@
 //! issue #1026). `uuid` is a fresh RFC 4122 version 4 UUID per read and
 //! `boot_id` one generated at first read and then fixed for the boot
 //! (`drivers/char/random.c` `proc_do_uuid`). Both are drawn from the
-//! `csprng` pool (`csprng::random_id_bytes`) and always answer, also while
+//! `csprng` pool (`csprng::fill`) and always answer, also while
 //! the pool is unseeded, as Linux's do.
 
 extern crate alloc;
@@ -99,7 +99,7 @@ fn fmt_uuid(bytes: [u8; 16]) -> String {
 /// A version 4 UUID from the CSPRNG pool (Linux `generate_random_uuid`).
 fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    crate::csprng::random_id_bytes(&mut bytes);
+    crate::csprng::fill(&mut bytes);
     fmt_uuid(bytes)
 }
 
@@ -872,6 +872,18 @@ fn apply_boot_args() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn read_perf_user_access() -> String {
+    format!("{}\n", u32::from(narf_arch::aarch64::pmu::user_access()))
+}
+/// `armv8pmu_proc_user_access_handler` over `proc_dointvec_minmax`, 0 or 1.
+#[cfg(target_arch = "aarch64")]
+fn write_perf_user_access(v: &str) -> Result<(), FsError> {
+    let enabled = parse_dointvec_minmax(v, 0, 1)? != 0;
+    narf_arch::aarch64::pmu::set_user_access(enabled);
+    Ok(())
+}
+
 fn read_perf_event_mlock_kb() -> String {
     format!("{}\n", perf_event_mlock_kb())
 }
@@ -1355,6 +1367,17 @@ pub fn register_all() {
         write: Some(write_perf_cpu_time_max_percent),
         perms: 0o644,
     });
+    // drivers/perf/arm_pmuv3.c `armv8_pmu_sysctl_table`, registered with the
+    // first PMU.
+    #[cfg(target_arch = "aarch64")]
+    if narf_arch::aarch64::pmu::pmus().next().is_some() {
+        register_sysctl(SysctlEntry {
+            path: "kernel/perf_user_access",
+            read: read_perf_user_access,
+            write: Some(write_perf_user_access),
+            perms: 0o644,
+        });
+    }
     register_sysctl(SysctlEntry {
         path: "kernel/modprobe",
         read: read_modprobe,
@@ -1774,6 +1797,45 @@ fn smoke_kernel_perf_event_paranoid_validation() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_paranoid_validation
+);
+
+/// perf_user_access is there with an Arm PMU, boots at 0 and takes 0 and 1
+/// only.
+#[cfg(target_arch = "aarch64")]
+fn smoke_kernel_perf_user_access() -> TestResult {
+    use narf_arch::aarch64::pmu;
+    register_all();
+    let Some(file) = lookup_sys("kernel/perf_user_access") else {
+        return if pmu::pmus().next().is_some() {
+            TestResult::Fail("no perf_user_access although there is a PMU")
+        } else {
+            TestResult::Skip("no PMUv3")
+        };
+    };
+    let before = pmu::user_access();
+    let boot = read_sys("kernel/perf_user_access");
+    let on = file.write(b"1\n").is_ok() && pmu::user_access();
+    let shown = read_sys("kernel/perf_user_access");
+    let refused = matches!(file.write(b"2\n"), Err(FsError::InvalidData))
+        && matches!(file.write(b"-1\n"), Err(FsError::InvalidData))
+        && pmu::user_access();
+    let off = file.write(b"0\n").is_ok() && !pmu::user_access();
+    pmu::set_user_access(before);
+    if file.perms() != 0o644 || before || boot.as_deref() != Some("0\n") {
+        return TestResult::Fail("perf_user_access does not boot as a 0644 file that reads 0");
+    }
+    if !on || shown.as_deref() != Some("1\n") || !off {
+        return TestResult::Fail("perf_user_access does not take 1 and 0");
+    }
+    if !refused {
+        return TestResult::Fail("perf_user_access takes other numbers than 0 and 1");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_user_access
 );
 
 /// perf_event_mlock_kb boots at Linux's 512 + PAGE_SIZE / 1024, is a 0644
