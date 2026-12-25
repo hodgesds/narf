@@ -815,6 +815,9 @@ mod tests {
         if !refused(&[10], 520) {
             return TestResult::Fail("a block size that does not divide a page was accepted");
         }
+        if !refused(&[10], 8192) {
+            return TestResult::Fail("blocks larger than a page were accepted");
+        }
         TestResult::Pass
     }
     kernel_test_in!("filesystem/swapfile", smoke_swapfile_refuses_unmappable);

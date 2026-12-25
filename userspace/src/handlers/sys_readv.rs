@@ -287,6 +287,10 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    if let Err(errno) = direct_io_check(&endpoint, offset, &iovecs) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let mut iov_index = 0usize;
     let mut iov_offset = 0usize;
     while total < count {

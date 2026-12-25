@@ -1017,6 +1017,10 @@ impl FileOps for IdmappedFile {
         self.inner.swap_device()
     }
 
+    fn block_limits(&self) -> Option<crate::block_node::BlockLimits> {
+        self.inner.block_limits()
+    }
+
     fn pin_blocks<'a>(&'a self) -> FsFuture<'a, ()> {
         self.inner.pin_blocks()
     }

@@ -160,6 +160,16 @@ impl DeviceLimits {
             })
     }
 
+    /// What the memory of a direct transfer has to be aligned to, in bytes
+    /// (`dma_alignment + 1`): Linux's default of a sector where the driver
+    /// states no need of its own.
+    pub fn dma_alignment(&self) -> u32 {
+        match self.queue.map_or(0, |q| q.dma_alignment) {
+            0 | 1 => 512,
+            n => n,
+        }
+    }
+
     /// Hardware queues (`nr_hw_queues`); one for a synchronous device.
     pub fn nr_hw_queues(&self) -> u32 {
         self.queue.map_or(1, |q| q.nr_queues.max(1))

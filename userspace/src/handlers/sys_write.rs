@@ -309,7 +309,13 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     } else {
         endpoint.description.offset()
     };
-    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+    let segment = ImportedRwIovec {
+        base: user_ptr,
+        len: count,
+    };
+    let checked = swapfile_check(endpoint.ops.as_ref())
+        .and_then(|()| direct_io_check(&endpoint, offset, &[segment]));
+    if let Err(errno) = checked {
         ctx.set_return(errno_ret(errno));
         return;
     }

@@ -77,6 +77,11 @@ pub(super) fn write_at(
     };
     // RLIMIT_FSIZE against the offset that the write goes to.
     swapfile_check(endpoint.ops.as_ref())?;
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
+    direct_io_check(endpoint, offset, &[segment])?;
     let count = fsize_check_write(task, offset, count, || {
         endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
     })?;

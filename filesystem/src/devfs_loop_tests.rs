@@ -635,6 +635,8 @@ kernel_test_in!("filesystem/devfs_loop", smoke_loop_control_and_refusals);
 fn large_blocks() -> Result<(), &'static str> {
     cleanup(216);
     control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
+    cleanup(217);
+    control_ioctl(LOOP_CTL_ADD, 217).map_err(|_| "add")?;
     let node = lookup_loop_file("loop216").ok_or("node missing")?;
     let backing = RamFile::new(256 * 1024 + 4096, 0x11);
     let mut files = BTreeMap::new();
@@ -679,6 +681,29 @@ fn large_blocks() -> Result<(), &'static str> {
             return Err("large blocks were stored wrong");
         }
     }
+    let limits = node.block_limits().ok_or("no limits")?;
+    if (limits.logical, limits.io_min) != (65536, 65536) {
+        return Err("limits with 64 KiB blocks");
+    }
+    // On this disk, a second loop device with small blocks: no direct I/O.
+    let upper = lookup_loop_file("loop217").ok_or("second node missing")?;
+    let mut files = BTreeMap::new();
+    files.insert(3, node.clone());
+    let upper_ctx = TestContext::new(files);
+    let upper_ioctl =
+        |cmd, arg| crate::wait_sync(upper.ioctl_user(cmd, arg, &upper_ctx)).map(|_| ());
+    upper_ioctl(LOOP_SET_FD, 3).map_err(|_| "set-fd on the disk")?;
+    if upper_ioctl(LOOP_SET_DIRECT_IO, 1) != Err(FsError::InvalidData) {
+        return Err("direct I/O below the block of the disk underneath");
+    }
+    upper_ioctl(LOOP_SET_BLOCK_SIZE, 65536).map_err(|_| "large blocks on large blocks")?;
+    upper_ioctl(LOOP_SET_DIRECT_IO, 1).map_err(|_| "aligned direct I/O refused")?;
+    // 512-byte blocks need none of that, so the flag goes.
+    upper_ioctl(LOOP_SET_BLOCK_SIZE, 512).map_err(|_| "small blocks again")?;
+    if flags_of(&*upper, &upper_ctx)? & LO_FLAGS_DIRECT_IO != 0 {
+        return Err("direct I/O kept with blocks too small for it");
+    }
+    upper_ioctl(LOOP_CLR_FD, 0).map_err(|_| "clr-fd of the second")?;
     // 0 asks for the default, as does the next binding.
     set(0).map_err(|_| "default block size")?;
     if node.stat().size != 260 * 1024 {
@@ -696,6 +721,7 @@ fn large_blocks() -> Result<(), &'static str> {
 
 fn smoke_loop_large_blocks() -> TestResult {
     let result = large_blocks();
+    cleanup(217);
     cleanup(216);
     match result {
         Ok(()) => TestResult::Pass,

@@ -180,6 +180,7 @@ mod abi_alarm_clock_tests;
 mod abi_alt_proto_tests;
 mod abi_async_tests;
 mod abi_batch_restore_tests;
+mod abi_block_node_tests;
 mod abi_bpf_btf_tests;
 #[cfg(feature = "cgroup")]
 mod abi_bpf_cgroup_device_tests;
