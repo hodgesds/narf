@@ -2484,6 +2484,13 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// The `FALLOC_FL_*` flags that [`Self::fallocate`] knows. A mode with any
+    /// other is `EOPNOTSUPP` before the file is touched, its privileges
+    /// included. A mode of these alone may still be refused.
+    fn fallocate_modes(&self) -> u32 {
+        0
+    }
+
     fn fallocate<'a>(&'a self, _mode: u32, _offset: u64, _len: u64) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
     }

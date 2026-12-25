@@ -2561,6 +2561,11 @@ impl FileOps for FuseFile {
         })
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        // `fuse_file_fallocate`: KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE
+        0x13
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         /// `FALLOC_FL_PUNCH_HOLE` (linux/falloc.h) — forwarded raw in
         /// `mode`, so it is matched by value here.

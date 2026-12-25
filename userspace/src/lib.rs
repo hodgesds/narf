@@ -211,6 +211,7 @@ mod abi_fault_write_tests;
 mod abi_faultaround_tests;
 mod abi_fdio2_tests;
 mod abi_fdio_tests;
+mod abi_file_privs_tests;
 mod abi_filemap_tests;
 mod abi_fsnotify_ns_tests;
 mod abi_fsx2_tests;
