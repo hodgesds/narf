@@ -112,7 +112,7 @@ fn smoke_abi_perf_userpage_rdpmc() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             // TCG's `-cpu max` has no architectural PMU (see the
             // exclude_kernel case in abi_perf_tests).
-            Some(error) if error == -crate::errno::ENODEV => return Ok(()),
+            Some(error) if error == -crate::errno::ENOENT => return Ok(()),
             _ => return Err("perf_event_open(cycles) failed"),
         };
         let before = crate::perf_event::rdpmc_allowed_for_test(mm);

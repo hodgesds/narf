@@ -500,6 +500,103 @@ kernel_test_in!(
     smoke_abi_uevents_of_network_devices_stay_in_the_namespace
 );
 
+/// What `/proc/sys/net` sets for the machine is changed from the initial network
+/// namespace only, what it sets for a device from the one of the device, and
+/// `conf` has a directory for the devices of the reader's namespace only.
+#[cfg(feature = "container")]
+fn smoke_abi_net_sysctls_belong_to_a_namespace() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const DEVS: [&str; 2] = ["sysctlns0", "sysctlns1"];
+    struct Devs;
+    impl Drop for Devs {
+        fn drop(&mut self) {
+            for dev in DEVS {
+                narf_net::iface::unregister(dev);
+            }
+        }
+    }
+    /// Write what the file at `path` holds back into it; the errno of `open` or
+    /// `write`.
+    fn rewrite(path: &str) -> Result<i64, &'static str> {
+        let mut name = [0u8; 80];
+        name[..path.len()].copy_from_slice(path.as_bytes());
+        let fd = call_open(name.as_ptr() as u64, 2).ok_or("open")?;
+        if fd < 0 {
+            return Ok(fd);
+        }
+        let mut value = [0u8; 32];
+        let len = sys(
+            Syscall::Read,
+            a2(fd as u64, value.as_mut_ptr() as u64, value.len() as u64),
+        );
+        if len <= 0 {
+            return Err("cannot read the setting");
+        }
+        let wrote = sys(
+            Syscall::Write,
+            a2(fd as u64, value.as_ptr() as u64, len as u64),
+        );
+        close(fd as u64);
+        Ok(if wrote == len { 0 } else { wrote })
+    }
+    fn listed(dev: &str) -> bool {
+        use narf_filesystem::{procfs::ProcDynamicDir, DirOps};
+        let path = ["sys", "net", "ipv4", "conf"].map(alloc::string::String::from);
+        let conf = ProcDynamicDir {
+            path_components: path.into(),
+        };
+        let mut entries = conf.iter();
+        entries.any(|entry| entry.name == dev)
+    }
+    const SHARED: [&str; 3] = [
+        "/proc/sys/net/ipv4/ip_forward",
+        "/proc/sys/net/ipv4/conf/all/rp_filter",
+        "/proc/sys/net/core/somaxconn",
+    ];
+    const HOSTS: &str = "/proc/sys/net/ipv4/conf/sysctlns0/forwarding";
+    with_setup(|| {
+        fn send(_: u64, _: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
+            Ok(())
+        }
+        let new = |ns, dev, n| {
+            narf_net::iface::try_register_with_context(ns, dev, [2, 0, 0, 0, 0x5c, n], 0, send, 0)
+        };
+        let _devs = Devs;
+        new(0, DEVS[0], 1).map_err(|_| "a device of the initial namespace")?;
+        for path in SHARED.into_iter().chain([HOSTS]) {
+            if rewrite(path)? != 0 {
+                return Err("the initial namespace cannot change a setting");
+            }
+        }
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        let ns = crate::namespaces::current_net_ns(FAKE_TASK)
+            .ok_or("no private network namespace")?
+            .id();
+        new(ns, DEVS[1], 2).map_err(|_| "a device of the namespace")?;
+        if rewrite(HOSTS)? != ENOENT || listed(DEVS[0]) || !listed(DEVS[1]) || !listed("all") {
+            return Err("conf has not the devices of the reader's namespace");
+        }
+        for path in SHARED {
+            if rewrite(path)? != EPERM {
+                return Err("another namespace changed a setting that is not its own");
+            }
+        }
+        for path in [
+            "/proc/sys/net/ipv4/conf/sysctlns1/forwarding",
+            "/proc/sys/net/ipv6/conf/sysctlns1/accept_ra",
+        ] {
+            if rewrite(path)? != 0 {
+                return Err("a namespace cannot change the settings of its device");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("syscall_abi", smoke_abi_net_sysctls_belong_to_a_namespace);
+
 /// `netlink_autobind`: the first socket of a protocol that does not ask for a
 /// port id gets the process id, the next ones ids that no process has.
 #[cfg(feature = "container")]

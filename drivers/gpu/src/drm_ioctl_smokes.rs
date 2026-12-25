@@ -3452,6 +3452,113 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm_ioctl", smoke_drm_setcrtc_with_fb_succeeds);
 
+/// SETCRTC, PAGE_FLIP, DIRTYFB and an atomic commit each hold the dumb
+/// buffer they copy to the screen while they copy it, and no longer.
+fn smoke_drm_shown_dumb_buffer_is_held_while_copied() -> TestResult {
+    use crate::drm_ioctl_bridge::COPIED_DUMB_REFS;
+    use crate::drm_uapi::{DrmModeCrtcUapi, DrmModePageFlipUapi, DRM_IOCTL_MODE_PAGE_FLIP};
+    use core::sync::atomic::Ordering;
+
+    const ORDER: u8 = 2;
+    let Ok(page) = narf_memory::frame::alloc_pages_on(0, ORDER) else {
+        return TestResult::Fail("no pages for the dumb buffer");
+    };
+    let phys = page.start_address().raw();
+    // SAFETY: the 16 KiB just allocated, which nothing else uses.
+    unsafe {
+        core::ptr::write_bytes(
+            narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>(),
+            0,
+            4096 << ORDER,
+        );
+    }
+    let mut card = make_test_card();
+    // The state takes atomic commits; the registered driver's screen is the
+    // generic scanout copy.
+    card.driver_name = "virtio_gpu";
+    card.crtcs[0].enabled = true;
+    let handle = card
+        .register_dumb_backing(phys, 4096 << ORDER, ORDER)
+        .unwrap();
+    let fb_id = card.addfb2(64, 64, 0x3432_5258, 256, handle).unwrap();
+    card.master_open(SMOKE_MASTER_ID);
+    let name = format!("card{}", crate::drm_registry::count());
+    let idx =
+        crate::drm_registry::register_drm_card_with_state(Arc::new(BochsCard::new(name)), card);
+    let ms = crate::drm_registry::mode_state(idx).unwrap();
+    let console_owned = narf_console::fb_user_owned();
+
+    // The handle's and the framebuffer's reference, and one more meanwhile.
+    let held = |cmd: u32, arg: usize| {
+        COPIED_DUMB_REFS.store(0, Ordering::Relaxed);
+        dispatch_card(idx, cmd, arg, false) == Ok(0)
+            && COPIED_DUMB_REFS.load(Ordering::Relaxed) == 3
+            && ms.lock().dumb_backing(handle).map(|b| b.refcount) == Some(2)
+    };
+    let mut set = DrmModeCrtcUapi {
+        crtc_id: 11,
+        fb_id,
+        ..Default::default()
+    };
+    let setcrtc = held(DRM_IOCTL_MODE_SETCRTC, &mut set as *mut _ as usize);
+    let mut flip = DrmModePageFlipUapi {
+        crtc_id: 11,
+        fb_id,
+        ..Default::default()
+    };
+    let page_flip = held(DRM_IOCTL_MODE_PAGE_FLIP, &mut flip as *mut _ as usize);
+    let mut dirty = [fb_id, 0, 0, 0, 0, 0];
+    let dirtyfb = held(iowr(DRM_IOCTL_BASE, 0xB1, 24), dirty.as_mut_ptr() as usize);
+    let objects = [0x40u32]; // the synthetic primary plane of CRTC 11
+    let prop_counts = [2u32];
+    let props = [0x55u32, 0x56]; // FB_ID, CRTC_ID
+    let values = [u64::from(fb_id), 11];
+    let mut commit = DrmModeAtomicUapi {
+        flags: 0x0200, // NONBLOCK
+        count_objs: 1,
+        objs_ptr: objects.as_ptr() as u64,
+        count_props_ptr: prop_counts.as_ptr() as u64,
+        props_ptr: props.as_ptr() as u64,
+        prop_values_ptr: values.as_ptr() as u64,
+        ..Default::default()
+    };
+    let atomic = held(DRM_IOCTL_MODE_ATOMIC, &mut commit as *mut _ as usize);
+
+    // The pages go with the last of the two references, once.
+    let freed = {
+        let mut card = ms.lock();
+        let early = card.remove_dumb_backing(handle);
+        (early, card.rmfb(fb_id).ok().flatten())
+    };
+    if let (None, Some((phys, order))) = freed {
+        crate::drm_ioctl_bridge::free_backing_pages(phys, order);
+    }
+    crate::drm_registry::unplug(idx);
+    if !console_owned {
+        narf_console::fb_release_from_user();
+    }
+    if !setcrtc {
+        return TestResult::Fail("SETCRTC did not hold the buffer while it copied it");
+    }
+    if !page_flip {
+        return TestResult::Fail("PAGE_FLIP did not hold the buffer while it copied it");
+    }
+    if !dirtyfb {
+        return TestResult::Fail("DIRTYFB did not hold the buffer while it copied it");
+    }
+    if !atomic {
+        return TestResult::Fail("an atomic commit did not hold the buffer while it copied it");
+    }
+    if freed != (None, Some((phys, ORDER))) {
+        return TestResult::Fail("the buffer's pages did not go with its last reference");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_shown_dumb_buffer_is_held_while_copied
+);
+
 // ── DRM master arbitration ─────────────────────────────────────────────
 
 /// Two competing opens contend for DRM master: SET_MASTER is exclusive

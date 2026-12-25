@@ -10,6 +10,7 @@ use alloc::string::String;
 
 use super::{alloc_name, NetIfaceEntry, Reserved, IFACES, RESERVED};
 
+const ENOMEM: i32 = 12;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const ENFILE: i32 = 23;
@@ -17,6 +18,34 @@ const ERANGE: i32 = 34;
 
 /// The size of a device name with its NUL.
 pub const IFNAMSIZ: usize = 16;
+
+/// The most devices that a network namespace other than the initial one has.
+/// Linux has no number: it charges a device to the memory cgroup of the task that
+/// makes it (`alloc_netdev_mqs`), which NARF does for user memory only. All
+/// devices are in one list here, which is why this is not more.
+const MAX_DEVICES: usize = 4096;
+
+/// Whether namespace `net_ns_id` may have one device more (`ENOMEM`).
+pub(crate) fn check_room(net_ns_id: u64) -> Result<(), i32> {
+    room_in(IFACES.lock().as_deref().unwrap_or(&[]), net_ns_id)
+}
+
+/// [`check_room`] under the lock that adds the device.
+#[inline(never)]
+pub(super) fn room_in(entries: &[NetIfaceEntry], net_ns_id: u64) -> Result<(), i32> {
+    room_beside(entries.iter().map(|entry| entry.net_ns_id), net_ns_id)
+}
+
+/// Whether there is room beside devices of the namespaces `held`.
+fn room_beside(held: impl Iterator<Item = u64>, net_ns_id: u64) -> Result<(), i32> {
+    if net_ns_id == 0 {
+        return Ok(());
+    }
+    if held.filter(|of| *of == net_ns_id).count() >= MAX_DEVICES {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
 
 /// `dev_valid_name`: 1 to `IFNAMSIZ - 1` bytes, not `.` or `..`, without `/`,
 /// `:` and what the kernel's `isspace` takes for white space.
@@ -418,6 +447,23 @@ mod tests {
         outcome(result)
     }
     kernel_test_in!("net/iface", smoke_new_device_registers_in_its_namespace);
+
+    /// A namespace other than the initial one has [`MAX_DEVICES`] devices at most,
+    /// and those of others do not count.
+    fn smoke_namespace_has_room_for_so_many_devices() -> TestResult {
+        let full = || core::iter::repeat_n(NET, MAX_DEVICES);
+        if room_beside(full(), NET) != Err(ENOMEM) {
+            return TestResult::Fail("one device more than the limit");
+        }
+        if room_beside(full().skip(1), NET).is_err()
+            || room_beside(full(), NET + 1).is_err()
+            || room_beside(core::iter::repeat_n(0, MAX_DEVICES), 0).is_err()
+        {
+            return TestResult::Fail("a device within the limit refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/iface", smoke_namespace_has_room_for_so_many_devices);
 
     /// `ifla_policy` for `IFLA_IFNAME`.
     fn smoke_ifname_attribute() -> TestResult {

@@ -615,9 +615,14 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                     state.pending_ap = None;
                 }
             }
-            Ok(Some((received, policy, source)))
+            Ok(Some((
+                received,
+                radio.ap_received_waiting(),
+                policy,
+                source,
+            )))
         })();
-        let (received, policy, source) = match result {
+        let (received, waiting, policy, source) = match result {
             Ok(Some(batch)) => batch,
             Ok(None) | Err(Error::Htt(super::super::htt_runtime::Error::Busy)) => return false,
             Err(_) => {
@@ -625,7 +630,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 return false;
             }
         };
-        let progressed = !received.is_empty();
+        let progressed = waiting || !received.is_empty();
         let registrations = self.ap_host.registrations.lock().clone();
         let control = self.ap_host.control.lock().clone();
         for received in received {
