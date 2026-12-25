@@ -684,6 +684,10 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         &mut buf,
         format_args!("frame: heap allocation of {size} bytes (align {align}) failed\n"),
     );
+    let domain = narf_lib::assert::current_domain();
+    if crate::slab::domain::enabled() && crate::slab::domain::has_own_slab(domain) {
+        let _ = crate::slab::domain::write_quota(&mut buf, domain);
+    }
     let _ = write_free_state(&mut buf);
     let _ = fmt::Write::write_str(&mut buf, "\n");
     console_write(&buf.bytes[..buf.len]);
