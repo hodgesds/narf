@@ -146,6 +146,7 @@ pub const IFA_ADDRESS: u16 = 1;
 pub const IFA_LOCAL: u16 = 2;
 pub const IFA_LABEL: u16 = 3;
 pub const IFA_CACHEINFO: u16 = 6;
+pub const IFA_PROTO: u16 = 11;
 pub const IFA_FLAGS: u16 = 8;
 pub const IFA_RT_PRIORITY: u16 = 9;
 
@@ -640,9 +641,8 @@ fn build_newaddr(a: &AddrInfo, seq: u32, pid: u32) -> Vec<u8> {
 
 /// `struct ifa_cacheinfo { ifa_prefered, ifa_valid, cstamp, tstamp }`
 /// (`put_cacheinfo`). The two timestamps are hundredths of a second since
-/// boot at creation / last update.
-// LINUX-GAP: `put_cacheinfo` reports the address's creation and update
-// times; NARF does not record them and reports 0 for both.
+/// boot at creation / last update, which are 0 here.
+// LINUX-GAP: NARF does not record the two for an IPv4 address.
 fn ifa_cacheinfo(preferred: u32, valid: u32) -> [u8; 16] {
     let mut ci = [0u8; 16];
     ci[0..4].copy_from_slice(&preferred.to_ne_bytes());
@@ -653,7 +653,7 @@ fn ifa_cacheinfo(preferred: u32, valid: u32) -> [u8; 16] {
 /// Remaining lifetime in whole seconds for a monotonic-ns deadline, the way
 /// `inet6_fill_ifaddr` ages `prefered_lft` / `valid_lft`.
 fn remaining_lifetime(deadline_ns: u64, now_ns: u64) -> u32 {
-    if deadline_ns == u64::MAX {
+    if deadline_ns >= crate::ipv6::addrs::FOREVER_NS {
         return INFINITY_LIFE_TIME;
     }
     let secs = deadline_ns.saturating_sub(now_ns) / 1_000_000_000;
@@ -692,8 +692,16 @@ fn build_ifaddr6(ifa: &crate::ipv6::addrs::Ifa, ifindex: u32, seq: u32, pid: u32
     let now = narf_scheduler::narf_time::monotonic_ns();
     let preferred = remaining_lifetime(addr.preferred_deadline_ns, now);
     let valid = remaining_lifetime(addr.valid_deadline_ns, now);
-    push_rtattr(&mut body, IFA_CACHEINFO, &ifa_cacheinfo(preferred, valid));
+    let mut times = ifa_cacheinfo(preferred, valid);
+    // `cstamp_delta`.
+    let hundredths = |ns: u64| ((ns / 10_000_000) as u32).to_ne_bytes();
+    times[8..12].copy_from_slice(&hundredths(ifa.cstamp_ns));
+    times[12..].copy_from_slice(&hundredths(ifa.tstamp_ns));
+    push_rtattr(&mut body, IFA_CACHEINFO, &times);
     push_rtattr(&mut body, IFA_FLAGS, &flags.to_ne_bytes());
+    if ifa.proto != 0 {
+        push_rtattr(&mut body, IFA_PROTO, &[ifa.proto]);
+    }
     frame_message(RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body)
 }
 
@@ -3627,7 +3635,9 @@ fn apply_mutation(
                 addrs
             };
             if hdr.msg_type == RTM_NEWADDR {
-                use crate::ipv6::addrs::{allows_optimistic, IFA_F_NODAD, IFA_F_OPTIMISTIC};
+                use crate::ipv6::addrs::{
+                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_NODAD, IFA_F_OPTIMISTIC,
+                };
                 // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
                 // present.
                 let word = |raw: &[u8], at: usize| {
@@ -3658,6 +3668,11 @@ fn apply_mutation(
                     // `inet6_addr_add`.
                     *msg = Some("ipv6: Invalid prefix length");
                     return Err(EINVAL);
+                } else if flags & IFA_F_MANAGETEMPADDR != 0 && prefix_len != 64 {
+                    *msg = Some(
+                        "ipv6: address with \"mngtmpaddr\" flag must have a prefix length of 64",
+                    );
+                    return Err(EINVAL);
                 }
                 let lifetimes = find_attr(request, 8, IFA_CACHEINFO);
                 let lifetime = |at: usize| {
@@ -3672,6 +3687,9 @@ fn apply_mutation(
                     valid_lft: lifetime(4),
                     rt_priority: find_attr(request, 8, IFA_RT_PRIORITY)
                         .and_then(|raw| word(raw, 0))
+                        .unwrap_or(0),
+                    proto: find_attr(request, 8, IFA_PROTO)
+                        .and_then(|raw| raw.first().copied())
                         .unwrap_or(0),
                 };
                 if config.valid_lft == 0 || config.preferred_lft > config.valid_lft {

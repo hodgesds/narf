@@ -1023,10 +1023,7 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_router_becomes_a_host);
 fn smoke_v6_duplicate_address_detection() -> TestResult {
     with_iface("v6lim-dad", |iface| {
         let now = monotonic_ns();
-        let cfg = SlaacConfig {
-            privacy_extensions: false,
-            ..SlaacConfig::default()
-        };
+        let cfg = SlaacConfig::default();
         let state = |addr: [u8; 16]| {
             addrs::list_iface(iface)
                 .iter()
@@ -1419,7 +1416,7 @@ fn smoke_v6_taken_temporary_address_is_replaced() -> TestResult {
             valid_lifetime_s: 86_400,
             preferred_lifetime_s: 3600,
         };
-        let cfg = SlaacConfig::default(); // with temporary addresses
+        let cfg = SlaacConfig::default();
         let _ = slaac::process_pio(iface, MAC, &pio, cfg, monotonic_ns());
         let temporary = || {
             addrs::list_iface(iface)
@@ -1461,9 +1458,11 @@ kernel_test_in!(
 /// `max_addresses`: an interface takes that many addresses from
 /// advertisements. A repeated one refreshes the addresses it has.
 fn smoke_v6_autoconf_is_bounded() -> TestResult {
+    use narf_lib::sysctl::ipv6::{set_device, Key};
     with_iface("v6lim-ac", |iface| {
         let now = monotonic_ns();
-        let cfg = SlaacConfig::default(); // with temporary addresses
+        let cfg = SlaacConfig::default();
+        set_device(iface, Key::UseTempaddr, 2);
         let pio = |net: u8, valid_lifetime_s: u32| RaPrefix {
             prefix: global(net, 0),
             prefix_len: 64,

@@ -19,7 +19,7 @@ pub(super) fn has_no_address(iface: &str) -> bool {
 }
 
 /// `ipv6_reserved_interfaceid` (RFC 5453).
-fn is_reserved(id: &[u8; 8]) -> bool {
+pub(super) fn is_reserved(id: &[u8; 8]) -> bool {
     let id = u64::from_be_bytes(*id);
     id == 0 || id & !0x01ff_ffff == 0x0200_5eff_fe00_0000 || id & !0x7f == 0xfdff_ffff_ffff_ff80
 }

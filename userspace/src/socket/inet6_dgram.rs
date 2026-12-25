@@ -331,8 +331,7 @@ fn select_source_v6(
         }
         iface
     };
-    let src =
-        narf_net::ipv6::addrs::pick_source_in(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
+    let src = narf_net::ipv6::addrs::source_for(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
     let src_scope =
         if narf_net::ipv6::addrs::scope_of(&src) == narf_net::ipv6::addrs::AddrScope::LinkLocal {
             narf_net::iface::ifindex_of(&iface).unwrap_or(0)

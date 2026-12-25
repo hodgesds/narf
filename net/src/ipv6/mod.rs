@@ -33,4 +33,5 @@ pub mod ndp;
 mod ra;
 pub mod route;
 pub mod slaac;
+mod tempaddr;
 pub(crate) mod timer;

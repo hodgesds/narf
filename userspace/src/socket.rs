@@ -11938,7 +11938,7 @@ impl SocketFile {
                             .map(|a| a.addr)
                             .unwrap_or([0u8; 16])
                     } else {
-                        narf_net::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &dest.0)
+                        narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
                             .unwrap_or([0u8; 16])
                     };
                     let hop_limit = if !buf.is_empty() && (133..=137).contains(&buf[0]) {

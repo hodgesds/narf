@@ -1815,10 +1815,7 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         valid_lifetime_s: 86_400,
         preferred_lifetime_s: 3600,
     };
-    let cfg = crate::ipv6::slaac::SlaacConfig {
-        privacy_extensions: false,
-        ..Default::default()
-    };
+    let cfg = crate::ipv6::slaac::SlaacConfig::default();
     CAPTURED.lock().clear();
     let prior = install_event_sink(capture);
     let now = narf_scheduler::narf_time::monotonic_ns();
@@ -1868,7 +1865,8 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         })
         .map(|m| find_rtattr(m, 8, IFA_FLAGS))
         .collect();
-    if announced != [Some(0u32.to_ne_bytes().to_vec())] {
+    // IFA_F_MANAGETEMPADDR: temporary ones may come with it.
+    if announced != [Some(0x100u32.to_ne_bytes().to_vec())] {
         return narf_kernel_test::TestResult::Fail("want one event for an address in use at once");
     }
     if refused != Some(-EINVAL) || taken != Some(0) || !ends {

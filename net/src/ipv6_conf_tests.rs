@@ -491,10 +491,7 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
             valid_lifetime_s: 86_400,
             preferred_lifetime_s: 3600,
         };
-        let cfg = SlaacConfig {
-            privacy_extensions: false,
-            ..SlaacConfig::default()
-        };
+        let cfg = SlaacConfig::default();
         let _ = slaac::process_pio(name, MAC, &pio, cfg, monotonic_ns());
         let made = within(name, &pio.prefix[..8]);
         if !matches!(&made[..], [ifa] if ifa.addr.addr[8..] == token[8..]) {
@@ -891,3 +888,210 @@ fn advertisements_are_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", advertisements_are_told_of);
+
+/// `ipv6_create_tempaddr`, `manage_tempaddrs`, `addrconf_verify_rtnl`: a public address
+/// comes with a temporary one that has the lifetimes of the sysctls, another one takes
+/// over before that is deprecated, and they end with the public one.
+fn temporary_addresses_come_and_go() -> TestResult {
+    with_iface("v6conf-tmp", |name| {
+        let set = |key: Key, v: i32| {
+            sysctl::set_device(name, key, v);
+        };
+        set(Key::UseTempaddr, 2);
+        set(Key::AcceptDad, 0);
+        set(Key::TempPreferedLft, 3600);
+        set(Key::TempValidLft, 7200);
+        set(Key::MaxDesyncFactor, 0);
+        let start = monotonic_ns();
+        let pio = ndp::RaPrefix {
+            prefix: global(9, 0),
+            prefix_len: 64,
+            on_link: true,
+            autonomous: true,
+            valid_lifetime_s: u32::MAX,
+            preferred_lifetime_s: u32::MAX,
+        };
+        let advertise = |after: u64| {
+            let cfg = SlaacConfig::default();
+            slaac::process_pio(name, MAC, &pio, cfg, start + after * SECOND_NS)
+        };
+        let made = advertise(0);
+        let Some(public) = made.first().map(|a| a.addr) else {
+            return Err("a prefix gave no address");
+        };
+        // The temporary addresses, and how long they are preferred and valid.
+        let temporary = || {
+            let mut all = within(name, &pio.prefix[..8]);
+            all.retain(|ifa| ifa.addr.temporary);
+            let left = |at: u64| at.saturating_sub(start) / SECOND_NS;
+            let show = |ifa: &addrs::Ifa| {
+                let a = &ifa.addr;
+                (left(a.preferred_deadline_ns), left(a.valid_deadline_ns))
+            };
+            all.iter().map(show).collect::<Vec<_>>()
+        };
+        if temporary() != [(3600, 7200)] {
+            return Err("the first one has not the lifetimes of the sysctls");
+        }
+        let source = addrs::source_for(0, name, &global(9, 0xff));
+        if source.is_none() || source == Some(public) {
+            return Err("use_tempaddr 2 does not prefer the temporary address");
+        }
+        // Five seconds before it is deprecated: 2, and 3 attempts of a second each.
+        let _ = addrs::age_tick(start + 3594 * SECOND_NS);
+        if temporary().len() != 1 {
+            return Err("the next one came too early");
+        }
+        let _ = addrs::age_tick(start + 3596 * SECOND_NS);
+        if temporary() != [(3600, 7200), (7196, 10_796)] {
+            return Err("the next one did not come before the first is deprecated");
+        }
+        let _ = addrs::age_tick(start + 3700 * SECOND_NS);
+        let states: Vec<_> = within(name, &pio.prefix[..8])
+            .iter()
+            .map(|ifa| (ifa.addr.temporary, ifa.addr.state))
+            .collect();
+        let expected = [
+            (false, AddrState::Preferred),
+            (true, AddrState::Deprecated),
+            (true, AddrState::Preferred),
+        ];
+        if states != expected {
+            return Err("the first one alone is not deprecated");
+        }
+        // Advertisements prolong none beyond the sysctls.
+        let _ = advertise(3700);
+        if temporary() != [(3600, 7200), (7196, 10_796)] {
+            return Err("an advertisement prolonged a temporary address");
+        }
+        if !addrs::remove(name, &public) || !temporary().is_empty() {
+            return Err("temporary addresses outlived the public one");
+        }
+
+        let managed = addrs::IFA_F_MANAGETEMPADDR | NODAD;
+        let config = Ifa6Config {
+            flags: managed,
+            ..Ifa6Config::default()
+        };
+        if addrs::configure_in(0, name, global(10, 1), 80, config) != Err(22) {
+            return Err("temporary addresses were promised outside a /64");
+        }
+        let _ = configure(name, global(10, 1), managed);
+        let mut all = within(name, &global(10, 0)[..8]);
+        all.retain(|ifa| ifa.addr.temporary);
+        if all.len() != 1 {
+            return Err("IFA_F_MANAGETEMPADDR made no temporary address");
+        }
+        let _ = configure(name, global(10, 1), NODAD);
+        if within(name, &global(10, 0)[..8]).len() != 1 {
+            return Err("the temporary address stayed without IFA_F_MANAGETEMPADDR");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", temporary_addresses_come_and_go);
+
+/// `addrconf_verify_rtnl`: the listeners hear when an address is deprecated and when it
+/// ends. `inet6_fill_ifaddr`: who made it, and when, is in the message.
+fn the_end_of_an_address_is_told() -> TestResult {
+    with_iface("v6conf-lft", |name| {
+        iface::set_link_state(name, true);
+        let start = monotonic_ns();
+        let config = Ifa6Config {
+            flags: NODAD,
+            preferred_lft: 100,
+            valid_lft: 200,
+            proto: 7,
+            ..Ifa6Config::default()
+        };
+        let _ = addrs::configure_in(0, name, global(11, 1), 64, config);
+        // The kind of the message, IFA_FLAGS and IFA_PROTO.
+        let hear = |after: u64| {
+            let messages = told(0, 1 << 8, || {
+                let _ = addrs::age_tick(start + after * SECOND_NS);
+            });
+            let about = |m: &Vec<u8>| {
+                let proto = attr(m, 8, 11).map(<[u8]>::to_vec);
+                (u16::from_ne_bytes([m[4], m[5]]), number(m, 8, 8), proto)
+            };
+            let ours = |m: &&Vec<u8>| attr(m, 8, 1) == Some(&global(11, 1)[..]);
+            messages.iter().filter(ours).map(about).collect::<Vec<_>>()
+        };
+        let proto = Some(alloc::vec![7u8]);
+        if !hear(99).is_empty()
+            || hear(101) != [(rt::RTM_NEWADDR, Some(0x22), proto.clone())]
+            || hear(201) != [(rt::RTM_DELADDR, Some(0x22), proto)]
+        {
+            return Err("the end of an address was not told as it should be");
+        }
+        if !within(name, &[]).is_empty() {
+            return Err("an address outlived its lifetime");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", the_end_of_an_address_is_told);
+
+/// `ipv6_get_saddr_eval`: the rules by which one of several addresses is the source.
+fn the_source_follows_the_rules() -> TestResult {
+    const NET: u64 = 0x7636_0013;
+    with_namespace(NET, |net| {
+        let names = ["v6conf-sa", "v6conf-sb"];
+        for name in names {
+            iface::register(name, MAC, discard);
+            iface::set_net_ns(name, net);
+        }
+        let give = |name: &str, addr: [u8; 16], preferred: u32| {
+            let config = Ifa6Config {
+                flags: NODAD,
+                preferred_lft: preferred,
+                valid_lft: 3600,
+                ..Ifa6Config::default()
+            };
+            let _ = addrs::configure_in(net, name, addr, 64, config);
+        };
+        let [first, second] = names;
+        let picks = |dst: [u8; 16]| addrs::source_for(net, first, &dst);
+        let mut ula = global(12, 1);
+        ula[0] = 0xfd;
+        let run = || {
+            give(second, global(13, 1), 3600);
+            give(second, link_local(2), 3600);
+            if picks(link_local(9)).is_some() {
+                return Err("an address of another link is the source for a link-local one");
+            }
+            give(first, link_local(1), 3600);
+            if picks(global(12, 9)) != Some(global(13, 1)) {
+                return Err("the scope does not come before the device");
+            }
+            give(first, global(12, 1), 0);
+            if picks(global(12, 9)) != Some(global(13, 1)) {
+                return Err("a deprecated address comes before one that is not");
+            }
+            give(first, global(12, 2), 3600);
+            give(first, ula, 3600);
+            if picks(global(13, 9)) != Some(global(12, 2)) {
+                return Err("the device or the label does not count");
+            }
+            let mut local = ula;
+            local[7] = 0x77;
+            if picks(local) != Some(ula) || picks(link_local(9)) != Some(link_local(1)) {
+                return Err("the label or the smaller scope does not count");
+            }
+            give(first, global(14, 1), 3600);
+            if picks(global(12, 9)) != Some(global(12, 2)) {
+                return Err("the longest common prefix does not count");
+            }
+            if picks(global(13, 1)) != Some(global(13, 1)) {
+                return Err("an own address is not the source for itself");
+            }
+            Ok(())
+        };
+        let outcome = run();
+        for name in names {
+            iface::unregister(name);
+        }
+        outcome
+    })
+}
+kernel_test_in!("net/ipv6_conf", the_source_follows_the_rules);

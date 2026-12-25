@@ -51,6 +51,9 @@ pub(crate) struct Idev {
     /// `NEIGH_VAR(idev->nd_parms, BASE_REACHABLE_TIME)` and `RETRANS_TIME`.
     pub(crate) reachable_ms: u32,
     pub(crate) retrans_ms: u32,
+    /// How much earlier than `temp_prefered_lft` says its temporary addresses are
+    /// deprecated (`desync_factor`), `u32::MAX` until it makes the first.
+    pub(crate) desync_s: u32,
     /// Router solicitations sent since the first (`rs_probes`), how long to wait after
     /// the last (`rs_interval`), and when the next one is due, `u64::MAX` for none.
     rs_probes: i32,
@@ -70,6 +73,7 @@ impl Default for Idev {
             tstamp_ns: 0,
             reachable_ms: 30_000,
             retrans_ms: 1000,
+            desync_s: u32::MAX,
             rs_probes: 0,
             rs_interval_ns: 0,
             rs_next_ns: u64::MAX,
@@ -148,6 +152,21 @@ pub(super) fn set_neighbour_times(
         state.tstamp_ns = monotonic_ns();
     });
     true
+}
+
+/// `ipv6_create_tempaddr`: `desync_factor`, a random time below `max_desync_factor` and
+/// `room_ns`, so that not every host changes its addresses at once.
+pub(super) fn desync_ns(net_ns_id: u64, name: &str, room_ns: u64) -> u64 {
+    let max = sysctl::device_in(net_ns_id, name, Key::MaxDesyncFactor);
+    let max = u64::try_from(max).unwrap_or(0).min(room_ns / 1_000_000_000);
+    let random = u32::try_from(addrs::random_below(max)).unwrap_or(0);
+    let desync_s = with(net_ns_id, name, |state| {
+        if u64::from(state.desync_s) > max {
+            state.desync_s = random;
+        }
+        state.desync_s
+    });
+    u64::from(desync_s) * 1_000_000_000
 }
 
 /// The MTU that a router advertised: the device sends no longer packets, if it is one

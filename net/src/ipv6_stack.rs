@@ -1106,16 +1106,7 @@ pub fn send_udp_tstamped(
         crate::iface::lookup_in(net_ns_id, &iface_name).ok_or(Udp6SendError::NetworkUnreachable)?;
     let source = match source {
         Some(addr) if addr != [0; 16] => addr,
-        _ => crate::ipv6::addrs::list_iface_in(net_ns_id, &iface_name)
-            .into_iter()
-            .find(|entry| {
-                matches!(
-                    entry.state,
-                    crate::ipv6::addrs::AddrState::Preferred
-                        | crate::ipv6::addrs::AddrState::Deprecated
-                )
-            })
-            .map(|entry| entry.addr)
+        _ => crate::ipv6::addrs::source_for(net_ns_id, &iface_name, &destination)
             .ok_or(Udp6SendError::NoSourceAddress)?,
     };
     if payload.len() > u16::MAX as usize - 8 {
@@ -2039,7 +2030,7 @@ pub fn send_echo_request_in(
     seq: u16,
     payload: &[u8],
 ) -> Result<usize, Icmp6SendError> {
-    let source = crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, &dst)
+    let source = crate::ipv6::addrs::source_for(net_ns_id, iface_name, &dst)
         .ok_or(Icmp6SendError::NoSourceAddress)?;
     let body = icmp6_sock::build_echo_request(id, seq, payload);
     send_icmp6_in(
@@ -3019,7 +3010,7 @@ fn handle_icmp6(
             // multicast/anycast request from a unicast address of
             // the receiving interface.
             let src = if dst_ip[0] == 0xff {
-                match crate::ipv6::addrs::pick_source_in(net_ns_id, iface, &src_ip) {
+                match crate::ipv6::addrs::source_for(net_ns_id, iface, &src_ip) {
                     Some(addr) => addr,
                     None => return true,
                 }
@@ -3166,9 +3157,7 @@ fn take_advertisement(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8]
     }
     let mac = crate::iface::lookup_in(net_ns_id, iface).map_or([0u8; 6], |dev| dev.mac);
     let cfg = slaac::SlaacConfig {
-        privacy_extensions: narf_lib::sysctl::ipv6::use_tempaddr(iface) > 0,
         optimistic: info.sllao && crate::ipv6::addrs::optimistic_flag(net_ns_id, iface) != 0,
-        ..slaac::SlaacConfig::default()
     };
     for pio in info.prefixes.iter().filter(|pio| pio.autonomous) {
         slaac::process_pio(iface, mac, pio, cfg, now);

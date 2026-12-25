@@ -3332,7 +3332,7 @@ pub fn connect6_start_in(
     };
     let (mut dev, mut neighbor) = route(options.local_port)?;
     let local_addr = bound_addr
-        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
+        .or_else(|| crate::ipv6::addrs::source_for(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     let id = fresh_tcb_id();
     let (id, arc) = loop {
