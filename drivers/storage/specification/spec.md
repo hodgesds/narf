@@ -430,8 +430,9 @@ All driver code is derived strictly from the references below.
   block_port, capacity}`; `identify_n_sectors`. Every probed controller
   installs in the controller registry (deduplicated by bus address) and
   every ATA-disk port is IDENTIFYed and published as its own `sata<n>`
-  block device with a `DiskIdentity` (transport `ata`, PCI bus path,
-  model / serial / firmware) and a partition scan (`sata<n>p<m>`) (#931).
+  block device with a `DiskIdentity` (transport `ata`, the udev path
+  `<pci address>-ata-<port>`, ports from 1, empty without a PCI address, model /
+  serial / firmware) and a partition scan (`sata<n>p<m>`) (#931).
   The name + identity mapping is the pure `plan_publication` helper
   (names dense `sata<n>` from the boot-global counter run); the
   model-level smoke asserts its density, identity, and agreement for

@@ -5308,7 +5308,13 @@ pub fn plan_publication(
             PlannedPublication {
                 identity: narf_block::DiskIdentity {
                     transport: "ata",
-                    bus_path: alloc::string::String::from(bus_path),
+                    // udev `path_id`: each disk of a controller has its own
+                    // path. A controller without a PCI address gives none.
+                    bus_path: if bus_path.is_empty() {
+                        alloc::string::String::new()
+                    } else {
+                        alloc::format!("{bus_path}-ata-{}", u32::from(disk.port) + 1)
+                    },
                     controller: name.clone(),
                     model: disk.model.clone(),
                     serial: disk.serial.clone(),
