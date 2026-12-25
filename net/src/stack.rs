@@ -366,15 +366,17 @@ impl AdminHandle {
     }
 
     pub fn add_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
-        self.add_ipv4_flags(addr, prefix_len, 0)
+        self.add_ipv4_flags(addr, addr, prefix_len, 0)
     }
 
-    /// [`Self::add_ipv4`] with the request's IFA_F_* flags. IFA_F_NOPREFIXROUTE
-    /// (0x200) adds the address without the kernel's prefix route
-    /// (`fib_add_ifaddr`).
+    /// [`Self::add_ipv4`] with the request's IFA_F_* flags and `peer`, the other
+    /// end of the link (IFA_ADDRESS; `addr` itself where there is none).
+    /// IFA_F_NOPREFIXROUTE (0x200) adds the address without the kernel's prefix
+    /// route (`fib_add_ifaddr`).
     pub fn add_ipv4_flags(
         &self,
         addr: [u8; 4],
+        peer: [u8; 4],
         prefix_len: u8,
         ifa_flags: u32,
     ) -> Result<(), AdminError> {
@@ -383,9 +385,10 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
-        crate::iface::add_addr_with(
+        crate::iface::add_peer_addr(
             &self.iface_name,
             addr,
+            peer,
             prefix_len,
             ifa_flags & IFA_F_NOPREFIXROUTE == 0,
         );

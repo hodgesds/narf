@@ -223,8 +223,8 @@ pub(crate) struct Flow4<'a> {
     pub(crate) onlink: bool,
     /// Whether carrier does not count (`FIB_LOOKUP_IGNORE_LINKSTATE`).
     pub(crate) any_carrier: bool,
-    /// A packet that is forwarded: `ip_mkroute_input` takes the first default
-    /// route whatever its gateway does.
+    /// A packet that came in: `ip_mkroute_input` and `fib_validate_source` take
+    /// the first default route whatever its gateway does.
     pub(crate) input: bool,
 }
 

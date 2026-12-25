@@ -565,6 +565,15 @@ fn the_routes_of_a_device_set_down_go() -> TestResult {
         if held() != [(net(1), 0, false)] {
             return Err("a route did not follow the carrier of its device");
         }
+        // An address of this host needs no device that is up.
+        let mut own = route(0, net(4).addr.0, 24, TABLE_LOCAL, 0);
+        own.iface = String::from(DEV);
+        own.scope = Scope::Host;
+        route_add(own);
+        iface::set_link_state(DEV, false);
+        if held() != [(net(4), 0, false)] {
+            return Err("a local route did not stay when its device was set down");
+        }
         Ok(())
     };
     let r = run();

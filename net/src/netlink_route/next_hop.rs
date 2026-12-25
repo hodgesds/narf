@@ -25,6 +25,19 @@ pub(super) fn wants_onlink(request: &[u8]) -> bool {
     flags.is_some_and(|raw| u32::from_ne_bytes(raw) & RTNH_F_ONLINK != 0)
 }
 
+/// Whether a route request has a next hop that there is no support for: several
+/// (RTA_MULTIPATH), a next hop object (RTA_NH_ID), a tunnel (RTA_ENCAP_TYPE) or a
+/// gateway of the other family (RTA_VIA).
+pub(super) fn unsupported(request: &[u8]) -> bool {
+    const RTA_MULTIPATH: u16 = 9;
+    const RTA_VIA: u16 = 18;
+    const RTA_ENCAP_TYPE: u16 = 21;
+    const RTA_NH_ID: u16 = 30;
+    [RTA_MULTIPATH, RTA_VIA, RTA_ENCAP_TYPE, RTA_NH_ID]
+        .iter()
+        .any(|kind| super::find_attr(request, 12, *kind).is_some())
+}
+
 fn is_up(net_ns_id: u64, dev: &str) -> bool {
     crate::iface::lookup_in(net_ns_id, dev).is_some_and(|dev| dev.link_up)
 }
@@ -49,6 +62,12 @@ pub(super) fn check4(
         // `fib_check_nh_nongw`. A local address (scope host) may be there
         // before its device is up.
         let dev = oif.ok_or(ENODEV)?;
+        if scope != Scope::Host && onlink {
+            return refuse(
+                "Invalid flags for nexthop - PERVASIVE and ONLINK can not be set",
+                EINVAL,
+            );
+        }
         if scope != Scope::Host && !is_up(net_ns_id, dev) {
             return refuse("Device for nexthop is not up", ENETDOWN);
         }

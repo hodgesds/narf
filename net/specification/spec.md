@@ -1407,7 +1407,11 @@ twice is `EEXIST`. The device of a new route has to be up (`ENETDOWN`) and its
 gateway on the link of that device by another route (`fib_check_nh`: `ENETUNREACH`,
 or `EHOSTUNREACH` for IPv6), but for a link-local one and with `RTNH_F_ONLINK`;
 a request without `RTA_OIF` is for the device that the gateway is reached through,
-or a delete for the first route that it names. A new IPv4 route needs
+or a delete for the first route that it names. The connected route of an address
+with a peer (`IFA_ADDRESS`) leads to the peer (`fib_add_ifaddr`), which can be a
+gateway then. The preferred source of an IPv4 route has to be an address of the
+namespace (`EINVAL`), and several next hops, a next hop object, an encapsulation
+or `RTA_VIA` are `EOPNOTSUPP`. A new IPv4 route needs
 `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
@@ -1433,7 +1437,8 @@ of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
 have one), then the lowest metric; SO_DONTROUTE takes no route of universe
 scope. RTM_DELROUTE takes the first route that has the type of service, and the
 type, scope, preferred source, metric, gateway, device and protocol as far as
-the request names them. The routes out of a device go when it is set down
+the request names them. The routes out of a device, but for those to addresses
+of this host (scope host), go when it is set down
 (`fib_sync_down_dev`, `fib_flush`), and those to the prefixes of its addresses
 come back when it is up (`fib_add_ifaddr`); a request that gives an address to a
 device that is down makes no route. A route out of a device without carrier
@@ -1451,7 +1456,8 @@ table exists from its first route until its namespace ends. Table 0 in a route
 request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
 local table's rule (`fib_default_rule_pref`), several rules may have one
 priority, and `RTM_DELRULE` takes the first rule with all that the request
-names (`rule_find`), else `ENOENT`.
+names (`rule_find`), else `ENOENT`. A rule that asks for another action or
+selects by more than the mark is `EOPNOTSUPP`.
 
 `ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
 (`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router

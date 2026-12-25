@@ -105,13 +105,20 @@ fn for_defaults(fib: &mut Fib, mut f: impl FnMut(&mut FibAlias)) {
 }
 
 /// `fib_netdev_event`, NETDEV_DOWN: every route out of `iface` goes
-/// (`fib_disable_ip`: `fib_sync_down_dev`, `fib_flush`). Those to the prefixes
-/// of its addresses come back when it is up ([`crate::ifaddr::device_up`]).
+/// (`fib_disable_ip`: `fib_sync_down_dev`, `fib_flush`), but for those to
+/// addresses of this host. Those to the prefixes of its addresses come back when
+/// it is up ([`crate::ifaddr::device_up`]).
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     ROUTE_TABLE
         .of(net_ns_id)
         .lock()
-        .retain(|alias| alias.route.iface != iface);
+        .retain(|alias| !depends_on(alias, iface));
+}
+
+/// Whether the state of `iface` counts for `alias` (`fib_nh_scope` is not
+/// RT_SCOPE_NOWHERE): an address of this host is reached without the device.
+fn depends_on(alias: &FibAlias, iface: &str) -> bool {
+    alias.route.iface == iface && alias.route.scope != Scope::Host
 }
 
 /// `fib_netdev_event`, NETDEV_CHANGE: note at the routes out of `iface` whether
@@ -120,7 +127,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
 /// is set for the device.
 pub(crate) fn carrier_changed(net_ns_id: u64, iface: &str, carrier: bool) {
     ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
-        if alias.route.iface == iface {
+        if depends_on(alias, iface) {
             alias.linkdown = !carrier;
         }
         true

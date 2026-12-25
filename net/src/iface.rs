@@ -5246,9 +5246,22 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// [`add_addr`]; `prefix_route` false is an address added with
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
-    crate::ifaddr::iface_add_addr_with(
+    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route);
+}
+
+/// [`add_addr_with`] for an address whose link leads to `peer`
+/// (`ip addr add ADDR peer PEER`).
+pub(crate) fn add_peer_addr(
+    iface_name: &str,
+    addr: [u8; 4],
+    peer: [u8; 4],
+    prefix_len: u8,
+    prefix_route: bool,
+) {
+    crate::ifaddr::iface_add_peer(
         iface_name,
         crate::ipv4::Ipv4Addr(addr),
+        crate::ipv4::Ipv4Addr(peer),
         prefix_len,
         prefix_route,
     );
