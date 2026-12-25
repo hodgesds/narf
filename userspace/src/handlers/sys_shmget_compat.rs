@@ -57,102 +57,119 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
     let ipc_ns = ipc_namespace.id();
     #[cfg(not(feature = "container"))]
     let ipc_ns = current_shm_ipc_ns_id();
-    let mut g = SHM_SEGMENTS.lock();
-    let segs = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-    if key != 0 {
-        if let Some(((_, id), seg)) = segs
+    // `ipcget` and what `newseg` refuses before it sets up the backing: `Err` is
+    // the call's answer, `Ok` a segment to make. Asked again once the pages are
+    // there: they are made with no lock held, because that waits for memory when
+    // the nodes of the creator's policy are full. (Linux holds the `shm_ids`
+    // rwsem, which sleeps, and makes no pages here.)
+    let request = |segs: &alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>| {
+        if key != 0 {
+            if let Some(((_, id), seg)) = segs
+                .iter()
+                .find(|((namespace, _), s)| *namespace == ipc_ns && s.key == key && !s.removed)
+            {
+                let id = *id;
+                if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
+                    return Err(errno_ret(EEXIST));
+                }
+                if size > seg.len {
+                    return Err(errno_ret(EINVAL));
+                }
+                if !shm_ipc_allowed(seg, (flg as u32) & 0o777) {
+                    return Err(errno_ret(EACCES));
+                }
+                return Err(SyscallReturn::ok(id));
+            }
+            if flg & IPC_CREAT == 0 {
+                return Err(errno_ret(ENOENT));
+            }
+        }
+        if size == 0 {
+            return Err(errno_ret(EINVAL));
+        }
+        let v = match shmem_vtable() {
+            Some(v) => v,
+            None => {
+                // No shmem backend wired into this kernel at all — SysV shared
+                // memory is absent, not merely unavailable for this request.
+                // -ENOSYS is the answer a caller can act on (fall back to a
+                // file-backed or anonymous shared mapping).
+                //
+                // This was `invalid_op()`, whose `value` is 0 — the register the
+                // Linux ABI returns — so `shmget` handed back segment id 0 as if
+                // it had allocated one, and the caller carried that id into
+                // `shmat`.
+                return Err(errno_ret(ENOSYS));
+            }
+        };
+        // `newseg`: the namespace's live `shm_ctlmax` / `shm_ctlall` /
+        // `shm_ctlmni` (`/proc/sys/kernel/shm{max,all,mni}`), which were three
+        // compile-time constants with no files behind them.
+        let limits = crate::sysvipc::current_limits();
+        let shmmni = limits.shmmni;
+        // A tuned `shmmax` cannot exceed what the backing can hold: the
+        // allocation would fail later with ENOMEM instead of the EINVAL Linux
+        // reports for an oversized request.
+        let shmmax = crate::sysvipc::effective_shmmax(&limits).min((v.max_len)());
+        if size > shmmax {
+            return Err(errno_ret(EINVAL));
+        }
+        let requested_pages = size.div_ceil(4096);
+        let (live_ids, used_pages) = segs
             .iter()
-            .find(|((namespace, _), s)| *namespace == ipc_ns && s.key == key && !s.removed)
-        {
-            let id = *id;
-            if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
-                ctx.set_return(errno_ret(EEXIST));
-                return;
-            }
-            if size > seg.len {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            if !shm_ipc_allowed(seg, (flg as u32) & 0o777) {
-                ctx.set_return(errno_ret(EACCES));
-                return;
-            }
-            ctx.set_return(SyscallReturn::ok(id));
-            return;
+            .filter(|((namespace, _), _)| *namespace == ipc_ns)
+            .fold((0usize, 0u64), |(ids, pages), (_, seg)| {
+                (
+                    ids.saturating_add(usize::from(!seg.removed)),
+                    pages.saturating_add(seg.len.div_ceil(4096)),
+                )
+            });
+        let shmall = crate::sysvipc::effective_shmall(&limits);
+        if used_pages.saturating_add(requested_pages) > shmall || live_ids >= shmmni {
+            return Err(errno_ret(ENOSPC));
         }
-        if flg & IPC_CREAT == 0 {
-            ctx.set_return(errno_ret(ENOENT));
-            return;
+        // `newseg`'s hugetlb branch, in Linux's order: after the size -EINVAL and
+        // both namespace -ENOSPC gates, before the backing file is set up. NARF
+        // has no huge-page backing, so it takes the `!hs` arm the way a kernel
+        // built without CONFIG_HUGETLB_PAGE does (`hstate_sizelog()` returns NULL
+        // there) and reports -EINVAL. Accepting the flag and quietly handing back
+        // a 4 KiB-backed segment is the worse divergence: a caller that asked for
+        // huge pages to bound its TLB footprint gets no error and no huge pages,
+        // and only discovers it as a performance mystery. Note this is reached
+        // only on the create path — Linux never inspects SHM_HUGETLB when
+        // `ipc_findkey` resolves an existing key.
+        if flg & SHM_HUGETLB != 0 {
+            return Err(errno_ret(EINVAL));
         }
-    }
-    if size == 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    let v = match shmem_vtable() {
-        Some(v) => v,
-        None => {
-            // No shmem backend wired into this kernel at all — SysV shared
-            // memory is absent, not merely unavailable for this request.
-            // -ENOSYS is the answer a caller can act on (fall back to a
-            // file-backed or anonymous shared mapping).
-            //
-            // This was `invalid_op()`, whose `value` is 0 — the register the
-            // Linux ABI returns — so `shmget` handed back segment id 0 as if
-            // it had allocated one, and the caller carried that id into
-            // `shmat`.
-            ctx.set_return(errno_ret(ENOSYS));
+        Ok(v)
+    };
+    let asked = request(
+        SHM_SEGMENTS
+            .lock()
+            .get_or_insert_with(alloc::collections::BTreeMap::new),
+    );
+    let v = match asked {
+        Ok(v) => v,
+        Err(answer) => {
+            ctx.set_return(answer);
             return;
         }
     };
-    // `newseg`: the namespace's live `shm_ctlmax` / `shm_ctlall` /
-    // `shm_ctlmni` (`/proc/sys/kernel/shm{max,all,mni}`), which were three
-    // compile-time constants with no files behind them.
-    let limits = crate::sysvipc::current_limits();
-    let shmmni = limits.shmmni;
-    // A tuned `shmmax` cannot exceed what the backing can hold: the
-    // allocation would fail later with ENOMEM instead of the EINVAL Linux
-    // reports for an oversized request.
-    let shmmax = crate::sysvipc::effective_shmmax(&limits).min((v.max_len)());
-    if size > shmmax {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    let requested_pages = size.div_ceil(4096);
-    let (live_ids, used_pages) = segs
-        .iter()
-        .filter(|((namespace, _), _)| *namespace == ipc_ns)
-        .fold((0usize, 0u64), |(ids, pages), (_, seg)| {
-            (
-                ids.saturating_add(usize::from(!seg.removed)),
-                pages.saturating_add(seg.len.div_ceil(4096)),
-            )
-        });
-    let shmall = crate::sysvipc::effective_shmall(&limits);
-    if used_pages.saturating_add(requested_pages) > shmall || live_ids >= shmmni {
-        ctx.set_return(errno_ret(ENOSPC));
-        return;
-    }
-    // `newseg`'s hugetlb branch, in Linux's order: after the size -EINVAL and
-    // both namespace -ENOSPC gates, before the backing file is set up. NARF
-    // has no huge-page backing, so it takes the `!hs` arm the way a kernel
-    // built without CONFIG_HUGETLB_PAGE does (`hstate_sizelog()` returns NULL
-    // there) and reports -EINVAL. Accepting the flag and quietly handing back
-    // a 4 KiB-backed segment is the worse divergence: a caller that asked for
-    // huge pages to bound its TLB footprint gets no error and no huge pages,
-    // and only discovers it as a performance mystery. Note this is reached
-    // only on the create path — Linux never inspects SHM_HUGETLB when
-    // `ipc_findkey` resolves an existing key.
-    if flg & SHM_HUGETLB != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
     // SysV segments belong to the IPC namespace, not to the creating
     // process. Owner id 0 exempts this backing from the generic per-process
     // shmem exit reaper; IPC_RMID/final detach owns destruction instead.
     let handle = (v.create)(0, size);
     if handle == 0 {
         ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    let mut g = SHM_SEGMENTS.lock();
+    let segs = g.get_or_insert_with(alloc::collections::BTreeMap::new);
+    if let Err(answer) = request(segs) {
+        // Another call made the key, or took the last of the room, meanwhile.
+        drop(g);
+        let _ = (v.destroy)(handle);
+        ctx.set_return(answer);
         return;
     }
     #[cfg(feature = "container")]

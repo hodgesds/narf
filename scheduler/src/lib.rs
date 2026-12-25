@@ -1604,6 +1604,31 @@ pub fn active_user_as_identity(cpu: usize) -> u64 {
         .map_or(0, |cell| cell.identity.load(Ordering::Acquire))
 }
 
+/// The online CPUs that run a user task whose address space `selects` picks,
+/// for a memory barrier on all of them (Linux `membarrier` reads
+/// `cpu_rq(cpu)->curr->mm`).
+///
+/// A CPU publishes the address space under the lock of its cell before the task
+/// runs, and takes it back under that lock when it has run. So a task that this
+/// does not see either ran before, and what it did in memory is visible to the
+/// caller, or runs later, and sees what the caller did before: the caller needs
+/// a full barrier only on the CPUs returned.
+pub fn cpus_running_user(
+    mut selects: impl FnMut(&AddressSpace) -> bool,
+) -> narf_lib::cpumask::CpuMask {
+    let mut cpus = narf_lib::cpumask::CpuMask::EMPTY;
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        let Some(cell) = ACTIVE_USER_AS.get(cpu) else {
+            continue;
+        };
+        let active = cell.lock();
+        if active.as_deref().is_some_and(&mut selects) {
+            cpus.set(cpu);
+        }
+    }
+    cpus
+}
+
 /// Read the currently-polling task's id on this CPU. Returns
 /// `TaskId::NONE` when called outside any `poll` context (e.g. from
 /// boot or between rounds).
@@ -10239,6 +10264,15 @@ fn report_parked_queue_idle() {
     narf_rcu::report_idle();
 }
 
+/// Whether an idle CPU may stop its tick: the governor allows it, and no object
+/// the CPU retired waits for a grace period (Linux `tick_nohz_next_event`, which
+/// asks `rcu_needs_cpu`). Each tick ends the halt, and the executor then opens
+/// the epoch such objects need, reports, and hands on what is ready.
+#[inline]
+fn may_stop_tick(governor_allows: bool) -> bool {
+    governor_allows && !narf_rcu::needs_cpu()
+}
+
 /// Scoped executor address-space handoff, mirroring Linux `active_mm` and
 /// lazy TLB (`context_switch` -> `enter_lazy_tlb` and `switch_mm_irqs_off`,
 /// `kernel/sched/core.c` and `arch/x86/mm/tlb.c`; `cpu_tlbstate.loaded_mm`).
@@ -11167,7 +11201,8 @@ pub fn run_until_empty() {
                 }
             }
             if race_free_halt {
-                narf_time::clockevent::set_idle_tick(idle_plan.stop_tick(), budget_deadline);
+                let stop_tick = may_stop_tick(idle_plan.stop_tick());
+                narf_time::clockevent::set_idle_tick(stop_tick, budget_deadline);
             }
             narf_memory::tlb_shootdown::mark_idle(cpu as u32);
             // Idle word before CPU_HALTED: a waker that sees this CPU halted
@@ -12769,10 +12804,19 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    // The CPU that asked goes on at the acknowledgement: it may stop this one
+    // at any instruction from there on, or take over what it retired to RCU
+    // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
+    // see to those objects first, and take none of RCU's locks afterwards.
+    if state == CpuState::Draining && cpu_lifecycle::drain_acknowledged(cpu) {
+        narf_rcu::reenter_idle();
+    } else {
+        narf_rcu::advance_epoch_if_pending();
+        narf_rcu::report_idle();
+    }
     if state == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
-    narf_rcu::report_idle();
     narf_memory::tlb_shootdown::mark_idle(cpu as u32);
 
     let interrupts_were_enabled = narf_arch::interrupts_enabled();
@@ -12864,7 +12908,7 @@ pub fn run_forever() -> ! {
         // See run_until_empty's idle path: under user-task SMP an AP
         // must re-enable IRQs before halting so it can wake to service
         // a peer's TLB-shootdown IPI (a parked user task left IF=0),
-        // and before the RCU drain below, which walks every waiting entry.
+        // and before the RCU drain below, which may run destructors.
         if user_task_smp_enabled() {
             // SAFETY: between-polls idle; no IRQ-unsafe lock held.
             unsafe {
@@ -12911,7 +12955,7 @@ pub fn run_forever() -> ! {
             }
         }
         if race_free_halt {
-            narf_time::clockevent::set_idle_tick(idle_plan.stop_tick(), None);
+            narf_time::clockevent::set_idle_tick(may_stop_tick(idle_plan.stop_tick()), None);
         }
         narf_memory::tlb_shootdown::mark_idle(cpu as u32);
         // As in run_until_empty: idle word first, then CPU_HALTED and fence.

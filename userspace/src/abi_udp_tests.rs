@@ -1614,6 +1614,58 @@ kernel_test_in!(
     smoke_abi_udp_disconnect_clears_bindtodevice
 );
 
+/// `sock_getbindtodevice`: the name of the bound device comes back as a C string
+/// of at most `IFNAMSIZ` bytes, however long a driver's own name for it is.
+fn smoke_abi_udp_bindtodevice_name_fits_ifnamsiz() -> TestResult {
+    const SO_BINDTOIFINDEX: u64 = 62;
+    const CARD: &str = "bindtodevice-long0";
+    let bound = || {
+        let index = narf_net::iface::ifindex_of(CARD).ok_or("no device")?;
+        let s = udp()?;
+        if call(
+            Syscall::SocketSetSockOpt.raw(),
+            SyscallArgs {
+                arg0: s.0,
+                arg1: SOL_SOCKET,
+                arg2: SO_BINDTOIFINDEX,
+                arg3: &index as *const u32 as u64,
+                arg4: 4,
+                ..SyscallArgs::default()
+            },
+        ) != Some(0)
+        {
+            return Err("SO_BINDTOIFINDEX failed");
+        }
+        let mut name = [0xAAu8; 16];
+        let mut name_len = name.len() as u32;
+        if call(
+            Syscall::SocketGetSockOpt.raw(),
+            SyscallArgs {
+                arg0: s.0,
+                arg1: SOL_SOCKET,
+                arg2: SO_BINDTODEVICE,
+                arg3: name.as_mut_ptr() as u64,
+                arg4: &mut name_len as *mut u32 as u64,
+                ..SyscallArgs::default()
+            },
+        ) != Some(0)
+            || name_len != 16
+            || &name != b"bindtodevice-lo\0"
+        {
+            return Err("SO_BINDTODEVICE is not a name of IFNAMSIZ - 1 bytes and its NUL");
+        }
+        Ok(())
+    };
+    narf_net::iface::register(CARD, [2, 0, 0, 0, 0x62, 0x64], |_, _| Ok(()));
+    let result = with_setup(bound);
+    narf_net::iface::unregister(CARD);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/udp",
+    smoke_abi_udp_bindtodevice_name_fits_ifnamsiz
+);
+
 /// A connected socket whose datagram hits a port nobody owns gets
 /// ECONNREFUSED — port-unreachable is `icmp_err_convert[3]`
 /// (`net/ipv4/icmp.c:134`), stored in `sk_err` for connected sockets

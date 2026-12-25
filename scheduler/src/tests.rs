@@ -293,6 +293,44 @@ kernel_test_in!(
     smoke_scheduler_user_tick_report_skips_nested_rounds
 );
 
+/// A CPU with an object that waits for a grace period keeps its tick through
+/// idle, because nothing else would come back to that object. Once it holds
+/// none, the governor's word stands.
+fn smoke_scheduler_idle_tick_stays_while_objects_wait() -> TestResult {
+    // An interrupt may retire something at any time, so mask them. A wait can
+    // run destructors that retire more, so allow a few.
+    let nothing_waits = || {
+        (0..16).any(|_| {
+            narf_rcu::sync();
+            !narf_rcu::needs_cpu()
+        })
+    };
+    let result = narf_lib::sync::without_interrupts(|| {
+        if !nothing_waits() || !crate::may_stop_tick(true) || crate::may_stop_tick(false) {
+            return Err("an idle CPU that holds nothing did not follow the governor");
+        }
+        {
+            let guard = narf_rcu::pin();
+            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+        }
+        if crate::may_stop_tick(true) {
+            return Err("the tick would stop while an object waits for a grace period");
+        }
+        if !nothing_waits() || !crate::may_stop_tick(true) {
+            return Err("the tick would not stop after the last object was gone");
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "scheduler/rcu_idle",
+    smoke_scheduler_idle_tick_stays_while_objects_wait
+);
+
 /// An idle CPU leaves the QSBR census (`report_idle` publishes the
 /// "inactive" sentinel, past every epoch). When it wakes, it must rejoin the
 /// census before it runs anything that reads RCU-protected data — Linux's
@@ -9542,3 +9580,41 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_sched_public_freq_hint_reaches_hook);
+
+/// A CPU counts as running the address space that it has published for the task
+/// it polls, and as running none without one.
+fn smoke_scheduler_cpus_running_user_follow_the_publication() -> TestResult {
+    use alloc::sync::Arc;
+    use narf_memory::AddressSpace;
+
+    let ran = Arc::new(AddressSpace::default());
+    let other = Arc::new(AddressSpace::default());
+    let selects = |which: &Arc<AddressSpace>| {
+        let which = Arc::as_ptr(which);
+        crate::cpus_running_user(|space| core::ptr::eq(space, which))
+    };
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let before = crate::active_user_as_slot().lock().replace(ran.clone());
+        let running = selects(&ran);
+        let elsewhere = selects(&other);
+        let any = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = None;
+        let after = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = before;
+        if running.count() != 1 || !running.contains(cpu) || !any.contains(cpu) {
+            return TestResult::Fail("the CPU of a running task was left out");
+        }
+        if !elsewhere.is_empty() {
+            return TestResult::Fail("a CPU was taken to run a task of another process");
+        }
+        if after.contains(cpu) {
+            return TestResult::Fail("a CPU without a user task was taken to run one");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpus_running_user_follow_the_publication
+);

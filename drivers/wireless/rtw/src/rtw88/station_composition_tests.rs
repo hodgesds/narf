@@ -125,6 +125,10 @@ pub(in crate::rtw88) struct Peer {
     pub(in crate::rtw88) hold_data: bool,
     /// Actual software-scan Probe Request DMA bytes, in publication order.
     pub(in crate::rtw88) probes: Vec<Vec<u8>>,
+    /// Null frames of connection polls.
+    pub(in crate::rtw88) nulls: Vec<Vec<u8>>,
+    /// Null frames stay in flight until the model releases them.
+    hold_nulls: bool,
 }
 impl Peer {
     pub(in crate::rtw88) fn new(protected: bool) -> Self {
@@ -181,6 +185,8 @@ impl Peer {
             m2_original: None,
             hold_data: false,
             probes: Vec::new(),
+            nulls: Vec::new(),
+            hold_nulls: false,
         }
     }
     pub(in crate::rtw88) fn downlink(&mut self, ethernet: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -263,6 +269,16 @@ impl Peer {
         }
         if frame.len() < 24 || frame[4..10] != AP || frame[10..16] != self.plan.station {
             return Err("native AP peer identity");
+        }
+        if matches!(frame[0], 0x48 | 0xc8) {
+            if narf_wireless::conn_monitor::null_frame_qos(frame) != Some(self.qos)
+                || self.ap.phase() != ApPhase::Authorized
+                || self.qos && frame[22..24] != [0, 0]
+            {
+                return Err("native connection poll form/phase");
+            }
+            self.nulls.push(frame.to_vec());
+            return Ok((Vec::new(), self.hold_nulls));
         }
         if frame[0] == 0xd0 {
             if frame.len() == 33 && frame[24..26] == [3, 0] {
@@ -988,7 +1004,26 @@ fn smoke_rtw8822ce_native_entropy_peer_deadline_and_current_power_close() -> Tes
         h.join();
         match case {
             0 => {
+                // This used to end the link after 5 s without a beacon. Linux
+                // asks the access point first (`ieee80211_mgd_probe_ap`): an
+                // ACK for the Null frame keeps the link, and it ends after two
+                // Null frames without an ACK.
                 h.env.clock.fetch_add(6000, Ordering::AcqRel);
+                h.pump();
+                if h.closed() || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+                    return TestResult::Fail(
+                        "RTL8822CE missed beacons ended a link whose AP still answers",
+                    );
+                }
+                let before = h.model(|io| {
+                    io.packets.controls.silent.store(true, Ordering::Release);
+                    io.packets.tx_publications
+                });
+                h.env.clock.fetch_add(6000, Ordering::AcqRel);
+                h.pump();
+                if h.model(|io| io.packets.tx_publications) != before + 2 {
+                    return TestResult::Fail("RTL8822CE did not ask the silent AP exactly twice");
+                }
             }
             1 => h.calibration.revoke(),
             _ => h.model(|io| io.policy.lock().rules.clear()),
@@ -1005,6 +1040,136 @@ fn smoke_rtw8822ce_native_entropy_peer_deadline_and_current_power_close() -> Tes
 kernel_test_in!(
     "drivers/wireless/rtw88/station",
     smoke_rtw8822ce_native_entropy_peer_deadline_and_current_power_close
+);
+
+/// `ieee80211_is_csa_in_progress`: no poll of the access point starts while a
+/// channel switch is on its way, also not while the retune waits for the TX
+/// queues. The monitor starts anew on the target.
+fn smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    let before = h.model(|io| {
+        io.retune_waits = 3;
+        io.packets.tx_publications
+    });
+    // The access point has left the channel, so its beacons are overdue. The
+    // switch runs with the watchdog, up to two seconds late.
+    let due = h.env.clock.fetch_add(2000, Ordering::AcqRel) + 2000;
+    {
+        let mut retained = h.lifecycle.retained.try_lock().unwrap();
+        let owner = retained.as_mut().unwrap();
+        let station = owner.station.as_deref_mut().unwrap();
+        station.switch_for_test(1, due);
+    }
+    let downlink = udp_ipv4(
+        OWN,
+        AP,
+        h.plan.server_ip,
+        h.plan.lease_ip,
+        4711,
+        9,
+        b"during the retune",
+    );
+    let wire = h.peer.lock().downlink(&downlink).unwrap();
+    h.model(|io| io.packets.receive(&wire, false, false));
+    if !complete(h.device.watchdog()) {
+        return TestResult::Fail("RTL8822CE channel switch did not run");
+    }
+    if h.closed()
+        || !h.device.link_up()
+        || h.model(|io| io.retuning || io.retune_waits != 0)
+        || h.model(|io| io.packets.tx_publications) != before
+    {
+        return TestResult::Fail("RTL8822CE channel switch was polled into a disconnect");
+    }
+    h.pump();
+    if !h.device.link_up() || !h.peer.lock().nulls.is_empty() {
+        return TestResult::Fail("RTL8822CE monitor did not start anew after the switch");
+    }
+    if !h.received().contains(&downlink) {
+        return TestResult::Fail("RTL8822CE retune lost a received frame");
+    }
+    h.env.clock.fetch_add(2000, Ordering::AcqRel);
+    h.pump();
+    if !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+        return TestResult::Fail("RTL8822CE monitor stopped with the channel switch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/station",
+    smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end
+);
+
+/// `__ieee80211_suspend` stops and flushes the queues before the driver
+/// suspends. A Null frame in flight, or an upload that always has the next
+/// frame ready, used to turn a WoW suspend into a cold one, without the link.
+fn smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    let config = narf_wireless::WowlanConfig {
+        disconnect: true,
+        magic_packet: true,
+        gtk_rekey_failure: false,
+        patterns: Vec::new(),
+        net_detect: None,
+    };
+    if h.device.set_wowlan(Some(config)).is_err() {
+        return TestResult::Fail("RTL8822CE WoW configuration");
+    }
+    h.peer.lock().hold_nulls = true;
+    h.env.clock.fetch_add(2000, Ordering::AcqRel);
+    // Waits behind the Null frame.
+    let upload = udp_ipv4(
+        AP,
+        OWN,
+        h.plan.lease_ip,
+        h.plan.server_ip,
+        49153,
+        9,
+        b"rtw8822ce-upload",
+    );
+    if narf_net::iface::send_on(h.device.name(), &upload).is_err() {
+        return TestResult::Fail("RTL8822CE upload before the suspend");
+    }
+    h.pump();
+    if h.peer.lock().nulls.len() != 1 || !h.device.link_up() {
+        return TestResult::Fail("RTL8822CE connection poll before the suspend");
+    }
+    let mut suspend = Box::pin(h.device.wow_suspend());
+    if suspend
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+    {
+        return TestResult::Fail("RTL8822CE suspend did not wait for the Null frame");
+    }
+    // The worker is not locked out while the suspend waits. It ends the poll
+    // and does not start the next frame.
+    h.peer.lock().hold_nulls = false;
+    h.model(|io| io.packets.controls.release.store(true, Ordering::Release));
+    h.pump();
+    let ready = {
+        let retained = h.lifecycle.retained.try_lock().unwrap();
+        retained.as_ref().unwrap().station_ready()
+    };
+    if !ready || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+        return TestResult::Fail("RTL8822CE station not ready after the Null frame");
+    }
+    if h.peer.lock().uplink.contains(&upload) {
+        return TestResult::Fail("RTL8822CE queue ran on during the suspend");
+    }
+    // A suspend that ends without WoW starts the queue again.
+    drop(suspend);
+    h.pump();
+    if !h.peer.lock().uplink.contains(&upload) || !h.device.link_up() {
+        return TestResult::Fail("RTL8822CE queue stayed stopped after the suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/station",
+    smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight
 );
 
 fn smoke_rtw8822ce_native_rekey_missing_m3_expires_despite_fresh_beacons() -> TestResult {

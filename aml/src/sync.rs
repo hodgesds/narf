@@ -38,12 +38,12 @@ use crate::{AmlError, NodeKind};
 /// ACPICA's OS-thread identity. Boot evaluation has no scheduler TaskId, so
 /// its CPU identity uses a disjoint enum tag rather than a colliding sentinel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExecutionOwner {
+pub(crate) enum ExecutionOwner {
     Task(u64),
     BootCpu(usize),
 }
 
-fn execution_owner() -> ExecutionOwner {
+pub(crate) fn execution_owner() -> ExecutionOwner {
     let task = narf_scheduler::current_task_id().raw();
     if task == 0 {
         ExecutionOwner::BootCpu(narf_lib::percpu::current_cpu())
@@ -256,6 +256,20 @@ fn own_stack_yield() -> bool {
     may_leave_cpu() && narf_scheduler::cooperative_yield()
 }
 
+/// Whether `owner` holds something another AML task may wait for: a mutex
+/// (the global lock among them) or the table-load serial.
+fn holds_aml_lock(owner: ExecutionOwner) -> bool {
+    let mutex = MUTEXES.lock().iter().any(|m| m.owner == Some(owner));
+    mutex || crate::table_load::serial_held_by(owner)
+}
+
+/// Whether an AML evaluation is in progress, one that was switched out
+/// included. A system sleep waits for it (`narf_power::freezer`): the platform
+/// methods it then runs could not get a mutex from a task that no longer runs.
+pub fn evaluating() -> bool {
+    !EVALUATIONS.lock().is_empty()
+}
+
 /// A CPU already running its other tasks under a [`contention_yield`].
 static NESTING: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
@@ -267,13 +281,16 @@ static NESTING: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
 /// A caller on its own stack yields. A plain kernel task is polled on the
 /// executor's stack and cannot be switched out, so it polls the CPU's other
 /// kernel tasks itself, one level deep: a holder that was preempted here
-/// would otherwise not run until the wait timed out. Boot code needs neither,
+/// would otherwise not run until the wait timed out. It does not while it
+/// holds a mutex or the table-load serial itself: a task polled on top of it
+/// that wants the same one could not let it go on. Boot code needs neither,
 /// the sleep pumps of its wait run the tasks.
 pub(crate) fn contention_yield() {
     if !may_leave_cpu()
         || narf_scheduler::cooperative_yield()
         || narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE
         || narf_scheduler::sleep_pumps::nested_blocked()
+        || holds_aml_lock(execution_owner())
     {
         return;
     }
@@ -545,6 +562,13 @@ pub fn sleep(milliseconds: u64) {
 
 // ── Test helper ───────────────────────────────────────────────────────────────
 
+/// Run `f` as if an AML evaluation of this task were in progress.
+#[doc(hidden)]
+pub fn __test_while_evaluating<R>(f: impl FnOnce() -> R) -> R {
+    let _scope = evaluation_scope();
+    f()
+}
+
 /// Reset all sync state. Call from tests that need a clean slate.
 #[doc(hidden)]
 pub fn __reset_for_test() {
@@ -670,12 +694,12 @@ kernel_test_in!(
 
 /// Each fixture owns only its named runtime entries, preserving unrelated AML
 /// namespace/notify state. Production ensure_* accepts an existing entry.
-struct SyncFixture {
+pub(crate) struct SyncFixture {
     path: &'static str,
 }
 
 impl SyncFixture {
-    fn mutex(path: &'static str) -> Self {
+    pub(crate) fn mutex(path: &'static str) -> Self {
         MUTEXES.lock().push(MutexState {
             path: String::from(path),
             sync_level: 0,
