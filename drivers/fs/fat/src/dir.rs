@@ -7,6 +7,7 @@
 //! Based on Microsoft FAT Gen1 Specification (v1.03), pages 23-33.
 //! URL: https://download.microsoft.com/download/7/0/3/70320475-7281-420b-8594-531a7bc86e42/fatgen103.pdf
 
+#[cfg(feature = "builtin")]
 use narf_filesystem::{wall_ns_split, WallNs};
 
 use super::FatVersion;
@@ -139,6 +140,7 @@ pub fn fat_time_to_unix_ns(time: u16, date: u16, time_cs: u8, tz_offset_secs: i6
 
 /// Year since 1980, month (1..=12) and day of the month (1..=31) of the day
 /// `days` after 1980-01-01, up to the end of 2107.
+#[cfg(feature = "builtin")]
 fn date_of(mut days: i64) -> (u16, u16, u16) {
     let is_leap = |year: i64| year & 3 == 0 && year != YEAR_2100;
     let mut year = 0;
@@ -157,6 +159,7 @@ fn date_of(mut days: i64) -> (u16, u16, u16) {
 /// Linux `fat_time_unix2fat`: a wall-clock time as the time, the date and the
 /// 10 ms byte of a directory entry. What comes before 1980 or after 2107 in
 /// local time is the first or the last time there is.
+#[cfg(feature = "builtin")]
 pub fn fat_time_from_unix(ns: WallNs, tz_offset_secs: i64) -> (u16, u16, u8) {
     let (secs, nanos) = wall_ns_split(ns);
     let local = secs.saturating_sub(tz_offset_secs);
@@ -205,7 +208,10 @@ impl FatTimes {
             mtime_ns: fat_time_to_unix_ns(wrt_time, wrt_date, 0, tz_offset_secs),
         }
     }
+}
 
+#[cfg(feature = "builtin")]
+impl FatTimes {
     /// The access time that an inode gets for `ns`: what the access date holds
     /// of it, the day in local time (`fat_truncate_atime`), of those that there
     /// are (`timestamp_truncate`).
@@ -230,6 +236,7 @@ impl FatTimes {
     }
 }
 
+#[cfg(feature = "builtin")]
 impl DirEntry {
     /// An entry made at `now`, with no name, size or clusters yet
     /// (`vfat_build_slots`).
