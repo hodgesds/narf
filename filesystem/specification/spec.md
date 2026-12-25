@@ -4422,6 +4422,9 @@ are installed. That completed projection begins or extends the bounded udev
 replay window and queues one canonical `add` uevent per interface before PID 1,
 so a later systemd-udevd initializes every link before NetworkManager evaluates
 it.
+An event takes its variables from the lines of the device's `uevent` attribute.
+`uevent::uevent_value(text)` makes a string that a device, its firmware or user
+space supplied (an input or HID device's name, an ACPI ID) a value of one line.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
