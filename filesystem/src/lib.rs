@@ -1107,6 +1107,9 @@ pub enum FsError {
     /// of a root hub (`usb_reset_device`). Linux returns `-EISDIR`. Maps to
     /// `EISDIR`.
     IsADirectory,
+    /// The operation needs a directory and this is something else. Maps to
+    /// `ENOTDIR`.
+    NotADirectory,
     /// A transfer that must be one piece was refused: usbfs rejects a bulk
     /// continuation URB after its transfer failed (`proc_do_submiturb`).
     /// Linux returns `-EREMOTEIO`. Maps to `EREMOTEIO`.

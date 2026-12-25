@@ -4352,158 +4352,615 @@ fn smoke_fs_fuse_request_context() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_request_context);
 
+/// The encoded FUSE_NOTIFY_STORE of `data`.
+fn fuse_store(nodeid: u64, offset: u64, data: &[u8]) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let mut body = pod_as_bytes(&FuseNotifyStoreOut {
+        nodeid,
+        offset,
+        size: data.len() as u32,
+        padding: 0,
+    });
+    body.extend_from_slice(data);
+    fuse_reply(0, FUSE_NOTIFY_STORE, &body)
+}
+
+/// The encoded FUSE_NOTIFY_RETRIEVE number 77.
+fn fuse_retrieve(nodeid: u64, offset: u64, size: u32) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let body = pod_as_bytes(&FuseNotifyRetrieveOut {
+        notify_unique: 77,
+        nodeid,
+        offset,
+        size,
+        padding: 0,
+    });
+    fuse_reply(0, FUSE_NOTIFY_RETRIEVE, &body)
+}
+
+/// The encoded FUSE_NOTIFY_INVAL_INODE.
+fn fuse_inval_inode(ino: u64, offset: i64, len: i64) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let body = pod_as_bytes(&FuseNotifyInvalInodeOut { ino, offset, len });
+    fuse_reply(0, FUSE_NOTIFY_INVAL_INODE, &body)
+}
+
+/// What the page cache has of a node, as its server gets it back.
+fn fuse_retrieved(
+    conn: &crate::fuse_conn::FuseConnection,
+    nodeid: u64,
+    offset: u64,
+    size: u32,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    use crate::fuse::*;
+    if conn
+        .complete_reply(&fuse_retrieve(nodeid, offset, size))
+        .is_err()
+    {
+        return Err("FUSE_NOTIFY_RETRIEVE refused");
+    }
+    let fixed = core::mem::size_of::<FuseInHeader>();
+    while let Some(request) = conn.dequeue_request() {
+        let header: FuseInHeader = pod_from_bytes(&request).ok_or("malformed request")?;
+        if header.opcode != FuseOpcode::NotifyReply as u32 {
+            continue;
+        }
+        let input: FuseNotifyRetrieveIn =
+            pod_from_bytes(&request[fixed..]).ok_or("NOTIFY_REPLY body malformed")?;
+        let data = &request[fixed + core::mem::size_of::<FuseNotifyRetrieveIn>()..];
+        if header.unique != 77
+            || header.nodeid != nodeid
+            || input.offset != offset
+            || input.size as usize != data.len()
+        {
+            return Err("NOTIFY_REPLY does not say what it answers");
+        }
+        return Ok(data.to_vec());
+    }
+    Err("FUSE_NOTIFY_RETRIEVE not answered")
+}
+
+/// Run `future` to its end, with `answer` for the server.
+fn fuse_served<T>(
+    conn: &crate::fuse_conn::FuseConnection,
+    mut future: crate::FsFuture<'_, T>,
+    answer: &dyn Fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
+) -> Result<T, &'static str> {
+    use core::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..100 {
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            return result.map_err(|_| "a served request failed");
+        }
+        while let Some(request) = conn.dequeue_request() {
+            if let Some(reply) = answer(&request) {
+                let _ = conn.complete_reply(&reply);
+            }
+        }
+    }
+    Err("a served request did not end")
+}
+
+/// A server's notifications are checked as `fuse_notify` checks them, and one
+/// about a node that nothing here refers to is ENOENT.
 fn smoke_fs_fuse_cache_notifications() -> TestResult {
     use crate::fuse::*;
-    use crate::fuse_conn::FuseConnection;
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsError;
 
-    let conn = FuseConnection::new();
-    let inode = fuse_reply(
-        0,
-        FUSE_NOTIFY_INVAL_INODE,
-        &pod_as_bytes(&FuseNotifyInvalInodeOut {
-            ino: 2,
-            offset: 0,
-            len: -1,
-        }),
-    );
-    let mut entry_body = pod_as_bytes(&FuseNotifyInvalEntryOut {
-        parent: FUSE_ROOT_ID,
-        namelen: 5,
-        flags: 0,
-    });
-    entry_body.extend_from_slice(b"hello");
-    let entry = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    let mut delete_body = pod_as_bytes(&FuseNotifyDeleteOut {
-        parent: FUSE_ROOT_ID,
-        child: 2,
-        namelen: 5,
-        padding: 0,
-    });
-    delete_body.extend_from_slice(b"hello");
-    let delete = fuse_reply(0, FUSE_NOTIFY_DELETE, &delete_body);
-    let mut store_body = pod_as_bytes(&FuseNotifyStoreOut {
-        nodeid: 3,
-        offset: 8,
-        size: 4,
-        padding: 0,
-    });
-    store_body.extend_from_slice(b"data");
-    let store = fuse_reply(0, FUSE_NOTIFY_STORE, &store_body);
-    let retrieve = fuse_reply(
-        0,
-        FUSE_NOTIFY_RETRIEVE,
-        &pod_as_bytes(&FuseNotifyRetrieveOut {
-            notify_unique: 77,
-            nodeid: 3,
-            offset: 8,
-            size: 4,
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let send = |message: &[u8]| conn.complete_reply(message).map(|_| ());
+    let entry = |parent: u64, name: &[u8], namelen: u32| {
+        let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
+            parent,
+            namelen,
+            flags: 0,
+        });
+        body.extend_from_slice(name);
+        fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &body)
+    };
+    let delete = |parent: u64, name: &[u8]| {
+        let mut body = pod_as_bytes(&FuseNotifyDeleteOut {
+            parent,
+            child: 2,
+            namelen: name.len() as u32 - 1,
             padding: 0,
-        }),
-    );
+        });
+        body.extend_from_slice(name);
+        fuse_reply(0, FUSE_NOTIFY_DELETE, &body)
+    };
+    let prune = |count: u32| {
+        let mut body = pod_as_bytes(&FuseNotifyPruneOut {
+            count,
+            ..Default::default()
+        });
+        body.extend_from_slice(&5u64.to_ne_bytes());
+        fuse_reply(0, FUSE_NOTIFY_PRUNE, &body)
+    };
 
-    if conn.complete_reply(&inode) != Ok(inode.len())
-        || conn.complete_reply(&entry) != Ok(entry.len())
-        || conn.complete_reply(&delete) != Ok(delete.len())
-        || conn.complete_reply(&store) != Ok(store.len())
-        || conn.complete_reply(&retrieve) != Ok(retrieve.len())
-    {
-        return TestResult::Fail("valid FUSE cache notification rejected");
+    // Before there is a filesystem not even the root is known.
+    if send(&fuse_store(FUSE_ROOT_ID, 0, b"data")) != Err(FsError::NotFound) {
+        return TestResult::Fail("a store for a node of no filesystem was not ENOENT");
     }
-    let Some(reply) = conn.dequeue_request() else {
-        return TestResult::Fail("FUSE_RETRIEVE did not queue NOTIFY_REPLY");
-    };
-    let Some(header) = pod_from_bytes::<FuseInHeader>(&reply) else {
-        return TestResult::Fail("NOTIFY_REPLY header malformed");
-    };
-    let input_off = core::mem::size_of::<FuseInHeader>();
-    let Some(input) = pod_from_bytes::<FuseNotifyRetrieveIn>(&reply[input_off..]) else {
-        return TestResult::Fail("NOTIFY_REPLY body malformed");
-    };
-    let data_off = input_off + core::mem::size_of::<FuseNotifyRetrieveIn>();
-    if header.opcode != FuseOpcode::NotifyReply as u32
-        || header.unique != 77
-        || header.nodeid != 3
-        || input.offset != 8
-        || input.size != 4
-        || reply.get(data_off..) != Some(&b"data"[..])
-    {
-        return TestResult::Fail("NOTIFY_REPLY did not return stored bytes");
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    for (message, expected, why) in [
+        (
+            fuse_store(3, 0, b"data"),
+            Err(FsError::NotFound),
+            "a store for an unknown node was not ENOENT",
+        ),
+        (
+            fuse_retrieve(3, 0, 4),
+            Err(FsError::NotFound),
+            "a retrieve for an unknown node was not ENOENT",
+        ),
+        (
+            fuse_retrieve(0, 0, 4),
+            Err(FsError::NotFound),
+            "a retrieve for node 0 was not ENOENT",
+        ),
+        (
+            fuse_inval_inode(3, 0, 0),
+            Err(FsError::NotFound),
+            "an unknown node was invalidated",
+        ),
+        (
+            entry(3, b"hello\0", 5),
+            Err(FsError::NotFound),
+            "an entry of an unknown directory was invalidated",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello\0", 5),
+            Err(FsError::NotFound),
+            "an entry that is not kept was invalidated",
+        ),
+        (
+            delete(FUSE_ROOT_ID, b"hello\0"),
+            Err(FsError::NotFound),
+            "an entry that is not kept was deleted",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello", 5),
+            Err(FsError::InvalidData),
+            "a name without its NUL was accepted",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello\0", 5000),
+            Err(FsError::NameTooLong),
+            "an overlong name was not ENAMETOOLONG",
+        ),
+        (
+            fuse_store(FUSE_ROOT_ID, u64::MAX, b"data"),
+            Err(FsError::InvalidData),
+            "a store past the largest file was accepted",
+        ),
+        (
+            fuse_inval_inode(FUSE_ROOT_ID, 0, 0),
+            Ok(()),
+            "the root was not invalidated",
+        ),
+        (
+            fuse_reply(0, FUSE_NOTIFY_POLL, &[0; 12]),
+            Err(FsError::InvalidData),
+            "a poll wakeup with more after it was accepted",
+        ),
+        (prune(1), Ok(()), "a prune of an unknown node failed"),
+        (
+            prune(2),
+            Err(FsError::InvalidData),
+            "a prune of more nodes than it names was accepted",
+        ),
+    ] {
+        if send(&message) != expected {
+            return TestResult::Fail(why);
+        }
     }
-    entry_body.pop();
-    let malformed = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    if conn.complete_reply(&malformed) != Err(crate::FsError::InvalidData) {
-        TestResult::Fail("short FUSE cache notification accepted")
+    let queued = conn.has_request();
+    drop(fs);
+    if queued {
+        TestResult::Fail("a refused notification was answered")
     } else {
         TestResult::Pass
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_cache_notifications);
 
-/// A connection keeps a bounded amount of what its server stores and of the
-/// answers that the server does not read, and nothing before it is mounted or
-/// after it is gone.
+/// What a server stores is in the page cache of the file: reads take it from
+/// there, until it is invalidated or the file changes, and so does
+/// FUSE_NOTIFY_RETRIEVE.
+fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
+    use crate::fuse::*;
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+    use core::task::{Context, Waker};
+
+    const NODE: u64 = 3;
+    const PAGE: usize = 4096;
+    /// Two pages and a bit.
+    const SIZE: usize = 2 * PAGE + 100;
+    const STORED: u8 = 0x5a;
+    const SERVED: u8 = 0xa5;
+
+    fn run() -> Result<(), &'static str> {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-store", Arc::clone(&conn));
+        // The server's file, which holds `SERVED` bytes, and the READ requests
+        // it got: offset and size.
+        let size = Cell::new(SIZE);
+        let open_flags = Cell::new(FOPEN_KEEP_CACHE);
+        let reads: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
+        let answer = |request: &[u8]| -> Option<Vec<u8>> {
+            let header: FuseInHeader = pod_from_bytes(request)?;
+            let body = &request[core::mem::size_of::<FuseInHeader>()..];
+            let attr = FuseAttr {
+                ino: NODE,
+                size: size.get() as u64,
+                mode: S_IFREG | 0o644,
+                nlink: 1,
+                ..Default::default()
+            };
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let reply = if is(FuseOpcode::Lookup) {
+                pod_as_bytes(&FuseEntryOut {
+                    nodeid: NODE,
+                    generation: 1,
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Getattr) {
+                pod_as_bytes(&FuseAttrOut {
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Open) {
+                pod_as_bytes(&FuseOpenOut {
+                    fh: 1,
+                    open_flags: open_flags.get(),
+                    padding: 0,
+                })
+            } else if is(FuseOpcode::Read) {
+                let input: FuseReadIn = pod_from_bytes(body)?;
+                let (offset, asked) = (input.offset as usize, input.size as usize);
+                reads.borrow_mut().push((offset, asked));
+                alloc::vec![SERVED; asked.min(size.get().saturating_sub(offset))]
+            } else if is(FuseOpcode::Write) {
+                let input: FuseWriteIn = pod_from_bytes(body)?;
+                pod_as_bytes(&FuseWriteOut {
+                    size: input.size,
+                    padding: 0,
+                })
+            } else {
+                return None;
+            };
+            Some(fuse_reply(header.unique, 0, &reply))
+        };
+        let store = |offset: usize, len: usize| {
+            conn.complete_reply(&fuse_store(NODE, offset as u64, &alloc::vec![STORED; len]))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_STORE refused")
+        };
+        let retrieved = |offset: usize, len: u32| {
+            fuse_retrieved(&conn, NODE, offset as u64, len).map(|data| {
+                if data.iter().all(|&byte| byte == STORED) {
+                    data.len()
+                } else {
+                    usize::MAX
+                }
+            })
+        };
+        // Read the whole file. `expected` is what the server is asked for, and
+        // so what comes from it.
+        let read = |file: &dyn crate::FileOps,
+                    expected: &[(usize, usize)]|
+         -> Result<(), &'static str> {
+            reads.borrow_mut().clear();
+            let mut data = alloc::vec![0u8; SIZE];
+            let n = fuse_served(&conn, file.read(0, &mut data), &answer)?;
+            if *reads.borrow() != expected {
+                return Err("a read asked the server for other bytes than are missing");
+            }
+            let served = |at: usize| {
+                expected
+                    .iter()
+                    .any(|&(from, len)| (from..from + len).contains(&at))
+            };
+            let right = (0..SIZE).all(|at| data[at] == if served(at) { SERVED } else { STORED });
+            if n != SIZE || !right {
+                return Err("a read did not put stored and served bytes together");
+            }
+            Ok(())
+        };
+        let root = fs.root();
+        let lookup = || fuse_served(&conn, root.lookup_async("file"), &answer);
+
+        let file = lookup()?;
+        read(&*file, &[(0, SIZE)])?;
+        if retrieved(0, SIZE as u32)? != 0 {
+            return Err("something was stored that the server did not store");
+        }
+        // The second page, then the first. The part of a page that is not
+        // there does not get there.
+        store(PAGE, PAGE)?;
+        store(10, 20)?;
+        if retrieved(PAGE + 5, 10)? != 10 || retrieved(PAGE, SIZE as u32)? != PAGE {
+            return Err("FUSE_NOTIFY_RETRIEVE did not find what was stored");
+        }
+        if retrieved(10, 20)? != 0 || retrieved(SIZE + 1, 10)? != 0 {
+            return Err("FUSE_NOTIFY_RETRIEVE found what was not stored");
+        }
+        read(&*file, &[(0, PAGE), (2 * PAGE, 100)])?;
+        store(0, PAGE)?;
+        // The end of the file, where no page is whole.
+        store(2 * PAGE, 100)?;
+        read(&*file, &[])?;
+
+        // The server says that some of it is out of date, or somebody writes.
+        let inval = conn.complete_reply(&fuse_inval_inode(NODE, PAGE as i64 + 7, 1));
+        if inval.is_err() {
+            return Err("FUSE_NOTIFY_INVAL_INODE refused");
+        }
+        read(&*file, &[(PAGE, PAGE)])?;
+        if fuse_served(&conn, file.write(3, b"new"), &answer)? != 3 {
+            return Err("a write failed");
+        }
+        read(&*file, &[(0, 2 * PAGE)])?;
+        // The file is as long as before, and then it is not.
+        let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
+        stat()?;
+        if retrieved(2 * PAGE, 100)? != 100 {
+            return Err("the same attributes emptied the page cache");
+        }
+        size.set(SIZE - 1);
+        stat()?;
+        size.set(SIZE);
+        stat()?;
+        read(&*file, &[(0, SIZE)])?;
+
+        // An answer from before a change does not undo it, a later one counts.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut early = file.stat_async();
+        if early.as_mut().poll(&mut cx).is_ready() {
+            return Err("FUSE_GETATTR was done before its answer");
+        }
+        let request = conn.dequeue_request().ok_or("no FUSE_GETATTR")?;
+        let late = answer(&request).ok_or("FUSE_GETATTR not answered")?;
+        store(0, SIZE + PAGE)?;
+        if conn.complete_reply(&late).is_err() || early.as_mut().poll(&mut cx).is_pending() {
+            return Err("FUSE_GETATTR did not end");
+        }
+        drop(early);
+        if retrieved(0, PAGE as u32)? != PAGE || retrieved(3 * PAGE, 100)? != 100 {
+            return Err("an answer from before a store undid it");
+        }
+        stat()?;
+        if retrieved(0, PAGE as u32)? != 0 {
+            return Err("another size did not empty the page cache");
+        }
+
+        // An open that does not ask for FOPEN_KEEP_CACHE starts afresh, and one
+        // with FOPEN_DIRECT_IO does not look.
+        store(0, PAGE)?;
+        open_flags.set(0);
+        let second = lookup()?;
+        read(&*second, &[(0, SIZE)])?;
+        store(0, PAGE)?;
+        open_flags.set(FOPEN_KEEP_CACHE | FOPEN_DIRECT_IO);
+        let third = lookup()?;
+        read(&*third, &[(0, SIZE)])?;
+        read(&*file, &[(PAGE, PAGE + 100)])?;
+
+        // The pages are the inode's: they stay while something refers to it.
+        drop((file, second));
+        if retrieved(0, PAGE as u32)? != PAGE {
+            return Err("the page cache did not outlast one of two opens");
+        }
+        drop(third);
+        let late = conn.complete_reply(&fuse_store(NODE, 0, &[STORED; 8]));
+        if late != Err(FsError::NotFound) {
+            return Err("a store for a node that was forgotten is not ENOENT");
+        }
+        let again = lookup()?;
+        if retrieved(0, PAGE as u32)? != 0 {
+            return Err("a forgotten node kept its pages");
+        }
+        drop(again);
+        Ok(())
+    }
+    match run() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_store_fills_the_page_cache);
+
+/// `fuse_change_attributes`: another size empties the page cache of a file, and
+/// with FUSE_AUTO_INVAL_DATA another time of change does. With
+/// FUSE_EXPLICIT_INVAL_DATA only the page with the end goes, and what is behind.
+/// Another file with the same node id has none of it.
+fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
+    use crate::fuse::*;
+    use crate::fuse_conn::{DevFuse, FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::task::{Context, Poll, Waker};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    const NODE: u64 = 3;
+    const PAGE: usize = 4096;
+
+    /// Invalidates the node when its server is woken for a request.
+    struct Server {
+        conn: Arc<FuseConnection>,
+        said: IrqSafeSpinLock<Option<Result<usize, FsError>>>,
+    }
+    impl Wake for Server {
+        fn wake(self: Arc<Self>) {
+            let said = self.conn.complete_reply(&fuse_inval_inode(NODE, 0, 0));
+            *self.said.lock() = Some(said);
+        }
+    }
+
+    // What is left of the first page after another time, and another size.
+    fn run(flag: u32, after_time: usize, after_size: usize) -> Result<(), &'static str> {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
+        let fs = FuseFs::new("fuse-attr", Arc::clone(&conn));
+        let node = Cell::new(NODE);
+        let generation = Cell::new(1);
+        let size = Cell::new(2 * PAGE);
+        let mtime = Cell::new(1);
+        let answer = |request: &[u8]| -> Option<Vec<u8>> {
+            let header: FuseInHeader = pod_from_bytes(request)?;
+            let attr = FuseAttr {
+                ino: NODE,
+                size: size.get() as u64,
+                mtime: mtime.get(),
+                mode: S_IFREG | 0o644,
+                nlink: 1,
+                ..Default::default()
+            };
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let reply = if is(FuseOpcode::Init) {
+                pod_as_bytes(&FuseInitOut {
+                    major: FUSE_KERNEL_VERSION,
+                    minor: FUSE_KERNEL_MINOR_VERSION,
+                    max_readahead: 0,
+                    flags: flag,
+                    max_background: 0,
+                    congestion_threshold: 0,
+                    max_write: 4096,
+                    time_gran: 1,
+                    max_pages: 0,
+                    map_alignment: 0,
+                    flags2: 0,
+                    max_stack_depth: 0,
+                    request_timeout: 0,
+                    unused: [0; 11],
+                })
+            } else if is(FuseOpcode::Lookup) {
+                pod_as_bytes(&FuseEntryOut {
+                    nodeid: node.get(),
+                    generation: generation.get(),
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Getattr) {
+                pod_as_bytes(&FuseAttrOut {
+                    attr,
+                    ..Default::default()
+                })
+            } else {
+                return None;
+            };
+            Some(fuse_reply(header.unique, 0, &reply))
+        };
+        fuse_served(&conn, Box::pin(fs.init()), &answer)?;
+        let root = fs.root();
+        let lookup = || fuse_served(&conn, root.lookup_async("file"), &answer);
+        let file = lookup()?;
+        let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
+        let store = || {
+            conn.complete_reply(&fuse_store(NODE, 0, &[0x5a; 2 * PAGE]))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_STORE refused")
+        };
+        let kept = |page: usize| {
+            fuse_retrieved(&conn, NODE, (page * PAGE) as u64, PAGE as u32).map(|data| data.len())
+        };
+
+        store()?;
+        mtime.set(2);
+        stat()?;
+        if kept(0)? != after_time {
+            return Err("another time of change did the wrong thing to the page cache");
+        }
+        store()?;
+        size.set(PAGE + 1);
+        stat()?;
+        if kept(0)? != after_size || kept(1)? != 0 {
+            return Err("another size did the wrong thing to the page cache");
+        }
+
+        // COLLAPSE_RANGE is not for the server to see.
+        let mut cx = Context::from_waker(Waker::noop());
+        let collapsed = file.fallocate(0x08, 0, PAGE as u64).as_mut().poll(&mut cx);
+        if collapsed != Poll::Ready(Err(FsError::Unsupported)) {
+            return Err("FALLOC_FL_COLLAPSE_RANGE was not refused");
+        }
+
+        // The id names another file now, and then none.
+        size.set(2 * PAGE);
+        stat()?;
+        store()?;
+        generation.set(2);
+        let other = lookup()?;
+        if kept(0)? != 0 {
+            return Err("a file has the pages of an earlier one with its node id");
+        }
+        node.set(0);
+        if lookup().is_ok() {
+            return Err("a lookup answered with no node found a file");
+        }
+
+        // The inode is gone by the time that the server hears of it.
+        drop(file);
+        while conn.dequeue_request().is_some() {}
+        let server = Arc::new(Server {
+            conn: Arc::clone(&conn),
+            said: IrqSafeSpinLock::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&server));
+        let armed = dev.arm_readiness(1, crate::POLL_IN, &waker);
+        drop(other);
+        dev.disarm_readiness(1);
+        if armed != Some(Poll::Pending) || *server.said.lock() != Some(Err(FsError::NotFound)) {
+            return Err("the server was told to forget an inode that is still there");
+        }
+        Ok(())
+    }
+    for (flag, after_time, after_size) in [
+        (0, PAGE, 0),
+        (FuseInitFlag::AutoInvalData as u32, 0, 0),
+        (FuseInitFlag::ExplicitInvalData as u32, PAGE, PAGE),
+    ] {
+        if let Err(why) = run(flag, after_time, after_size) {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_attributes_and_the_page_cache);
+
+/// A connection keeps a bounded amount of the answers that its server does not
+/// read. Its /dev/fuse is EPERM before the mount, and ENODEV once the
+/// connection is gone.
 fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::{DevFuse, FuseConnection, FuseFs};
-    use crate::FsError;
+    use crate::{FsError, POLL_ERR, POLL_IN, POLL_OUT};
 
-    let store = |nodeid: u64, data: &[u8]| {
-        let mut body = pod_as_bytes(&FuseNotifyStoreOut {
-            nodeid,
-            offset: 0,
-            size: data.len() as u32,
-            padding: 0,
-        });
-        body.extend_from_slice(data);
-        fuse_reply(0, FUSE_NOTIFY_STORE, &body)
-    };
-    let retrieve = |nodeid: u64| {
-        let body = pod_as_bytes(&FuseNotifyRetrieveOut {
-            notify_unique: 1,
-            nodeid,
-            offset: 0,
-            size: 4096,
-            padding: 0,
-        });
-        fuse_reply(0, FUSE_NOTIFY_RETRIEVE, &body)
-    };
-    let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseNotifyRetrieveIn>();
-
-    let conn = FuseConnection::new();
-    // The data of the first of 1000 pages is gone, that of the last is not.
-    let page = [0x5au8; 4096];
-    for nodeid in 1..=1000 {
-        if conn.complete_reply(&store(nodeid, &page)).is_err() {
-            return TestResult::Fail("FUSE_NOTIFY_STORE refused");
-        }
-    }
-    for (nodeid, kept) in [(1, 0), (1000, page.len())] {
-        if conn.complete_reply(&retrieve(nodeid)).is_err() {
-            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE refused");
-        }
-        let Some(reply) = conn.dequeue_request() else {
-            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE not answered");
-        };
-        if reply.len() != fixed + kept || reply[fixed..] != page[..kept] {
-            return TestResult::Fail("wrong data from FUSE_NOTIFY_RETRIEVE");
-        }
-    }
-
-    // Data too large to keep is not kept, and neither is what it replaced.
-    let large = alloc::vec![0xa5u8; 32 * 4096];
-    if conn.complete_reply(&store(999, &large)).is_err()
-        || conn.complete_reply(&retrieve(999)).is_err()
-        || conn
-            .dequeue_request()
-            .is_none_or(|reply| reply.len() != fixed)
+    let page = alloc::vec![0x5au8; 4096];
+    let store = fuse_store(FUSE_ROOT_ID, 0, &page);
+    let retrieve = fuse_retrieve(FUSE_ROOT_ID, 0, 4096);
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    if conn.complete_reply(&store).is_err()
+        || fuse_retrieved(&conn, FUSE_ROOT_ID, 0, 4096).as_deref() != Ok(&page[..])
     {
-        return TestResult::Fail("a store left older data in its place");
+        return TestResult::Fail("wrong data from FUSE_NOTIFY_RETRIEVE");
     }
 
     // Unread answers: refused at some point, and taken again after a read.
     let mut queued = 0;
     let refused = loop {
-        match conn.complete_reply(&retrieve(1000)) {
+        match conn.complete_reply(&retrieve) {
             Ok(_) if queued < 1000 => queued += 1,
             Ok(_) => return TestResult::Fail("unread answers have no limit"),
             Err(error) => break error,
@@ -4513,29 +4970,46 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
         return TestResult::Fail("an answer past the limit was not ENOMEM");
     }
     while conn.dequeue_request().is_some() {}
-    if conn.complete_reply(&retrieve(1000)).is_err() {
+    if conn.complete_reply(&retrieve).is_err() {
         return TestResult::Fail("the limit counts answers that were read");
     }
     conn.disconnect();
-    if conn.complete_reply(&retrieve(1000)) != Err(FsError::NoDevice)
-        || conn.complete_reply(&store(1, &page)).is_err()
-        || conn.has_request()
-    {
+    if conn.complete_reply(&retrieve) != Err(FsError::NoDevice) || conn.has_request() {
         return TestResult::Fail("a dead connection queued an answer");
     }
+    drop(fs);
 
     let dev = DevFuse::open_new();
-    let message = store(1, &page);
-    let write = || narf_scheduler::block_on_spin(dev.write(0, &message));
-    if write() != Err(FsError::OperationNotPermitted) {
-        return TestResult::Fail("a write to /dev/fuse before the mount was not EPERM");
+    let write = || narf_scheduler::block_on_spin(dev.write(0, &store));
+    let read = || {
+        let mut buf = alloc::vec![0u8; 8192];
+        narf_scheduler::block_on_spin(dev.read(0, &mut buf))
+    };
+    if write() != Err(FsError::OperationNotPermitted)
+        || read() != Err(FsError::OperationNotPermitted)
+        || dev.poll_readiness() != POLL_ERR
+    {
+        return TestResult::Fail("/dev/fuse before the mount was not EPERM");
     }
     let Some(mounted) = DevFuse::connection_of(&dev) else {
         return TestResult::Fail("/dev/fuse has no connection");
     };
-    let fs = FuseFs::new("fuse-notify", mounted);
-    if write() != Ok(message.len()) {
-        return TestResult::Fail("a write to a mounted /dev/fuse failed");
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&mounted));
+    if write() != Ok(store.len())
+        || read() != Err(FsError::WouldBlock)
+        || dev.poll_readiness() != POLL_OUT
+    {
+        return TestResult::Fail("a mounted /dev/fuse did not take a message");
+    }
+    if mounted.complete_reply(&retrieve).is_err()
+        || dev.poll_readiness() != POLL_IN | POLL_OUT
+        || !read().is_ok_and(|n| n > page.len())
+    {
+        return TestResult::Fail("a mounted /dev/fuse did not hand out an answer");
+    }
+    mounted.disconnect();
+    if read() != Err(FsError::NoDevice) || dev.poll_readiness() != POLL_ERR {
+        return TestResult::Fail("/dev/fuse of a dead connection was not ENODEV");
     }
     drop(fs);
     TestResult::Pass
@@ -7380,6 +7854,14 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         1 => {}
         3 => return TestResult::Fail("a change of the root's owner or mode was not the server's"),
         _ => return TestResult::Fail("default_permissions does not go by the server's attributes"),
+    }
+    // The server says that they changed.
+    let inval = fuse_inval_inode(crate::fuse::FUSE_ROOT_ID, -1, 0);
+    if root.mode_check() != ModeCheck::Cached
+        || conn.complete_reply(&inval).is_err()
+        || root.mode_check() != ModeCheck::Refresh
+    {
+        return TestResult::Fail("invalidated attributes are still gone by");
     }
     // Without a server there is nothing to go by.
     conn.disconnect();
