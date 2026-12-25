@@ -1827,6 +1827,36 @@ kernel_test_in!(
     smoke_scheduler_two_cpu_user_spawn_balances_bsp_and_ap
 );
 
+/// New user tasks keep off the CPUs that network receive runs on, wherever
+/// those are, and always have two CPUs to go to on a machine that has them.
+fn smoke_scheduler_user_placement_avoids_rx_forwarders() -> TestResult {
+    let mask = crate::CpuMask::from_u64;
+    // (online, forwarders, where user tasks go)
+    let cases = [
+        // No forwarder: off the boot CPU.
+        (0b1111, 0b0000, 0b1110),
+        // One, on the boot CPU or on another one.
+        (0b1111, 0b0001, 0b1110),
+        (0b1111, 0b0100, 0b1011),
+        // One per queue group.
+        (0b1111_1111, 0b0001_0001, 0b1110_1110),
+        // They leave nothing, or only the boot CPU: every AP.
+        (0b1111, 0b1111, 0b1110),
+        (0b0011, 0b0010, 0b0010),
+        (0b0001, 0b0001, 0b0000),
+    ];
+    for (online, forwarders, expected) in cases {
+        if crate::user_placement_cpus(&mask(online), &mask(forwarders)) != mask(expected) {
+            return TestResult::Fail("user tasks were placed on a receive CPU or on too few");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_user_placement_avoids_rx_forwarders
+);
+
 fn smoke_scheduler_per_cpu_pin_to_bsp() -> TestResult {
     // Pinning a task to CpuId(0) lands it on BSP's queue. With the
     // BSP running run_until_empty, the task completes — same outcome
@@ -4550,23 +4580,6 @@ kernel_test_in!(
 );
 
 // ── TaskSpec ───────────────────────────────────────────────────────
-
-fn smoke_scheduler_task_spec_unthrottled_bsp_pinned() -> TestResult {
-    use crate::affinity::CpuId;
-    use crate::TaskSpec;
-    let s = TaskSpec::unthrottled();
-    if s.affinity.preferred != Some(CpuId::BOOT) {
-        return TestResult::Fail("unthrottled not BSP-pinned");
-    }
-    if s.budget_cap.is_some() {
-        return TestResult::Fail("unthrottled carries a budget cap");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "scheduler",
-    smoke_scheduler_task_spec_unthrottled_bsp_pinned
-);
 
 fn smoke_scheduler_task_spec_realtime_shape() -> TestResult {
     use crate::priority::{Priority, SchedClass};

@@ -303,6 +303,9 @@ pub struct FuseWriteIn {
     pub padding: u32,
 }
 
+/// The least that a server may offer for a read of `/dev/fuse`.
+pub const FUSE_MIN_READ_BUFFER: usize = 8192;
+
 /// `struct fuse_write_out` — WRITE reply: bytes actually written. 8 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]

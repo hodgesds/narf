@@ -992,8 +992,14 @@ fn probe(token: u64) -> Result<(), i32> {
         0,
         0,
     );
-    let started = submit_control(token, setup, &[], 0).and_then(|urb| {
-        device.state.lock().setup_urb = urb;
+    // The completion can run `kick` on another CPU before the submit returns.
+    // It must not see a request id that is not stored yet: `kick` leaves a
+    // locked state to the next pass of the poller.
+    let submitted = {
+        let mut state = device.state.lock();
+        submit_control(token, setup, &[], 0).map(|urb| state.setup_urb = urb)
+    };
+    let started = submitted.and_then(|()| {
         // SAFETY: `kick` is this module's poller callback; the token is
         // this probe's USB context.
         match unsafe { narf_usb_spawn_poller(token, kick as *const () as usize, token) } {

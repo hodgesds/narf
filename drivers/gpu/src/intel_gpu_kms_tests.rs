@@ -1457,6 +1457,58 @@ kernel_test_in!(
     smoke_kms_cross_open_serialization_and_legacy_exclusion
 );
 
+/// A power transition finds the owner held for a moment by another CPU (the
+/// delayed VDD off): it waits instead of refusing the suspend. A refusal of
+/// the owner itself comes back without the wait's help.
+fn smoke_kms_legacy_wait_outlasts_a_short_hold() -> TestResult {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let platform = MockPlatform::new();
+    let device = Arc::new(device(&platform));
+    let mut paused = complete(device.session()).unwrap();
+    complete(paused.start()).unwrap();
+    drop(paused);
+    assert!(
+        device.legacy_wait().is_err(),
+        "the wait admitted a legacy caller over a paused console"
+    );
+    let mut next = complete(device.session()).unwrap();
+    complete(next.restore_console()).unwrap();
+    drop(next);
+    assert!(device.legacy_wait().is_ok());
+    if narf_lib::smp::cpu_count() <= 1 {
+        return TestResult::Skip("the wait needs a second online CPU");
+    }
+    HELD.store(false, Ordering::Release);
+    let holder = device.clone();
+    narf_scheduler::spawn_stackful_pinned(
+        async move {
+            let state = holder.state.lock().await;
+            HELD.store(true, Ordering::Release);
+            let end = narf_time::Deadline::after_ms(5);
+            while !end.expired() {
+                core::hint::spin_loop();
+            }
+            drop(state);
+        },
+        1,
+    );
+    if !narf_scheduler::responsive_spin_until(
+        || HELD.load(Ordering::Acquire),
+        narf_time::Deadline::after_ms(2000),
+    ) {
+        return TestResult::Skip("the second CPU did not run the holder");
+    }
+    assert!(
+        device.legacy_wait().is_ok(),
+        "a short hold by another CPU refused the caller"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    smoke_kms_legacy_wait_outlasts_a_short_hold
+);
+
 /// PSR's AUX A on display 14+ writes the XELPDP control word: the channel's
 /// power request stays raised on every write (Gen12's word would clear it).
 fn smoke_kms_psr_aux_keeps_the_aux_power_request() -> TestResult {

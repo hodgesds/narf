@@ -141,6 +141,10 @@ Its driver callbacks are synchronous and its bridge ancestors remain active
 and forbidden; an ongoing transition returns busy without a nested executor.
 System preparation and retirement refuse new control entry. Every return path
 releases the usage reference, including a driver error.
+The 100 ms idle poll of a registered device runs on any CPU. It marks the time
+in which it asks the driver (`polling`) and asks nothing during system sleep;
+system preparation closes the gate first and then waits for a look that is
+under way, so the poll never reaches a device that is being put down.
 
 `device_pm::unregister_device_pm(name) -> bool` withdraws a device from future
 PM fan-outs and drops its retained operations outside the registry lock.
@@ -248,6 +252,10 @@ The active governor is Arc-backed. Per-CPU caches clone it only when a cold
 policy generation changes; steady idle selection takes neither a global slot
 lock nor a shared Arc reference-count update. Displaced implementations are
 dropped after releasing registry locks. State tables hold at most 16 entries.
+
+Work that a notify handler defers and that evaluates AML (`_CST`, `_STA`,
+`_BIF`, `_BTP`) runs in a task with its own stack on any CPU: the interpreter
+serves one method at a time and the others sleep.
 
 `cpu_idle::discover(&Cap<Power, Grant>)` evaluates bounded strict AML `_CST`,
 matching Processor ProcID or ACPI0007 `_UID` through MADT to hardware APIC ID.
@@ -2489,7 +2497,12 @@ companion can wake wakeup-capable and disables its wakeup. `AcpiPm` scans a
 namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
 states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
 state / reference-counted power resources sorted by resource order, then
-`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does. A
+`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does, one
+device at a time (`acpi_scan_lock`). The count of a power resource and its `_ON`
+or `_OFF` change under a sleeping mutex of the resource (`resource_lock`), the
+prepare and enable counts of the wakeup devices, with what they run, under
+another one (`acpi_device_lock`, `acpi_wakeup_lock`); a mutex that is not free
+for a minute is `-EBUSY`, where Linux waits without a limit. A
 `_PRW` whose first element is `{GPE block device, index}` is extracted with
 `gpe_device` set, but `setup_block_gpe_for_wake` fails (Linux 7.4 installs no
 ACPI0006 block: `acpi_install_gpe_block` has no caller), so the device is not
@@ -2518,6 +2531,12 @@ PME_Status (not in D3cold), reports `pm_wakeup_event(dev, 100)` and calls
 hibernation's freeze/snapshot/thaw and again for its poweroff phase
 (`acpi_hibernation_begin`, `hibernation_platform_enter`), and S0 otherwise
 (s2idle and power-off included, as in Linux).
+`nonboot_cpu::disable_nonboot_cpus` waits, for at most `pm_freeze_timeout`,
+until no other task runs a firmware method and lets none begin
+(`narf_aml::sync::stop_evaluations`); else the suspend fails with `-EBUSY`. NARF
+runs `_PTS`, `_SST`, `_WAK` and the LPS0 methods with the other CPUs parked,
+Linux with them running, and a task asleep in a method on a parked CPU would
+hold the method's mutex against them. `enable_nonboot_cpus` ends it.
 Platform power states follow `drivers/pci/pci.c`: `pci_target_state` asks
 `platform_pci_choose_state` for a power-manageable function (`None` /
 unknown is D3hot; `set_d3cold_allowed` is sysfs `d3cold_allowed`), D3cold
@@ -2603,7 +2622,9 @@ it is zero. A legacy `(5, 0)` fallback is used only when `_S5` cannot be
 evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,
 `power_off` invokes PSCI `SYSTEM_OFF` through the architecture-selected HVC or
 SMC conduit. Both entry points halt forever if the platform call unexpectedly
-returns.
+returns. The last step, from `\_S5_` on, runs on the reboot CPU as in
+`kernel_power_off` (`migrate_to_reboot_cpu`, below); the caller's CPU does it
+itself when that CPU does not take over within 1 s.
 
 `reboot` restarts through `reboot::restart()` (Linux `kernel/reboot.c` +
 `native_machine_emergency_restart` / arm64 `machine_restart`).
@@ -2620,7 +2641,7 @@ triple fault — writing `0x1234` to `0x472` for a warm reboot; aarch64 calls EF
 `ResetSystem` when runtime services are up, then PSCI `SYSTEM_RESET2` (warm or
 soft, when supported) or `SYSTEM_RESET`. LINUX-GAP: no real-mode `bios` reset
 (the chain continues to CF9), `force` has no `machine_shutdown` to skip, no DMI
-quirks, `power_off` does not migrate, and `hw_protection` is not published.
+quirks, and `hw_protection` is not published.
 
 `reboot::emergency_restart()` restarts from the calling CPU at once: a
 `kmsg_dump(Emergency)`, then the restart method, with no shutdown hook and no
@@ -2996,7 +3017,9 @@ Both entry points run on the boot CPU (`NotBootCpu` otherwise), because
 the restore resumes the saved context there. The power service pins its
 hibernation task to CPU 0.
 
-After the devices freeze, each secondary CPU is parked between polls with
+After the devices freeze, no task begins a firmware method any more and those
+that run end (`narf_aml::sync::stop_evaluations`; `FirmwareBusy` if one does not
+within `pm_freeze_timeout`). Then each secondary CPU is parked between polls with
 its queue intact and stopped (`cpu_lifecycle::cpu_park`, `stop_parked`,
 scheduler §3.5.1). The image is written on the boot CPU alone. The
 restored image restarts the CPUs before its devices' restore callbacks;

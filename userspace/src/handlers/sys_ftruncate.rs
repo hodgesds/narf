@@ -48,7 +48,7 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     // checks `IS_APPEND` (returning -EPERM) and reaches `notify_change`,
     // whose `may_setattr` bars an immutable or append-only inode from an
     // ATTR_SIZE change.
-    if immutable_check(endpoint.ops.inode_flags(), true, false).is_err() {
+    if immutable_check(endpoint.ops.inode_flags(), true).is_err() {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -82,9 +82,12 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
-    // size change, for the same reason a write does.
-    file_remove_privs(endpoint.ops.as_ref(), task);
+    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_KILL_PRIV`
+    // alongside the size change, for the same reason a write does.
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
 
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.

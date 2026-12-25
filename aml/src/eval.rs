@@ -318,7 +318,7 @@ pub fn evaluate_method_completion(
     path: &str,
     args: &[PublicValue],
 ) -> Result<Completion, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     let args = args
         .iter()
         .cloned()
@@ -396,6 +396,10 @@ fn evaluate_method_completion_with_depth(
         return Err(AmlError::Truncated);
     }
 
+    // 3. A Serialized method, or one that creates named objects, admits one
+    //    caller at a time (dsmethod.c::acpi_ds_begin_method_execution).
+    let _run = crate::interpreter::begin_method(path, node.method_flags, &body, depth != 0)?;
+
     // Method-local Name/CreateField declarations live under the method;
     // lexical lookup then walks outward to its device and root.
     let mut state = EvalState::with_scope(args, path);
@@ -425,7 +429,7 @@ fn evaluate_method_completion_with_depth(
 /// when AML code reads the name). `args` are only meaningful for
 /// the Method shape and are ignored for Names.
 pub fn evaluate_object(path: &str, args: &[PublicValue]) -> Result<PublicValue, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(AmlError::MethodNotFound)?;
     match node.kind {
         crate::NodeKind::Method => evaluate_method(path, args),
@@ -449,7 +453,7 @@ pub fn evaluate_object_with_references(
     path: &str,
     args: &[PublicValue],
 ) -> Result<PublicValue, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(AmlError::MethodNotFound)?;
     match node.kind {
         crate::NodeKind::Method => {
@@ -767,7 +771,7 @@ pub fn evaluate_dsm(
 /// per-frame state (Local0..Local7, Arg0..Arg6) returns
 /// `Value::Integer(0)`.
 pub fn decode_value(bytes: &[u8]) -> Result<PublicValue, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     decode_object(bytes)?.snapshot()
 }
 
@@ -791,7 +795,7 @@ fn decode_object(bytes: &[u8]) -> Result<Value, AmlError> {
 /// "returns Ones" (its real implementation lives outside this
 /// crate, but the cursor advances regardless of the value).
 pub fn skip_term_arg(bytes: &[u8], cur: &mut usize) -> Result<(), AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     let mut state = EvalState::new(&[]);
     eval_term_arg(bytes, cur, &mut state).map(|_| ())
 }
@@ -799,7 +803,7 @@ pub fn skip_term_arg(bytes: &[u8], cur: &mut usize) -> Result<(), AmlError> {
 /// Evaluate a single deferred OpRegion operand or selected device's read-only
 /// Name-assignment source, in its original lexical scope.
 pub(crate) fn load_argument(bytes: &[u8], scope: &str) -> Result<PublicValue, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     let mut state = EvalState::with_scope(&[], scope);
     let mut cur = 0;
     let value = eval_term_arg(bytes, &mut cur, &mut state)?;
@@ -1156,7 +1160,7 @@ fn eval_term(
         0x86 => {
             let target = parse_named_path(buf, cur, state)?;
             let value  = eval_term_arg(buf, cur, state)?.as_integer();
-            crate::sync::dispatch_notify(&target, value);
+            crate::sync::queue_notify(&target, value);
         }
 
         // ── Extended opcodes (0x5B prefix) ────────────────────────────────
@@ -1195,7 +1199,7 @@ fn eval_term(
                 // SleepOp: 0x5B 0x22  TermArg(milliseconds)
                 0x22 => {
                     let ms = eval_term_arg(buf, cur, state)?.as_integer();
-                    crate::sync::sleep(ms);
+                    crate::sync::sleep(ms)?;
                 }
                 // AcquireOp: 0x5B 0x23  SuperName  u16-timeout
                 0x23 => {
@@ -1205,7 +1209,7 @@ fn eval_term(
                     let timeout = lo | (hi << 8);
                     // Result (0=acquired, 1=timeout) is discarded at
                     // statement level.
-                    let _ = crate::sync::acquire(&name, timeout)?;
+                    let _ = crate::sync::acquire_in_method(&name, timeout)?;
                 }
                 // SignalOp: 0x5B 0x24  SuperName
                 0x24 => {
@@ -1227,7 +1231,7 @@ fn eval_term(
                 // ReleaseOp: 0x5B 0x27  SuperName
                 0x27 => {
                     let name = parse_named_path(buf, cur, state)?;
-                    crate::sync::release(&name)?;
+                    crate::sync::release_in_method(&name)?;
                 }
                 // FatalOp: 0x5B 0x32  u8-type  u32-code  TermArg
                 0x32 => {
@@ -2165,7 +2169,7 @@ fn eval_term_arg_inner(
         0x86 => {
             let target = parse_named_path(buf, cur, state)?;
             let value = eval_term_arg(buf, cur, state)?.as_integer();
-            crate::sync::dispatch_notify(&target, value);
+            crate::sync::queue_notify(&target, value);
             Value::Integer(0)
         }
 
@@ -2189,7 +2193,7 @@ fn eval_term_arg_inner(
                 // SleepOp: 0x5B 0x22  TermArg
                 0x22 => {
                     let ms = eval_term_arg(buf, cur, state)?.as_integer();
-                    crate::sync::sleep(ms);
+                    crate::sync::sleep(ms)?;
                     Value::Integer(0)
                 }
                 // AcquireOp: 0x5B 0x23  SuperName  u16-timeout
@@ -2199,7 +2203,7 @@ fn eval_term_arg_inner(
                     let lo = next_u8(buf, cur)? as u16;
                     let hi = next_u8(buf, cur)? as u16;
                     let timeout = lo | (hi << 8);
-                    match crate::sync::acquire(&name, timeout)? {
+                    match crate::sync::acquire_in_method(&name, timeout)? {
                         true => Value::Integer(0),  // acquired
                         false => Value::Integer(1), // timeout
                     }
@@ -2229,7 +2233,7 @@ fn eval_term_arg_inner(
                 // ReleaseOp: 0x5B 0x27  SuperName
                 0x27 => {
                     let name = parse_named_path(buf, cur, state)?;
-                    crate::sync::release(&name)?;
+                    crate::sync::release_in_method(&name)?;
                     Value::Integer(0)
                 }
                 // FatalOp: 0x5B 0x32  u8-type  u32-code  TermArg
@@ -2574,7 +2578,7 @@ fn cond_ref_of(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Val
 }
 
 pub(crate) fn named_buffer(path: &str) -> Result<Vec<u8>, AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     match named_object(path)?.resolve()? {
         Value::Buffer(bytes) => Ok(bytes.lock().clone()),
         _ => Err(AmlError::TypeMismatch),
@@ -2587,7 +2591,7 @@ pub(crate) fn store_named_buffer_field(
     length: u64,
     value: u64,
 ) -> Result<(), AmlError> {
-    let _sync_scope = crate::sync::evaluation_scope();
+    let _sync_scope = crate::sync::evaluation_scope()?;
     if length > 64 {
         return Err(AmlError::OperandValue);
     }
