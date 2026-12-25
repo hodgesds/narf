@@ -68,9 +68,14 @@ pub(super) fn write_at(
     // why a single copy the size of the request is not an option.
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
-    let mut offset = offset;
-    // RLIMIT_FSIZE against the EXPLICIT offset — pwrite never appends, so
-    // there is no i_size to consult.
+    // `generic_write_checks`: "if (iocb->ki_flags & IOCB_APPEND) iocb->ki_pos =
+    // i_size_read(inode);", whatever offset the caller gave.
+    let _append_guard = append_write_guard(endpoint)?;
+    let mut offset = match _append_guard {
+        Some(_) => endpoint.ops.stat().size,
+        None => offset,
+    };
+    // RLIMIT_FSIZE against the offset that the write goes to.
     swapfile_check(endpoint.ops.as_ref())?;
     let count = fsize_check_write(task, offset, count, || {
         endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
@@ -92,7 +97,8 @@ pub(super) fn write_at(
         let sync = crate::killable_wait::WriteSync::of_description(
             endpoint.description.status_flags(),
         )
-        .with_sb_flags(endpoint.description.sb_flags());
+        .with_sb_flags(endpoint.description.sb_flags())
+        .with_inode_flags(endpoint.ops.inode_flags());
         let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
         {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),

@@ -3,7 +3,9 @@
 //! The original panel timing/link/viewport remain owned and unchanged. Only
 //! buffers with the inherited pitch/extent and linear 8888 layout are admitted.
 //! Before a flip, wait on the BO's producer fences without a display lock.
-//! Pins retire only when SURFACE_EARLIEST_INUSE proves the next address latched.
+//! Pins retire only when SURFACE_EARLIEST_INUSE proves a later address latched.
+//! A flip that is late or a blank that does not drain is logged and the next
+//! commit goes on, as in Linux. Only a device that is gone ends the display.
 use crate::drm::card::{
     Card, Connector, ConnectorStatus, ConnectorType, Crtc, Encoder, EncoderType, FlipStamp,
     NativeOutput, PlaneFrame, ScanoutPin, VblankTime,
@@ -12,10 +14,11 @@ use crate::drm::ioctl::DrmModeModeInfo;
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_dcn30_flip::{Flip, Poll},
+    amdgpu_dcn_clk::Error,
     amdgpu_dcn_hubp::Hubp,
 };
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, Write};
 use narf_filesystem::FsError;
@@ -25,11 +28,24 @@ const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
 const CONNECTOR: u32 = 3;
 const FORMATS: [u32; 2] = [0x34325258, 0x34325241];
+/// How long one commit waits for its flip before the worker looks for newer
+/// work. The flip stays in flight.
 const FLIP_US: u64 = 100_000;
+/// `drm_atomic_helper_wait_for_flip_done`'s 10 s.
+const FLIP_DONE_MS: u64 = 10_000;
+/// How long a frame waits for its rendering, as `amdgpu_dm_commit_planes`.
+const RENDER_MS: u64 = 5_000;
 static NEXT: AtomicU64 = AtomicU64::new(1);
-static ENABLED: AtomicBool = AtomicBool::new(true);
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static WORKING: AtomicBool = AtomicBool::new(false);
+/// No display, or its device is gone.
+const OFF: u8 = 0;
+/// Commits reach the hardware.
+const RUNNING: u8 = 1;
+/// A GPU reset has the hardware. Commits are accepted and wait for its end.
+const PAUSED: u8 = 2;
+static STATE: AtomicU8 = AtomicU8::new(OFF);
+fn running() -> bool {
+    STATE.load(Ordering::Acquire) == RUNNING
+}
 #[derive(Clone, Copy, Debug)]
 struct Meta {
     generation: u64,
@@ -38,43 +54,156 @@ struct Meta {
     boot_mc: u64,
 }
 static META: IrqSafeSpinLock<Option<Meta>> = IrqSafeSpinLock::new(None);
+/// Something the pipe can fetch: a client's pinned buffer, or the console's
+/// inherited surface (None), and the flip-complete ticket that waits for it.
+#[derive(Debug, Default)]
+struct Surface {
+    pin: Option<ScanoutPin>,
+    ticket: Option<u64>,
+    /// Counts the commits, so the newer of two surfaces is known.
+    /// [`Mailbox::request`] sets it.
+    number: u64,
+}
+/// A programmed flip that has not latched yet.
+struct Flight {
+    ticket: Option<u64>,
+    /// When its event is given up.
+    deadline: narf_time::Deadline,
+}
 struct Display {
     meta: Meta,
     flip: Flip,
     hubp: Hubp,
+    /// What the last flip known to have latched shows (None: the console).
     shown: Option<ScanoutPin>,
-    pending: Option<ScanoutPin>,
+    /// What was programmed after it, oldest first (None: the console). The
+    /// pipe may fetch any of them until a later one is known to have latched.
+    pending: Vec<Option<ScanoutPin>>,
+    /// [`Surface::number`] of the surface programmed last.
+    number: u64,
+    flight: Option<Flight>,
 }
 impl Display {
-    async fn present(
-        &mut self,
-        f: &PlaneFrame,
-        ticket: Option<u64>,
-    ) -> Result<(), crate::amdgpu_dcn_clk::Error> {
-        // Retain the new pin BEFORE the first address write, even on failure
-        // or cancellation. The previous shown pin is still retained as well.
-        self.pending = f.bo.clone();
-        let address = self.pending.as_ref().map(|p| p.address()).unwrap_or(0);
-        let result = async {
-            self.flip.program(address)?;
-            self.flip.wait(FLIP_US, &mut Poll).await?;
-            self.hubp.unblank().await
-        }
-        .await;
-        if result.is_ok() {
-            self.shown = self.pending.take();
-            let pos = self.flip.position().ok();
-            if let (Some(ticket), Some(pos)) = (ticket, pos) {
-                crate::drm::card::flips(0).lock().complete(
-                    ticket,
-                    FlipStamp {
-                        ns: narf_time::wall::monotonic_ns(),
-                        sequence: pos.frame,
-                    },
-                );
+    fn address(&self, pin: &Option<ScanoutPin>) -> u64 {
+        pin.as_ref().map_or(self.meta.boot_mc, |pin| pin.address())
+    }
+    /// The surface programmed last.
+    fn newest(&self) -> &Option<ScanoutPin> {
+        self.pending.last().unwrap_or(&self.shown)
+    }
+    /// Release what the pipe no longer fetches. True once the newest surface
+    /// has latched.
+    fn settle(&mut self) -> Result<bool, Error> {
+        let Some(last) = self.pending.len().checked_sub(1) else {
+            return Ok(true);
+        };
+        let latched = !self.flip.pending()?;
+        let used = if latched {
+            Some(last)
+        } else {
+            // An earlier flip latched after its wait ended.
+            let address = self.flip.in_use()?;
+            if address == self.address(&self.shown) {
+                None
+            } else {
+                self.pending[..last]
+                    .iter()
+                    .position(|pin| self.address(pin) == address)
             }
+        };
+        if let Some(used) = used {
+            self.shown = self.pending.drain(..=used).next_back().flatten();
         }
-        result
+        Ok(latched)
+    }
+    /// Look after the flip in flight: send its event once it latched, or
+    /// after as long as Linux waits for one. A lost flip keeps its buffers
+    /// until a later one latches.
+    fn land(&mut self) -> Result<(), Error> {
+        let latched = self.settle()?;
+        let Some(flight) = self
+            .flight
+            .take_if(|flight| latched || flight.deadline.expired())
+        else {
+            return Ok(());
+        };
+        let position = if latched {
+            self.flip.position().ok()
+        } else {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix flip_done timed out; old and new buffers retained"
+            );
+            None
+        };
+        match (flight.ticket, position) {
+            (Some(ticket), Some(position)) => crate::drm::card::flips(0).lock().complete(
+                ticket,
+                FlipStamp {
+                    ns: narf_time::wall::monotonic_ns(),
+                    sequence: position.frame,
+                },
+            ),
+            (ticket, _) => complete(ticket),
+        }
+        Ok(())
+    }
+    /// Flip to `surface` and light the pipe, in the order of
+    /// `dc_commit_state`: the address, the unblank, and only then the wait. A
+    /// blanked pipe fetches nothing, so its flip cannot latch.
+    async fn show(&mut self, surface: Surface) -> Result<(), Error> {
+        // The event of a flip still in flight goes out with this one.
+        let earlier = self.flight.take().and_then(|flight| flight.ticket);
+        self.flight = Some(Flight {
+            ticket: surface.ticket.or(earlier),
+            deadline: narf_time::Deadline::after_ms(FLIP_DONE_MS),
+        });
+        // Retain the new pin BEFORE the first address write, even on failure
+        // or cancellation. A buffer programmed again needs one place only.
+        let address = self.address(&surface.pin);
+        let boot = self.meta.boot_mc;
+        self.pending
+            .retain(|pin| pin.as_ref().map_or(boot, |pin| pin.address()) != address);
+        self.pending.push(surface.pin);
+        self.number = surface.number;
+        self.flip.program(address)?;
+        self.hubp.unblank().await?;
+        match self.flip.wait(FLIP_US, &mut Poll).await {
+            Ok(()) | Err(Error::Timeout) => self.land(),
+            Err(error) => Err(error),
+        }
+    }
+    /// Turn the pipe dark. As `hubp2_set_blank_regs`, requests that do not
+    /// retire are logged and the pipe is blank anyway.
+    async fn blank(&mut self) -> Result<(), Error> {
+        // drm_crtc_vblank_off: a dark CRTC sends its pending events at once.
+        self.give_up();
+        match self.hubp.blank_strict().await {
+            Err(Error::Timeout) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix blank: outstanding requests did not retire; blanked anyway"
+                );
+                Ok(())
+            }
+            result => result,
+        }
+    }
+    /// Send the event of the flip in flight without waiting for it.
+    fn give_up(&mut self) {
+        complete(self.flight.take().and_then(|flight| flight.ticket));
+    }
+    async fn apply(&mut self, work: Work) -> Result<(), Error> {
+        match work {
+            Work { on: false, .. } => self.blank().await,
+            Work {
+                surface: Some(surface),
+                ..
+            } => self.show(surface).await,
+            Work { surface: None, .. } => self.hubp.unblank().await,
+        }
     }
 }
 struct Owners {
@@ -102,17 +231,97 @@ impl core::fmt::Debug for Prepared {
             .finish_non_exhaustive()
     }
 }
-#[derive(Clone)]
-enum Command {
-    Frame(PlaneFrame, Option<u64>),
-    Restore,
-    Active(bool),
+/// What the display owes its clients. The power state is kept apart from the
+/// surface, so neither request can replace the other.
+#[derive(Debug)]
+struct Mailbox {
+    /// The newest surface asked for. It waits here while the display is off,
+    /// as a CRTC's plane state does.
+    surface: Option<Surface>,
+    /// The number of the last commit.
+    commits: u64,
+    on: bool,
+    /// The worker has not applied `on` yet.
+    power: bool,
+    /// A worker runs.
+    working: bool,
 }
-struct Request {
-    generation: u64,
-    command: Command,
+#[derive(Debug)]
+struct Work {
+    on: bool,
+    surface: Option<Surface>,
 }
-static MAILBOX: IrqSafeSpinLock<Option<Request>> = IrqSafeSpinLock::new(None);
+impl Mailbox {
+    const fn new() -> Self {
+        Self {
+            surface: None,
+            commits: 0,
+            on: true,
+            power: false,
+            working: false,
+        }
+    }
+    /// Show `surface` next. Returns what to release, as [`Self::keep_newer`].
+    #[must_use]
+    fn request(&mut self, mut surface: Surface) -> Surface {
+        self.commits += 1;
+        surface.number = self.commits;
+        self.keep_newer(surface)
+    }
+    /// Keep the newer of `surface` and the one that waits. Its event covers
+    /// that of the older one. Returns what the caller lets go of without the
+    /// lock ([`release`]): the older buffer, and the ticket of an event that
+    /// is due now, since a dark display flips nothing.
+    fn keep_newer(&mut self, surface: Surface) -> Surface {
+        let (mut newer, mut older) = match self.surface.take() {
+            Some(waiting) if waiting.number > surface.number => (waiting, surface),
+            waiting => (surface, waiting.unwrap_or_default()),
+        };
+        newer.ticket = newer.ticket.max(older.ticket.take());
+        if !self.on {
+            older.ticket = newer.ticket.take();
+        }
+        self.surface = Some(newer);
+        older
+    }
+    /// Turn the display on or off. Returns the ticket of an event that is
+    /// due now.
+    #[must_use]
+    fn request_power(&mut self, on: bool) -> Option<u64> {
+        self.on = on;
+        self.power = true;
+        let surface = self.surface.as_mut().filter(|_| !on)?;
+        surface.ticket.take()
+    }
+    fn has_work(&self) -> bool {
+        self.power || (self.on && self.surface.is_some())
+    }
+    fn take(&mut self) -> Option<Work> {
+        self.has_work().then(|| {
+            self.power = false;
+            Work {
+                on: self.on,
+                surface: self.surface.take_if(|_| self.on),
+            }
+        })
+    }
+    /// `surface` still waits for a display that can show it, unless a newer
+    /// one was asked for. Returns what to release, as [`Self::keep_newer`].
+    #[must_use]
+    fn put_back(&mut self, surface: Option<Surface>) -> Surface {
+        self.power = true;
+        surface.map_or_else(Surface::default, |surface| self.keep_newer(surface))
+    }
+}
+static MAILBOX: IrqSafeSpinLock<Mailbox> = IrqSafeSpinLock::new(Mailbox::new());
+/// Send the flip-complete event of `ticket` in the last known vblank.
+fn complete(ticket: Option<u64>) {
+    crate::drm::card::complete_flip_ticket(0, ticket);
+}
+/// Unpin a buffer that was never programmed, and send its event.
+fn release(surface: Surface) {
+    complete(surface.ticket);
+}
 
 fn mode(fb: GenericFb) -> crate::Mode {
     crate::Mode {
@@ -221,7 +430,9 @@ pub(crate) async unsafe fn prepare(
         flip,
         hubp,
         shown: None,
-        pending: None,
+        pending: Vec::new(),
+        number: 0,
+        flight: None,
     }))
 }
 pub(crate) async fn publish(mut prepared: Prepared, card: u32) -> Result<(), FsError> {
@@ -232,10 +443,20 @@ pub(crate) async fn publish(mut prepared: Prepared, card: u32) -> Result<(), FsE
     prepared.0.meta.card = card;
     let meta = prepared.0.meta;
     owner.current = Some(prepared.0);
-    *META.lock() = Some(meta);
+    let previous = META.lock().replace(meta);
     *CLOCK.lock() = None;
-    if !crate::drm_registry::attach_mode_state(card, fixed_card(meta.fb)) {
-        return Err(FsError::NoDevice);
+    // A reset replaces the hardware owner, not the card: its clients keep
+    // their framebuffers and the mode they set.
+    let kept = previous.is_some_and(|old| {
+        let extent = |fb: GenericFb| (fb.addr, fb.width, fb.height, fb.pitch);
+        old.card == card && extent(old.fb) == extent(meta.fb)
+    });
+    if !kept {
+        if !crate::drm_registry::attach_mode_state(card, fixed_card(meta.fb)) {
+            return Err(FsError::NoDevice);
+        }
+        let stale = MAILBOX.lock().surface.take();
+        release(stale.unwrap_or_default());
     }
     // The inherited pipe has been proven and its native KMS state attached.
     // Retire a late-published firmware card before accepting native flips.
@@ -244,41 +465,62 @@ pub(crate) async fn publish(mut prepared: Prepared, card: u32) -> Result<(), FsE
         u64::from(meta.fb.pitch) * u64::from(meta.fb.height),
         "amdgpu",
     );
-    ENABLED.store(true, Ordering::Release);
-    RUNNING.store(true, Ordering::Release);
+    STATE.store(RUNNING, Ordering::Release);
     drop(owner);
+    // What the clients last asked for, before or during a reset.
+    kick();
     narf_scheduler::spawn(async move {
-        while RUNNING.load(Ordering::Acquire)
-            && META.lock().is_some_and(|m| m.generation == meta.generation)
-        {
+        while active() && META.lock().is_some_and(|m| m.generation == meta.generation) {
             let _ = vblank(CRTC);
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
     });
     Ok(())
 }
-/// Stop admission before the platform's reset. Keep the current owner and
-/// every possibly fetched pin. The next publish quarantines this whole owner.
+/// Hand the pipe back to the console before the platform's reset. Commits
+/// made meanwhile wait for the next owner, or for [`resume`]. Keep every
+/// possibly fetched pin: the next publish quarantines this whole owner.
 pub(crate) async fn quiesce() {
-    RUNNING.store(false, Ordering::Release);
-    let queued = MAILBOX.lock().take();
-    if let Some(r) = queued {
-        finish(&r.command);
-    }
+    let _ = STATE.compare_exchange(RUNNING, PAUSED, Ordering::AcqRel, Ordering::Acquire);
     let mut owner = OWNER.lock().await;
     if let Some(display) = owner.current.as_mut() {
-        let restored = async {
-            display.flip.program(display.meta.boot_mc)?;
-            display.flip.wait(FLIP_US, &mut Poll).await?;
-            display.hubp.unblank().await
-        }
-        .await;
-        if restored.is_ok() {
-            display.shown = None;
-            display.pending = None;
+        // dm_suspend keeps the shown state for the end of the reset.
+        let surface = Surface {
+            pin: display.newest().clone(),
+            ticket: display.flight.take().and_then(|flight| flight.ticket),
+            number: display.number,
+        };
+        let released = MAILBOX.lock().put_back(Some(surface));
+        release(released);
+        if let Err(error) = display.show(Surface::default()).await {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix console not restored: {error:?}"
+            );
         }
     }
     *CLOCK.lock() = None;
+}
+/// Go on with the owner [`quiesce`] paused, if no new one was published.
+pub(crate) fn resume() {
+    if STATE
+        .compare_exchange(PAUSED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        kick();
+    }
+}
+/// Withdraw a display whose card could not be published.
+pub(crate) async fn withdraw() {
+    quiesce().await;
+    stop();
+}
+/// End the display: no commit reaches the hardware any more.
+fn stop() {
+    STATE.store(OFF, Ordering::Release);
+    let surface = MAILBOX.lock().surface.take();
+    release(surface.unwrap_or_default());
 }
 pub(crate) fn registered() -> bool {
     META.lock().is_some()
@@ -295,8 +537,9 @@ fn same_mode(a: &DrmModeModeInfo, b: &DrmModeModeInfo) -> bool {
         && a.vtotal == b.vtotal
         && a.flags == b.flags
 }
+/// Whether commits are accepted, a GPU reset under way included.
 pub(crate) fn active() -> bool {
-    RUNNING.load(Ordering::Acquire)
+    STATE.load(Ordering::Acquire) != OFF
 }
 pub(crate) fn crtc_display(crtc: u32) -> Option<u8> {
     (active() && crtc == CRTC).then_some(0)
@@ -372,156 +615,166 @@ fn valid_frame(meta: Meta, f: &PlaneFrame) -> bool {
                     .is_some_and(|end| end <= 1 << 48)
         })
 }
-fn finish(command: &Command) {
-    if let Command::Frame(_, ticket) = command {
-        crate::drm::card::complete_flip_ticket(0, *ticket);
+/// Run the worker if there is work and none runs.
+fn kick() {
+    if !running() {
+        return;
     }
+    let mut mailbox = MAILBOX.lock();
+    if !mailbox.has_work() || core::mem::replace(&mut mailbox.working, true) {
+        return;
+    }
+    drop(mailbox);
+    narf_scheduler::spawn(worker());
 }
-fn queue(meta: Meta, command: Command) -> bool {
-    let current = META.lock();
-    if !active() || !current.is_some_and(|m| m.generation == meta.generation) {
-        return false;
-    }
-    match &command {
-        Command::Active(on) => ENABLED.store(*on, Ordering::Release),
-        Command::Restore => ENABLED.store(true, Ordering::Release),
-        _ => {}
-    }
-    let replaced = MAILBOX.lock().replace(Request {
-        generation: meta.generation,
-        command,
-    });
-    drop(current);
-    if let Some(old) = replaced {
-        finish(&old.command);
-    }
-    if !WORKING.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(worker());
-    }
-    true
-}
+/// Take `frame` for display. False when it can never be shown. The pipe
+/// needs no graphics queue: frames are shown while the GPU resets or after
+/// its queues were withdrawn.
 pub(crate) fn present(display: u8, frame: PlaneFrame, ticket: Option<u64>) -> bool {
-    if display != 0 || !active() || !ENABLED.load(Ordering::Acquire) {
+    if display != 0 || !active() {
         return false;
     }
     let Some(meta) = *META.lock() else {
         return false;
     };
-    if !valid_frame(meta, &frame) || !crate::amdgpu_gfx11_submit::ready(meta.card) {
+    if !valid_frame(meta, &frame) {
         return false;
     }
-    queue(meta, Command::Frame(frame, ticket))
+    let released = {
+        let mut mailbox = MAILBOX.lock();
+        // `stop` empties the mailbox after it cleared the state.
+        if !active() {
+            return false;
+        }
+        mailbox.request(Surface {
+            pin: frame.bo,
+            ticket,
+            ..Surface::default()
+        })
+    };
+    release(released);
+    kick();
+    true
 }
 pub(crate) fn request_active(display: u8, on: bool) {
-    if display == 0 {
-        let meta = *META.lock();
-        if let Some(meta) = meta {
-            queue(meta, Command::Active(on));
-        }
+    if display == 0 && active() {
+        let due = MAILBOX.lock().request_power(on);
+        complete(due);
+        kick();
     }
 }
 pub(crate) fn restore() {
-    let meta = *META.lock();
-    if let Some(meta) = meta {
-        queue(meta, Command::Restore);
+    if !active() {
+        return;
     }
+    let released = {
+        let mut mailbox = MAILBOX.lock();
+        mailbox.on = true;
+        mailbox.power = true;
+        mailbox.request(Surface::default())
+    };
+    release(released);
+    kick();
 }
-async fn wait_rendered(
-    pin: &crate::amdgpu_gem::ScanoutPin,
-    generation: u64,
-) -> Result<(), FsError> {
-    let deadline = narf_time::Deadline::after_ms(5000);
-    loop {
-        let fences = pin
+/// Wait for the producers' fences, as `amdgpu_dm_commit_planes` does before a
+/// flip. A fence that ends with an error ends its wait like any other, and an
+/// expired wait is logged and the frame shown.
+async fn wait_rendered(pin: &crate::amdgpu_gem::ScanoutPin) {
+    let deadline = narf_time::Deadline::after_ms(RENDER_MS);
+    while running()
+        && pin
             .object()
             .dma_buf()
             .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Write);
-        let statuses: Vec<_> = fences.iter().map(|f| f.status()).collect();
-        if statuses.iter().any(|&s| s < 0) {
-            return Err(FsError::Canceled);
-        }
-        if statuses.iter().all(|&s| s > 0) {
-            return Ok(());
-        }
-        if deadline.expired()
-            || !active()
-            || !META.lock().is_some_and(|m| m.generation == generation)
-        {
-            return Err(FsError::TimedOut);
+            .fences(narf_filesystem::dma_buf::DmaResvUsage::Write)
+            .iter()
+            .any(|fence| fence.status() == 0)
+    {
+        if deadline.expired() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix waiting for the frame's fences timed out"
+            );
+            return;
         }
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
     }
 }
+/// Give back work that found no running display. It waits for the end of a
+/// reset, and is let go of when the display was stopped.
+fn hand_back(work: Work) {
+    let released = {
+        let mut mailbox = MAILBOX.lock();
+        // `stop` empties the mailbox after it cleared the state.
+        if active() {
+            mailbox.put_back(work.surface)
+        } else {
+            work.surface.unwrap_or_default()
+        }
+    };
+    release(released);
+}
 async fn worker() {
+    let mut late = false;
     loop {
-        let request = MAILBOX.lock().take();
-        let Some(request) = request else {
-            WORKING.store(false, Ordering::Release);
-            if MAILBOX.lock().is_some() && !WORKING.swap(true, Ordering::AcqRel) {
-                continue;
+        let work = {
+            let mut mailbox = MAILBOX.lock();
+            let work = if running() { mailbox.take() } else { None };
+            if work.is_none() && !(late && running()) {
+                mailbox.working = false;
+                return;
             }
-            return;
+            work
         };
-        if let Command::Frame(f, _) = &request.command {
-            if let Some(pin) = f.bo.as_ref() {
-                if wait_rendered(pin, request.generation).await.is_err() {
-                    finish(&request.command);
-                    continue;
+        match &work {
+            Some(work) => {
+                if let Some(pin) = work.surface.as_ref().and_then(|s| s.pin.as_ref()) {
+                    wait_rendered(pin).await;
                 }
+            }
+            // Only a late flip is left to look after.
+            None => {
+                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
             }
         }
         let mut owner = OWNER.lock().await;
-        let Some(display) = owner
-            .current
-            .as_mut()
-            .filter(|d| active() && d.meta.generation == request.generation)
-        else {
-            finish(&request.command);
+        let Some(display) = owner.current.as_mut().filter(|_| running()) else {
+            if let Some(work) = work {
+                hand_back(work);
+            }
             continue;
         };
-        let result = match &request.command {
-            Command::Frame(f, ticket) => {
-                if !ENABLED.load(Ordering::Acquire) {
-                    finish(&request.command);
-                    continue;
-                }
-                display.present(f, *ticket).await
-            }
-            Command::Restore => {
-                let result = async {
-                    display.flip.program(display.meta.boot_mc)?;
-                    display.flip.wait(FLIP_US, &mut Poll).await?;
-                    display.hubp.unblank().await
-                }
-                .await;
-                if result.is_ok() {
-                    display.shown = None;
-                    display.pending = None;
-                }
-                result
-            }
-            Command::Active(on) => {
-                if *on {
-                    display.hubp.unblank().await
-                } else {
-                    display.hubp.blank_strict().await
-                }
-            }
+        let result = match work {
+            Some(work) => display.apply(work).await,
+            None => display.land(),
         };
         if let Err(error) = result {
             use core::fmt::Write as _;
-            RUNNING.store(false, Ordering::Release);
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: phoenix scanout failed {error:?}; old and pending buffers retained"
-            );
+            // The commit's event goes out in any case; its buffers stay.
+            display.give_up();
+            let gone = matches!(error, Error::DeviceGone | Error::Revoked);
+            if gone {
+                stop();
+            }
+            static LIMIT: crate::ratelimit::RateLimit = crate::ratelimit::RateLimit::new();
+            if LIMIT.allow() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix commit failed {error:?}; {}",
+                    if gone {
+                        "display stopped"
+                    } else {
+                        "the next one tries again"
+                    }
+                );
+            }
         }
-        finish(&request.command);
+        late = display.flight.is_some();
     }
 }
 fn vblank(crtc: u32) -> Option<VblankTime> {
-    if !active() || crtc != CRTC {
+    if !running() || crtc != CRTC {
         return None;
     }
     if let Some(mut owner) = OWNER.try_lock() {

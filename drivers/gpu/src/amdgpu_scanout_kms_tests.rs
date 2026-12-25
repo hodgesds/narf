@@ -622,6 +622,132 @@ kernel_test_in!(
     kms_prepare_copies_once_and_rechecks_master_after_wait
 );
 
+/// A GPU reset that keeps VRAM holds the placement gate. A commit whose
+/// buffer is in VRAM does not wait for it, one that has to move its buffer
+/// waits until new queues serve.
+fn kms_commit_of_resident_buffers_does_not_wait_for_a_reset() -> TestResult {
+    use core::pin::Pin;
+    struct Resetting;
+    impl crate::amdgpu_cs::Submitter for Resetting {
+        fn submit<'a>(
+            &'a self,
+            _: &'a crate::amdgpu_vm::VmState,
+            _: &'a crate::amdgpu_cs::Submission,
+            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
+            alloc::boxed::Box::pin(async { Err(FsError::Canceled) })
+        }
+        fn signalled(&self, _: u64) -> bool {
+            true
+        }
+        fn ring_for(&self, _: u32, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn resetting(&self) -> bool {
+            true
+        }
+        fn wait(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>>
+        {
+            alloc::boxed::Box::pin(async { Ok(true) })
+        }
+    }
+    let Ok(f) = Fixture::new(1) else {
+        return TestResult::Fail("fixture");
+    };
+    let (Ok(a), Ok(b)) = (f.object(), f.object()) else {
+        return TestResult::Fail("objects");
+    };
+    let (Ok(fa), Ok(fb)) = (
+        f.fb(a.clone(), MASTER, false),
+        f.fb(b.clone(), MASTER, false),
+    ) else {
+        return TestResult::Fail("framebuffers");
+    };
+    f.mode.lock().crtcs[0].primary_fb = Some(fa);
+    let events = Events::new(crate::drm::card::DrmEventQueue::new());
+    let (resident, evicted) = (Request::PageFlip(f.flip(fa)), Request::PageFlip(f.flip(fb)));
+    let place = |request| {
+        alloc::boxed::Box::pin(Request::place(
+            request,
+            0xb0,
+            f.index,
+            &f.mode,
+            MASTER,
+            Some(&events),
+        ))
+    };
+    let Some(gate) = gem::try_placement(f.index) else {
+        return TestResult::Fail("placement admission");
+    };
+    let mut context = Context::from_waker(Waker::noop());
+    crate::amdgpu_cs::register_submitter(f.index, Arc::new(Resetting));
+    let placed = place(&resident).as_mut().poll(&mut context);
+    let at_once = matches!(placed, Poll::Ready(Ok(_))) && a.pinned();
+    drop(placed);
+    let mut waiting = place(&evicted);
+    let behind_gate = waiting.as_mut().poll(&mut context).is_pending();
+    drop(gate);
+    let behind_reset = waiting.as_mut().poll(&mut context).is_pending() && b.system();
+    crate::amdgpu_cs::unregister_submitter(f.index);
+    if !at_once || a.pinned() {
+        return TestResult::Fail("a commit of a resident buffer waited or kept its pin");
+    }
+    if !behind_gate || !behind_reset {
+        return TestResult::Fail("a buffer moved during the reset");
+    }
+    if narf_scheduler::block_on_spin(waiting).is_err() || b.system() || !a.system() {
+        return TestResult::Fail("the commit did not go on after the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    kms_commit_of_resident_buffers_does_not_wait_for_a_reset
+);
+
+/// Setting a CRTC's OUT_FENCE_PTR stores -1 there before the request takes
+/// the placement gate: the store may have to wait for its page.
+fn kms_out_fence_is_cleared_before_the_placement_gate() -> TestResult {
+    let Ok(f) = Fixture::new(1) else {
+        return TestResult::Fail("fixture");
+    };
+    let Some(_gate) = gem::try_placement(f.index) else {
+        return TestResult::Fail("placement admission");
+    };
+    let slot = core::sync::atomic::AtomicI32::new(7);
+    let mut property = vec![0u8; 20];
+    property[..8].copy_from_slice(&(slot.as_ptr() as u64).to_le_bytes());
+    property[8..12].copy_from_slice(&CRTC_OUT_FENCE_PTR_PROP_ID.to_le_bytes());
+    property[12..16].copy_from_slice(&CRTC.to_le_bytes());
+    property[16..20].copy_from_slice(&DRM_MODE_OBJECT_CRTC.to_le_bytes());
+    let mut request = alloc::boxed::Box::pin(dispatch(
+        f.index,
+        MASTER,
+        drm_uapi::iowr(u32::from(b'd'), 0xba, 20),
+        property.as_mut_ptr() as usize,
+        &f.gem,
+        None,
+        None,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    if !request.as_mut().poll(&mut context).is_pending() {
+        return TestResult::Fail("request did not wait for placement");
+    }
+    if slot.load(core::sync::atomic::Ordering::Acquire) != -1 {
+        return TestResult::Fail("the fence slot is written under the placement gate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    kms_out_fence_is_cleared_before_the_placement_gate
+);
+
 fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
     let Ok(f) = Fixture::new(2) else {
         return TestResult::Fail("fixture");
