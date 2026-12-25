@@ -1241,6 +1241,13 @@ pub trait DirOps {
         gid: u32,
     ) -> FsFuture<'_, Arc<dyn FileOps>>;
     fn mkdir_with_attrs(&self, name: &str, attrs: NewDirAttrs) -> FsFuture<'_, Arc<dyn DirOps>>;
+    fn symlink_with_owner(
+        &self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'_, Arc<dyn FileOps>>;
 }
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
@@ -1443,6 +1450,8 @@ opens it to no one too early; what is refused removes the node again. A tmpfs
 directory, FIFO or device node counts against the inode quota of its owner, and
 a chown moves the charge. FIFOs and device nodes there keep an access ACL
 (`shmem_special_inode_operations`), and a FIFO keeps its special mode bits.
+`DirOps::symlink_with_owner(name, target, uid, gid)` is `DirOps::symlink` with
+the owner of the link, in the same way; a FUSE server gives the owner itself.
 
 `DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
 way: with its mode and owner and charged to that owner's quota, or not at all.

@@ -4477,6 +4477,18 @@ impl DirOps for MemDir {
     }
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        let (uid, gid) = self.dir_owners();
+        self.symlink_with_owner(name, target, uid, gid)
+    }
+
+    /// `shmem_symlink`: the link belongs to its maker, and so does its charge.
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
@@ -4486,9 +4498,9 @@ impl DirOps for MemDir {
             let s = Arc::new(MemSymlink {
                 ino: alloc_ino(),
                 target: target.to_string(),
-                _inode_lease: self.superblock.reserve_inode(0, 0)?,
-                uid: AtomicU32::new(self.uid.load(Ordering::Relaxed)),
-                gid: AtomicU32::new(self.gid.load(Ordering::Relaxed)),
+                _inode_lease: self.superblock.reserve_inode(uid, gid)?,
+                uid: AtomicU32::new(uid),
+                gid: AtomicU32::new(gid),
                 times: Times::now(),
                 iflags: self.inherited_flags(),
                 xattrs: Xattrs::new(),
