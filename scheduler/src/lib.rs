@@ -157,7 +157,8 @@ pub use cgroup::{
     cgroup_cycles_for, cgroup_forced_idle_for, cgroup_quota_stats, cgroup_set_affinity,
     clear_affinity, clear_cgroup_cpu, current_cgroup_pid, install_cgroup_affinity_hook,
     install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
-    install_task_tid_resolver, set_cgroup_quota_group, AffinityHook, CgroupQuotaStats,
+    install_task_tid_resolver, link_cgroup_quota_groups, set_cgroup_mems, set_cgroup_quota_group,
+    AffinityHook, CgroupQuotaStats,
 };
 pub use core_sched::{__test_assume_smt, core_sched_available};
 pub use cpu_lifecycle::{
@@ -183,8 +184,7 @@ pub use policy::{
     TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
 };
 pub use priority::{
-    CgroupCpuConfig, Priority, SchedClass, SmtSharePolicy, WorkKind, CGROUP_CPU_MAX_QUOTAS,
-    CGROUP_CPU_WEIGHT_DEFAULT,
+    CgroupCpuConfig, Priority, SchedClass, SmtSharePolicy, WorkKind, CGROUP_CPU_WEIGHT_DEFAULT,
 };
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
 pub use steal::{
@@ -860,8 +860,12 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
-    // `exec_mmap` is done with the old files before the new program starts.
-    space.release_unused();
+    // `exec_mmap` is done with the old files before the new program starts, and
+    // with a driver's buffers, which only an unmap gives back.
+    if space.release_unused() {
+        mmput(space);
+        return;
+    }
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
@@ -1604,6 +1608,31 @@ pub fn active_user_as_identity(cpu: usize) -> u64 {
         .map_or(0, |cell| cell.identity.load(Ordering::Acquire))
 }
 
+/// The online CPUs that run a user task whose address space `selects` picks,
+/// for a memory barrier on all of them (Linux `membarrier` reads
+/// `cpu_rq(cpu)->curr->mm`).
+///
+/// A CPU publishes the address space under the lock of its cell before the task
+/// runs, and takes it back under that lock when it has run. So a task that this
+/// does not see either ran before, and what it did in memory is visible to the
+/// caller, or runs later, and sees what the caller did before: the caller needs
+/// a full barrier only on the CPUs returned.
+pub fn cpus_running_user(
+    mut selects: impl FnMut(&AddressSpace) -> bool,
+) -> narf_lib::cpumask::CpuMask {
+    let mut cpus = narf_lib::cpumask::CpuMask::EMPTY;
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        let Some(cell) = ACTIVE_USER_AS.get(cpu) else {
+            continue;
+        };
+        let active = cell.lock();
+        if active.as_deref().is_some_and(&mut selects) {
+            cpus.set(cpu);
+        }
+    }
+    cpus
+}
+
 /// Read the currently-polling task's id on this CPU. Returns
 /// `TaskId::NONE` when called outside any `poll` context (e.g. from
 /// boot or between rounds).
@@ -1810,6 +1839,11 @@ pub(crate) struct WakeCell {
     /// while parked. A parked idle worker is not work: `run_until_empty`
     /// treats a CPU whose only parked tasks are idle workers as empty.
     idle_worker: AtomicBool,
+    /// The task stopped on its way to user mode, or before its first step, so it
+    /// holds nothing of the kernel's: `cpu.max` may keep it waiting
+    /// (`throttle_cfs_rq_work`). Set right before such a stop
+    /// (`stackful::stops_at_user`) and cleared when the task goes on.
+    at_user: AtomicBool,
     /// Linux `task_struct::core_cookie` (`core_sched`): zero for none. Written
     /// by `user_policy`, which owns the cookie itself.
     core_cookie: AtomicU64,
@@ -2141,6 +2175,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &mut TaskSlot) -> Option<DirectHa
     slot.awake.direct_claimed.store(true, Ordering::Release);
     slot.awake.flag.store(false, Ordering::Release);
     slot.awake.blocking_wake.store(false, Ordering::Release);
+    slot.awake.at_user.store(false, Ordering::Release);
     // The run about to start is a dispatch without the executor.
     slot.settle_for_dispatch(cpu);
     let vruntime = slot.sched_vruntime();
@@ -2450,6 +2485,7 @@ fn new_wake_cell_with_cputime(
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
         idle_worker: AtomicBool::new(false),
+        at_user: AtomicBool::new(true),
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),
@@ -4923,6 +4959,9 @@ pub(crate) struct TaskSlot {
     /// default build).
     #[cfg(feature = "cgroup")]
     cgroup_generation: u64,
+    /// The quota group that `spec.cgroup.quota` names, folded along with it.
+    #[cfg(feature = "cgroup")]
+    quota_group: Option<Arc<cgroup::QuotaGroup>>,
 }
 
 impl TaskSlot {
@@ -6143,12 +6182,19 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
             .iter_mut()
             .find(|entry| entry.id == id)
             .expect("cpuset entry just ensured");
+        if entry.cpuset_mask == mask {
+            return true;
+        }
         let affinity = effective_affinity(entry.user_mask, mask, entry.affinity.preferred);
         if entry.realtime_pinned && entry.affinity != affinity {
             return false;
         }
         entry.cpuset_mask = mask;
         entry.affinity = affinity;
+        if !entry.registered {
+            // Not in any queue yet: its registration takes this along.
+            return true;
+        }
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
@@ -6266,6 +6312,16 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
 
     // The live slot is currently being polled (or is in the tiny
     // poll-return→requeue interval). Its requeue path reads TASK_AFFINITY.
+    // It may have no other reason to come back to its executor, so a CPU that
+    // it has to leave is told to switch (`affine_move_task`). The fence pairs
+    // with the one of the CPU that dispatches it: whoever comes second sees the
+    // other.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    for cpu in online_cpu_set().mask().iter() {
+        if current_task_id_on(cpu) == id && !affinity.allowed.contains(CpuId(cpu as u32)) {
+            user_policy::request_resched(cpu);
+        }
+    }
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
@@ -6289,6 +6345,16 @@ fn refresh_slot_cgroup(slot: &mut TaskSlot) {
     if let Some(cputime) = slot.awake.cputime.as_ref() {
         cputime.psi.refresh_groups(slot.id.raw());
     }
+}
+
+/// See `cgroup::fold_before_queueing`. One look at the slot for a task without a
+/// `cpu.max`.
+#[inline]
+fn fold_before_queueing(slot: &mut TaskSlot, cpu: usize) {
+    #[cfg(feature = "cgroup")]
+    crate::cgroup::fold_before_queueing(slot, cpu);
+    #[cfg(not(feature = "cgroup"))]
+    let _ = (slot, cpu);
 }
 
 fn refresh_slot_affinity(slot: &mut TaskSlot) {
@@ -7092,7 +7158,7 @@ fn activate_wake_list(cpu: usize) -> usize {
             WAKE_INBOX_LEN[cpu].store(q.len(), Ordering::Release);
             item
         };
-        let Some((slot, reason)) = item else {
+        let Some((mut slot, reason)) = item else {
             break;
         };
         activated += 1;
@@ -7105,6 +7171,7 @@ fn activate_wake_list(cpu: usize) -> usize {
         }
         policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
             let mut ready = READY[cpu].lock();
+            fold_before_queueing(&mut slot, cpu);
             blocking::note_queued(cpu, &slot.awake);
             ready
                 .as_mut()
@@ -7464,6 +7531,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     let qlen = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
         let mut q = READY[cpu].lock();
         let queue = q.as_mut().expect("scheduler: spawn before init");
+        fold_before_queueing(&mut slot, cpu);
         blocking::note_queued(cpu, &slot.awake);
         queue.push_back(slot);
         let len = queue.len();
@@ -7677,6 +7745,8 @@ where
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
         #[cfg(feature = "cgroup")]
         cgroup_generation: 0,
+        #[cfg(feature = "cgroup")]
+        quota_group: None,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -7752,6 +7822,8 @@ where
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
         #[cfg(feature = "cgroup")]
         cgroup_generation: 0,
+        #[cfg(feature = "cgroup")]
+        quota_group: None,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -8073,6 +8145,8 @@ where
         class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
         #[cfg(feature = "cgroup")]
         cgroup_generation: 0,
+        #[cfg(feature = "cgroup")]
+        quota_group: None,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -9886,6 +9960,7 @@ pub fn poll_one_round() -> usize {
             continue;
         }
         slot.awake.blocking_wake.store(false, Ordering::Release);
+        slot.awake.at_user.store(false, Ordering::Release);
         notify_cpu_active(cpu);
         // Running on this CPU now — aim future wakes' reschedule IPI here
         // (the slot may have been work-stolen since it was enqueued).
@@ -9911,14 +9986,14 @@ pub fn poll_one_round() -> usize {
         if let Some(view) = user_budget {
             publish_user_rt_window(cpu, start.as_cycles(), view);
         }
-        // cpu.max: arm the same hard window at the quota group's
-        // remaining allowance so a running member is preempted at
-        // exhaustion instead of only throttled at its next pick.
+        // cpu.max: take a slice from every quota group above the task, and
+        // arm the same hard window at its end, so that a running member
+        // comes back for the next one or is throttled.
         #[cfg(feature = "cgroup")]
-        if slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
-            if let Some(view) = crate::cgroup::cgroup_quota_view(&slot, start.as_cycles()) {
-                publish_user_rt_window(cpu, start.as_cycles(), view);
-            }
+        let quota_slice = crate::cgroup::take_quota_slice(&slot, start.as_cycles());
+        #[cfg(feature = "cgroup")]
+        if let Some(slice) = &quota_slice {
+            publish_user_rt_window(cpu, start.as_cycles(), slice.view());
         }
         // Save + restore identity around the inner poll. We're
         // running INSIDE another task's poll (the user-mode
@@ -9938,7 +10013,7 @@ pub fn poll_one_round() -> usize {
         let borrowed = budget_dispatch.is_some_and(|view| {
             clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
         });
-        if user_budget.is_some() || slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
+        if user_budget.is_some() || slot.spec.cgroup.quota != 0 {
             clear_budget_window(cpu);
         }
         current_task_slot().store(outer_task, Ordering::Release);
@@ -9963,9 +10038,12 @@ pub fn poll_one_round() -> usize {
         // first: the time was run at the old weight, and the lag that a
         // new weight scales is the one that includes it.
         refresh_slot_cgroup(&mut slot);
-        // cpu.max: charge the real elapsed to the shared quota groups.
+        // cpu.max: give back what the run left of its slice, or owe what it
+        // ran beyond it.
         #[cfg(feature = "cgroup")]
-        crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
+        if let Some(slice) = quota_slice {
+            slice.settle(elapsed, end.as_cycles());
+        }
         let period_outcome = if budget_dispatch.is_some() {
             slot.account
                 .charge_period(elapsed, &slot.spec.budget, borrowed)
@@ -10640,6 +10718,7 @@ pub fn run_until_empty() {
                 continue;
             }
             slot.awake.blocking_wake.store(false, Ordering::Release);
+            slot.awake.at_user.store(false, Ordering::Release);
             // Instrument: measure this wake→run gap + whether a HLT intervened.
             wake_race_dispatch(&slot.awake, cpu);
             // This is the first point at which idle has become execution:
@@ -10684,13 +10763,16 @@ pub fn run_until_empty() {
             if let Some(view) = user_budget {
                 publish_user_rt_window(cpu, start.as_cycles(), view);
             }
-            // cpu.max: arm the same hard window at the quota group's
-            // remaining allowance so a running member is preempted at
-            // exhaustion instead of only throttled at its next pick.
+            // cpu.max: take a slice from every quota group above the task, and
+            // arm the same hard window at its end, so that a running member
+            // comes back for the next one or is throttled.
             #[cfg(feature = "cgroup")]
-            if slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
-                if let Some(view) = crate::cgroup::cgroup_quota_view(&slot, start.as_cycles()) {
-                    publish_user_rt_window(cpu, start.as_cycles(), view);
+            let quota_slice = crate::cgroup::take_quota_slice(&slot, start.as_cycles());
+            #[cfg(feature = "cgroup")]
+            if let Some(slice) = &quota_slice {
+                publish_user_rt_window(cpu, start.as_cycles(), slice.view());
+                if slice.is_empty() {
+                    stackful::stop_at_user(&slot.awake);
                 }
             }
             // Publish this slot's id + AS as the currently-polling
@@ -10717,13 +10799,27 @@ pub fn run_until_empty() {
                 // without two refcount operations per dispatch.
                 *active = mm;
             }
+            // `affine_move_task` under the rq lock: a mask that changed since the
+            // look above found this task in no queue and on no CPU. Either that
+            // change sees the task named here, or this sees the change. The same
+            // for a new `cpu.max`.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if slot.affinity_generation
+                != TASK_AFFINITY_GENERATION[task_affinity_shard(slot.id)].load(Ordering::Acquire)
+            {
+                user_policy::request_resched(cpu);
+            }
+            #[cfg(feature = "cgroup")]
+            if crate::cgroup::config_moved_on(&slot) {
+                user_policy::request_resched(cpu);
+            }
             let poll_result = poll_with_domain(&mut slot, &mut ctx);
             // The polled task returned to the executor: a scheduling point.
             note_sched_pass(cpu);
             let borrowed = budget_dispatch.is_some_and(|view| {
                 clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
             });
-            if user_budget.is_some() || slot.spec.cgroup.quotas.iter().any(|&g| g != 0) {
+            if user_budget.is_some() || slot.spec.cgroup.quota != 0 {
                 clear_budget_window(cpu);
             }
             current_task_slot().store(0, Ordering::Release);
@@ -10766,9 +10862,12 @@ pub fn run_until_empty() {
             // new weight scales is the one that includes it.
             refresh_slot_cgroup(&mut slot);
             core_sched::charge(cpu, &slot);
-            // cpu.max: charge the real elapsed to the shared quota groups.
+            // cpu.max: give back what the run left of its slice, or owe what it
+            // ran beyond it.
             #[cfg(feature = "cgroup")]
-            crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
+            if let Some(slice) = quota_slice {
+                slice.settle(elapsed, end.as_cycles());
+            }
             let period_outcome = if budget_dispatch.is_some() {
                 slot.account
                     .charge_period(elapsed, &slot.spec.budget, borrowed)
@@ -13505,6 +13604,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
         idle_worker: AtomicBool::new(false),
+        at_user: AtomicBool::new(true),
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),

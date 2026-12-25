@@ -147,6 +147,8 @@ pub struct BlockFile {
     /// chown/chmod persist in `BLOCK_NODE_ATTRS`. `None` for directly-
     /// constructed nodes (unit tests) that have no persistent `/dev` identity.
     pub name: Option<String>,
+    /// An open description of the node has the device open.
+    _opener: Option<narf_block::Opener>,
 }
 
 impl core::fmt::Debug for BlockFile {
@@ -228,6 +230,7 @@ impl BlockFile {
             perms: 0o660,
             rdev: 0,
             name: None,
+            _opener: None,
         }
     }
 
@@ -622,6 +625,20 @@ impl BlockFile {
 }
 
 impl FileOps for BlockFile {
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        let opener = self.dev.open()?;
+        Some(Arc::new(BlockFile {
+            dev: Arc::clone(&self.dev),
+            start_lba: self.start_lba,
+            lba_count: self.lba_count,
+            block_size: self.block_size,
+            perms: self.perms,
+            rdev: self.rdev,
+            name: self.name.clone(),
+            _opener: Some(opener),
+        }))
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         let result = self.read_sync(offset, buf);
         Box::pin(async move { result })

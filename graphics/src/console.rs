@@ -63,6 +63,23 @@ impl Screen {
             cur_row: 0,
         }
     }
+
+    /// The text `chars` of `from` columns, with the cursor at `(col, row)`, on a
+    /// screen of `(cols, rows)`, which has room for a character: the rows that fit,
+    /// as wide as fits, and those up to the cursor's before those at the top.
+    fn fitted(chars: &[u8], from: u32, (col, row): (u32, u32), (cols, rows): (u32, u32)) -> Self {
+        let width = from.min(cols) as usize;
+        // The rows above the cursor go first, what is below it stays.
+        let skip = (row + 1).saturating_sub(rows);
+        let mut screen = Self::blank(vec![0u8; (cols * rows) as usize]);
+        let kept = chars.chunks_exact(from as usize).skip(skip as usize);
+        for (new, old) in screen.chars.chunks_exact_mut(cols as usize).zip(kept) {
+            new[..width].copy_from_slice(&old[..width]);
+        }
+        screen.cur_col = col.min(cols);
+        screen.cur_row = row - skip;
+        screen
+    }
 }
 
 #[derive(Debug)]
@@ -162,16 +179,17 @@ impl FbConsole {
         let old_top = self.text_top();
         let old_bottom = old_top + self.rows * GLYPH_H;
         let (cols, old_rows) = (self.cols as usize, self.rows);
-        // Keep the newest rows (those up to and including the cursor's).
+        // Keep the newest rows (those up to and including the cursor's), and what
+        // fits of those below the cursor.
         let fit = |chars: &mut Vec<u8>, cur_col: &mut u32, cur_row: &mut u32| {
             let used = if old_rows == 0 { 0 } else { *cur_row + 1 };
-            let keep = used.min(new_rows);
-            let first = (used - keep) as usize;
+            let first = used.saturating_sub(new_rows);
+            let keep = (old_rows - first).min(new_rows);
             let mut new = vec![0u8; cols * new_rows as usize];
-            let src = &chars[first * cols..(first + keep as usize) * cols];
+            let src = &chars[first as usize * cols..(first + keep) as usize * cols];
             new[..src.len()].copy_from_slice(src);
             *chars = new;
-            *cur_row = keep.saturating_sub(1);
+            *cur_row = cur_row.saturating_sub(first);
             if keep == 0 {
                 *cur_col = 0;
             }
@@ -359,6 +377,108 @@ impl FbConsole {
             self.swap_screen(&mut screen);
             self.hidden[vt as usize] = Some(screen);
         }
+    }
+
+    /// The characters and the cursor of VT `vt`, if it has a screen.
+    fn text_mut(&mut self, vt: u32) -> Option<(&mut Vec<u8>, &mut u32, &mut u32)> {
+        if vt == self.vt {
+            return Some((&mut self.chars, &mut self.cur_col, &mut self.cur_row));
+        }
+        let s = self.hidden.get_mut(vt as usize)?.as_mut()?;
+        Some((&mut s.chars, &mut s.cur_col, &mut s.cur_row))
+    }
+
+    /// Replace characters of VT `vt` from cell `first` on, and draw them with
+    /// `draw`. What does not fit is dropped.
+    fn write_cells(&mut self, vt: u32, first: usize, bytes: &[u8], draw: bool) {
+        let Some((chars, _, _)) = self.text_mut(vt) else {
+            return;
+        };
+        let end = first.saturating_add(bytes.len()).min(chars.len());
+        let Some(cells) = chars.get_mut(first..end) else {
+            return;
+        };
+        cells.copy_from_slice(&bytes[..cells.len()]);
+        if vt != self.vt {
+            return;
+        }
+        if !draw || !self.painting {
+            self.repaint_scroll = true;
+            return;
+        }
+        let (cols, top) = (self.cols as usize, self.text_top());
+        for idx in first..end {
+            let x = (idx % cols) as u32 * GLYPH_W;
+            let y = top + (idx / cols) as u32 * GLYPH_H;
+            Self::paint_cell(&mut self.fb, x, y, self.chars[idx], self.fg, self.bg);
+        }
+    }
+
+    /// `vc_do_resize`: `cols` columns and `rows` rows for the text of every VT, 0 for
+    /// as many as it has, in the top left of what the console has of the screen.
+    /// `None` if there is no room for them (`fbcon_resize`).
+    fn resize(&mut self, cols: u32, rows: u32) -> Option<(u32, u32)> {
+        let or_same = |new: u32, old: u32| if new == 0 { old } else { new };
+        let (cols, rows) = (or_same(cols, self.cols), or_same(rows, self.rows));
+        let height = self
+            .fb
+            .height
+            .saturating_sub(self.text_top() + self.footer_px);
+        if cols > self.fb.width / GLYPH_W || rows > height / GLYPH_H {
+            return None;
+        }
+        if (cols, rows) == (self.cols, self.rows) || self.chars.is_empty() {
+            return Some((self.cols, self.rows));
+        }
+        let from = self.cols;
+        for s in self.hidden.iter_mut().flatten() {
+            *s = Screen::fitted(&s.chars, from, (s.cur_col, s.cur_row), (cols, rows));
+        }
+        let cursor = (self.cur_col, self.cur_row);
+        let shown = Screen::fitted(&self.chars, from, cursor, (cols, rows));
+        self.chars = shown.chars;
+        (self.cur_col, self.cur_row) = (shown.cur_col, shown.cur_row);
+        (self.cols, self.rows) = (cols, rows);
+        if self.painting {
+            self.clear_margins();
+        }
+        self.repaint_all();
+        Some((cols, rows))
+    }
+
+    /// `fbcon_clear_margins`: the part of the text region that the grid leaves free.
+    fn clear_margins(&mut self) {
+        let top = self.text_top();
+        let height = self.fb.height.saturating_sub(top + self.footer_px);
+        let (right, bottom) = (self.cols * GLYPH_W, self.rows * GLYPH_H);
+        let (width, bg) = (self.fb.width.saturating_sub(right), self.bg);
+        self.fb.fill_rect(right, top, width, height, bg);
+        self.fb
+            .fill_rect(0, top + bottom, right, height.saturating_sub(bottom), bg);
+    }
+
+    /// Take over the text of every VT from `old`, a console of another size
+    /// (`vc_do_resize`): of each the rows that fit, as wide as fits, and those up
+    /// to the cursor's before those at the top.
+    fn adopt(&mut self, old: &FbConsole) {
+        if old.chars.is_empty() || self.chars.is_empty() {
+            return;
+        }
+        let (from, to) = (old.cols, (self.cols, self.rows));
+        let hidden = old
+            .hidden
+            .iter()
+            .map(|s| {
+                s.as_ref()
+                    .map(|s| Screen::fitted(&s.chars, from, (s.cur_col, s.cur_row), to))
+            })
+            .collect();
+        let mut shown = Screen::fitted(&old.chars, from, (old.cur_col, old.cur_row), to);
+        self.swap_screen(&mut shown);
+        self.hidden = hidden;
+        self.vt = old.vt;
+        self.painting = old.painting;
+        self.repaint_scroll = true;
     }
 
     /// Make the text of VT `vt` the console's, and put away that of the VT
@@ -604,7 +724,8 @@ pub fn is_installed() -> bool {
 
 /// Install a framebuffer console; subsequent calls to `write_str`
 /// (via the hook below) will mirror kernel logs onto it. If a
-/// console is already installed, the new one replaces it.
+/// console is already installed, the new one replaces it and takes over the text
+/// of every VT.
 ///
 /// The console's text grid is published to `narf_console`, which passes it
 /// on to the console tty's `TIOCGWINSZ` (Linux: `vc_do_resize` →
@@ -626,7 +747,16 @@ pub fn install_fb_console(mut c: FbConsole) -> Option<(u32, u32)> {
         if !admission.publish() {
             return None;
         }
-        *GLOBAL_FB_CONSOLE.lock() = Some(c);
+        let mut installed = GLOBAL_FB_CONSOLE.lock();
+        if let Some(old) = installed.take() {
+            c.adopt(&old);
+            let (vt, text) = narf_console::shown_vt();
+            c.show(vt);
+            if text {
+                c.repaint_all();
+            }
+        }
+        *installed = Some(c);
     }
     narf_console::set_text_grid(cols, rows);
     Some((cols, rows))
@@ -676,6 +806,8 @@ pub fn repaint_installed(_vt: u32) {
         if !text || !c.painting {
             return;
         }
+        // A smaller grid (`VT_RESIZE`) does not cover all that was drawn over.
+        c.clear_margins();
         c.repaint_all();
         // The header band above the text region was drawn over too.
         if c.header_px > 0 {
@@ -778,6 +910,69 @@ pub fn prepare_vt(vt: u32) {
     if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
         c.add_screen(vt, chars);
     }
+}
+
+/// `narf_console`'s access to the text of the VTs.
+pub static VT_TEXT_OPS: narf_console::VtTextOps = narf_console::VtTextOps {
+    size: || GLOBAL_FB_CONSOLE.lock().as_ref().map(|c| (c.cols, c.rows)),
+    read: vt_text,
+    write: |vt, first, bytes, draw| {
+        if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+            c.write_cells(vt, first, bytes, draw);
+        }
+    },
+    set_cursor: |vt, col, row| {
+        if let Some(c) = GLOBAL_FB_CONSOLE.lock().as_mut() {
+            let (cols, rows) = (c.cols, c.rows);
+            if let Some((_, cur_col, cur_row)) = c.text_mut(vt) {
+                // `gotoxy`.
+                *cur_col = col.min(cols.saturating_sub(1));
+                *cur_row = row.min(rows.saturating_sub(1));
+            }
+        }
+    },
+    free: |vt| {
+        let freed = GLOBAL_FB_CONSOLE
+            .lock()
+            .as_mut()
+            .and_then(|c| c.hidden.get_mut(vt as usize).and_then(Option::take));
+        drop(freed);
+    },
+    resize: |cols, rows| {
+        let mut g = GLOBAL_FB_CONSOLE.lock();
+        let c = g.as_mut()?;
+        // Nothing is drawn while the VT is in graphics mode (`fbcon_is_inactive`).
+        let painting = c.painting;
+        c.painting &= narf_console::shown_vt().1;
+        let size = c.resize(cols, rows);
+        c.painting = painting;
+        size
+    },
+};
+
+fn vt_text(vt: u32) -> Option<narf_console::VtText> {
+    let cells = GLOBAL_FB_CONSOLE.lock().as_ref()?.chars.len();
+    // Allocated with no lock held.
+    let mut chars = vec![0u8; cells];
+    let mut g = GLOBAL_FB_CONSOLE.lock();
+    let c = g.as_mut()?;
+    let (cols, rows) = (c.cols, c.rows);
+    let mut cursor = (0, 0);
+    if let Some((text, col, row)) = c.text_mut(vt) {
+        if text.len() != cells {
+            // Another console, or text region, since.
+            return None;
+        }
+        chars.copy_from_slice(text);
+        // After the last column was written the cursor stays in it.
+        cursor = ((*col).min(cols.saturating_sub(1)), *row);
+    }
+    Some(narf_console::VtText {
+        cols,
+        rows,
+        cursor,
+        chars,
+    })
 }
 
 /// Test-only: tear down the global console.

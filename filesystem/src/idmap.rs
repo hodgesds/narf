@@ -41,8 +41,8 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, NewTimes,
-    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, StatSync,
-    UserIo, WallNs,
+    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat,
+    StatSync, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -665,8 +665,11 @@ impl DirOps for IdmappedDir {
         self.inner.link_node(name, node)
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.file(self.inner.tmpfile(mode).await?)) })
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(uid, gid)?;
+            Ok(self.file(self.inner.tmpfile(mode, uid, gid).await?))
+        })
     }
 
     fn supports_exchange(&self) -> bool {
@@ -1370,8 +1373,16 @@ impl FileOps for IdmappedFile {
         self.inner.tty_acquire_controlling(arg, readable)
     }
 
-    fn tty_write_lock(&self) -> Option<&crate::devfs_pty::WriteLock> {
+    fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
         self.inner.tty_write_lock()
+    }
+
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        self.inner.tty_redirect()
+    }
+
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
     }
 
     fn tty_tostop(&self) -> bool {
@@ -1497,6 +1508,10 @@ struct IdmappedContext<'a> {
 }
 
 impl IoctlContext for IdmappedContext<'_> {
+    fn want_write(&self) -> Result<(), FsError> {
+        self.inner.want_write()
+    }
+
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         let (uid, gid) = self.map.owners_in((uid, gid));
         self.inner.inode_owner_or_capable(uid, gid)
@@ -1536,6 +1551,10 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn euid(&self) -> Option<u32> {
         self.inner.euid()
+    }
+
+    fn uid(&self) -> Option<u32> {
+        self.inner.uid()
     }
 
     fn in_egroup(&self, gid: u32) -> bool {
@@ -1584,7 +1603,7 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.file(fd)
     }
 
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
         self.inner.file_opened(fd)
     }
 
@@ -1677,6 +1696,10 @@ impl FsInstance for IdmappedFs {
 
     fn kill_sb(&self) {
         self.inner.kill_sb()
+    }
+
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        self.inner.put_super()
     }
 
     fn show_devname(&self) -> Option<String> {

@@ -994,6 +994,13 @@ pub trait WirelessNetIface: Interface {
         0
     }
 
+    /// [`Self::mgmt_tx`] also sends NL80211_CMD_FRAME of a station or P2P
+    /// client, to its AP or on another channel (`offchannel_ok`,
+    /// `duration`), while the driver keeps its own SME.
+    fn supports_station_mgmt_tx(&self) -> bool {
+        false
+    }
+
     /// `rdev->ops->mgmt_tx_cancel_wait` exists
     /// (NL80211_CMD_FRAME_WAIT_CANCEL is accepted and advertised).
     fn supports_mgmt_tx_cancel_wait(&self) -> bool {

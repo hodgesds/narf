@@ -108,6 +108,10 @@ pub(crate) fn sys_vfork(ctx: &mut dyn TrapContext) {
 }
 
 fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
+    let fork_signals = ForkSignals::begin(process_state_key(current_task_id()));
+    if signals_go_before_fork(ctx) {
+        return;
+    }
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -130,17 +134,19 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         return;
     }
     // `cgroup_can_fork` → `pids_can_fork`: the child would take a level of
-    // the parent's cgroup past pids.max. The child joins that cgroup below.
+    // the parent's cgroup past pids.max. The child joins that cgroup below. It
+    // is counted from here on, and no more if this call fails.
     #[cfg(feature = "cgroup")]
-    {
+    let mut cgroup_fork = {
         let task = current_task_id();
         let tgid = task_to_pid_raw(task).unwrap_or(task);
         let tid = task_to_linux_tid_raw(task).unwrap_or(tgid);
-        if !narf_filesystem::cgroupfs::can_fork(tgid, tid) {
+        let Some(fork) = narf_filesystem::cgroupfs::can_fork(tgid, tid) else {
             ctx.set_return(errno_ret(EAGAIN));
             return;
-        }
-    }
+        };
+        fork
+    };
     // `sched_fork`: `if (dl_prio(p->prio)) return -EAGAIN;` — a
     // SCHED_DEADLINE reservation cannot be duplicated into a child.
     if sched_fork_denied(current_task_id()) {
@@ -382,7 +388,10 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         child_spec.affinity.allowed = allowed;
     }
     trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
-    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork) {
+    // The CPUs of the parent's cpuset, which the child will be in as well.
+    let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
+        .unwrap_or(child_spec.affinity.allowed);
+    if let Some(cpu) = fork_cpu(place, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let pending_child = match child_state {
@@ -407,6 +416,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     pid_plan.install(child_tid.raw());
     // Record the explicit ProcessId ↔ TaskId binding.  Must happen
     // before any code that crosses the ID-space boundary.
+    fork_signals.child_is(child_tid.raw());
     register_pid_task_mapping(child_pid.raw(), child_tid.raw());
     crate::keyring::settle(parent_pid);
     cred_fork(parent_pid, child_tid.raw());
@@ -441,11 +451,14 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // One fused call: one pass over the three job-control tables, with the
     // session and ctty rows read and written under a single lock each
     // instead of two acquisitions apiece.
-    job_control_fork(parent_pid, child_tid.raw());
+    fork_join_signals(fork_signals, parent_pid, child_tid.raw());
     // Mount namespaces are implemented by the Linux-compat layer itself, not
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.
     crate::handlers::mount_ns_inherit(parent_pid, child_tid.raw());
+    // `dup_mmap` -> `shm_open`: the child has the parent's System V attachments,
+    // each counted in `shm_nattch`. A vfork child's memory is a copy here too.
+    shm_fork_process(&parent_as, &child_as, child_pid.raw(), false);
 
     #[cfg(feature = "container")]
     {
@@ -467,7 +480,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(feature = "cgroup")]
     {
         let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-        narf_filesystem::cgroupfs::fork_inherit_thread(
+        cgroup_fork.join_process(
             task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid),
             parent_tgid,
             child_pid.raw(),
@@ -517,12 +530,19 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
     }
-    // A child forked into a frozen cgroup starts frozen.
+    // A child forked into a frozen cgroup starts frozen, and one of a cgroup
+    // that was killed meanwhile is killed.
     #[cfg(feature = "cgroup")]
-    cgroup_post_fork(child_tid.raw(), child_pid.raw(), child_pid.raw());
+    cgroup_post_fork(
+        child_tid.raw(),
+        child_pid.raw(),
+        child_pid.raw(),
+        Some(cgroup_fork),
+    );
     // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
     // can be found in all its groups.
     narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
+    end_fork_of_killed(parent_pid, child_tid.raw(), false);
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();

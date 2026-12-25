@@ -1693,7 +1693,7 @@ kernel_abi! {
     /// arg), mapped until the bind retires.
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_register(dev: u64, version: u32, caps: u32, callback: usize, out_generation: *mut u64) -> i32 {
-        if version != crate::kabi_gpu_abi::VERSION || callback == 0 || out_generation.is_null() {
+        if !(1..=crate::kabi_gpu_abi::VERSION).contains(&version) || callback == 0 || out_generation.is_null() {
             return -22;
         }
         match crate::kabi_gpu::register(crate::symbols::current_execution_id().0, dev, caps, callback) {
@@ -1731,7 +1731,7 @@ kernel_abi! {
             crate::symbols::current_execution_id().0,
             dev,
             generation,
-            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format },
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format, fb_dma: 0, fb_offset: 0 },
         )
     }
 
@@ -1742,6 +1742,40 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_scanout_unpublish(dev: u64, generation: u64) -> i32 {
         crate::kabi_gpu::scanout_unpublish(crate::symbols::current_execution_id().0, dev, generation)
+    }
+
+
+    /// Publish scanout geometry naming framebuffer memory (GPU ABI
+    /// v2, #3976): `fb_dma` is a generic DMA handle of this device
+    /// and `fb_offset` the framebuffer offset inside it. Publish
+    /// registers the framebuffer; console ownership follows
+    /// registration and unpublish/retire falls back to the boot fb.
+    ///
+    /// # Safety
+    /// The DMA handle must stay live and mapped until
+    /// unpublish/retire; the token/generation pair must be the
+    /// caller's own bind.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_gpu_scanout_publish_fb(dev: u64, generation: u64, width: u32, height: u32, stride: u32, format: u32, fb_dma: u64, fb_offset: u64) -> i32 {
+        crate::kabi_gpu::scanout_publish_fb(
+            crate::symbols::current_execution_id().0,
+            dev,
+            generation,
+            crate::kabi_gpu_abi::ScanoutDesc { width, height, stride, format, fb_dma, fb_offset },
+        )
+    }
+
+    /// Record a command submission for this GPU bind (ABI v2):
+    /// `bytes` of ring work under monotonic sequence `seq`. The
+    /// DRM host records it generation-fenced; vendor command
+    /// buffers stay module-owned and are never parsed kernel-side.
+    ///
+    /// # Safety
+    /// The token/generation pair must be the caller's own bind.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_gpu_submit(dev: u64, generation: u64, bytes: u64, seq: u64) -> i32 {
+        crate::kabi_gpu::submit(crate::symbols::current_execution_id().0, dev, generation, bytes, seq)
     }
 
     /// Allocate a coherent DMA buffer the module's CPU code may dereference:
@@ -6449,6 +6483,8 @@ fn smoke_kabi_gpu_exports_require_cap() -> TestResult {
         "narf_gpu_unregister",
         "narf_gpu_scanout_publish",
         "narf_gpu_scanout_unpublish",
+        "narf_gpu_scanout_publish_fb",
+        "narf_gpu_submit",
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(

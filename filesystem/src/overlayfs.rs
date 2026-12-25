@@ -950,6 +950,9 @@ pub struct OverlayFs {
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
     pinned: Vec<Arc<dyn FsInstance>>,
+    /// The superblocks that the layers are on (`clone_private_mount`): an
+    /// unmount of one goes ahead, and the overlay has it until its own.
+    layer_mounts: IrqSafeSpinLock<Vec<Arc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -997,6 +1000,7 @@ impl OverlayFs {
             mount,
             root_upper,
             pinned: Vec::new(),
+            layer_mounts: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
@@ -1053,9 +1057,20 @@ impl OverlayFs {
         self.pinned.push(instance);
         self
     }
+
+    /// Keep the superblocks of the layers active for as long as this overlay.
+    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+        self.layer_mounts = IrqSafeSpinLock::new(layers);
+        self
+    }
 }
 
 impl FsInstance for OverlayFs {
+    /// `ovl_put_super` -> `ovl_free_fs`.
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        core::mem::take(&mut *self.layer_mounts.lock())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(OverlayDir {
             upper: Arc::clone(&self.root_upper),
@@ -2710,11 +2725,11 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let upper = self.upper.ensure().await?;
             self.mount.access.modify(upper.as_ref()).await?;
-            upper.tmpfile(mode).await
+            upper.tmpfile(mode, uid, gid).await
         })
     }
 
@@ -3056,7 +3071,9 @@ impl OverlayFile {
         self.mount.access.modify(upper.as_ref()).await?;
         let stat = self.lower.stat();
         if stat.mode.file_type == FileType::File && upper.supports_tmpfile() {
-            let file = upper.tmpfile(u32::from(stat.mode.perms)).await?;
+            let (uid, gid) = self.mount.access.ids().unwrap_or((0, 0));
+            let perms = u32::from(stat.mode.perms);
+            let file = upper.tmpfile(perms, uid, gid).await?;
             // Its `i_nlink` is 0, and it has no name to come.
             file.forbid_first_link();
             self.fill(file.as_ref(), owners).await?;

@@ -1197,6 +1197,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// An address the device cannot take: a slave that refuses the bond's
+    /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
+    /// `EADDRNOTAVAIL`.
+    AddressNotAvailable,
 }
 
 impl FsError {
@@ -1435,6 +1439,13 @@ pub trait IoctlContext: Sync {
     fn writable(&self) -> bool {
         false
     }
+    /// Linux `mnt_want_write_file`: whether the mount that the descriptor was
+    /// opened on takes changes (`ReadOnly`). It is known for the ioctls that
+    /// filesystems share (type `'f'`) and those of Btrfs; a context without a
+    /// mount refuses nothing.
+    fn want_write(&self) -> Result<(), FsError> {
+        Ok(())
+    }
     /// Linux `capable(cap)` for the calling task. Fail-closed default.
     fn capable(&self, _cap: u32) -> bool {
         false
@@ -1448,6 +1459,12 @@ pub trait IoctlContext: Sync {
     /// Linux `current_euid()`, as an id of the initial user namespace. `None`
     /// when the context has no task credentials.
     fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_uid()`, as an id of the initial user namespace: the user
+    /// that `current_user()` counts for. `None` when the context has no task
+    /// credentials.
+    fn uid(&self) -> Option<u32> {
         None
     }
     /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
@@ -1525,11 +1542,15 @@ pub trait IoctlContext: Sync {
     fn file(&self, _fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
         Err(FsError::BadFd)
     }
-    /// [`Self::file`], with whether that description is open for writing
-    /// (Linux `file->f_mode & FMODE_WRITE`). Both come from one look at the
-    /// table. Fail-closed default: not for writing.
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
-        Ok((self.file(fd)?, false))
+    /// [`Self::file`], with what a driver needs that keeps the file for
+    /// longer than the call. All of it comes from one look at the table.
+    /// Fail-closed default: not for writing.
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
+        Ok(OpenedFile {
+            file: self.file(fd)?,
+            writable: false,
+            description: None,
+        })
     }
     fn process_id(&self) -> u32 {
         0
@@ -1634,6 +1655,26 @@ pub trait IoctlContext: Sync {
         _make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
     ) -> bool {
         self.restart_after(repoll_ns)
+    }
+}
+
+/// An open file of the calling process, as `fget` gives one to a driver
+/// ([`IoctlContext::file_opened`]).
+pub struct OpenedFile {
+    pub file: Arc<dyn FileOps>,
+    /// It is open for writing (Linux `file->f_mode & FMODE_WRITE`).
+    pub writable: bool,
+    /// The open file description (`struct file`). Whoever keeps `file` keeps
+    /// this too, for it holds the mount that the file is on, and lets go of
+    /// it after `file`.
+    pub description: Option<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+impl fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedFile")
+            .field("writable", &self.writable)
+            .finish_non_exhaustive()
     }
 }
 
@@ -3260,9 +3301,23 @@ pub trait FileOps: Send + Sync {
     /// its last. `Some` also says that [`Self::write`] may take a part of the
     /// buffer and that a blocking `write(2)` waits for room for the rest
     /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
-    /// is no pty.
-    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+    /// is no tty, or a polled one.
+    fn tty_write_lock(&self) -> Option<devfs_pty::PtyWriter<'_>> {
         None
+    }
+
+    /// The tty that writes to this file go to while console output is redirected
+    /// with `TIOCCONS` (`redirected_tty_write`). Default: `None`, for a file that
+    /// is not `/dev/console`.
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
+    /// `tty_hung_up_p`: this file is on a tty that was hung up since. What
+    /// [`Self::write`] answers then holds for a write of no bytes too
+    /// (`hung_up_tty_write`), which the syscall layer does not pass on.
+    fn tty_hung_up(&self) -> bool {
+        false
     }
 
     /// True when this tty has `TOSTOP` set (background writes raise
@@ -4304,12 +4359,15 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Create an unnamed regular inode owned by this filesystem.
+    /// Create an unnamed regular inode owned by this filesystem, born with the
+    /// permission and special bits `mode` and the owner `uid:gid`, whose quota
+    /// is charged. If that cannot be, there is no inode and the refusal is the
+    /// answer.
     ///
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4540,6 +4598,13 @@ pub trait FsInstance: Send + Sync + 'static {
     /// does in `fuse_sb_destroy`, so that sync fails at once instead of
     /// waiting on a daemon that may never answer. The default does nothing.
     fn kill_sb(&self) {}
+
+    /// `s_op->put_super`, after the last sync: gives up the superblocks that
+    /// this one was made on top of. Whoever shuts it down shuts those down
+    /// too, if nothing else uses them.
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        Vec::new()
+    }
 
     /// The mount source this filesystem names itself by, as Linux's
     /// `super_operations::show_devname` prints it in the first field of
@@ -7835,6 +7900,20 @@ fn mount_module_pins(
     }
 }
 
+/// The active reference that a filesystem context holds on the superblock it
+/// made from `source` (`fc->root`), before anything is mounted.
+pub fn activate_created(
+    fs: &Arc<dyn FsInstance>,
+    source: Option<&str>,
+) -> Result<Arc<SuperActive>, FsError> {
+    let module_pins = mount_module_pins(fs, source)?;
+    let active = super_active::activate(fs, module_pins);
+    if let Some(source) = fs.show_devname().as_deref().or(source) {
+        active.note_device(source);
+    }
+    Ok(active)
+}
+
 pub struct Mount {
     pub path: alloc::string::String,
     pub fs: Arc<dyn FsInstance>,
@@ -10023,6 +10102,35 @@ impl MountNamespace {
     }
 }
 
+/// Test support: mount `fs`, whose only reference this is, look `name` up in its
+/// root, and unmount it: the cached name must not keep the filesystem.
+#[doc(hidden)]
+pub fn __test_unmount_lets_go(fs: Arc<dyn FsInstance>, name: &str) -> Result<(), &'static str> {
+    const AT: &str = "/__narf_lets_go";
+    let held = Arc::downgrade(&fs);
+    let handle = registry()
+        .mount_arc(&bootstrap_mount_authority(), AT, fs)
+        .map_err(|_| "mount failed")?;
+    let before = held.strong_count();
+    let found = registry().resolve_absolute_with_root(AT, |_fs, root, _| {
+        wait_sync(resolve_async_dentry(root, name)).is_ok()
+    });
+    let cached = held.strong_count() > before;
+    registry()
+        .unmount(&handle, AT)
+        .map_err(|_| "unmount failed")?;
+    if found != Some(true) {
+        return Err("lookup failed");
+    }
+    if !cached {
+        return Err("the name was not cached");
+    }
+    if held.strong_count() != 0 {
+        return Err("a cached name kept a filesystem that is unmounted");
+    }
+    Ok(())
+}
+
 /// Bootstrap the mount-authority cap. TCB-only path — the kernel
 /// calls this once at boot and hands the result to whatever subsystem
 /// actually mounts the initial root.
@@ -10267,6 +10375,12 @@ impl FsInstance for BindMount {
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        self.source.put_super()
+    }
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        self.source.bdi()
+    }
     fn name(&self) -> &str {
         // POSIX `mount(2)` / `proc(5)` both report bind mounts with
         // their source FS name; matches Linux's /proc/mounts shape
@@ -10321,6 +10435,14 @@ impl FsInstance for BindMount {
     }
     fn reconfigure_sb(&self, sb_flags: u64, sb_mask: u64, options: &str) -> Result<(), FsError> {
         self.source.reconfigure_sb(sb_flags, sb_mask, options)
+    }
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.source.reconfigure_sb_async(sb_flags, sb_mask, options)
     }
     fn show_options(&self) -> String {
         self.source.show_options()
@@ -10388,6 +10510,12 @@ impl FsInstance for FileMount {
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        self.source.put_super()
+    }
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        self.source.bdi()
+    }
     fn name(&self) -> &str {
         &self.fs_name
     }
@@ -10411,6 +10539,20 @@ impl FsInstance for FileMount {
     }
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         self.source.statfs()
+    }
+    fn reconfigure(&self, options: &str) -> Result<(), FsError> {
+        self.source.reconfigure(options)
+    }
+    fn reconfigure_sb(&self, sb_flags: u64, sb_mask: u64, options: &str) -> Result<(), FsError> {
+        self.source.reconfigure_sb(sb_flags, sb_mask, options)
+    }
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.source.reconfigure_sb_async(sb_flags, sb_mask, options)
     }
     fn show_devname(&self) -> Option<String> {
         self.devname.clone()
@@ -10957,6 +11099,7 @@ impl VfsRegistry {
             flags,
             devname: devname.map(Arc::from),
             propagation: propagation::MountPropagation::default(),
+            active: None,
         };
         self.attach_new_tree(path, alloc::vec![mount], placement)
     }

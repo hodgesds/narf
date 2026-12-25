@@ -1920,3 +1920,95 @@ kernel_test_in!(
     "drivers/fs/exfat",
     smoke_exfat_directory_longer_than_the_heap_is_eio
 );
+
+/// Every root the volume makes is a new object, and yet the unmount finds the
+/// names below the one that was mounted (`shrink_dcache_for_umount`).
+fn smoke_exfat_unmount_lets_go_of_the_volume() -> TestResult {
+    let device = narf_block::ram::RamBlockDevice::from_image(
+        LBS as u32,
+        build_exfat_image("HELLO.TXT", b"hello"),
+    );
+    let domain = narf_lib::id::DomainId::DRIVER_0;
+    let Some(Ok(volume)) = poll_once(crate::volume::ExfatVolume::mount(device, domain)) else {
+        return TestResult::Fail("mount failed");
+    };
+    match narf_filesystem::__test_unmount_lets_go(volume, "HELLO.TXT") {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_unmount_lets_go_of_the_volume
+);
+
+/// What a path led to, nothing included, does not outlive a change of the name:
+/// also when the name is known in another case, which only the volume's table
+/// tells (`exfat_d_cmp`).
+fn smoke_exfat_changed_names_are_looked_up_again() -> TestResult {
+    use narf_filesystem::FsInstance;
+    const AT: &str = "/__narf_exfat_names";
+
+    let mut img = build_exfat_image("HELLO.TXT", b"hello");
+    // Without the volume's own table, which has ASCII letters only, the
+    // recommended one counts.
+    lba_off(&mut img, CLUSTER_HEAP_OFFSET as u64)[32] = 0x05;
+    let device = narf_block::ram::RamBlockDevice::from_image(LBS as u32, img);
+    let domain = narf_lib::id::DomainId::DRIVER_0;
+    let Some(Ok(volume)) = poll_once(crate::volume::ExfatVolume::mount(device, domain)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let registry = narf_filesystem::registry();
+    let auth = narf_filesystem::bootstrap_mount_authority();
+    let Ok(handle) = registry.mount_arc(&auth, AT, volume) else {
+        return TestResult::Fail("attach failed");
+    };
+    let there = |name: &str| {
+        registry.resolve_absolute_with_root(AT, |_fs, root, _| {
+            matches!(
+                poll_once(narf_filesystem::resolve_async_dentry(root, name)),
+                Some(Ok(_))
+            )
+        }) == Some(true)
+    };
+    let done = |result: Option<Result<(), narf_filesystem::FsError>>| result == Some(Ok(()));
+    let result = (|| {
+        if there("new") || !matches!(poll_once(root.create("new")), Some(Ok(_))) || !there("new") {
+            return Err("a new file is not found by a name that was looked up before");
+        }
+        if there("\u{e9}.txt")
+            || !matches!(poll_once(root.create("\u{c9}.txt")), Some(Ok(_)))
+            || !there("\u{e9}.txt")
+        {
+            return Err("nor is one whose name was looked up in another case");
+        }
+        if there("dir") || !matches!(poll_once(root.mkdir("dir")), Some(Ok(_))) || !there("dir") {
+            return Err("nor is a new directory");
+        }
+        if there("moved")
+            || !done(poll_once(root.rename("NEW", "moved")))
+            || there("new")
+            || !there("moved")
+        {
+            return Err("a renamed file is found by its old name, or not by the new one");
+        }
+        if !done(poll_once(root.unlink("moved"))) || there("moved") {
+            return Err("a removed file is still found");
+        }
+        if !done(poll_once(root.rmdir("dir"))) || there("dir") {
+            return Err("a removed directory is still found");
+        }
+        Ok(())
+    })();
+    drop(root);
+    let _ = registry.unmount(&handle, AT);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_changed_names_are_looked_up_again
+);

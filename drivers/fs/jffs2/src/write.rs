@@ -62,6 +62,12 @@ pub enum NewKind<'a> {
     Special(u32, (u32, u32)),
 }
 
+/// An id as a node holds it. One that needs more than 16 bits is refused:
+/// cut, it would name another user or group.
+fn disk_id(id: u32) -> Result<u16, FsError> {
+    u16::try_from(id).map_err(|_| FsError::Overflow)
+}
+
 impl Jffs2 {
     fn check_rw(&self) -> Result<(), FsError> {
         if self.read_only {
@@ -405,6 +411,8 @@ impl Jffs2 {
     /// `jffs2_do_setattr`.
     pub fn setattr(&mut self, ino: u32, attr: SetAttr) -> Result<(), FsError> {
         self.check_rw()?;
+        let uid = attr.uid.map(disk_id).transpose()?;
+        let gid = attr.gid.map(disk_id).transpose()?;
         let inode = self.inodes.get(&ino).ok_or(FsError::NotFound)?;
         let mode = inode.mode();
         let old_size = inode.isize();
@@ -431,11 +439,11 @@ impl Jffs2 {
         if let Some(p) = attr.perms {
             ri.mode = (mode & S_IFMT) | (p & 0o7777);
         }
-        if let Some(u) = attr.uid {
-            ri.uid = u as u16;
+        if let Some(u) = uid {
+            ri.uid = u;
         }
-        if let Some(g) = attr.gid {
-            ri.gid = g as u16;
+        if let Some(g) = gid {
+            ri.gid = g;
         }
         if let Some(a) = attr.atime {
             ri.atime = a;
@@ -565,6 +573,7 @@ impl Jffs2 {
         if self.lookup(dir, name).is_some() {
             return Err(FsError::AlreadyExists);
         }
+        let (uid, gid) = (disk_id(uid)?, disk_id(gid)?);
         let (mode, data): (u32, Vec<u8>) = match kind {
             NewKind::File => (S_IFREG, Vec::new()),
             NewKind::Dir => (S_IFDIR, Vec::new()),
@@ -596,8 +605,8 @@ impl Jffs2 {
         let t = now();
         let mut ri = self.raw_inode(ino);
         ri.mode = mode | (perms & 0o7777);
-        ri.uid = uid as u16;
-        ri.gid = gid as u16;
+        ri.uid = uid;
+        ri.gid = gid;
         ri.isize = data.len() as u32;
         ri.atime = t;
         ri.mtime = t;

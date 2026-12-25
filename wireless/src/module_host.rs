@@ -1017,8 +1017,10 @@ impl ModuleWiphy {
     /// bytes, `frame_type = le16(frame[0..2]) & 0x00fc`, and the prefix
     /// matches the frame past its 24-byte management header); control PDUs
     /// go to the same authority only when they match the started AP's
-    /// control port. Delivery requires administrative UP, as the built-in
-    /// delivery does — an event while down is refused and dropped.
+    /// control port. A packet loss of a station that the shell knows goes to
+    /// the MLME group (`cfg80211_cqm_pktloss_notify`). Delivery requires
+    /// administrative UP, as the built-in delivery does — an event while
+    /// down is refused and dropped.
     fn report_ap_event(&self, event: wire::ApEvent) -> Result<(), i32> {
         if self.ext & wire::ext::AP == 0 {
             return Err(-95);
@@ -1027,6 +1029,10 @@ impl ModuleWiphy {
             let ap = self.ap.lock();
             if !ap.started {
                 return Err(-107);
+            }
+            if matches!(&event, wire::ApEvent::PacketLoss { peer, .. } if !ap.peers.contains(peer))
+            {
+                return Err(-2);
             }
             (
                 ap.event_authority.clone(),
@@ -1068,6 +1074,11 @@ impl ModuleWiphy {
                 authority
                     .control_received(peer, ethertype, &pdu, unencrypted)
                     .map_err(|_| -107)
+            }
+            wire::ApEvent::PacketLoss { peer, packets } => {
+                authority.current().map_err(|_| -107)?;
+                crate::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
+                Ok(())
             }
         }
     }

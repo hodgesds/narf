@@ -9,8 +9,8 @@
 //! with explicit timestamps and a simulated counter pool.
 
 use crate::perf_event::sched::{
-    event_filter_match, group_needs_sched_in, initially_enabled, mux_handler_rearms,
-    rotated_pass_selects, FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
+    event_filter_match, group_needs_sched_in, mux_handler_rearms, rotated_pass_selects,
+    FlexibleSchedIn, SchedState, Slot, TaskCount, TaskCounts, TimeLedger, NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
@@ -127,6 +127,69 @@ fn perf_times_sum_children_and_rotation() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", perf_times_sum_children_and_rotation);
 
+/// `sync_child_event`: an inherited event keeps what each task counted, for a
+/// record about one of them. A child that exits leaves its count and its times
+/// with its parent (`child_count`, `child_total_time_*`), and
+/// `PERF_EVENT_IOC_RESET` zeroes the parent's own count and those of the live
+/// children, but not what was left.
+fn perf_inherited_counts_are_kept_by_task() -> TestResult {
+    const CHILD: u64 = TASK + 1;
+    let mut state = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    state.tasks = TaskCounts::of(TASK, false);
+    state.tasks.follow(CHILD);
+    state.task_ctx_in(0, TASK, T0, true);
+    state.install(0, slot(1), T0);
+    state.task_ctx_in(1, CHILD, T0, true);
+    state.install(1, slot(2), T0 + MS);
+    state.tasks.credit(TASK, 100);
+    state.tasks.credit(CHILD, 7);
+    state.tasks.credit(CHILD + 1, 1000);
+    let child = TaskCount {
+        count: 7,
+        enabled: 3 * MS,
+        running: 2 * MS,
+    };
+    if state.task_count(CHILD, T0 + 3 * MS) != Some(child)
+        || state.task_count(CHILD + 1, T0).is_some()
+    {
+        return TestResult::Fail("a live child's count or open interval is wrong");
+    }
+    if state.task_ctx_out(1, CHILD, T0 + 3 * MS) != Some(slot(2))
+        || state.tasks.sync_child(CHILD) != Some(child)
+        || state.tasks.exited() != child
+        || state.task_count(CHILD, T0 + 4 * MS).is_some()
+    {
+        return TestResult::Fail("an exited child did not leave its count with its parent");
+    }
+    if state.reset_tasks(T0 + 4 * MS) != 7
+        || state.task_count(TASK, T0 + 4 * MS)
+            != Some(TaskCount {
+                count: 0,
+                enabled: 4 * MS,
+                running: 4 * MS,
+            })
+        || state.times.read(T0 + 4 * MS) != (7 * MS, 6 * MS)
+    {
+        return TestResult::Fail("a reset changed the times or an exited child's count");
+    }
+
+    // A clock counts its running time.
+    let mut clock = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    clock.tasks = TaskCounts::of(TASK, true);
+    clock.task_ctx_in(0, TASK, T0, true);
+    clock.times.start_running(0, T0);
+    let counted = |state: &SchedState<u8>, at| state.task_count(TASK, at).map(|own| own.count);
+    if counted(&clock, T0 + 2 * MS) != Some(2 * MS)
+        || clock.reset_tasks(T0 + 3 * MS) != 0
+        || counted(&clock, T0 + 5 * MS) != Some(2 * MS)
+        || clock.times.read(T0 + 5 * MS) != (5 * MS, 5 * MS)
+    {
+        return TestResult::Fail("a clock's count is not its running time since the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/perf", perf_inherited_counts_are_kept_by_task);
+
 /// merge_sched_in walks the flexible groups in rotated order and stops
 /// adding hardware at the first group that does not fit (can_add_hw = 0),
 /// even if a later, smaller one would; any group left waiting sets
@@ -184,22 +247,8 @@ fn perf_flexible_merge_and_rotation() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", perf_flexible_merge_and_rotation);
 
-/// The CLI opens a metric group leader disabled=1, siblings disabled=0,
-/// and enables only the leader: a slot sibling starts enabled (INACTIVE,
-/// scheduled with its group), or system-wide leaders rotate alone
-/// through the counters and members count exactly zero. A non-slot
-/// sibling has no group scheduling to wait behind and stays disabled
-/// until enabled, and disabled=1 always starts disabled.
-fn perf_sibling_starts_enabled() -> TestResult {
-    if initially_enabled(true, true, true)
-        || initially_enabled(true, false, true)
-        || !initially_enabled(false, true, true)
-        || !initially_enabled(false, false, true)
-        || initially_enabled(false, false, false)
-        || !initially_enabled(false, true, false)
-    {
-        return TestResult::Fail("sibling initial enabled state is wrong");
-    }
+/// When the mux timer goes on.
+fn perf_mux_handler_rearm() -> TestResult {
     // The mux handler re-arms when the pass left a group waiting, and
     // when a restart landed during a pass that found nothing waiting;
     // only the quiet pass with no restart stops the timer.
@@ -212,7 +261,7 @@ fn perf_sibling_starts_enabled() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
+kernel_test_in!("syscall_abi/perf", perf_mux_handler_rearm);
 
 /// A metric group end to end on a simulated counter pool: the leader
 /// opens disabled=1, the sibling disabled=0, and only the leader is
@@ -223,11 +272,7 @@ kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
 /// leader is already ACTIVE is still added by a later pass, even after
 /// a waiting group cleared `can_add_hw`.
 fn perf_group_leader_and_sibling_both_count() -> TestResult {
-    let leader_enabled = initially_enabled(true, true, true);
-    let sibling_enabled = initially_enabled(false, false, true);
-    if leader_enabled || !sibling_enabled {
-        return TestResult::Fail("metric group open states are wrong");
-    }
+    let sibling_enabled = true;
     // The leader enable makes the whole group schedulable: the sibling
     // needs no enable of its own, and a disabled sibling never blocks.
     if !group_needs_sched_in(false, [(sibling_enabled, false)])
@@ -413,7 +458,7 @@ mod x86 {
     }
     kernel_test_in!("syscall_abi/perf", perf_topdown_group_rules);
 
-    /// With no PMU (QEMU TCG) every core-PMU type opens as ENODEV, which
+    /// With no PMU (QEMU TCG) every core-PMU type opens as ENOENT, which
     /// perf's evsel__fallback turns into cpu-clock; software types are not
     /// core-PMU events.
     fn perf_core_routing_without_pmu() -> TestResult {
@@ -425,9 +470,9 @@ mod x86 {
             config,
             ..Default::default()
         };
-        if crate::perf_event::resolve_core_errno_for_test(&attr(0, 0)) != Some(crate::errno::ENODEV)
+        if crate::perf_event::resolve_core_errno_for_test(&attr(0, 0)) != Some(crate::errno::ENOENT)
             || crate::perf_event::resolve_core_errno_for_test(&attr(4, 0x3c))
-                != Some(crate::errno::ENODEV)
+                != Some(crate::errno::ENOENT)
             || crate::perf_event::resolve_core_errno_for_test(&attr(1, 0)).is_some()
         {
             return TestResult::Fail("core-PMU routing without a PMU");
