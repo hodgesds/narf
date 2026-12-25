@@ -114,9 +114,15 @@ fn the_namespace_ends_at_its_root() -> Result<(), &'static str> {
     check(
         stat(c"../mark") == Some(0)
             && stat(c"../../../mark") == Some(0)
-            && stat(c"sub/../../../mark") == Some(0)
             && stat(c"../../abi-ns-root") == Some(ENOENT),
         "a .. from the working directory led out of the mount namespace",
+    )?;
+    // Linux v7.3 fs/namei.c::follow_dotdot checks the task's root
+    // at each step. Entering sub reaches that root even though the
+    // walk began at a working directory outside it.
+    check(
+        stat(c"sub/../../../mark") == Some(ENOENT),
+        "a .. climbed past the task root after entering it from cwd",
     )?;
     for up in [c"..", c"../..", c"../../../.."] {
         check(
