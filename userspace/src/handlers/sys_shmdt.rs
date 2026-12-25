@@ -84,7 +84,7 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
         };
         let mut cursor = base;
         while cursor < end {
-            let Some(region) = as_ref.lookup(VirtAddr::new(cursor)) else {
+            let Some(region) = as_ref.mapping_at(VirtAddr::new(cursor)) else {
                 ctx.set_return(errno_ret(EINVAL));
                 return;
             };

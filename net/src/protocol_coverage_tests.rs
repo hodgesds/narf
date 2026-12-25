@@ -602,6 +602,68 @@ kernel_test_in!(
     smoke_cov_ipv4_source_must_be_another_host_s
 );
 
+// Every packet dropped for its addresses is counted, and logged in Linux's
+// words where `log_martians` is on; one for a group is neither.
+fn smoke_cov_ipv4_log_martians() -> TestResult {
+    use crate::ip_local::{MARTIAN_DESTINATIONS, MARTIAN_SOURCES};
+    const IFACE: &str = "cov-lo3";
+    const PORT: u16 = 30_213;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    // What the packet logged, and what it added to the two counts.
+    let drop_one = |src: [u8; 4], dst: [u8; 4]| {
+        let counts = || {
+            (
+                MARTIAN_SOURCES.load(Ordering::Relaxed),
+                MARTIAN_DESTINATIONS.load(Ordering::Relaxed),
+            )
+        };
+        let (from, before) = (narf_console::klog::next_seq(), counts());
+        receive_on(IFACE, &udp_packet(src, dst, PORT));
+        let text = narf_console::klog::text_since(from);
+        let after = counts();
+        (
+            alloc::string::String::from_utf8_lossy(&text).into_owned(),
+            (after.0 - before.0, after.1 - before.1),
+        )
+    };
+    let result = (|| {
+        let (text, counted) = drop_one(LO_LOCAL, LO_LOCAL);
+        if counted != (1, 0) || text.contains("martian") {
+            return TestResult::Fail("without log_martians a packet is only counted");
+        }
+        narf_lib::sysctl::ipv4::set_device_log_martians(IFACE, 1);
+        let (text, counted) = drop_one(LO_LOCAL, LO_LOCAL);
+        if counted != (1, 0)
+            || !text
+                .contains("IPv4: martian source (src=10.0.79.15, dst=10.0.79.15, dev=cov-lo3)\n")
+            || !text.contains("ll header: 00000000: 02 00 00 00 7c 01 02 00 00 00 7c 02 08 00\n")
+        {
+            return TestResult::Fail("a martian source is not logged as on Linux");
+        }
+        let (text, counted) = drop_one(LO_PEER, LOOPBACK);
+        if counted != (0, 1)
+            || !text
+                .contains("IPv4: martian destination (src=10.0.79.2, dst=127.0.0.1, dev=cov-lo3)\n")
+        {
+            return TestResult::Fail("a martian destination is not logged as on Linux");
+        }
+        // 0.0.0.0 is looked at before the loopback block.
+        if drop_one([0; 4], LOOPBACK).1 != (1, 0) || drop_one(LOOPBACK, [0; 4]).1 != (0, 1) {
+            return TestResult::Fail("a packet was counted for the wrong address");
+        }
+        let (text, counted) = drop_one(LO_LOCAL, [239, 1, 2, 3]);
+        if counted != (0, 0) || text.contains("martian") {
+            return TestResult::Fail("a packet for a group was counted or logged");
+        }
+        TestResult::Pass
+    })();
+    crate::iface::unregister(IFACE);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    cov_drain();
+    result
+}
+kernel_test_in!("net/coverage/ipv4", smoke_cov_ipv4_log_martians);
+
 // Another namespace's own `lo` carries its loopback traffic.
 fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
     use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4};

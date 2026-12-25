@@ -28,8 +28,9 @@
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
-//! | `conf/{all,<dev>}/accept_local` | `net::ip_local::is_martian`, ARP input |
+//! | `conf/{all,<dev>}/accept_local` | `net::ip_local::martian`, ARP input |
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
+//! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
 //! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
 //! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
@@ -567,6 +568,18 @@ pub fn register_all() {
         path: "net/ipv4/conf/default/route_localnet",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/log_martians",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/log_martians",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1409,15 +1422,17 @@ enum DevKey {
     RpFilter,
     AcceptLocal,
     RouteLocalnet,
+    LogMartians,
 }
 
 impl DevKey {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         DevKey::Forwarding,
         DevKey::SendRedirects,
         DevKey::RpFilter,
         DevKey::AcceptLocal,
         DevKey::RouteLocalnet,
+        DevKey::LogMartians,
     ];
 
     fn name(self) -> &'static str {
@@ -1427,6 +1442,7 @@ impl DevKey {
             DevKey::RpFilter => "rp_filter",
             DevKey::AcceptLocal => "accept_local",
             DevKey::RouteLocalnet => "route_localnet",
+            DevKey::LogMartians => "log_martians",
         }
     }
 
@@ -1437,6 +1453,7 @@ impl DevKey {
             DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
+            DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
         }
     }
 
@@ -1449,6 +1466,7 @@ impl DevKey {
             DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
+            DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
         }
     }
 }
