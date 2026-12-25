@@ -75,6 +75,7 @@ use crate::i2c_hid_touch::{
     PenPumpState, PtpPumpState, TouchPumpState,
 };
 
+mod apple;
 mod battery;
 mod codes;
 mod keys;
@@ -91,6 +92,10 @@ use special::Special;
 /// Offer this driver to devices whose transport asks for one.
 pub fn register_initcalls() {
     hid_device::set_probe(probe);
+    narf_init::register(narf_init::Stage::Subsys, "hid-apple-params", || {
+        apple::register_module_params();
+        narf_init::InitResult::Ok
+    });
 }
 
 /// A usage as Linux writes it: the page above, the id below.

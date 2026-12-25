@@ -14,8 +14,9 @@
 //! From Linux `drivers/hid/`: `hid-asus.c`, `hid-cherry.c`, `hid-chicony.c`,
 //! `hid-lenovo.c`, `hid-lg.c`, `hid-monterey.c`, `hid-petalynx.c`,
 //! `hid-samsung.c`, `hid-sunplus.c`, `hid-topseed.c` and `hid-zydacron.c`;
-//! adapted December 2026. Microsoft's are in [`microsoft`], and what is odd
-//! about wheels and buttons in [`wheels`](super::wheels).
+//! adapted December 2026. Apple's are in [`apple`], Microsoft's in
+//! [`microsoft`], and what is odd about wheels and buttons in
+//! [`wheels`](super::wheels).
 
 use alloc::boxed::Box;
 
@@ -23,6 +24,7 @@ use narf_hid::descriptor::{Field, FieldFlags};
 use narf_hid::quirks::{self, Id, BUS_BLUETOOTH, BUS_USB};
 use narf_input::hid_device::HidInfo;
 
+use super::apple;
 use super::codes::*;
 use super::microsoft;
 use super::wheels::{ButtonKeyboard, Repeating, ScrollPoint, TiltWheel};
@@ -397,6 +399,9 @@ pub(super) fn of(info: &HidInfo) -> Option<Box<dyn Special>> {
     };
     if !quirks::takes_special_driver(id) {
         return None;
+    }
+    if let Some(driver) = apple::of(id, info) {
+        return Some(Box::new(driver));
     }
     if id.vendor == 0x045e {
         if let Some(driver) = microsoft::of(id) {

@@ -1150,6 +1150,103 @@ fn smoke_hid_special_tilt_wheel() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_tilt_wheel);
 
+/// An Apple keyboard: the boot report with the Fn key in place of the
+/// reserved byte.
+fn apple_keyboard() -> Vec<u8> {
+    let mut descriptor = keyboard(None);
+    let reserved = descriptor
+        .windows(6)
+        .position(|w| w == [0x95, 0x01, 0x75, 0x08, 0x81, 0x01])
+        .unwrap_or(0);
+    let boot = descriptor.splice(
+        reserved..reserved + 6,
+        [
+            0x95, 0x01, 0x75, 0x01, 0x06, 0xff, 0x00, 0x09, 0x03, 0x81, 0x02, 0x75, 0x07, 0x81,
+            0x03,
+        ],
+    );
+    drop(boot);
+    descriptor
+}
+
+fn smoke_hid_special_apple_fn_key() -> TestResult {
+    run(|| {
+        const FN: u16 = 0x1d0;
+        // Aluminium keyboard: F1 is the brightness key unless Fn is down.
+        let rig = usb(0x05ac, 0x0220, apple_keyboard());
+        let client = rig.client(0)?;
+        check(client.node().caps.keybit.get(FN), "KEY_FN is a key")?;
+        check(
+            rig.after(&client, &[0, 0, 0x3a, 0, 0, 0, 0, 0])
+                == [scan(0x7_003a), (EV_KEY, 224, 1), SYN],
+            "F1 dims the screen",
+        )?;
+        // Fn goes down while it is held: it is released as what it was.
+        check(
+            rig.after(&client, &[0, 1, 0x3a, 0, 0, 0, 0, 0])
+                == [scan(0xff_0003), (EV_KEY, FN, 1), SYN],
+            "Fn is down",
+        )?;
+        check(
+            rig.after(&client, &[0, 1, 0, 0, 0, 0, 0, 0])
+                == [scan(0x7_003a), (EV_KEY, 224, 0), SYN],
+            "the key is released as what it was pressed as",
+        )?;
+        check(
+            rig.after(&client, &[0, 1, 0x3a, 0x2a, 0, 0, 0, 0])
+                == [
+                    scan(0x7_003a),
+                    (EV_KEY, 59, 1),
+                    scan(0x7_002a),
+                    (EV_KEY, 111, 1),
+                    SYN,
+                ],
+            "with Fn it is F1, and Backspace is Delete",
+        )?;
+        drop((client, rig));
+
+        // The descriptor is no Apple keyboard's anywhere else.
+        let rig = usb(0x1234, 0x5678, apple_keyboard());
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[0, 0, 0x3a, 0, 0, 0, 0, 0])
+                == [scan(0x7_003a), (EV_KEY, 59, 1), SYN],
+            "F1 of another keyboard",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_apple_fn_key);
+
+/// Num Lock on an older laptop: letters are the number pad.
+fn smoke_hid_special_apple_number_pad() -> TestResult {
+    run(|| {
+        let rig = usb(0x05ac, 0x0217, apple_keyboard());
+        let client = rig.client(0)?;
+        set_led(&client, led::LED_NUML, 1);
+        let _ = read(&client);
+        check(
+            rig.after(&client, &[0, 0, 0x0d, 0, 0, 0, 0, 0])
+                == [scan(0x7_000d), (EV_KEY, 79, 1), SYN],
+            "J is 1",
+        )?;
+        set_led(&client, led::LED_NUML, 0);
+        let _ = read(&client);
+        check(
+            rig.after(&client, &[0; 8]) == [scan(0x7_000d), (EV_KEY, 79, 0), SYN],
+            "and is released as 1 after Num Lock is off",
+        )?;
+        check(
+            rig.after(&client, &[0, 0, 0x0d, 0, 0, 0, 0, 0])
+                == [scan(0x7_000d), (EV_KEY, 36, 1), SYN],
+            "then it is J",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_special_apple_number_pad
+);
+
 /// ThinkPad Ultrabook Keyboard: sixteen keys of one usage, each known by its
 /// place.
 fn smoke_hid_special_keys_by_place() -> TestResult {

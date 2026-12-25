@@ -383,7 +383,8 @@ USB HID on every host controller and `/dev/uhid` (Bluetooth LE among others).
 I2C-HID and the USB touch pads and tablets keep their own decoders. As Linux
 with `HID_QUIRK_INPUT_PER_APP`, each application collection is one evdev node,
 with system and consumer controls joined to a keyboard's; `MULTI_INPUT` makes
-it one for each report id. The flags `HIDINPUT_FORCE`, `SKIP_OUTPUT_REPORTS`, `BADPAD`, `X_INVERT`,
+it one for each report id, and a device with a driver of its maker has one for
+all. The flags `HIDINPUT_FORCE`, `SKIP_OUTPUT_REPORTS`, `BADPAD`, `X_INVERT`,
 `Y_INVERT`, `INCREMENT_USAGE_ON_DUPLICATE` and `NOGET` do what they do in
 Linux. Usages map to event codes
 as in `hidinput_configure_usage`, reports to events as in
@@ -403,6 +404,17 @@ reports `REL_*_HI_RES` in 120ths of a detent. A battery is
 one that arrives meanwhile waits for it. Fingers that a touch device stops
 reporting are released after `STICKY_FINGERS_TIMEOUT_MS`, for the classes that
 have it. The differences from Linux are listed at the top of the file.
+
+`hid_generic::special` is what Linux's drivers for single makers' devices do
+with usages and reports (`input_mapping`, `input_mapped`, `raw_event`,
+`event`): a table of keys for Cherry, Chicony, Topseed, Petalynx, Sunplus,
+Monterey, Zydacron, Samsung, Logitech, ASUS and Lenovo devices, the keys of
+ThinkPad tablets by their place, `microsoft` for the Natural and Comfort
+keyboards, presenters and the Surface Dial, `wheels` for mice with one wheel
+usage for two wheels, and `apple` for Fn, the inner number pad and the ISO
+layout, with the parameters `hid_apple.{fnmode,iso_layout,swap_opt_cmd,
+swap_ctrl_cmd,swap_fn_leftctrl}`. `hid.ignore_special_drivers` turns all of it
+off.
 
 ## 6. Dependencies and provenance
 
