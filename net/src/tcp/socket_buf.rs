@@ -54,6 +54,42 @@ pub const DEFAULT_RCV_BUF: usize = 256 * 1024;
 /// Default send buffer size — same convention.
 pub const DEFAULT_SND_BUF: usize = 256 * 1024;
 
+/// Storage that a byte queue keeps when little or nothing is in it.
+const RING_KEPT: usize = 4096;
+
+/// The storage that `ring` should have for `n` more bytes: when they do not fit
+/// twice what it has, but not more than `limit` if they fit in that.
+pub fn ring_capacity_for(ring: &VecDeque<u8>, n: usize, limit: usize) -> usize {
+    let (need, now) = (ring.len() + n, ring.capacity());
+    if need <= now {
+        now
+    } else {
+        need.max(now.saturating_mul(2).min(limit))
+    }
+}
+
+/// Give `ring` storage for `capacity` bytes, if it has less.
+fn ring_reserve(ring: &mut VecDeque<u8>, capacity: usize) {
+    if capacity > ring.capacity() {
+        ring.reserve_exact(capacity - ring.len());
+    }
+}
+
+/// Bytes have left `ring`: free storage of which no more than a quarter is used.
+/// What a queue holds is charged to its socket, and a connection that once had
+/// a large one would hold it for good.
+pub fn ring_trim(ring: &mut VecDeque<u8>) {
+    let (len, capacity) = (ring.len(), ring.capacity());
+    if capacity <= RING_KEPT || len > capacity / 4 {
+        return;
+    }
+    if len == 0 {
+        *ring = VecDeque::new();
+    } else {
+        ring.shrink_to((capacity / 2).max(RING_KEPT));
+    }
+}
+
 /// Send-side byte buffer. `unacked_head_seq` is the sequence
 /// number of `bytes[0]`; bytes ahead of `next_send_offset` are
 /// queued-but-unsent.
@@ -92,10 +128,25 @@ impl SendBuf {
     pub fn write(&mut self, data: &[u8]) -> usize {
         let cap = self.limit.saturating_sub(self.bytes.len());
         let n = data.len().min(cap);
+        self.reserve(self.capacity_for(n));
+        self.push(&data[..n]);
+        n
+    }
+
+    /// Queue all of `data`, whatever the limit.
+    pub fn push(&mut self, data: &[u8]) {
         // One block copy (`skb_copy_to_page_nocache`), not a push per byte:
         // this runs under the connection lock on every `send(2)`.
-        self.bytes.extend(&data[..n]);
-        n
+        self.bytes.extend(data);
+    }
+
+    /// See [`ring_capacity_for`].
+    pub fn capacity_for(&self, n: usize) -> usize {
+        ring_capacity_for(&self.bytes, n, self.limit)
+    }
+
+    pub fn reserve(&mut self, capacity: usize) {
+        ring_reserve(&mut self.bytes, capacity);
     }
 
     /// Bytes of storage currently allocated.
@@ -177,6 +228,7 @@ impl SendBuf {
         let n = n.min(self.bytes.len());
         // Dropping an acknowledged prefix only moves the ring head.
         self.bytes.drain(..n);
+        ring_trim(&mut self.bytes);
         self.unacked_head_seq = self.unacked_head_seq.wrapping_add(n as u32);
         self.sent_offset = self.sent_offset.saturating_sub(n);
         n
@@ -243,13 +295,7 @@ impl RecvBuf {
 
     /// Remaining bytes that fit. Used for the advertised window.
     pub fn free_window(&self) -> u32 {
-        let used = self.in_order.len()
-            + self
-                .out_of_order
-                .iter()
-                .map(|s| s.data.len())
-                .sum::<usize>();
-        self.limit.saturating_sub(used) as u32
+        self.limit.saturating_sub(self.queued()) as u32
     }
 
     /// Receive window to advertise: buffer space past `rcv_nxt`. Out-of-order
@@ -269,7 +315,44 @@ impl RecvBuf {
         // whole of a 64 KiB read while the RX path waited to queue segments.
         let n = self.peek(dst);
         self.in_order.drain(..n);
+        ring_trim(&mut self.in_order);
         n
+    }
+
+    /// See [`ring_capacity_for`]: of the in-order queue.
+    pub fn capacity_for(&self, n: usize) -> usize {
+        ring_capacity_for(&self.in_order, n, self.limit)
+    }
+
+    pub fn reserve(&mut self, capacity: usize) {
+        ring_reserve(&mut self.in_order, capacity);
+    }
+
+    /// Storage of the in-order queue alone.
+    pub fn in_order_capacity(&self) -> usize {
+        self.in_order.capacity()
+    }
+
+    /// Bytes that wait: for the reader, or for those missing before them.
+    pub fn queued(&self) -> usize {
+        self.in_order.len()
+            + self
+                .out_of_order
+                .iter()
+                .map(|s| s.data.len())
+                .sum::<usize>()
+    }
+
+    /// `tcp_prune_ofo_queue`: forget the last out-of-order segment, if it lies
+    /// past `seq`. The peer sends it again.
+    pub fn prune_out_of_order(&mut self, seq: u32) -> bool {
+        match self.out_of_order.last() {
+            Some(last) if seq_gt(last.seq, seq) => {
+                self.out_of_order.pop();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `MSG_PEEK`: copy up to `dst.len()` in-order bytes without consuming

@@ -13,6 +13,7 @@
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
+//! - [`mem`] — what the buffers of a connection may take.
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
@@ -24,6 +25,7 @@
 pub mod autotune;
 pub mod congestion;
 pub mod core;
+pub mod mem;
 pub mod options;
 pub mod port_users;
 pub mod rack;

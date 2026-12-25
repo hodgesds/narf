@@ -272,6 +272,15 @@ impl SkMem {
         }
     }
 
+    /// The socket is closed, and only its connection goes on (TIME-WAIT, whose
+    /// sockets `sockets_allocated` does not have).
+    pub(crate) fn uncount(&mut self) {
+        if let (true, Some(p)) = (self.counted, self.proto.pressure.as_ref()) {
+            p.sockets.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.counted = false;
+    }
+
     /// `tcp_under_memory_pressure`: the protocol or the cgroup is short of
     /// memory.
     pub fn under_pressure(&self) -> bool {
@@ -396,9 +405,7 @@ impl Drop for SkMem {
         if self.pages != 0 {
             self.reduce(self.pages);
         }
-        if let (true, Some(p)) = (self.counted, self.proto.pressure.as_ref()) {
-            p.sockets.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.uncount();
     }
 }
 
@@ -471,6 +478,15 @@ pub struct MemMib {
     /// `LINUX_MIB_TCPMEMORYPRESSURES` and `..._CHRONO`.
     pub tcp_memory_pressures: u64,
     pub tcp_memory_pressures_chrono: u64,
+    /// `LINUX_MIB_PRUNECALLED`, `..._RCVPRUNED` and `..._OFOPRUNED`.
+    pub tcp_prune_called: u64,
+    pub tcp_rcv_pruned: u64,
+    pub tcp_ofo_pruned: u64,
+    /// `LINUX_MIB_TCPRCVQDROP` and `LINUX_MIB_TCPOFODROP`.
+    pub tcp_rcvq_drop: u64,
+    pub tcp_ofo_drop: u64,
+    /// `LINUX_MIB_TCPABORTONMEMORY`.
+    pub tcp_abort_on_memory: u64,
 }
 
 impl MemMib {
@@ -488,6 +504,12 @@ static MIB: PerNet<MemMib> = PerNet::new(MemMib {
     udp6: UdpDrops { rcvbuf: 0, mem: 0 },
     tcp_memory_pressures: 0,
     tcp_memory_pressures_chrono: 0,
+    tcp_prune_called: 0,
+    tcp_rcv_pruned: 0,
+    tcp_ofo_pruned: 0,
+    tcp_rcvq_drop: 0,
+    tcp_ofo_drop: 0,
+    tcp_abort_on_memory: 0,
 });
 
 /// Nothing counts for each packet that is delivered.

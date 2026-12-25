@@ -293,6 +293,16 @@ pub struct SnmpMib {
     pub udp6_in_errors: u64,
     pub udp6_rcvbuf_errors: u64,
     pub udp6_mem_errors: u64,
+
+    // TcpExt, about memory
+    pub tcp_prune_called: u64,
+    pub tcp_rcv_pruned: u64,
+    pub tcp_ofo_pruned: u64,
+    pub tcp_ofo_drop: u64,
+    pub tcp_rcvq_drop: u64,
+    pub tcp_abort_on_memory: u64,
+    pub tcp_memory_pressures: u64,
+    pub tcp_memory_pressures_chrono: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -860,13 +870,21 @@ fn render_netstat(namespace: u64) -> Vec<u8> {
     // Keep the two lists positionally identical: iproute2 and procps parse
     // them by zipping fields rather than by accepting ad-hoc key/value text.
     alloc::format!(
-        "TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps TW TWRecycled TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows ListenDrops TCPTimeouts TCPRetransFail\n\
-TcpExt: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0\n\
+        "TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps TW TWRecycled TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows ListenDrops TCPTimeouts TCPRetransFail TCPAbortOnMemory TCPMemoryPressures TCPMemoryPressuresChrono TCPOFODrop TCPRcvQDrop\n\
+TcpExt: 0 0 0 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 {} {} {} {} {}\n\
 IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts\n\
 IpExt: {} 0 0 0 0 0 0 0 0 0 0 0\n\
 MPTcpExt: MPCapableSYNRX MPCapableSYNTX MPCapableSYNACKRX MPCapableACKRX\n\
 MPTcpExt: 0 0 0 0\n",
+        m.tcp_prune_called,
+        m.tcp_rcv_pruned,
+        m.tcp_ofo_pruned,
         m.tcp_attempt_fails,
+        m.tcp_abort_on_memory,
+        m.tcp_memory_pressures,
+        m.tcp_memory_pressures_chrono,
+        m.tcp_ofo_drop,
+        m.tcp_rcvq_drop,
         m.ip_out_no_routes,
     )
     .into_bytes()
