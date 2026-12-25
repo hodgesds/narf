@@ -2337,12 +2337,21 @@ pub enum ApEvent {
         /// The PDU (≤ 2304 bytes).
         pdu: Vec<u8>,
     },
+    /// `cfg80211_cqm_pktloss_notify`: a station did not acknowledge the last
+    /// `packets` frames.
+    PacketLoss {
+        /// The station.
+        peer: [u8; 6],
+        /// How many frames in a row were lost.
+        packets: u32,
+    },
 }
 
 /// Encode [`OP_AP_EVENT`]: `kind u8 | reserved u8[3]` then, for kind 0
 /// (management), `frequency u32 | signal_present u8 | signal i8 | reserved
 /// u8[2] | frame_len u16 | frame`; for kind 1 (control), `peer[6] |
-/// ethertype u16 (BE) | unencrypted u8 | reserved u8 | pdu_len u16 | pdu`.
+/// ethertype u16 (BE) | unencrypted u8 | reserved u8 | pdu_len u16 | pdu`;
+/// for kind 2 (packet loss), `peer[6] | reserved u8[2] | packets u32`.
 pub fn encode_ap_event(event: &ApEvent) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     match event {
@@ -2380,6 +2389,13 @@ pub fn encode_ap_event(event: &ApEvent) -> Option<Vec<u8>> {
             out.push(0);
             out.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
             out.extend_from_slice(pdu);
+        }
+        ApEvent::PacketLoss { peer, packets } => {
+            out.push(2);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(peer);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&packets.to_le_bytes());
         }
     }
     Some(out)
@@ -2428,6 +2444,18 @@ pub fn decode_ap_event(b: &[u8]) -> Option<ApEvent> {
                 ethertype,
                 unencrypted,
                 pdu: b[pdu..pdu + pdu_len].to_vec(),
+            })
+        }
+        2 => {
+            let peer = take(b, &mut at, 6)?;
+            let _reserved2 = take(b, &mut at, 2)?;
+            let packets = u32_at(b, take(b, &mut at, 4)?);
+            if at != b.len() {
+                return None;
+            }
+            Some(ApEvent::PacketLoss {
+                peer: b[peer..peer + 6].try_into().ok()?,
+                packets,
             })
         }
         _ => None,

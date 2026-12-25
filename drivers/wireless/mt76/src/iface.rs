@@ -1165,9 +1165,13 @@ impl WirelessNetIface for Mt76Iface {
         }
     }
     fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        // `mt792x_sta_statistics`.
         self.ap_station_macs()
             .contains(&peer)
-            .then(narf_wireless::StationInfo::default)
+            .then(|| narf_wireless::StationInfo {
+                tx_failed: crate::mt7921::firmware_transport::boot_ap::station_tx_failed(peer),
+                ..Default::default()
+            })
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_generation()
