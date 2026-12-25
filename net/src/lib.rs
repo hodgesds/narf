@@ -122,6 +122,8 @@ pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_route_tests;
 pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;

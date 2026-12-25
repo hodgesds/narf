@@ -177,6 +177,49 @@ impl<T> PrefixTrie<T> {
         }
     }
 
+    /// Every value, in no order.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.nodes.iter_mut().flat_map(|n| &mut n.items)
+    }
+
+    /// Every value: each prefix after those within it, and otherwise by
+    /// address (`fib6_walk_continue`).
+    pub(crate) fn inner_first(&self) -> Walk<'_, T> {
+        let at = if self.root == NIL {
+            NIL
+        } else {
+            self.innermost(self.root)
+        };
+        Walk {
+            trie: self,
+            at,
+            index: 0,
+            next: Self::next_inner_first,
+        }
+    }
+
+    /// The first prefix from `at` down that has none within it.
+    fn innermost(&self, mut at: u32) -> u32 {
+        loop {
+            at = match self.nodes[at as usize].child {
+                [NIL, NIL] => return at,
+                [NIL, right] => right,
+                [left, _] => left,
+            };
+        }
+    }
+
+    fn next_inner_first(&self, at: u32) -> u32 {
+        let up = self.nodes[at as usize].parent;
+        if up == NIL {
+            return NIL;
+        }
+        match self.nodes[up as usize].child {
+            [left, right] if left == at && right != NIL => self.innermost(right),
+            _ => up,
+        }
+    }
+
     /// Every value: by address, and of the prefixes that start with the same
     /// address the longest first (`leaf_walk_rcu` over leaves whose aliases
     /// are sorted by `fa_slen`).

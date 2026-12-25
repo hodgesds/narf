@@ -384,10 +384,11 @@ fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
 /// (`addrconf_get_prefix_route`), and whether there is one of somebody else.
 fn prefix_routes(net_ns_id: u64, addr: &Ipv6IfAddr) -> (Option<Route>, bool) {
     let prefix = prefix_of(&addr.addr, addr.prefix_len);
-    let (own, others): (Vec<Route>, Vec<Route>) = route::list_all_in(net_ns_id)
-        .into_iter()
-        .filter(|r| r.iface == addr.iface && r.prefix == prefix && r.prefix_len == addr.prefix_len)
-        .partition(|r| r.protocol == route::RTPROT_KERNEL && r.gateway.is_none());
+    let (own, others): (Vec<Route>, Vec<Route>) =
+        route::list_prefix_in(net_ns_id, &prefix, addr.prefix_len)
+            .into_iter()
+            .filter(|r| r.iface == addr.iface)
+            .partition(|r| r.protocol == route::RTPROT_KERNEL && r.gateway.is_none());
     (own.into_iter().next(), !others.is_empty())
 }
 
