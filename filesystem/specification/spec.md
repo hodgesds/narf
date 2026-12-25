@@ -481,11 +481,13 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   exists: there is no cycle-counter or timer fallback, and a
   present-but-refusing higher rung (starvation or health latch) is
   never routed around via a weaker draw.
-- Every request replaces the pool's key (`crng_fast_key_erasure`), and the
-  pool's lock is held for one block of the cipher whatever the request's
-  length. The first request after the seed is a minute old
-  (`crng_reseed_interval`: sooner in the first two minutes), or after 1 MiB of
-  output, reseeds the pool. Reseeds draw from the pool's own class only and
+- Every processor answers from a key of its own, drawn from the pool's after
+  each seed (`crng_make_state`; processors beyond 64 share). Every request
+  replaces that key (`crng_fast_key_erasure`), and its lock is held for one block
+  of the cipher whatever the request's length. A work item reseeds the pool when
+  the seed is a minute old (`crng_reseed_interval`: sooner in the first two
+  minutes); a request that comes first does, and one after 1 MiB of output, of
+  which every processor reports 128 KiB at a time. Reseeds draw from the pool's own class only and
   never downgrade it; a failed reseed leaves the pool serving from its
   existing key, counted in `PoolState::reseed_failures`.
 - `csprng::add_vmfork_randomness(id)` is for a virtual machine that is a copy:

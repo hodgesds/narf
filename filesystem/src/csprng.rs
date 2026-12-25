@@ -9,20 +9,22 @@
 //!
 //! # Design
 //!
-//! The pool is one 256-bit ChaCha20 key. Every request takes a block of the
-//! key's stream under the lock: its first half is the next key, and the rest,
-//! with the blocks that follow, is what the request gets, made after the lock
-//! is dropped ([`Stream`]). So the lock is held for one block whatever the size
-//! of the request, and what is left in memory after it says nothing about its
-//! bytes or earlier ones (Linux `crng_fast_key_erasure`).
+//! The pool is one 256-bit ChaCha20 key, and every processor has a key of its
+//! own that is drawn from it after each seed ([`CpuCrng`], Linux
+//! `crng_make_state`). Every request takes a block of its processor's key stream
+//! under that key's lock: its first half is the next key, and the rest, with the
+//! blocks that follow, is what the request gets, made after the lock is dropped
+//! ([`Stream`]). So the lock is held for one block whatever the size of the
+//! request, and what is left in memory after it says nothing about its bytes or
+//! earlier ones (Linux `crng_fast_key_erasure`).
 //!
 //! The pool is seeded from hardware entropy through `narf-crypto`'s
 //! entropy surface — the tree has exactly one entropy truth, and it is
 //! not probed privately here (issue #1026). It is seeded again after a
 //! minute, sooner in the first two minutes (`crng_reseed_interval`), and after
 //! `RESEED_THRESHOLD` bytes; on each reseed another 32 bytes of hardware
-//! entropy are mixed in via XOR into the key. Linux's work item reseeds on
-//! time; here the first request after that does.
+//! entropy are mixed in via XOR into the key. A work item reseeds on time, as
+//! Linux's does; a request that comes when the seed is too old does it itself.
 //!
 //! # Seed discipline — the floor (issue #1026)
 //!
@@ -119,7 +121,8 @@
 //!
 //! # Thread safety
 //!
-//! The global pool is protected by an `IrqSafeSpinLock`. Each `fill`
+//! The global pool and the key of each processor have an `IrqSafeSpinLock`; the
+//! pool's is taken inside a processor's, never the other way round. Each `fill`
 //! call locks, takes a key, and unlocks before it generates bytes.
 //! Entropy draws (which may spin in the RDSEED bounded-retry loop, and
 //! run the 90B startup test on first use) are performed with the pool
@@ -136,9 +139,10 @@
 //! GPL-2.0-or-later — NARF is GPL-2.0-or-later as of 2026-05-20.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use zeroize::Zeroize;
 
 // ── Reseed threshold ─────────────────────────────────────────────────────────
@@ -544,8 +548,6 @@ struct PoolState {
     /// `inner.bytes_since_reseed` value at which a failed reseed may
     /// be retried.
     reseed_blocked_until: usize,
-    /// When the pool was last seeded, or a reseed that was due was put off.
-    seeded_at_ns: u64,
 }
 
 /// `crng_reseed_interval`: how old a seed may get `uptime_ns` after boot. A
@@ -567,13 +569,7 @@ impl PoolState {
             class: None,
             reseed_failures: 0,
             reseed_blocked_until: 0,
-            seeded_at_ns: 0,
         }
-    }
-
-    /// Whether the seed is too old at `now_ns`.
-    fn seed_is_old(&self, now_ns: u64) -> bool {
-        now_ns.saturating_sub(self.seeded_at_ns) >= reseed_interval_ns(now_ns)
     }
 
     /// A reseed is due when the byte threshold is reached and a
@@ -646,6 +642,111 @@ fn fill_pool(
 // ── Global pool ──────────────────────────────────────────────────────────────
 
 static POOL: IrqSafeSpinLock<PoolState> = IrqSafeSpinLock::new(PoolState::uninit());
+
+/// `base_crng.generation`: another number whenever something went into the
+/// pool's key. Changed under the pool's lock.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// When the next seed is due.
+static RESEED_AT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `crngs`: the key of one processor.
+struct CpuCrng {
+    inner: CsprngInner,
+    /// The [`GENERATION`] of the pool that the key is from; 0 for none.
+    generation: u64,
+}
+
+impl CpuCrng {
+    const fn new() -> Self {
+        Self {
+            inner: CsprngInner::uninit(),
+            generation: 0,
+        }
+    }
+
+    /// `crng_make_state`: the stream for a request of `len` bytes. The key is
+    /// drawn from `pool` first when that was seeded since, and after a slice of
+    /// output, which then counts towards the pool's next seed. Also returns
+    /// whether it was.
+    fn draw(
+        &mut self,
+        pool: &IrqSafeSpinLock<PoolState>,
+        generation: &AtomicU64,
+        len: usize,
+    ) -> (Stream, bool) {
+        let drawn = self.inner.bytes_since_reseed;
+        let renew =
+            self.generation != generation.load(Ordering::Acquire) || drawn >= RESEED_RETRY_SLICE;
+        if renew {
+            let mut key = [0u8; 32];
+            {
+                let mut pool = pool.lock();
+                pool.inner.bytes_since_reseed = pool.inner.bytes_since_reseed.saturating_add(drawn);
+                pool.inner.fill(&mut key);
+                self.generation = generation.load(Ordering::Acquire);
+            }
+            self.inner.seed(&key);
+            wipe(&mut key);
+        }
+        (self.inner.draw(len), renew)
+    }
+}
+
+/// On a cache line of its own.
+#[repr(align(64))]
+struct CpuSlot(IrqSafeSpinLock<CpuCrng>);
+
+/// Processors beyond this many share the slots.
+const CPU_SLOTS: usize = 64;
+
+static CPU_CRNGS: [CpuSlot; CPU_SLOTS] =
+    [const { CpuSlot(IrqSafeSpinLock::new(CpuCrng::new())) }; CPU_SLOTS];
+
+/// `next_reseed`.
+static NEXT_RESEED: DelayedWork = DelayedWork::new(WorkFn::Sync(reseed_work), false);
+
+fn reseed_work(_: WorkRef) {
+    if is_seeded() && seed_is_old() {
+        let _ = global_seed_attempt();
+    }
+    schedule_reseed();
+}
+
+/// Have the work item seed the pool when that is due. The first seed starts
+/// it; after that it queues itself.
+#[cold]
+fn schedule_reseed() {
+    const SECOND: u64 = 1_000_000_000;
+    if !is_seeded() {
+        return;
+    }
+    let now = narf_time::monotonic_ns();
+    let wait = match RESEED_AT_NS.load(Ordering::Relaxed).saturating_sub(now) {
+        // Due, but the hardware RNG has not fed enough for it: look again
+        // later. A request may come first.
+        0 => reseed_interval_ns(now),
+        left => left.max(SECOND),
+    };
+    // SAFETY: the delayed work is a static.
+    unsafe {
+        workqueue::queue_delayed_work(
+            workqueue::system_unbound_wq(),
+            &NEXT_RESEED,
+            narf_time::timer::ns_to_jiffies(wait),
+        )
+    };
+}
+
+/// The pool was seeded, or a seed that was due failed: the next one is due when
+/// this one is old.
+fn seed_from_now() {
+    let now = narf_time::monotonic_ns();
+    RESEED_AT_NS.store(
+        now.saturating_add(reseed_interval_ns(now)),
+        Ordering::Relaxed,
+    );
+}
 
 /// `true` after the pool's first seed; part of filesystem's public
 /// contract (kernel-test assertions read it directly). The pool never
@@ -806,6 +907,10 @@ fn publish_class(class: SeedClass) {
              from a hardware RNG device (DEGRADED class, #1074)\n",
         );
     }
+    if previous == 0 {
+        // `crng_reseed` queues the next one.
+        schedule_reseed();
+    }
 }
 
 /// One seed attempt against the global pool, drawing through
@@ -848,8 +953,9 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
             {
                 let mut pool = POOL.lock();
                 pool.install(&seed, class);
-                pool.seeded_at_ns = narf_time::monotonic_ns();
+                GENERATION.fetch_add(1, Ordering::AcqRel);
             }
+            seed_from_now();
             wipe(&mut seed);
             publish_class(class);
             Ok(class)
@@ -859,8 +965,8 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
             match pool.class {
                 Some(class) => {
                     pool.note_reseed_failure();
-                    pool.seeded_at_ns = narf_time::monotonic_ns();
                     drop(pool);
+                    seed_from_now();
                     log_reseed_failure_once();
                     Ok(class)
                 }
@@ -902,12 +1008,19 @@ pub fn try_fill(buf: &mut [u8]) -> Result<(), CsprngError> {
     if buf.is_empty() {
         return Ok(());
     }
-    if !is_seeded() || reseed_due() {
+    if !is_seeded() || seed_is_old() {
         global_seed_attempt()?;
     }
     // The guard goes with the statement: the bytes are made without it.
-    let mut stream = POOL.lock().inner.draw(buf.len());
+    let (mut stream, renewed) = CPU_CRNGS[narf_lib::percpu::current_cpu() % CPU_SLOTS]
+        .0
+        .lock()
+        .draw(&POOL, &GENERATION, buf.len());
     stream.fill(buf);
+    // Only then has the pool's own count changed.
+    if renewed && POOL.lock().reseed_due() {
+        let _ = global_seed_attempt();
+    }
     Ok(())
 }
 
@@ -933,6 +1046,7 @@ pub fn reseed() -> Result<(), CsprngError> {
     let class = {
         let mut pool = POOL.lock();
         pool.inner.mix(&mixed);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
         pool.class
     };
     wipe(&mut mixed);
@@ -992,15 +1106,11 @@ pub fn add_vmfork_randomness(id: &[u8]) {
     }
 }
 
-/// Whether the seeded pool is to be seeded again first. One that lives on a
-/// hardware RNG device waits until that has fed enough.
-fn reseed_due() -> bool {
-    let now = narf_time::monotonic_ns();
-    let (due, old, class) = {
-        let pool = POOL.lock();
-        (pool.reseed_due(), pool.seed_is_old(now), pool.class)
-    };
-    due || (old && (class != Some(SeedClass::HwRng) || hwrng_input::seed_ready()))
+/// Whether the seeded pool's seed is too old. One that lives on a hardware RNG
+/// device waits until that has fed enough.
+fn seed_is_old() -> bool {
+    narf_time::monotonic_ns() >= RESEED_AT_NS.load(Ordering::Relaxed)
+        && (seed_class() != Some(SeedClass::HwRng) || hwrng_input::seed_ready())
 }
 
 /// Fill `buf` whatever the state of the pool (`get_random_bytes`): from the
@@ -1061,7 +1171,11 @@ fn fill_unseeded(buf: &mut [u8]) {
 /// and refusal paths from a known state.
 #[doc(hidden)]
 pub fn __test_unseed() {
-    *POOL.lock() = PoolState::uninit();
+    {
+        let mut pool = POOL.lock();
+        *pool = PoolState::uninit();
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
     CSPRNG_SEEDED.store(false, Ordering::Release);
     SEED_CLASS_CODE.store(0, Ordering::Release);
     LAST_SOURCE.store(255, Ordering::Release);

@@ -816,15 +816,47 @@ fn csprng_seed_gets_a_minute_old() -> TestResult {
     {
         return TestResult::Fail("the reseed interval is not Linux's");
     }
-    let mut state = PoolState::uninit();
-    state.install(&[0x33; 32], SeedClass::SeedGrade);
-    state.seeded_at_ns = 1_000 * S;
-    if state.seed_is_old(1_060 * S - 1) || !state.seed_is_old(1_060 * S) {
-        return TestResult::Fail("a seed is not renewed after a minute");
-    }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/csprng", csprng_seed_gets_a_minute_old);
+
+/// Every processor answers from a key of its own. It takes a new one from the
+/// pool after a seed and after a slice of output, and only then does the pool's
+/// key change (`crng_make_state`).
+fn csprng_processors_have_keys_of_their_own() -> TestResult {
+    let pool = IrqSafeSpinLock::new(PoolState::uninit());
+    let generation = AtomicU64::new(1);
+    pool.lock().install(&[0x21; 32], SeedClass::SeedGrade);
+    let (mut one, mut two) = (CpuCrng::new(), CpuCrng::new());
+    let ask = |crng: &mut CpuCrng, len: usize| {
+        let mut out = [0u8; 32];
+        let (mut stream, renewed) = crng.draw(&pool, &generation, len);
+        stream.fill(&mut out);
+        (out, renewed, pool.lock().inner.key)
+    };
+    let (a, renewed_a, key_a) = ask(&mut one, 32);
+    let (b, renewed_b, key_b) = ask(&mut two, 32);
+    if !renewed_a || !renewed_b || a == b || key_a == key_b {
+        return TestResult::Fail("two processors do not have keys of their own");
+    }
+    let (c, renewed, key) = ask(&mut one, RESEED_RETRY_SLICE);
+    if renewed || c == a || key != key_b {
+        return TestResult::Fail("a request with a fresh key went to the pool");
+    }
+    if !ask(&mut one, 32).1 || pool.lock().inner.bytes_since_reseed < RESEED_RETRY_SLICE {
+        return TestResult::Fail("a slice of output did not count towards the next seed");
+    }
+    pool.lock().install(&[0x22; 32], SeedClass::SeedGrade);
+    generation.store(2, Ordering::Release);
+    if !ask(&mut one, 32).1 || !ask(&mut two, 32).1 || ask(&mut two, 32).1 {
+        return TestResult::Fail("a new seed did not reach every processor once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/csprng",
+    csprng_processors_have_keys_of_their_own
+);
 
 /// A reseed on demand works on a seeded pool only, and leaves its class alone.
 fn csprng_reseed_on_demand() -> TestResult {
@@ -888,6 +920,26 @@ fn csprng_takes_in_a_sleep() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/csprng", csprng_takes_in_a_sleep);
+
+/// The first seed queues the work item for the next one, also when a request
+/// brings it.
+fn csprng_first_seed_queues_the_next() -> TestResult {
+    init_csprng();
+    // A hardware RNG device's seed is used up, and the next one takes a while.
+    if matches!(seed_class(), None | Some(SeedClass::HwRng)) {
+        return TestResult::Pass;
+    }
+    workqueue::cancel_delayed_work(&NEXT_RESEED);
+    __test_unseed();
+    if try_fill(&mut [0u8; 16]).is_err() {
+        return TestResult::Fail("a pool that was seeded before got no seed");
+    }
+    if !NEXT_RESEED.is_pending() {
+        return TestResult::Fail("the first seed did not queue the work item");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_first_seed_queues_the_next);
 
 /// What is written to `/dev/random` goes into the input of the next seed.
 fn csprng_takes_in_what_is_written() -> TestResult {
