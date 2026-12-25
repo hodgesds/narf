@@ -4880,7 +4880,11 @@ fn smoke_poll_death_releases_the_polled_files() -> TestResult {
         events: narf_filesystem::POLL_IN as u16,
         revents: 0,
     }];
-    crate::poll::install_poll_files(TID, &fds);
+    if crate::poll::install_poll_files(TID, &fds).is_err() {
+        crate::task::release_task(TID);
+        crate::fd::__test_reset();
+        return TestResult::Fail("no memory for the files of a poll");
+    }
     let held = !task.poll_files.lock().is_empty();
     let early = CLOSED.load(Ordering::Acquire);
 
