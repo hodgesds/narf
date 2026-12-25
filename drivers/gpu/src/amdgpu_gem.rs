@@ -1559,6 +1559,7 @@ fn free_backing(backing: &Backing, byte_len: u64) {
     if let Backing::System(chunks) = backing {
         free_chunks(chunks);
         GTT_USED.fetch_sub(byte_len, Ordering::Relaxed);
+        SYSTEM_USED.fetch_sub(byte_len, Ordering::Relaxed);
     }
 }
 
@@ -2775,12 +2776,15 @@ impl GemState {
     }
 }
 
-/// Bytes of system memory GEM buffers hold, against [`gtt_limit`].
+/// Bytes of system memory GEM buffers hold.
 static GTT_USED: AtomicU64 = AtomicU64::new(0);
+/// Bytes of system memory GEM buffers and page tables hold, against
+/// [`gtt_limit`].
+static SYSTEM_USED: AtomicU64 = AtomicU64::new(0);
 
-/// How much system memory GEM buffers may hold in all: half of RAM, TTM's
-/// default page limit (ttm_tt_pages_limit), which amdgpu also reports as
-/// its GTT size.
+/// How much system memory GEM buffers and page tables may hold in all: half of
+/// RAM, TTM's default page limit (ttm_tt_pages_limit), which amdgpu also
+/// reports as its GTT size.
 pub fn gtt_limit() -> u64 {
     (narf_memory::frame::stats().total as u64 * PAGE_SIZE) / 2
 }
@@ -2788,6 +2792,29 @@ pub fn gtt_limit() -> u64 {
 /// Bytes of system memory GEM buffers hold now.
 pub fn gtt_used() -> u64 {
     GTT_USED.load(Ordering::Relaxed)
+}
+
+/// Count `bytes` against [`gtt_limit`]; `NoSpace` beyond it.
+fn charge_system(bytes: u64) -> Result<(), FsError> {
+    let limit = gtt_limit();
+    SYSTEM_USED
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|&total| total <= limit)
+        })
+        .map(|_| ())
+        .map_err(|_| FsError::NoSpace)
+}
+
+/// Count a page table of `bytes`. Linux's are buffers (`amdgpu_vm_pt_create`),
+/// so TTM's page limit bounds them together with the clients' own. ENOMEM
+/// beyond it.
+pub(crate) fn charge_table(bytes: u64) -> Result<(), FsError> {
+    charge_system(bytes).map_err(|_| FsError::OutOfMemory)
+}
+
+/// A page table that [`charge_table`] counted is freed.
+pub(crate) fn uncharge_table(bytes: u64) {
+    SYSTEM_USED.fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Return buddy blocks to the allocator.
@@ -2848,12 +2875,7 @@ fn alloc_blocks(
 /// ([`alloc_blocks`]), within the GTT limit.
 fn alloc_system(pages: u64) -> Result<Vec<(u64, u8)>, FsError> {
     let bytes = pages * PAGE_SIZE;
-    let limit = gtt_limit();
-    GTT_USED
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(bytes).filter(|&total| total <= limit)
-        })
-        .map_err(|_| FsError::NoSpace)?;
+    charge_system(bytes)?;
     let chunks = alloc_blocks(
         pages,
         narf_memory::buddy::MAX_ORDER,
@@ -2865,8 +2887,9 @@ fn alloc_system(pages: u64) -> Result<Vec<(u64, u8)>, FsError> {
         |phys, order| free_chunks(&[(phys, order)]),
     )
     .inspect_err(|_| {
-        GTT_USED.fetch_sub(bytes, Ordering::Relaxed);
+        SYSTEM_USED.fetch_sub(bytes, Ordering::Relaxed);
     })?;
+    GTT_USED.fetch_add(bytes, Ordering::Relaxed);
     // Zero before userspace or the GPU can see it. This is not optional:
     // the pages come from the kernel's own allocator and may hold anything.
     for &(phys, order) in &chunks {

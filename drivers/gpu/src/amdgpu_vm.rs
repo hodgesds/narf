@@ -29,7 +29,8 @@
 //!
 //! Tables live where `amdgpu_vm_pt_create` puts them: in VRAM on a card that
 //! registered a [`TableHeap`] (a dGPU; written through the BAR and committed
-//! with an HDP flush, `amdgpu_vm_cpu_commit`), else in system RAM.
+//! with an HDP flush, `amdgpu_vm_cpu_commit`), else in system RAM. How they are
+//! filled, split and freed is in `amdgpu_vm_pt`.
 //!
 //! Native submitters bind each client's materialised root to a per-job VMID
 //! and emit ring-side invalidations when tlb_seq changes. Destructive VA
@@ -53,6 +54,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::copy_in;
 use crate::drm_uapi;
+
+#[path = "amdgpu_vm_pt.rs"]
+mod pt;
+use pt::Node;
 
 /// `AMDGPU_GPU_PAGE_SHIFT` / `AMDGPU_GPU_PAGE_SIZE`.
 pub const GPU_PAGE_SHIFT: u32 = 12;
@@ -585,8 +590,6 @@ pub struct VmInner {
     /// The root page directory and the hierarchy beneath it. `None` until the
     /// first mapping, so an open that never submits allocates nothing.
     root: IrqSafeSpinLock<Option<Node>>,
-    /// Tables allocated, bounded by [`MAX_TABLES`].
-    tables: IrqSafeSpinLock<u64>,
     /// The DRM card whose engine runs this space's jobs.
     card: Option<u32>,
     /// The last job (ticket) submitted in this space on each ring, 0 for
@@ -633,8 +636,9 @@ impl core::ops::Deref for VmState {
 static VMS: IrqSafeSpinLock<Vec<alloc::sync::Weak<VmInner>>> = IrqSafeSpinLock::new(Vec::new());
 
 /// A synchronous relocation commit. Jobs and VA edits are excluded by the
-/// caller's card gate. Existing page tables stay allocated and are rewritten
-/// before releasing that gate, even if copying or allocation fails.
+/// caller's card gate. The entries are rewritten before releasing that gate,
+/// even if copying or allocation fails, in tables that exist already
+/// (`VmInner::prepare_move`).
 struct Rebind {
     object: alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
     bindings: Vec<(
@@ -899,6 +903,9 @@ pub(crate) async fn relocate(
         } else {
             FsError::Busy
         });
+    }
+    for (vm, mapping, _) in &bindings {
+        vm.prepare_move(mapping)?;
     }
     // No await after this point. The gate keeps all registered PTE users
     // idle; another CPU acquiring a CPU lease makes relocate refuse Busy.
@@ -1252,7 +1259,6 @@ impl VmInner {
             geometry,
             mappings: IrqSafeSpinLock::new(None),
             root: IrqSafeSpinLock::new(None),
-            tables: IrqSafeSpinLock::new(0),
             card,
             entities: IrqSafeSpinLock::new(EntityReceipts::default()),
             last_job: [const { core::sync::atomic::AtomicU64::new(0) }; RINGS],
@@ -1999,7 +2005,7 @@ fn dispatch_inner(
         {
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
             if replace {
-                vm.check_span(va, size)?;
+                vm.cut_range(va, size)?;
                 vm.dematerialise(va, size);
             }
             let mapping = Mapping {
@@ -2010,7 +2016,7 @@ fn dispatch_inner(
                 vm_flags: flags,
             };
             vm.insert(mapping, None, replace)?;
-            if let Err(error) = vm.materialise(&mapping, &|_| Some((0, GPU_PAGE_SIZE)), false, 0) {
+            if let Err(error) = vm.materialise(&mapping, &|_| Some((0, u64::MAX)), false, 0) {
                 vm.dematerialise(va, size);
                 let _ = vm.unmap(va, size);
                 return Err(error);
@@ -2028,7 +2034,7 @@ fn dispatch_inner(
                 // REPLACE drops whatever it covers, so the old translations
                 // must go before the new ones are written — otherwise a page
                 // the old mapping owned stays reachable under the new one.
-                vm.check_span(va, size)?;
+                vm.cut_range(va, size)?;
                 vm.dematerialise(va, size);
             }
             let mapping = Mapping {
@@ -2080,6 +2086,7 @@ fn dispatch_inner(
             vm.retire_range(mapping.va, mapping.size, removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
+            vm.cut_range(va, size)?;
             let removed = vm.clear(va, size);
             vm.retire_range(va, size, removed);
         }
@@ -2099,8 +2106,6 @@ fn dispatch_inner(
 
     Ok(0)
 }
-
-// ── Page-table materialisation ──────────────────────────────────────────
 
 // ── Page-table placement (`amdgpu_vm_pt_create`) ───────────────────────
 
@@ -2214,7 +2219,7 @@ struct PageTable {
 }
 
 impl PageTable {
-    /// Allocate and clear a table for `level`, in `heap`'s VRAM when given.
+    /// Allocate and clear a table for `level` (`amdgpu_vm_pt_clear`).
     ///
     /// A fresh table is filled with the INVALID pattern, not with zeros.
     /// `amdgpu_vm_pt_clear` writes `AMDGPU_PTE_EXECUTABLE` into a leaf's
@@ -2222,10 +2227,28 @@ impl PageTable {
     /// and `AMDGPU_PDE_PTE` into a directory's. Neither carries `PTE_VALID`,
     /// so neither translates; the difference is which fault the hardware
     /// reports, and reporting the wrong one sends a future debugging session
-    /// in the wrong direction. A VRAM table is committed (HDP flush) before
-    /// it is returned, as `amdgpu_vm_pt_clear` commits its clear before the
-    /// parent's PDE is written.
+    /// in the wrong direction.
     fn new(geometry: &Geometry, level: Level, heap: Option<&TableHeap>) -> Result<Self, FsError> {
+        let invalid = geometry.format.invalid(level);
+        Self::filled(geometry, level, heap, &|_| invalid)
+    }
+
+    /// Allocate a table for `level` whose entry `i` is `value(i)`, in `heap`'s
+    /// VRAM when given. A VRAM table is committed (HDP flush) before it is
+    /// returned, as `amdgpu_vm_pt_clear` commits its clear before the parent's
+    /// PDE is written.
+    ///
+    /// The number of tables has no limit of its own. Like the pages of a GTT
+    /// buffer, each counts against the system memory that the GPU may hold
+    /// (`amdgpu_gem::charge_table`), and is ENOMEM beyond it. LINUX-GAP: with
+    /// VRAM full Linux evicts buffers for a table; here the table stays in
+    /// system memory, which its parent's entry says.
+    fn filled(
+        geometry: &Geometry,
+        level: Level,
+        heap: Option<&TableHeap>,
+        value: &dyn Fn(u64) -> u64,
+    ) -> Result<Self, FsError> {
         let entries = geometry.entries_at(level);
         let bytes = entries * 8;
         let pages = bytes.div_ceil(GPU_PAGE_SIZE);
@@ -2233,27 +2256,32 @@ impl PageTable {
         while (1u64 << order) < pages {
             order += 1;
         }
-        let frame =
-            narf_memory::frame::alloc_pages_on(0, order).map_err(|_| FsError::OutOfMemory)?;
+        crate::amdgpu_gem::charge_table(GPU_PAGE_SIZE << order)?;
+        let Ok(frame) = narf_memory::frame::alloc_pages_on(0, order) else {
+            crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << order);
+            return Err(FsError::OutOfMemory);
+        };
         let mut table = PageTable {
             phys: frame.start_address().raw(),
             order,
             entries,
             vram: None,
         };
-        let invalid: u64 = if level == Level::Ptb {
-            PTE_EXECUTABLE
-        } else {
-            geometry.format.pde_pte()
-        };
-        let in_vram = heap.is_some();
         for i in 0..entries {
             // SAFETY: `i` is bounded by the table's entry count and the
             // allocation covers that many 8-byte entries.
-            unsafe { table.write_copy(i, invalid, !in_vram) };
+            unsafe { table.write_copy(i, value(i), heap.is_none()) };
         }
-        if let Some(heap) = heap {
-            table.attach(heap)?;
+        match heap.map(|heap| table.attach(heap)) {
+            None | Some(Ok(())) => {}
+            // No VRAM is left: the hubs walk the system-memory page.
+            Some(Err(FsError::OutOfMemory)) => {
+                for i in 0..entries {
+                    // SAFETY: as above.
+                    unsafe { table.write_copy(i, table.read(i), true) };
+                }
+            }
+            Some(Err(error)) => return Err(error),
         }
         Ok(table)
     }
@@ -2344,7 +2372,7 @@ impl PageTable {
         if !walked {
             return;
         }
-        // A system-RAM table on a card without a table heap: push the entry
+        // A table that the hub walks in system RAM: push the entry
         // out of the CPU cache before any walk can read it, as the Intel GTT
         // path does. On RX 6750 XT the GC walker read a fresh PTB's invalid
         // pattern after the CPU had written a valid PTE (CPG read fault,
@@ -2381,17 +2409,8 @@ impl Drop for PageTable {
     fn drop(&mut self) {
         let frame = narf_memory::PhysFrame::containing(narf_memory::PhysAddr::new(self.phys));
         narf_memory::frame::free_pages(frame, self.order);
+        crate::amdgpu_gem::uncharge_table(GPU_PAGE_SIZE << self.order);
     }
-}
-
-/// A directory and the children it points at, keyed by entry index.
-#[derive(Debug)]
-struct Node {
-    table: PageTable,
-    children: BTreeMap<u64, Node>,
-    /// Live leaf entries beneath this node, so an emptied subtree can be freed
-    /// without walking it.
-    live: u64,
 }
 
 /// `amdgpu_gmc_get_pde_for_bo` + `gmc_v11_0_get_vm_pde`, for a table in system
@@ -2412,55 +2431,6 @@ fn make_pde(table_phys: u64) -> Result<u64, FsError> {
     Ok(table_phys | PTE_VALID | PTE_SYSTEM | PTE_SNOOPED)
 }
 
-/// A bound on the tables one address space may hold.
-///
-/// GMC 11 can address 256 TiB, and a client that mapped all of it would ask
-/// for 2^27 leaf tables — half a terabyte of page tables. Linux survives that
-/// because TTM evicts page tables under pressure; nothing here does, so the
-/// allocation is capped and a map beyond it is ENOMEM. 4096 tables is 16 MiB
-/// of tables, enough for 8 GiB of mappings at 4 KiB granularity.
-const MAX_TABLES: u64 = 4096;
-
-/// Pages one hold of the table locks writes: a leaf table's worth. The locks
-/// are IRQ-safe, so a long range is written and cleared in such steps; the
-/// card gate keeps other edits of the space out between them.
-const PAGES_PER_HOLD: usize = 512;
-
-/// Leaf PTE fragments as in Linux amdgpu_vm_pt.c (amdgpu_vm_fragment,
-/// ecd997b0189a). Bound each fragment to a single NARF leaf table, mapping,
-/// and retained physical run. Use base pages for scatter/gather and sparse VA.
-fn mapping_ptes<'a>(
-    geometry: Geometry,
-    mapping: &'a Mapping,
-    address: &'a dyn Fn(u64) -> Option<(u64, u64)>,
-    flags: u64,
-) -> impl Iterator<Item = Result<(u64, u64), FsError>> + 'a {
-    let pages = mapping.size / GPU_PAGE_SIZE;
-    let fragmentable = flags & (PTE_VALID | PTE_SYSTEM) == PTE_VALID;
-    let mut end = 0;
-    let mut fragment = 0;
-    (0..pages).map(move |page| {
-        let delta = page * GPU_PAGE_SIZE;
-        let va = mapping.va + delta;
-        let (phys, bytes) = address(mapping.offset + delta).ok_or(FsError::InvalidData)?;
-        if bytes < GPU_PAGE_SIZE {
-            return Err(FsError::InvalidData);
-        }
-        if fragmentable && page == end {
-            let available = (bytes / GPU_PAGE_SIZE).min(pages - page);
-            let aligned = ((va | phys) >> GPU_PAGE_SHIFT).trailing_zeros();
-            let order = available
-                .ilog2()
-                .min(aligned)
-                .min(geometry.block_size)
-                .min(geometry.fragment_size);
-            end = page + (1u64 << order);
-            fragment = pte_frag(u64::from(order));
-        }
-        Ok((va, make_pte(phys, flags | fragment)?))
-    })
-}
-
 impl VmInner {
     /// The page-directory base a VM flush writes for this address space
     /// (`amdgpu_gmc_pd_addr`): the root as a directory entry — MC→PA|VALID
@@ -2478,90 +2448,24 @@ impl VmInner {
 
     /// Tables currently allocated, root included.
     pub fn table_count(&self) -> u64 {
-        *self.tables.lock()
+        self.root.lock().as_ref().map_or(0, Node::tables)
     }
 
-    /// Write the leaf entries for `mapping`, creating directories as needed.
-    ///
-    /// Each base page retains its PTE. A contiguous VRAM fragment lets the GPU
-    /// cache a single translation for multiple pages within one leaf table.
-    fn materialise(
-        &self,
-        mapping: &Mapping,
-        address: &dyn Fn(u64) -> Option<(u64, u64)>,
-        system: bool,
-        bo_flags: u64,
-    ) -> Result<(), FsError> {
-        self.check_span(mapping.va, mapping.size)?;
-        let geometry = self.geometry;
-        let flags = geometry
-            .format
-            .pte_flags(base_flags(system), mapping.vm_flags, bo_flags);
-        let mut entries = mapping_ptes(geometry, mapping, address, flags);
-        loop {
-            let mut root_guard = self.root.lock();
-            let mut tables = self.tables.lock();
-            let heap = self.heap_for(root_guard.as_ref())?;
-            let more = (|| {
-                if root_guard.is_none() {
-                    *root_guard = Some(Node {
-                        table: PageTable::new(&geometry, geometry.root_level, heap.as_ref())?,
-                        children: BTreeMap::new(),
-                        live: 0,
-                    });
-                    *tables += 1;
-                }
-                self.materialise_pages(&mut root_guard, &mut tables, heap.as_ref(), &mut entries)
-            })();
-            if let Some(heap) = &heap {
-                commit(heap);
-            }
-            if !more? {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Refuse a range that needs more than [`MAX_TABLES`] tables by itself,
-    /// before anything is changed for it. A PRT range has no buffer to bound
-    /// it.
-    fn check_span(&self, va: u64, size: u64) -> Result<(), FsError> {
-        let last = va.saturating_add(size.saturating_sub(1));
-        // Below the root, one table for every directory entry the range is
-        // under.
-        let below: u64 = self
-            .geometry
-            .levels()
-            .filter(|&level| level != Level::Ptb)
-            .map(|level| {
-                let shift = GPU_PAGE_SHIFT + self.geometry.level_shift(level);
-                (last >> shift) - (va >> shift) + 1
-            })
-            .sum();
-        if below >= MAX_TABLES {
-            return Err(FsError::OutOfMemory);
-        }
-        Ok(())
-    }
-
-    /// The heap new tables of this space go to: the root's placement once a
-    /// root exists (a VRAM space whose card's heap is withdrawn takes no new
-    /// tables until it returns), else the card's [`TableHeap`] if it has one.
+    /// The heap new tables of this space go to: the card's [`TableHeap`] if it
+    /// has one. A VRAM space whose card's heap is withdrawn takes no new
+    /// mappings until it returns.
     fn heap_for(&self, root: Option<&Node>) -> Result<Option<TableHeap>, FsError> {
-        let registered = self.card.and_then(table_heap);
-        match root {
-            Some(root) if root.table.vram.is_some() => registered.ok_or(FsError::Busy).map(Some),
-            Some(_) => Ok(None),
-            None => Ok(registered),
+        let heap = self.committed_heap();
+        if heap.is_none() && root.is_some_and(|root| root.table.vram.is_some()) {
+            return Err(FsError::Busy);
         }
+        Ok(heap)
     }
 
-    /// The card's heap a VRAM-placed space commits to; `None` for a
-    /// system-RAM space or while the heap is withdrawn.
-    fn committed_heap(&self, root: Option<&Node>) -> Option<TableHeap> {
-        root.filter(|root| root.table.vram.is_some())
-            .and(self.card)
-            .and_then(table_heap)
+    /// The heap that updates are committed to; `None` for a card without one or
+    /// while it is withdrawn.
+    fn committed_heap(&self) -> Option<TableHeap> {
+        self.card.and_then(table_heap)
     }
 
     /// Bring this space's tables into `heap` (`register_table_heap`): a
@@ -2581,313 +2485,28 @@ impl VmInner {
         result
     }
 
+    /// Every table is brought in line, whatever becomes of another. One that
+    /// finds no VRAM stays in system memory, where its parent's entry leads.
+    /// Returns the first error.
     fn place_node(node: &mut Node, heap: &TableHeap) -> Result<(), FsError> {
+        let mut result = Ok(());
         for (&index, child) in node.children.iter_mut() {
-            Self::place_node(child, heap)?;
-            let pde = child.table.pde()?;
-            // SAFETY: child indices come from `index_at`, inside the table.
-            unsafe { node.table.write_copy(index, pde, node.table.vram.is_none()) };
+            result = result.and(Self::place_node(child, heap));
+            match child.table.pde() {
+                Ok(pde) => {
+                    // SAFETY: child indices come from `index_at`, inside the
+                    // table.
+                    unsafe { node.table.write_copy(index, pde, node.table.vram.is_none()) };
+                }
+                Err(error) => result = result.and(Err(error)),
+            }
         }
         if node.table.vram.is_some() {
             node.table.restore();
-            Ok(())
+            result
         } else {
-            node.table.attach(heap)
+            result.and(node.table.attach(heap))
         }
-    }
-
-    /// Write the next [`PAGES_PER_HOLD`] of `entries`; false once none is left.
-    fn materialise_pages(
-        &self,
-        root_guard: &mut Option<Node>,
-        tables: &mut u64,
-        heap: Option<&TableHeap>,
-        entries: &mut dyn Iterator<Item = Result<(u64, u64), FsError>>,
-    ) -> Result<bool, FsError> {
-        let geometry = self.geometry;
-        let levels: Vec<Level> = geometry.levels().collect();
-        for _ in 0..PAGES_PER_HOLD {
-            let Some(entry) = entries.next() else {
-                return Ok(false);
-            };
-            let (va, pte) = entry?;
-
-            // Descend, creating each missing directory and linking it into its
-            // parent as we go.
-            let mut node = root_guard.as_mut().expect("root just ensured");
-            for window in levels.windows(2) {
-                let (level, child_level) = (window[0], window[1]);
-                let index = geometry.index_at(va, level);
-                if !node.children.contains_key(&index) {
-                    if *tables >= MAX_TABLES {
-                        return Err(FsError::OutOfMemory);
-                    }
-                    let child = PageTable::new(&geometry, child_level, heap)?;
-                    let pde = child.pde()?;
-                    // SAFETY: `index` is masked to the level's entry count by
-                    // `index_at`.
-                    unsafe { node.table.write(index, pde) };
-                    *tables += 1;
-                    node.children.insert(
-                        index,
-                        Node {
-                            table: child,
-                            children: BTreeMap::new(),
-                            live: 0,
-                        },
-                    );
-                }
-                node.live += 1;
-                node = node.children.get_mut(&index).expect("just inserted");
-            }
-
-            let leaf = geometry.index_at(va, Level::Ptb);
-            // SAFETY: as above.
-            unsafe { node.table.write(leaf, pte) };
-            node.live += 1;
-        }
-        Ok(true)
-    }
-
-    /// Rewrite an existing mapping after a coordinated move. Its directories
-    /// and accounting remain unchanged; the card gate excludes VA mutation
-    /// and all jobs have retired before any backing lease was released.
-    fn rewrite(
-        &self,
-        mapping: &Mapping,
-        placement: &crate::amdgpu_gem::GemPlacement,
-        bo_flags: u64,
-    ) {
-        let geometry = self.geometry;
-        let flags =
-            geometry
-                .format
-                .pte_flags(base_flags(placement.system), mapping.vm_flags, bo_flags);
-        let levels: Vec<Level> = geometry.levels().collect();
-        let address = |offset| placement.locate(offset);
-        let mut entries = mapping_ptes(geometry, mapping, &address, flags).peekable();
-        while entries.peek().is_some() {
-            let root = self.root.lock();
-            for entry in entries.by_ref().take(PAGES_PER_HOLD) {
-                let (va, pte) = entry.expect("relocation validates destination addresses");
-                let mut node = root
-                    .as_ref()
-                    .expect("mapped VM retains root during relocation");
-                for window in levels.windows(2) {
-                    node = node
-                        .children
-                        .get(&geometry.index_at(va, window[0]))
-                        .expect("relocation retains existing page tables");
-                }
-                // SAFETY: existing page table and geometry-bounded leaf index;
-                // the card gate excludes other edits and the placement lease
-                // owns the page.
-                unsafe { node.table.write(geometry.index_at(va, Level::Ptb), pte) };
-            }
-            if let Some(heap) = self.committed_heap(root.as_ref()) {
-                commit(&heap);
-            }
-        }
-    }
-
-    /// A partial CLEAR or REPLACE may cut a live fragment. Strip the hint
-    /// from its leaves before changing any address or permission in the run.
-    /// Only the two boundaries can cut fragments; fully covered runs disappear.
-    fn split_fragment(geometry: &Geometry, mut node: &Node, va: u64) {
-        let index = geometry.index_at(va, Level::Ptb);
-        if index == 0 {
-            return;
-        }
-        for level in geometry.levels().take_while(|&level| level != Level::Ptb) {
-            let Some(child) = node.children.get(&geometry.index_at(va, level)) else {
-                return;
-            };
-            node = child;
-        }
-        let mask = pte_frag(0x1f);
-        // SAFETY: index_at bounds the index by the size of this leaf.
-        let entry = unsafe { node.table.read(index) };
-        let order = (entry & mask) >> 7;
-        let count = (1u64 << order).min(node.table.entries);
-        let start = index & !(count - 1);
-        if start != index {
-            for i in start..(start + count).min(node.table.entries) {
-                // SAFETY: this range is bounded by the same live leaf table.
-                unsafe { node.table.write(i, node.table.read(i) & !mask) };
-            }
-        }
-    }
-
-    /// Restore the invalid pattern over `[va, va+size)` and free directories
-    /// that no longer hold anything. The work follows the tables that exist,
-    /// not the size of the range, and one hold of the locks covers one leaf
-    /// table. Entries that were live, a PRT range's too, count in the TLB
-    /// sequence, as Linux flushes for every mapping `amdgpu_vm_clear_freed`
-    /// clears.
-    fn dematerialise(&self, va: u64, size: u64) {
-        let pages = size / GPU_PAGE_SIZE;
-        if pages == 0 {
-            return;
-        }
-        let geometry = self.geometry;
-        let levels: Vec<Level> = geometry.levels().collect();
-        let first = va / GPU_PAGE_SIZE;
-        let last = first + (pages - 1);
-        {
-            let root_guard = self.root.lock();
-            let Some(root) = root_guard.as_ref() else {
-                return;
-            };
-            Self::split_fragment(&geometry, root, va);
-            Self::split_fragment(&geometry, root, va + size);
-            if let Some(heap) = self.committed_heap(Some(root)) {
-                commit(&heap);
-            }
-        }
-        let mut freed = Vec::new();
-        let mut cleared = false;
-        let mut next = Some(first);
-        while let Some(page) = next {
-            let mut root_guard = self.root.lock();
-            let mut tables = self.tables.lock();
-            let heap = self.committed_heap(root_guard.as_ref());
-            let Some(root) = root_guard.as_mut() else {
-                break;
-            };
-            next = match Self::next_leaf(&geometry, root, &levels, page, last) {
-                Some(from) => {
-                    let to = last.min(from | ((1 << geometry.block_size) - 1));
-                    cleared |= Self::clear_leaf(
-                        &geometry,
-                        root,
-                        &levels,
-                        from,
-                        to,
-                        &mut tables,
-                        &mut freed,
-                    );
-                    (to < last).then_some(to + 1)
-                }
-                None => None,
-            };
-            if root.live == 0 {
-                *tables -= 1;
-                freed.extend(root_guard.take());
-                next = None;
-            }
-            if let Some(heap) = heap {
-                commit(&heap);
-            }
-        }
-        if cleared {
-            self.tlb_seq
-                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        }
-        // The tables a running job may still walk outlive it.
-        self.release(freed);
-    }
-
-    /// The first page from `page` to `last` whose leaf table exists. A
-    /// directory with nothing further below it is stepped over as a whole,
-    /// as `amdgpu_vm_pt_next_dfs` visits existing tables only.
-    fn next_leaf(
-        geometry: &Geometry,
-        root: &Node,
-        levels: &[Level],
-        mut page: u64,
-        last: u64,
-    ) -> Option<u64> {
-        'walk: while page <= last {
-            let mut node = root;
-            // log2 of the pages `node` covers; the root covers all of them.
-            let mut span = None;
-            for &level in levels.iter().take_while(|&&level| level != Level::Ptb) {
-                let shift = geometry.level_shift(level);
-                let index = geometry.index_at(page * GPU_PAGE_SIZE, level);
-                match node.children.range(index..).next() {
-                    Some((&found, child)) => {
-                        if found > index {
-                            page = ((page >> shift) - index + found) << shift;
-                        }
-                        node = child;
-                        span = Some(shift);
-                    }
-                    None => {
-                        let span = span?;
-                        page = ((page >> span) + 1) << span;
-                        continue 'walk;
-                    }
-                }
-            }
-            return (page <= last).then_some(page);
-        }
-        None
-    }
-
-    /// Clear pages `first..=last` of the one leaf table that holds them, then
-    /// unwind towards the root: only once a child is done does its parent
-    /// know whether it became empty. Returns whether an entry was live.
-    fn clear_leaf(
-        geometry: &Geometry,
-        root: &mut Node,
-        levels: &[Level],
-        first: u64,
-        last: u64,
-        tables: &mut u64,
-        freed: &mut Vec<Node>,
-    ) -> bool {
-        let va = first * GPU_PAGE_SIZE;
-        let Some((_, directories)) = levels.split_last() else {
-            return false;
-        };
-        let mut leaf = &mut *root;
-        for &level in directories {
-            let Some(child) = leaf.children.get_mut(&geometry.index_at(va, level)) else {
-                return false;
-            };
-            leaf = child;
-        }
-        // A PRT entry is live without VALID (`materialise` counted it).
-        let prt = match geometry.format {
-            PteFormat::Nv10 => PTE_PRT,
-            PteFormat::Gfx12 => PTE_PRT_GFX12,
-        };
-        let start = geometry.index_at(va, Level::Ptb);
-        let end = geometry.index_at(last * GPU_PAGE_SIZE, Level::Ptb);
-        let mut cleared = 0;
-        for index in start..=end {
-            // SAFETY: `index_at` masks both ends to the table's entry count.
-            let current = unsafe { leaf.table.read(index) };
-            if current & (PTE_VALID | prt) == 0 {
-                continue;
-            }
-            // SAFETY: as above.
-            unsafe { leaf.table.write(index, PTE_EXECUTABLE) };
-            cleared += 1;
-        }
-        leaf.live = leaf.live.saturating_sub(cleared);
-        for depth in (0..directories.len()).rev() {
-            let mut node = &mut *root;
-            for &level in &directories[..depth] {
-                let Some(child) = node.children.get_mut(&geometry.index_at(va, level)) else {
-                    return cleared != 0;
-                };
-                node = child;
-            }
-            node.live = node.live.saturating_sub(cleared);
-            let index = geometry.index_at(va, directories[depth]);
-            if node
-                .children
-                .get(&index)
-                .is_some_and(|child| child.live == 0)
-            {
-                // SAFETY: `index` is masked to the table's entry count.
-                unsafe { node.table.write(index, geometry.format.pde_pte()) };
-                freed.extend(node.children.remove(&index));
-                *tables -= 1;
-            }
-        }
-        cleared != 0
     }
 
     /// What this space holds at `va` (hole-stripped) for a fault report:
@@ -2895,19 +2514,23 @@ impl VmInner {
     /// hub walking from `root_pde` reads them.
     pub fn describe_va(&self, va: u64) -> FaultVa {
         let geometry = self.geometry;
-        let levels: Vec<Level> = geometry.levels().collect();
         let mut walk = Vec::new();
+        let mut levels = geometry.levels().count();
         {
             let g = self.root.lock();
             let mut node = g.as_ref();
-            for &level in &levels {
+            for level in geometry.levels() {
                 let Some(table) = node else {
                     break;
                 };
                 let index = geometry.index_at(va, level);
-                // SAFETY: `index_at` masks to the table's entry count.
-                walk.push(unsafe { table.table.read(index) });
+                let entry = table.read(index);
+                walk.push(entry);
                 node = table.children.get(&index);
+                // An entry above the leaf table that translates ends the walk.
+                if node.is_none() && geometry.format.translates(entry) {
+                    levels = walk.len();
+                }
             }
         }
         FaultVa {
@@ -2915,22 +2538,27 @@ impl VmInner {
             mapping: self.lookup(va),
             system: self.mapped_object(va).map(|object| object.system()),
             walk,
-            levels: levels.len(),
+            levels,
         }
     }
 
-    /// Read a leaf entry for `va`, for tests and for a future fault handler.
+    /// The entry that decides about `va`, for tests: that of its leaf table,
+    /// or the one of a directory that translates by itself (`PDE_PTE`), which
+    /// holds the address of the first page it covers. `None` without either.
     pub fn leaf_entry(&self, va: u64) -> Option<u64> {
         let geometry = self.geometry;
         let g = self.root.lock();
         let mut node = g.as_ref()?;
-        let levels: Vec<Level> = geometry.levels().collect();
-        for window in levels.windows(2) {
-            let index = geometry.index_at(va, window[0]);
-            node = node.children.get(&index)?;
+        for level in geometry.levels() {
+            let index = geometry.index_at(va, level);
+            if let Some(child) = node.children.get(&index) {
+                node = child;
+                continue;
+            }
+            let entry = node.read(index);
+            return (level == Level::Ptb || geometry.format.translates(entry)).then_some(entry);
         }
-        // SAFETY: `index_at` masks to the table's entry count.
-        Some(unsafe { node.table.read(geometry.index_at(va, Level::Ptb)) })
+        None
     }
 
     /// Read a directory entry at `level` for `va`.
@@ -2961,8 +2589,8 @@ pub struct FaultVa {
     pub mapping: Option<Mapping>,
     /// The mapped buffer's backing is system memory (GTT), not VRAM.
     pub system: Option<bool>,
-    /// One entry per level down to the leaf; shorter when a table on the
-    /// path is absent.
+    /// One entry per level down to the one that translates; shorter when a
+    /// table on the path is absent.
     pub walk: Vec<u64>,
     /// Levels a complete walk reads.
     pub levels: usize,

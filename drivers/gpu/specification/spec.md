@@ -5057,8 +5057,11 @@ it evicted; after that it evicts only buffers no job can reach. When no engine
 takes a move after all, the CPU copy is refused while such a job is left.
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
-leases to unchanged backing. Existing table allocations and virtual addresses
-stay fixed; TLB sequences advance before another submission can run.
+leases to unchanged backing. Virtual addresses stay fixed. Before the commit,
+`VmInner::prepare_move` gives every page of each mapping an entry of a leaf
+table without a change to its translation (ENOMEM refuses the move), so the
+rewrite needs no memory; it forms huge pages again where the new backing
+allows. TLB sequences advance before another submission can run.
 The card gate spans native queue publication, `note_job`, and reservation-fence
 attachment. Dependency waits precede gate acquisition. User GEM_VA ioctls park
 for this gate through `dispatch_async`; synchronous dispatch reports Busy on
@@ -13810,7 +13813,9 @@ keep SYSTEM/SNOOPED. `register_table_heap` brings every registered space of
 the card in line before the card takes jobs: system-RAM tables (mapped
 before the heap existed) move into VRAM bottom-up, VRAM tables lost to S3
 or a recovery are rewritten from the copy; either bumps the space's TLB
-sequence. While the heap is withdrawn a VRAM space takes no new tables
+sequence. A table that finds no VRAM stays in system memory, where its
+parent's entry (SYSTEM|SNOOPED) leads the walk; the next registration tries
+again. While the heap is withdrawn a VRAM space takes no new mappings
 (`Busy`). Navi48 (GC 12.0.x, `gmc_v12_0`) does the same through
 `amdgpu_navi48_boot::{publish_heap, withdraw_heap}`: its client heap and
 `amdgpu_gmc_navi48::Gmc::hdp_flusher()` become the card's table heap on
@@ -15233,10 +15238,22 @@ paths; only the tables differ.
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
   offsets and entries; only the covered range's entries are cleared.
-  Clearing follows the page tables that exist, one leaf table to a hold of
-  the locks, and every entry it clears, a PRT range's too, advances the TLB
-  sequence. A range that needs more tables than a space may hold by itself is
-  ENOMEM before anything changes, for REPLACE too.
+  Clearing follows the page tables that exist, one table to a hold of
+  the lock, and every entry it clears, a PRT range's too, advances the TLB
+  sequence.
+- Page tables (`amdgpu_vm_pt`, `amdgpu_vm_ptes_update`): a mapping is written
+  as naturally aligned fragments, each as long as both the virtual and the
+  physical run allow (`amdgpu_vm_pte_fragment`), in VRAM and in contiguous
+  system memory. A fragment goes to the highest level whose entry is no larger:
+  2 MiB is one PDB0 entry with `AMDGPU_PDE_PTE` and has no leaf table, and a
+  PRT range of a tebibyte is two entries of the root. CLEAR and REPLACE first
+  split what crosses either end of their range into a table that translates the
+  same (`cut_range`); that is all of such an edit that needs memory, and ENOMEM
+  there changes nothing. A table goes with its last entry, and to its allocator
+  only once no job that could walk it is left; the TLB sequence advances
+  before. There is no limit on their number: like a GTT buffer's pages, tables
+  count against half of RAM (`amdgpu_gem::charge_table`), and are ENOMEM beyond.
+- GEM_VA:
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
