@@ -16,6 +16,7 @@ const OFF_UID: usize = 44;
 const OFF_GID: usize = 48;
 const OFF_MODE: usize = 52;
 const OFF_RDEV: usize = 56;
+const OFF_FLAGS: usize = 64;
 // `struct btrfs_timespec {__le64 sec; __le32 nsec}` (12 bytes, packed):
 // atime@112, ctime@124, mtime@136, otime@148.
 const OFF_ATIME: usize = 112;
@@ -50,6 +51,8 @@ pub struct InodeItem {
     pub nlink: u32,
     /// Device number for a char/block special file (`0` otherwise).
     pub rdev: u64,
+    /// `BTRFS_INODE_*`.
+    pub flags: u64,
     pub atime_sec: i64,
     pub atime_nsec: u32,
     pub ctime_sec: i64,
@@ -90,6 +93,7 @@ impl InodeItem {
             gid: le32(body, OFF_GID)?,
             nlink: le32(body, OFF_NLINK)?,
             rdev: le64(body, OFF_RDEV)?,
+            flags: le64(body, OFF_FLAGS)?,
             atime_sec,
             atime_nsec,
             ctime_sec,
@@ -99,6 +103,36 @@ impl InodeItem {
             otime_sec,
             otime_nsec,
         })
+    }
+
+    /// The `FS_*_FL` flags of the inode (`btrfs_inode_flags_to_fsflags`).
+    pub fn fs_flags(&self) -> u32 {
+        use narf_filesystem::{
+            FS_APPEND_FL, FS_COMPR_FL, FS_DIRSYNC_FL, FS_IMMUTABLE_FL, FS_NOATIME_FL, FS_NODUMP_FL,
+            FS_SYNC_FL,
+        };
+        const FS_NOCOMP_FL: u32 = 0x0000_0400;
+        const FS_NOCOW_FL: u32 = 0x0080_0000;
+        const NOCOMPRESS: u64 = 1 << 3;
+        const COMPRESS: u64 = 1 << 11;
+        let mut out = [
+            (1 << 1, FS_NOCOW_FL),
+            (1 << 5, FS_SYNC_FL),
+            (1 << 6, FS_IMMUTABLE_FL),
+            (1 << 7, FS_APPEND_FL),
+            (1 << 8, FS_NODUMP_FL),
+            (1 << 9, FS_NOATIME_FL),
+            (1 << 10, FS_DIRSYNC_FL),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| self.flags & flag != 0)
+        .fold(0, |out, (_, flag)| out | flag);
+        if self.flags & NOCOMPRESS != 0 {
+            out |= FS_NOCOMP_FL;
+        } else if self.flags & COMPRESS != 0 {
+            out |= FS_COMPR_FL;
+        }
+        out
     }
 
     /// `st_atim` in wall-clock nanoseconds.

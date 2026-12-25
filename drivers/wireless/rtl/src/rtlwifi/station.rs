@@ -287,6 +287,11 @@ struct Captured {
 /// mac80211 `IEEE80211_MAX_AMPDU_BUF_HT`; `rtl_rx_ampdu_apply` keeps it
 /// without a BT-coexistence aggregation limit (RTL8188EE has no BT).
 const BA_MAX_WINDOW: u16 = 64;
+/// Captured frames that wait for the security step. A pass stops reading the
+/// ring there; the frames that Block Ack sessions release come on top.
+const INCOMING_MAX: usize = 64;
+/// Block Ack action frames that wait for the management queue.
+const CONTROLS_MAX: usize = 8;
 /// mac80211 `HT_RX_REORDER_BUF_TIMEOUT` (HZ / 10).
 const REORDER_TIMEOUT_NS: u64 = 100_000_000;
 /// `WLAN_STATUS_REQUEST_DECLINED` / `WLAN_STATUS_INVALID_QOS_PARAM`.
@@ -797,8 +802,8 @@ impl State {
             .as_ref()
             .map(|c| c.bss.bssid)
             .ok_or(Error::State)?;
-        if self.controls.len() == 8 {
-            return Err(Error::Allocation);
+        if self.controls.len() >= CONTROLS_MAX {
+            return Ok(()); // The next frame of this TID asks again.
         }
         let ssn = match &self.security {
             Some(security) => security.next_qos_sequence(tid).map_err(Error::Security)?,
@@ -851,7 +856,7 @@ impl State {
     }
     /// `sta_addba_resp_timer_expired` and `sta_tx_agg_session_timer_expired`
     /// stop as a local request: initiator DELBA `WLAN_REASON_QSTA_NOT_USE`.
-    fn service_tx_ba(&mut self, now: u64, peer: [u8; 6], own: [u8; 6]) -> Result<(), Error> {
+    fn service_tx_ba(&mut self, now: u64, peer: [u8; 6], own: [u8; 6]) {
         for tid in 0..8u16 {
             let expired = match self.tx_ba[usize::from(tid)] {
                 Some(TxBa::Requested { deadline, .. }) => now >= deadline,
@@ -864,11 +869,8 @@ impl State {
                 }
                 None => false,
             };
-            if expired {
+            if expired && self.controls.len() < CONTROLS_MAX {
                 self.tx_ba[usize::from(tid)] = None;
-                if self.controls.len() == 8 {
-                    return Err(Error::Allocation);
-                }
                 let mut frame = action_header(peer, own);
                 frame.extend_from_slice(&[3, 2]);
                 frame.extend_from_slice(&(tid << 12 | 1 << 11).to_le_bytes());
@@ -876,7 +878,6 @@ impl State {
                 self.controls.push_back(frame);
             }
         }
-        Ok(())
     }
     /// mac80211 `__ieee80211_start_rx_ba_session`; returns (status, TID, window).
     fn addba_request(
@@ -932,13 +933,6 @@ impl State {
         self.unexpected_ba &= !(1 << tid);
         (0, tid, buf)
     }
-    fn release(&mut self, released: Vec<Captured>) -> Result<(), Error> {
-        if self.incoming.len() + released.len() > 256 {
-            return Err(Error::Allocation);
-        }
-        self.incoming.extend(released);
-        Ok(())
-    }
     /// Session inactivity (`sta_rx_agg_session_timer_expired`) and reorder
     /// hole expiry (`sta_rx_agg_reorder_timer_expired`).
     fn service_ba(&mut self, now: u64, own: [u8; 6]) -> Result<(), Error> {
@@ -947,7 +941,7 @@ impl State {
             .as_ref()
             .map(|c| c.bss.bssid)
             .ok_or(Error::State)?;
-        self.service_tx_ba(now, peer, own)?;
+        self.service_tx_ba(now, peer, own);
         for tid in 0..8u16 {
             let Some(session) = self.rx_ba[usize::from(tid)].as_mut() else {
                 continue;
@@ -955,12 +949,10 @@ impl State {
             if session.timeout_tu != 0
                 && now.saturating_sub(session.last_rx)
                     >= u64::from(session.timeout_tu) * 1024 / 1000
+                && self.controls.len() < CONTROLS_MAX
             {
                 if let Some(session) = self.rx_ba[usize::from(tid)].take() {
                     session.reorder.retire();
-                }
-                if self.controls.len() == 8 {
-                    return Err(Error::Allocation);
                 }
                 self.controls
                     .push_back(delba(peer, own, tid, REASON_TIMEOUT));
@@ -970,7 +962,7 @@ impl State {
                 .reorder
                 .expire(now.saturating_mul(1_000_000))
                 .unwrap_or_default();
-            self.release(released)?;
+            self.incoming.extend(released);
         }
         Ok(())
     }
@@ -3144,8 +3136,9 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
         if result.is_err() {
             self.abort_station();
         }
-        if result?
-            && self.station_peer().is_some()
+        // What a pass decrypted is delivered whether or not it emptied the ring.
+        result?;
+        if self.station_peer().is_some()
             && self
                 .station
                 .security
@@ -3154,6 +3147,7 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
         {
             Ok(self.station.received.drain(..).collect())
         } else {
+            self.station.received.truncate(INCOMING_MAX);
             Ok(Vec::new())
         }
     }
@@ -3234,7 +3228,16 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
             self.station.service_ba(now, own)?;
         }
         let mut idle = false;
+        // These two wait for an empty ring, so it is read even when nothing
+        // more can be kept.
+        let draining =
+            self.station.delivered_reply.is_some() || self.station.deferred_eapol.is_some();
         for _ in 0..64 {
+            // Frames without room stay in the ring until the next pass; the
+            // hardware drops what the ring cannot take.
+            if !draining && self.station.incoming.len() >= INCOMING_MAX {
+                break;
+            }
             let step = self.poll_receive_step()?;
             if !step.consumed {
                 idle = true;
@@ -3358,10 +3361,8 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                 match bytes[25] {
                     // ieee80211_process_addba_request; the response A-MSDU bit
                     // follows SUPPORTS_AMSDU_IN_AMPDU, which rtlwifi sets.
-                    0 if bytes.len() >= 33 => {
-                        if self.station.controls.len() == 8 {
-                            return Err(Error::Allocation);
-                        }
+                    // A request beyond the reply queue gets no answer.
+                    0 if bytes.len() >= 33 && self.station.controls.len() < CONTROLS_MAX => {
                         let token = bytes[26];
                         let p = u16::from_le_bytes([bytes[27], bytes[28]]);
                         let timeout = u16::from_le_bytes([bytes[29], bytes[30]]);
@@ -3428,12 +3429,11 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                             .reorder
                             .advance(ssn, now.saturating_mul(1_000_000))
                             .unwrap_or_default();
-                        self.station.release(released)?;
+                        self.station.incoming.extend(released);
                     }
-                    None if self.station.unexpected_ba & (1 << tid) == 0 => {
-                        if self.station.controls.len() == 8 {
-                            return Err(Error::Allocation);
-                        }
+                    None if self.station.unexpected_ba & (1 << tid) == 0
+                        && self.station.controls.len() < CONTROLS_MAX =>
+                    {
                         self.station.unexpected_ba |= 1 << tid;
                         self.station.controls.push_back(delba(
                             peer_address,
@@ -3454,8 +3454,8 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
             let data = self.station.phase == Phase::Open
                 && (bytes[0] == 8 || self.station.wmm.is_some() && bytes[0] == 0x88);
             if management || key && self.station.phase != Phase::Passive || data {
-                if self.station.incoming.len() >= 64 {
-                    return Err(Error::Allocation);
+                if self.station.incoming.len() >= INCOMING_MAX {
+                    continue;
                 }
                 // ieee80211_rx_reorder_ampdu: unicast QoS DATA from the peer
                 // on a session TID is ordered before CCMP/PN and delivery.
@@ -3481,7 +3481,7 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                             .reorder
                             .push(sequence, now.saturating_mul(1_000_000), captured)
                             .unwrap_or_default();
-                        self.station.release(released)?;
+                        self.station.incoming.extend(released);
                     }
                 } else if !aggregated {
                     // A-MPDU membership without an accepted session is refused
@@ -3636,9 +3636,6 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                             .ok()
                         };
                         if let Some(frames) = frames {
-                            if self.station.received.len() + frames.len() > 256 {
-                                return Err(Error::Allocation);
-                            }
                             self.station.received.extend(frames);
                             self.station.last_peer = now;
                         }
@@ -3665,9 +3662,6 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                                 if let Some(bytes) =
                                     ethernet(&normalized, own, peer.ok_or(Error::State)?)
                                 {
-                                    if self.station.received.len() == 64 {
-                                        return Err(Error::Allocation);
-                                    }
                                     self.station.received.push_back(bytes);
                                     self.station.last_peer = now;
                                 }
@@ -3677,9 +3671,6 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                         eapol_ethernet(bytes, own, peer.ok_or(Error::State)?)
                             .or_else(|| ethernet(bytes, own, peer.unwrap_or([0; 6])))
                     {
-                        if self.station.received.len() == 64 {
-                            return Err(Error::Allocation);
-                        }
                         self.station.received.push_back(bytes);
                         self.station.last_peer = now;
                     }

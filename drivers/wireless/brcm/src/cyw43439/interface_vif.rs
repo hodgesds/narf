@@ -565,12 +565,7 @@ impl<R: Fullmac + 'static> Device<R> {
         if self.withdrawn() || self.closing.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
         }
-        if name.is_empty()
-            || name.len() > 15
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         let primary_mac = self.mac;
@@ -647,8 +642,11 @@ impl<R: Fullmac + 'static> Device<R> {
                 narf_net::RegisterError::DuplicateName => WirelessError::Busy,
                 narf_net::RegisterError::AuthorityRevoked => WirelessError::Denied,
             })?;
+        if narf_net::iface::register_requested(name, provisional, shell.cookie, send_vif).is_err() {
+            narf_net::registry().unregister(name);
+            return Err(WirelessError::Busy);
+        }
         SHELLS.lock().push(shell.clone());
-        narf_net::iface::register_with_context(name, provisional, shell.cookie, send_vif);
         narf_net::iface::set_link_state(name, false);
         narf_wireless::registry::register(shell.clone());
         Ok(shell)

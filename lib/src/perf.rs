@@ -78,7 +78,8 @@ struct PerCpu {
     /// instruction-emulation path exists in the tree yet, so this stays zero
     /// until one lands — it is never estimated.
     emul_faults: AtomicU64,
-    /// Tasks moved to a different cgroup (`PERF_COUNT_SW_CGROUP_SWITCHES`).
+    /// Switches between tasks of different cgroups
+    /// (`PERF_COUNT_SW_CGROUP_SWITCHES`).
     cgroup_switches: AtomicU64,
 }
 

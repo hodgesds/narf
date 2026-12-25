@@ -7,6 +7,21 @@
 use super::*;
 
 impl<B: Backend> Session<B> {
+    /// The TX status report of a freed management frame. Like
+    /// `mt76_tx_status_check`, a report that does not come within
+    /// `MT_TX_STATUS_SKB_TIMEOUT` (HZ / 4) means "not acknowledged".
+    pub(in crate::mt7921::firmware_transport) async fn wait_management_ack(
+        &mut self,
+        poll: fn(&mut B) -> Result<Option<bool>, Error>,
+    ) -> Result<bool, Error> {
+        match self.wait(250, poll).await {
+            Err(Error::Timeout) => {
+                self.backend.give_up_management_ack()?;
+                Ok(false)
+            }
+            ack => ack,
+        }
+    }
     pub(in crate::mt7921::firmware_transport) async fn ap_send_management(
         &mut self,
         authority: Arc<ApControlAuthority>,
@@ -63,22 +78,24 @@ impl<B: Backend> Session<B> {
                 self.backend.arm_ap_management(vif, wcid)?;
             }
             self.backend.submit_ap_management(vif, frame, wcid, rate)?;
-            self.push_ap_pending();
-            let terminal = self
+            self.push_ap_pending(destination);
+            let status = self
                 .wait(super::super::TIMEOUT_MS, |b| b.management_complete())
-                .await?;
+                .await?
+                .status;
             self.data_pending.pop_front();
             // A no-ACK multicast frame cannot produce a positive peer ACK.
-            // Its actual packet completion still bounds native ownership.
+            // Its actual packet completion still bounds native ownership;
+            // the TX status in it is not an error of the BSS.
             let ack = if report {
-                self.wait(super::super::TIMEOUT_MS, |b| b.poll_ap_management_ack())
-                    .await?
+                self.wait_management_ack(B::poll_ap_management_ack).await?
             } else {
-                if terminal.status != 0 {
-                    return Err(Error::Rejected(terminal.status));
-                }
                 false
             };
+            let now = self.backend.now_ns();
+            if let Some(owner) = self.ap_owner.as_mut() {
+                owner.frame_done(status, if report { ack } else { status == 0 }, now);
+            }
             self.finish_ap_peer_request(&authority)?;
             Ok(ack)
         }

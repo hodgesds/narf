@@ -584,6 +584,9 @@ pub struct UserTaskCtx {
     /// tty's input, so a VT reader does not spin on queued serial bytes
     /// meant for `ttyS0`, nor a `ttyS0` reader on key presses.
     pub console_read_tty: AtomicU32,
+    /// How often that tty had been hung up before the read looked at it. The
+    /// park ends when it is hung up again.
+    pub console_read_hangups: AtomicU32,
 
     /// Absolute monotonic-ns deadline of an *in-flight* `epoll_wait`/`poll`
     /// call, or `0` when no such call is parked. `u64::MAX` is never stored
@@ -1211,6 +1214,7 @@ impl UserTaskCtx {
             wait_child_options: AtomicU32::new(0),
             console_read_pending: AtomicBool::new(false),
             console_read_tty: AtomicU32::new(0),
+            console_read_hangups: AtomicU32::new(0),
             blocking_deadline_ns: AtomicU64::new(0),
             sock_timeo_deadline_ns: AtomicU64::new(0),
             sock_timeo_key: AtomicU64::new(0),
@@ -2261,7 +2265,10 @@ fn park_should_block(
         // Non-sigwait park — release the sticky waiter reservation (see above).
         uc.sigwait_reserve.store(0, Ordering::Release);
         narf_input::register_byte_waker(waker);
-        if crate::fd::console_input_ready(uc.console_read_tty.load(Ordering::Acquire)) {
+        if crate::fd::console_input_ready(
+            uc.console_read_tty.load(Ordering::Acquire),
+            uc.console_read_hangups.load(Ordering::Acquire),
+        ) {
             uc.console_read_pending.store(false, Ordering::Release);
             return false; // a byte is ready → re-execute the read
         }
@@ -3990,6 +3997,7 @@ impl core::future::Future for UserTaskFuture {
             // so a keystroke alone must un-park a blocked console read.
             if crate::fd::console_input_ready(
                 this.task.uctx.console_read_tty.load(Ordering::Acquire),
+                this.task.uctx.console_read_hangups.load(Ordering::Acquire),
             ) || crate::handlers::has_interrupting_signal(signal_task)
             {
                 crate::handlers::drop_signal_waker(signal_task);

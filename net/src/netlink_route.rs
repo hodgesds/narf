@@ -1299,10 +1299,8 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
                 return out;
             }
             let ifindex = i32::from_ne_bytes(req[20..24].try_into().unwrap_or([0; 4]));
-            let requested_name = tb[IFLA_IFNAME as usize].and_then(|(off, len)| {
-                let raw = &req[off..off + len];
-                core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
-            });
+            let requested_name = tb[IFLA_IFNAME as usize]
+                .and_then(|(off, len)| crate::iface::ifname_attr(&req[off..off + len]).ok());
             // `rtnl_getlink`: a positive ifindex selects by index only;
             // otherwise IFLA_IFNAME selects by name; with neither the
             // request is malformed (-EINVAL), not a missing device.
@@ -2439,6 +2437,13 @@ fn validate_new_neigh_flags(exists: bool, flags: u16) -> Result<(), i32> {
     }
 }
 
+/// The `IFLA_IFNAME` of a link request, by `ifla_policy`.
+fn requested_ifname(request: &[u8]) -> Result<Option<&str>, i32> {
+    find_attr(request, 16, IFLA_IFNAME)
+        .map(crate::iface::ifname_attr)
+        .transpose()
+}
+
 /// Resolve the device an `RTM_NEWLINK` / `RTM_SETLINK` names, with the
 /// errno ladder of `__rtnl_newlink` / `rtnl_setlink` (net/core/rtnetlink.c).
 fn resolve_link(
@@ -2448,8 +2453,7 @@ fn resolve_link(
     net_ns_id: u64,
 ) -> Result<Option<alloc::string::String>, i32> {
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
-    let requested_name = find_attr(request, 16, IFLA_IFNAME)
-        .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
+    let requested_name = requested_ifname(request)?;
     if msg_type == RTM_NEWLINK && ifindex < 0 {
         // "ifindex can't be negative"
         return Err(EINVAL);
@@ -2639,6 +2643,8 @@ fn change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
         crate::bonding::release_slave(&bond, name)?;
     }
     crate::iface::forget_configuration(name);
+    // `inetdev_init` in the new namespace.
+    narf_lib::sysctl::ipv4::init_device_conf(name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
     crate::iface::dev_change_net_namespace(name, net_ns_id)
 }
@@ -2663,12 +2669,12 @@ fn rtnl_dellink(
     if request.len() < NLMSG_HDRLEN + 16 {
         return Err(EINVAL);
     }
+    // `nlmsg_parse_deprecated(.., ifla_policy, ..)` is the first step.
+    let requested_name = requested_ifname(request)?;
     with_extack(msg, || {
         link_ops::refuse_net_attrs(&request[NLMSG_HDRLEN + 16..])
     })?;
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
-    let requested_name = find_attr(request, 16, IFLA_IFNAME)
-        .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
     let net_ns_id = authority.net_ns_id;
     let dev = if ifindex > 0 {
         iface_name_for_index_in(net_ns_id, ifindex as u32)
@@ -2829,6 +2835,8 @@ fn apply_mutation(
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
             }
+            // `nlmsg_parse_deprecated(.., ifla_policy, ..)` is the first step.
+            let ifname = requested_ifname(request)?;
             // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
             // and `validate` run before the device is looked up.
             let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
@@ -2837,9 +2845,7 @@ fn apply_mutation(
             };
             let ops = kind.and_then(link_ops::rtnl_link_ops_get);
             let mut req = link_ops::LinkReq {
-                ifname: find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
-                    core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
-                }),
+                ifname,
                 link: find_attr(request, 16, link_ops::IFLA_LINK)
                     .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
                     .map(u32::from_ne_bytes),
@@ -3955,8 +3961,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
             .map(i32::from_ne_bytes)
             .filter(|index| *index > 0)
             .map(|index| index as u32);
-        let requested_name = find_attr(request, 16, IFLA_IFNAME)
-            .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
+        let requested_name = requested_ifname(request).ok().flatten();
         enumerate_in(net_ns_id)
             .0
             .into_iter()

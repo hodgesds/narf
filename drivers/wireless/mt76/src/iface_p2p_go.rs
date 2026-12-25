@@ -84,12 +84,7 @@ impl Mt76Iface {
         if self.p2p_profile.is_none() {
             return Err(WirelessError::NotSupported);
         }
-        if name.is_empty()
-            || name.len() > 15
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         let parent = ACTIVE
@@ -164,7 +159,12 @@ impl Mt76Iface {
                 narf_net::RegisterError::AuthorityRevoked => WirelessError::Denied,
             });
         }
-        narf_net::iface::register_with_context(name, mac, go.cookie, send_go);
+        if narf_net::iface::register_requested(name, mac, go.cookie, send_go).is_err() {
+            narf_net::registry().unregister(name);
+            let _ = transport::close_boot_go();
+            self.vif_slots.lock().release_retired(allocation);
+            return Err(WirelessError::Busy);
+        }
         publish_link(name, false);
         *self.p2p_go.lock() = Some(go.clone());
         narf_wireless::registry::register(go.clone());
@@ -358,7 +358,7 @@ impl P2pGoIface {
             .control
             .as_ref()
             .is_some_and(|(control, _)| control.no_preauth);
-        proto >= 0x600 && proto != 0x888e && (proto != 0x88c7 || no_preauth)
+        proto != 0x888e && (proto != 0x88c7 || no_preauth)
     }
     fn receive_current(&self, epoch: u64) -> Result<bool, WirelessError> {
         if !self.host_current() || epoch == 0 {
@@ -389,7 +389,10 @@ impl P2pGoIface {
                 *pending = self.next_tx();
             }
             let result = transport::step_boot_go_network(pending.as_ref().map(Frame::payload));
-            if result.as_ref().is_ok_and(|(step, _)| step.transmitted) {
+            if result
+                .as_ref()
+                .is_ok_and(|(step, _)| step.transmitted || step.dropped)
+            {
                 *pending = None;
             }
             result
@@ -402,7 +405,8 @@ impl P2pGoIface {
                 return Err(map_error(error));
             }
         };
-        let progress = step.transmitted || !step.received.is_empty() || !events.is_empty();
+        let progress =
+            step.transmitted || step.dropped || !step.received.is_empty() || !events.is_empty();
         deliver_received_batch(
             step,
             |epoch| self.receive_current(epoch),
@@ -484,6 +488,9 @@ impl P2pGoIface {
                         let _ = source.control_received(peer, ethertype, &pdu, unencrypted);
                     }
                 }
+            }
+            ApEvent::PacketLoss { peer, packets } => {
+                narf_wireless::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
             }
         }
         Ok(())
@@ -759,9 +766,13 @@ impl WirelessNetIface for P2pGoIface {
         }
     }
     fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        // `mt792x_sta_statistics`.
         self.ap_station_macs()
             .contains(&peer)
-            .then(narf_wireless::StationInfo::default)
+            .then(|| narf_wireless::StationInfo {
+                tx_failed: transport::boot_go_station_tx_failed(peer),
+                ..Default::default()
+            })
     }
     fn ap_control_generation(&self) -> Option<NonZeroU64> {
         NonZeroU64::new(self.generation.load(Ordering::Acquire))

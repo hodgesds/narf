@@ -52,9 +52,9 @@
 //! Nothing here opens, maps, binds or writes: this module
 //! plans. [`crate::mapped_exec`] executes the mapped-file
 //! operations and [`crate::socket_exec`] the socket
-//! operations against a real OS binding; no process resume
-//! is claimed until the #4157 backend and a real
-//! `criu dump` fixture land.
+//! operations against a real OS binding, and
+//! [`crate::production`] drives both inside the forked
+//! child through to sigreturn resume.
 
 extern crate alloc;
 

@@ -1763,6 +1763,13 @@ fn smoke_ath11k_int_sae_offload_advertised() -> TestResult {
         let u = up(wpa2_cfg())?;
         ensure!(u.netdev.supports_sae_offload(), "SAE offload advertised");
         ensure!(!u.netdev.supports_userspace_mlme(), "no userspace MLME");
+        // nl80211 owns the REGISTER_FRAME registrations of every type, and
+        // hostapd runs the AP's Authentication / Association.
+        ensure!(
+            u.netdev.mgmt_rx_stypes() == super::mac::VifKind::Station.mgmt_rx_stypes(),
+            "station registrations go to nl80211"
+        );
+        ensure!(u.netdev.supports_ap_userspace_mlme(), "hostapd's AP SME");
         Ok(())
     })
 }
@@ -5630,6 +5637,51 @@ fn smoke_ath11k_int_pmf_connect_and_mgmt() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_int_pmf_connect_and_mgmt
+);
+
+/// `ieee80211_mgmt_tx` of a station: a frame to its AP goes out on the
+/// operating channel, and one on another channel needs `offchannel_ok`.
+fn smoke_ath11k_int_station_sends_management_frames() -> TestResult {
+    use super::mac_frame as frame;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        ensure!(u.netdev.supports_station_mgmt_tx(), "station FRAME");
+        // WNM BSS Transition Management Response.
+        let mut btm = frame::mgmt_hdr(frame::stype::ACTION, &BSSID, &OWN, &BSSID);
+        btm.extend_from_slice(&[10, 8, 1, 0, 0]);
+        let request = |frequency_mhz: u32, offchannel_ok: bool| narf_wireless::MgmtTxRequest {
+            frequency_mhz,
+            frame: btm.clone(),
+            offchannel_ok,
+            duration: 0,
+            no_cck: false,
+        };
+        ensure!(
+            matches!(run!(u.netdev.mgmt_tx(1, request(2437, true))), Ok(true)),
+            "acknowledged on the operating channel"
+        );
+        ensure!(
+            u.dev.st.borrow().world.mgmt.last() == Some(&btm),
+            "the frame as userspace wrote it"
+        );
+        ensure!(
+            matches!(
+                run!(u.netdev.mgmt_tx(2, request(2412, false))),
+                Err(narf_wireless::WirelessError::Busy)
+            ),
+            "another channel without permission"
+        );
+        ensure!(
+            u.netdev.mgmt_tx_cancel_wait(1) == Err(super::mac::errno::ENOENT),
+            "no wait to cancel"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_station_sends_management_frames
 );
 
 /// wpa_supplicant's SA Query timing (`sme_sa_query_timer`): an
