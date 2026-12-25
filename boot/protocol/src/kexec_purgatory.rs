@@ -52,6 +52,44 @@ fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b + b_len && b < a + a_len
 }
 
+/// No destination is chosen below this: the next kernel starts
+/// its CPUs from low memory, and firmware data lives there.
+const LOW_MEMORY_END: u64 = 1 << 20;
+
+/// The highest page-aligned place for `memsz` bytes in `ram`
+/// (`(start, len)` ranges) that ends at or below `limit` and
+/// overlaps none of `avoid` (Linux `kexec_locate_mem_hole`, top
+/// down). The running kernel may be using that memory: purgatory
+/// writes it.
+pub fn locate_destination(
+    ram: &[(u64, u64)],
+    memsz: u64,
+    limit: u64,
+    avoid: &[(u64, u64)],
+) -> Option<u64> {
+    let page_down = |addr: u64| addr & !(crate::PAGE_SIZE - 1);
+    let mut best = None;
+    for &(start, len) in ram {
+        let low = start.max(LOW_MEMORY_END);
+        let mut end = page_down(start.saturating_add(len).min(limit));
+        while let Some(base) = end.checked_sub(memsz).map(page_down) {
+            if memsz == 0 || base < low {
+                break;
+            }
+            match avoid.iter().find(|&&(other, other_len)| {
+                other_len != 0 && overlaps(base, memsz, other, other_len)
+            }) {
+                Some(&(other, _)) => end = page_down(other),
+                None => {
+                    best = best.max(Some(base));
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Validate a copy list against the purgatory contract.
 pub fn validate_copy_list(entries: &[CopyEntry]) -> Result<(), Error> {
     if entries.is_empty() || entries.len() > MAX_COPY_ENTRIES {
@@ -333,6 +371,25 @@ mod tests {
         // Purgatory page inside a destination.
         let mut page = [0u8; 4096];
         assert!(build_purgatory(&mut page, 0x1000_0000, 0x1000_0200, 0, &entries()).is_err());
+    }
+
+    #[test]
+    fn destination_is_the_highest_free_place_below_the_limit() {
+        let ram = [(0, 0x9_f000), (0x10_0000, 0x7fe0_0000)];
+        let kernel = (0x1000_0000, 0x14c1_0000);
+        let locate =
+            |memsz, limit, avoid: &[(u64, u64)]| locate_destination(&ram, memsz, limit, avoid);
+        assert_eq!(locate(0x3000, 1 << 32, &[kernel]), Some(0x7fef_d000));
+        assert_eq!(
+            locate(0x3000, 0x7000_0000, &[kernel, (0, 0)]),
+            Some(0x6fff_d000)
+        );
+        // The limit is in the kernel's destination: below that.
+        assert_eq!(locate(0x3000, 0x2000_0000, &[kernel]), Some(0x0fff_d000));
+        // Never in low memory, past the end or in two ranges.
+        assert_eq!(locate(0x3000, 0x10_1000, &[kernel]), None);
+        assert_eq!(locate(0x8000_0000, 1 << 32, &[]), None);
+        assert_eq!(locate(0, 1 << 32, &[]), None);
     }
 
     #[test]

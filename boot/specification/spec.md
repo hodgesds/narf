@@ -182,7 +182,7 @@ pub fn kexec_firmware() -> Option<KexecFirmware>; // None off kexec
 // ownership, AP INIT parking, DMA/MSI park, IOMMU teardown and
 // the jump live in the userspace syscall surface
 // (kexec_load/kexec_file_load/reboot LINUX_REBOOT_CMD_KEXEC).
-pub mod kexec_purgatory { /* CopyEntry, build_purgatory,
+pub mod kexec_purgatory { /* CopyEntry, locate_destination, build_purgatory,
                              build_identity_tables, map_switch_page */ }
 pub mod kexec_state { pub fn kexec_loaded() -> bool; }
 

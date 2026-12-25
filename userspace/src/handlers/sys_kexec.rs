@@ -22,13 +22,13 @@
 //!
 //! Execute (`reboot(LINUX_REBOOT_CMD_KEXEC)`, routed here by
 //! `sys_reboot` after its CAP_SYS_BOOT + magic + initial-pid-
-//! namespace checks) runs the ordered quiesce: bound-driver
-//! shutdown hooks, PCI bus-master/MSI/MSI-X/PME park with
-//! readback on every enumerated function, IOMMU translation
-//! teardown, INIT to every AP except the running CPU (which
-//! need not be MADT 0), then one asm sequence that masks
-//! interrupts, loads purgatory's page tables (the identity map
-//! and the page of that sequence), and jumps to purgatory —
+//! namespace checks) runs the ordered quiesce: device shutdown
+//! hooks, PCI bus-master/MSI/MSI-X/PME park with readback on
+//! every enumerated function, IOMMU translation teardown, the
+//! move to the boot CPU, INIT to every other CPU, then one asm
+//! sequence that resets the control registers, loads
+//! purgatory's page tables (the identity map and the page of
+//! that sequence), and jumps to purgatory —
 //! which copies staging to destinations and enters the new
 //! kernel at `entry` with `%rsi` = zero page
 //! (`code32_start + 0x200` for a bzImage payload).
@@ -43,7 +43,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_boot::kexec::{KexecError, Refusal, Segment};
-use narf_boot::kexec_purgatory::{build_identity_tables, build_purgatory, CopyEntry};
+use narf_boot::kexec_purgatory::{
+    build_identity_tables, build_purgatory, locate_destination, CopyEntry, MAX_COPY_ENTRIES,
+};
 #[cfg(target_arch = "x86_64")]
 use narf_boot::kexec_purgatory::{map_switch_page, SwitchPage};
 
@@ -57,6 +59,14 @@ const CONTROL_ORDER: u8 = 4;
 /// Total staged cap: a load larger than this is `-ENOMEM`,
 /// never a partial staging.
 const MAX_STAGED_BYTES: u64 = 512 << 20;
+/// The control block and the EFI memory map are below 4 GiB:
+/// the image's entry code and the zero page's parser take no
+/// higher address.
+const CONTROL_LIMIT: u64 = 0xffff_ffff;
+/// Last byte of the window purgatory's tables map.
+const STAGING_LIMIT: u64 = narf_boot::kexec_purgatory::IDENTITY_LIMIT - 1;
+/// Most bytes of an image file one read asks for.
+const READ_CHUNK: usize = 1 << 20;
 
 #[derive(Copy, Clone, Debug)]
 struct OwnedChunk {
@@ -105,7 +115,6 @@ impl StagedImage {
             chunk.free();
         }
         self.control.free();
-        narf_boot::kexec_state::set_kexec_loaded(false);
     }
 }
 
@@ -145,34 +154,32 @@ fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a_len != 0 && b_len != 0 && a < b + b_len && b < a + a_len
 }
 
-/// Allocate a zeroed chunk of `order` that overlaps none of
-/// `avoid`. Allocations that land in a destination are held
-/// aside (so the allocator cannot hand the same pages back)
-/// and freed before returning; bounded retries turn a
-/// destination-covered address space into `-ENOMEM`, never a
-/// staging source purgatory would overwrite.
-fn alloc_avoiding(order: u8, avoid: &[(u64, u64)]) -> Option<OwnedChunk> {
+/// Allocate a zeroed chunk of `order` that ends at or below
+/// `limit` and overlaps none of `avoid`.
+/// Allocations that land in a destination are held aside (so
+/// the allocator cannot hand the same pages back) and freed
+/// before returning. Each one held is a different block of a
+/// destination, which bounds the loop.
+fn alloc_avoiding(order: u8, limit: u64, avoid: &[(u64, u64)]) -> Option<OwnedChunk> {
     let mut aside: Vec<OwnedChunk> = Vec::new();
     let mut found = None;
-    for _ in 0..64 {
-        let frame = narf_memory::alloc_pages(order).ok()?;
+    while let Ok(frame) = narf_memory::alloc_pages_below(order, limit) {
         let chunk = OwnedChunk {
             phys: frame.start_address().raw(),
             order,
         };
-        if chunk.phys + chunk.len() > narf_boot::kexec_purgatory::IDENTITY_LIMIT {
-            aside.push(chunk);
-            continue;
-        }
-        if avoid
+        if !avoid
             .iter()
             .any(|&(start, len)| overlaps(chunk.phys, chunk.len(), start, len))
         {
-            aside.push(chunk);
-            continue;
+            found = Some(chunk);
+            break;
         }
-        found = Some(chunk);
-        break;
+        if aside.try_reserve(1).is_err() {
+            chunk.free();
+            break;
+        }
+        aside.push(chunk);
     }
     for chunk in aside {
         chunk.free();
@@ -182,28 +189,20 @@ fn alloc_avoiding(order: u8, avoid: &[(u64, u64)]) -> Option<OwnedChunk> {
     Some(chunk)
 }
 
-/// Split `pages` into power-of-two chunks, largest first.
-fn chunk_orders(mut pages: u64) -> Vec<u8> {
-    let mut orders = Vec::new();
-    while pages != 0 {
-        let mut order = MAX_CHUNK_ORDER;
-        while (1u64 << order) > pages {
-            order -= 1;
-        }
-        orders.push(order);
-        pages -= 1u64 << order;
-    }
-    orders
-}
-
 // The last code of this kernel that runs: `rdi` purgatory's
 // PML4, `rsi` the top of the control stack, `rdx` purgatory,
-// `rcx` CR4 without PGE.
+// `rcx` CR4.
 //
 // Purgatory's tables map this one page of the kernel, so it may
 // not reach into the next: it is shorter than its alignment.
-// Without PGE no global translation of this kernel outlives the
-// CR3 load, where the next kernel would hit it.
+//
+// The next kernel gets the control registers Linux leaves
+// (`relocate_kernel`). CR4 has PAE alone: without PGE no global
+// translation of this kernel outlives the CR3 load, and with
+// PCIDE the next kernel could not turn paging off on its way to
+// 32-bit mode. CR0 loses TS and EM, with which its first FPU
+// instruction would trap, and WP and AM. CET needs WP, so CR4
+// comes first.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".pushsection .text.kexec_switch, \"ax\"",
@@ -213,6 +212,9 @@ core::arch::global_asm!(
     "narf_kexec_switch:",
     "cli",
     "mov cr4, rcx",
+    "mov rax, cr0",
+    "and eax, 0xfffafff3",
+    "mov cr0, rax",
     "mov cr3, rdi",
     "mov rsp, rsi",
     "xor ebp, ebp",
@@ -274,60 +276,84 @@ impl Staging {
 /// offset of the segment on.
 type SegmentFill<'a> = dyn FnMut(&mut [u8], u64) -> Result<(), i64> + 'a;
 
-/// Stage one segment: allocate chunks outside every
-/// destination, copy `fill` bytes in through `write` (called
-/// with each chunk's bytes and its offset in the segment),
-/// zero tail already zeroed by allocation. `in_place` stages
-/// at the destination itself (initramfs): no copy entry, the
-/// bytes are already where the next kernel reads them.
+/// Stage one segment for `dst`: allocate chunks outside every
+/// destination and fill them through `write` (called with each
+/// chunk's bytes and its offset in the segment). Allocation
+/// zeroes what `write` leaves alone. Without a free chunk of
+/// one size, smaller ones serve, as many as purgatory's copy
+/// list holds.
 fn stage_segment(
     staging: &mut Staging,
     destinations: &[(u64, u64)],
     dst: u64,
     memsz: u64,
-    in_place: bool,
     write: &mut SegmentFill<'_>,
-) -> Result<u64, i64> {
+) -> Result<(), i64> {
     let mut offset = 0u64;
-    let mut first_phys = 0u64;
-    for order in chunk_orders(memsz / PAGE) {
-        let chunk = alloc_avoiding(order, destinations).ok_or(ENOMEM)?;
-        if first_phys == 0 {
-            first_phys = chunk.phys;
+    let mut order = MAX_CHUNK_ORDER;
+    while offset < memsz {
+        while PAGE << order > memsz - offset {
+            order -= 1;
         }
-        write(chunk.bytes_mut(), offset)?;
-        if !in_place {
-            staging.copies.push(CopyEntry {
-                src: chunk.phys,
-                dst: dst + offset,
-                len: chunk.len(),
-            });
+        if staging.copies.len() == MAX_COPY_ENTRIES {
+            return Err(ENOMEM);
         }
-        offset += chunk.len();
+        let Some(chunk) = alloc_avoiding(order, STAGING_LIMIT, destinations) else {
+            order = order.checked_sub(1).ok_or(ENOMEM)?;
+            continue;
+        };
+        // Owned by the staging from here on: a failed `write`
+        // frees it with the rest.
         staging.chunks.push(chunk);
+        write(chunk.bytes_mut(), offset)?;
+        staging.copies.push(CopyEntry {
+            src: chunk.phys,
+            dst: dst + offset,
+            len: chunk.len(),
+        });
+        offset += chunk.len();
     }
-    Ok(if in_place { first_phys } else { dst })
+    Ok(())
 }
 
-fn install(staged: StagedImage) {
-    let old = {
+/// Record the new image. Execute uses the old one without the
+/// lock, so once that has begun the new image is refused.
+fn install(staged: StagedImage) -> Result<(), i64> {
+    let replaced = {
         let mut slot = SLOT.lock();
-        slot.replace(staged)
+        if EXECUTING.load(Ordering::Acquire) {
+            Err(staged)
+        } else {
+            let old = slot.replace(staged);
+            narf_boot::kexec_state::set_kexec_loaded(true);
+            Ok(old)
+        }
     };
-    narf_boot::kexec_state::set_kexec_loaded(true);
-    if let Some(old) = old {
-        // Replacement frees the old staging only after the new
-        // image is recorded (LoadedImage rule).
-        old.free();
-        narf_boot::kexec_state::set_kexec_loaded(true);
+    match replaced {
+        Ok(old) => {
+            // Replacement frees the old staging only after the new
+            // image is recorded (LoadedImage rule).
+            if let Some(old) = old {
+                old.free();
+            }
+            Ok(())
+        }
+        Err(staged) => {
+            staged.free();
+            Err(EBUSY)
+        }
     }
 }
 
 fn unload() -> Result<(), i64> {
-    if EXECUTING.load(Ordering::Acquire) {
-        return Err(EBUSY);
-    }
-    let old = SLOT.lock().take();
+    let old = {
+        let mut slot = SLOT.lock();
+        if EXECUTING.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        narf_boot::kexec_state::set_kexec_loaded(false);
+        slot.take()
+    };
     if let Some(old) = old {
         old.free();
     }
@@ -388,12 +414,11 @@ fn finish(mut staging: Staging, entry: u64, zero_page: u64) -> Result<(), i64> {
         control: staging.control,
         chunks: core::mem::take(&mut staging.chunks),
         copies: core::mem::take(&mut staging.copies),
-    });
-    Ok(())
+    })
 }
 
 fn begin_staging(destinations: &[(u64, u64)]) -> Result<Staging, i64> {
-    let control = alloc_avoiding(CONTROL_ORDER, destinations).ok_or(ENOMEM)?;
+    let control = alloc_avoiding(CONTROL_ORDER, CONTROL_LIMIT, destinations).ok_or(ENOMEM)?;
     Ok(Staging {
         control,
         chunks: Vec::new(),
@@ -471,8 +496,7 @@ pub(crate) fn sys_kexec_load(ctx: &mut dyn TrapContext) {
             if offset < bufsz {
                 let n = ((bufsz - offset) as usize).min(bytes.len());
                 // SAFETY: copy_from_user validates the range.
-                unsafe { copy_from_user(&mut bytes[..n], buf + offset) }
-                    .map_err(|_| EFAULT)?;
+                unsafe { copy_from_user(&mut bytes[..n], buf + offset) }.map_err(|_| EFAULT)?;
             }
             Ok(())
         };
@@ -481,7 +505,6 @@ pub(crate) fn sys_kexec_load(ctx: &mut dyn TrapContext) {
             &destinations,
             segment.mem,
             segment.memsz,
-            false,
             &mut write,
         ) {
             staging.abort();
@@ -504,40 +527,83 @@ pub(crate) fn sys_kexec_load(ctx: &mut dyn TrapContext) {
     }
 }
 
-/// Read a whole fd into kernel memory (kernel + initramfs
-/// images), bounded. Offset advances like `finit_module`.
-fn read_fd_image(fd: u32, cap: usize) -> Result<Vec<u8>, i64> {
-    let task = current_task_id();
-    let resolved = fd::with_table(task, |t| {
-        let entry = t.get(fd)?;
-        Some((entry.ops.clone(), t.offset(fd)?))
-    })
-    .flatten()
-    .ok_or(EBADF)?;
-    let (ops, mut offset) = resolved;
-    let mut accum = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = poll_blocking(ops.read(offset, &mut buf))
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
-        if n == 0 {
-            break;
+/// An image file of `kexec_file_load` (Linux `kernel_read_file`).
+/// Its bytes go from the file to their staging chunk: a kernel
+/// image is hundreds of MiB, too much for a second copy in this
+/// kernel's heap.
+struct ImageFile {
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    len: u64,
+    /// Nobody writes the file while it is read.
+    _deny_write: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    _description: crate::fd::Description,
+}
+
+impl ImageFile {
+    fn open(fd: u32) -> Result<Self, i64> {
+        let (ops, description) = fd::with_table(current_task_id(), |t| {
+            Some((t.get(fd)?.ops.clone(), t.description(fd)?))
+        })
+        .flatten()
+        .ok_or(EBADF)?;
+        let status = description.status_flags();
+        if status & crate::fd::O_PATH != 0 || status & crate::fd::O_ACCMODE == crate::fd::O_WRONLY {
+            return Err(EBADF);
         }
-        accum.extend_from_slice(&buf[..n]);
-        offset = offset.saturating_add(n as u64);
-        if accum.len() > cap {
-            return Err(ENOMEM);
+        let stat = poll_io_to_completion(ops.stat_async())
+            .ok_or(EIO)?
+            .map_err(copy_fs_errno)?;
+        if stat.mode.file_type != narf_filesystem::FileType::File {
+            return Err(EINVAL);
         }
+        let deny_write =
+            crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
+        if stat.size == 0 {
+            return Err(EINVAL);
+        }
+        if stat.size > MAX_STAGED_BYTES {
+            return Err(EFBIG);
+        }
+        description.accessed(&*ops);
+        Ok(Self {
+            ops,
+            len: stat.size,
+            _deny_write: deny_write,
+            _description: description,
+        })
     }
-    let _ = fd::with_table(task, |t| t.set_offset(fd, offset));
-    Ok(accum)
+
+    /// Fill `buf` from `offset`. A file that ends before that is
+    /// `EIO`, as a short `kernel_read_file` is.
+    fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<(), i64> {
+        while !buf.is_empty() {
+            let want = buf.len().min(READ_CHUNK);
+            let n = poll_io_to_completion(self.ops.read(offset, &mut buf[..want]))
+                .ok_or(EIO)?
+                .map_err(copy_fs_errno)?
+                .min(want);
+            if n == 0 {
+                return Err(EIO);
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+            cond_resched();
+        }
+        Ok(())
+    }
+
+    /// Fill a staging chunk with the bytes at `offset` of the
+    /// `len` bytes that start at `start` in the file.
+    fn fill(&self, start: u64, len: u64, bytes: &mut [u8], offset: u64) -> Result<(), i64> {
+        let n = len.saturating_sub(offset).min(bytes.len() as u64) as usize;
+        self.read_exact_at(start + offset, &mut bytes[..n])
+    }
 }
 
 pub(crate) fn sys_kexec_file_load(ctx: &mut dyn TrapContext) {
     use narf_boot::kexec::{
-        validate_kexec_file_load, E820Entry, Handoff, KEXEC_FILE_NO_INITRAMFS,
-        KEXEC_FILE_ON_CRASH, KEXEC_FILE_UNLOAD,
+        validate_kexec_file_load, E820Entry, Handoff, KEXEC_FILE_NO_INITRAMFS, KEXEC_FILE_ON_CRASH,
+        KEXEC_FILE_UNLOAD,
     };
     let a = *ctx.args();
     if !kexec_authorised() {
@@ -581,84 +647,90 @@ pub(crate) fn sys_kexec_file_load(ctx: &mut dyn TrapContext) {
     } else {
         alloc::string::String::new()
     };
-    let image = match read_fd_image(kernel_fd, MAX_STAGED_BYTES as usize) {
+    let image = match ImageFile::open(kernel_fd) {
         Ok(image) => image,
         Err(e) => return ctx.set_return(errno_ret(e)),
     };
-    let plan = match validate_kexec_file_load(&image, cmdline.len() + 1, flags) {
+    // The setup header is within the first 1 KiB.
+    let mut head = [0u8; 1024];
+    let head_len = (image.len as usize).min(head.len());
+    if let Err(e) = image.read_exact_at(0, &mut head[..head_len]) {
+        return ctx.set_return(errno_ret(e));
+    }
+    let plan = match validate_kexec_file_load(
+        &head[..head_len],
+        image.len as usize,
+        cmdline.len() + 1,
+        flags,
+    ) {
         Ok(plan) => plan,
         Err(error) => return refuse(ctx, error),
     };
     let initramfs = if flags & KEXEC_FILE_NO_INITRAMFS != 0 || initrd_fd < 0 {
-        Vec::new()
+        None
     } else {
-        match read_fd_image(initrd_fd as u32, MAX_STAGED_BYTES as usize) {
-            Ok(bytes) => bytes,
+        match ImageFile::open(initrd_fd as u32) {
+            Ok(file) => Some(file),
             Err(e) => return ctx.set_return(errno_ret(e)),
         }
     };
     let code32 = u64::from(plan.header.code32_start);
     let payload_memsz = (u64::from(plan.header.init_size)).div_ceil(PAGE) * PAGE;
-    if payload_memsz > MAX_STAGED_BYTES
+    let initramfs_memsz = initramfs
+        .as_ref()
+        .map_or(0, |file| file.len.div_ceil(PAGE) * PAGE);
+    if payload_memsz + initramfs_memsz > MAX_STAGED_BYTES
         || code32 + payload_memsz > narf_boot::kexec_purgatory::IDENTITY_LIMIT
     {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
-    let destinations = [(code32, payload_memsz)];
+    // The next kernel reads the initramfs as one range, which
+    // staging chunks are not. So it has a destination of its own,
+    // below the header's initrd_addr_max.
+    let mut destinations = [(code32, payload_memsz), (0, 0)];
+    if initramfs.is_some() {
+        let limit = u64::from(plan.header.initrd_addr_max) + 1;
+        let ram = narf_memory::boot_memory_ranges();
+        let Some(dst) = locate_destination(&ram, initramfs_memsz, limit, &destinations) else {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        };
+        destinations[1] = (dst, initramfs_memsz);
+    }
     let mut staging = match begin_staging(&destinations) {
         Ok(s) => s,
         Err(e) => return ctx.set_return(errno_ret(e)),
     };
     // Payload segment: bzImage payload at code32_start, zero
     // tail to init_size.
-    let payload = &image[plan.payload_offset..plan.payload_offset + plan.payload_len];
-    let mut write = |bytes: &mut [u8], offset: u64| -> Result<(), i64> {
-        if (offset as usize) < payload.len() {
-            let n = (payload.len() - offset as usize).min(bytes.len());
-            bytes[..n].copy_from_slice(&payload[offset as usize..offset as usize + n]);
-        }
-        Ok(())
-    };
+    let (payload_offset, payload_len) = (plan.payload_offset as u64, plan.payload_len as u64);
     if let Err(e) = stage_segment(
         &mut staging,
         &destinations,
         code32,
         payload_memsz,
-        false,
-        &mut write,
+        &mut |bytes: &mut [u8], offset: u64| image.fill(payload_offset, payload_len, bytes, offset),
     ) {
         staging.abort();
         ctx.set_return(errno_ret(e));
         return;
     }
-    // Initramfs staged in place at its final address (owned
-    // chunks, no copy), below the header's initrd_addr_max.
     let mut ramdisk = (0u64, 0u64);
-    if !initramfs.is_empty() {
-        let memsz = (initramfs.len() as u64).div_ceil(PAGE) * PAGE;
-        let mut write = |bytes: &mut [u8], offset: u64| -> Result<(), i64> {
-            if (offset as usize) < initramfs.len() {
-                let n = (initramfs.len() - offset as usize).min(bytes.len());
-                bytes[..n].copy_from_slice(&initramfs[offset as usize..offset as usize + n]);
-            }
-            Ok(())
-        };
-        match stage_segment(&mut staging, &destinations, 0, memsz, true, &mut write) {
-            Ok(phys) => {
-                if phys + initramfs.len() as u64 - 1 > u64::from(plan.header.initrd_addr_max) {
-                    staging.abort();
-                    ctx.set_return(errno_ret(ENOMEM));
-                    return;
-                }
-                ramdisk = (phys, initramfs.len() as u64);
-            }
-            Err(e) => {
-                staging.abort();
-                ctx.set_return(errno_ret(e));
-                return;
-            }
+    if let Some(file) = &initramfs {
+        let (dst, memsz) = destinations[1];
+        if let Err(e) = stage_segment(
+            &mut staging,
+            &destinations,
+            dst,
+            memsz,
+            &mut |bytes: &mut [u8], offset: u64| file.fill(0, file.len, bytes, offset),
+        ) {
+            staging.abort();
+            ctx.set_return(errno_ret(e));
+            return;
         }
+        ramdisk = (dst, file.len);
     }
     // Cmdline page.
     let cmdline_phys = staging.control_page(2);
@@ -677,7 +749,7 @@ pub(crate) fn sys_kexec_file_load(ctx: &mut dyn TrapContext) {
     // rebuilt from the recorded entries, so DMI/TPM/ESRT/
     // BGRT/memattr and runtime adoption survive the handoff
     // (#4269). Absent firmware state stamps no efi_info.
-    let (efi, setup_data) = build_efi_carryover(&mut staging);
+    let (efi, setup_data) = build_efi_carryover(&mut staging, &destinations);
     // e820: usable boot ranges + the low reserved hole.
     let mut e820: Vec<E820Entry> = Vec::new();
     e820.push(E820Entry {
@@ -747,6 +819,7 @@ pub(crate) fn sys_kexec_file_load(ctx: &mut dyn TrapContext) {
 /// when this kernel has no EFI state to carry.
 fn build_efi_carryover(
     staging: &mut Staging,
+    destinations: &[(u64, u64)],
 ) -> (Option<narf_boot::kexec::EfiCarryover>, u64) {
     let systab = narf_boot::kexec_firmware()
         .map(|fw| fw.systab)
@@ -764,24 +837,30 @@ fn build_efi_carryover(
     // canonical prefix per descriptor, as recorded).
     let desc_size = narf_boot::firmware::efi_memory_map_descriptor_size().max(40);
     let memmap_bytes = map.len() * desc_size;
-    let memmap_pages = (memmap_bytes as u64).div_ceil(PAGE);
-    let mut memmap_phys = 0u64;
-    for order in chunk_orders(memmap_pages) {
-        let Some(chunk) = alloc_avoiding(order, &[]) else {
-            return (None, 0);
-        };
-        if memmap_phys == 0 {
-            memmap_phys = chunk.phys;
-        }
-        staging.chunks.push(chunk);
+    // The next kernel reads it as one range: one chunk.
+    let order = (memmap_bytes as u64)
+        .div_ceil(PAGE)
+        .next_power_of_two()
+        .trailing_zeros() as u8;
+    let Some(memmap) = alloc_avoiding(order, CONTROL_LIMIT, destinations) else {
+        return (None, 0);
+    };
+    staging.chunks.push(memmap);
+    let memmap_phys = memmap.phys;
+    for (out, descriptor) in memmap.bytes_mut().chunks_exact_mut(desc_size).zip(map) {
+        out[0..4].copy_from_slice(&descriptor.memory_type.to_le_bytes());
+        out[8..16].copy_from_slice(&descriptor.physical_start.to_le_bytes());
+        out[16..24].copy_from_slice(&descriptor.virtual_start.to_le_bytes());
+        out[24..32].copy_from_slice(&descriptor.number_of_pages.to_le_bytes());
+        out[32..40].copy_from_slice(&descriptor.attribute.to_le_bytes());
     }
-    // Fill the copy (chunks are contiguous only within
-    // themselves; descriptors are written chunk by chunk).
     // Config-tables array rebuilt from recorded entries.
     let tables_phys = staging.control_page(6);
     let mut entries: Vec<([u8; 16], u64)> = Vec::new();
     if let Some(t) = narf_boot::efi_config_tables() {
-        use narf_boot::firmware::{ACPI_20_TABLE_GUID, ACPI_TABLE_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID};
+        use narf_boot::firmware::{
+            ACPI_20_TABLE_GUID, ACPI_TABLE_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
+        };
         if let Some(v) = t.smbios3 {
             entries.push((SMBIOS3_TABLE_GUID, v));
         }
@@ -855,32 +934,40 @@ fn build_efi_carryover(
     )
 }
 
-
 /// Execute the staged image. Returns an errno on abort
-/// (before AP parking); on success it never returns.
+/// (before the other CPUs are parked); on success it never
+/// returns.
 pub(crate) fn kexec_execute() -> i64 {
-    if EXECUTING.swap(true, Ordering::AcqRel) {
-        return EBUSY;
-    }
-    let staged = {
-        let slot = SLOT.lock();
-        match slot.as_ref() {
-            Some(s) => (s.entry, s.zero_page, s.purgatory, s.pml4, s.stack_top, s.copies.len()),
-            None => {
-                EXECUTING.store(false, Ordering::Release);
-                return ENOSYS;
-            }
-        }
-    };
-    let (entry, zero_page, purgatory, pml4, stack_top, copy_count) = staged;
     use core::fmt::Write;
-    let _ = writeln!(
-        narf_console::Writer,
-        "kexec: executing staged image entry={entry:#x} zero_page={zero_page:#x} copies={copy_count}"
-    );
-    // 1. Bound-driver shutdown hooks (device_shutdown).
+    {
+        let slot = SLOT.lock();
+        let Some(staged) = slot.as_ref() else {
+            return ENOSYS;
+        };
+        if EXECUTING.swap(true, Ordering::AcqRel) {
+            return EBUSY;
+        }
+        let StagedImage {
+            entry,
+            zero_page,
+            purgatory,
+            pml4,
+            stack_top,
+            ..
+        } = *staged;
+        let copies = staged.copies.len();
+        drop(slot);
+        let _ = writeln!(
+            narf_console::Writer,
+            "kexec: executing staged image entry={entry:#x} zero_page={zero_page:#x} \
+             copies={copies} purgatory={purgatory:#x} pml4={pml4:#x} stack={stack_top:#x}"
+        );
+    }
+    // 1. Device shutdown hooks and the bound drivers' own
+    //    (`kernel_restart_prepare`, `device_shutdown`).
+    narf_power::system::before_transition();
+    narf_power::system::pci_device_shutdown(narf_bus::SystemState::Restart);
     let authority = narf_bus::bootstrap_registry_authority();
-    let _ = narf_bus::shutdown_bound_pci_devices(&authority, narf_bus::SystemState::Restart);
     // 2. Park every enumerated PCI function: bus mastering,
     //    MSI/MSI-X/PME, readback-verified.
     let mut park_errors = 0usize;
@@ -914,7 +1001,10 @@ pub(crate) fn kexec_execute() -> i64 {
     //    while purgatory copies or after the jump.
     match narf_io::iommu::teardown_for_kexec() {
         Ok(n) => {
-            let _ = writeln!(narf_console::Writer, "kexec: IOMMU teardown: {n} units disabled");
+            let _ = writeln!(
+                narf_console::Writer,
+                "kexec: IOMMU teardown: {n} units disabled"
+            );
         }
         Err(e) => {
             let _ = writeln!(
@@ -925,55 +1015,71 @@ pub(crate) fn kexec_execute() -> i64 {
             return EIO;
         }
     }
-    // 4. Park APs: INIT every enabled CPU except the running
-    //    one (BSP need not be MADT 0). After INIT there is no
-    //    abort — APs wait for a SIPI only the next kernel
-    //    sends.
+    // 4. The boot CPU takes over (`migrate_to_reboot_cpu`), parks
+    //    the others and jumps. There is no abort from here on.
     #[cfg(target_arch = "x86_64")]
     {
-        let current = narf_acpi::boot_cpu_apic_id_from_cpuid();
-        let count = narf_acpi::cpu_count_from_madt() as usize;
-        let mut parked = 0usize;
-        for cpu in 0..count {
-            let Some(apic) = narf_acpi::apic_id_of_cpu(cpu) else {
-                continue;
-            };
-            if apic == current {
-                continue;
-            }
-            // SAFETY: LAPIC initialised at boot; INIT parks the
-            // AP in wait-for-SIPI, the kexec AP-park contract.
-            unsafe { narf_interrupts::x86_64::apic::send_init_ipi(apic) };
-            parked += 1;
-        }
-        let _ = writeln!(narf_console::Writer, "kexec: INIT parked {parked} APs");
-        // INIT settle (Intel SDM: 10 ms) before the copy, so no
-        // AP is still retiring loader instructions.
-        let _ = narf_scheduler::responsive_spin_until(
-            || false,
-            narf_time::Deadline::after_ms(10),
-        );
-    }
-    // 5. Point of no return: mask interrupts, load purgatory's
-    //    tables, switch to the control stack, jump. After the CR3
-    //    load only the page of `kexec_switch` is left of this
-    //    kernel's address space.
-    let _ = writeln!(narf_console::Writer, "kexec: jumping to purgatory");
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: the devices, the IOMMU and the other CPUs are stopped
-    // above, so nothing else runs or does DMA. `finish` built the
-    // tables at `pml4`: they map the page of `kexec_switch` at the
-    // address where it runs, and the purgatory page and the control
-    // stack at their physical addresses. CR4 keeps its live value
-    // but for PGE, which CR3's tables do not need.
-    unsafe {
-        use narf_arch::x86_64::cr::{read_cr4, CR4_PGE};
-        kexec_switch(pml4, stack_top, purgatory, read_cr4() & !CR4_PGE);
+        let _ = writeln!(narf_console::Writer, "kexec: jumping to purgatory");
+        narf_power::reboot::migrate_to_reboot_cpu(park_and_jump)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (purgatory, pml4, stack_top);
         EXECUTING.store(false, Ordering::Release);
         ENOSYS
     }
+}
+
+/// Park every other CPU and jump to purgatory. Runs on the boot
+/// CPU: INIT makes any other wait for the SIPI that the next
+/// kernel sends, but restarts the boot CPU at the reset vector.
+///
+/// A CPU may be parked with any lock held, so from the first
+/// INIT on nothing here takes one or prints.
+#[cfg(target_arch = "x86_64")]
+fn park_and_jump() -> ! {
+    // `EXECUTING` keeps the image that `kexec_execute` saw.
+    let staged = SLOT
+        .lock()
+        .as_ref()
+        .map(|s| (s.purgatory, s.pml4, s.stack_top));
+    let Some((purgatory, pml4, stack_top)) = staged else {
+        panic!("kexec: the staged image is gone");
+    };
+    let current = narf_acpi::boot_cpu_apic_id_from_cpuid();
+    if narf_acpi::apic_id_of_cpu(0) != Some(current) {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "kexec: the boot CPU did not take over; parking it may reset the machine"
+        );
+    }
+    // The clock's rate is read under a lock too, so before INIT.
+    let settle = narf_time::steer::ns_to_cycles(10_000_000);
+    // SAFETY: CPL 0; this CPU never needs an interrupt again.
+    unsafe { narf_arch::disable_interrupts() };
+    for cpu in 0..narf_acpi::cpu_count_from_madt() as usize {
+        let Some(apic) = narf_acpi::apic_id_of_cpu(cpu) else {
+            continue;
+        };
+        if apic != current {
+            // SAFETY: LAPIC initialised at boot; INIT parks the CPU
+            // in wait-for-SIPI, the kexec AP-park contract.
+            unsafe { narf_interrupts::x86_64::apic::send_init_ipi(apic) };
+        }
+    }
+    // INIT settle (Intel SDM: 10 ms) before the copy, so no CPU
+    // is still retiring this kernel's instructions.
+    let settled = narf_time::Deadline::after_cycles(settle);
+    while !settled.expired() {
+        core::hint::spin_loop();
+    }
+    /// CR4.PAE, which long mode needs.
+    const CR4_PAE: u64 = 1 << 5;
+    // SAFETY: the devices, the IOMMU and the other CPUs are
+    // stopped, so nothing else runs or does DMA. `finish` built
+    // the tables at `pml4`: they map the page of `kexec_switch` at
+    // the address where it runs, and the purgatory page and the
+    // control stack at their physical addresses. Neither they nor
+    // the code there need more of CR4 than PAE.
+    unsafe { kexec_switch(pml4, stack_top, purgatory, CR4_PAE) }
 }

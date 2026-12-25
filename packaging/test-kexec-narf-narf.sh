@@ -6,8 +6,8 @@
 # QEMU NARF-to-NARF kexec harness (#4274 validation):
 #
 #   QEMU -> NARF kernel ELF by PVH (kernel + generated initramfs)
-#        -> guest /init.sh runs: kexec -s -l /narf-bzimage
-#           --initrd=/initrd2.cpio --append=...; kexec -e
+#        -> guest /init.sh runs: kexec-file-load /narf-bzimage
+#           /initrd2.cpio CMDLINE; kexec -e
 #        -> NARF staging + AP park + DMA/MSI/IOMMU quiesce +
 #           purgatory copy enters the second NARF bzImage at
 #           code32_start + 0x200 with %rsi = zero page
@@ -40,7 +40,7 @@ Options:
   --kernel ELF     NARF kernel that QEMU boots first. The bzImage
                    has no BIOS boot code, so QEMU cannot start it
   --bzimage PATH   NARF bzImage of the same build, kexec'd into
-  --kexec PATH     kexec binary for the guest initramfs
+  --kexec PATH     kexec binary for the guest initramfs (kexec -e)
   --busybox PATH   static busybox for the guest initramfs
   --guest-libs DIR loader/shared libs for a dynamic --kexec,
                    mirrored at absolute paths
@@ -67,7 +67,7 @@ classify_log() {
         return 10
     fi
     if [[ -n $load_fail ]]; then
-        echo "FAIL load: guest kexec -s -l failed (line $load_fail)"
+        echo "FAIL load: guest kexec_file_load failed (line $load_fail)"
         return 11
     fi
     if [[ -n $exec_fail ]]; then
@@ -175,11 +175,13 @@ EOF
 chmod +x "$WORK/stage2/uname.sh"
 (cd "$WORK/stage2" && find . -print0 | cpio --null -o -H newc --quiet) >"$WORK/initrd2.cpio"
 
-# First-stage initramfs: busybox, kexec (+libs), the image to
-# load, and the second initramfs.
+# First-stage initramfs: busybox, kexec (+libs), the loader, the
+# image to load, and the second initramfs.
 mkdir -p "$WORK/stage1/bin" "$WORK/stage1/sbin"
 cp "$BUSYBOX" "$WORK/stage1/bin/busybox"
 cp "$KEXEC" "$WORK/stage1/sbin/kexec"
+"${CC:-cc}" -static -O2 -Wall -Werror -o "$WORK/stage1/sbin/kexec-file-load" \
+    "$(dirname "${BASH_SOURCE[0]}")/kexec-file-load.c"
 cp "$BZIMAGE" "$WORK/stage1/narf-bzimage"
 cp "$WORK/initrd2.cpio" "$WORK/stage1/initrd2.cpio"
 if [[ -n $GUEST_LIBS ]]; then
@@ -191,8 +193,8 @@ cat >"$WORK/stage1/init.sh" <<EOF
 /bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
 echo "$MARKER_READY"
 echo "$MARKER_UNAME_FIRST \$(/bin/busybox uname -a)"
-if /sbin/kexec -s -l /narf-bzimage --initrd=/initrd2.cpio \\
-    --append="console=ttyS0 init=/bin/busybox -- sh /uname.sh"; then
+if /sbin/kexec-file-load /narf-bzimage /initrd2.cpio \\
+    "console=ttyS0 init=/bin/busybox -- sh /uname.sh"; then
     echo "$MARKER_LOAD_OK"
     echo "kexec_loaded=\$(/bin/busybox cat /sys/kernel/kexec_loaded)"
 else
