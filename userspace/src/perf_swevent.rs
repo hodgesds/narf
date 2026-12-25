@@ -15,7 +15,7 @@
 //! - `perf_exclude_event`, `perf_swevent_event`, `perf_swevent_overflow`,
 //!   `perf_sw_event_sched`
 
-use super::{capture_sample, queue_sample_drain, rate, Overflows, PerfEventFile};
+use super::{bpf, capture_sample, queue_sample_drain, rate, Overflows, PerfEventFile};
 use super::{Needs, SAMPLE_CPU_SLOTS};
 use core::sync::atomic::Ordering;
 use narf_linux_perf_uapi::{

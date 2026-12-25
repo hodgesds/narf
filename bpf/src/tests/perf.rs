@@ -20,7 +20,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
     alu_imm, alu_reg, asm, call, checked, ld_map_fd, ldx_size, load_cap, map_cap, mk, mov_imm,
-    mov_reg, st_imm, MapKind, EXIT, SMOKE_MAP_FD,
+    mov_reg, st_imm, stx_size, MapKind, EXIT, SMOKE_MAP_FD,
 };
 use crate::map::{BpfMap, MapAttr, MapError, BPF_F_PRESERVE_ELEMS, BPF_F_STACK_BUILD_ID};
 use crate::perf::{Chain, Raw, Site};
