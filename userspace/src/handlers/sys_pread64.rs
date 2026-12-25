@@ -88,6 +88,11 @@ pub(super) fn read_at(
     if count == 0 {
         return Ok(0);
     }
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
+    direct_io_check(endpoint, offset, &[segment])?;
 
     // Stage the transfer in bounded chunks, exactly as `sys_read` does.
     // `validate_rw_user_range` deliberately skips NARF's generic 16-MiB

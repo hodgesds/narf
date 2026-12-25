@@ -4,7 +4,7 @@
 
 // Explicit inert authenticated boundary used only by Native adapter cases.
 pub(in crate::rtw89) fn model() -> (Qualification, Cap<FirmwareBlob, Read>) {
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let board = Board {
         identity: [7; 32],
         mac: [2, 4, 6, 8, 10, 12],

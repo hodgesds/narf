@@ -30,6 +30,7 @@ extern crate alloc;
 pub mod blk_crypto;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
+mod creator;
 pub mod disk_policy;
 pub mod dispatch;
 pub mod dm;
@@ -63,16 +64,16 @@ mod tests;
 pub use knobs::QueueKnobs;
 pub use queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, OffsetQueue, QueueLimits};
 pub use sg::{split_to_limits, SgRequest, SplitCompletion};
-pub use topology::BlockTopology;
+pub use topology::{is_valid_block_size, BlockTopology, MAX_BLOCK_SIZE};
 
 #[cfg(feature = "cgroup")]
 pub use cgroup::{install_cgroup_io_hook, IoCgroupHook, IoDir};
 pub use registry::{
     block_device_count, block_devices, disk_of, find_block_device, find_block_device_indexed,
-    find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path, identity_of, register_block_device,
-    register_block_device_with_identity, register_partition_device, unregister_block_device,
-    BlockCaps, BlockDeviceSync, BlockIoError, DiskIdentity, Opener, RegisteredBlockDevice,
-    SyncBlock,
+    find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path, identity_of, is_disk_claimed,
+    read_bytes, register_block_device, register_block_device_with_identity,
+    register_partition_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
+    DiskIdentity, Opener, RegisteredBlockDevice, SyncBlock,
 };
 
 use core::future::Future;
@@ -83,7 +84,8 @@ use narf_io::DmaBuffer;
 
 /// Generic interface for block devices.
 pub trait BlockDevice: Send + Sync {
-    /// Logical block size in bytes (e.g. 512 or 4096).
+    /// Logical block size in bytes: a power of two from 512 to
+    /// [`MAX_BLOCK_SIZE`].
     fn logical_block_size(&self) -> u32;
     /// Physical block size in bytes.
     fn physical_block_size(&self) -> u32;

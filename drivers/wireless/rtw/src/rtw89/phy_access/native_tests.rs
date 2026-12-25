@@ -13,9 +13,9 @@ use core::{
 use narf_kernel_test::{kernel_test_in, TestResult};
 fn cap() -> Cap<BusDeviceCap, Write> {
     // Fresh live BusDevice/Write fixture cap, minted via the safe
-    // `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 fn region(words: &mut Vec<u32>) -> MmioRegion {
     MmioRegion {

@@ -375,13 +375,15 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// Install public keys embedded from `NARF_MODULE_TRUSTED_KEYS` (Ed25519)
 /// and `NARF_MODULE_TRUSTED_MLDSA_KEYS` (ML-DSA-65).
 pub(crate) fn install_build_trusted_signers() {
-    // Cache authority during the boot initcall. `Cap::bootstrap` must never
+    // Cache authority during the boot initcall. `Cap::bootstrap_with` must never
     // appear in the load hot path: holding these derived caps proves prior
     // grant, while `ed25519_verify` / `mldsa_verify` perform the
     // current-validity check.
-    let write: Cap<Key<Ed25519Verify>, narf_capabilities::Write> = Cap::bootstrap();
+    let write: Cap<Key<Ed25519Verify>, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     *VERIFY_KEY_CAP.lock() = write.derive().ok();
-    let write: Cap<Key<MlDsaVerify<MlDsa65>>, narf_capabilities::Write> = Cap::bootstrap();
+    let write: Cap<Key<MlDsaVerify<MlDsa65>>, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     *MLDSA_KEY_CAP.lock() = write.derive().ok();
     for key in BUILD_TRUSTED_KEYS {
         register_trusted_signer(sha256(key), *key);

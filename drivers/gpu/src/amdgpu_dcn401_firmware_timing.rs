@@ -7,8 +7,12 @@
 use super::*;
 use core::ops::{Deref, DerefMut};
 
-pub(super) trait TimingTransport {
-    async fn drr(&mut self, otg: u8, timing: drr::DrrTiming) -> Result<(), Error>;
+pub(super) trait TimingTransport: Send {
+    fn drr(
+        &mut self,
+        otg: u8,
+        timing: drr::DrrTiming,
+    ) -> impl core::future::Future<Output = Result<(), Error>> + Send;
 }
 impl TimingTransport for crate::amdgpu_dmub_navi48::Dmub {
     async fn drr(&mut self, otg: u8, timing: drr::DrrTiming) -> Result<(), Error> {

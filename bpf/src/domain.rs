@@ -59,6 +59,9 @@ pub struct Confined {
     /// A saved hardware rights register belongs to the CPU that captured it.
     /// Prevent a guard from crossing an executor migration by construction.
     _not_send: core::marker::PhantomData<*mut ()>,
+    /// The program does not see where the one that it interrupted was called.
+    /// Before the next field, which keeps the guard on its CPU.
+    _run: crate::perf::Run,
     /// Prevent an arbitrary stackful tick from migrating the continuation
     /// between capture and restore. Sleepable execution drops this at each
     /// poll boundary, so it remains fully schedulable while parked.
@@ -80,6 +83,7 @@ pub fn enter() -> Confined {
     // which domain it is running in should get BPF here, not FRAME.
     let prev_domain = narf_scheduler::enter_domain_scope(narf_lib::id::DomainId::BPF.raw());
     let preempt = narf_scheduler::preempt_disable();
+    let run = crate::perf::Run::begin();
     let guard_cleanup = Some(crate::types::GuardCleanupScope::enter());
     #[cfg(target_arch = "x86_64")]
     {
@@ -100,6 +104,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                _run: run,
                 _preempt: preempt,
                 guard_cleanup,
             };
@@ -108,6 +113,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            _run: run,
             _preempt: preempt,
             guard_cleanup,
         }
@@ -127,6 +133,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                _run: run,
                 _preempt: preempt,
                 guard_cleanup,
             };
@@ -135,6 +142,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            _run: run,
             _preempt: preempt,
             guard_cleanup,
         }
@@ -144,6 +152,7 @@ pub fn enter() -> Confined {
         // No domain primitive on this target; execution is unconfined.
         Confined {
             _not_send: core::marker::PhantomData,
+            _run: run,
             _preempt: preempt,
             guard_cleanup,
         }

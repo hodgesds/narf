@@ -579,11 +579,18 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// size commits. Written in place instead, it needed that size
     /// committed first, a forced commit per truncate, or a crash could
     /// leave the old size over zeroed bytes; Linux leaves that window open
-    /// only to writeback racing the commit, as for any overwrite. A size
+    /// only to writeback racing the commit, as for any overwrite. The pages
+    /// after it in a block larger than a page are dropped from the cache, so
+    /// what the device has of them is zeroed in place. A size
     /// on a block boundary, or a hole under it, leaves nothing to zero on
     /// the device. Without a journal there is no commit to order it by:
     /// the page is written from `new_size` on at once.
     async fn zero_tail_after(&self, inode: &mut Inode, new_size: u64) -> Result<(), FsError> {
+        let next_page = new_size.next_multiple_of(PAGE_SIZE as u64);
+        let block_end = new_size.next_multiple_of(self.volume.block_size() as u64);
+        if next_page < block_end {
+            self.zero_mapped(inode, next_page, block_end).await?;
+        }
         let in_page = (new_size % PAGE_SIZE as u64) as usize;
         if in_page == 0 {
             return Ok(());

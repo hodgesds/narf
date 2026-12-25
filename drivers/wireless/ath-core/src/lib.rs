@@ -16,6 +16,8 @@
 extern crate alloc;
 
 pub mod board;
+#[cfg(all(feature = "kernel", feature = "kernel-test"))]
+mod creator;
 pub mod eth;
 #[cfg(feature = "kernel")]
 pub mod qualcomm_pci;

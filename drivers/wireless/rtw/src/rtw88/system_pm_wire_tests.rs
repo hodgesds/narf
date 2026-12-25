@@ -27,7 +27,8 @@ impl Device {
             lose: false,
             gone: false,
             revoke: false,
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
     }
 }

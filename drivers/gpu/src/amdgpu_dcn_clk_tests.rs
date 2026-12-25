@@ -219,7 +219,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
         pool,
         Engine {
             io: Fake::new(),
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             mailbox: Mailbox::Dcn314,
             table,
             clocks: Clocks::default(),

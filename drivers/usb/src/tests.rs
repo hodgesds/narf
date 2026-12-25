@@ -14214,6 +14214,8 @@ struct FakePending {
     /// Failed and `stall_sense` becomes the pending sense.
     stall_patch: bool,
     phase_data_done: bool,
+    /// OUT data of the transfers before the last one.
+    received: Vec<u8>,
 }
 
 struct FakeState {
@@ -14479,6 +14481,7 @@ impl FakeBot {
             data_stall,
             stall_patch,
             phase_data_done: false,
+            received: Vec::new(),
         });
     }
 }
@@ -14517,8 +14520,13 @@ impl BotTransport for FakeBot {
             }
             let staged = {
                 let p = st.pending.as_mut().unwrap();
-                let v = p.staged_in.take().unwrap_or_default();
-                p.phase_data_done = true;
+                let mut v = p.staged_in.take().unwrap_or_default();
+                // A full page is not the end of a longer stage.
+                if out.len() == 4096 && v.len() > 4096 {
+                    p.staged_in = Some(v.split_off(4096));
+                } else {
+                    p.phase_data_done = true;
+                }
                 v
             };
             let n = staged.len().min(out.len());
@@ -14561,11 +14569,21 @@ impl BotTransport for FakeBot {
                 }
                 return Err(fake_stall());
             }
+            let last = {
+                let p = st.pending.as_mut().unwrap();
+                p.received.extend_from_slice(data);
+                data.len() < 4096 || p.received.len() >= p.data_len as usize
+            };
+            if !last {
+                return Ok(data.len());
+            }
+            let received = core::mem::take(&mut st.pending.as_mut().unwrap().received);
             if let Some((lba, count)) = write_need {
                 let bs = st.luns[lun].block_size as usize;
                 let mut stored = 0u64;
-                while stored < count && (stored as usize + 1) * bs <= data.len() {
-                    let chunk = data[(stored as usize) * bs..(stored as usize + 1) * bs].to_vec();
+                while stored < count && (stored as usize + 1) * bs <= received.len() {
+                    let chunk =
+                        received[(stored as usize) * bs..(stored as usize + 1) * bs].to_vec();
                     st.luns[lun].written.insert(lba + stored, chunk);
                     stored += 1;
                 }
@@ -14806,6 +14824,47 @@ fn smoke_msc_fixture_chunked_io() -> TestResult {
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_chunked_io);
 
+/// A block larger than the DMA page is one command, whose data stage takes
+/// as many transfers as it needs.
+async fn msc_fixture_large_blocks(fake: &FakeBot, bs: usize) -> Result<(), &'static str> {
+    let mut devs = fake_attach(fake).await.map_err(|_| "attach failed")?;
+    let dev = devs.remove(0);
+    let one = dev.read_block(fake, 9).await.map_err(|_| "read failed")?;
+    if one != fake_block_pattern(0, 9, bs as u32) {
+        return Err("a large block was read wrong");
+    }
+    let data: Vec<u8> = (0..3 * bs).map(|i| (i / 4096 + i * 7) as u8).collect();
+    dev.write_blocks(fake, 20, 3, &data)
+        .await
+        .map_err(|_| "write failed")?;
+    let back = dev
+        .read_blocks(fake, 20, 3)
+        .await
+        .map_err(|_| "read-back failed")?;
+    if back != data {
+        return Err("large blocks did not round-trip");
+    }
+    let stats = fake.stats();
+    if stats.max_data_stage as usize != bs
+        || stats.cbw_opcode_count(0x28) != 4
+        || stats.cbw_opcode_count(0x2A) != 3
+    {
+        return Err("a large block was not one command");
+    }
+    Ok(())
+}
+
+fn smoke_msc_fixture_large_blocks() -> TestResult {
+    for bs in [8192u32, 65536] {
+        let fake = FakeBot::new(alloc::vec![FakeLun::new(64, bs)]);
+        if let Err(m) = narf_scheduler::block_on(msc_fixture_large_blocks(&fake, bs as usize)) {
+            return TestResult::Fail(m);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_large_blocks);
+
 /// #831: a two-slot reader binds both LUNs with their own
 /// capacities, a read on LUN 1 returns LUN 1's data (the pattern
 /// salts differ, so a LUN mix-up changes the bytes), some CBW on
@@ -14890,7 +14949,7 @@ fn smoke_msc_fixture_absent_lun() -> TestResult {
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_absent_lun);
 
-/// The block sizes from 512 to 4096 are the disk's, a reported size of zero
+/// The block sizes from 512 to 65536 are the disk's, a reported size of zero
 /// stands for 512, and with any other size, from either READ CAPACITY, the
 /// LUN binds as a disk of no size.
 async fn msc_fixture_block_sizes() -> Result<(), &'static str> {
@@ -14906,7 +14965,9 @@ async fn msc_fixture_block_sizes() -> Result<(), &'static str> {
         (0, PAST_32_BITS, (512, PAST_32_BITS)),
         (1, 2048, (512, 0)),
         (520, 2048, (512, 0)),
-        (8192, 2048, (512, 0)),
+        (8192, 2048, (8192, 2048)),
+        (65536, 2048, (65536, 2048)),
+        (1 << 17, 2048, (512, 0)),
         (0x8000_0000, 2048, (512, 0)),
         (0xFFFF_FFFF, 2048, (512, 0)),
         (0x8000_0000, PAST_32_BITS, (512, 0)),

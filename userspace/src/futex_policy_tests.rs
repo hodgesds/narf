@@ -45,7 +45,7 @@ impl Drop for RestoreFifo {
 }
 
 fn prepare() -> Result<RestoreFifo, &'static str> {
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match policy::register_policy(&cap, PreferOdd) {
         Ok(()) | Err(FutexPolicyError::AlreadyRegistered) => {}
         _ => return Err("register test futex policy"),
@@ -238,7 +238,8 @@ fn smoke_abi_futex_policy_authority_and_sysctl() -> TestResult {
         const PATH: &[u8] = b"/proc/sys/kernel/futex_wake_policy\0";
         const NAMES: &[u8] = b"/proc/sys/kernel/futex_wake_policies\0";
         let restore = prepare()?;
-        let revoked: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+        let revoked: Cap<SchedPolicy, Grant> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         revoked.revoke();
         if policy::select_policy(&revoked, "test-odd")
             != Err(FutexPolicyError::Capability(CapError::Revoked))

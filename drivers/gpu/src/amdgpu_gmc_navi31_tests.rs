@@ -125,7 +125,8 @@ fn fixture_for_mm(die: Gfx11Die, mm: HubRegs, mm_vmhub: VmHubRegs) -> (Pool, Eng
     io.base_regs(0x20000, layout.hubs[1]);
     let engine = Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout,
         memory: pool.reserve(BYTES).unwrap(),
         vram_size: 16 << 30,
@@ -302,7 +303,8 @@ fn gmc_new(gpu: &AmdGpu, cap: Cap<BusDeviceCap, Write>, pool: &Pool) -> Result<G
 #[allow(clippy::type_complexity)]
 fn gmc_navi31_constructor_checks_exact_banks_and_pool_before_allocation() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let cases: [(&str, fn(&mut AmdGpu)); 12] = [
         ("wrong device", |g| {
             g.chip = __test_chip_info_for_pci_id(0x1002, 0x73ff).unwrap()
@@ -369,7 +371,8 @@ type GmcCase<'a> = (&'a str, fn(&mut AmdGpu));
 /// DID, and a 3.0.0 MMHUB on Phoenix are all refused.
 fn gmc_navi31_phoenix_resolves_mmhub_3_0_1_on_window_1() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let phoenix = |f: fn(&mut AmdGpu)| {
         let mut gpu = descriptor(|_| {});
         gpu.chip = __test_chip_info_for_pci_id(0x1002, 0x15BF).unwrap();
@@ -442,7 +445,8 @@ kernel_test_in!(
 /// 3.0.0 MMHUB on Strix, and a 3.0.1 MMHUB on window 0 are all refused.
 fn gmc_navi31_strix_resolves_mmhub_3_0_1_or_3_0_2() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let strix = |f: fn(&mut AmdGpu)| {
         let mut gpu = descriptor(|_| {});
         gpu.chip = __test_chip_info_for_pci_id(0x1002, 0x150E).unwrap();

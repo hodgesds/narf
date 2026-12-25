@@ -39,7 +39,8 @@ fn refusal() -> Result<(), &'static str> {
                     cfg_phys: narf_memory::PhysAddr::new(0),
                 },
             };
-            let pci = Cap::<BusDeviceCap, Write>::bootstrap();
+            let pci = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let bar = MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),
                 virt: 0,

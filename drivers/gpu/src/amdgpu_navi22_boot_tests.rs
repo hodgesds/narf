@@ -287,7 +287,15 @@ fn navi22_boot_retains_board_bios_for_reset_and_recovery() -> TestResult {
     let pool = pool(16 << 20);
     // SAFETY: construction only copies metadata and reserves owned storage;
     // it performs no I/O through these intentionally unmapped addresses.
-    let first = unsafe { ColdBoot::new(&original, Cap::bootstrap(), &pool, firmware()) }.unwrap();
+    let first = unsafe {
+        ColdBoot::new(
+            &original,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            firmware(),
+        )
+    }
+    .unwrap();
     let Some(bios) = first.sequence.backend.gpu.vbios.as_ref() else {
         return TestResult::Fail("cold boot discarded the board BIOS before reset/post");
     };
@@ -302,7 +310,7 @@ fn navi22_boot_retains_board_bios_for_reset_and_recovery() -> TestResult {
     let second = unsafe {
         ColdBoot::new_rdna2(
             &first.sequence.backend.gpu,
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
             &pool,
             firmware(),
         )
@@ -329,7 +337,8 @@ kernel_test_in!(
 
 fn navi22_runtime_commands_require_completed_boot_and_retained_tmr() -> TestResult {
     let pool = pool(16 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: constructor performs no I/O, and every runtime entry must fail
     // before touching these intentionally unmapped GPU addresses.
     let mut boot = unsafe { ColdBoot::new(&gpu(), authority, &pool, firmware()) }.unwrap();
@@ -361,7 +370,15 @@ kernel_test_in!(
 fn navi22_native_display_requires_routes_and_firmware_readiness() -> TestResult {
     let pool = pool(16 << 20);
     // SAFETY: constructor performs no I/O on this unmapped fixture.
-    let mut boot = unsafe { ColdBoot::new(&gpu(), Cap::bootstrap(), &pool, firmware()) }.unwrap();
+    let mut boot = unsafe {
+        ColdBoot::new(
+            &gpu(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            firmware(),
+        )
+    }
+    .unwrap();
     // No prepared VBIOS routes: nothing to bind, and nothing claimed.
     if boot.prepare_display() != Err(Error::Invalid) || boot.display_connectors().is_some() {
         return TestResult::Fail("display claimed without routes");
@@ -399,7 +416,7 @@ fn navi22_boot_outlives_the_controller_lock() -> TestResult {
     fn send_static<T: Send + 'static>(_: &T) {}
     fn send_future<T: Send>(_: &T) {}
     let pool = pool(16 << 20);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     let mut boot = {
         let gpu = narf_lib::sync::IrqSafeSpinLock::new(gpu());
@@ -439,7 +456,8 @@ fn navi22_boot_training_failure_prevents_sos_publication() -> TestResult {
     gpu.regs.virt = regs.as_mut_ptr() as u64;
     let original = regs.clone();
     let pool = pool(16 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let exchange = crate::amdgpu_vram_boot::Training {
         p2c: (12 << 30) - 0x8000,
         c2p: (12 << 30) - (9 << 20),
@@ -498,7 +516,8 @@ kernel_test_in!(
     navi22_boot_training_failure_prevents_sos_publication
 );
 fn navi22_boot_preflight_and_real_backend_revocation() -> TestResult {
-    let registry = Cap::bootstrap();
+    let registry =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     registry.revoke();
     let gpu = gpu();
     if !matches!(
@@ -516,7 +535,8 @@ fn navi22_boot_preflight_and_real_backend_revocation() -> TestResult {
         return TestResult::Fail("missing RLC register bank reached firmware registry");
     }
     let pool = pool(16 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     // SAFETY: constructor is bookkeeping-only; revoked authority must prevent
     // every MMIO in run. Firmware is synthetic and no hardware consumes it.
@@ -554,7 +574,8 @@ kernel_test_in!(
 );
 fn navi22_boot_queue_preparation_requires_hubs_and_sdma() -> TestResult {
     let pool = pool(16 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let doorbells = crate::amdgpu_cp_navi22::tests::doorbells();
     // SAFETY: bookkeeping-only constructor; no I/O happens in this test.
     let mut boot = unsafe { ColdBoot::new(&gpu(), authority, &pool, firmware()) }.unwrap();
@@ -662,7 +683,8 @@ fn navi22_recovery_and_tdr_require_a_completed_recoverable_boot() -> TestResult 
         return TestResult::Fail("boot owner exceeds the recovery stack budget");
     }
     let pool = pool(16 << 20);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: constructor performs no I/O; every entry below must refuse
     // before touching these intentionally unmapped GPU addresses.
     let mut boot = unsafe { ColdBoot::new(&gpu(), authority, &pool, firmware()) }.unwrap();
@@ -796,7 +818,8 @@ fn navi22_trained_owner_survives_recovery_rebuild() -> TestResult {
         )
     }
     .unwrap();
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut unfinished_firmware = firmware();
     unfinished_firmware.power = Some(crate::amdgpu_power_navi22::tests::prepared());
     let mut boot_firmware = firmware();
@@ -1056,7 +1079,8 @@ fn rdna2_coordinator_matches_all_firmware_before_bootstrap() -> TestResult {
             }
         }
         let pool = pool(16 << 20);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: inert mappings; revoked authority prevents device access.
         let mut boot = unsafe { ColdBoot::new_rdna2(&gpu, cap, &pool, make_firmware()) }.unwrap();

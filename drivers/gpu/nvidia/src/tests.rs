@@ -4198,7 +4198,9 @@ fn smoke_nvidia_pci_probe_declines_wrong_vendor() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match pci::probe(dev, cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(ProbeError::BadDevice) => {
@@ -4239,7 +4241,9 @@ fn smoke_nvidia_pci_probe_accepts_nvidia_device() -> TestResult {
     }) else {
         return TestResult::Skip("no NVIDIA display device enumerated on this machine");
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match pci::probe(*dev, cap) {
         Ok(()) => TestResult::Pass,
         Err(ProbeError::NotForThisDriver) => {

@@ -52,7 +52,7 @@ pub(super) fn scan_candidates(
     scanned: &[Beacon],
     fresh: impl Fn(&Beacon) -> bool,
     local: [u8; 6],
-    mut random: impl FnMut() -> Result<[u8; 6], &'static str>,
+    mut random: impl FnMut() -> Result<[u8; 6], &'static str> + Send,
 ) -> Result<alloc::vec::Vec<MldLinkCandidate>, &'static str> {
     use narf_wireless::association::mlo::BasicMultiLink;
     let mut found = alloc::vec::Vec::new();

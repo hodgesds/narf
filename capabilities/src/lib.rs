@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+mod creator;
 mod tests;
 
 use core::marker::PhantomData;
@@ -264,7 +265,7 @@ impl<T, R: Rights> Cap<T, R> {
     /// In-crate constructor from a raw slot. Deliberately NOT public
     /// (SEC-B5, #1293): `Cap<T, R>` cannot be constructed outside
     /// `capabilities/` — the only public entry points are
-    /// `Cap::bootstrap` (fresh object-table entry),
+    /// `Cap::bootstrap_with` (creator-gated fresh entry),
     /// `Cap::derive` (weaken a live cap), `Cap::transfer`
     /// (Grant-gated cross-table install), and
     /// `Cap<T, Grant>::delegate` (Grant-gated derivation from
@@ -571,21 +572,6 @@ impl<T: CapType> Cap<T, Grant> {
 }
 
 impl<T: CapType, R: Rights> Cap<T, R> {
-    /// Legacy ungated mint: allocates a fresh object-table entry with
-    /// `T::KIND` and produces a cap with `R::BITS`.
-    ///
-    /// This is the SEC-B1 hole (#1281): any caller can mint any cap,
-    /// so until it is removed every `Cap` parameter at a trust
-    /// boundary is advisory only. New code must use
-    /// [`bootstrap_with`]; removal of this
-    /// function once all call sites migrate is tracked in #1538.
-    pub fn bootstrap() -> Self {
-        let (index, generation) = object_table::register(T::KIND);
-        let slot = CapSlot::new(generation, index, R::BITS, T::KIND as u32);
-        // SAFETY: the operation upholds its documented invariant (see surrounding context).
-        unsafe { Self::mint(slot) }
-    }
-
     /// Creator-gated mint (SEC-B1 mechanism, #1281; the Stage 4
     /// deferred item, spec §9.8). Mints a fresh object-table entry
     /// for `T` with `R::BITS` — but only when the caller presents a
@@ -599,8 +585,10 @@ impl<T: CapType, R: Rights> Cap<T, R> {
     /// The creator type is generic (`C: CapType`) rather than
     /// naming `scheduler::Task` because `capabilities/` cannot
     /// depend on `scheduler/`; the runtime `type_tag` check is the
-    /// gate, and in practice only `scheduler::Task` has
-    /// `KIND == CapKind::Task`. Checks, in order: creator live
+    /// gate. The Task-kind creator types are `scheduler::Task`
+    /// (the root creator) and [`Creator`] (scoped creators);
+    /// both are obtainable only by one-shot claim (#1538, see
+    /// [`claim_root_creator`] and [`CreatorCell`]). Checks, in order: creator live
     /// (`check_live`, else `Revoked`), creator names a Task-kind
     /// object (else `TypeMismatch`), creator slot carries the
     /// `Create` bit (else `RightsTooWeak` — reachable only via a
@@ -629,6 +617,602 @@ impl<T: CapType, R: Rights> Cap<T, R> {
         // SAFETY: the slot was just registered on the TCB-authorised
         // creator-gated path and its type_tag/rights match T and R.
         unsafe { Ok(Self::mint(slot)) }
+    }
+}
+
+// ── Creator provenance (#1538) ──────────────────────────────────────
+//
+// The ungated `bootstrap()` is gone. Minting requires presenting a
+// creator cap to `bootstrap_with`, and a creator cap itself can be
+// obtained only by a one-shot claim:
+//
+// - The root creator (`Cap<Task, Create>`) is claimed exactly once
+//   via `claim_root_creator`, by the scheduler at first task
+//   preparation; it is held kernel-side in `scheduler::authority`
+//   and never installed into a task table.
+// - Each subsystem crate claims exactly one scoped creator via its
+//   crate-private `CreatorCell<S>`, where `S` is that crate's sealed
+//   scope marker below. The cell lives in the crate's private
+//   `creator` module, so code outside the crate cannot obtain the
+//   creator; a second claim for the same scope panics instead of
+//   minting a second creator. Adding a scope marker is a change to
+//   this TCB crate, i.e. reviewed mint authority, not something a
+//   subsystem (or a loadable module) can grant itself.
+//
+// Scope granularity is the crate: a crate holding its creator can
+// mint any kind. Per-kind scoped creators remain the spec §11 open
+// question, explicitly out of scope for #1538.
+
+/// The generic creator object type: `Cap<Creator, Create>` is the
+/// scoped creator each subsystem crate holds. `KIND` is
+/// `CapKind::Task`, the kind `bootstrap_with` requires of a
+/// creator; `scheduler::Task` carries the same kind for the root
+/// creator.
+#[derive(Copy, Clone, Debug)]
+pub struct Creator;
+
+impl CapType for Creator {
+    const KIND: CapKind = CapKind::Task;
+}
+
+/// A sealed mint scope: one per subsystem crate that mints caps.
+/// Sealed so scopes can only be declared in this crate (see
+/// [`creator_scopes`]); a subsystem cannot invent a new scope.
+pub trait CreatorScope: sealed::Sealed + 'static {
+    /// Unique scope id (1..=255), the one-shot claim key.
+    const SCOPE_ID: u32;
+}
+
+/// The declared mint scopes, one per minting subsystem crate.
+/// Adding a marker here grants that crate mint authority and is a
+/// TCB change.
+pub mod creator_scopes {
+    /// Mint scope of the `Abi` subsystem crate.
+    #[derive(Debug)]
+    pub struct Abi;
+    impl super::sealed::Sealed for Abi {}
+    impl super::CreatorScope for Abi {
+        const SCOPE_ID: u32 = 1;
+    }
+    /// Mint scope of the `Aml` subsystem crate.
+    #[derive(Debug)]
+    pub struct Aml;
+    impl super::sealed::Sealed for Aml {}
+    impl super::CreatorScope for Aml {
+        const SCOPE_ID: u32 = 2;
+    }
+    /// Mint scope of the `Audio` subsystem crate.
+    #[derive(Debug)]
+    pub struct Audio;
+    impl super::sealed::Sealed for Audio {}
+    impl super::CreatorScope for Audio {
+        const SCOPE_ID: u32 = 3;
+    }
+    /// Mint scope of the `Block` subsystem crate.
+    #[derive(Debug)]
+    pub struct Block;
+    impl super::sealed::Sealed for Block {}
+    impl super::CreatorScope for Block {
+        const SCOPE_ID: u32 = 4;
+    }
+    /// Mint scope of the `Bluetooth` subsystem crate.
+    #[derive(Debug)]
+    pub struct Bluetooth;
+    impl super::sealed::Sealed for Bluetooth {}
+    impl super::CreatorScope for Bluetooth {
+        const SCOPE_ID: u32 = 5;
+    }
+    /// Mint scope of the `Bpf` subsystem crate.
+    #[derive(Debug)]
+    pub struct Bpf;
+    impl super::sealed::Sealed for Bpf {}
+    impl super::CreatorScope for Bpf {
+        const SCOPE_ID: u32 = 6;
+    }
+    /// Mint scope of the `BpfIdle` subsystem crate.
+    #[derive(Debug)]
+    pub struct BpfIdle;
+    impl super::sealed::Sealed for BpfIdle {}
+    impl super::CreatorScope for BpfIdle {
+        const SCOPE_ID: u32 = 7;
+    }
+    /// Mint scope of the `BpfLeds` subsystem crate.
+    #[derive(Debug)]
+    pub struct BpfLeds;
+    impl super::sealed::Sealed for BpfLeds {}
+    impl super::CreatorScope for BpfLeds {
+        const SCOPE_ID: u32 = 8;
+    }
+    /// Mint scope of the `BpfStructops` subsystem crate.
+    #[derive(Debug)]
+    pub struct BpfStructops;
+    impl super::sealed::Sealed for BpfStructops {}
+    impl super::CreatorScope for BpfStructops {
+        const SCOPE_ID: u32 = 9;
+    }
+    /// Mint scope of the `Bus` subsystem crate.
+    #[derive(Debug)]
+    pub struct Bus;
+    impl super::sealed::Sealed for Bus {}
+    impl super::CreatorScope for Bus {
+        const SCOPE_ID: u32 = 10;
+    }
+    /// Mint scope of the `Capabilities` subsystem crate.
+    #[derive(Debug)]
+    pub struct Capabilities;
+    impl super::sealed::Sealed for Capabilities {}
+    impl super::CreatorScope for Capabilities {
+        const SCOPE_ID: u32 = 11;
+    }
+    /// Mint scope of the `CompatWin` subsystem crate.
+    #[derive(Debug)]
+    pub struct CompatWin;
+    impl super::sealed::Sealed for CompatWin {}
+    impl super::CreatorScope for CompatWin {
+        const SCOPE_ID: u32 = 12;
+    }
+    /// Mint scope of the `Crypto` subsystem crate.
+    #[derive(Debug)]
+    pub struct Crypto;
+    impl super::sealed::Sealed for Crypto {}
+    impl super::CreatorScope for Crypto {
+        const SCOPE_ID: u32 = 13;
+    }
+    /// Mint scope of the `Drivers` subsystem crate.
+    #[derive(Debug)]
+    pub struct Drivers;
+    impl super::sealed::Sealed for Drivers {}
+    impl super::CreatorScope for Drivers {
+        const SCOPE_ID: u32 = 14;
+    }
+    /// Mint scope of the `DriversFsExt2` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversFsExt2;
+    impl super::sealed::Sealed for DriversFsExt2 {}
+    impl super::CreatorScope for DriversFsExt2 {
+        const SCOPE_ID: u32 = 15;
+    }
+    /// Mint scope of the `DriversFsFat` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversFsFat;
+    impl super::sealed::Sealed for DriversFsFat {}
+    impl super::CreatorScope for DriversFsFat {
+        const SCOPE_ID: u32 = 16;
+    }
+    /// Mint scope of the `DriversGpu` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversGpu;
+    impl super::sealed::Sealed for DriversGpu {}
+    impl super::CreatorScope for DriversGpu {
+        const SCOPE_ID: u32 = 17;
+    }
+    /// Mint scope of the `DriversNvidia` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversNvidia;
+    impl super::sealed::Sealed for DriversNvidia {}
+    impl super::CreatorScope for DriversNvidia {
+        const SCOPE_ID: u32 = 18;
+    }
+    /// Mint scope of the `DriversNetAqc1xx` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversNetAqc1xx;
+    impl super::sealed::Sealed for DriversNetAqc1xx {}
+    impl super::CreatorScope for DriversNetAqc1xx {
+        const SCOPE_ID: u32 = 19;
+    }
+    /// Mint scope of the `DriversNetIgc` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversNetIgc;
+    impl super::sealed::Sealed for DriversNetIgc {}
+    impl super::CreatorScope for DriversNetIgc {
+        const SCOPE_ID: u32 = 20;
+    }
+    /// Mint scope of the `DriversNvme` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversNvme;
+    impl super::sealed::Sealed for DriversNvme {}
+    impl super::CreatorScope for DriversNvme {
+        const SCOPE_ID: u32 = 21;
+    }
+    /// Mint scope of the `DriversPlatform` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversPlatform;
+    impl super::sealed::Sealed for DriversPlatform {}
+    impl super::CreatorScope for DriversPlatform {
+        const SCOPE_ID: u32 = 22;
+    }
+    /// Mint scope of the `DriversSdio` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversSdio;
+    impl super::sealed::Sealed for DriversSdio {}
+    impl super::CreatorScope for DriversSdio {
+        const SCOPE_ID: u32 = 23;
+    }
+    /// Mint scope of the `DriversStorage` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversStorage;
+    impl super::sealed::Sealed for DriversStorage {}
+    impl super::CreatorScope for DriversStorage {
+        const SCOPE_ID: u32 = 24;
+    }
+    /// Mint scope of the `DriversThunderbolt` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversThunderbolt;
+    impl super::sealed::Sealed for DriversThunderbolt {}
+    impl super::CreatorScope for DriversThunderbolt {
+        const SCOPE_ID: u32 = 25;
+    }
+    /// Mint scope of the `DriversUsb` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversUsb;
+    impl super::sealed::Sealed for DriversUsb {}
+    impl super::CreatorScope for DriversUsb {
+        const SCOPE_ID: u32 = 26;
+    }
+    /// Mint scope of the `DriversVideo` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversVideo;
+    impl super::sealed::Sealed for DriversVideo {}
+    impl super::CreatorScope for DriversVideo {
+        const SCOPE_ID: u32 = 27;
+    }
+    /// Mint scope of the `DriversWatchdog` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWatchdog;
+    impl super::sealed::Sealed for DriversWatchdog {}
+    impl super::CreatorScope for DriversWatchdog {
+        const SCOPE_ID: u32 = 28;
+    }
+    /// Mint scope of the `DriversWirelessAthCore` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessAthCore;
+    impl super::sealed::Sealed for DriversWirelessAthCore {}
+    impl super::CreatorScope for DriversWirelessAthCore {
+        const SCOPE_ID: u32 = 29;
+    }
+    /// Mint scope of the `DriversWirelessAth10k` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessAth10k;
+    impl super::sealed::Sealed for DriversWirelessAth10k {}
+    impl super::CreatorScope for DriversWirelessAth10k {
+        const SCOPE_ID: u32 = 30;
+    }
+    /// Mint scope of the `DriversWirelessAth11k` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessAth11k;
+    impl super::sealed::Sealed for DriversWirelessAth11k {}
+    impl super::CreatorScope for DriversWirelessAth11k {
+        const SCOPE_ID: u32 = 31;
+    }
+    /// Mint scope of the `DriversWirelessAth9k` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessAth9k;
+    impl super::sealed::Sealed for DriversWirelessAth9k {}
+    impl super::CreatorScope for DriversWirelessAth9k {
+        const SCOPE_ID: u32 = 32;
+    }
+    /// Mint scope of the `DriversWirelessBrcm` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessBrcm;
+    impl super::sealed::Sealed for DriversWirelessBrcm {}
+    impl super::CreatorScope for DriversWirelessBrcm {
+        const SCOPE_ID: u32 = 33;
+    }
+    /// Mint scope of the `DriversWirelessIwlwifi` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessIwlwifi;
+    impl super::sealed::Sealed for DriversWirelessIwlwifi {}
+    impl super::CreatorScope for DriversWirelessIwlwifi {
+        const SCOPE_ID: u32 = 34;
+    }
+    /// Mint scope of the `DriversWirelessMt76` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessMt76;
+    impl super::sealed::Sealed for DriversWirelessMt76 {}
+    impl super::CreatorScope for DriversWirelessMt76 {
+        const SCOPE_ID: u32 = 35;
+    }
+    /// Mint scope of the `DriversWirelessRtl` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessRtl;
+    impl super::sealed::Sealed for DriversWirelessRtl {}
+    impl super::CreatorScope for DriversWirelessRtl {
+        const SCOPE_ID: u32 = 36;
+    }
+    /// Mint scope of the `DriversWirelessRtw` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversWirelessRtw;
+    impl super::sealed::Sealed for DriversWirelessRtw {}
+    impl super::CreatorScope for DriversWirelessRtw {
+        const SCOPE_ID: u32 = 37;
+    }
+    /// Mint scope of the `EventBus` subsystem crate.
+    #[derive(Debug)]
+    pub struct EventBus;
+    impl super::sealed::Sealed for EventBus {}
+    impl super::CreatorScope for EventBus {
+        const SCOPE_ID: u32 = 38;
+    }
+    /// Mint scope of the `Fb` subsystem crate.
+    #[derive(Debug)]
+    pub struct Fb;
+    impl super::sealed::Sealed for Fb {}
+    impl super::CreatorScope for Fb {
+        const SCOPE_ID: u32 = 39;
+    }
+    /// Mint scope of the `Filesystem` subsystem crate.
+    #[derive(Debug)]
+    pub struct Filesystem;
+    impl super::sealed::Sealed for Filesystem {}
+    impl super::CreatorScope for Filesystem {
+        const SCOPE_ID: u32 = 40;
+    }
+    /// Mint scope of the `Firmware` subsystem crate.
+    #[derive(Debug)]
+    pub struct Firmware;
+    impl super::sealed::Sealed for Firmware {}
+    impl super::CreatorScope for Firmware {
+        const SCOPE_ID: u32 = 41;
+    }
+    /// Mint scope of the `Frame` subsystem crate.
+    #[derive(Debug)]
+    pub struct Frame;
+    impl super::sealed::Sealed for Frame {}
+    impl super::CreatorScope for Frame {
+        const SCOPE_ID: u32 = 42;
+    }
+    /// Mint scope of the `Io` subsystem crate.
+    #[derive(Debug)]
+    pub struct Io;
+    impl super::sealed::Sealed for Io {}
+    impl super::CreatorScope for Io {
+        const SCOPE_ID: u32 = 43;
+    }
+    /// Mint scope of the `Ipc` subsystem crate.
+    #[derive(Debug)]
+    pub struct Ipc;
+    impl super::sealed::Sealed for Ipc {}
+    impl super::CreatorScope for Ipc {
+        const SCOPE_ID: u32 = 44;
+    }
+    /// Mint scope of the `Memory` subsystem crate.
+    #[derive(Debug)]
+    pub struct Memory;
+    impl super::sealed::Sealed for Memory {}
+    impl super::CreatorScope for Memory {
+        const SCOPE_ID: u32 = 45;
+    }
+    /// Mint scope of the `Modules` subsystem crate.
+    #[derive(Debug)]
+    pub struct Modules;
+    impl super::sealed::Sealed for Modules {}
+    impl super::CreatorScope for Modules {
+        const SCOPE_ID: u32 = 46;
+    }
+    /// Mint scope of the `Net` subsystem crate.
+    #[derive(Debug)]
+    pub struct Net;
+    impl super::sealed::Sealed for Net {}
+    impl super::CreatorScope for Net {
+        const SCOPE_ID: u32 = 47;
+    }
+    /// Mint scope of the `Observability` subsystem crate.
+    #[derive(Debug)]
+    pub struct Observability;
+    impl super::sealed::Sealed for Observability {}
+    impl super::CreatorScope for Observability {
+        const SCOPE_ID: u32 = 48;
+    }
+    /// Mint scope of the `Power` subsystem crate.
+    #[derive(Debug)]
+    pub struct Power;
+    impl super::sealed::Sealed for Power {}
+    impl super::CreatorScope for Power {
+        const SCOPE_ID: u32 = 49;
+    }
+    /// Mint scope of the `PowerCore` subsystem crate.
+    #[derive(Debug)]
+    pub struct PowerCore;
+    impl super::sealed::Sealed for PowerCore {}
+    impl super::CreatorScope for PowerCore {
+        const SCOPE_ID: u32 = 50;
+    }
+    /// Mint scope of the `Rcu` subsystem crate.
+    #[derive(Debug)]
+    pub struct Rcu;
+    impl super::sealed::Sealed for Rcu {}
+    impl super::CreatorScope for Rcu {
+        const SCOPE_ID: u32 = 51;
+    }
+    /// Mint scope of the `Time` subsystem crate.
+    #[derive(Debug)]
+    pub struct Time;
+    impl super::sealed::Sealed for Time {}
+    impl super::CreatorScope for Time {
+        const SCOPE_ID: u32 = 52;
+    }
+    /// Mint scope of the `Tracing` subsystem crate.
+    #[derive(Debug)]
+    pub struct Tracing;
+    impl super::sealed::Sealed for Tracing {}
+    impl super::CreatorScope for Tracing {
+        const SCOPE_ID: u32 = 53;
+    }
+    /// Mint scope of the `Usbpd` subsystem crate.
+    #[derive(Debug)]
+    pub struct Usbpd;
+    impl super::sealed::Sealed for Usbpd {}
+    impl super::CreatorScope for Usbpd {
+        const SCOPE_ID: u32 = 54;
+    }
+    /// Mint scope of the `Userspace` subsystem crate.
+    #[derive(Debug)]
+    pub struct Userspace;
+    impl super::sealed::Sealed for Userspace {}
+    impl super::CreatorScope for Userspace {
+        const SCOPE_ID: u32 = 55;
+    }
+    /// Mint scope of the `Verification` subsystem crate.
+    #[derive(Debug)]
+    pub struct Verification;
+    impl super::sealed::Sealed for Verification {}
+    impl super::CreatorScope for Verification {
+        const SCOPE_ID: u32 = 56;
+    }
+    /// Mint scope of the `Wireless` subsystem crate.
+    #[derive(Debug)]
+    pub struct Wireless;
+    impl super::sealed::Sealed for Wireless {}
+    impl super::CreatorScope for Wireless {
+        const SCOPE_ID: u32 = 57;
+    }
+    /// Mint scope of the `DriversFsBtrfs` subsystem crate.
+    #[derive(Debug)]
+    pub struct DriversFsBtrfs;
+    impl super::sealed::Sealed for DriversFsBtrfs {}
+    impl super::CreatorScope for DriversFsBtrfs {
+        const SCOPE_ID: u32 = 58;
+    }
+}
+
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+/// Claimed-scope bitmap, indexed by `SCOPE_ID`.
+static CLAIMED_SCOPES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn claim_scope(scope_id: u32) -> bool {
+    debug_assert!((1..=255).contains(&scope_id));
+    let word = &CLAIMED_SCOPES[(scope_id / 64) as usize];
+    let bit = 1u64 << (scope_id % 64);
+    word.fetch_or(bit, Ordering::AcqRel) & bit == 0
+}
+
+fn mint_creator<C: CapType>() -> Option<Cap<C, Create>> {
+    let (index, generation) = object_table::try_register(CapKind::Task).ok()?;
+    let slot = CapSlot::new(generation, index, Create::BITS, CapKind::Task as u32);
+    // SAFETY: the slot was just registered as a Task-kind object
+    // carrying exactly the Create right, matching `C`'s kind (the
+    // caller checked `C::KIND == CapKind::Task`) and `Create`.
+    Some(unsafe { Cap::mint(slot) })
+}
+
+/// Claim the root creator, exactly once. The scheduler — the task
+/// creator — calls this at first task preparation and holds the
+/// result kernel-side forever; every later claim returns `None`.
+/// `C` must name a Task-kind object (`scheduler::Task`); any other
+/// kind is refused without consuming the claim.
+pub fn claim_root_creator<C: CapType>() -> Option<Cap<C, Create>> {
+    if C::KIND != CapKind::Task {
+        return None;
+    }
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    if CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    match mint_creator::<C>() {
+        Some(cap) => Some(cap),
+        None => {
+            // Allocation failed before any creator existed; leave
+            // the claim available for a retry.
+            CLAIMED.store(false, Ordering::Release);
+            None
+        }
+    }
+}
+
+/// One subsystem crate's creator cell: claims the crate's scoped
+/// creator on first use and returns the same cap thereafter. The
+/// cell is meant to live in the crate's private `creator` module
+/// as a `static`; the creator it yields must never be installed
+/// into a task table or handed across the crate boundary.
+///
+/// A second cell for an already-claimed scope panics: two cells
+/// for one scope means the crate's mint authority was duplicated,
+/// which is a programming error, not a runtime condition.
+#[derive(Debug)]
+pub struct CreatorCell<S: CreatorScope> {
+    state: AtomicU8,
+    slot: core::cell::UnsafeCell<CapSlot>,
+    _scope: PhantomData<S>,
+}
+
+// SAFETY: `slot` is written once by the claiming thread before the
+// Release store that publishes READY, and only read after an
+// Acquire load observes READY; the state machine admits exactly
+// one writer.
+unsafe impl<S: CreatorScope> Sync for CreatorCell<S> {}
+
+impl<S: CreatorScope> CreatorCell<S> {
+    const EMPTY: u8 = 0;
+    const CLAIMING: u8 = 1;
+    const READY: u8 = 2;
+    const FAILED: u8 = 3;
+
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::EMPTY),
+            slot: core::cell::UnsafeCell::new(CapSlot::EMPTY),
+            _scope: PhantomData,
+        }
+    }
+
+    /// This scope's creator cap, claiming it on first call.
+    pub fn creator(&self) -> Cap<Creator, Create> {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                Self::READY => {
+                    // SAFETY: READY is published with Release after
+                    // the slot write; the Acquire load above pairs
+                    // with it, and the slot never changes again.
+                    let slot = unsafe { *self.slot.get() };
+                    // SAFETY: the slot was minted by `mint_creator`
+                    // as a Task-kind object with exactly Create.
+                    return unsafe { Cap::mint(slot) };
+                }
+                Self::EMPTY => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            Self::EMPTY,
+                            Self::CLAIMING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if !claim_scope(S::SCOPE_ID) {
+                        self.state.store(Self::FAILED, Ordering::Release);
+                        panic!("creator scope {} claimed twice (#1538)", S::SCOPE_ID);
+                    }
+                    match mint_creator::<Creator>() {
+                        Some(cap) => {
+                            // SAFETY: this thread holds the CLAIMING
+                            // state, so it is the slot's only writer.
+                            unsafe { *self.slot.get() = cap.slot() };
+                            self.state.store(Self::READY, Ordering::Release);
+                            return cap;
+                        }
+                        None => {
+                            self.state.store(Self::FAILED, Ordering::Release);
+                            panic!("creator mint failed: object table exhausted");
+                        }
+                    }
+                }
+                Self::FAILED => panic!("creator scope {} claim failed (#1538)", S::SCOPE_ID),
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+impl<S: CreatorScope> Default for CreatorCell<S> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1242,53 +1826,4 @@ pub enum CapError {
     /// objects. A Grant cap for object A never authorises handing out
     /// caps for object B.
     ObjectMismatch,
-}
-
-// ── Bootstrap migration gate (#1538) ─────────────────────────────
-
-/// Census of `Cap::bootstrap()` call sites by kind, the numbers
-/// the migration drives to zero before the ungated path can be
-/// removed. Plain and typed/turbofish forms are both ungated;
-/// only creator-gated `bootstrap_with` sites are migrated.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct BootstrapCensus {
-    pub ungated_plain: usize,
-    pub ungated_typed: usize,
-    pub creator_gated: usize,
-}
-
-impl BootstrapCensus {
-    pub fn ungated_total(self) -> usize {
-        self.ungated_plain + self.ungated_typed
-    }
-
-    /// The ungated `bootstrap()` may be removed only when no
-    /// ungated site remains and at least one gated site proves
-    /// the replacement path is actually in use.
-    pub fn removal_ready(self) -> bool {
-        self.ungated_total() == 0 && self.creator_gated > 0
-    }
-}
-
-#[cfg(test)]
-mod bootstrap_migration_gate_tests {
-    use super::*;
-
-    #[test]
-    fn removal_gate() {
-        let mid = BootstrapCensus {
-            ungated_plain: 10,
-            ungated_typed: 2,
-            creator_gated: 100,
-        };
-        assert_eq!(mid.ungated_total(), 12);
-        assert!(!mid.removal_ready());
-        let done = BootstrapCensus {
-            ungated_plain: 0,
-            ungated_typed: 0,
-            creator_gated: 112,
-        };
-        assert!(done.removal_ready());
-        assert!(!BootstrapCensus::default().removal_ready());
-    }
 }

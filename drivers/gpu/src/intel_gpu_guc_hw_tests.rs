@@ -1718,9 +1718,9 @@ fn service_contexts(w: &Window, registered: &mut BTreeMap<u32, u32>, execute: bo
                 assert_eq!(request.len(), 10);
                 // xe_hw_engine.c raises class OTHER's preempt timeout to at
                 // least 600 ms; every other class keeps NARF's 500 ms.
-                let gsc = registered.get(&request[1]).is_some_and(|base| {
-                    w.0.borrow().memory[base].borrow()[1024 + 2] == 0x11a244
-                });
+                let gsc = registered
+                    .get(&request[1])
+                    .is_some_and(|base| w.0.borrow().memory[base].borrow()[1024 + 2] == 0x11a244);
                 assert_eq!(
                     [request[2], request[4], request[6], request[7], request[8]],
                     [
@@ -3654,7 +3654,8 @@ fn smoke_hardware_cache_policy_and_current_authority() -> TestResult {
             prefetchable: false,
         },
     };
-    let cap: Cap<narf_bus::BusDeviceCap, narf_capabilities::Write> = Cap::bootstrap();
+    let cap: Cap<narf_bus::BusDeviceCap, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let window = AuthorizedWindow::new(bar, cap);
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
     let mut arena = SharedArena::new(GgttArena::for_gt(bar, cap, platform));

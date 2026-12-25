@@ -30,7 +30,8 @@ fn operating() -> Result<OperatingFixture, &'static str> {
 fn operating_with_features(features: u32) -> Result<OperatingFixture, &'static str> {
     let (f, iqk) = calibrated_with_features(features)?;
     let req = request(&f)?;
-    let power = Cap::bootstrap();
+    let power =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     narf_scheduler::block_on(f.lifecycle.prepare_operating8821c_with(
         &f.factory,
         power_source(artifact(&req), power),
@@ -93,7 +94,8 @@ fn smoke_rtw8821ce_native_station_radio_retry_receipts_and_retained_reserved_dma
     for variant in 0..11 {
         let db = policy();
         let mut bytes = station_artifact(&req);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         match variant {
             0 => {
                 bytes = artifact(&match request(&f) {
@@ -133,7 +135,11 @@ fn smoke_rtw8821ce_native_station_radio_retry_receipts_and_retained_reserved_dma
     }
     let result = narf_scheduler::block_on(f.lifecycle.prepare_station8821c(
         &f.factory,
-        station_source(station_artifact(&req), Cap::bootstrap(), policy()),
+        station_source(
+            station_artifact(&req),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            policy(),
+        ),
     ));
     let info = match result {
         Ok(i) => i,
@@ -232,10 +238,17 @@ fn smoke_rtw8821ce_radio_real_receipt_failures_never_admit_station() -> TestResu
                 _ => m.bytes[0x303] &= !1,
             }
         }
-        if narf_scheduler::block_on(f.lifecycle.prepare_station8821c(
-            &f.factory,
-            station_source(station_artifact(&req), Cap::bootstrap(), policy()),
-        ))
+        if narf_scheduler::block_on(
+            f.lifecycle.prepare_station8821c(
+                &f.factory,
+                station_source(
+                    station_artifact(&req),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                    policy(),
+                ),
+            ),
+        )
         .is_ok()
             || f.lifecycle.status().stage != Stage::Failed
             || narf_scheduler::block_on(f.lifecycle.station_radio_info8821c()).is_some()
@@ -267,7 +280,8 @@ fn smoke_rtw8821ce_radio_pending_thermal_cancel_all_sources_policy_and_dma() -> 
             Ok(r) => r,
             Err(e) => return TestResult::Fail(e),
         };
-        let station = Cap::bootstrap();
+        let station =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let db = policy();
         f.port.0.lock().hold_delay = Some(2_000_000);
         let mut operation = Box::pin(f.lifecycle.prepare_station8821c(
@@ -305,10 +319,17 @@ fn smoke_rtw8821ce_radio_pending_thermal_cancel_all_sources_policy_and_dma() -> 
             );
         }
         db.install(domain());
-        if narf_scheduler::block_on(f.lifecycle.prepare_station8821c(
-            &f.factory,
-            station_source(station_artifact(&req), Cap::bootstrap(), db),
-        ))
+        if narf_scheduler::block_on(
+            f.lifecycle.prepare_station8821c(
+                &f.factory,
+                station_source(
+                    station_artifact(&req),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                    db,
+                ),
+            ),
+        )
         .is_ok()
         {
             return TestResult::Fail("C21 terminal radio owner resurrected on reinstall");
@@ -391,7 +412,8 @@ impl Harness {
         }
         let (f, iqk, power) = operating_with_features(features)?;
         let req = station_request(&f)?;
-        let station = Cap::bootstrap();
+        let station =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let db = policy();
         complete(f.lifecycle.prepare_station8821c(
             &f.factory,

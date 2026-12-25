@@ -35,7 +35,8 @@ impl Backend {
         let (qualification, cap) = crate::rtw89::radio_policy::tests::revocable_model();
         Self {
             control: station_control::tests::Model::new(),
-            device: Cap::bootstrap(),
+            device: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             qualification: Arc::new(qualification),
             cap,
             observed: [0x1c01; 4],

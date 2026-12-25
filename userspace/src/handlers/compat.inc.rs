@@ -3852,13 +3852,16 @@ type RetainedMountIdentity = (Option<u64>, bool);
 /// What a path stat learns of the object it lands on besides the metadata.
 #[derive(Default)]
 struct StatLanding {
-    /// The metadata is for a caller of stat(2), so what a directory shows is
-    /// brought up to date first ([`update_dir_attributes`]).
-    getattr: bool,
+    /// The metadata is for a stat that asks for this, so a server is asked first
+    /// where what is shown may be out of date ([`update_attributes`]).
+    getattr: Option<StatRequest>,
     mount: Option<RetainedMountIdentity>,
     /// The filesystem does not admit the caller. The object is there all the
     /// same: only `vfs_getattr` asks this, not the lookup.
     refused: bool,
+    /// What `vfs_getattr` failed with otherwise, after the lookup, as a positive
+    /// errno.
+    failed: Option<i64>,
 }
 
 /// On failure, the error the path's lookup failed with (Linux
@@ -3878,9 +3881,10 @@ fn stat_ino_path_dir_aware_ext(
 fn stat_path_landing(
     path: &str,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let mut landing = StatLanding {
-        getattr: true,
+        getattr: Some(request),
         ..Default::default()
     };
     let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
@@ -3892,34 +3896,30 @@ fn stat_path_landing(
 fn stat_walked(
     walked: &CheckedPath,
     follow_final: bool,
+    request: StatRequest,
 ) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
     let landing = walked.link_landing(PtraceCreds::Fs).filter(|_| follow_final);
     match landing {
         Some(ProcFdLanding::Object(ops)) => {
             let mut landing = StatLanding {
-                getattr: true,
+                getattr: Some(request),
                 ..Default::default()
             };
-            let stat = stat_open_file(&*ops, &mut landing)?;
+            let stat = stat_open_file(&*ops, &mut landing);
             Ok((stat, landing))
         }
         Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
-        _ => stat_path_landing(walked, follow_final),
+        _ => stat_path_landing(walked, follow_final, request),
     }
 }
 
-/// The metadata of an open file that a walk landed on.
-fn stat_open_file(
-    ops: &dyn narf_filesystem::FileOps,
-    found: &mut StatLanding,
-) -> Result<PathStat, narf_filesystem::FsError> {
+/// The metadata of a file that a walk landed on.
+fn stat_open_file(ops: &dyn narf_filesystem::FileOps, found: &mut StatLanding) -> PathStat {
     found.refused = !ops.admits_caller();
-    if found.getattr && !found.refused {
-        if let Some(dir) = ops.as_dir() {
-            update_dir_attributes(&*dir)?;
-        }
+    if let Some(request) = found.getattr.filter(|_| !found.refused) {
+        found.failed = update_attributes(ops, request).err().map(copy_fs_errno);
     }
-    Ok(path_stat_of(ops))
+    path_stat_of(ops)
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -3934,7 +3934,7 @@ fn stat_ino_path_dir_aware_depth(
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     if let Some((ops, _)) = checked_path::open_file_at(path) {
-        return stat_open_file(&*ops, found);
+        return Ok(stat_open_file(&*ops, found));
     }
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
     // stops there (`proc_fd_link` -> `nd_jump_link`): describe that file, by
@@ -3956,7 +3956,7 @@ fn stat_ino_path_dir_aware_depth(
                 ProcFdLanding::Path(host) => {
                     stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
+                ProcFdLanding::Object(ops) => Ok(stat_open_file(&*ops, found)),
                 ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
@@ -4006,8 +4006,7 @@ fn stat_ino_path_dir_aware_depth(
                         }
                     }
                     found.mount = Some((target.mount_id, target.mount_root));
-                    found.refused = !target.ops.admits_caller();
-                    return Some(path_stat_of(&*target.ops));
+                    return Some(stat_open_file(&*target.ops, found));
                 }
                 Err(error) => {
                     first = Some(error);
@@ -4029,18 +4028,13 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| {
-                found.refused = !target.admits_caller();
-                path_stat_of(&*target)
-            });
+            .map(|target| stat_open_file(&*target, found));
         }
         if checked_path::is_replaced(path, &ops) {
             first = Some(narf_filesystem::FsError::NotFound);
             return None;
         }
-        found.refused = !ops.admits_caller();
-        let (uid, gid) = ops.owners();
-        Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
+        Some(stat_open_file(&*ops, found))
     })
     .flatten();
     if let Some(file) = file {
@@ -4089,8 +4083,10 @@ fn stat_ino_path_dir_aware_depth(
     }
     if let Some(dir) = resolve_dir_absolute(path) {
         found.refused = !dir.admits_caller();
-        if found.getattr && !found.refused {
-            update_dir_attributes(&*dir)?;
+        if let Some(request) = found.getattr.filter(|_| !found.refused) {
+            if dir.dir_attrs_due(request.mask, request.sync) {
+                found.failed = refresh_dir_mode(&*dir).err().map(copy_fs_errno);
+            }
         }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
@@ -4283,6 +4279,21 @@ impl narf_filesystem::FileOps for DirFdFile {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_times_async(atime_ns, mtime_ns)
+    }
+    fn set_new_times<'a>(
+        &'a self,
+        times: narf_filesystem::NewTimes,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_new_dir_times(times)
+    }
+    fn attrs_due(&self, mask: u32, sync: narf_filesystem::StatSync) -> bool {
+        self.dir.dir_attrs_due(mask, sync)
+    }
+    fn refresh_attrs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.refresh_mode()
+    }
+    fn allow_utime(&self) -> u16 {
+        self.dir.dir_allow_utime()
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -17594,6 +17605,9 @@ fn signal_delivery_with(
     if !ctx.returning_to_user() {
         return false;
     }
+    // get_signal runs the task work before it looks for a signal, whose frame
+    // is not part of what a deferred call chain has to tell.
+    crate::perf_event::deferred::tell_frames();
     // Take the notification BEFORE testing the global empty fast path. A
     // later raise sets it again and survives this return; clearing it after
     // the empty check could erase that raise. Clear stale notifications even

@@ -1740,7 +1740,7 @@ fn publish_with_mac(
         // a drain made progress (Linux `napi_schedule` when work remains).
         super::irq::spawn_service(
             &signal.clone(),
-            Box::pin(async move {
+            crate::ath10k::platform::future_heap::build(move || async move {
                 loop {
                     if worker.service_offchannel().await.is_err() {
                         super::pci::scan_cleanup_failed(worker.radio.clone());
@@ -1784,9 +1784,11 @@ fn publish_with_mac(
 fn spawn_replay(device: Arc<Native>) {
     // Built in the heap: the state of a scan and an association is large, and by
     // value it would be on the stack of the worker's poll.
-    narf_scheduler::spawn(future_heap::build(move || async move {
-        let _ = device.replay_retained().await;
-    }));
+    narf_scheduler::spawn(crate::ath10k::platform::future_heap::build(
+        move || async move {
+            let _ = device.replay_retained().await;
+        },
+    ));
 }
 /// Called under ACTIVE for the entire registration transaction, so retirement
 /// either prevents publication or observes its complete registered generation.

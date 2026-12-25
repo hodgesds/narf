@@ -156,7 +156,14 @@ fn psp_navi31_constructor_uses_gc1100_and_exact_ip_banks() -> TestResult {
     let pool = pool();
     let before = regs.clone();
     // SAFETY: register reads are backed by regs; unpublished VRAM is bookkeeping-only.
-    let mut psp = unsafe { Psp::new_navi31(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+    let mut psp = unsafe {
+        Psp::new_navi31(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .unwrap();
     let mmio = &psp.session.engine.io;
     if mmio.mp0 != 0x40000
         || mmio.nbio != 0x3480
@@ -230,7 +237,8 @@ fn psp_navi31_constructor_uses_gc1100_and_exact_ip_banks() -> TestResult {
     {
         return TestResult::Fail("Navi31 entered another kind's path");
     }
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     // SAFETY: register reads are backed by regs; the revoked authority
     // fails the pool validation before any reservation is made.

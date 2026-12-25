@@ -66,7 +66,7 @@ fn send<F: Fixture>(f: &F, label: u8) -> Result<u8, &'static str> {
 /// Success, revocation and teardown through the actual station.
 pub(super) fn composition<F: Fixture>(protected: bool) -> Result<(), &'static str> {
     let f = F::make(protected, 255, true, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_kind(&fallback::KIND, record(&f, 1)?, cap, true)
         .map_err(|_| "distinct synthetic N2xF qualification")?;
     ht::join(&f)?;
@@ -102,8 +102,13 @@ pub(super) fn not_granted<F: Fixture>() -> Result<(), &'static str> {
 pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(false, 255, true, true)?;
     let good = record(&f, 1)?;
-    if f.stage_kind(&fallback::KIND, good.clone(), Cap::bootstrap(), false)
-        .is_ok()
+    if f.stage_kind(
+        &fallback::KIND,
+        good.clone(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        false,
+    )
+    .is_ok()
     {
         return Err("unsigned N2xF admitted");
     }
@@ -120,13 +125,19 @@ pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     cases.push(record(&f, 0)?);
     cases.push(record(&f, 2)?);
     for b in cases {
-        if f.stage_kind(&fallback::KIND, b, Cap::bootstrap(), true)
-            .is_ok()
+        if f.stage_kind(
+            &fallback::KIND,
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .is_ok()
         {
             return Err("altered/foreign N2xF admitted");
         }
     }
-    let revoked = Cap::bootstrap();
+    let revoked =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     revoked.revoke();
     if f.stage_kind(&fallback::KIND, good, revoked, true).is_ok() {
         return Err("revoked N2xF source admitted");
