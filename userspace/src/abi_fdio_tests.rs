@@ -47,9 +47,9 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 // ── read / write ───────────────────────────────────────────────────
 
 /// `-ERESTARTSYS` (`FsError::Restart`: `rng_dev_read` with a signal or a
-/// freeze before its first byte). The call has no result of its own: the
+/// freeze before its first byte, or an ioctl that waits). The call has no result of its own: the
 /// frame is left for the way out, which runs it again or makes it -EINTR.
-fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
+fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -58,6 +58,9 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
     impl FileOps for Interrupted {
         fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::Restart) })
+        }
+        fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<u64, FsError> {
+            Err(FsError::Restart)
         }
         fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::InvalidData) })
@@ -105,10 +108,14 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
         if call(Syscall::Preadv.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
             return Err("an interrupted preadv must be restarted");
         }
+        // DRM_IOCTL_AMDGPU_GEM_VA, which waits for the GPU.
+        if call(Syscall::Ioctl.raw(), a2(file, 0xc028_6448, ptr)) != Some(0xDEAD) {
+            return Err("an interrupted ioctl must be restarted");
+        }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_read_is_restarted);
+kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_call_is_restarted);
 
 fn smoke_abi_fdio_read_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
@@ -622,10 +629,26 @@ kernel_test_in!("syscall_abi", smoke_abi_fdio_ioctl_pos_enotty);
 // operation, so the serial console forwards it instead of answering
 // -ENOTTY.
 fn smoke_abi_fdio_console_vt_activate() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::{FileOps, FsError, IoctlContext};
+    /// Neither wait asks it for anything.
+    struct NoContext;
+    impl IoctlContext for NoContext {
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            Err(FsError::BadAddress)
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+    }
     with_setup(|| {
         const VT_ACTIVATE: u64 = 0x5606;
         const VT_GETSTATE: u64 = 0x5603;
         const VT_WAITACTIVE: u64 = 0x5607;
+        const VT_WAITEVENT: u64 = 0x560E;
         narf_filesystem::vt::__reset_for_test();
         if call(Syscall::Ioctl.raw(), a2(0, VT_ACTIVATE, 2)) != Some(0) {
             return Err("VT_ACTIVATE(2) on the console fd was not 0");
@@ -642,13 +665,20 @@ fn smoke_abi_fdio_console_vt_activate() -> TestResult {
         {
             return Err("VT_GETSTATE on the console fd did not report VT 2");
         }
-        // Synchronous VT_WAITACTIVE: 0 when already active, -EAGAIN when
-        // not.
+        // VT_WAITACTIVE: 0 when already active; else it sleeps, and so does
+        // VT_WAITEVENT.
         if call(Syscall::Ioctl.raw(), a2(0, VT_WAITACTIVE, 2)) != Some(0) {
             return Err("VT_WAITACTIVE(2) on the console fd was not 0");
         }
-        if call(Syscall::Ioctl.raw(), a2(0, VT_WAITACTIVE, 1)) != Some(EAGAIN) {
-            return Err("VT_WAITACTIVE(1) on the console fd was not -EAGAIN");
+        let console = crate::fd::ConsoleFile;
+        let mut cx = Context::from_waker(Waker::noop());
+        // `struct vt_event`: VT_EVENT_SWITCH, the VT before and the one after.
+        let mut event = [1u32, 0, 0, 0, 0, 0, 0];
+        let mut active = console.ioctl_user(VT_WAITACTIVE as u32, 1, &NoContext);
+        let mut switched =
+            console.ioctl_user(VT_WAITEVENT as u32, event.as_mut_ptr() as u64, &NoContext);
+        if active.as_mut().poll(&mut cx).is_ready() || switched.as_mut().poll(&mut cx).is_ready() {
+            return Err("a wait for a switch on the console fd did not sleep");
         }
         // Out-of-range targets are -EINVAL and leave the active VT alone.
         if call(Syscall::Ioctl.raw(), a2(0, VT_ACTIVATE, 0)) != Some(EINVAL) {
@@ -660,6 +690,14 @@ fn smoke_abi_fdio_console_vt_activate() -> TestResult {
         // Switch back: other tests in this image assume VT 1 is active.
         if call(Syscall::Ioctl.raw(), a2(0, VT_ACTIVATE, 1)) != Some(0) {
             return Err("VT_ACTIVATE(1) on the console fd was not 0");
+        }
+        let woken = [
+            active.as_mut().poll(&mut cx),
+            switched.as_mut().poll(&mut cx),
+        ];
+        drop((active, switched));
+        if woken != [Poll::Ready(Ok(0)); 2] || event[..3] != [1, 2, 1] {
+            return Err("a switch did not end the waits on the console fd");
         }
         narf_filesystem::vt::__reset_for_test();
         Ok(())

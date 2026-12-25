@@ -6346,6 +6346,8 @@ fn atomic_commit(
     let mut max_bpc_requests: Vec<(u32, u8)> = Vec::new();
     // Native connector content protection changes, likewise.
     let mut protection_requests: Vec<(u32, u8, u8)> = Vec::new();
+    // The dumb buffers this commit shows, held until they are copied.
+    let mut shown_dumb: Vec<DumbPin> = Vec::new();
     let presentation = {
         let mut card = mode_state.lock();
         if let Some(a) = admission {
@@ -7273,6 +7275,14 @@ fn atomic_commit(
                     }
                 }
             }
+            for &(_, fb_id) in &active_planes {
+                let handle = card.framebuffer(fb_id).map(|fb| fb.gem_handle);
+                shown_dumb.extend(
+                    handle
+                        .ok()
+                        .and_then(|h| DumbPin::take(mode_state, &mut card, h)),
+                );
+            }
             // A display with native planes presents every plane this
             // commit updates together (`drm_native_planes`).
             #[cfg(feature = "amdgpu")]
@@ -8050,6 +8060,43 @@ pub(crate) fn release_dumb_backing_ref(card_index: u32, gem_handle: u32) {
     }
 }
 
+/// A reference on a card-table dumb buffer for as long as its pages are
+/// read, as the atomic state holds the framebuffer and its GEM object until
+/// `commit_tail` is done (`drm_atomic_set_fb_for_plane`). Taken in the lock
+/// section that reads the buffer's address.
+///
+/// Dropping it takes the card lock: declare it before the lock guard, so
+/// that every early return drops the guard first.
+pub(crate) struct DumbPin {
+    mode: ModeState,
+    handle: u32,
+}
+
+impl DumbPin {
+    /// Hold the dumb buffer `handle` of `card`, the locked state of `mode`.
+    /// `None` when the handle names no dumb buffer.
+    pub(crate) fn take(
+        mode: &ModeState,
+        card: &mut crate::drm::card::Card,
+        handle: u32,
+    ) -> Option<Self> {
+        card.retain_dumb_backing(handle)?;
+        Some(Self {
+            mode: mode.clone(),
+            handle,
+        })
+    }
+}
+
+impl Drop for DumbPin {
+    fn drop(&mut self) {
+        let freed = self.mode.lock().remove_dumb_backing(self.handle);
+        if let Some((phys, order)) = freed {
+            free_backing_pages(phys, order);
+        }
+    }
+}
+
 // ── Present-path telemetry ────────────────────────────────────────────
 //
 // A compositor that runs but shows nothing is indistinguishable, from the
@@ -8429,6 +8476,8 @@ fn handle_setcrtc_decoded(
     let gem_frame: Option<crate::drm::card::PlaneFrame>;
     // An Intel GEM framebuffer, presented through the scanout copy.
     let intel: Option<IntelFrame>;
+    // A dumb framebuffer's buffer, held until it is copied.
+    let _shown_dumb: Option<DumbPin>;
     {
         let mut card = mode_state.lock();
         if let Some(a) = admission {
@@ -8658,6 +8707,7 @@ fn handle_setcrtc_decoded(
             .flatten();
         intel = intel_frame(fb);
         virgl_resource = card.virtgpu_import(gem_handle).cloned();
+        _shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
     }
 
     let (log, n) = should_log(&SETCRTC_N);
@@ -8734,8 +8784,9 @@ fn handle_dirty_fb(
     let cmd = crate::drm::fb_cmd::DirtyCmd::decode(&raw).ok_or(FsError::InvalidData)?;
     // drm_mode_dirtyfb_ioctl: the framebuffer lookup (-ENOENT) precedes the
     // clip checks (-EINVAL) and the clip copy (-EFAULT).
-    let (crtcs, frame, intel) = {
-        let card = mode_state.lock();
+    // The dumb buffer is held until its rows are copied.
+    let (crtcs, frame, intel, _shown_dumb) = {
+        let mut card = mode_state.lock();
         let fb = card.framebuffer(cmd.fb_id).map_err(|_| FsError::NotFound)?;
         let crtcs: Vec<u32> = card
             .crtcs
@@ -8749,7 +8800,9 @@ fn handle_dirty_fb(
             card.dumb_backing(fb.gem_handle)
                 .map(|b| fb_frame(fb, b.phys))
         };
-        (crtcs, frame, intel_frame(fb))
+        let (intel, gem_handle) = (intel_frame(fb), fb.gem_handle);
+        let shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
+        (crtcs, frame, intel, shown_dumb)
     };
     cmd.validate().map_err(|()| FsError::InvalidData)?;
     let clips = if cmd.num_clips == 0 {
@@ -8861,6 +8914,8 @@ fn handle_page_flip_decoded(
     // A GEM framebuffer, pinned for scanout in place.
     let gem_frame: Option<crate::drm::card::PlaneFrame>;
     let intel: Option<IntelFrame>;
+    // A dumb framebuffer's buffer, held until it is copied.
+    let _shown_dumb: Option<DumbPin>;
     let mut flip_ticket = None;
     {
         let mut card = mode_state.lock();
@@ -8974,6 +9029,7 @@ fn handle_page_flip_decoded(
             .map(|f| crate::drm::card::PlaneFrame { placement, ..f });
         intel = intel_frame(fb);
         virgl_resource = card.virtgpu_import(gem_handle).cloned();
+        _shown_dumb = DumbPin::take(mode_state, &mut card, gem_handle);
 
         // Reserve Linux's per-file event space before changing the CRTC, so an
         // ENOMEM failure leaves scanout state untouched.
@@ -9708,6 +9764,11 @@ fn blit_to_scanout(card_index: u32, src_phys: u64, src_pitch: u32, src_w: u32, s
     blit_dumb_rows(card_index, src_phys, src_pitch, src_w, src_h, 0..src_h);
 }
 
+/// The references on the last dumb buffer [`blit_dumb_rows`] copied from,
+/// while it was copied.
+#[cfg(feature = "kernel-test")]
+pub(crate) static COPIED_DUMB_REFS: AtomicU32 = AtomicU32::new(0);
+
 /// [`blit_to_scanout`] for source rows `rows` only: simpledrm's damage-clipped
 /// update (`drm_fb_blit` over the plane's damage), which a DIRTYFB with clip
 /// rectangles asks for. Other rows of the scanout are left as they are.
@@ -9719,6 +9780,12 @@ fn blit_dumb_rows(
     src_h: u32,
     rows: core::ops::Range<u32>,
 ) {
+    #[cfg(feature = "kernel-test")]
+    if let Some(mode) = crate::drm_registry::mode_state(card_index) {
+        let card = mode.lock();
+        let source = card.dumb_backings.iter().find(|b| b.phys == src_phys);
+        COPIED_DUMB_REFS.store(source.map_or(0, |b| b.refcount), Ordering::Relaxed);
+    }
     blit_row_range_to_scanout(
         card_index,
         src_w,

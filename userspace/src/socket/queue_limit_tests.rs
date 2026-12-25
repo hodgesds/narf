@@ -20,7 +20,9 @@ use narf_filesystem::procfs::sys_net::{
 };
 use narf_filesystem::{FileOps, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_net::netfilter::NetfilterAdminHandle;
 
+use super::netlink_queue::RunningDump;
 use super::send_room::SendRoom;
 use super::sockopt::SO_MEMINFO;
 use super::{
@@ -822,7 +824,8 @@ fn smoke_netlink_replies_are_limited_and_a_dump_is_whole() -> TestResult {
         queue(&ack)?;
         read(&ack)?;
         check(
-            next() == Err(SockError::WouldBlock) && socket.netlink_dump.lock().is_none(),
+            next() == Err(SockError::WouldBlock)
+                && matches!(*socket.netlink_dump.lock(), RunningDump::None),
             "something is left of a dump that was read",
         )
     };
@@ -842,6 +845,14 @@ fn smoke_netlink_datagram_ends_at_a_malformed_message() -> TestResult {
     const NLM_F_CAPPED: u16 = 0x100;
     let run = |protocol| -> Result<(), &'static str> {
         let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
+        if protocol == super::NETLINK_NETFILTER {
+            // `nfnetlink_rcv` asks for CAP_NET_ADMIN before anything else.
+            let admin = NetfilterAdminHandle::for_request(socket.net_ns_id());
+            check(
+                socket.delegate_netfilter_admin(admin).is_ok(),
+                "no authority over netfilter",
+            )?;
+        }
         let message = |flags: u16, seq: u32| {
             let mut message = reply(KIND, flags);
             message[8..12].copy_from_slice(&seq.to_ne_bytes());
