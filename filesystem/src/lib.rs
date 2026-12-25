@@ -1107,6 +1107,9 @@ pub enum FsError {
     /// of a root hub (`usb_reset_device`). Linux returns `-EISDIR`. Maps to
     /// `EISDIR`.
     IsADirectory,
+    /// The operation needs a directory and this is something else. Maps to
+    /// `ENOTDIR`.
+    NotADirectory,
     /// A transfer that must be one piece was refused: usbfs rejects a bulk
     /// continuation URB after its transfer failed (`proc_do_submiturb`).
     /// Linux returns `-EREMOTEIO`. Maps to `EREMOTEIO`.
@@ -1375,6 +1378,29 @@ pub trait NetNs: Send + Sync + core::fmt::Debug {
 pub trait UserIo {
     fn read_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
+}
+
+/// Copies the part of a message that begins at an offset, for
+/// [`MessageOps::write_message`].
+pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
+
+/// `read(2)` and `write(2)` of a device that passes whole messages, one in each
+/// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
+/// fills no buffer for a message longer than the next one.
+pub trait MessageOps {
+    /// Give the next message of at most `max` bytes, the length of the caller's
+    /// buffer, to `copy`, which puts it there, and return its length.
+    /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError>;
+
+    /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
+    /// part of it that begins at its first argument. A device looks at the front
+    /// before it finds room for the rest.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -3380,6 +3406,12 @@ pub trait FileOps: Send + Sync {
     /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
     /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
     fn user_io(&self) -> Option<&dyn UserIo> {
+        None
+    }
+
+    /// Every read and write of this file is one whole message
+    /// ([`MessageOps`]).
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
         None
     }
 
