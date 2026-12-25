@@ -190,12 +190,15 @@ pub struct ConntrackSnapshot {
     pub l3proto: &'static str,
     /// 2 for IPv4, 10 for IPv6 (Linux AF_INET / AF_INET6).
     pub l3proto_num: u8,
-    /// "tcp", "udp", "icmp", ...
+    /// "tcp", "udp", "icmp", "icmpv6", ... or "unknown".
     pub l4proto: &'static str,
     /// IPPROTO number (6=tcp, 17=udp, 1=icmp).
     pub l4proto_num: u8,
     pub timeout: u32,
+    /// The state of a TCP connection; empty for any other flow.
     pub state: &'static str,
+    /// The ports of TCP and UDP; for ICMP `sport` has the type and the code of
+    /// the message and `dport` its identifier, and so for ICMPv6.
     pub orig_src: IpAddr,
     pub orig_dst: IpAddr,
     pub orig_sport: u16,
@@ -1361,8 +1364,7 @@ fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
             "{:<8} {} {:<8} {} {} ",
             ct.l3proto, ct.l3proto_num, ct.l4proto, ct.l4proto_num, ct.timeout,
         );
-        // `tcp_print_conntrack`; other protocols have no state to show.
-        if ct.l4proto_num == 6 {
+        if !ct.state.is_empty() {
             let _ = write!(s, "{} ", ct.state);
         }
         print_tuple(
@@ -1404,7 +1406,7 @@ pub enum TableNamespace {
 }
 
 impl TableNamespace {
-    fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
             Self::Private(namespace, _) => namespace.ns_id(),
@@ -1427,7 +1429,7 @@ pub fn install_namespace_resolver(resolve: NamespaceResolver) {
     let _ = NAMESPACE_RESOLVER.set(resolve);
 }
 
-fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
+pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
     match NAMESPACE_RESOLVER.get() {
         Some(resolve) => resolve(target),
         None => target.is_none().then_some(TableNamespace::Initial),
@@ -2063,6 +2065,7 @@ kernel_test_in!(
     smoke_snmp_tcp_has_15_standard_counters
 );
 
+/// The lines are those of Linux, to the space.
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     let flow = ConntrackSnapshot {

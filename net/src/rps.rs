@@ -191,7 +191,7 @@ fn flow_dissect(frame: &[u8], net_off: usize, protocol: u16, stop_at_label: bool
 }
 
 /// `hashrnd`: the boot-random siphash key (`net_get_random_once`).
-static HASHRND: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
+pub(crate) static HASHRND: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
 
 /// `__flow_hash_from_keys`: `__flow_hash_consistentify` (the lower
 /// address and port first, so both directions hash alike), siphash over

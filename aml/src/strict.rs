@@ -55,11 +55,13 @@ impl Completion {
 }
 
 pub fn evaluate_object(path: &str, args: &[Value]) -> Result<Value, Error> {
+    let _scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(Error::Missing)?;
     Context::new()?.node(node, args)?.required_value()
 }
 
 pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Completion, Error> {
+    let _scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(Error::Missing)?;
     if node.kind != NodeKind::Method {
         return Err(Error::Unsupported);

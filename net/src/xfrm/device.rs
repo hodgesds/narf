@@ -562,16 +562,8 @@ pub(crate) fn validate_xmit(dev: &NetIfaceSnapshot, frame: &[u8], xo: &XfrmTxOff
     // The SA lives in the namespace of the device it is bound to.
     let owner =
         crate::iface::lookup_ifindex(xo.ifindex.get()).map_or(dev.net_ns_id, |d| d.net_ns_id);
-    let x = super::net_if_exists(owner).and_then(|n| {
-        n.state_find_by(|x| {
-            x.offload().is_some_and(|o| {
-                o.ifindex == xo.ifindex.get()
-                    && o.handle == xo.handle
-                    && o.dir == XFRM_DEV_OFFLOAD_OUT
-                    && o.ty == XFRM_DEV_OFFLOAD_CRYPTO
-            })
-        })
-    });
+    let x = super::net_if_exists(owner)
+        .and_then(|n| n.state_find_offloaded(xo.ifindex.get(), xo.handle));
     match x.and_then(|x| sw_fallback(&x, frame, xo)) {
         Some(f) => Validated::Sw(f),
         None => {
