@@ -9,14 +9,16 @@
 //! (`inet_frag_find`, `inet_frag_queue_insert`). `ip_local_deliver` calls
 //! `ip_defrag(net, skb, IP_DEFRAG_LOCAL_DELIVER)` when `ip_is_fragment()`,
 //! after the input routing decision and before `NF_INET_LOCAL_IN`, so
-//! forwarded fragments are never reassembled and LOCAL_IN sees the whole
-//! datagram. [`crate::tcp_stack`]'s `handle_ipv4` calls [`ip_defrag`] at the
-//! same point.
+//! LOCAL_IN sees the whole datagram and forwarded fragments are not
+//! reassembled. [`crate::tcp_stack`]'s `handle_ipv4` calls [`ip_defrag`] at the
+//! same point. Where connections are tracked, every fragment is reassembled
+//! earlier, before tracking (`nf_defrag_ipv4`, [`ip_defrag_user`]), and a
+//! forwarded datagram is fragmented again.
 //!
 //! What is mirrored, in Linux's order:
 //!
 //! * Queue key `(saddr, daddr, id, protocol)` per network namespace. The
-//!   `user` part of Linux's key is always `IP_DEFRAG_LOCAL_DELIVER` here, and
+//!   `user` part of Linux's key is [`DefragUser`], and
 //!   `vif` is the L3 master device index, which NARF does not have (0).
 //! * `ipfrag_high_thresh` (4 MiB): once the namespace's fragment memory is
 //!   above it, `inet_frag_find` refuses every fragment — new or for an
@@ -102,20 +104,19 @@ pub fn is_fragment(packet: &[u8]) -> bool {
         && u16::from_be_bytes([packet[6], packet[7]]) & (IP_MF | IP_OFFSET) != 0
 }
 
-/// `struct frag_v4_compare_key`, minus `user`/`vif` (constant here), plus
-/// the namespace that owns the `fqdir`.
+/// `struct frag_v4_compare_key`, minus `vif` (constant here), plus the
+/// namespace that owns the `fqdir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FragKey {
     saddr: [u8; 4],
     daddr: [u8; 4],
     id: u16,
     protocol: u8,
-    /// `user`: whose queue (`IP_DEFRAG_LOCAL_DELIVER` or
-    /// `IP_DEFRAG_AF_PACKET`).
+    /// `user`: whose queue.
     user: DefragUser,
 }
 
-/// `enum ip_defrag_users` (the two NARF reassembles for).
+/// `enum ip_defrag_users` (those NARF reassembles for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DefragUser {
     /// `IP_DEFRAG_LOCAL_DELIVER`: `ip_local_deliver`.
@@ -124,6 +125,10 @@ pub enum DefragUser {
     /// (`ip_check_defrag`). Its queues send no ICMP on expiry
     /// (`frag_expire_skip_icmp`).
     AfPacket,
+    /// `IP_DEFRAG_CONNTRACK_IN`: tracking, at PRE_ROUTING.
+    ConntrackIn,
+    /// `IP_DEFRAG_CONNTRACK_OUT`: tracking, at LOCAL_OUT.
+    ConntrackOut,
 }
 
 /// A run of contiguous fragments — `FRAG_CB(head)->frag_run_len` and the
@@ -188,6 +193,8 @@ pub struct Reassembled {
     pub csum_unnecessary: bool,
     /// The head fragment's MAC header (AF_PACKET queues only).
     pub head_mac: Vec<u8>,
+    /// `IPCB(skb)->frag_max_size`: the length of the largest fragment.
+    pub frag_max_size: usize,
 }
 
 /// A queue's expiry timer (`inet_frag_queue::timer`). It names its queue by
@@ -410,6 +417,26 @@ pub fn ip_defrag_csum(
 ) -> Option<Reassembled> {
     let now = narf_scheduler::narf_time::monotonic_ns();
     ip_defrag_at_csum(now, net_ns_id, iface_in, packet, csum_unnecessary)
+}
+
+/// [`ip_defrag_csum`] in the queues of `user`.
+pub fn ip_defrag_user(
+    net_ns_id: u64,
+    user: DefragUser,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    defrag(
+        now,
+        net_ns_id,
+        user,
+        iface_in,
+        packet,
+        csum_unnecessary,
+        &[],
+    )
 }
 
 /// [`ip_defrag`] with an explicit clock, so the timeout can be exercised
@@ -700,6 +727,7 @@ fn frag_queue(
         packet: out,
         csum_unnecessary: !q.csum_none,
         head_mac: q.head_mac,
+        frag_max_size: q.max_size,
     })
 }
 
@@ -787,8 +815,8 @@ fn send_reasm_timeout(e: &Expired) {
         Some(dev) if dev.net_ns_id == e.net_ns_id => {}
         _ => return,
     }
-    // `ip_route_input_noref` again; the queue only ever held local traffic,
-    // so a destination no longer local means the route went away.
+    // `ip_route_input_noref` again: only an end host answers, which this is
+    // not for what it forwards.
     if !crate::ip_local::deliver_locally_in(e.net_ns_id, dst) {
         return;
     }

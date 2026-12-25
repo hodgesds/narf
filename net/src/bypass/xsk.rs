@@ -123,8 +123,19 @@ pub fn xsk_rcv(id: u32, iface: &str, queue: u32, data: &[u8]) -> Result<(), i32>
 }
 
 /// `xsk_generic_rcv` — the stack's (generic XDP) redirect into an XSK map:
-/// as [`xsk_rcv`] on the skb's bytes.
-pub fn xsk_generic_rcv(id: u32, iface: &str, queue: u32, data: &[u8]) -> Result<(), i32> {
+/// as [`xsk_rcv`] on the skb's bytes. The device is the one named `iface` in
+/// `net_ns_id`: a socket bound to its namesake in another namespace is bound to
+/// another device (`xs->dev != xdp->rxq->dev`).
+pub fn xsk_generic_rcv(
+    id: u32,
+    net_ns_id: u64,
+    iface: &str,
+    queue: u32,
+    data: &[u8],
+) -> Result<(), i32> {
+    if xsk_by_id(id).is_some_and(|xs| xs.is_bound() && xs.net_ns_id() != net_ns_id) {
+        return Err(-EINVAL);
+    }
     xsk_rcv(id, iface, queue, data)
 }
 

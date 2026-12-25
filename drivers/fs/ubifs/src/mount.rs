@@ -203,6 +203,12 @@ fn init_constants_early(vol: UbiVolumeDesc) -> Result<Ubifs, FsError> {
     if leb_size < UBIFS_MIN_LEB_SZ || leb_cnt < UBIFS_MIN_LEB_CNT || !min_io.is_power_of_two() {
         return inval();
     }
+    // Nodes begin at multiples of 8, so the scans go through a LEB in such
+    // steps. A UBI volume's alignment can leave a LEB that is none; `mkfs.ubifs`
+    // makes no filesystem on it, and Linux finds its LEBs corrupted.
+    if leb_size % 8 != 0 {
+        return inval();
+    }
     if max_write < min_io || max_write % min_io != 0 || !max_write.is_power_of_two() {
         return inval();
     }
@@ -381,9 +387,13 @@ fn read_superblock(c: &mut Ubifs) -> Result<(), FsError> {
     if c.jhead_cnt < NONDATA_JHEADS_CNT + 1 || c.jhead_cnt > NONDATA_JHEADS_CNT + UBIFS_MAX_JHEADS {
         return inval();
     }
+    // An index node that fills the whole LEB would leave `min_idx_lebs` none
+    // of it to count with (Linux refuses only a bigger one).
     if c.fanout < UBIFS_MIN_FANOUT
-        || u64::from(c.fanout) * (UBIFS_BRANCH_SZ + UBIFS_SK_LEN) as u64 + UBIFS_IDX_NODE_SZ as u64
-            > leb
+        || (u64::from(c.fanout) * (UBIFS_BRANCH_SZ + UBIFS_SK_LEN) as u64
+            + UBIFS_IDX_NODE_SZ as u64)
+            .next_multiple_of(8)
+            >= leb
     {
         return inval();
     }

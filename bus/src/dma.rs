@@ -27,11 +27,11 @@
 //! * In `narf_io::iommu::IommuMode::PerDomain` a PCI function also gets its
 //!   default IOMMU DMA domain (Linux `iommu_probe_device` →
 //!   `iommu_setup_dma_ops`), so its coherent buffers carry IOVAs. A
-//!   non-PCI device (virtio-mmio / platform: no requester ID source yet —
-//!   DT `iommus` / SMMU stream ID is future work) or a PCI segment other
-//!   than 0 (the backends drive segment 0 only) is refused there. There
-//!   is deliberately no trusted-device exemption list: under translation
-//!   a device either attaches to a domain or does not DMA.
+//!   non-PCI device or a PCI segment other than 0 (the backends drive
+//!   segment 0 only) is refused there; platform masters with a DT
+//!   `iommus` / IORT stream ID use [`configure_platform`] instead.
+//!   There is deliberately no trusted-device exemption list: under
+//!   translation a device either attaches to a domain or does not DMA.
 
 use narf_io::{CoherentPool, DmaCoherence, DmaDevice, IoError};
 
@@ -67,6 +67,28 @@ pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
     // domain is created, so group members share it (#4016).
     let _ = crate::iommu_group::group_id(device);
     let bdf = narf_io::iommu::Bdf::new(addr.bus, addr.device, addr.function);
+    Ok(dma.with_iommu_domain(narf_io::iommu::default_domain(bdf)?))
+}
+
+/// [`configure`] for a platform/DT DMA master whose requester ID is
+/// an SMMU stream ID (DT `iommus` cell or IORT ID mapping output),
+/// not a PCI BDF. In PerDomain mode the stream ID is registered as
+/// its own identity SID range and the device gets the default
+/// domain for it, so `dma_alloc_coherent` carries IOVAs exactly as
+/// for PCI. Stream IDs above the 16-bit requester space refuse
+/// (`NotMapped`) rather than truncating into another device's domain.
+pub fn configure_platform(device: &BusDevice, stream_id: u32) -> Result<DmaDevice, IoError> {
+    let dma = DmaDevice::coherent();
+    let _ = device;
+    if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
+        return Ok(dma);
+    }
+    if stream_id > 0xFFFF {
+        return Err(IoError::NotMapped);
+    }
+    #[cfg(target_arch = "aarch64")]
+    narf_io::smmuv3::register_iommu_map(stream_id, stream_id, 1, 0xFFFF);
+    let bdf = narf_io::iommu::Bdf(stream_id as u16);
     Ok(dma.with_iommu_domain(narf_io::iommu::default_domain(bdf)?))
 }
 

@@ -18,11 +18,11 @@ use super::main::{
     bond_set_carrier, slave_dev_is_up,
 };
 use super::{
-    dev_valid_name, monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS,
-    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB,
-    BOND_TX_QUEUES, EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EOPNOTSUPP, EPERM,
+    monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS, BOND_MODE_8023AD,
+    BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_TX_QUEUES,
+    EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EOPNOTSUPP, EPERM,
 };
-use crate::iface;
+use crate::iface::{self, dev_valid_name};
 use crate::netlink_route::link_ops;
 
 /// `BOND_OPT_*` (include/net/bond_options.h).

@@ -169,6 +169,7 @@ impl Peer {
                 || frame[0] == 0x88
                     && self.he.load(Ordering::Acquire)
                     && frame.get(26..30) == Some(&super::he_htc::CONTROL))
+            && (frame[0] != 0xc8 || self.qos.load(Ordering::Acquire))
             && (frame[0] != 0x88
                 || self.qos.load(Ordering::Acquire)
                     && frame.get(25) == Some(&0)

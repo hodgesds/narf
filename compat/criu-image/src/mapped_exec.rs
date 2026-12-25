@@ -45,10 +45,12 @@
 //! and left untouched here; [`crate::socket_exec`] executes
 //! them. Connected TCP, io_uring, BPF and
 //! GPU/device fds refuse by name upstream and again here for
-//! stdio, and have no operation in this module. Fork, stdio
-//! installation, signals and resume remain the #4157
-//! production backend, which calls this executor for its
-//! `OpenMappedFiles`/`MapVmas`/`PopulatePages` steps.
+//! stdio, and have no operation in this module. The #4157
+//! production backend ([`crate::production`]) drives this
+//! executor's three phases for its `OpenMappedFiles` /
+//! `MapVmas` / `PopulatePages` steps inside the forked
+//! child, so the phases are separate entry points over one
+//! prepared state rather than one opaque call.
 //!
 //! [`LinuxMappedFileOs`] is the Linux-ABI binding (raw
 //! x86_64 syscalls, no libc): the restorer runs as a
@@ -229,13 +231,18 @@ pub fn execute_mapped_files<O: MappedFileOs>(
     os: &mut O,
 ) -> (MappedExecJournal, Result<(), MappedExecError<O::Error>>) {
     let mut journal = MappedExecJournal::default();
-    match prevalidate(plan, ghosts, population, pages) {
-        Ok(runs) => {
-            let result = run(plan, ghosts, population, pages, &runs, os, &mut journal);
-            (journal, result)
-        }
-        Err(e) => (journal, Err(e)),
+    let mut state = match MappedExecState::prepare(plan, ghosts, population, pages) {
+        Ok(state) => state,
+        Err(e) => return (journal, Err(e)),
+    };
+    let result = state
+        .open_phase(plan, ghosts, os, &mut journal)
+        .and_then(|()| state.map_phase(plan, os, &mut journal))
+        .and_then(|()| state.populate_phase(plan, population, pages, os, &mut journal));
+    if result.is_err() {
+        state.unwind(os, &mut journal);
     }
+    (journal, result)
 }
 
 fn prevalidate<E>(
@@ -363,15 +370,44 @@ fn prevalidate<E>(
     Ok(runs)
 }
 
-struct State {
+/// Prepared mapped-file execution state: the validated
+/// population dispositions plus what the phases have opened /
+/// mapped so far. The production backend holds one of these
+/// in the forked child across the executor's three mapped
+/// steps; [`execute_mapped_files`] runs the same phases
+/// back-to-back. A phase failure leaves the state unwindable
+/// exactly once via [`MappedExecState::unwind`].
+pub(crate) struct MappedExecState {
     /// Temp fds currently held (opened, not yet closed).
     held_temps: Vec<u32>,
     /// Mappings made, for unwind: (start, len).
     mapped: Vec<(u64, u64)>,
+    /// Population runs with dispositions, re-derived at
+    /// prepare time, never trusted from the caller.
+    runs: Vec<crate::mapped_files::RunDisposition>,
 }
 
-impl State {
-    fn unwind<O: MappedFileOs>(&mut self, os: &mut O, journal: &mut MappedExecJournal) {
+impl MappedExecState {
+    /// Validate everything decidable before the first OS
+    /// call (seams, mapped plan, stdio refusals, population
+    /// accounting, ghost payloads).
+    pub(crate) fn prepare<E>(
+        plan: &RestorePlan,
+        ghosts: &[(u32, GhostFile)],
+        population: &PopulationPlan,
+        pages: &[u8],
+    ) -> Result<Self, MappedExecError<E>> {
+        Ok(Self {
+            held_temps: Vec::new(),
+            mapped: Vec::new(),
+            runs: prevalidate(plan, ghosts, population, pages)?,
+        })
+    }
+
+    /// Undo what the phases did, reverse order: unmap every
+    /// VMA this execution mapped, close every temp fd still
+    /// held. Idempotent: a second call undoes nothing.
+    pub(crate) fn unwind<O: MappedFileOs>(&mut self, os: &mut O, journal: &mut MappedExecJournal) {
         for (addr, len) in self.mapped.iter().rev() {
             os.unmap(*addr, *len);
         }
@@ -382,215 +418,240 @@ impl State {
         self.held_temps.clear();
         journal.unwound = true;
     }
-}
 
-fn run<O: MappedFileOs>(
-    plan: &RestorePlan,
-    ghosts: &[(u32, GhostFile)],
-    population: &PopulationPlan,
-    pages: &[u8],
-    runs: &[crate::mapped_files::RunDisposition],
-    os: &mut O,
-    journal: &mut MappedExecJournal,
-) -> Result<(), MappedExecError<O::Error>> {
-    let mut state = State {
-        held_temps: Vec::new(),
-        mapped: Vec::new(),
-    };
-    let result = run_inner(
-        plan, ghosts, population, pages, runs, os, journal, &mut state,
-    );
-    if result.is_err() {
-        state.unwind(os, journal);
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_inner<O: MappedFileOs>(
-    plan: &RestorePlan,
-    ghosts: &[(u32, GhostFile)],
-    population: &PopulationPlan,
-    pages: &[u8],
-    runs: &[crate::mapped_files::RunDisposition],
-    os: &mut O,
-    journal: &mut MappedExecJournal,
-    state: &mut State,
-) -> Result<(), MappedExecError<O::Error>> {
-    let os_err = |op: &'static str| move |source| MappedExecError::Os { op, source };
-
-    // Seam operations in order: opens, ghost materialisation,
-    // anon-shared creation, maps, temp closes. Socket ops are
-    // [`crate::socket_exec`]'s and are skipped here.
-    for op in &plan.seams {
-        match op {
-            SeamOp::OpenMappedFile {
-                file_id,
-                temp_fd,
-                path,
-                shared,
-            } => {
-                let write = *shared
-                    && (plan.mapped_files.vmas.iter().any(|v| {
-                        v.backing == VmaBacking::FileShared { file_id: *file_id }
-                            && v.prot & PROT_WRITE != 0
-                    }) || runs.iter().any(|r| {
-                        r.kind == RunDispositionKind::WriteThroughShared
-                            && plan.mapped_files.vmas.iter().any(|v| {
-                                v.backing == VmaBacking::FileShared { file_id: *file_id }
-                                    && r.run.vaddr >= v.start
-                                    && r.run.vaddr < v.end
-                            })
-                    }));
-                os.open_mapped(path, write, *temp_fd)
-                    .map_err(os_err("open mapped file"))?;
-                state.held_temps.push(*temp_fd);
-                journal.opened_files.push(*file_id);
-                verify_open_identity(plan, *file_id, *temp_fd, os)?;
-            }
-            SeamOp::CreateUnlinkedGhost {
-                file_id,
-                temp_fd,
-                mode,
-                ..
-            } => {
-                os.create_unlinked(*mode, *temp_fd)
-                    .map_err(os_err("create unlinked ghost"))?;
-                state.held_temps.push(*temp_fd);
-                journal.ghost_files.push(*file_id);
-            }
-            SeamOp::WriteGhostPayload {
-                file_id, temp_fd, ..
-            } => {
-                // Prevalidated: the ghost and its exact
-                // payload are present.
-                let ghost = &ghosts.iter().find(|(id, _)| id == file_id).unwrap().1;
-                os.write_all_at(*temp_fd, 0, &ghost.payload)
-                    .map_err(os_err("write ghost payload"))?;
-                let identity = os
-                    .identity(*temp_fd)
-                    .map_err(os_err("stat materialised ghost"))?;
-                if identity.size != ghost.payload.len() as u64 || identity.mode & S_IFMT != S_IFREG
-                {
-                    return Err(refused(alloc::format!(
-                        "materialised ghost file id {file_id} is {} bytes mode {:#o}, \
-                         expected {} bytes regular file",
-                        identity.size,
-                        identity.mode,
-                        ghost.payload.len()
-                    )));
-                }
-                verify_open_identity(plan, *file_id, *temp_fd, os)?;
-            }
-            SeamOp::CreateAnonShared {
-                shmid,
-                temp_fd,
-                total_len,
-            } => {
-                os.create_unlinked(0o600, *temp_fd)
-                    .map_err(os_err("create anon-shared object"))?;
-                state.held_temps.push(*temp_fd);
-                journal.anon_shared.push(*shmid);
-                os.truncate(*temp_fd, *total_len)
-                    .map_err(os_err("size anon-shared object"))?;
-                let identity = os
-                    .identity(*temp_fd)
-                    .map_err(os_err("stat anon-shared object"))?;
-                if identity.size != *total_len {
-                    return Err(refused(alloc::format!(
-                        "anon-shared shmid {shmid} object is {} bytes, expected {total_len}",
-                        identity.size
-                    )));
-                }
-            }
-            SeamOp::MapVma {
-                start,
-                end,
-                backing,
-                temp_fd,
-                file_offset,
-            } => {
-                if *backing == VmaBacking::KernelProvided {
-                    continue;
-                }
-                let vma = plan
-                    .mapped_files
-                    .vmas
-                    .iter()
-                    .find(|v| v.start == *start)
-                    .unwrap();
-                let needs_write = runs
-                    .iter()
-                    .any(|r| r.run.vaddr >= vma.start && r.run.vaddr < vma.end);
-                let map_prot = if needs_write {
-                    vma.prot | PROT_WRITE
-                } else {
-                    vma.prot
-                };
-                let shared = matches!(
-                    backing,
-                    VmaBacking::FileShared { .. } | VmaBacking::AnonShared { .. }
-                );
-                os.map_fixed(
-                    *start,
-                    end - start,
-                    map_prot,
+    /// `OpenMappedFiles` phase: one open per file identity
+    /// (identity-verified), ghost materialisation unlinked,
+    /// anon-shared object creation. Maps nothing.
+    pub(crate) fn open_phase<O: MappedFileOs>(
+        &mut self,
+        plan: &RestorePlan,
+        ghosts: &[(u32, GhostFile)],
+        os: &mut O,
+        journal: &mut MappedExecJournal,
+    ) -> Result<(), MappedExecError<O::Error>> {
+        let os_err = |op: &'static str| move |source| MappedExecError::Os { op, source };
+        let state = self;
+        // Seam operations in order, open phase only: opens,
+        // ghost materialisation, anon-shared creation. Map /
+        // close / socket ops belong to later phases / modules.
+        for op in &plan.seams {
+            match op {
+                SeamOp::OpenMappedFile {
+                    file_id,
+                    temp_fd,
+                    path,
                     shared,
-                    vma.flags,
-                    *temp_fd,
-                    *file_offset,
-                )
-                .map_err(os_err("map VMA"))?;
-                state.mapped.push((*start, end - start));
-                journal.mapped_vmas.push(*start);
+                } => {
+                    let write = *shared
+                        && (plan.mapped_files.vmas.iter().any(|v| {
+                            v.backing == VmaBacking::FileShared { file_id: *file_id }
+                                && v.prot & PROT_WRITE != 0
+                        }) || state.runs.iter().any(|r| {
+                            r.kind == RunDispositionKind::WriteThroughShared
+                                && plan.mapped_files.vmas.iter().any(|v| {
+                                    v.backing == VmaBacking::FileShared { file_id: *file_id }
+                                        && r.run.vaddr >= v.start
+                                        && r.run.vaddr < v.end
+                                })
+                        }));
+                    os.open_mapped(path, write, *temp_fd)
+                        .map_err(os_err("open mapped file"))?;
+                    state.held_temps.push(*temp_fd);
+                    journal.opened_files.push(*file_id);
+                    verify_open_identity(plan, *file_id, *temp_fd, os)?;
+                }
+                SeamOp::CreateUnlinkedGhost {
+                    file_id,
+                    temp_fd,
+                    mode,
+                    ..
+                } => {
+                    os.create_unlinked(*mode, *temp_fd)
+                        .map_err(os_err("create unlinked ghost"))?;
+                    state.held_temps.push(*temp_fd);
+                    journal.ghost_files.push(*file_id);
+                }
+                SeamOp::WriteGhostPayload {
+                    file_id, temp_fd, ..
+                } => {
+                    // Prevalidated: the ghost and its exact
+                    // payload are present.
+                    let ghost = &ghosts.iter().find(|(id, _)| id == file_id).unwrap().1;
+                    os.write_all_at(*temp_fd, 0, &ghost.payload)
+                        .map_err(os_err("write ghost payload"))?;
+                    let identity = os
+                        .identity(*temp_fd)
+                        .map_err(os_err("stat materialised ghost"))?;
+                    if identity.size != ghost.payload.len() as u64
+                        || identity.mode & S_IFMT != S_IFREG
+                    {
+                        return Err(refused(alloc::format!(
+                            "materialised ghost file id {file_id} is {} bytes mode {:#o}, \
+                         expected {} bytes regular file",
+                            identity.size,
+                            identity.mode,
+                            ghost.payload.len()
+                        )));
+                    }
+                    verify_open_identity(plan, *file_id, *temp_fd, os)?;
+                }
+                SeamOp::CreateAnonShared {
+                    shmid,
+                    temp_fd,
+                    total_len,
+                } => {
+                    os.create_unlinked(0o600, *temp_fd)
+                        .map_err(os_err("create anon-shared object"))?;
+                    state.held_temps.push(*temp_fd);
+                    journal.anon_shared.push(*shmid);
+                    os.truncate(*temp_fd, *total_len)
+                        .map_err(os_err("size anon-shared object"))?;
+                    let identity = os
+                        .identity(*temp_fd)
+                        .map_err(os_err("stat anon-shared object"))?;
+                    if identity.size != *total_len {
+                        return Err(refused(alloc::format!(
+                            "anon-shared shmid {shmid} object is {} bytes, expected {total_len}",
+                            identity.size
+                        )));
+                    }
+                }
+                SeamOp::MapVma { .. }
+                | SeamOp::CloseTemp { .. }
+                | SeamOp::SocketCreate { .. }
+                | SeamOp::SocketBind { .. }
+                | SeamOp::SocketListen { .. }
+                | SeamOp::SocketShutdown { .. } => {}
             }
-            SeamOp::CloseTemp { temp_fd } => {
-                os.close(*temp_fd);
-                state.held_temps.retain(|fd| fd != temp_fd);
-                journal.closed_temps.push(*temp_fd);
-            }
-            SeamOp::SocketCreate { .. }
-            | SeamOp::SocketBind { .. }
-            | SeamOp::SocketListen { .. }
-            | SeamOp::SocketShutdown { .. } => {}
         }
+        Ok(())
     }
 
-    // Population, by disposition. The mapping is writable at
-    // this point wherever a run lands (see map_prot above).
-    for run in runs {
-        let bytes_len = (run.run.nr_pages * population.page_size) as usize;
-        let offset = run.run.pages_offset as usize;
-        let bytes = &pages[offset..offset + bytes_len];
-        os.copy_in(run.run.vaddr, bytes)
-            .map_err(os_err("populate pages"))?;
-        match run.kind {
-            RunDispositionKind::AnonCopy => journal.anon_copy_runs += 1,
-            RunDispositionKind::CowOverlay => journal.cow_overlay_runs += 1,
-            RunDispositionKind::WriteThroughShared => {
-                journal.write_through_runs += 1;
-                os.sync_shared(run.run.vaddr, bytes_len as u64)
-                    .map_err(os_err("sync shared mapping"))?;
-                journal.synced_ranges += 1;
+    /// `MapVmas` phase: map every planned VMA fixed at its
+    /// recorded address (kernel-provided VMAs map nothing),
+    /// writable where a population run will land, then close
+    /// temp fds in seam (reverse allocation) order.
+    pub(crate) fn map_phase<O: MappedFileOs>(
+        &mut self,
+        plan: &RestorePlan,
+        os: &mut O,
+        journal: &mut MappedExecJournal,
+    ) -> Result<(), MappedExecError<O::Error>> {
+        let os_err = |op: &'static str| move |source| MappedExecError::Os { op, source };
+        let state = self;
+        for op in &plan.seams {
+            match op {
+                SeamOp::MapVma {
+                    start,
+                    end,
+                    backing,
+                    temp_fd,
+                    file_offset,
+                } => {
+                    if *backing == VmaBacking::KernelProvided {
+                        continue;
+                    }
+                    let vma = plan
+                        .mapped_files
+                        .vmas
+                        .iter()
+                        .find(|v| v.start == *start)
+                        .unwrap();
+                    let needs_write = state
+                        .runs
+                        .iter()
+                        .any(|r| r.run.vaddr >= vma.start && r.run.vaddr < vma.end);
+                    let map_prot = if needs_write {
+                        vma.prot | PROT_WRITE
+                    } else {
+                        vma.prot
+                    };
+                    let shared = matches!(
+                        backing,
+                        VmaBacking::FileShared { .. } | VmaBacking::AnonShared { .. }
+                    );
+                    os.map_fixed(
+                        *start,
+                        end - start,
+                        map_prot,
+                        shared,
+                        vma.flags,
+                        *temp_fd,
+                        *file_offset,
+                    )
+                    .map_err(os_err("map VMA"))?;
+                    state.mapped.push((*start, end - start));
+                    journal.mapped_vmas.push(*start);
+                }
+                SeamOp::CloseTemp { temp_fd } => {
+                    os.close(*temp_fd);
+                    state.held_temps.retain(|fd| fd != temp_fd);
+                    journal.closed_temps.push(*temp_fd);
+                }
+                SeamOp::OpenMappedFile { .. }
+                | SeamOp::CreateUnlinkedGhost { .. }
+                | SeamOp::WriteGhostPayload { .. }
+                | SeamOp::CreateAnonShared { .. }
+                | SeamOp::SocketCreate { .. }
+                | SeamOp::SocketBind { .. }
+                | SeamOp::SocketListen { .. }
+                | SeamOp::SocketShutdown { .. } => {}
             }
         }
+        Ok(())
     }
 
-    // Final protection: exactly the recorded prot, no
-    // writable window left behind from population.
-    for vma in &plan.mapped_files.vmas {
-        if vma.backing == VmaBacking::KernelProvided {
-            continue;
+    /// `PopulatePages` phase: copy present runs by
+    /// disposition (anon copy / COW overlay / shared
+    /// write-through + sync), then protect every populated
+    /// VMA back to exactly its recorded prot.
+    pub(crate) fn populate_phase<O: MappedFileOs>(
+        &mut self,
+        plan: &RestorePlan,
+        population: &PopulationPlan,
+        pages: &[u8],
+        os: &mut O,
+        journal: &mut MappedExecJournal,
+    ) -> Result<(), MappedExecError<O::Error>> {
+        let os_err = |op: &'static str| move |source| MappedExecError::Os { op, source };
+        let runs = &self.runs;
+
+        // Population, by disposition. The mapping is writable at
+        // this point wherever a run lands (see map_prot above).
+        for run in runs {
+            let bytes_len = (run.run.nr_pages * population.page_size) as usize;
+            let offset = run.run.pages_offset as usize;
+            let bytes = &pages[offset..offset + bytes_len];
+            os.copy_in(run.run.vaddr, bytes)
+                .map_err(os_err("populate pages"))?;
+            match run.kind {
+                RunDispositionKind::AnonCopy => journal.anon_copy_runs += 1,
+                RunDispositionKind::CowOverlay => journal.cow_overlay_runs += 1,
+                RunDispositionKind::WriteThroughShared => {
+                    journal.write_through_runs += 1;
+                    os.sync_shared(run.run.vaddr, bytes_len as u64)
+                        .map_err(os_err("sync shared mapping"))?;
+                    journal.synced_ranges += 1;
+                }
+            }
         }
-        let needs_write = runs
-            .iter()
-            .any(|r| r.run.vaddr >= vma.start && r.run.vaddr < vma.end);
-        if needs_write && vma.prot & PROT_WRITE == 0 {
-            os.protect(vma.start, vma.end - vma.start, vma.prot)
-                .map_err(os_err("protect VMA to recorded prot"))?;
+
+        // Final protection: exactly the recorded prot, no
+        // writable window left behind from population.
+        for vma in &plan.mapped_files.vmas {
+            if vma.backing == VmaBacking::KernelProvided {
+                continue;
+            }
+            let needs_write = runs
+                .iter()
+                .any(|r| r.run.vaddr >= vma.start && r.run.vaddr < vma.end);
+            if needs_write && vma.prot & PROT_WRITE == 0 {
+                os.protect(vma.start, vma.end - vma.start, vma.prot)
+                    .map_err(os_err("protect VMA to recorded prot"))?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Verify a just-opened/materialised file against the
