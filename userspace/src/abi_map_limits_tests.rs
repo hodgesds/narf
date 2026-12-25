@@ -20,6 +20,7 @@ const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_NORESERVE: u64 = 0x4000;
 const MREMAP_MAYMOVE: u64 = 1;
 const RLIMIT_DATA: usize = 2;
 const RLIMIT_AS: usize = 9;
@@ -82,6 +83,123 @@ fn unmap(addr: u64, pages: u64) -> Option<i64> {
 fn protect(addr: u64, pages: u64, prot: u64) -> Option<i64> {
     call(Syscall::MProtect.raw(), a2(addr, pages * PAGE, prot))
 }
+
+/// Puts `vm.overcommit_*` back.
+struct Overcommit {
+    mode: u8,
+    ratio: u64,
+    kbytes: u64,
+}
+
+impl Overcommit {
+    /// Mode 2, with room for `pages` more.
+    fn never(pages: u64) -> Self {
+        use narf_memory::commit;
+
+        let was = Self {
+            mode: narf_memory::reclaim::overcommit_mode() as u8,
+            ratio: commit::overcommit_ratio(),
+            kbytes: commit::overcommit_kbytes(),
+        };
+        let pages = (commit::memory_committed() + pages)
+            .saturating_sub(narf_memory::swap::total_swap_pages())
+            .max(1);
+        commit::set_overcommit_kbytes(pages * 4 + commit::admin_reserve_kbytes());
+        narf_memory::reclaim::set_overcommit_mode(2);
+        was
+    }
+}
+
+impl Drop for Overcommit {
+    fn drop(&mut self) {
+        use narf_memory::commit;
+
+        match self.kbytes {
+            0 => commit::set_overcommit_ratio(self.ratio),
+            kbytes => commit::set_overcommit_kbytes(kbytes),
+        }
+        narf_memory::reclaim::set_overcommit_mode(self.mode);
+    }
+}
+
+/// `vm.overcommit_memory` 2: each call that lets a program fill more pages asks for
+/// them, a refusal is `ENOMEM` and changes nothing, and what goes is given back.
+fn smoke_abi_map_limits_overcommit_never() -> TestResult {
+    // A CPU keeps less than this to itself.
+    let quarter = (narf_memory::commit::batch() as u64 * 2).max(1024);
+    let room = quarter * 4;
+    with_space(|space| {
+        let _settings = Overcommit::never(room);
+        let held = |pages: u64| space.committed_pages() == pages;
+        let first = map_anonymous(2 * quarter, PROT_RW);
+        if first <= 0 || !held(2 * quarter) {
+            return Err("mmap below the limit failed or was not counted");
+        }
+        let first = first as u64;
+        let private = MAP_PRIVATE | MAP_ANONYMOUS;
+        let no_reserve = private | MAP_NORESERVE;
+        if map(0, 2 * room * PAGE, PROT_RW, private, u64::MAX) != ENOMEM
+            || map(0, 2 * room * PAGE, PROT_RW, no_reserve, u64::MAX) != ENOMEM
+            || !held(2 * quarter)
+        {
+            return Err("mmap above the limit was not ENOMEM");
+        }
+        // Pages that nobody can write cost nothing until somebody can.
+        let reserved = map_anonymous(2 * room, PROT_NONE);
+        if reserved <= 0 || !held(2 * quarter) {
+            return Err("a mapping without access was counted");
+        }
+        let reserved = reserved as u64;
+        if protect(reserved, 2 * room, PROT_RW) != Some(ENOMEM) || !held(2 * quarter) {
+            return Err("mprotect above the limit was not ENOMEM");
+        }
+        if protect(reserved, quarter, PROT_RW) != Some(0) || !held(3 * quarter) {
+            return Err("mprotect of a part was not counted");
+        }
+        if protect(reserved, quarter, PROT_READ) != Some(0) || !held(2 * quarter) {
+            return Err("a mapping without a page kept its part as read-only");
+        }
+        let grown = a3(first, 2 * quarter * PAGE, 3 * room * PAGE, MREMAP_MAYMOVE);
+        if call(Syscall::Mremap.raw(), grown) != Some(ENOMEM) || !held(2 * quarter) {
+            return Err("mremap above the limit was not ENOMEM");
+        }
+        // What a fixed mapping replaces makes room for it.
+        let fixed = private | MAP_FIXED;
+        let replaced = map(first, 2 * quarter * PAGE, PROT_RW, fixed, u64::MAX);
+        if replaced != first as i64 || !held(2 * quarter) {
+            return Err("a mapping in place of another was counted twice");
+        }
+        if map(first, 2 * room * PAGE, PROT_RW, fixed, u64::MAX) != ENOMEM
+            || space.lookup(VirtAddr::new(first)).is_none()
+        {
+            return Err("a refused MAP_FIXED took the mapping that was there");
+        }
+        let heap = call(Syscall::Brk.raw(), a0(0)).ok_or("brk query failed")?;
+        if call(Syscall::Brk.raw(), a0(heap as u64 + 2 * room * PAGE)) != Some(heap) {
+            return Err("brk grew the heap above the limit");
+        }
+        if call(Syscall::Brk.raw(), a0(heap as u64 + PAGE)) != Some(heap + PAGE as i64)
+            || !held(2 * quarter + 1)
+        {
+            return Err("a page of the heap was not counted");
+        }
+        if call(Syscall::Brk.raw(), a0(heap as u64)) != Some(heap)
+            || unmap(first, 2 * quarter) != Some(0)
+            || !held(0)
+        {
+            return Err("what was unmapped still counts");
+        }
+        narf_memory::reclaim::set_overcommit_mode(1);
+        if map(0, quarter * PAGE, PROT_RW, no_reserve, u64::MAX) <= 0 || !held(0) {
+            return Err("MAP_NORESERVE was counted although it may be honoured");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/map_limits",
+    smoke_abi_map_limits_overcommit_never
+);
 
 /// "Too many mappings?" in every call that adds one, and never in one that only
 /// takes some away.

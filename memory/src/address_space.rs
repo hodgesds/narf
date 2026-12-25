@@ -51,6 +51,7 @@ mod shared_relocation;
 mod vma_advice;
 #[path = "vma_lock.rs"]
 mod vma_lock;
+use crate::commit::Committed;
 use crate::region_backing::RegionBacking;
 pub use device_revoke::{
     install_refault_wait, is_revoked as is_device_frame_revoked, revoke_device_frames,
@@ -1450,6 +1451,10 @@ struct RegionTable {
     /// then one /proc status read per bogo op) recomputed an O(regions) walk
     /// per op — quadratic as the table grew.
     acct: RegionAcct,
+    /// What of `vm_committed_as` the mappings hold: `acct.account_bytes`, but
+    /// between [`Self::enough_memory`] and [`Self::settle_commit`]. It goes with
+    /// the table.
+    commit: Committed,
     /// Cumulative bytes in the exact-adjacent stack chain at `base`.
     /// Automatic growth moves the chain base monotonically downward and can
     /// update this in O(1); any other VMA mutation invalidates it.
@@ -1517,6 +1522,8 @@ struct RegionAcct {
     stack_bytes: u64,
     /// Linux `mm->exec_vm`, in bytes.
     exec_bytes: u64,
+    /// Bytes in ACCOUNT regions, which count in `vm_committed_as`.
+    account_bytes: u64,
     /// Linux `mm->hiwater_rss`: the most `resident_pages` has been, noted
     /// before it goes down.
     peak_resident_pages: u64,
@@ -1645,6 +1652,11 @@ impl RegionAcct {
             (&mut self.stack_bytes, add.stack_bytes, sub.stack_bytes),
             (&mut self.exec_bytes, add.exec_bytes, sub.exec_bytes),
             (
+                &mut self.account_bytes,
+                add.account_bytes,
+                sub.account_bytes,
+            ),
+            (
                 &mut self.shared_resident_pages,
                 add.shared_resident_pages,
                 sub.shared_resident_pages,
@@ -1693,6 +1705,9 @@ impl RegionAcct {
         if Self::exec_accountable(perms) {
             self.exec_bytes = self.exec_bytes.saturating_add(len);
         }
+        if perms.contains(RegionPerms::ACCOUNT) {
+            self.account_bytes = self.account_bytes.saturating_add(len);
+        }
     }
 
     #[inline]
@@ -1717,6 +1732,9 @@ impl RegionAcct {
         }
         if Self::exec_accountable(perms) {
             self.exec_bytes = self.exec_bytes.saturating_sub(len);
+        }
+        if perms.contains(RegionPerms::ACCOUNT) {
+            self.account_bytes = self.account_bytes.saturating_sub(len);
         }
     }
 
@@ -1770,6 +1788,7 @@ impl RegionTable {
             swap_pages: BTreeMap::new(),
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
+            commit: Committed::new(),
             stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
@@ -1803,6 +1822,7 @@ impl RegionTable {
             swap_pages: BTreeMap::new(),
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
+            commit: Committed::new(),
             stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
@@ -2101,6 +2121,17 @@ impl RegionTable {
     #[inline]
     fn mapping_id(&self, base: u64) -> Option<u64> {
         self.by_base.get(base).map(|entry| entry.mapping_id)
+    }
+
+    /// Whether the anonymous mapping at `base` never had a page: it needs none as
+    /// long as it is not writable (`mprotect_fixup`, "!vma->anon_vma").
+    fn is_untouched(&self, base: u64) -> bool {
+        self.get(base).is_some_and(|region| {
+            let end = base.saturating_add(region.len);
+            !region.perms.contains(RegionPerms::FILE_DEMAND)
+                && region.phys.indexed().all(|(_, phys)| phys.raw() == 0)
+                && self.swap_pages.range(base..end).next().is_none()
+        })
     }
 
     /// Assign a fresh publication generation and cancel every deferred page
@@ -2408,6 +2439,32 @@ impl RegionTable {
     /// but exclude that internal sentinel at admission boundaries.
     fn accounted_mapped_bytes(&self) -> u64 {
         self.acct.mapped_bytes.saturating_sub(self.acct.guard_bytes)
+    }
+
+    /// `security_vm_enough_memory_mm` for `bytes` more in mappings with `perms`,
+    /// which hold nothing unless they are ACCOUNT. What it returns goes to
+    /// [`Self::settle_commit`] once the mappings are in the table, or is given back
+    /// when the operation fails.
+    fn enough_memory(
+        &self,
+        perms: RegionPerms,
+        bytes: u64,
+    ) -> Result<Committed, AddressSpaceError> {
+        let mut charge = Committed::new();
+        if perms.contains(RegionPerms::ACCOUNT) {
+            charge
+                .charge(bytes >> 12, Some(self.accounted_mapped_bytes() >> 12))
+                .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        }
+        Ok(charge)
+    }
+
+    /// The table has changed: hold as much of `vm_committed_as` as its mappings
+    /// count for, `charge` being a part of it already. Every operation that adds,
+    /// removes or resizes mappings ends with this.
+    fn settle_commit(&mut self, charge: Committed) {
+        self.commit.join(charge);
+        self.commit.settle(self.acct.account_bytes >> 12);
     }
 
     /// Linux `data_vm`: private writable mappings which are not stacks.
@@ -3857,6 +3914,11 @@ impl AddressSpace {
         self.regions.lock().accounted_mapped_bytes() >> 12
     }
 
+    /// How many pages the mappings hold of `vm_committed_as` ([`crate::commit`]).
+    pub fn committed_pages(&self) -> u64 {
+        self.regions.lock().commit.pages()
+    }
+
     /// Linux `mmget_not_zero`: take a user reference (`mm_users`) for the
     /// duration of an access to another task's memory, unless the last user
     /// is already gone — then `exit_mmap` has run or is running, and the
@@ -4726,7 +4788,8 @@ impl AddressSpace {
         // shrinking `do_vmi_align_munmap` finished its `tlb_finish_mmu`.
         self.flush_deferred_if_overlapping(grow_lo, add_pages as u64);
         let mut regions = self.regions.lock();
-        let mut tail_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::BRK_HEAP;
+        let mut tail_perms =
+            RegionPerms::READ | RegionPerms::WRITE | RegionPerms::BRK_HEAP | RegionPerms::ACCOUNT;
         tail_perms.0 |= regions.future_lock.region_bits().0;
         if regions.future_lock != FutureLockPolicy::None
             && !bypass_limit
@@ -4781,6 +4844,7 @@ impl AddressSpace {
             }
             None => false,
         };
+        let charge = regions.enough_memory(tail_perms, add_len)?;
         if extend_in_place {
             let base = predecessor_base.expect("in-place extension has a predecessor");
             let heap_tail = regions.get_mut(base).ok_or(AddressSpaceError::Overlap)?;
@@ -4807,6 +4871,7 @@ impl AddressSpace {
                 })?
                 .is_none());
         }
+        regions.settle_commit(charge);
         drop(regions);
         Ok((grow_hi, tail_perms))
     }
@@ -5460,6 +5525,11 @@ impl AddressSpace {
         }
         // `ksm_vma_flags`: a PR_SET_MEMORY_MERGE process's new VMAs.
         region.perms = crate::ksm::vma_flags(self, region.perms);
+        // `mmap_region`: "Private writable mapping: check memory availability".
+        region.perms.0 &= !RegionPerms::ACCOUNT.0;
+        if region.perms.accountable() {
+            region.perms.0 |= RegionPerms::ACCOUNT.0;
+        }
         if region.perms.contains(RegionPerms::EXTERNAL_REFS)
             && !region.perms.contains(RegionPerms::SHARED)
         {
@@ -5589,6 +5659,7 @@ impl AddressSpace {
             && !region.perms.contains(RegionPerms::LOCK_EXEMPT)
             && region.perms.prot_only().0 != 0;
         let (base, rb, rl) = (region.base, region.base.as_u64(), region.len);
+        let charge = regions.enough_memory(region.perms, rl)?;
         let shared = region.perms.contains(RegionPerms::SHARED);
         // A shared mapping acquires external frame ownership below. Prepare
         // its index slot first so an ENOMEM result cannot leak those retains.
@@ -5598,6 +5669,7 @@ impl AddressSpace {
             retain_shared_frames(&region);
         }
         assert!(regions.insert_reserved(region).is_none());
+        regions.settle_commit(charge);
         let mapping_id = regions
             .mapping_id(rb)
             .expect("newly inserted VMA must have a publication generation");
@@ -6286,6 +6358,7 @@ impl AddressSpace {
             return Err(AddressSpaceError::Overlap);
         }
         let add_pages = ((new_len - selected_old_len) >> 12) as usize;
+        let charge = regions.enough_memory(source_perms, new_len - selected_old_len)?;
         let region = regions
             .get_mut(region_base)
             .ok_or(AddressSpaceError::Unmapped)?;
@@ -6311,6 +6384,7 @@ impl AddressSpace {
         regions
             .acct
             .add_flat(region_perms, rl.saturating_sub(region_len));
+        regions.settle_commit(charge);
         drop(regions);
         drop(huge);
         // Keep the mmap-allocation cursor past the grown region, exactly as
@@ -6700,6 +6774,9 @@ impl AddressSpace {
                 new_len - old_len,
                 limits,
             )?;
+            // Asked again when the mapping moves. A refusal here leaves what is at
+            // its destination.
+            drop(regions.enough_memory(source.perms, new_len - old_len)?);
         }
         Ok(())
     }
@@ -6765,6 +6842,7 @@ impl AddressSpace {
         if regions.has_overlap(new_lo, new_hi) {
             return Err(AddressSpaceError::Overlap);
         }
+        let charge = regions.enough_memory(source_perms, new_len.saturating_sub(old_len))?;
 
         let first = usize::try_from((old_lo - source_region_base) >> 12)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
@@ -6942,6 +7020,7 @@ impl AddressSpace {
             assert!(regions.insert_reserved(tail).is_none());
         }
         assert!(regions.insert_reserved(moved).is_none());
+        regions.settle_commit(charge);
         // `move_ptes` carries guard markers with the pages: what is kept
         // moves to the destination, a truncated tail's markers go with it.
         regions.drop_guards(old_lo + kept, old_hi);
@@ -7570,6 +7649,7 @@ impl AddressSpace {
         if regions.has_overlap(new_lo, new_hi) {
             return Err(AddressSpaceError::Overlap);
         }
+        let charge = regions.enough_memory(source_perms, len)?;
         let pages = usize::try_from(len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
         let mut lazy_source = RegionBacking::new();
         let sparse_source = source_perms.contains(RegionPerms::BRK_HEAP)
@@ -7652,6 +7732,7 @@ impl AddressSpace {
         );
         regions.invalidate_mapping(old_lo);
         assert!(regions.insert_reserved(moved).is_none());
+        regions.settle_commit(charge);
         // MREMAP_DONTUNMAP moves the page tables, guard markers included; the
         // source stays mapped but empty.
         regions.move_guards(old_lo, old_hi, new_lo);
@@ -8375,6 +8456,7 @@ impl AddressSpace {
             let region = regions
                 .remove(base.as_u64())
                 .ok_or(AddressSpaceError::Unmapped)?;
+            regions.settle_commit(Committed::new());
             // munmap takes the guard markers with the mapping.
             regions.drop_guards(
                 region.base.as_u64(),
@@ -9098,6 +9180,7 @@ impl AddressSpace {
                 assert!(regions.insert_reserved(region).is_none());
             }
         }
+        regions.settle_commit(Committed::new());
         drop(regions);
         // ONE cross-CPU invalidation covering the punched window, BEFORE any
         // frame is freed for reuse (same mmu_gather shape as the live
@@ -12687,6 +12770,8 @@ impl AddressSpace {
         // publications before mutation so neither can fail after the old guard
         // is removed, and reuse that guard's zero backing vector.
         regions.try_reserve_nodes(2)?;
+        // `acct_stack_growth`.
+        let charge = regions.enough_memory(plan.grown_perms, plan.npages * 0x1000)?;
         let mut guard = regions
             .remove(plan.guard_base)
             .expect("stack guard disappeared under region lock");
@@ -12706,6 +12791,7 @@ impl AddressSpace {
             })
             .is_none());
         assert!(regions.insert_reserved(guard).is_none());
+        regions.settle_commit(charge);
         // Both insertions invalidated the stack-chain cache. The new chain is
         // exactly the admitted old chain plus this interval; publish that
         // identity while the VMA transaction still excludes mutation. (The
@@ -13445,6 +13531,7 @@ impl AddressSpace {
             hits.push(r.clone());
         });
         g.acct.exchange(&acct_delta, &acct_sub);
+        g.settle_commit(Committed::new());
         if hits.is_empty() {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -13680,6 +13767,23 @@ impl AddressSpace {
                 new_perms.data_limits(),
             )?;
         }
+        // "If we make a private mapping writable we increase our commit".
+        let mut charge = Ok(Committed::new());
+        g.for_each_overlapping(lo, hi, |region| {
+            if new_perms.of(region.perms).0 & !region.perms.0 & RegionPerms::ACCOUNT.0 == 0 {
+                return;
+            }
+            let base = region.base.as_u64();
+            let end = hi.min(base.saturating_add(region.len));
+            let bytes = end.saturating_sub(lo.max(base));
+            if let Ok(held) = &mut charge {
+                match g.enough_memory(RegionPerms::ACCOUNT, bytes) {
+                    Ok(more) => held.join(more),
+                    Err(error) => charge = Err(error),
+                }
+            }
+        });
+        let charge = charge?;
         // "if (newflags == oldflags) return 0;" comes before those: a mapping
         // that has the access already is not cut.
         let changes = |perms: RegionPerms| new_perms.of(perms) != perms;
@@ -13782,7 +13886,9 @@ impl AddressSpace {
                         frames: head_frames,
                     });
                 }
-                let perms = new_perms.of(region.perms);
+                let mut perms = new_perms.of(region.perms);
+                // `VM_HUGETLB`: the pool's reservation counts, not this.
+                perms.0 &= !RegionPerms::ACCOUNT.0;
                 for (i, frame) in middle_frames.iter().enumerate() {
                     let va = VirtAddr::new(split_lo + i as u64 * page_size);
                     let _ = self.unmap_huge_leaf(va, region.size);
@@ -13850,11 +13956,15 @@ impl AddressSpace {
                 break;
             };
             if inside(region_base, region_end) {
+                let untouched = g.is_untouched(region_base);
                 let region = g
                     .get_mut(region_base)
                     .expect("mprotect overlap disappeared under region lock");
                 acct_sub.add_flat(region.perms, region.len);
                 region.perms = new_perms.of(region.perms);
+                if untouched && !region.perms.contains(RegionPerms::WRITE) {
+                    region.perms.0 &= !RegionPerms::ACCOUNT.0;
+                }
                 acct_add.add_flat(region.perms, region.len);
                 g.invalidate_mapping(region_base);
             }
@@ -13864,6 +13974,7 @@ impl AddressSpace {
             cursor = region_end.max(cursor.saturating_add(4096));
         }
         g.acct.exchange(&acct_add, &acct_sub);
+        g.settle_commit(charge);
 
         if !ordinary_touched && !huge_touched {
             return Err(AddressSpaceError::Unmapped);
@@ -14735,6 +14846,24 @@ impl AddressSpace {
         child_regions: &mut RegionTable,
         reserve_per_region: bool,
     ) -> Result<(), AddressSpaceError> {
+        // `dup_mmap` leaves a VM_DONTCOPY mapping out, and copies no page of a
+        // VM_WIPEONFORK one.
+        let copied = |region: &&Region| !region.perms.contains(RegionPerms::DONT_FORK);
+        // `dup_mmap` asks for each accounted mapping. It takes no walk where all of
+        // them together are allowed.
+        let account = RegionPerms::ACCOUNT;
+        let charge = match parent.enough_memory(account, parent.acct.account_bytes) {
+            Ok(charge) => charge,
+            Err(_) => {
+                let mut charge = Committed::new();
+                for region in parent.iter().filter(copied) {
+                    if region.perms.contains(account) {
+                        charge.join(parent.enough_memory(account, region.len)?);
+                    }
+                }
+                charge
+            }
+        };
         let mut retain = crate::frame::cow::begin_fork_retain();
         let root_live = self.root.as_u64() != 0;
 
@@ -14789,9 +14918,6 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::OutOfRange)
         };
 
-        // `dup_mmap` leaves a VM_DONTCOPY mapping out, and copies no page of a
-        // VM_WIPEONFORK one.
-        let copied = |region: &&Region| !region.perms.contains(RegionPerms::DONT_FORK);
         for region in parent.iter().filter(copied) {
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
@@ -14920,6 +15046,7 @@ impl AddressSpace {
         if !reserve_per_region {
             child_regions.finish_sorted_build();
         }
+        child_regions.settle_commit(charge);
 
         #[cfg(target_arch = "x86_64")]
         if broadcast && changed_pages > TLB_SINGLE_PAGE_FLUSH_CEILING {

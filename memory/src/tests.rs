@@ -369,7 +369,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
     if head.base.as_u64() != base
         || head.len != 4096
         || head.phys.iter().copied().collect::<alloc::vec::Vec<_>>() != [PhysAddr::new(0x10_000)]
-        || head.perms != perms
+        || head.perms != perms | RegionPerms::ACCOUNT
     {
         return TestResult::Fail("carve head lost shape or backing");
     }
@@ -377,7 +377,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         || mid.len != 2 * 4096
         || mid.phys.iter().copied().collect::<alloc::vec::Vec<_>>()
             != [PhysAddr::new(0x11_000), PhysAddr::new(0x12_000)]
-        || mid.perms != perms
+        || mid.perms != perms | RegionPerms::ACCOUNT
     {
         return TestResult::Fail("carved interval lost shape or backing");
     }

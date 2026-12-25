@@ -105,7 +105,7 @@ pub fn init() {
 
 /// `vm_committed_as_batch`: how many pages a CPU may keep to itself. Smaller where
 /// the count is compared with a limit.
-fn batch() -> i64 {
+pub fn batch() -> i64 {
     let cpus = u64::from(narf_lib::smp::cpu_count().max(1));
     let share = if overcommit_mode() == OvercommitMode::Never {
         256
@@ -245,6 +245,11 @@ impl Committed {
         }
     }
 
+    /// Hold what `other` does, too.
+    pub fn join(&mut self, mut other: Self) {
+        self.pages += core::mem::take(&mut other.pages);
+    }
+
     /// Hold `pages` in all, without asking.
     #[inline]
     pub fn settle(&mut self, pages: u64) {
@@ -356,6 +361,74 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/commit", smoke_commit_modes_refuse_as_linux_does);
+
+    /// What an address space holds follows its mappings, a fork asks for as much
+    /// again, and it all goes with them.
+    fn smoke_commit_follows_an_address_space() -> TestResult {
+        use crate::{AddressSpace, AddressSpaceError, Region, RegionPerms, VirtAddr};
+
+        let before = memory_committed();
+        let room = room_for_test();
+        // SAFETY: paging and the frame allocator are live in the kernel suite.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("new_for_user failed");
+        };
+        let lazy = RegionPerms::READ | RegionPerms::ANON_MERGEABLE;
+        let base = VirtAddr::new(0x0000_0080_0000_0000);
+        let map = |at: u64, pages: u64, perms: RegionPerms| {
+            space.map_region(Region {
+                base: VirtAddr::new(base.as_u64() + at * crate::PAGE_SIZE),
+                len: pages * crate::PAGE_SIZE,
+                perms,
+                phys: alloc::vec::Vec::new().into(),
+            })
+        };
+        if map(0, room, lazy | RegionPerms::WRITE).is_err()
+            || map(room, 8, lazy).is_err()
+            || map(
+                room + 8,
+                8,
+                lazy | RegionPerms::WRITE | RegionPerms::NORESERVE,
+            )
+            .is_err()
+        {
+            return TestResult::Fail("the fixture was not mapped");
+        }
+        if space.committed_pages() != room || memory_committed() != before + room {
+            return TestResult::Fail("not just the private writable mapping counts");
+        }
+        {
+            let _settings = Settings::never(memory_committed() + room / 4);
+            // SAFETY: the space is live and nothing runs in it.
+            let refused = unsafe { space.clone_for_fork() };
+            if !matches!(refused, Err(AddressSpaceError::AllocationFailed)) {
+                return TestResult::Fail("a fork went over the limit");
+            }
+        }
+        if memory_committed() != before + room {
+            return TestResult::Fail("a refused fork left something behind");
+        }
+        // SAFETY: as above.
+        let Ok(child) = (unsafe { space.clone_for_fork() }) else {
+            return TestResult::Fail("the fork failed");
+        };
+        if child.committed_pages() != room || memory_committed() != before + 2 * room {
+            return TestResult::Fail("the child's mappings do not count");
+        }
+        drop(child);
+        if space.unmap_region(base).is_err() || space.committed_pages() != 0 {
+            return TestResult::Fail("an unmapped region counts");
+        }
+        if map(0, 4, lazy | RegionPerms::WRITE).is_err() {
+            return TestResult::Fail("the range was not mapped again");
+        }
+        drop(space);
+        if memory_committed() != before {
+            return TestResult::Fail("an address space that is gone counts");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/commit", smoke_commit_follows_an_address_space);
 
     /// Setting the ratio or the size turns the other one off.
     fn smoke_commit_limit_follows_the_last_setting() -> TestResult {

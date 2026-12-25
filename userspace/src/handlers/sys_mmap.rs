@@ -355,6 +355,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const MAP_HUGE_SHIFT: u32 = 26;
     const MAP_HUGE_MASK: u32 = 0x3f;
     const MAP_GROWSDOWN: u32 = 0x0100;
+    const MAP_NORESERVE: u32 = 0x4000;
     // include/linux/mman.h LEGACY_MAP_MASK: MAP_SHARED, MAP_PRIVATE,
     // MAP_FIXED, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE,
     // MAP_UNINITIALIZED, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE,
@@ -368,7 +369,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         | 0x0400_0000
         | MAP_GROWSDOWN
         | MAP_LOCKED
-        | 0x4000
+        | MAP_NORESERVE
         | MAP_POPULATE
         | MAP_NONBLOCK
         | 0x0002_0000
@@ -867,6 +868,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     if perms == RegionPerms::EXEC {
         perms = perms.with_pkey(execute_only_pkey(&as_ref));
     }
+    // `do_mmap`: "We honor MAP_NORESERVE if allowed to overcommit".
+    let no_reserve = flags & MAP_NORESERVE != 0
+        && narf_memory::reclaim::overcommit_mode()
+            != narf_memory::reclaim::OvercommitMode::Never;
+    if no_reserve {
+        perms = perms | RegionPerms::NORESERVE;
+    }
     // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
     // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
     // ~(VM_MAYWRITE | VM_SHARED);", "if (path_noexec(&file->f_path)) vm_flags
@@ -927,6 +935,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     let admitted_perms = if shared {
         perms | RegionPerms::SHARED
+    } else if huge_size.is_some() {
+        // `accountable_mapping`: "hugetlb has its own accounting".
+        perms | RegionPerms::NORESERVE
     } else {
         perms
     };

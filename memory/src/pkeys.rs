@@ -222,6 +222,12 @@ impl Protection {
     /// The flags of a mapping that had `old`.
     pub(crate) fn of(&self, old: RegionPerms) -> RegionPerms {
         let others = RegionPerms(old.0 & !RegionPerms::PROT_MASK.0);
-        (others | self.prot).with_pkey(self.key_of(old))
+        let mut new = (others | self.prot).with_pkey(self.key_of(old));
+        // `mprotect_fixup`: one that becomes writable counts in `vm_committed_as`
+        // from then on, unless it was writable and did not.
+        if new.accountable() && !old.contains(RegionPerms::WRITE) {
+            new.0 |= RegionPerms::ACCOUNT.0;
+        }
+        new
     }
 }
