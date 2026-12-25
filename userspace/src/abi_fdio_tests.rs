@@ -47,9 +47,9 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 // ── read / write ───────────────────────────────────────────────────
 
 /// `-ERESTARTSYS` (`FsError::Restart`: `rng_dev_read` with a signal or a
-/// freeze before its first byte). The call has no result of its own: the
+/// freeze before its first byte, or an ioctl that waits). The call has no result of its own: the
 /// frame is left for the way out, which runs it again or makes it -EINTR.
-fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
+fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -58,6 +58,9 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
     impl FileOps for Interrupted {
         fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::Restart) })
+        }
+        fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<u64, FsError> {
+            Err(FsError::Restart)
         }
         fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::InvalidData) })
@@ -105,10 +108,14 @@ fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
         if call(Syscall::Preadv.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
             return Err("an interrupted preadv must be restarted");
         }
+        // DRM_IOCTL_AMDGPU_GEM_VA, which waits for the GPU.
+        if call(Syscall::Ioctl.raw(), a2(file, 0xc028_6448, ptr)) != Some(0xDEAD) {
+            return Err("an interrupted ioctl must be restarted");
+        }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_read_is_restarted);
+kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_call_is_restarted);
 
 fn smoke_abi_fdio_read_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {

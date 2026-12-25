@@ -4,7 +4,8 @@
 
 //! Waits a fatal signal ends (Linux `mutex_lock_killable`,
 //! `down_write_killable`): a filesystem's lock waits on behalf of a syscall
-//! give up when the calling task has been sent SIGKILL.
+//! give up when the calling task has been sent SIGKILL. [`interruptible`] is
+//! the form that any signal ends (Linux `wait_event_interruptible`).
 //!
 //! The filesystem layer does not know tasks or signals; the userspace layer
 //! installs [`KillHooks`] once at boot. Without them (standalone filesystem
@@ -97,6 +98,17 @@ pub fn killable<F: Future>(future: F) -> Killable<F> {
     Killable {
         inner: future,
         signals: SignalWatch::new(),
+        any: false,
+    }
+}
+
+/// `future`, ended early (`None`) if the calling task has a signal to take
+/// while it waits, or has to freeze: Linux's `TASK_INTERRUPTIBLE`. The caller
+/// answers [`crate::FsError::Restart`] if the call can be made again.
+pub fn interruptible<F: Future>(future: F) -> Killable<F> {
+    Killable {
+        any: true,
+        ..killable(future)
     }
 }
 
@@ -161,11 +173,13 @@ impl Drop for SignalWatch {
     }
 }
 
-/// See [`killable`].
+/// See [`killable`] and [`interruptible`].
 #[derive(Debug)]
 pub struct Killable<F> {
     inner: F,
     signals: SignalWatch,
+    /// Any signal ends the wait, and so does the freezer.
+    any: bool,
 }
 
 impl<F: Future> Future for Killable<F> {
@@ -180,8 +194,13 @@ impl<F: Future> Future for Killable<F> {
             return Poll::Ready(Some(out));
         }
         this.signals.arm(cx.waker());
-        if this.signals.killed() {
+        if this.signals.killed()
+            || this.any && (this.signals.interrupted() || this.signals.freezing())
+        {
             return Poll::Ready(None);
+        }
+        if this.any {
+            this.signals.sleep_interruptible();
         }
         Poll::Pending
     }
