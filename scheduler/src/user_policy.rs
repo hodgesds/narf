@@ -542,6 +542,13 @@ fn publish_with_control(
     }
     GENERATION.fetch_add(1, Ordering::Release);
     let cpu = control.home.load(Ordering::Acquire) as usize;
+    request_resched(cpu);
+    Ok(())
+}
+
+/// Have `cpu` take its running task back to the executor at the next tick or
+/// interrupt, also when nothing else is runnable there.
+pub(crate) fn request_resched(cpu: usize) {
     if cpu < REQUEST.len() {
         REQUEST[cpu].store(true, Ordering::Release);
         if cpu == narf_lib::percpu::current_cpu() {
@@ -550,7 +557,6 @@ fn publish_with_control(
             crate::resched_remote_force(cpu as u32);
         }
     }
-    Ok(())
 }
 
 /// Take a pending SCHED_FLAG_DL_OVERRUN notification for `id`: its

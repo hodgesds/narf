@@ -1951,10 +1951,15 @@ surface is `MqueueFs`, `MqueueOpenOptions`, `MqueueAttr`,
 effective CPUs are the live online set (`narf_scheduler::online_cpu_set`,
 from AP bring-up), resolved when read, not the scheduler's hot-plug
 counter; a child inherits the root's set at creation.
-`cpuset.mems.effective` is the parent-effective/requested intersection
-and is pushed into the scheduler's per-task allowed-node table on attach
-and every local policy update. Empty requests inherit the parent; an
-explicit request with an empty intersection is rejected.
+`cpuset.mems.effective` is the parent-effective/requested intersection,
+worked out from the live ancestor chain; a request that is empty or has none
+of the parent's nodes inherits the parent, and one that names a node the
+machine does not have is refused. It is pushed into the scheduler's per-task
+allowed-node table on attach and on a write at the task's level or above it.
+Both masks reach the leader and the other threads of a process alike, by their
+Linux ids (`install_process_task_resolver`). A new thread or process is placed
+before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`).
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2021,10 +2026,13 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+perms)` and `fsids()`, whom the files belong to that it makes. A kernel task
+whose CPUs are the kernel's decision, one bound to a CPU
 or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+`mkdir` over `cgroup.max.depth` or `cgroup.max.descendants` of a cgroup above is
+`EAGAIN` (`cgroup_check_hierarchy_limits`). A
 refused move leaves the task charged where it was, whatever the limits there;
 moving a task that exits meanwhile is `ESRCH`.
 
@@ -2047,6 +2055,14 @@ source or destination cgroup is outside its namespace. `favordynmods` and
 `memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
 `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
+
+A new cgroup's directory and interface files belong to who made it
+(`cgroup_kn_set_ugid`), the directory with the mode `mkdir` gave. A chown moves
+only the inode it names: a cgroup is delegated with a chown of its directory and
+of `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`, and its limit
+files stay with its maker. The files of a controller that is enabled later are
+new ones, and belong to who enabled it (`css_populate_dir`). The files' inode
+numbers go with the cgroup.
 
 `can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
 and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and

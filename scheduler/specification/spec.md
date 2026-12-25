@@ -331,6 +331,11 @@ that every lookup returns the unconstrained mask without entering a task-map
 shard. The publisher raises that gate before table insertion, so a racing
 reader may conservatively take the slow path but cannot miss a completed
 restriction; the gate is never cleared.
+Cgroup controllers name a task by its Linux id, the pid of a process's leader
+or the tid of another thread, and `install_process_task_resolver` takes it to
+the `TaskId`; `set_cgroup_mems` and `cgroup_set_affinity` go through it. A task
+that runs on a CPU which a new affinity mask leaves out is taken off it at the
+next interrupt there.
 The memory-controller charge provider resolves the executor-private `TaskId`
 through `install_memory_pid_resolver` before charging: cgroup membership is
 keyed by the outer userspace ProcessId, never by a numerically coincident task

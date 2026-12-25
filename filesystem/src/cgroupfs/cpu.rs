@@ -100,9 +100,14 @@ impl Controller for CpuController {
     }
 
     fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        let state = Arc::new(CpuState {
+        let parent = parent
+            .as_ref()
+            .and_then(|p| p.as_any().downcast_ref::<CpuState>())
+            .and_then(|p| p.me.upgrade());
+        let state = Arc::new_cyclic(|me: &Weak<CpuState>| CpuState {
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
-            parent: parent.clone(),
+            me: me.clone(),
+            parent,
             children: IrqSafeSpinLock::new(Vec::new()),
             weight: IrqSafeSpinLock::new(100),
             // `cpu.max`: (quota, period); None quota = "max".
@@ -113,10 +118,7 @@ impl Controller for CpuController {
             members: IrqSafeSpinLock::new(BTreeSet::new()),
             direct: IrqSafeSpinLock::new(BTreeSet::new()),
         });
-        if let Some(parent) = parent
-            .as_ref()
-            .and_then(|p| p.as_any().downcast_ref::<CpuState>())
-        {
+        if let Some(parent) = &state.parent {
             parent.register_child(Arc::downgrade(&state));
         }
         state
@@ -126,8 +128,10 @@ impl Controller for CpuController {
 #[derive(Debug)]
 pub struct CpuState {
     id: u64,
+    /// This state, for a child that is made to refer to it.
+    me: Weak<CpuState>,
     /// Parent cgroup's cpu state, for effective-config resolution.
-    parent: Option<Arc<dyn ControllerState>>,
+    parent: Option<Arc<CpuState>>,
     /// Child cpu states (weak: the tree owns them), for subtree
     /// reapply on a tunable write.
     children: IrqSafeSpinLock<Vec<Weak<CpuState>>>,
@@ -145,6 +149,7 @@ pub struct CpuState {
 }
 
 impl Drop for CpuState {
+    #[inline(never)]
     fn drop(&mut self) {
         // Controller withdrawn (subtree_control "-cpu") or cgroup
         // removed while members were still published: restore them to
@@ -165,6 +170,7 @@ impl Drop for CpuState {
             }
         }
         publish_quota_group(self.id, None, 0, 0);
+        super::drop_parents(self.parent.take(), |state| state.parent.take());
     }
 }
 
@@ -227,13 +233,10 @@ impl CpuState {
     /// This level plus every ancestor, leaf-first.
     fn chain(&self) -> Vec<Level> {
         let mut levels = alloc::vec![self.level()];
-        let mut cur = self.parent.clone();
+        let mut cur = self.parent.as_deref();
         while let Some(state) = cur {
-            let Some(cpu) = state.as_any().downcast_ref::<CpuState>() else {
-                break;
-            };
-            levels.push(cpu.level());
-            cur = cpu.parent.clone();
+            levels.push(state.level());
+            cur = state.parent.as_deref();
         }
         levels
     }
@@ -272,20 +275,16 @@ impl CpuState {
     }
 
     /// Collect `(key, effective config)` for every direct member of
-    /// this subtree, for one batched scheduler publication.
-    fn collect_subtree(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
+    /// this level, for one batched scheduler publication.
+    fn collect_direct(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
         for key in self.direct.lock().iter().copied() {
             out.push((key, self.effective_config(key)));
         }
-        let children: Vec<Arc<CpuState>> = self
-            .children
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for child in children {
-            child.collect_subtree(out);
-        }
+    }
+
+    fn live_children(&self) -> Vec<Arc<CpuState>> {
+        let children = self.children.lock();
+        children.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// A tunable changed at this level: republish the whole subtree's
@@ -293,7 +292,13 @@ impl CpuState {
     /// gone — every write resolves the full chain).
     fn reapply_subtree(&self) {
         let mut updates = Vec::new();
-        self.collect_subtree(&mut updates);
+        self.collect_direct(&mut updates);
+        // The tree is as deep as userspace made it: no call per level.
+        let mut below = self.live_children();
+        while let Some(state) = below.pop() {
+            state.collect_direct(&mut updates);
+            below.extend(state.live_children());
+        }
         if !updates.is_empty() {
             push_configs(&updates);
         }
