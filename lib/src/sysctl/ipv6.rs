@@ -2,259 +2,561 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `net.ipv6.conf.{all,default,<dev>}.*` (Linux `ipv6_devconf`): the keys
-//! NetworkManager writes for a device it manages. NetworkManager runs its own
-//! router discovery and sets the device's `accept_ra` to 0 and
-//! `addr_gen_mode` to 1 (none), so the kernel takes no router, route,
-//! prefix or address from an RA. The values live here because the IPv6
-//! stack in `narf-net` reads them and `narf-filesystem` publishes them.
+//! `net.ipv6.conf.{all,default,<dev>}.*` (Linux `ipv6_devconf`, `net/ipv6/addrconf.c`
+//! of v6.17).
+//!
+//! The values live here because the IPv6 stack in `narf-net` reads them and
+//! `narf-filesystem` publishes them. Each network namespace has its own `all` and
+//! `default` (`addrconf_init_net`), and a device the values that the `default` of its
+//! namespace had when it came (`ipv6_add_dev`). What a write does beside the value,
+//! such as taking the addresses of a device away, is the stack's ([`install_writer`]).
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use core::sync::atomic::{AtomicI32, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::IrqSafeSpinLock;
 
-/// A per-device IPv6 key.
+/// A key. Its number is its place in `IFLA_INET6_CONF` (`DEVCONF_*`), or from
+/// [`DEVCONF_MAX`] on where Linux shows it in the files alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Key {
-    AcceptRa,
-    Autoconf,
-    UseTempaddr,
-    DisableIpv6,
-    AddrGenMode,
-    HopLimit,
-    Mtu,
-    Forwarding,
-    AcceptRedirects,
-    MaxAddresses,
-    AcceptDad,
-    DadTransmits,
-    KeepAddrOnDown,
-    IgnoreRoutesWithLinkdown,
+    Forwarding = 0,
+    HopLimit = 1,
+    Mtu = 2,
+    AcceptRa = 3,
+    AcceptRedirects = 4,
+    Autoconf = 5,
+    DadTransmits = 6,
+    /// Seconds, as the next two and the maximum interval.
+    RtrSolicits = 7,
+    RtrSolicitInterval = 8,
+    RtrSolicitDelay = 9,
+    UseTempaddr = 10,
+    TempValidLft = 11,
+    TempPreferedLft = 12,
+    RegenMaxRetry = 13,
+    MaxDesyncFactor = 14,
+    MaxAddresses = 15,
+    AcceptRaDefrtr = 17,
+    AcceptRaPinfo = 18,
+    AcceptRaRtrPref = 19,
+    OptimisticDad = 23,
+    DisableIpv6 = 26,
+    AcceptDad = 27,
+    ForceTllao = 28,
+    NdiscNotify = 29,
+    SuppressFragNdisc = 32,
+    AcceptRaFromLocal = 33,
+    UseOptimistic = 34,
+    AcceptRaMtu = 35,
+    AcceptRaMinHopLimit = 38,
+    IgnoreRoutesWithLinkdown = 39,
+    DropUnicastInL2Multicast = 40,
+    DropUnsolicitedNa = 41,
+    KeepAddrOnDown = 42,
+    RtrSolicitMaxInterval = 43,
+    EnhancedDad = 46,
+    AddrGenMode = 47,
+    RaDefrtrMetric = 52,
+    NdiscEvictNocarrier = 56,
+    AcceptUntrackedNa = 57,
+    AcceptRaMinLft = 58,
+    ForceForwarding = 59,
+    RaHonorPioLife = 60,
+    RaHonorPioPflag = 61,
+    RegenMinAdvance = 62,
 }
 
-const KEYS: usize = 14;
+/// `DEVCONF_MAX`: how many values `IFLA_INET6_CONF` has.
+pub const DEVCONF_MAX: usize = 60;
+const SLOTS: usize = 63;
+
+/// `IN6_ADDR_GEN_MODE_*`: how the link-local address of a device, and the
+/// identifier of its other automatic ones, is made.
+pub const GEN_MODE_EUI64: i32 = 0;
+pub const GEN_MODE_NONE: i32 = 1;
+pub const GEN_MODE_STABLE_PRIVACY: i32 = 2;
+pub const GEN_MODE_RANDOM: i32 = 3;
+
+const ANY: (i32, i32) = (i32::MIN, i32::MAX);
+const BOOL: (i32, i32) = (0, 1);
+
+/// Every key in the order of `addrconf_sysctl`: its file, what it starts at
+/// (`ipv6_devconf_dflt`) and the values that a write may set.
+const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
+    (Key::Forwarding, "forwarding", 0, ANY),
+    (Key::HopLimit, "hop_limit", 64, (1, 255)),
+    // At most the MTU of the device, which the stack checks.
+    (Key::Mtu, "mtu", 1280, (1280, i32::MAX)),
+    (Key::AcceptRa, "accept_ra", 1, ANY),
+    (Key::AcceptRedirects, "accept_redirects", 1, ANY),
+    (Key::Autoconf, "autoconf", 1, ANY),
+    (Key::DadTransmits, "dad_transmits", 1, ANY),
+    (Key::RtrSolicits, "router_solicitations", -1, (-1, i32::MAX)),
+    (
+        Key::RtrSolicitInterval,
+        "router_solicitation_interval",
+        4,
+        ANY,
+    ),
+    (
+        Key::RtrSolicitMaxInterval,
+        "router_solicitation_max_interval",
+        3600,
+        ANY,
+    ),
+    (Key::RtrSolicitDelay, "router_solicitation_delay", 1, ANY),
+    (Key::UseTempaddr, "use_tempaddr", 0, ANY),
+    (Key::TempValidLft, "temp_valid_lft", 7 * 86_400, ANY),
+    (Key::TempPreferedLft, "temp_prefered_lft", 86_400, ANY),
+    (Key::RegenMinAdvance, "regen_min_advance", 2, ANY),
+    (Key::RegenMaxRetry, "regen_max_retry", 3, ANY),
+    (Key::MaxDesyncFactor, "max_desync_factor", 600, ANY),
+    (Key::MaxAddresses, "max_addresses", 16, ANY),
+    (Key::AcceptRaDefrtr, "accept_ra_defrtr", 1, ANY),
+    (Key::RaDefrtrMetric, "ra_defrtr_metric", 1024, (1, i32::MAX)),
+    (Key::AcceptRaMinHopLimit, "accept_ra_min_hop_limit", 1, ANY),
+    (Key::AcceptRaMinLft, "accept_ra_min_lft", 0, ANY),
+    (Key::AcceptRaPinfo, "accept_ra_pinfo", 1, ANY),
+    (Key::RaHonorPioLife, "ra_honor_pio_life", 0, BOOL),
+    (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
+    (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
+    (Key::OptimisticDad, "optimistic_dad", 0, ANY),
+    (Key::UseOptimistic, "use_optimistic", 0, ANY),
+    (Key::DisableIpv6, "disable_ipv6", 0, ANY),
+    // 0 for all, and -1 for a device that asks no neighbours.
+    (Key::AcceptDad, "accept_dad", 1, ANY),
+    (Key::ForceTllao, "force_tllao", 0, ANY),
+    (Key::NdiscNotify, "ndisc_notify", 0, ANY),
+    (Key::SuppressFragNdisc, "suppress_frag_ndisc", 1, ANY),
+    (Key::AcceptRaFromLocal, "accept_ra_from_local", 0, ANY),
+    (Key::AcceptRaMtu, "accept_ra_mtu", 1, ANY),
+    (
+        Key::IgnoreRoutesWithLinkdown,
+        "ignore_routes_with_linkdown",
+        0,
+        ANY,
+    ),
+    (
+        Key::DropUnicastInL2Multicast,
+        "drop_unicast_in_l2_multicast",
+        0,
+        ANY,
+    ),
+    (Key::DropUnsolicitedNa, "drop_unsolicited_na", 0, ANY),
+    (Key::KeepAddrOnDown, "keep_addr_on_down", 0, ANY),
+    (Key::EnhancedDad, "enhanced_dad", 1, ANY),
+    (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
+    (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
+    (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
+    (Key::ForceForwarding, "force_forwarding", 0, BOOL),
+];
 
 impl Key {
     /// Every key, in procfs order.
-    pub const ALL: [Key; KEYS] = [
-        Key::AcceptRa,
-        Key::Autoconf,
-        Key::UseTempaddr,
-        Key::DisableIpv6,
-        Key::AddrGenMode,
-        Key::HopLimit,
-        Key::Mtu,
-        Key::Forwarding,
-        Key::AcceptRedirects,
-        Key::MaxAddresses,
-        Key::AcceptDad,
-        Key::DadTransmits,
-        Key::KeepAddrOnDown,
-        Key::IgnoreRoutesWithLinkdown,
-    ];
+    pub fn all() -> impl Iterator<Item = Key> {
+        TABLE.iter().map(|(key, ..)| *key)
+    }
 
     /// The file name under `conf/<dev>/`.
     pub fn name(self) -> &'static str {
-        match self {
-            Key::AcceptRa => "accept_ra",
-            Key::Autoconf => "autoconf",
-            Key::UseTempaddr => "use_tempaddr",
-            Key::DisableIpv6 => "disable_ipv6",
-            Key::AddrGenMode => "addr_gen_mode",
-            Key::HopLimit => "hop_limit",
-            Key::Mtu => "mtu",
-            Key::Forwarding => "forwarding",
-            Key::AcceptRedirects => "accept_redirects",
-            Key::MaxAddresses => "max_addresses",
-            Key::AcceptDad => "accept_dad",
-            Key::DadTransmits => "dad_transmits",
-            Key::KeepAddrOnDown => "keep_addr_on_down",
-            Key::IgnoreRoutesWithLinkdown => "ignore_routes_with_linkdown",
-        }
+        self.row().1
     }
 
-    /// The values a write may set (the key's `proc_handler` bounds):
-    /// `addrconf_sysctl_addr_gen_mode` takes 0..=3, `hop_limit` is
-    /// `proc_dointvec_minmax` 1..=255, `addrconf_sysctl_mtu` starts at
-    /// IPV6_MIN_MTU, `addrconf_sysctl_forwarding` is minmax 0..=1,
-    /// and the rest are `proc_dointvec`.
+    /// The values a write may set (the key's `proc_handler` bounds).
     pub fn bounds(self) -> (i32, i32) {
-        match self {
-            Key::AddrGenMode => (0, 3),
-            Key::HopLimit => (1, 255),
-            Key::Mtu => (1280, 65535),
-            Key::Forwarding => (0, 1),
-            _ => (i32::MIN, i32::MAX),
-        }
+        self.row().3
     }
 
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    /// `ipv6_devconf`'s default, where it is not `ipv6_devconf_dflt`'s.
-    const fn linux_default_all(self) -> i32 {
-        match self {
-            Key::AcceptDad => 0,
-            _ => self.linux_default(),
-        }
-    }
-
-    /// Linux `ipv6_devconf_dflt` defaults.
-    const fn linux_default(self) -> i32 {
-        match self {
-            Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
-            Key::AcceptDad | Key::DadTransmits => 1,
-            Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
-            Key::KeepAddrOnDown | Key::IgnoreRoutesWithLinkdown => 0,
-            Key::HopLimit => 64,
-            Key::Mtu => 1280,
-            // IPV6_MAX_ADDRESSES.
-            Key::MaxAddresses => 16,
-        }
+    fn row(self) -> &'static (Key, &'static str, i32, (i32, i32)) {
+        TABLE
+            .iter()
+            .find(|(key, ..)| *key == self)
+            .unwrap_or(&TABLE[0])
     }
 }
 
-const fn defaults() -> [AtomicI32; KEYS] {
-    [
-        AtomicI32::new(Key::AcceptRa.linux_default()),
-        AtomicI32::new(Key::Autoconf.linux_default()),
-        AtomicI32::new(Key::UseTempaddr.linux_default()),
-        AtomicI32::new(Key::DisableIpv6.linux_default()),
-        AtomicI32::new(Key::AddrGenMode.linux_default()),
-        AtomicI32::new(Key::HopLimit.linux_default()),
-        AtomicI32::new(Key::Mtu.linux_default()),
-        AtomicI32::new(Key::Forwarding.linux_default()),
-        AtomicI32::new(Key::AcceptRedirects.linux_default()),
-        AtomicI32::new(Key::MaxAddresses.linux_default()),
-        AtomicI32::new(Key::AcceptDad.linux_default()),
-        AtomicI32::new(Key::DadTransmits.linux_default()),
-        AtomicI32::new(Key::KeepAddrOnDown.linux_default()),
-        AtomicI32::new(Key::IgnoreRoutesWithLinkdown.linux_default()),
-    ]
+/// `struct ipv6_devconf`.
+#[derive(Clone, Copy, Debug)]
+struct Conf {
+    values: [i32; SLOTS],
+    /// `stable_secret`: what the stable identifiers of RFC 7217 are made with.
+    secret: Option<[u8; 16]>,
 }
 
-static ALL: [AtomicI32; KEYS] = {
-    let mut all = defaults();
-    all[Key::AcceptDad as usize] = AtomicI32::new(Key::AcceptDad.linux_default_all());
-    all
+/// `ipv6_devconf_dflt`.
+const LINUX_DEFAULT: Conf = {
+    let mut values = [0; SLOTS];
+    let mut at = 0;
+    while at < TABLE.len() {
+        values[TABLE[at].0 as usize] = TABLE[at].2;
+        at += 1;
+    }
+    Conf {
+        values,
+        secret: None,
+    }
 };
-static DEFAULT: [AtomicI32; KEYS] = defaults();
 
-/// The values of each interface that has some of its own, by its name.
-static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, [i32; KEYS]>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// `ipv6_devconf`.
+const LINUX_ALL: Conf = {
+    let mut conf = LINUX_DEFAULT;
+    conf.values[Key::AcceptDad as usize] = 0;
+    conf
+};
 
-/// `conf.all.<key>`.
-pub fn all(key: Key) -> i32 {
-    ALL[key.index()].load(Ordering::Relaxed)
+/// `net->ipv6.devconf_all`, `net->ipv6.devconf_dflt`.
+#[derive(Clone, Copy, Debug)]
+struct NetConf {
+    all: Conf,
+    default: Conf,
 }
 
-/// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
-/// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
-/// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
-/// every device's `cnf.forwarding` and the default), and
-/// `ignore_routes_with_linkdown` (`addrconf_fixup_linkdown`).
-pub fn set_all(key: Key, v: i32) {
-    ALL[key.index()].store(v, Ordering::Relaxed);
-    if matches!(
+const LINUX: NetConf = NetConf {
+    all: LINUX_ALL,
+    default: LINUX_DEFAULT,
+};
+
+/// `inet6_dev->cnf`.
+#[derive(Clone, Copy, Debug)]
+struct DevConf {
+    net_ns_id: u64,
+    conf: Conf,
+}
+
+struct State {
+    /// Those of a namespace that is not here are [`LINUX`].
+    nets: BTreeMap<u64, NetConf>,
+    /// By the kernel's own name of the device ([`key_of`]).
+    devices: BTreeMap<String, DevConf>,
+}
+
+impl State {
+    fn net(&self, net_ns_id: u64) -> &NetConf {
+        self.nets.get(&net_ns_id).unwrap_or(&LINUX)
+    }
+
+    fn net_mut(&mut self, net_ns_id: u64) -> &mut NetConf {
+        self.nets.entry(net_ns_id).or_insert(LINUX)
+    }
+
+    fn device(&self, net_ns_id: u64, iface: &str, key: Key) -> i32 {
+        match self.devices.get(&*key_of(net_ns_id, iface)) {
+            Some(dev) => dev.conf.values[key as usize],
+            None => seeded(self.net(net_ns_id), iface).values[key as usize],
+        }
+    }
+
+    fn device_mut(&mut self, net_ns_id: u64, iface: &str) -> &mut DevConf {
+        let conf = seeded(self.net(net_ns_id), iface);
+        self.devices
+            .entry(key_of(net_ns_id, iface).into_owned())
+            .or_insert(DevConf { net_ns_id, conf })
+    }
+}
+
+static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+    nets: BTreeMap::new(),
+    devices: BTreeMap::new(),
+});
+
+/// Every namespace has a device `lo`; those of the others go by another key here.
+fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
+    if net_ns_id != 0 && iface == "lo" {
+        alloc::format!("lo::{net_ns_id}").into()
+    } else {
+        iface.into()
+    }
+}
+
+/// `ipv6_add_dev`: what a device of the namespace starts with.
+fn seeded(net: &NetConf, iface: &str) -> Conf {
+    let mut conf = net.default;
+    if iface == "lo" {
+        conf.values[Key::AcceptDad as usize] = -1;
+        conf.values[Key::UseTempaddr as usize] = -1;
+    }
+    if conf.secret.is_some() {
+        conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
+    }
+    conf
+}
+
+/// `conf.all.<key>` of namespace `net_ns_id`.
+pub fn all(net_ns_id: u64, key: Key) -> i32 {
+    STATE.lock().net(net_ns_id).all.values[key as usize]
+}
+
+/// `conf.default.<key>` of namespace `net_ns_id`, which seeds its new devices.
+pub fn default_value(net_ns_id: u64, key: Key) -> i32 {
+    STATE.lock().net(net_ns_id).default.values[key as usize]
+}
+
+/// Set `conf.default.<key>` and nothing else.
+pub fn set_default(net_ns_id: u64, key: Key, v: i32) {
+    STATE.lock().net_mut(net_ns_id).default.values[key as usize] = v;
+}
+
+/// Set `conf.all.<key>`, and the values of `conf.default` and of every device of the
+/// namespace with it where Linux does that. Returns the devices, by the kernel's own
+/// names, whose value was off and is on now, or the other way round.
+pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
+    let mut state = STATE.lock();
+    let net = state.net_mut(net_ns_id);
+    net.all.values[key as usize] = v;
+    let mut changed = Vec::new();
+    // `addrconf_fixup_forwarding`, `addrconf_disable_ipv6`, `addrconf_fixup_linkdown`,
+    // `addrconf_sysctl_addr_gen_mode`, `addrconf_sysctl_force_forwarding`.
+    if !matches!(
         key,
-        Key::DisableIpv6 | Key::Forwarding | Key::IgnoreRoutesWithLinkdown
+        Key::DisableIpv6
+            | Key::Forwarding
+            | Key::IgnoreRoutesWithLinkdown
+            | Key::AddrGenMode
+            | Key::ForceForwarding
     ) {
-        DEFAULT[key.index()].store(v, Ordering::Relaxed);
-        for values in DEV_CONF.lock().values_mut() {
-            values[key.index()] = v;
+        return changed;
+    }
+    net.default.values[key as usize] = v;
+    for (name, dev) in &mut state.devices {
+        if dev.net_ns_id != net_ns_id {
+            continue;
+        }
+        let old = core::mem::replace(&mut dev.conf.values[key as usize], v);
+        let differs = if key == Key::AddrGenMode {
+            old != v
+        } else {
+            (old != 0) != (v != 0)
+        };
+        if differs {
+            let iface = if name.starts_with("lo::") {
+                "lo"
+            } else {
+                name.as_str()
+            };
+            changed.push(String::from(iface));
         }
     }
+    changed
 }
 
-/// `conf.default.<key>`, which seeds new devices.
-pub fn default_value(key: Key) -> i32 {
-    DEFAULT[key.index()].load(Ordering::Relaxed)
-}
-
-/// Write `conf.default.<key>`.
-pub fn set_default(key: Key, v: i32) {
-    DEFAULT[key.index()].store(v, Ordering::Relaxed);
-}
-
-fn seeded() -> [i32; KEYS] {
-    let mut values = [0; KEYS];
-    for key in Key::ALL {
-        values[key.index()] = default_value(key);
-    }
-    values
-}
-
-/// `<dev>`'s value of `key`, `conf.default`'s for an unseeded device.
+/// `<dev>`'s value of `key`, `conf.default`'s for an unseeded device. `lo` is that of
+/// the initial namespace.
 pub fn device(iface: &str, key: Key) -> i32 {
-    let g = DEV_CONF.lock();
-    match g.get(iface) {
-        Some(values) => values[key.index()],
-        None => default_value(key),
-    }
+    device_in(0, iface, key)
 }
 
-/// Write `<dev>`'s `key`.
+/// [`device`] for a device of namespace `net_ns_id`.
+pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> i32 {
+    STATE.lock().device(net_ns_id, iface, key)
+}
+
+/// Every value of the device by its `DEVCONF_*` number (`ipv6_store_devconf`): the
+/// times of router solicitation in milliseconds.
+pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
+    let state = STATE.lock();
+    let conf = match state.devices.get(&*key_of(net_ns_id, iface)) {
+        Some(dev) => dev.conf,
+        None => seeded(state.net(net_ns_id), iface),
+    };
+    drop(state);
+    let mut out = [0; DEVCONF_MAX];
+    out.copy_from_slice(&conf.values[..DEVCONF_MAX]);
+    for key in [
+        Key::RtrSolicitInterval,
+        Key::RtrSolicitMaxInterval,
+        Key::RtrSolicitDelay,
+    ] {
+        out[key as usize] = out[key as usize].saturating_mul(1000);
+    }
+    out
+}
+
+/// Set `<dev>`'s `key` and nothing else.
 pub fn set_device(iface: &str, key: Key, v: i32) {
-    let mut g = DEV_CONF.lock();
-    match g.get_mut(iface) {
-        Some(values) => values[key.index()] = v,
-        None => {
-            let mut values = seeded();
-            values[key.index()] = v;
-            g.insert(String::from(iface), values);
-        }
-    }
+    set_device_in(0, iface, key, v);
 }
 
-/// Seed `iface` from `conf.default`, its `mtu` from the device's
-/// (`ipv6_add_dev`: `ndev->cnf.mtu6 = dev->mtu`).
-pub fn init_device_conf(iface: &str, mtu: u32) {
-    let mut g = DEV_CONF.lock();
-    if g.contains_key(iface) {
+/// [`set_device`] for a device of namespace `net_ns_id`. Returns the value it had.
+pub fn set_device_in(net_ns_id: u64, iface: &str, key: Key, v: i32) -> i32 {
+    let mut state = STATE.lock();
+    let values = &mut state.device_mut(net_ns_id, iface).conf.values;
+    core::mem::replace(&mut values[key as usize], v)
+}
+
+/// Seed `iface` of namespace `net_ns_id` from its `conf.default`, and its `mtu` from
+/// the device's (`ipv6_add_dev`: `ndev->cnf.mtu6 = dev->mtu`).
+pub fn init_device_conf(net_ns_id: u64, iface: &str, mtu: u32) {
+    let mut state = STATE.lock();
+    if state.devices.contains_key(&*key_of(net_ns_id, iface)) {
         return;
     }
-    let mut values = seeded();
-    values[Key::Mtu.index()] = mtu.min(i32::MAX as u32) as i32;
-    g.insert(String::from(iface), values);
+    let dev = state.device_mut(net_ns_id, iface);
+    dev.conf.values[Key::Mtu as usize] = i32::try_from(mtu).unwrap_or(i32::MAX);
 }
 
 /// Drop `iface`'s values when it goes away.
 pub fn forget_device_conf(iface: &str) {
-    DEV_CONF.lock().remove(iface);
+    STATE.lock().devices.remove(iface);
 }
 
-/// `in6_dev->cnf.forwarding`: whether `iface` forwards IPv6
-/// transit packets (#2034). The `ip6_forward` decision reads
-/// this; route lookup + emission are the remaining lane.
+/// `addrconf_init_net`: the namespace `net_ns_id`, made by a task of namespace
+/// `creator`, starts with what `net.core.devconf_inherit_init_net` says, and with a
+/// device `lo`.
+pub fn init_namespace(net_ns_id: u64, creator: u64) {
+    let from = match super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed) {
+        1 => Some(0),
+        3 => Some(creator),
+        _ => None,
+    };
+    let mut state = STATE.lock();
+    let mut conf = from.map_or(LINUX, |from| *state.net(from));
+    // "Do not inherit" the secrets.
+    conf.all.secret = None;
+    conf.default.secret = None;
+    state.nets.insert(net_ns_id, conf);
+    state.device_mut(net_ns_id, "lo").conf.values[Key::Mtu as usize] = 65_536;
+}
+
+/// Namespace `net_ns_id` ended.
+pub fn remove_namespace(net_ns_id: u64) {
+    let mut state = STATE.lock();
+    state.nets.remove(&net_ns_id);
+    state.devices.remove(&*key_of(net_ns_id, "lo"));
+}
+
+// ── stable_secret ───────────────────────────────────────────────────────
+
+/// `conf.default.stable_secret` or, with `iface`, the device's.
+pub fn secret(net_ns_id: u64, iface: Option<&str>) -> Option<[u8; 16]> {
+    let state = STATE.lock();
+    match iface {
+        Some(iface) => state.devices.get(&*key_of(net_ns_id, iface))?.conf.secret,
+        None => state.net(net_ns_id).default.secret,
+    }
+}
+
+/// `addrconf_sysctl_stable_secret`: with a secret, a device makes its identifiers
+/// with it ([`GEN_MODE_STABLE_PRIVACY`]), and so do all of the namespace with one for
+/// `conf.default`.
+pub fn set_secret(net_ns_id: u64, iface: Option<&str>, secret: [u8; 16]) {
+    let mut state = STATE.lock();
+    let Some(iface) = iface else {
+        state.net_mut(net_ns_id).default.secret = Some(secret);
+        let devices = state.devices.values_mut();
+        for dev in devices.filter(|dev| dev.net_ns_id == net_ns_id) {
+            dev.conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
+        }
+        return;
+    };
+    let conf = &mut state.device_mut(net_ns_id, iface).conf;
+    conf.secret = Some(secret);
+    conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
+}
+
+/// `ipv6_gen_mode_random_init`: give the device `secret` unless it has one.
+pub fn init_random_secret(net_ns_id: u64, iface: &str, secret: [u8; 16]) {
+    let mut state = STATE.lock();
+    let conf = &mut state.device_mut(net_ns_id, iface).conf;
+    conf.secret = conf.secret.or(Some(secret));
+}
+
+// ── Writes to the files ─────────────────────────────────────────────────
+
+/// Whose values a file under `net/ipv6/conf/` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    All,
+    Default,
+    Device(&'a str),
+}
+
+/// Sets a value and does what goes with it. An error is an errno.
+pub type Writer = fn(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(), i32>;
+
+static WRITER: AtomicUsize = AtomicUsize::new(0);
+
+/// Have [`write`] go through the IPv6 stack.
+pub fn install_writer(writer: Writer) {
+    WRITER.store(writer as usize, Ordering::Release);
+}
+
+/// A write of `v`, which is within [`Key::bounds`], to a file. ENOENT once the
+/// namespace is gone.
+pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(), i32> {
+    if net_ns_id != 0 && !STATE.lock().nets.contains_key(&net_ns_id) {
+        return Err(crate::errno::ENOENT as i32);
+    }
+    let writer = WRITER.load(Ordering::Acquire);
+    if writer == 0 {
+        store(net_ns_id, target, key, v);
+        return Ok(());
+    }
+    // SAFETY: only `install_writer` stores there, a `Writer`, and it is not 0.
+    let writer = unsafe { core::mem::transmute::<usize, Writer>(writer) };
+    writer(net_ns_id, target, key, v)
+}
+
+/// Set a value of `target`, and those that go with it for all.
+pub fn store(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) {
+    match target {
+        Target::All => {
+            set_all(net_ns_id, key, v);
+        }
+        Target::Default => set_default(net_ns_id, key, v),
+        Target::Device(iface) => {
+            set_device_in(net_ns_id, iface, key, v);
+        }
+    }
+}
+
+// ── What the stack asks ─────────────────────────────────────────────────
+
+/// The larger of `conf.all`'s and the device's value, for a key that is on where
+/// either is.
+pub fn either(net_ns_id: u64, iface: &str, key: Key) -> i32 {
+    let state = STATE.lock();
+    let all = state.net(net_ns_id).all.values[key as usize];
+    all.max(state.device(net_ns_id, iface, key))
+}
+
+/// `in6_dev->cnf.forwarding`: `iface` acts as a router towards its link.
 pub fn device_forwarding(iface: &str) -> bool {
     device(iface, Key::Forwarding) != 0
 }
 
-/// `conf.all.forwarding`: the global forwarding setting.
-pub fn all_forwarding() -> bool {
-    all(Key::Forwarding) != 0
+/// `ip6_forward`: packets that come in on `iface` are forwarded, because the
+/// namespace forwards or the device does so whatever the namespace does.
+pub fn forwards(net_ns_id: u64, iface: &str) -> bool {
+    let state = STATE.lock();
+    state.net(net_ns_id).all.values[Key::Forwarding as usize] != 0
+        || state.device(net_ns_id, iface, Key::ForceForwarding) != 0
 }
 
-/// `ipv6_accept_ra(idev)`: whether `iface` processes router
-/// advertisements. Forwarding's `accept_ra == 2` hybrid mode
-/// does not arise until the forwarding datapath lands.
+/// `ipv6_accept_ra`: whether `iface` listens to routers. One that is a router itself
+/// does with `accept_ra` 2 alone.
 pub fn accept_ra(iface: &str) -> bool {
-    device(iface, Key::AcceptRa) != 0
+    let state = STATE.lock();
+    match state.device(0, iface, Key::AcceptRa) {
+        0 => false,
+        2 => true,
+        _ => state.device(0, iface, Key::Forwarding) == 0,
+    }
 }
 
 /// Whether the addresses of `iface` without an end stay when it is set down:
 /// `keep_addr_on_down` for all or, where that is 0, of the device is above 0,
 /// and IPv6 is not disabled for it (`addrconf_ifdown`).
-pub fn keep_addr_on_down(iface: &str) -> bool {
-    let keep = match all(Key::KeepAddrOnDown) {
-        0 => device(iface, Key::KeepAddrOnDown),
+pub fn keep_addr_on_down(net_ns_id: u64, iface: &str) -> bool {
+    let keep = match all(net_ns_id, Key::KeepAddrOnDown) {
+        0 => device_in(net_ns_id, iface, Key::KeepAddrOnDown),
         keep => keep,
     };
-    keep > 0 && device(iface, Key::DisableIpv6) == 0
+    keep > 0 && device_in(net_ns_id, iface, Key::DisableIpv6) == 0
 }
 
 /// `ip6_ignore_linkdown`: whether IPv6 routes out of `iface` go unused while it
@@ -290,9 +592,9 @@ pub fn max_addresses(iface: &str) -> i32 {
 /// (`dad_transmits`, kept in a u8: `ifp->dad_probes`); `None` if it does
 /// not run there: `accept_dad` is below 1 for the device and for all
 /// (`addrconf_dad_begin`).
-pub fn dad_probes(iface: &str) -> Option<u8> {
-    (all(Key::AcceptDad) >= 1 || device(iface, Key::AcceptDad) >= 1)
-        .then(|| device(iface, Key::DadTransmits) as u8)
+pub fn dad_probes(net_ns_id: u64, iface: &str) -> Option<u8> {
+    (either(net_ns_id, iface, Key::AcceptDad) >= 1)
+        .then(|| device_in(net_ns_id, iface, Key::DadTransmits) as u8)
 }
 
 /// Turn RFC 8981 addresses off for `iface`: no random identifier was
@@ -301,11 +603,20 @@ pub fn give_up_tempaddr(iface: &str) {
     set_device(iface, Key::UseTempaddr, -1);
 }
 
-/// Every value back at its Linux default. Test-only.
+/// What the kernel's own tests run with: they count the frames, addresses and routes
+/// of their devices, which therefore take no link-local address by themselves, in
+/// namespaces made later neither, unless a test sets `addr_gen_mode`.
+pub fn configure_for_tests() {
+    super::core::DEVCONF_INHERIT_INIT_NET.store(1, Ordering::Relaxed);
+    set_default(0, Key::AddrGenMode, GEN_MODE_NONE);
+}
+
+/// Every value of the initial namespace and of the devices back where the tests
+/// start. Test-only.
 pub fn __reset_for_test() {
-    for key in Key::ALL {
-        ALL[key.index()].store(key.linux_default_all(), Ordering::Relaxed);
-        DEFAULT[key.index()].store(key.linux_default(), Ordering::Relaxed);
-    }
-    DEV_CONF.lock().clear();
+    let mut state = STATE.lock();
+    state.nets.remove(&0);
+    state.devices.clear();
+    drop(state);
+    configure_for_tests();
 }

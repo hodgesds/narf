@@ -47,6 +47,12 @@ pub mod core {
     /// it, as Linux's sysctl does for devices activated afterwards.
     pub static DEFAULT_QDISC: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.core.devconf_inherit_init_net`: what a new network namespace starts
+    /// with for `net.ipv6.conf.{all,default}`. 1 is what the initial namespace has
+    /// now, 3 what the namespace of the caller has, anything else what Linux starts
+    /// with (`addrconf_init_net`).
+    pub static DEVCONF_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(0);
+
     /// Codes for [`DEFAULT_QDISC`], matching `QdiscKind` discriminants
     /// for the kinds a default may name.
     pub const DEFAULT_QDISC_PFIFO_FAST: u32 = 0;

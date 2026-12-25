@@ -895,7 +895,7 @@ pub(crate) fn try_forward6_csum(
     ) else {
         return false;
     };
-    if !narf_lib::sysctl::ipv6::device_forwarding(iface_in) {
+    if !narf_lib::sysctl::ipv6::forwards(net_ns_id, iface_in) {
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a

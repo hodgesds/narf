@@ -1456,7 +1456,7 @@ impl TableNamespace {
         }
     }
 
-    fn root(&self) -> (u32, u32) {
+    pub(super) fn root(&self) -> (u32, u32) {
         match self {
             Self::Initial => (0, 0),
             Self::Private(_, root) => *root,

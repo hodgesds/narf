@@ -1088,7 +1088,7 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_duplicate_address_detection);
 /// for all. The address is no source and no local one meanwhile.
 fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
     use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
-    let accept_all = all(Key::AcceptDad);
+    let accept_all = all(0, Key::AcceptDad);
     let outcome = with_iface("v6lim-dadn", |iface| {
         iface::set_link_state(iface, true);
         let (asked, unasked) = (global(23, 1), global(23, 2));
@@ -1104,7 +1104,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
             let (probes, _) = addrs::dad_pass(now + 10 * SECOND_NS + seconds * SECOND_NS);
             probes.iter().any(|p| p.target == asked)
         };
-        set_all(Key::AcceptDad, 0);
+        set_all(0, Key::AcceptDad, 0);
         set_device(iface, Key::DadTransmits, 3);
         let _ = addrs::configure_in(0, iface, asked, 64, Ifa6Config::default());
         if state(asked) != Some(AddrState::Tentative)
@@ -1128,7 +1128,7 @@ fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
         }
         Ok(())
     });
-    set_all(Key::AcceptDad, accept_all);
+    set_all(0, Key::AcceptDad, accept_all);
     outcome
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_dad_follows_its_sysctls);
@@ -1274,8 +1274,8 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
     };
     use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
     let prior = install_event_sink(listen);
-    let keep_all = all(Key::KeepAddrOnDown);
-    set_all(Key::KeepAddrOnDown, 0);
+    let keep_all = all(0, Key::KeepAddrOnDown);
+    set_all(0, Key::KeepAddrOnDown, 0);
     let outcome = with_iface("v6lim-down", |iface| {
         set_device(iface, Key::KeepAddrOnDown, 0);
         set_device(iface, Key::AcceptDad, 1);
@@ -1382,14 +1382,14 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
             return Err("an address that stayed did not come back into use");
         }
         // For all devices: above that of the device, and -1 is no.
-        set_all(Key::KeepAddrOnDown, -1);
+        set_all(0, Key::KeepAddrOnDown, -1);
         iface::set_link_state(iface, false);
         if !addrs::list_iface(iface).is_empty() {
             return Err("keep_addr_on_down of all did not come before that of the device");
         }
         Ok(())
     });
-    set_all(Key::KeepAddrOnDown, keep_all);
+    set_all(0, Key::KeepAddrOnDown, keep_all);
     match prior {
         Some(prior) => {
             install_event_sink(prior);

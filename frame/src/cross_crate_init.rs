@@ -288,6 +288,10 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
+    // The kernel's own tests count the frames and routes of their devices.
+    #[cfg(feature = "kernel-test")]
+    narf_lib::sysctl::ipv6::configure_for_tests();
+
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
     narf_net::ip_output::install_random_hook(

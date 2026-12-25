@@ -963,7 +963,8 @@ impl NetNamespace {
         // `copy_net_ns` → `setup_net`: the pernet inits, `loopback_net_init`
         // among them, run before the namespace is published. `Drop` runs
         // the matching `release_network_namespace`.
-        narf_net::create_network_namespace(ns.id);
+        let creator = current_net_ns(crate::handlers::current_task_id());
+        narf_net::create_network_namespace_from(ns.id, creator.map_or(0, |net| net.id));
         register_ns(&ns, ns_type::NET, owner_id);
         ns
     }

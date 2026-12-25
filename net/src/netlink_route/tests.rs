@@ -1803,8 +1803,8 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
     let name = "rtnl-v6-dad1";
     let mac = [0x02, 0, 0, 0, 6, 3];
     crate::iface::register(name, mac, discard);
-    let accept_all = all(Key::AcceptDad);
-    set_all(Key::AcceptDad, 0);
+    let accept_all = all(0, Key::AcceptDad);
+    set_all(0, Key::AcceptDad, 0);
     set_device(name, Key::AcceptDad, 0);
     let prefix = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let pio = crate::ipv6::ndp::RaPrefix {
@@ -1832,7 +1832,7 @@ fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
         }
         None => clear_event_sink(),
     }
-    set_all(Key::AcceptDad, accept_all);
+    set_all(0, Key::AcceptDad, accept_all);
     let ifindex = crate::iface::ifindex_of(name).unwrap();
     let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
     let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));

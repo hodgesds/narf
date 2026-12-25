@@ -3917,7 +3917,7 @@ fn smoke_v6_waiting_packets_meet_the_hooks_once() -> TestResult {
             return Err("want each output hook to see the SYN once, and one SYN sent");
         }
         crate::tcp::core::__reset_for_test();
-        set_device(hosts.iface, Key::Forwarding, 1);
+        set_device(hosts.iface, Key::ForceForwarding, 1);
         let Some((met, packets)) = waits(&forward) else {
             return Err("a packet in transit did not wait for the next router");
         };

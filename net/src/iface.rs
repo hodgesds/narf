@@ -1229,6 +1229,8 @@ fn dev_conf_event(iface_name: &str, present: bool) {
         // No procfs yet — still seed the value so the datapath has one.
         if present {
             narf_lib::sysctl::ipv4::init_device_conf(iface_name);
+            let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
+            narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
         } else {
             narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
             narf_lib::sysctl::ipv6::forget_device_conf(iface_name);

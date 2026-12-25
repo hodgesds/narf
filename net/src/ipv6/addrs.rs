@@ -164,7 +164,7 @@ impl Dad {
     /// `addrconf_dad_begin`: what to do for a new address of `iface`; `None`
     /// if it can be used at once, because the device asks no neighbours
     /// (`IFF_NOARP`, `IFF_LOOPBACK`) or DAD is turned off for it.
-    fn begin(iface: &str, held: bool, regenerated: u8) -> Option<Self> {
+    fn begin(net_ns_id: u64, iface: &str, held: bool, regenerated: u8) -> Option<Self> {
         if iface == "lo"
             || crate::dummy::is_dummy(iface)
             || crate::tun_pi::noarp_ha(iface).is_some()
@@ -174,7 +174,7 @@ impl Dad {
         {
             return None;
         }
-        let probes = narf_lib::sysctl::ipv6::dad_probes(iface)?;
+        let probes = narf_lib::sysctl::ipv6::dad_probes(net_ns_id, iface)?;
         let mut nonce = [0u8; 6];
         crate::ip_output::get_random_bytes(&mut nonce);
         Some(Self {
@@ -331,7 +331,7 @@ pub(crate) fn configure_in(
     let dad = if config.flags & IFA_F_NODAD != 0 {
         None
     } else {
-        Dad::begin(iface, !link_ready(net_ns_id, iface), 0)
+        Dad::begin(net_ns_id, iface, !link_ready(net_ns_id, iface), 0)
     };
     let noprefixroute = config.flags & IFA_F_NOPREFIXROUTE != 0;
     let mut entry = Ipv6IfAddr {
@@ -545,8 +545,8 @@ static LINK_LOCAL_LOST: IrqSafeSpinLock<Vec<(u64, String)>> = IrqSafeSpinLock::n
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     route::device_down(net_ns_id, iface);
     super::ndp::device_down(net_ns_id, iface);
-    let keeps = narf_lib::sysctl::ipv6::keep_addr_on_down(iface);
-    let dad = Dad::begin(iface, true, 0);
+    let keeps = narf_lib::sysctl::ipv6::keep_addr_on_down(net_ns_id, iface);
+    let dad = Dad::begin(net_ns_id, iface, true, 0);
     let mut gone = Vec::new();
     ADDRS.of(net_ns_id).lock().retain_mut(|e| {
         if e.addr.iface != iface {
@@ -665,7 +665,7 @@ pub(super) fn autoconf_in(
     max_addresses: i32,
     now_ns: u64,
 ) -> bool {
-    let dad = Dad::begin(&addr.iface, false, 0);
+    let dad = Dad::begin(net_ns_id, &addr.iface, false, 0);
     let state = if dad.is_some() {
         AddrState::Tentative
     } else {
@@ -802,7 +802,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         narf_lib::sysctl::ipv6::give_up_tempaddr(iface);
         return;
     }
-    let dad = Dad::begin(iface, false, tried);
+    let dad = Dad::begin(net_ns_id, iface, false, tried);
     let mut seed = [0u8; 8];
     crate::ip_output::get_random_bytes(&mut seed);
     let mut next = Ipv6IfAddr {
