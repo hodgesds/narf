@@ -4855,6 +4855,16 @@ pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
     })
 }
 
+/// The `(base, len)` ranges under `MADV_DONTFORK`. A fork child takes the set
+/// over, and until it runs those are the ranges that it was not given.
+pub(crate) fn dont_fork_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    MADV_DONTFORK_RANGES
+        .lock()
+        .get(&address_space_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
 /// child's address-space identity. Memory's fork snapshot copies every
 /// region; [`fork_address_space`] (run from its fork hook while the child is

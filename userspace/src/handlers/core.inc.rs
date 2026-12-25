@@ -24685,9 +24685,6 @@ fn shm_mapping_transaction(as_key: u64) -> alloc::sync::Arc<narf_lib::sync::IrqS
         .clone()
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
 /// `ns->shm_rmid_forced` (`/proc/sys/kernel/shm_rmid_forced`): with it set,
 /// `shm_close` destroys a segment whose last attachment goes away even
 /// though nothing called IPC_RMID (`shm_mark_orphan` → `shm_destroy`), so a
@@ -24723,7 +24720,11 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
     }
 }
 
-/// `shm_nattch`.
+/// Mirror Linux `shm_open` across fork. A separate address space gets one
+/// additional logical attachment for every inherited mapping; `CLONE_VM`
+/// merely adds another process owner of the same mm and does not change
+/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
+/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
 fn shm_fork_process(
     parent_as: &Arc<AddressSpace>,
     child_as: &Arc<AddressSpace>,
@@ -24746,6 +24747,7 @@ fn shm_fork_process(
         return;
     }
 
+    let absent = crate::mapped_file::dont_fork_ranges(child_key);
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -24756,7 +24758,12 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .map(|entry| (*base, entry))
+                    .filter_map(|mut entry| {
+                        for &(start, len) in &absent {
+                            shm_clip_attachment_prepared(&mut entry, start, start + len);
+                        }
+                        (!entry.fragments.is_empty()).then_some((*base, entry))
+                    })
                     .collect::<alloc::vec::Vec<_>>()
             })
             .collect();
@@ -24767,11 +24774,17 @@ fn shm_fork_process(
         }
         inherited
     };
+    // `__shm_open`: the parent is the last to operate on the segment.
+    let caller = current_task_id();
+    let lpid = task_to_pid_raw(caller).unwrap_or(caller);
+    let now = shm_now_seconds();
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
         if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
             seg.nattch = seg.nattch.saturating_add(1);
+            seg.lpid = lpid;
+            seg.atime = now;
         }
     }
 }
