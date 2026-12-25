@@ -5489,14 +5489,14 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
-    let inodes =
-        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    let image_files =
+        crate::perf_event::exec_image_files(task, &new_proc.loaded_mappings, &cur_path);
     // `exec_mmap` takes `exec_update_lock`: from the credential to the address
     // space, nobody finds one of them new and another one old.
     let Ok(update) = cred_guard.start_update() else {
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
-        drop(inodes);
+        drop(image_files);
         drop(argv_refs);
         drop(new_proc);
         drop(cur_argv);
@@ -5525,8 +5525,8 @@ pub(crate) fn exec_commit(
         Some(path) => path.as_str(),
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
-    drop(inodes);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
+    drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -18361,7 +18361,12 @@ fn deliver_sync_signal(
     let own_code = match vector {
         1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return SyncDelivery::Answered(true),
+            None => {
+                // A perf event's breakpoint can have raised a signal for the
+                // return to user mode (`perf_sigtrap`).
+                let _ = default_signal_delivery(ctx, SYSCALL_NUM_NONE);
+                return SyncDelivery::Answered(true);
+            }
         },
         16 | 19 => match current_fp_exception(vector == 19) {
             Some(code) => Some(code),

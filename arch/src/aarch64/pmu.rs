@@ -1030,7 +1030,7 @@ pub fn used_counters(cpu: usize) -> u64 {
 }
 
 /// `cpu_pm_pmu_notify(CPU_PM_ENTER)`: this CPU is about to lose its registers.
-/// Interrupts stay masked until [`cpu_pm_exit`].
+/// No event may get a counter here until [`cpu_pm_exit`].
 pub fn cpu_pm_enter() {
     without_interrupts(|| {
         let Some(pmu) = cpu_pmu(current_cpu()) else {
