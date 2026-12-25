@@ -2096,10 +2096,14 @@ impl MemFile {
 
     /// The first of pages `[first, stop)` that the file has not could not be
     /// had. Wait until there may be memory for it again where the memory policy
-    /// puts it, `waits` times so far. Call it without the file's lock. `false`:
-    /// give up with `OutOfMemory`.
-    fn wait_for_page(&self, first: u64, stop: u64, waits: &mut u32) -> bool {
-        const MAX_TRIES: u32 = 16;
+    /// puts it. Call it without the file's lock. `false`: give up with
+    /// `OutOfMemory`.
+    fn wait_for_page(
+        &self,
+        first: u64,
+        stop: u64,
+        waits: &mut narf_memory::reclaim::PageWaits,
+    ) -> bool {
         let mut index = first;
         for (&page, _) in self.data.lock().pages.range(first..stop) {
             if page != index {
@@ -2107,13 +2111,8 @@ impl MemFile {
             }
             index += 1;
         }
-        let again = match FilePage::alloc(self.policy.at(index), self.ino.wrapping_add(index)) {
-            // There is one already, unless others keep taking it first.
-            Ok(_page) => *waits < MAX_TRIES,
-            Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
-        };
-        *waits += 1;
-        again
+        let page = FilePage::alloc(self.policy.at(index), self.ino.wrapping_add(index));
+        waits.again(page.map(drop))
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2539,7 +2538,7 @@ impl FileOps for MemFile {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let mut waits = 0;
+            let mut waits = narf_memory::reclaim::PageWaits::default();
             loop {
                 match self.write_inner(offset, buf) {
                     // Nothing was written, so it is the first page.
@@ -2829,7 +2828,7 @@ impl FileOps for MemFile {
             static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
             let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed).max(1);
             let mut next = first;
-            let mut waits = 0;
+            let mut waits = narf_memory::reclaim::PageWaits::default();
             let mut steps = 0usize;
             while next < stop {
                 let step = stop.min(next + STEP_PAGES as u64);
@@ -2841,7 +2840,7 @@ impl FileOps for MemFile {
                 match done {
                     Ok(()) => {
                         next = step;
-                        waits = 0;
+                        waits = narf_memory::reclaim::PageWaits::default();
                     }
                     Err(FsError::OutOfMemory) if self.wait_for_page(next, step, &mut waits) => {}
                     Err(error) => {

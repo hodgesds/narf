@@ -484,6 +484,12 @@ extern "C" fn dispatch_syscall(
     // SAFETY: the dispatcher has completed on the current task's stack, with
     // no locks held. Both SYSRET and the sigreturn IRET tail retain masked IRQs.
     unsafe { narf_scheduler::stackful::finish_user_return() };
+    // SAFETY: as above, before and after what perf has to do for the task,
+    // which takes interrupts.
+    while unsafe { narf_userspace::perf_event::finish_user_return() } {
+        // SAFETY: as above.
+        unsafe { narf_scheduler::stackful::finish_user_return() };
+    }
 
     // rt_sigreturn resumes an *interrupted* user context whose rcx/r11 are
     // live registers of the interrupted code — but `sysretq` architecturally

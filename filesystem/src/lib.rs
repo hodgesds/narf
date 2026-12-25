@@ -80,11 +80,14 @@ extern crate alloc;
 pub mod bluetooth;
 pub mod bpffs;
 pub mod caller;
+mod creator;
 pub mod killable;
+pub mod stream_socket;
 pub mod sync_wait;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 pub mod atime;
+pub mod block_node;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;
@@ -168,6 +171,7 @@ mod devfs_uhid_tests;
 mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
+mod fuse_times_tests;
 mod hidraw_tests;
 mod idmap_tests;
 mod memfs_tests;
@@ -466,6 +470,45 @@ impl InodeAttrs {
             .ok_or(FsError::Unsupported)
     }
 }
+
+/// The times that utimensat(2) and its kin give an inode (`struct iattr`), in
+/// wall-clock nanoseconds since the epoch. `None` leaves one alone.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTimes {
+    pub atime_ns: Option<WallNs>,
+    pub mtime_ns: Option<WallNs>,
+    /// The access time is the current one, not one that the caller chose (no
+    /// `ATTR_ATIME_SET`).
+    pub atime_now: bool,
+    /// So is the modification time (no `ATTR_MTIME_SET`).
+    pub mtime_now: bool,
+}
+
+/// How up to date a stat has to be (`AT_STATX_SYNC_TYPE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum StatSync {
+    /// As stat(2) is: whatever the filesystem does.
+    #[default]
+    AsStat,
+    /// `AT_STATX_FORCE_SYNC`: ask the server whatever is known.
+    Force,
+    /// `AT_STATX_DONT_SYNC`: what is known will do.
+    Dont,
+}
+
+/// The `STATX_*` bits of what stat(2) shows (`STATX_BASIC_STATS`), and those of
+/// its parts that a filesystem with a server tells apart
+/// ([`FileOps::attrs_due`]).
+pub const STATX_MODE: u32 = 0x2;
+pub const STATX_NLINK: u32 = 0x4;
+pub const STATX_UID: u32 = 0x8;
+pub const STATX_GID: u32 = 0x10;
+pub const STATX_ATIME: u32 = 0x20;
+pub const STATX_MTIME: u32 = 0x40;
+pub const STATX_CTIME: u32 = 0x80;
+pub const STATX_SIZE: u32 = 0x200;
+pub const STATX_BLOCKS: u32 = 0x400;
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
 
 /// Filesystem-wide capacity information returned by `statfs(2)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -2223,6 +2266,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// This file as a socket that a kernel service can do its own I/O on,
+    /// if it is a TCP or an `AF_UNIX` stream socket.
+    fn stream_socket(&self) -> Option<&dyn stream_socket::StreamSocket> {
+        None
+    }
+
     /// The hardware-device LED-output write path (input devices
     /// only): validate a buffer of evdev records as a pure `EV_LED`
     /// sequence for LEDs the device declares and dispatch it.
@@ -2266,6 +2315,32 @@ pub trait FileOps: Send + Sync {
         mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
+    }
+
+    /// [`Self::set_times_async`], told which times are the current one. Only a
+    /// filesystem whose server has a clock of its own cares (FUSE).
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// Whether what [`Self::stat`], [`Self::owners`] and [`Self::inode_attrs`]
+    /// show has to be fetched from a server first ([`Self::refresh_attrs`]),
+    /// for a stat that asks for `mask` (`STATX_*`). A file that shows another
+    /// one's inode has to forward both.
+    fn attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring them up to date (`->getattr` of FUSE and 9p).
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The `allow_utime` mount option of FAT and exFAT, as permission bits:
+    /// `S_IWOTH` lets everybody who does not own the file set its times to
+    /// whatever they like, and `S_IWGRP` its group.
+    fn allow_utime(&self) -> u16 {
+        0
     }
 
     /// Stable inode identity for this file, unique within its filesystem.
@@ -2538,6 +2613,12 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// Where the file ends, for a seek that goes by it. A server may have to be
+    /// asked (`fuse_file_llseek`).
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Ok(self.stat().size) })
+    }
+
     /// A file-specific `llseek` (`file_operations.llseek`) that REPLACES the
     /// generic byte-position arithmetic of `lseek(2)`. `None` (the default)
     /// keeps the generic path; `Some(Ok(v))` is lseek's return value;
@@ -2590,6 +2671,13 @@ pub trait FileOps: Send + Sync {
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The limits of the block device that this file is a node of. `None`, the
+    /// default, for any other file, on which direct I/O has no alignment to
+    /// keep.
+    fn block_limits(&self) -> Option<block_node::BlockLimits> {
         None
     }
 
@@ -3725,8 +3813,13 @@ pub trait DirOps: Send + Sync {
         ModeCheck::Vfs
     }
 
-    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
-    /// [`Self::mode_check`] asks for it.
+    /// [`FileOps::attrs_due`] of a directory, for [`Self::refresh_mode`].
+    fn dir_attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring [`Self::dir_owners`], [`Self::dir_mode`] and the times up to date,
+    /// where [`Self::mode_check`] or [`Self::dir_attrs_due`] asks for it.
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -4037,6 +4130,16 @@ pub trait DirOps: Send + Sync {
         _mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::set_new_times`] of the directory.
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_dir_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// [`FileOps::allow_utime`] of the directory.
+    fn dir_allow_utime(&self) -> u16 {
+        0
     }
 
     /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or
@@ -8403,7 +8506,8 @@ impl Mount {
             // also grafts the moved ROOT at `put_old`.
             mountpoint: self.mountpoint.clone(),
             parent: self.parent,
-            handle: Cap::<MountPoint, Write>::bootstrap(),
+            handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
             flags: Arc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
@@ -9253,6 +9357,32 @@ pub fn install_caller_capable_hook(f: fn(u32) -> bool) {
     CALLER_CAPABLE_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// The calling process's open file `fd`, for a request that names one and
+/// arrives where there is no [`IoctlContext`], such as a netlink message.
+pub type CallerFile = fn(i32) -> Result<Arc<dyn FileOps>, FsError>;
+static CALLER_FILE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the descriptor lookup (userspace `caller_file`). Gives the one that
+/// was installed, for a test to put back.
+pub fn install_caller_file_hook(f: CallerFile) -> Option<CallerFile> {
+    let old = CALLER_FILE_HOOK.swap(f as usize, core::sync::atomic::Ordering::AcqRel);
+    // SAFETY: a non-zero slot was stored as a `CallerFile` by this function.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, CallerFile>(old) })
+}
+
+/// `fget(fd)` for the calling process: `BadFd` for a descriptor that is not
+/// open, or open with `O_PATH`, and where no hook is installed.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    let v = CALLER_FILE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if v == 0 {
+        return Err(FsError::BadFd);
+    }
+    // SAFETY: v was stored by `install_caller_file_hook` as a `CallerFile`;
+    // non-zero confirms that it was installed.
+    let f: CallerFile = unsafe { core::mem::transmute::<usize, CallerFile>(v) };
+    f(fd)
+}
+
 /// Swap the caller-capability hook, returning the previous one.
 ///
 /// For tests that need to exercise the UNPRIVILEGED branch of a check. The
@@ -9685,7 +9815,8 @@ impl MountNamespace {
                 // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
                 parent: m.parent.and_then(|parent| new_ids.get(&parent).copied()),
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
@@ -10439,7 +10570,8 @@ pub fn __test_make_dirs(fs: &dyn FsInstance, rel: &str) {
 }
 
 pub fn bootstrap_mount_authority() -> Cap<MountPoint, Grant> {
-    Cap::<MountPoint, Grant>::bootstrap()
+    Cap::<MountPoint, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// FsInstance adapter that exposes a directory from another filesystem as a
@@ -11575,7 +11707,8 @@ impl VfsRegistry {
                 fs,
                 mountpoint: put_old_mountpoint,
                 parent: put_old_parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)

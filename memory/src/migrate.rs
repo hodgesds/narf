@@ -1457,7 +1457,9 @@ mod tests {
     fn count_heap_allocs<R>(f: impl FnOnce() -> R) -> Option<(R, u64)> {
         use crate::{install_heap_backend, HeapAuthority, SLAB_BACKEND};
         use narf_capabilities::{Cap, Grant};
-        let cap: Cap<HeapAuthority, Grant> = Cap::<HeapAuthority, Grant>::bootstrap();
+        let cap: Cap<HeapAuthority, Grant> =
+            Cap::<HeapAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         install_heap_backend(&cap, &COUNTING_HEAP).ok()?;
         // IRQs masked for the window so this task stays on the armed CPU.
         let (r, n) = narf_lib::sync::without_interrupts(|| {

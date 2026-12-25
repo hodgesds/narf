@@ -837,7 +837,8 @@ pub(crate) mod tests {
     fn engine() -> Engine<Fake> {
         Engine {
             io: Fake::new(),
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             state: State::Dormant,
             levels: None,
             applied: None,

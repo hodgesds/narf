@@ -671,7 +671,8 @@ pub(crate) mod tests {
     fn dccg32() -> Engine<Fake> {
         Engine {
             io: Fake::new(),
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             reference_dppclk_khz: 0,
             profile: Profile::Dcn320,
         }

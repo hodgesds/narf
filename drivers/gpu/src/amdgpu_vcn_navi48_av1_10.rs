@@ -7,7 +7,7 @@ use super::*;
 use crate::amdgpu_navi48_interrupts::Observer;
 use av1_10_words as d;
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_av1_10(
         &mut self,
         observer: &mut impl Observer,
@@ -72,8 +72,7 @@ impl<I: Io> Engine<I> {
         self.state = State::Av1TenTesting;
         self.av1_10_result = Some(Err(Error::Busy));
         self.av1_10_memory.as_mut().unwrap().publish();
-        let result = self
-            .prove_av1_10_inner(observer)
+        let result = crate::out_of_line::boxed!(self.prove_av1_10_inner(observer))
             .await
             .and_then(|proof| self.access(|_, _| Ok(proof)));
         self.state = match result {

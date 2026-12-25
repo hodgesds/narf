@@ -2047,7 +2047,8 @@ fn smoke_fs_root_mount_walker_yields_no_mountable_on_empty_registry() -> TestRes
     __reset_for_test();
     // No FS factories registered → walker can't find a mount even
     // if block devices have known FS magic.
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // This test covers factory exhaustion, independent of any `root=` selector
     // the QEMU harness may have supplied for its own boot disk.
     match try_mount_root_with(&auth, None) {
@@ -2209,7 +2210,8 @@ fn smoke_root_mount_selector_no_match_refuses() -> TestResult {
     use crate::MountPoint;
     use narf_capabilities::{Cap, Grant};
     __reset_for_test();
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // No registered block device named "doesnt-exist" — walker
     // must refuse rather than fall through to a different device.
     let sel = RootSelector::ByName(alloc::string::String::from("doesnt-exist-p1"));
@@ -5060,7 +5062,7 @@ fn smoke_fs_fuse_batches_forgets() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_batches_forgets);
 
 /// Encode a `fuse_out_header` + `body` reply for `unique`.
-fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
+pub(crate) fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::fuse::*;
     let total = core::mem::size_of::<FuseOutHeader>() + body.len();
     let hdr = FuseOutHeader {
@@ -8023,7 +8025,10 @@ kernel_test_in!("filesystem", smoke_fs_fuse_sysfs_connection_controls);
 fn unmount_for_test_fuse(path: &str) -> Result<(), crate::FsError> {
     use narf_capabilities::Cap;
     let handle: Cap<crate::MountPoint, narf_capabilities::Write> =
-        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap();
+        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     crate::registry().unmount(&handle, path)
 }
 
@@ -9808,7 +9813,8 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
         Arc::new(Zeros),
         Some(esp_meta),
     );
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let selector = RootSelector::ByName(alloc::string::String::from("dp-fs-disk0p1"));
 
     let result = (|| {

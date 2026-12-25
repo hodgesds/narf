@@ -1,0 +1,38 @@
+# intel8x0 — AC'97 sound controllers of Intel, SiS, nVidia, AMD and ALi
+# chipsets (Linux snd-intel8x0). Built in only.
+[package]
+name         = "narf-drivers-audio-intel8x0"
+description  = "AC'97 sound controllers of PC chipsets (intel8x0)."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_audio_intel8x0"
+path = "src/lib.rs"
+
+[features]
+kernel-test = [
+    "dep:narf-kernel-test", "dep:narf-memory",
+    "narf-drivers-audio-ac97/kernel-test", "narf-drivers-audio-core/kernel-test",
+]
+
+[dependencies]
+narf-bus         = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console     = { path = "../../../console" }
+narf-drivers     = { path = "../.." }
+narf-drivers-audio-ac97 = { path = "../ac97" }
+narf-drivers-audio-core = { path = "../core" }
+narf-drivers-sound = { path = "../../sound" }
+narf-interrupts  = { path = "../../../interrupts" }
+narf-memory      = { path = "../../../memory", optional = true }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+narf-lib         = { path = "../../../lib" }
+narf-power       = { path = "../../../power" }
+narf-time        = { path = "../../../time" }
+
+[lints]
+workspace = true

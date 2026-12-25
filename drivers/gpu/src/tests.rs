@@ -10279,7 +10279,11 @@ fn fake_publish_phoenix(snap: &crate::amdgpu_info::Snapshot) -> Option<FakePhoen
     };
     let topology = derive(limits, &sample).ok()?;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
-    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&gpu, Cap::bootstrap()).ok()?;
+    let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .ok()?;
     // The card id is arbitrary — no submitter exists for it, so
     // ACCEL_WORKING still reports false — and mirrors the phoenix
     // fixture's value.

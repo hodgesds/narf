@@ -58,6 +58,7 @@ impl<I: Io> Engine<I> {
     }
     /// `video`: the owned scanout has released the DPG into video mode; every
     /// other OPP/FMT field must still hold its staged value.
+    #[inline(never)]
     pub(in crate::amdgpu_dcn401_otg) fn verify_blank_source(
         &mut self,
         blank: BlankApplied,

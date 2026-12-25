@@ -43,6 +43,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
+use crate::reclaim::{Constraint, ReclaimTicket};
 
 // Every allocation in this module backs a userspace page — mempolicy is a
 // userspace NUMA policy applied on the demand-fault / mlock path — so all of
@@ -57,10 +58,12 @@ enum Charge {
     CurrentTask,
     /// The caller, who knows whose page it is.
     ByCaller,
-    /// The allocator, for a copy-on-write break, which may take the reserve.
+    /// The allocator, for a copy-on-write break, whose charge is forced.
     CowBreak,
     /// The caller, for a page allocated as the kernel's own.
     Kernel,
+    /// The caller, for one that may come out of the kernel's reserve.
+    KernelReserve,
 }
 
 impl Charge {
@@ -69,7 +72,8 @@ impl Charge {
             Charge::CurrentTask => AllocContext::User,
             Charge::ByCaller => AllocContext::UserUncharged,
             Charge::CowBreak => AllocContext::UserReserve,
-            Charge::Kernel => AllocContext::Kernel,
+            Charge::Kernel => AllocContext::KernelAboveMin,
+            Charge::KernelReserve => AllocContext::Kernel,
         }
     }
 }
@@ -526,35 +530,54 @@ fn node_to_reclaim(nodes: u64, anchor: usize) -> Option<usize> {
 /// `anchor` for one: the error carries the ticket to wait for it with
 /// ([`crate::reclaim::wait_to_retry`], or a page fault's own wait), where Linux
 /// reclaims from the policy's nodes inside the allocation. Without memory on
-/// any of them there is nothing to wait for.
-fn nodes_full(nodes: u64, anchor: usize, charge: Charge) -> FrameAllocError {
-    // A copy-on-write break has other nodes to go to, so nobody dies for it.
-    let kill = !matches!(charge, Charge::CowBreak) && crate::reclaim::user_pressure_arms_oom();
+/// any of them there is nothing to wait for. When the wait is in vain, a task that
+/// can have memory on `nodes` is killed; `bound`: an `MPOL_BIND` policy names them.
+fn nodes_full(nodes: u64, anchor: usize, bound: bool) -> FrameAllocError {
     node_to_reclaim(nodes, anchor)
-        .and_then(|node| crate::reclaim::request_reclaim_ticket(node, 1, kill))
+        .and_then(|node| request_ticket(node, constraint(nodes, bound)))
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// What an allocation is limited to that may use `nodes` (`constrained_alloc`);
+/// `bound`: by an `MPOL_BIND` policy, else by the cpuset.
+fn constraint(nodes: u64, bound: bool) -> Constraint {
+    let online = frame::online_node_mask();
+    if online & !nodes == 0 {
+        Constraint::None
+    } else if bound {
+        Constraint::MemoryPolicy(nodes & online)
+    } else {
+        Constraint::Cpuset(nodes & online)
+    }
+}
+
+fn request_ticket(node: usize, constraint: Constraint) -> Option<ReclaimTicket> {
+    crate::reclaim::request_reclaim_ticket(node, 1, true).map(|ticket| ReclaimTicket {
+        constraint,
+        ..ticket
+    })
 }
 
 /// A page of a file was refused, and the error has come through a filesystem,
 /// which does not say why. Ask for room in the task's memory cgroup if that is
 /// full, or else on the nearest node of the policy that places the page, since a
 /// page freed anywhere else would not help the next try.
-fn request_room(of: PolicyOf) -> Option<crate::reclaim::ReclaimTicket> {
+fn request_room(of: PolicyOf) -> Option<ReclaimTicket> {
     crate::memcg::request_reclaim_if_full().or_else(|| {
-        let kill = crate::reclaim::user_pressure_arms_oom();
-        crate::reclaim::request_reclaim_ticket(pressure_node(of), 1, kill)
+        let (node, constraint) = pressure_node(of);
+        request_ticket(node, constraint)
     })
 }
 
 /// Ask for room for the page at `va` of address space `space`, whose policy is
 /// the mapping's: shared memory, and a private copy of a file's page.
-pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<crate::reclaim::ReclaimTicket> {
+pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<ReclaimTicket> {
     request_room(PolicyOf::Mapping { space, va })
 }
 
 /// Ask for room for a page of a regular file's cache, which only the task's own
 /// policy places ([`alloc_cache_frame`]).
-pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
+pub fn request_cache_room() -> Option<ReclaimTicket> {
     // The task's own policy, without taking a turn of its interleave cycle.
     request_room(PolicyOf::File {
         file: None,
@@ -562,10 +585,12 @@ pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
     })
 }
 
-fn pressure_node(of: PolicyOf) -> usize {
+/// The node that makes room for a page of `of`, and what limits it.
+fn pressure_node(of: PolicyOf) -> (usize, Constraint) {
     let policy = policy_of(of);
     let local = frame::local_node();
-    let nodes = if policy.mode == MPOL_BIND {
+    let bound = policy.mode == MPOL_BIND;
+    let nodes = if bound {
         policy.nodemask & policy.allowed
     } else {
         policy.allowed
@@ -574,7 +599,10 @@ fn pressure_node(of: PolicyOf) -> usize {
         u32::MAX => local,
         home => home as usize,
     };
-    node_to_reclaim(nodes, anchor).unwrap_or_else(|| frame::reclaim_node(local))
+    match node_to_reclaim(nodes, anchor) {
+        Some(node) => (node, constraint(nodes, bound)),
+        None => (frame::reclaim_node(local), Constraint::None),
+    }
 }
 
 /// `nodes` in the order Linux's zonelist of `anchor` has them: `anchor` itself,
@@ -593,31 +621,26 @@ fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NOD
 }
 
 /// Take a page from the first of `nodes` that has one. Each is given with the
-/// node a hit or a miss is counted against.
+/// node a hit or a miss is counted against. `bound`: see [`nodes_full`].
 fn alloc_first(
     nodes: impl Iterator<Item = (usize, usize)>,
     anchor: usize,
     charge: Charge,
+    bound: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
     let mut full = 0u64;
-    let mut pressure = None;
     for (node, preferred) in nodes {
         match u_alloc_strict(node, preferred, charge) {
             Ok(frame) => return Ok(frame),
             // The task's memory cgroup has no room, which is so on every node.
-            Err(FrameAllocError::ReservePressure(ticket)) if ticket.memcg => {
+            Err(FrameAllocError::ReservePressure(ticket)) => {
                 return Err(FrameAllocError::ReservePressure(ticket));
             }
-            // This node's zone is down to its reserve. Another node may have
-            // its memory in the other zone.
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                pressure = pressure.or(Some(error));
-            }
-            Err(_) => {}
+            // This node has nothing above its reserve.
+            Err(_) => full |= 1 << node,
         }
-        full |= 1 << node;
     }
-    Err(pressure.unwrap_or_else(|| nodes_full(full, anchor, charge)))
+    Err(nodes_full(full, anchor, bound))
 }
 
 /// The nodes of `preferred`, then the rest of `allowed`, each nearest first
@@ -635,7 +658,7 @@ fn alloc_preferred_many(
         .iter()
         .map(|&node| (node, node))
         .chain(rest.iter().map(|&node| (node, anchor)));
-    alloc_first(nodes, anchor, charge)
+    alloc_first(nodes, anchor, charge, false)
 }
 
 /// Allocate on `node`, or else on the nearest node with room, where no cpuset
@@ -663,6 +686,7 @@ fn alloc_preferred_within(
         nodes.iter().map(|&node| (node, preferred)),
         preferred,
         charge,
+        false,
     )
 }
 
@@ -673,7 +697,8 @@ fn alloc_bind(mask: u64, anchor: usize, charge: Charge) -> Result<PhysFrame, Fra
     let mut order = [0usize; MAX_NUMA_NODES];
     let nodes = nodes_by_distance(mask, anchor, &mut order);
     let preferred = nodes.first().copied().unwrap_or(anchor);
-    alloc_first(nodes.iter().map(|&node| (node, preferred)), anchor, charge)
+    let nodes = nodes.iter().map(|&node| (node, preferred));
+    alloc_first(nodes, anchor, charge, true)
 }
 
 /// Allocate honoring the **current CPU's active policy**. This is the
@@ -939,19 +964,43 @@ fn alloc_by(policy: Mempolicy, charge: Charge) -> Result<PhysFrame, FrameAllocEr
 
 /// A page-cache page (Linux `filemap_alloc_folio`). It follows the task's own
 /// policy even in a page fault: a range policy does not reach the cache of a
-/// regular file. The caller charges it.
+/// regular file. It leaves the kernel its reserve, and is not charged.
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError> {
     alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)
 }
 
-/// [`alloc_cache_frame`] for a block of `1 << order` pages. The policy's node
-/// is asked first, and a block outside a binding or the cpuset is refused, as
-/// if there were none: the caller goes on without a cached block.
-pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
+/// `1 << order` contiguous pages of page cache, by the policy of
+/// [`alloc_cache_frame`]. The memory cgroup of the current task is charged for them,
+/// as file pages (Linux `filemap_add_folio`). They leave the kernel its reserve with
+/// [`AllocContext::KernelAboveMin`]; `Kernel` is for what the flusher reads to write
+/// dirty pages out, which is how memory comes back. The caller fills them.
+pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    let frame = if order != 0 {
+        alloc_cache_block(order, ctx)?
+    } else if ctx == AllocContext::Kernel {
+        alloc_by(policy_of(PolicyOf::Task), Charge::KernelReserve)?
+    } else {
+        alloc_cache_frame()?
+    };
+    if let Err(error) = frame::charge_frame_to_current(frame, order) {
+        if order == 0 {
+            frame::free_frame(frame);
+        } else {
+            frame::free_pages(frame, order);
+        }
+        return Err(error);
+    }
+    Ok(frame)
+}
+
+/// More than one page for [`alloc_cache_pages`]. The policy's node is asked first,
+/// and a block outside a binding or the cpuset is refused, as if there were none:
+/// the caller goes on without a cached block.
+fn alloc_cache_block(order: u8, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
     let policy = policy_of(PolicyOf::Task);
     let local = frame::local_node();
     if policy == Mempolicy::DEFAULT {
-        return frame::alloc_pages_on(local, order);
+        return frame::alloc_pages_on_ctx(local, order, ctx);
     }
     let nodes = policy.nodemask & policy.allowed;
     let anchor = match policy.home_node {
@@ -972,7 +1021,8 @@ pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
         _ => (nearest_node(policy.allowed, local), policy.allowed),
     };
     let first = first.unwrap_or(local);
-    let block = frame::alloc_pages_on_zoned(first, frame::strict_zone(first), order)?;
+    let zone = frame::strict_zone(first);
+    let block = frame::alloc_pages_on_ctx_zoned(first, zone, order, ctx)?;
     // SAFETY: the kernel provides the topology hook, and the allocation
     // returned a valid physical frame.
     let node = unsafe { frame::narf_phys_node(block.start_address().raw()) };
@@ -996,65 +1046,36 @@ pub(crate) fn alloc_shmem_frame(
     )
 }
 
-/// The page at `index` of shared anonymous memory. The caller charges it.
-pub fn alloc_shared_anonymous_frame(
-    file: Option<RangePolicy>,
-    index: u64,
-) -> Result<PhysFrame, FrameAllocError> {
-    alloc_by(
-        policy_of(PolicyOf::File {
-            file,
-            position: index,
-        }),
-        Charge::Kernel,
-    )
-}
-
 /// The copy a write to a shared private page at `va` makes (Linux
-/// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the
-/// policy allows, the first try fails with the ticket of a reclaim cycle there.
-/// The caller waits for that and asks again with `waited`; then the copy comes
-/// from any node if it must. Linux would go on to its OOM killer there, and
-/// refusing the write would kill the writer with SIGSEGV.
-pub(crate) fn alloc_cow_frame(
-    space: u64,
-    va: u64,
-    waited: bool,
-) -> Result<PhysFrame, FrameAllocError> {
-    let policy = policy_of(PolicyOf::Mapping { space, va });
-    match alloc_by(policy, Charge::CowBreak) {
-        Ok(copy) => Ok(copy),
-        Err(error @ FrameAllocError::ReservePressure(_)) if !waited => Err(error),
-        Err(_) => u_alloc_on(frame::local_node(), Charge::CowBreak),
-    }
+/// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the policy
+/// allows it fails with the ticket of a reclaim cycle there, for which the caller
+/// waits before it asks again. A memory cgroup's limit does not refuse it.
+pub(crate) fn alloc_cow_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(policy_of(PolicyOf::Mapping { space, va }), Charge::CowBreak)
 }
 
 /// The page a private mapping of a file keeps at `va` of address space `space`
-/// (`do_cow_fault` → `vma_alloc_folio`).
+/// (`do_cow_fault` → `vma_alloc_folio`), charged to the current task.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
-    alloc_by(policy_of(PolicyOf::Mapping { space, va }), Charge::Kernel)
+    alloc_demand_frame(space, va)
 }
 
 /// The page of a mapping that `mmap` fills before it is there, at interleave
 /// position `position`. A new VMA has no policy of its own, so it is `own`, the
 /// one a shared-memory file has for the page (`vm_ops->get_policy`), or else the
-/// task's, whatever was mapped at the address before. `file`: a private copy of
-/// a file's page, which no memory cgroup is charged for.
+/// task's, whatever was mapped at the address before. Charged to the current task,
+/// a private copy of a file's page too.
 pub fn alloc_new_mapping_frame(
     own: Option<RangePolicy>,
     position: u64,
-    file: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let policy = policy_of(PolicyOf::File {
-        file: own,
-        position,
-    });
-    let charge = if file {
-        Charge::Kernel
-    } else {
-        Charge::CurrentTask
-    };
-    alloc_by(policy, charge)
+    alloc_by(
+        policy_of(PolicyOf::File {
+            file: own,
+            position,
+        }),
+        Charge::CurrentTask,
+    )
 }
 
 /// One page of a batch that fills a mapping ahead of its faults: each goes
@@ -1095,7 +1116,7 @@ fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestRe
     let node = frame::online_node_mask().trailing_zeros() as usize;
     // The request stays for the node's reclaimer: a task may have joined its own
     // to it. It is for one page, and lets nobody be killed without a waiter.
-    let ticket = match nodes_full(1 << node, node, Charge::CurrentTask) {
+    let ticket = match nodes_full(1 << node, node, true) {
         FrameAllocError::ReservePressure(ticket) => ticket,
         _ => return TestResult::Fail("a full node with memory gave no ticket"),
     };
@@ -1104,9 +1125,21 @@ fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestRe
     }
     let empty = MAX_NUMA_NODES - 1;
     if frame::node_total(empty) == 0
-        && nodes_full(1 << empty, node, Charge::CurrentTask) != FrameAllocError::Exhausted
+        && nodes_full(1 << empty, node, true) != FrameAllocError::Exhausted
     {
         return TestResult::Fail("a node without memory was asked for some");
+    }
+    // An OOM kill for it goes by the nodes only where there are others.
+    let online = frame::online_node_mask();
+    let one = online & online.wrapping_neg();
+    let limited = online != one;
+    if constraint(online, true) != Constraint::None
+        || constraint(u64::MAX, false) != Constraint::None
+        || (limited && constraint(one, true) != Constraint::MemoryPolicy(one))
+        || (limited && constraint(one, false) != Constraint::Cpuset(one))
+        || ticket.constraint != constraint(1 << node, true)
+    {
+        return TestResult::Fail("a shortage was put down to the wrong nodes");
     }
     TestResult::Pass
 }

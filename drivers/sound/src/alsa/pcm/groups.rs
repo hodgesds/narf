@@ -141,6 +141,7 @@ impl Pcm {
         }
         for (pcm, r) in peers.iter().zip(&runtimes) {
             let error = match nr {
+                _ if r.state == DISCONNECTED => Some(FsError::BadFileState),
                 0x40 if r.state == RUNNING || (r.state == DRAINING && !pcm.capture) => {
                     Some(FsError::Busy)
                 }
@@ -153,9 +154,7 @@ impl Pcm {
                     Some(FsError::StreamXrun)
                 }
                 0x43 if r.state == OPEN => Some(FsError::BadFileState),
-                0x44 if matches!(r.state, OPEN | SUSPENDED | DISCONNECTED) => {
-                    Some(FsError::BadFileState)
-                }
+                0x44 if matches!(r.state, OPEN | SUSPENDED) => Some(FsError::BadFileState),
                 0x45 if !r.pause_supported => Some(FsError::NotImplemented),
                 0x45 if r.state != if arg != 0 { RUNNING } else { PAUSED } => {
                     Some(FsError::BadFileState)
@@ -328,7 +327,7 @@ pub(crate) async fn suspend_card(card: u32) -> Result<(), FsError> {
     }
     let result: Result<(), FsError> = (|| {
         for (pcm, r) in peers.iter().zip(runtimes.iter_mut()) {
-            if r.legacy || matches!(r.state, SUSPENDED | OPEN) {
+            if r.legacy || matches!(r.state, SUSPENDED | OPEN | DISCONNECTED) {
                 continue;
             }
             if r.state == RUNNING || (r.state == DRAINING && !pcm.capture) {

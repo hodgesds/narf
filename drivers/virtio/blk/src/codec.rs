@@ -354,7 +354,7 @@ pub const MAX_REQUEST_BYTES: u64 = 1 << 20;
 /// What the module registers the disk with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
-    /// log2 of the logical block size (9..=12).
+    /// log2 of the logical block size (9..=16).
     pub lba_shift: u32,
     /// Capacity in logical blocks.
     pub capacity: u64,
@@ -369,8 +369,8 @@ pub struct Geometry {
 /// the module cannot serve.
 ///
 /// * Block size: `blk_size` when `VIRTIO_BLK_F_BLK_SIZE` is negotiated,
-///   else 512. It must be a power of two in 512..=4096 (Linux fails the
-///   probe on an invalid one; NARF's block layer stops at 4096).
+///   else 512. It must be a power of two in 512..=65536
+///   (`blk_validate_block_size`; Linux fails the probe on any other).
 /// * Capacity stays in 512-byte sectors on the wire; the disk reports
 ///   whole logical blocks.
 /// * One request is one data segment, so it is bounded by the data buffer,
@@ -385,7 +385,7 @@ pub fn geometry(features: u64, config: &BlkConfig, data_len: u64) -> Option<Geom
     } else {
         1 << VIRTIO_BLK_SECTOR_SHIFT
     };
-    if !block.is_power_of_two() || !(512..=4096).contains(&block) {
+    if !block.is_power_of_two() || !(512..=65536).contains(&block) {
         return None;
     }
     let lba_shift = block.trailing_zeros();

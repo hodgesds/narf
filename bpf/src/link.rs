@@ -112,7 +112,7 @@ pub enum LinkError {
 /// The capabilities a link needs for the whole of its life.
 ///
 /// `&'static` deliberately: a link's *drop* must be able to detach, and a drop
-/// cannot be handed anything. `Cap::bootstrap()` allocates an object-table slot
+/// cannot be handed anything. `Cap::bootstrap_with` allocates an object-table slot
 /// per call, so these are minted once by the caller and cached — never per
 /// attach.
 #[derive(Copy, Clone, Debug)]
@@ -167,7 +167,7 @@ static NEXT_LINK_ID: AtomicU32 = AtomicU32::new(1);
 /// A fresh link id from the one kernel-wide sequence, for a link kind that
 /// lives outside [`BpfLink`] (`crate::sockmap::SockmapLink`), so no two links
 /// of any kind share an id.
-pub(crate) fn next_link_id() -> u32 {
+pub fn next_link_id() -> u32 {
     NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed)
 }
 /// The claim table. The `bool` is "a detach is in flight for this entry".
@@ -775,17 +775,17 @@ mod smokes {
 
     use crate::prog::{BpfProgLoad, LoadRequest};
 
-    /// Minted once and cached — `Cap::bootstrap()` allocates an object-table
+    /// Minted once and cached — `Cap::bootstrap_with` allocates an object-table
     /// slot per call, so per-test minting would leak one per smoke run.
     fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         static SLOT: IrqSafeSpinLock<Option<&'static Cap<BpfProgLoad, Grant>>> =
             IrqSafeSpinLock::new(None);
         let mut g = SLOT.lock();
         if g.is_none() {
-            let c: &'static _ =
-                alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                    Cap::<BpfProgLoad, Grant>::bootstrap(),
-                ));
+            let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+                Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ));
             *g = Some(c);
         }
         g.expect("just installed")
@@ -796,12 +796,13 @@ mod smokes {
         static SLOT: IrqSafeSpinLock<Option<LinkCaps>> = IrqSafeSpinLock::new(None);
         let mut g = SLOT.lock();
         if g.is_none() {
-            let attach: &'static _ =
-                alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                    Cap::<BpfAttach, Grant>::bootstrap(),
-                ));
+            let attach: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+                Cap::<BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ));
             let probe_install: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                Cap::<ProbeHandlerInstall, Grant>::bootstrap(),
+                Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
             ));
             *g = Some(LinkCaps {
                 attach,
@@ -1053,8 +1054,10 @@ mod smokes {
         };
         // A cap of this smoke's own, so revoking it cannot disturb the cached
         // pair every other test uses.
-        let attach: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfAttach, Grant>::bootstrap()));
+        let attach: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         let dead = LinkCaps {
             attach,
             probe_install: caps().probe_install,

@@ -18,7 +18,7 @@ struct Model {
 impl Model {
     fn new() -> Self {
         let cap =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,

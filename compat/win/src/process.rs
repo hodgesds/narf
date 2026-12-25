@@ -519,10 +519,11 @@ pub unsafe fn load_pe(
 impl WinProcess {
     /// Mint a fresh `Cap<WinProcess, Spawn>` authorising the holder
     /// to spawn this image into a runnable thread. Object-table
-    /// allocation lives entirely in `Cap::bootstrap` — see
+    /// allocation lives entirely in `Cap::bootstrap_with` — see
     /// `capabilities/src/lib.rs` §"Safe mint".
     pub fn mint_spawn_cap(&self) -> Cap<WinProcess, Spawn> {
-        Cap::<WinProcess, Spawn>::bootstrap()
+        Cap::<WinProcess, Spawn>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)")
     }
 }
 

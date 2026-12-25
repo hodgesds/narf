@@ -260,7 +260,7 @@ fn noop_waker() -> core::task::Waker {
 /// Synchronous-only future poll. RamBlockDevice's `submit` returns
 /// `Ready` after the in-memory copy, so every MINIX op completes on
 /// the first poll.
-fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     let waker = noop_waker();
@@ -359,7 +359,7 @@ where
 ///                 zone[0] = 6.
 /// Inode 2 (file): mode = IFREG|0644, size = data.len(),
 ///                 zone[0] = 7.
-fn build_minix3_image(data: &[u8]) -> Vec<u8> {
+pub(super) fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     const BS: usize = 1024;
     const NBLOCKS: usize = 32;
     let mut img = vec![0u8; BS * NBLOCKS];
@@ -1323,8 +1323,9 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
     if looked_up.dir_mtime_ns() != sub.dir_mtime_ns() {
         return TestResult::Fail("looked-up subdirectory mtime differs from created");
     }
-    if volume.root().dir_mtime_ns() != want.into() {
-        return TestResult::Fail("root() after a root-inode write lost its mtime");
+    let root_mtime = volume.root().dir_mtime_ns();
+    if root_mtime != root.dir_mtime_ns() || root_mtime == want.into() {
+        return TestResult::Fail("root() does not have the mtime of the last change");
     }
     TestResult::Pass
 }
@@ -2186,7 +2187,7 @@ kernel_test_in!(
 /// layout: 32 inodes, imap block 2, zmap block 3, inode table at
 /// block 4, first data zone 5, root inode 1 (zone 5), `hi.txt`
 /// inode 2 with zone 6 preassigned and size 0.
-fn build_minix1_image_writable() -> Vec<u8> {
+pub(super) fn build_minix1_image_writable() -> Vec<u8> {
     const BS: usize = 1024;
     const NBLOCKS: usize = 32;
     let mut img = vec![0u8; BS * NBLOCKS];

@@ -13,6 +13,10 @@
 
 use crate::abi_test_support::*;
 
+#[path = "abi_bpf_perf_tests.rs"]
+#[cfg(feature = "kernel-test")]
+mod perf;
+
 // `enum bpf_cmd`, from include/uapi/linux/bpf.h.
 const BPF_MAP_CREATE: u64 = 0;
 const BPF_PROG_LOAD: u64 = 5;
@@ -712,7 +716,13 @@ fn smoke_abi_bpf_prog_types_need_their_capability() -> TestResult {
     with_setup(|| {
         let ret = ret_imm(1);
         let xdp = xdp_bounded_byte_program();
-        let types: [(u32, &[u8], u32, u32); 5] = [
+        let types: [(u32, &[u8], u32, u32); 6] = [
+            (
+                narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT,
+                &ret,
+                CAP_PERFMON,
+                CAP_NET_ADMIN,
+            ),
             (BPF_PROG_TYPE_XDP, &xdp, CAP_NET_ADMIN, CAP_PERFMON),
             (BPF_PROG_TYPE_SK_SKB, &ret, CAP_NET_ADMIN, CAP_PERFMON),
             (BPF_PROG_TYPE_SK_MSG, &ret, CAP_NET_ADMIN, CAP_PERFMON),
@@ -967,13 +977,13 @@ fn smoke_abi_bpf_task_fd_query_pos() -> TestResult {
             return Err("BPF_TASK_FD_QUERY did not report fd_type TRACEPOINT");
         }
 
-        // Another event has none.
+        // Another event has none: "if (!prog) return -ENOENT;"
         let bare = open_tracepoint_event().ok_or("could not open a second tracepoint event")?;
         let mut q = task_fd_query_attr(FAKE_TASK as u32, bare);
         let answer = bpf_mut(BPF_TASK_FD_QUERY, &mut q);
         let _ = call(Syscall::Close.raw(), a0(bare as u64));
-        if answer != Some(EOPNOTSUPP) {
-            return Err("query on an event with no program was not ENOTSUP");
+        if answer != Some(ENOENT) {
+            return Err("query on an event with no program was not ENOENT");
         }
 
         let _ = call(Syscall::Close.raw(), a0(ev as u64));
@@ -985,12 +995,12 @@ kernel_test_in!("syscall_abi", smoke_abi_bpf_task_fd_query_pos);
 
 fn smoke_abi_bpf_task_fd_query_neg() -> TestResult {
     with_setup(|| {
-        // An fd that carries no BPF program (a fresh program fd is not a perf
-        // event) is ENOTSUP.
+        // An fd that is neither a perf event nor a link (a program's own) is
+        // the kernel's internal ENOTSUPP, 524.
         let prog_fd = load_prog(BPF_PROG_TYPE_TRACING, &ret_imm(1)).ok_or("bpf() not Ok")?;
         let mut q = task_fd_query_attr(FAKE_TASK as u32, prog_fd as u32);
-        if bpf_mut(BPF_TASK_FD_QUERY, &mut q) != Some(EOPNOTSUPP) {
-            return Err("BPF_TASK_FD_QUERY on a non-perf fd was not ENOTSUP");
+        if bpf_mut(BPF_TASK_FD_QUERY, &mut q) != Some(-524) {
+            return Err("BPF_TASK_FD_QUERY on a non-perf fd was not ENOTSUPP");
         }
         // `get_pid_task(find_vpid(pid), PIDTYPE_PID)` finding nothing is
         // -ENOENT (kernel/bpf/syscall.c:5572-5575): an unused pid, and pid 0,
@@ -1275,9 +1285,8 @@ fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_perf_set_bpf_requires_privilege);
 
 fn smoke_abi_perf_set_bpf_wrong_event_type() -> TestResult {
-    // NARF wires only the tracepoint type to its trace events, so attaching to
-    // anything else would install a program that could never run — a silently
-    // dead filter, worse than a refusal.
+    // `perf_event_set_bpf_handler`: an event that is no tracepoint's takes a
+    // BPF_PROG_TYPE_PERF_EVENT program and no other.
     //
     // Needs a non-tracepoint event to exist. `PERF_COUNT_SW_DUMMY` is the one
     // `perf_event.rs:1105` names for sideband use, but admission is
@@ -4904,6 +4913,15 @@ fn smoke_abi_bpf_raw_tracepoint_open_pos() -> TestResult {
         {
             return Err("raw-tracepoint link info reported the wrong type or program");
         }
+        // BPF_FD_TYPE_RAW_TRACEPOINT, and the length of the name.
+        let mut query = task_fd_query_attr(FAKE_TASK as u32, link_fd as u32);
+        if bpf_mut(BPF_TASK_FD_QUERY, &mut query) != Some(0)
+            || get_u32(&query, 24) != id_of(prog_fd)?
+            || get_u32(&query, 28) != 0
+            || get_u32(&query, 12) as usize != NAME.len() - 1
+        {
+            return Err("BPF_TASK_FD_QUERY did not know a raw tracepoint's link");
+        }
         if info_u64(&link_info, LI_RAW_NAME) != name_out.as_mut_ptr() as u64
             || info_u32(&link_info, LI_RAW_NAME_LEN) != NAME.len() as u32
             || info_u64(&link_info, LI_RAW_COOKIE) != COOKIE
@@ -6721,7 +6739,7 @@ fn smoke_bpf_syscall_link_info_xdp() -> TestResult {
 kernel_test_in!("bpf", smoke_bpf_syscall_link_info_xdp);
 /// The mount authority every bpffs test mount is created under.
 ///
-/// Minted once and cached: `Cap::bootstrap()` allocates an object-table slot
+/// Minted once and cached: `Cap::bootstrap_with` allocates an object-table slot
 /// per call, so a per-test `bootstrap_mount_authority()` would leak one slot
 /// per smoke. `registry().mount_arc` runs `check_live()` on it at every use,
 /// which is the part that proves the grant is still valid — possession alone

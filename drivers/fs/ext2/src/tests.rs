@@ -7826,6 +7826,53 @@ kernel_test_in!(
     smoke_ext2_truncate_then_extend_reads_zeros
 );
 
+/// A truncate has the page that holds the new end before it changes the file, so
+/// that it cannot stop half-way for want of that page.
+fn smoke_ext2_truncate_reads_the_last_page_first() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll, Waker};
+
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::testing;
+    use crate::volume::Ext2Volume;
+
+    let content = [0x5au8; 6000];
+    let device = GatedCountingBlock::new(testing::hard_link_image(&content));
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    device.held.store(true, Ordering::Release);
+    let mut truncate = file.truncate(5000);
+    if truncate.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("truncate finished without the last page");
+    }
+    if file.stat().size != 6000 {
+        return TestResult::Fail("truncate changed the size before it had the last page");
+    }
+    device.held.store(false, Ordering::Release);
+    let done = (0..16).find_map(|_| match truncate.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    });
+    drop(truncate);
+    if !matches!(done, Some(Ok(()))) || file.stat().size != 5000 {
+        return TestResult::Fail("truncate failed once the last page could be read");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_truncate_reads_the_last_page_first
+);
+
 /// Removing the last link of an inode something still holds must not free it
 /// (`ext2_evict_inode` runs from `iput_final`, at the LAST reference). The
 /// unlinked inode keeps its size, data and inode number until then, so an
@@ -13480,3 +13527,4 @@ kernel_test_in!(
 );
 
 mod fscrypt;
+mod large_blocks;

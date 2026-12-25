@@ -81,6 +81,36 @@ pub struct BlkFeatures {
     pub zone_model: u8,
 }
 
+impl BlkFeatures {
+    /// `virtblk_read_limits`: the size of a logical block, 512 bytes unless
+    /// the device says. `None` for one that no disk has
+    /// (`blk_validate_block_size`).
+    pub fn logical_block_size(&self) -> Option<u32> {
+        let size = if self.negotiated & (1 << VIRTIO_BLK_F_BLK_SIZE) != 0 {
+            self.blk_size
+        } else {
+            512
+        };
+        narf_block::is_valid_block_size(size).then_some(size)
+    }
+
+    /// The topology `VIRTIO_BLK_F_TOPOLOGY` gives in blocks of `lbs` bytes.
+    /// The host never says whether its medium rotates; Linux takes it to
+    /// (`.features = BLK_FEAT_ROTATIONAL`).
+    pub fn topology(&self, lbs: u32) -> narf_block::BlockTopology {
+        let bytes = |blocks: u32| lbs.checked_mul(blocks).unwrap_or(0);
+        let per_physical = 1u32.checked_shl(self.physical_block_exp.into());
+        narf_block::BlockTopology {
+            physical_block_size: per_physical.map_or(0, bytes),
+            io_min: bytes(self.min_io_size.into()),
+            io_opt: bytes(self.opt_io_size),
+            alignment_offset: bytes(self.alignment_offset.into()),
+            rotational: true,
+            ..Default::default()
+        }
+    }
+}
+
 /// Max sectors per virtio-blk read round-trip. 128 × 512 B = 64 KiB, the
 /// size of one contiguous coherent payload (order-4 buddy block). Bounds
 /// how much `read_sectors` transfers per submit; a fallback drops to 8
@@ -164,6 +194,51 @@ mod capacity_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/virtio", smoke_blk_pci_sync_write_bounds);
+
+    /// The block size comes from the device, up to 64 KiB, and its topology
+    /// counts in it.
+    fn smoke_blk_pci_block_size_and_topology() -> TestResult {
+        use super::{BlkFeatures, VIRTIO_BLK_F_BLK_SIZE};
+        let said = |blk_size: u32| BlkFeatures {
+            negotiated: 1 << VIRTIO_BLK_F_BLK_SIZE,
+            blk_size,
+            ..Default::default()
+        };
+        for size in [512, 4096, 8192, 16384, 32768, 65536] {
+            if said(size).logical_block_size() != Some(size) {
+                return TestResult::Fail("a block size that disks have was refused");
+            }
+        }
+        for size in [0, 3, 256, 520, 0x2_0000, 0x10_0000, u32::MAX] {
+            if said(size).logical_block_size().is_some() {
+                return TestResult::Fail("a block size that no disk has was accepted");
+            }
+        }
+        let silent = BlkFeatures {
+            blk_size: 8192,
+            ..Default::default()
+        };
+        if silent.logical_block_size() != Some(512) {
+            return TestResult::Fail("a block size that was not negotiated was used");
+        }
+        let topology = BlkFeatures {
+            physical_block_exp: 2,
+            alignment_offset: 1,
+            min_io_size: 4,
+            opt_io_size: 8,
+            ..said(8192)
+        }
+        .topology(8192);
+        if topology.physical_block_size != 32768
+            || topology.alignment_offset != 8192
+            || topology.io_min != 32768
+            || topology.io_opt != 65536
+        {
+            return TestResult::Fail("the topology is not in blocks");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/virtio", smoke_blk_pci_block_size_and_topology);
 }
 
 // Written only after a request has already failed to complete for one second,
@@ -212,6 +287,8 @@ pub struct VirtioBlkPci {
     _extra_q_bufs: alloc::vec::Vec<DmaBuffer>,
     next_queue: AtomicUsize,
     features: BlkFeatures,
+    /// Bytes in a logical block.
+    lbs: u32,
     /// DMA buffer holding the descriptor table + avail + used rings.
     _q_buf: DmaBuffer,
     /// Negotiated queue size.
@@ -447,6 +524,17 @@ impl VirtioBlkPci {
             },
         };
 
+        let Some(lbs) = features.logical_block_size() else {
+            // `blk_validate_limits`.
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "Invalid logical block size ({})",
+                features.blk_size
+            );
+            return Err(VirtioPciError::InvalidArgument);
+        };
+
         // 6. Queue 0 setup.
         // SAFETY: same.
         let n_q = unsafe { common.read16(CC_NUM_QUEUES) };
@@ -591,6 +679,7 @@ impl VirtioBlkPci {
             _extra_q_bufs: extra_q_bufs,
             next_queue: AtomicUsize::new(0),
             features,
+            lbs,
             _q_buf: q_buf,
             qsize,
             irq_vector: None,
@@ -735,6 +824,11 @@ impl VirtioBlkPci {
     /// Negotiated feature/config snapshot (#4106).
     pub fn features(&self) -> BlkFeatures {
         self.features
+    }
+
+    /// Bytes in a logical block; the device itself counts in sectors of 512.
+    pub fn lbs(&self) -> u32 {
+        self.lbs
     }
 
     /// Number of request queues set up (1 without F_MQ).
@@ -936,24 +1030,30 @@ pub async fn write_sector_irq_async(sector: u64, data: [u8; 512]) -> Result<(), 
 #[derive(Debug)]
 pub struct VirtioBlkBlockSync;
 
+/// The device's sector where `n_blocks` blocks of `lbs` bytes at `lba` start.
+fn first_sector(lba: u64, n_blocks: u16, lbs: u32) -> Result<u64, narf_block::BlockIoError> {
+    let scale = u64::from(lbs / 512);
+    lba.checked_add(n_blocks.into())
+        .and_then(|end| end.checked_mul(scale))
+        .map(|_| lba * scale)
+        .ok_or(narf_block::BlockIoError::OutOfRange)
+}
+
 impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     fn lba_size(&self) -> u32 {
-        512
+        probed_device_ref().map_or(512, VirtioBlkPci::lbs)
     }
-    /// F_TOPOLOGY is negotiated when offered (#4106); like Linux
-    /// `virtblk_probe` (`.features = BLK_FEAT_ROTATIONAL`) the
-    /// disk is still treated as rotational. Discard/write-zeroes
-    /// limits report exactly what was negotiated.
+    /// What F_TOPOLOGY says when it is negotiated (#4106).
+    /// Discard/write-zeroes limits report exactly what was negotiated.
     fn topology(&self) -> narf_block::BlockTopology {
-        let d = probed_device_ref()
-            .map(|dev| dev.discard_limits())
+        let (features, d) = probed_device_ref()
+            .map(|dev| (dev.features(), dev.discard_limits()))
             .unwrap_or_default();
         narf_block::BlockTopology {
-            rotational: true,
             max_discard_sectors: d.max_discard_sectors,
             discard_granularity: d.discard_alignment_sectors.saturating_mul(512),
             max_write_zeroes_sectors: d.max_write_zeroes_sectors,
-            ..Default::default()
+            ..features.topology(self.lba_size())
         }
     }
     fn supports_trim(&self) -> bool {
@@ -961,11 +1061,19 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     }
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
         let dev = probed_device_ref().ok_or(narf_block::BlockIoError::DeviceRemoved)?;
+        let scale = dev.lbs() / 512;
         let max = dev.discard_limits().max_discard_sectors;
+        let max = max - max % scale;
         if max == 0 {
             return Err(narf_block::BlockIoError::DriverError);
         }
-        for (at, n) in crate::blk_mq::discard_chunks(lba, n_blocks, max) {
+        let sectors = |blocks: u64| {
+            blocks
+                .checked_mul(scale.into())
+                .ok_or(narf_block::BlockIoError::OutOfRange)
+        };
+        let (first, count) = (sectors(lba)?, sectors(n_blocks)?);
+        for (at, n) in crate::blk_mq::discard_chunks(first, count, max) {
             let status = crate::blk_mq::submit_sync(
                 dev.mq(),
                 crate::blk_mq::BlkOp::Discard,
@@ -982,7 +1090,7 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     }
     fn capacity(&self) -> u64 {
         probed_device()
-            .map(|(_gate, device)| device.capacity_sectors())
+            .map(|(_gate, device)| device.capacity_sectors() / u64::from(device.lbs() / 512))
             .unwrap_or(0)
     }
     fn read(
@@ -994,24 +1102,20 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
         if n_blocks == 0 {
             return Ok(());
         }
-        let need = n_blocks as usize * 512;
-        if out.len() < need {
-            return Err(narf_block::BlockIoError::BufferTooSmall);
-        }
+        let lbs = self.lba_size();
+        let out = out
+            .get_mut(..n_blocks as usize * lbs as usize)
+            .ok_or(narf_block::BlockIoError::BufferTooSmall)?;
+        let mut sector = first_sector(lba, n_blocks, lbs)?;
         // The gate is held only to reach the device; the transfer itself
         // waits on its own queued request, beside everyone else's.
         let dev = probed_device_ref().ok_or(narf_block::BlockIoError::DeviceRemoved)?;
-        let mut done: u16 = 0;
-        while done < n_blocks {
-            let want = core::cmp::min(MAX_IO_SECTORS, n_blocks - done);
-            let off = done as usize * 512;
-            dev.read_sectors(
-                lba + done as u64,
-                want,
-                &mut out[off..off + want as usize * 512],
-            )
-            .map_err(|_| narf_block::BlockIoError::DriverError)?;
-            done += want;
+        // Whole blocks: the most one request moves is a multiple of any.
+        for piece in out.chunks_mut(MAX_IO_SECTORS as usize * 512) {
+            let sectors = (piece.len() / 512) as u16;
+            dev.read_sectors(sector, sectors, piece)
+                .map_err(|_| narf_block::BlockIoError::DriverError)?;
+            sector += u64::from(sectors);
         }
         Ok(())
     }
@@ -1023,6 +1127,7 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
                 alloc::sync::Arc::clone(dev.mq()),
                 dev.flush_supported(),
                 dev.discard_limits(),
+                dev.lbs(),
             )) as alloc::sync::Arc<dyn narf_block::BlockQueue>
         })
     }
@@ -1030,20 +1135,16 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
         if n_blocks == 0 {
             return Ok(());
         }
-        let need = n_blocks as usize * 512;
-        if data.len() < need {
-            return Err(narf_block::BlockIoError::BufferTooSmall);
-        }
-        if lba.checked_add(u64::from(n_blocks)).is_none() {
-            return Err(narf_block::BlockIoError::OutOfRange);
-        }
+        let lbs = self.lba_size();
+        let data = data
+            .get(..n_blocks as usize * lbs as usize)
+            .ok_or(narf_block::BlockIoError::BufferTooSmall)?;
+        let mut sector = first_sector(lba, n_blocks, lbs)?;
         let dev = probed_device_ref().ok_or(narf_block::BlockIoError::DeviceRemoved)?;
-        let mut done = 0usize;
-        while done < need {
-            let n = (need - done).min(MAX_IO_SECTORS as usize * 512);
-            dev.write_sectors(lba + (done / 512) as u64, &data[done..done + n])
+        for piece in data.chunks(MAX_IO_SECTORS as usize * 512) {
+            dev.write_sectors(sector, piece)
                 .map_err(|_| narf_block::BlockIoError::DriverError)?;
-            done += n;
+            sector += (piece.len() / 512) as u64;
         }
         Ok(())
     }

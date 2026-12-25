@@ -34,7 +34,7 @@ fn record(r: &ht::Request, mcs: u16, sgi: bool) -> Vec<u8> {
 }
 fn make(protected: bool, mcs: u16, sgi: bool, peer_two: bool) -> Result<Case, &'static str> {
     let e = setup_paths(protected, true, true, None, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut elements = cases::elements(true);
     if peer_two {
         elements[6] = 255;
@@ -209,7 +209,8 @@ fn smoke_rtw8822ce_ht2_distinct_signed_factory_and_measured_bounds() -> TestResu
         let r = f.request()?;
         let baseline = f.register(0x820);
         for fault in 0..10 {
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let mut bytes = record(&r, 0xffff, true);
             match fault {
                 0 => bytes[16] ^= 1,
@@ -233,7 +234,8 @@ fn smoke_rtw8822ce_ht2_distinct_signed_factory_and_measured_bounds() -> TestResu
             io.qualify_ht(ht::Source::Verified {
                 bytes: record(&r, 0xffff, true),
                 signer: None,
-                cap: Cap::bootstrap(),
+                cap: Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
             })
         });
         if unsigned.is_ok() {

@@ -67,7 +67,9 @@ fn smoke_smbus_probe_declines_wrong_subclass() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match smbus::probe(dev, cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(ProbeError::BadDevice) => {
@@ -106,7 +108,9 @@ fn smoke_smbus_probe_accepts_smbus_device() -> TestResult {
     }) else {
         return TestResult::Skip("no SMBus controller enumerated on this machine");
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match smbus::probe(*dev, cap) {
         Ok(()) => TestResult::Pass,
         Err(ProbeError::NotForThisDriver) => {
@@ -3220,7 +3224,8 @@ fn smoke_spawned_sleep_rechecks_captured_invoke_after_pending_prepare() -> TestR
             allow: allow.clone(),
         }),
     );
-    let cap = Cap::<narf_power::Power, Invoke>::bootstrap();
+    let cap = Cap::<narf_power::Power, Invoke>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     narf_power::s2idle::__test_arm_s2idle();
     let request = crate::power_service::schedule_sleep(PowerAction::Freeze, cap);
     struct Cleanup {
@@ -5812,7 +5817,10 @@ fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
         (intel_adl_admission::DEV_SHARED_SRAM_ADL, 0x050000),
         (intel_adl_admission::DEV_ESPI_ADL, 0x060100),
     ] {
-        let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
         match intel_adl_admission::probe(mk(intel_adl_admission::ADMISSION_VENDOR, did, class), cap)
         {
             Err(ProbeError::NotDriven(reason)) => {
@@ -5829,7 +5837,9 @@ fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
             }
         }
     }
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match intel_adl_admission::probe(mk(0x8086, 0x467D, 0x118000), cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         _ => TestResult::Fail("adl admission must decline the PMT function to intel_vsec"),

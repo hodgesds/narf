@@ -17,10 +17,13 @@
 //! holder:
 //!
 //! ```text
-//!   Arc<ProgFile|MapFile|LinkFile>
+//!   Arc<ProgFile|LinkFile>, Arc<BpfMap>
 //!     ├─ fd table entry   (one strong ref per open fd)
 //!     └─ BpfPin in bpffs  (one strong ref per pinned name)
 //! ```
+//!
+//! A map is held through a `MapFile`, and each descriptor and each pin has one of
+//! its own.
 //!
 //! `BPF_OBJ_PIN` clones the fd's `Arc` into a [`narf_filesystem::bpffs::BpfPin`];
 //! `BPF_OBJ_GET` clones the pin's `Arc` into a new fd. Neither is a copy of the
@@ -66,6 +69,7 @@ use super::*;
 
 use alloc::sync::Arc;
 
+use crate::perf_event::bpf_link::PerfEventLinkFile;
 use narf_bpf::link::LinkFile;
 use narf_bpf::map::MapFile;
 use narf_bpf::prog::ProgFile;
@@ -185,7 +189,11 @@ fn is_pinnable(ops: &Arc<dyn narf_filesystem::FileOps>) -> bool {
     };
     any.downcast_ref::<ProgFile>().is_some()
         || any.downcast_ref::<MapFile>().is_some()
-        || any.downcast_ref::<LinkFile>().is_some()
+        || is_link(any)
+}
+
+fn is_link(any: &dyn core::any::Any) -> bool {
+    any.is::<LinkFile>() || any.is::<PerfEventLinkFile>()
 }
 
 /// Run `f` against the bpffs directory that owns `path`'s last component.
@@ -246,7 +254,14 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
     }
 
     // `pin_object` takes a strong reference; the fd keeps its own. This clone
-    // IS the pin's reference — the object now outlives `close(fd)`.
+    // IS the pin's reference — the object now outlives `close(fd)`. A map's pin
+    // is of the map and not of the file, as in Linux: what goes when the file
+    // closes, like the elements of a perf event array, must not wait for it.
+    let pinned: Arc<dyn narf_filesystem::FileOps> =
+        match ops.as_any().and_then(|any| any.downcast_ref::<MapFile>()) {
+            Some(file) => Arc::new(MapFile::with_access(file.map(), file.access())),
+            None => Arc::clone(&ops),
+        };
     let made = with_bpf_parent(&path, |dir, leaf| {
         // `filename_create` looks the name up before `vfs_mkobj` asks for the
         // permission to make it.
@@ -254,7 +269,7 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
             return Err(-EEXIST);
         }
         may_create_in(dir, current_task_id())
-            .map(|()| dir.pin_object(leaf, Arc::clone(&ops), current_fs_ids()))
+            .map(|()| dir.pin_object(leaf, Arc::clone(&pinned), current_fs_ids()))
     });
     match made.and_then(core::convert::identity) {
         Ok(Ok(_pin)) => 0,
@@ -327,12 +342,7 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
     if let Some(map_file) = obj.as_any().and_then(|any| any.downcast_ref::<MapFile>()) {
         return super::install_map_fd(map_file.map(), access);
     }
-    if obj
-        .as_any()
-        .and_then(|any| any.downcast_ref::<LinkFile>())
-        .is_some()
-        && file_flags & (BPF_F_RDONLY | BPF_F_WRONLY) != 0
-    {
+    if obj.as_any().is_some_and(is_link) && file_flags & (BPF_F_RDONLY | BPF_F_WRONLY) != 0 {
         return -EINVAL;
     }
 

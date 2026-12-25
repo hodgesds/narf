@@ -319,7 +319,10 @@ fn primary_station_secondary_ap() -> Result<(), &'static str> {
             .ok_or("secondary netdev handle")?;
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
@@ -473,7 +476,10 @@ fn primary_station_secondary_ap_channel_refusal() -> Result<(), &'static str> {
             .ok_or("secondary netdev handle")?;
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
@@ -574,7 +580,10 @@ fn primary_ap_secondary_ap_mbss() -> Result<(), &'static str> {
         .map_err(|_| "primary registered netdev")?;
     let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
         iface: cap,
-        daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+        daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)"),
     })
     .map_err(|_| "primary admin authority")?
     .admin;
@@ -616,7 +625,10 @@ fn primary_ap_secondary_ap_mbss() -> Result<(), &'static str> {
             .ok_or("secondary netdev handle")?;
         let secondary_admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: secondary_cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
@@ -742,7 +754,10 @@ fn secondary_ap_mbss_channel_mismatch() -> Result<(), &'static str> {
         .map_err(|_| "primary registered netdev")?;
     let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
         iface: cap,
-        daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+        daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)"),
     })
     .map_err(|_| "primary admin authority")?
     .admin;
@@ -784,7 +799,10 @@ fn secondary_ap_mbss_channel_mismatch() -> Result<(), &'static str> {
             .ok_or("secondary netdev handle")?;
         let secondary_admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: secondary_cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
@@ -923,7 +941,10 @@ fn p2p_go_lifecycle() -> Result<(), &'static str> {
             .ok_or("GO netdev handle")?;
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "GO admin authority")?
         .admin;
