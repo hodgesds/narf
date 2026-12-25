@@ -1346,9 +1346,13 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 ```
 
 `DirOps::create_with_attrs` publishes a new inode with the requested owner and
-mode as one create operation when the backend supports it. The default adapts
-legacy backends by creating first and applying both metadata updates; tmpfs /
-`MemFs` initialises the inode and its quota charge atomically before insertion.
+mode, both there before the name is (`inode_init_owner` before `d_instantiate`):
+no other task sees the file with another owner or mode. Every filesystem that
+keeps either for each file implements it; tmpfs / `MemFs` also charge the quota
+of the owner, and a FUSE server gets the mode in `FUSE_CREATE` and gives the
+owner itself. The default is for a filesystem that keeps neither: it creates
+first, and if the owner or the mode is then refused, it removes the file and
+reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
 
@@ -3840,6 +3844,9 @@ matching Linux's connection-level timeout behavior.
   `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
+- `FUSE_CREATE` carries the mode of the new file, less the umask, and the
+  flags `O_RDWR | O_CREAT | O_EXCL`; no `FUSE_SETATTR` follows it. A server
+  that answers it with `ENOSYS` gets `FUSE_MKNOD` from then on.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
   unlink, rmdir, same- and cross-directory rename/link, symlink, open, read,
   write, flush, fsync/fdatasync, extended attributes, access checks,

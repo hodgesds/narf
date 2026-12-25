@@ -1987,6 +1987,18 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `btrfs_create`: the inode item has its owner and mode before a
+    /// directory entry names it.
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             // Nested-subvolume directories write through a view of
             // their tree (#3275, `write_volume`).
@@ -1997,7 +2009,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 namespace,
                 vol,
                 async {
-                    let (ino, inode) = crate::write::create_file(&vol, self.ino, name).await?;
+                    let (ino, inode) =
+                        crate::write::create_file(&vol, self.ino, name, perms, (uid, gid)).await?;
                     vol.bump_cache_generation(vol.fs_tree_id(), ino);
                     // Pin before releasing the locks: another task may immediately
                     // unlink the new name, but this returned handle must survive.
