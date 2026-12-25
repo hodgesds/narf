@@ -115,6 +115,7 @@ pub(in crate::perf_event) fn stage(
         let written = outputs.write(&staged, raw);
         outputs.writing.store(false, Ordering::Release);
         if !written {
+            event.count_lost_output();
             return Err(ENOSPC);
         }
         // irq_work_queue(&handle->event->pending_irq), if it comes to that.

@@ -147,11 +147,12 @@ impl PerfEventArray {
             return;
         }
         let mut gone = Vec::new();
-        {
+        // In parts, for whoever waits for the look to end.
+        for slots in self.slots.chunks(1024) {
             // Another task may take out and free what this looks at.
             let _here = narf_scheduler::preempt_disable();
             let _look = crate::inflight::enter();
-            for slot in &self.slots {
+            for slot in slots {
                 let entry = slot.load(Ordering::SeqCst);
                 // SAFETY: not null, so out of a `Box`, and freed no sooner than
                 // the look ends.

@@ -133,9 +133,22 @@ struct Place<'a> {
     max_stack: u32,
 }
 
-/// The place of the program that runs on each CPU, or null.
-static PLACES: [AtomicPtr<Place<'static>>; MAX_CPUS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+/// What a CPU keeps of the programs that it runs. It is written at every run, so
+/// no two CPUs share a cache line.
+#[repr(align(64))]
+struct Cpu {
+    /// The place of the program that runs, or null.
+    place: AtomicPtr<Place<'static>>,
+    /// `bpf_prog_active`.
+    active: AtomicU32,
+}
+
+static CPUS: [Cpu; MAX_CPUS] = [const {
+    Cpu {
+        place: AtomicPtr::new(core::ptr::null_mut()),
+        active: AtomicU32::new(0),
+    }
+}; MAX_CPUS];
 
 /// A program's run, which does not see the place of the one that it
 /// interrupted.
@@ -149,9 +162,10 @@ impl Run {
     /// For a caller that stays on its CPU until the result is dropped.
     pub(crate) fn begin() -> Self {
         let cpu = current_cpu();
-        let before = PLACES.get(cpu).map_or(core::ptr::null_mut(), |place| {
-            place.swap(core::ptr::null_mut(), Ordering::Relaxed)
+        let before = CPUS.get(cpu).map_or(core::ptr::null_mut(), |cpu| {
+            cpu.place.swap(core::ptr::null_mut(), Ordering::Relaxed)
         });
+        crate::nmi::begin_run();
         Self {
             cpu,
             before: before.cast(),
@@ -161,8 +175,8 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(place) = PLACES.get(self.cpu) {
-            place.store(self.before.cast(), Ordering::Relaxed);
+        if let Some(cpu) = CPUS.get(self.cpu) {
+            cpu.place.store(self.before.cast(), Ordering::Relaxed);
         }
     }
 }
@@ -170,7 +184,7 @@ impl Drop for Run {
 /// Run `program` at `site`. For a caller that has begun a [`Run`].
 pub(crate) fn at<R>(site: &dyn Site, max_stack: u32, program: impl FnOnce() -> R) -> R {
     let here = Place { site, max_stack };
-    let Some(place) = PLACES.get(current_cpu()) else {
+    let Some(Cpu { place, .. }) = CPUS.get(current_cpu()) else {
         return program();
     };
     let before = place.swap(
@@ -184,11 +198,23 @@ pub(crate) fn at<R>(site: &dyn Site, max_stack: u32, program: impl FnOnce() -> R
     result
 }
 
+/// The place of the program that runs here, or null.
+fn place_here() -> *mut Place<'static> {
+    CPUS.get(current_cpu())
+        .map_or(core::ptr::null_mut(), |cpu| {
+            cpu.place.load(Ordering::Relaxed)
+        })
+}
+
+/// Whether the program that runs here is one of a tracepoint or an event, called
+/// wherever these happen.
+pub(crate) fn traces_here() -> bool {
+    !place_here().is_null()
+}
+
 /// Pass `f` the site of the program that runs here, and its longest stack.
 fn with_site<R>(f: impl FnOnce(&dyn Site, u32) -> R) -> R {
-    let place = PLACES
-        .get(current_cpu())
-        .map_or(core::ptr::null_mut(), |place| place.load(Ordering::Relaxed));
+    let place = place_here();
     // SAFETY: not null while the call of `at` that stored it goes on, on this
     // CPU, and the program that calls this is inside of it.
     if let Some(place) = unsafe { place.as_ref() } {
@@ -201,8 +227,6 @@ fn with_site<R>(f: impl FnOnce(&dyn Site, u32) -> R) -> R {
 }
 
 // ── bpf_prog_active ─────────────────────────────────────────────────
-
-static ACTIVE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// This CPU runs a program of a tracepoint or a perf event, so it runs no other
 /// one of these meanwhile (`bpf_prog_active`).
@@ -218,8 +242,9 @@ pub struct Active {
 pub fn activate() -> Option<Active> {
     let cpu = current_cpu();
     // Whoever comes between the two finds it raised or leaves it as it was.
-    if ACTIVE.get(cpu)?.fetch_add(1, Ordering::Acquire) != 0 {
-        ACTIVE[cpu].fetch_sub(1, Ordering::Release);
+    let active = &CPUS.get(cpu)?.active;
+    if active.fetch_add(1, Ordering::Acquire) != 0 {
+        active.fetch_sub(1, Ordering::Release);
         return None;
     }
     Some(Active {
@@ -230,7 +255,7 @@ pub fn activate() -> Option<Active> {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        ACTIVE[self.cpu].fetch_sub(1, Ordering::Release);
+        CPUS[self.cpu].active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -723,17 +748,16 @@ pub(crate) fn refused_call<'a>(
 ) -> Option<&'a KfuncCallSite> {
     calls.iter().find(|call| {
         let id = call.id;
-        let own = matches!(
+        // bpf_get_stackid_proto_pe has "gpl_only = false", unlike that of the
+        // other program types.
+        let gpl_only = matches!(
             id,
-            OUTPUT_ID
-                | READ_ID
-                | READ_VALUE_ID
-                | PROG_READ_VALUE_ID
-                | GET_STACKID_ID
-                | GET_STACK_ID
-        );
+            OUTPUT_ID | READ_ID | READ_VALUE_ID | PROG_READ_VALUE_ID | GET_STACK_ID
+        ) || (id == GET_STACKID_ID
+            && prog_type != Some(prog::BPF_PROG_TYPE_PERF_EVENT));
         // Programs of the kernel's own have no type and no license.
-        let refused = prog_type.is_some_and(|prog_type| !type_has(prog_type, id) || (own && !gpl));
+        let refused =
+            prog_type.is_some_and(|prog_type| !type_has(prog_type, id) || (gpl_only && !gpl));
         let takes_map = matches!(id, OUTPUT_ID | READ_ID | READ_VALUE_ID | GET_STACKID_ID)
             || MAP_KFUNCS.contains(&id);
         refused || (takes_map && !kinds.is_empty() && !kinds.iter().any(|&kind| takes(id, kind)))

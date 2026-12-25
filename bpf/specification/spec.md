@@ -831,10 +831,14 @@ are called like all others, by `BPF_PSEUDO_KFUNC_CALL`, not by a helper's number
 | `bpf_perf_prog_read_value` | `PERF_EVENT` |
 | `bpf_get_stackid`, `bpf_get_stack`, `bpf_get_attach_cookie` | those for tracing |
 
-All but the last take a GPL-compatible program. A load is refused
+All but the last take a GPL-compatible program, except for `bpf_get_stackid` in a
+`PERF_EVENT` program (`gpl_only`). A load is refused
 (`LoadError::PerfHelper`) for a call that the type or the license does not allow,
 and for one that takes a map when the program names no map of a fitting kind; a
-call that gets a wrong one of several maps returns `-EINVAL` instead.
+call that gets a wrong one of several maps returns `-EINVAL` instead. That goes
+for `narf_map_delete` too, on these two kinds from every program and on a socket
+map from one of a tracepoint or an event (`may_update_sockmap`): these drop no
+event and no socket where they run.
 
 `MapKind::PerfEventArray` (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`, 4) holds files of
 `perf_event_open` by index. A syscall sets an element by descriptor
@@ -855,8 +859,8 @@ looked at.
 
 A program may run in an NMI, or in a breakpoint's trap with any lock held
 (`nmi::without_waiting`). There a map's lock is only tried, a bounded number of
-times, and the operation returns `-EDEADLK`; nothing allocates or frees; the kfunc
-registry is a plain pointer; and a wakeup is left to
+times for all of a run together, and the operation returns `-EDEADLK`; nothing
+allocates or frees; the kfunc registry is a plain pointer; and a wakeup is left to
 `narf_lib::deferred_wake`. Hash maps are always preallocated, which Linux demands
 of the maps of these programs. `perf::activate` is Linux's `bpf_prog_active`: one
 program of a tracepoint or an overflow at a time on a CPU. LINUX-GAP: an array's

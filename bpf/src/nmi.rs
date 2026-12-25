@@ -14,36 +14,60 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{without_interrupts, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
-/// How often a lock is tried: long enough for a holder on another CPU to be done
-/// with a short update.
+/// How often a program finds a lock taken and tries again, for all the locks of
+/// one run together: long enough for a holder on another CPU to be done with a
+/// short update.
 const TRIES: u32 = 1024;
 
-/// Not 0 while [`without_waiting`] runs on a CPU.
-static NO_WAITING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+#[repr(align(64))]
+struct Cpu {
+    /// Not 0 while [`without_waiting`] runs.
+    no_waiting: AtomicU32,
+    /// What the program that runs has left of [`TRIES`].
+    tries: AtomicU32,
+}
+
+static CPUS: [Cpu; MAX_CPUS] = [const {
+    Cpu {
+        no_waiting: AtomicU32::new(0),
+        tries: AtomicU32::new(0),
+    }
+}; MAX_CPUS];
 
 /// Run `f` as if in an NMI: what it wants a lock for fails when the lock is not
 /// free. For a program that is called where this CPU may hold any lock, with
 /// interrupts masked.
 pub fn without_waiting<R>(f: impl FnOnce() -> R) -> R {
-    let Some(depth) = NO_WAITING.get(current_cpu()) else {
+    let Some(cpu) = CPUS.get(current_cpu()) else {
         return f();
     };
-    depth.fetch_add(1, Ordering::Relaxed);
+    cpu.no_waiting.fetch_add(1, Ordering::Relaxed);
     let result = f();
-    depth.fetch_sub(1, Ordering::Relaxed);
+    cpu.no_waiting.fetch_sub(1, Ordering::Relaxed);
     result
+}
+
+/// A program begins to run on this CPU, where it stays, and has all its tries.
+pub(crate) fn begin_run() {
+    if let Some(cpu) = CPUS.get(current_cpu()) {
+        cpu.tries.store(TRIES, Ordering::Relaxed);
+    }
 }
 
 /// Whether the code that runs here can wait for a lock: whoever has one goes on
 /// meanwhile.
 #[must_use]
 pub fn may_wait() -> bool {
-    !narf_interrupts::in_nmi()
-        && NO_WAITING
-            .get(current_cpu())
-            .is_none_or(|depth| depth.load(Ordering::Relaxed) == 0)
+    // Masked, so that a task in a system call, which can be switched out, stays
+    // on the CPU that it asks about.
+    without_interrupts(|| {
+        !narf_interrupts::in_nmi()
+            && CPUS
+                .get(current_cpu())
+                .is_none_or(|cpu| cpu.no_waiting.load(Ordering::Relaxed) == 0)
+    })
 }
 
 /// `lock`, held. `None` only where nothing [`may_wait`], for a lock that did not
@@ -52,11 +76,21 @@ pub(crate) fn lock<T>(lock: &IrqSafeSpinLock<T>) -> Option<IrqSafeSpinLockGuard<
     if may_wait() {
         return Some(lock.lock());
     }
-    for _ in 0..TRIES {
+    try_lock(lock)
+}
+
+/// `lock`, held, unless it is taken and does not come free in the tries that the
+/// program has left. For what a program calls, wherever it runs.
+pub fn try_lock<T>(lock: &IrqSafeSpinLock<T>) -> Option<IrqSafeSpinLockGuard<'_, T>> {
+    loop {
         if let Some(guard) = lock.try_lock() {
             return Some(guard);
         }
+        // No other CPU writes this, and a program that interrupts this one is
+        // over before the store.
+        let left = &CPUS.get(current_cpu())?.tries;
+        let after = left.load(Ordering::Relaxed).checked_sub(1)?;
+        left.store(after, Ordering::Relaxed);
         core::hint::spin_loop();
     }
-    None
 }

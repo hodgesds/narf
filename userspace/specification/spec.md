@@ -5699,15 +5699,15 @@ asks for, about the place that the program was called about, with the data as
 NMI, and written by the drain that writes the tracepoints' samples, which also
 wakes the readers. The samples of one CPU keep their order, except between those
 of an NMI and others. `ENOSPC` is for a ring that has no room at the time of the
-call. LINUX-GAP: an event whose records go to
-another event's ring always takes the sample, and a loss is told in that ring
-alone (`PERF_RECORD_LOST`).
+call, or for a CPU whose staged samples leave none; both count as lost. LINUX-GAP:
+an event whose records go to another event's ring always takes the sample, and a
+loss is told in that ring alone (`PERF_RECORD_LOST`).
 
 `bpf_perf_event_read` and `bpf_perf_event_read_value` read an event of this CPU or
 of the running task (`perf_event_read_local`): `EINVAL` for another one,
 `EOPNOTSUPP` with `inherit`, `EBUSY` for a pinned event that is not on. LINUX-GAP:
-also `EBUSY` when the program interrupted whoever schedules the event, and for a
-task's software clock in an NMI.
+also `EBUSY` when the program interrupted whoever schedules the event or, for a
+task's software clock, whoever has that part of the task registry locked.
 
 `BPF_LINK_CREATE` with `BPF_PERF_EVENT` (41) attaches a `PERF_EVENT` or
 `TRACEPOINT` program to the event `target_fd`, with a `bpf_cookie`

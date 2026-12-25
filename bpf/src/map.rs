@@ -2098,11 +2098,20 @@ crate::kfunc! {
     /// Remove `key`.
     ///
     /// Returns `0`, `-ENOENT` if absent, or `-EINVAL` for an array kind, which
-    /// has no removable slots.
+    /// has no removable slots, and for a map that keeps this from programs
+    /// (`check_map_func_compatibility`): a perf event array and a stack map from
+    /// all, and a socket map from those for tracing (`may_update_sockmap`). What
+    /// goes with an element of these may not go where a program runs.
     #[context(Atomic)]
     pub fn narf_map_delete(map: crate::types::Trusted<BpfMap>, key: u64) -> i64 {
         // SAFETY: see `map_of`.
         let map = unsafe { map_of(&map) };
+        let kind = map.attr().kind;
+        if matches!(kind, MapKind::PerfEventArray | MapKind::StackTrace)
+            || (kind.is_sockmap() && crate::perf::traces_here())
+        {
+            return kfunc_err(MapError::Invalid);
+        }
         let mut kbuf = [0u8; KFUNC_MAX_KEY_SIZE as usize];
         let Some(n) = scalar_key(map, key, &mut kbuf) else {
             return kfunc_err(MapError::Invalid);

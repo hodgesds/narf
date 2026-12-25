@@ -247,6 +247,12 @@ fn smoke_perf_helpers_by_type() -> TestResult {
         if load_as(BPF_PROG_TYPE_PERF_EVENT, true, stackid(0), Some(&events)).is_ok() {
             return Err("bpf_get_stackid took a perf event array");
         }
+        // bpf_get_stackid_proto_pe and bpf_get_stackid_proto_tp.
+        if load_as(BPF_PROG_TYPE_PERF_EVENT, false, stackid(0), Some(&stacks)).is_err()
+            || load_as(BPF_PROG_TYPE_TRACEPOINT, false, stackid(0), Some(&stacks)).is_ok()
+        {
+            return Err("bpf_get_stackid needs another license");
+        }
         // narf_map_lookup(map, 0, r10 - 8, 8), where the map is one that no
         // program can look into.
         let lookup = asm(&[
@@ -304,6 +310,72 @@ fn smoke_perf_helpers_by_type() -> TestResult {
     })
 }
 kernel_test_in!("bpf/perf", smoke_perf_helpers_by_type);
+
+/// `check_map_func_compatibility` for a program that names maps of several kinds:
+/// it deletes from the hash, but no event, stack or socket.
+fn smoke_perf_prog_deletes_no_objects() -> TestResult {
+    checked(|| {
+        let hash = mk(MapKind::Hash, 4, 8, 2).map_err(|_| "no hash")?;
+        for (kind, value_size, want) in [
+            (MapKind::Hash, 8, -2),
+            (MapKind::PerfEventArray, 4, -22),
+            (MapKind::StackTrace, 64, -22),
+            (MapKind::SockMap, 8, -22),
+        ] {
+            let other = mk(kind, 4, value_size, 2).map_err(|_| "a map was not made")?;
+            let prog = BpfProg::load_with_metadata(
+                load_cap(),
+                LoadRequest {
+                    name: String::from("delete"),
+                    insns: asm(&[
+                        ld_map_fd(1, SMOKE_MAP_FD + 1),
+                        mov_imm(2, 0),
+                        call("narf_map_delete"),
+                        EXIT,
+                    ]),
+                    context: Context::Atomic,
+                    maps: alloc::vec![(SMOKE_MAP_FD, Arc::clone(&hash)), (SMOKE_MAP_FD + 1, other)],
+                    map_indices: Vec::new(),
+                    load_references: Vec::new(),
+                },
+                LoadMetadata {
+                    linux_prog_type: Some(BPF_PROG_TYPE_PERF_EVENT),
+                    ..LoadMetadata::default()
+                },
+            )
+            .map_err(|_| "a program with two maps was refused")?;
+            if run(&prog, &Place::new(&[], &[]))? != want {
+                return Err("a delete from a program has another errno");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bpf/perf", smoke_perf_prog_deletes_no_objects);
+
+/// Where a program cannot wait, a lock that is taken is given up.
+fn smoke_perf_prog_gives_up_a_lock() -> TestResult {
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let (taken, free) = narf_lib::sync::without_interrupts(|| {
+        crate::nmi::without_waiting(|| {
+            let held = lock.lock();
+            let taken = crate::nmi::lock(&lock).is_some();
+            drop(held);
+            (taken, crate::nmi::lock(&lock).is_some())
+        })
+    });
+    if taken {
+        return TestResult::Fail("a lock was had twice");
+    }
+    if !free {
+        return TestResult::Fail("a free lock was not had");
+    }
+    if !crate::nmi::may_wait() {
+        return TestResult::Fail("a program outside of an NMI cannot wait");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf/perf", smoke_perf_prog_gives_up_a_lock);
 
 /// `jhash2`, whose values for these words are the C macros' own.
 fn smoke_stack_hash() -> TestResult {

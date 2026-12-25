@@ -91,27 +91,30 @@ impl Site for CallSite<'_> {
 struct Here;
 
 impl Here {
-    #[inline(never)]
-    fn place() -> Place<'static> {
+    /// Of the caller of the function with the frame pointer `frame`, which the
+    /// walks read while that function runs.
+    fn place(frame: u64) -> Place<'static> {
         // perf_fetch_caller_regs.
-        Place::Running(callchain::Site {
-            frame: trace::frame_pointer(),
-            skip: 1,
-        })
+        Place::Running(callchain::Site { frame, skip: 1 })
     }
 }
 
 impl Site for Here {
     fn stack(&self, chain: Chain, max: u32, each: &mut dyn FnMut(u32, u64)) -> u32 {
-        match chain {
-            Chain::Kernel => Self::place().kernel_chain(max, each),
-            Chain::User => Self::place().user_chain(max, each),
+        let place = Self::place(trace::frame_pointer());
+        let found = match chain {
+            Chain::Kernel => place.kernel_chain(max, each),
+            Chain::User => place.user_chain(max, each),
             Chain::Sample => 0,
-        }
+        };
+        // Keep the walk from being a tail call, which leaves no frame.
+        core::hint::black_box(found)
     }
 
     fn output(&self, event: &dyn FileOps, raw: &mut Raw<'_>) -> Result<(), i64> {
-        output_to(event, Self::place(), None, raw)
+        let place = Self::place(trace::frame_pointer());
+        // As in `stack`.
+        core::hint::black_box(output_to(event, place, None, raw))
     }
 }
 
@@ -130,7 +133,14 @@ fn output_to(
     if !event.is_on(current_cpu(), who.task) {
         return Err(EOPNOTSUPP);
     }
-    event.output_room(raw.size())?;
+    // perf_sample_save_raw_data: "if (!(event->attr.sample_type &
+    // PERF_SAMPLE_RAW)) return;"
+    let raw_bytes = if event.attr.sample_type & PERF_SAMPLE_RAW != 0 {
+        perf_raw_bytes(raw.size().max(1))
+    } else {
+        0
+    };
+    event.output_room(8 + raw_bytes)?;
     trace::output::stage(event, place, &who, raw)
 }
 
@@ -473,8 +483,8 @@ impl PerfEventFile {
         target == u64::MAX || target == task
     }
 
-    /// `__perf_output_begin` for a sample with `size` bytes of raw data: `ENOSPC`
-    /// if the ring cannot take it now, which is counted there as lost.
+    /// `__perf_output_begin` for a sample of at least `size` bytes: `ENOSPC` if
+    /// the ring cannot take it now, which is counted there as lost.
     ///
     /// Only what is certain without waiting for a lock. Else the record finds no
     /// room when it is written, and is counted then. That goes for an event whose
@@ -502,14 +512,24 @@ impl PerfEventFile {
         } else {
             (head, tail)
         };
-        // ring_buffer_has_space, for the header and the raw data alone.
+        // ring_buffer_has_space.
         let space = to.wrapping_sub(from).wrapping_sub(1) & (data_size - 1);
-        if ring.paused.load(Ordering::Acquire) || (!ring.overwrite && space < size as u64 + 16) {
+        if ring.paused.load(Ordering::Acquire) || (!ring.overwrite && space < size as u64) {
             ring.lost.fetch_add(1, Ordering::AcqRel);
             self.lost_samples.fetch_add(1, Ordering::Relaxed);
             return Err(ENOSPC);
         }
         Ok(())
+    }
+
+    /// "goto fail;" in `__perf_output_begin`, for a sample that found no room
+    /// before it got to the ring. The ring does not hear of it if somebody has it
+    /// locked, or if it is another event's.
+    pub(super) fn count_lost_output(&self) {
+        self.lost_samples.fetch_add(1, Ordering::Relaxed);
+        if let Some(Some(ring)) = self.mmap.try_lock().as_deref() {
+            ring.lost.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// `perf_event_read_local`: the count of the event, which is on this CPU, and
@@ -520,8 +540,6 @@ impl PerfEventFile {
     /// another task or CPU, and `EBUSY` for a pinned one that is not on, or when
     /// this interrupted whoever has the locks that it takes.
     fn read_here(&self) -> Result<[u64; 3], i64> {
-        /// Enough for a holder on another CPU.
-        const TRIES: usize = 1024;
         if self.attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
             return Err(EOPNOTSUPP);
         }
@@ -536,12 +554,7 @@ impl PerfEventFile {
             if !here {
                 return Err(EINVAL);
             }
-            let state = (0..TRIES)
-                .find_map(|_| {
-                    core::hint::spin_loop();
-                    self.sched.try_lock()
-                })
-                .ok_or(EBUSY)?;
+            let state = narf_bpf::nmi::try_lock(&self.sched).ok_or(EBUSY)?;
             let on = if self.is_slot_event() {
                 state.slots[cpu].is_some()
             } else {
@@ -558,13 +571,10 @@ impl PerfEventFile {
                 let raw = if self.is_cgroup_clock() {
                     time_running
                 } else if self.is_task_software_clock() {
-                    // LINUX-GAP: it is found under a lock that the code which an
-                    // NMI interrupted may hold.
-                    if !narf_bpf::nmi::may_wait() {
-                        return Err(EBUSY);
-                    }
-                    // No child has a part in it.
-                    self.selected_task_time(target)
+                    // No child has a part in it. The registry's lock may be held
+                    // by the code that the program was called in.
+                    crate::task::try_with_task(target, |task| task.cputime.sample().total_ns())
+                        .ok_or(EBUSY)?
                 } else {
                     self.raw_count()
                 };
