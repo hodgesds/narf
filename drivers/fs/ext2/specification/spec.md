@@ -192,7 +192,9 @@ A device without `BlockFeature::Discard` fails the ioctl with
   asynchronous cache-fill future; the common FileOps fault bridge parks the
   caller on that fill's waker and retries after publication, never
   spin-polling a folio owned by another task. `fsync` writes back dirty pages
-  and flushes the device cache. `truncate` first publishes the smaller size
+  and flushes the device cache. `truncate` first brings the page that holds the
+  new end into the cache and keeps it there, waiting for memory if need be; if
+  that fails, the file stays as it was. It then publishes the smaller size
   and revokes every mapped page wholly beyond it, then zeroes the new last
   block's tail in the cache and on the device (`block_truncate_page`): with
   a journal as ordered data of the running transaction, which a shrinking
@@ -449,7 +451,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
   (`ext4_find_dest_de`). `RENAME_NOREPLACE` is decided the same way, by
   `dir_rename` under the lock: an existing new name is `AlreadyExists`
   (EEXIST), even one naming the source's inode, as `do_renameat2` refuses
-  before `vfs_rename`'s same-inode no-op.
+  before `vfs_rename`'s same-inode no-op. So are a move of a directory below
+  itself (`InvalidPath`, by the chain of ".." from the new parent), which the
+  VFS can compare as paths only, and a new parent that has been removed
+  (`NotFound`).
 - **Namespace changes keep a no-journal-safe order** (`dir_mut.rs`).
   - A new inode is written before its dirent, which is the commit. A
     failure before it clears the inode slot, then frees its data block.

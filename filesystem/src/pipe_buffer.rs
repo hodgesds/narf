@@ -44,7 +44,9 @@ impl OwnedPage {
     }
 
     fn allocate_uninit() -> Result<Self, ()> {
-        narf_memory::alloc_frame()
+        // Under the pipe's lock, which sleeps, as `alloc_page` waits under
+        // `pipe->mutex`.
+        narf_memory::reclaim::alloc_waiting(narf_memory::frame::alloc_frame_above_min)
             .map(|frame| Self { frame })
             .map_err(|_| ())
     }

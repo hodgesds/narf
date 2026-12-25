@@ -482,6 +482,66 @@ async fn oom_reaper_kthread() {
     }
 }
 
+/// Between two rounds of reclaim that free nothing: wait until `constraint` has
+/// memory, more than `written` pages were written, or nothing is left to write; for
+/// at most a tenth of a second (Linux `reclaim_throttle` with
+/// `VMSCAN_THROTTLE_WRITEBACK`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, written: u64) {
+    const STEP_MS: u64 = 5;
+    for _ in 0..100 / STEP_MS {
+        narf_time::sleep_ms(STEP_MS).await;
+        let (unwritten, now) = narf_userspace::oom::unwritten_file_pages();
+        if unwritten == 0
+            || now != written
+            || !narf_memory::reclaim::user_memory_is_short(constraint)
+        {
+            return;
+        }
+    }
+}
+
+/// A round of reclaim was in vain, and tasks that can use the nodes of
+/// `constraint` alone still wait for memory: give pages time to be written, and
+/// after enough such rounds have a process killed (`__alloc_pages_may_oom`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+async fn kswapd_out_of_memory(
+    constraint: narf_memory::reclaim::Constraint,
+    retries: &mut narf_memory::oom::ReclaimRetries,
+) {
+    let short = narf_memory::reclaim::user_memory_is_short;
+    let (unwritten, written) = narf_userspace::oom::unwritten_file_pages();
+    let worth_it = narf_memory::reclaim::could_reclaim_enough(constraint, unwritten);
+    if retries.again(worth_it, written) {
+        // Whoever waits tries again after this, and asks again if there is still
+        // nothing.
+        kswapd_wait_for_writes(constraint, written).await;
+        return;
+    }
+    // The OOM helper serializes policy across all node workers, then re-checks the
+    // same predicate that refused the allocation. It reaps the selected victim
+    // before another node may select one.
+    if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(constraint, short) {
+        let _ = writeln!(
+            console::Writer,
+            "  oom: Killed process pid={pid} to relieve memory pressure"
+        );
+    }
+    // Give the victim time to exit before the waiters try again (Linux
+    // `schedule_timeout_killable(1)`).
+    if short(constraint) {
+        narf_time::sleep_ms(1).await;
+    }
+}
+
 /// The per-node kswapd kthread (kswapd0, kswapd1, …) — the wakeable reclaimer NARF's watermarks
 /// launch. Linux's kswapd is event-driven: the allocator wakes it when a zone
 /// falls below its low watermark, and it reclaims until the zone is balanced at
@@ -510,9 +570,15 @@ async fn oom_reaper_kthread() {
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
     use narf_memory::memcg::MemcgStep;
+    use narf_memory::reclaim::Constraint;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
+    let mut retries = narf_memory::oom::ReclaimRetries::new();
+    // The same for tasks that a policy or a cpuset keeps to some nodes, and the
+    // nodes that were short last.
+    let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
+    let mut bound_to = Constraint::None;
     loop {
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
@@ -640,19 +706,56 @@ async fn kswapd_kthread(node: usize) {
         // failed allocation can request another bounded pass. Non-requested
         // nodes cannot consume this node-scoped signal before the failing node
         // has had its reclaim opportunity.
-        let oom_authority_live =
-            !oom_requires_waiter || request_ticket.is_some_and(reclaim_wait::has_waiter_for);
-        if oom_requested && oom_authority_live && total_freed == 0 {
-            // The OOM helper serializes policy across all node workers, then
-            // re-checks the same <=min predicate that refused the allocation.
-            // It reaps the selected victim before another node may select one.
-            if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(
-                narf_memory::reclaim::user_alloc_would_breach_reserve,
-            ) {
-                let _ = writeln!(
-                    console::Writer,
-                    "  oom: Killed process pid={pid} to relieve memory pressure"
-                );
+        // A task that may use some nodes only can be short of memory although the
+        // machine is not, and what was freed elsewhere is no help to it.
+        let short = narf_memory::reclaim::user_memory_is_short;
+        let shortage = if !oom_requested {
+            None
+        } else if !oom_requires_waiter && short(Constraint::None) {
+            Some(Constraint::None)
+        } else {
+            request_ticket.and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short))
+        };
+        match shortage {
+            Some(Constraint::None) => {
+                if total_freed == 0 {
+                    // The allocation could have used the memory of any node, and
+                    // pages in active use as well, so none may have some to give
+                    // back (Linux goes through the whole zonelist, down to
+                    // priority 0, first).
+                    total_freed = narf_memory::reclaim::reclaim_last_try(Constraint::None, 64);
+                }
+                if total_freed == 0 && short(Constraint::None) {
+                    kswapd_out_of_memory(Constraint::None, &mut retries).await;
+                } else {
+                    retries.restart();
+                }
+            }
+            Some(constraint) => {
+                bound_to = constraint;
+                let freed = narf_memory::reclaim::reclaim_last_try(constraint, 64);
+                if freed == 0 && short(constraint) {
+                    kswapd_out_of_memory(constraint, &mut bound_retries).await;
+                } else {
+                    bound_retries.restart();
+                }
+            }
+            None => {
+                if total_freed != 0 || !short(Constraint::None) {
+                    retries.restart();
+                }
+                // No waiter was found short. The request can come from one who does
+                // not wait, or not yet: a page of a file is refused inside the
+                // filesystem, and once more before the wait. So only room on the
+                // nodes ends the count.
+                if !short(bound_to) {
+                    bound_retries.restart();
+                }
+                if oom_requested && total_freed == 0 {
+                    // Refused without a shortage that shows: the waiters try again,
+                    // but not without a pause.
+                    narf_time::sleep_ms(1).await;
+                }
             }
         }
         // Complete only the allocation-pressure requests this cycle consumed.
@@ -3611,6 +3714,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -4213,6 +4317,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -4825,7 +4930,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         "  measured-boot: starting hardware attestation..."
                     );
 
-                    // SAFETY: Single-threaded boot path, statics populated in _start_rust.
+                    // SAFETY: `_start_rust` wrote both once, long before the
+                    // initcalls; since then they are only read, on any CPU.
                     #[allow(static_mut_refs)]
                     // TODO(narf): migrate this boot-time static to addr_of!/OnceCell
                     // SAFETY: Valid memory or trusted environment
@@ -6472,11 +6578,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Same reasoning as `install_shared_frame_hooks` above.
     narf_filesystem::install_caller_capable_hook(narf_userspace::handlers::caller_capable);
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
+    narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        narf_scheduler::release_boot_tasks();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -6526,7 +6634,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
 
     // Boot-smoke: real init flow + a real platform power-off.
-    // Drains queued async tasks (including measured-boot) for ~2 s so
+    // Lets the tasks of the initcalls (measured-boot) run for ~2 s so
     // the boot log surfaces, then enters ACPI S5 on x86_64 or invokes
     // PSCI SYSTEM_OFF on aarch64. The cargo narf `boot-smoke` subcommand
     // waits for QEMU to power off naturally + checks stdout for panic
@@ -6534,6 +6642,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "boot-smoke")]
     {
         let _ = writeln!(console::Writer, "  boot-smoke: draining tasks...");
+        narf_scheduler::release_boot_tasks();
         // Same async-runtime spin pattern as run_async_demo, capped
         // at ~2 seconds so the boot log is fully emitted.
         let deadline = narf_time::Deadline::after_ms(2_000);
@@ -6668,6 +6777,32 @@ fn init_hpet_and_calibrate_tsc() {
             console::Writer,
             "  tsc: calibration failed — running in raw-tick units"
         );
+    }
+}
+
+/// `kthreads=any|boot`: where a kernel task runs whose spawner names no CPU
+/// ([`narf_scheduler::set_kthreads_default`]). To be read before the first
+/// spawn.
+///
+/// A kernel-test boot takes `boot` unless told otherwise. Tests run their own
+/// CPU's queue by hand and look at what they spawned there, also where they
+/// turn work stealing on, and none of them expects the tasks that the drivers
+/// spawned at boot to run on another CPU meanwhile.
+#[inline(never)]
+fn init_kthreads_default() {
+    let default = if cfg!(feature = "kernel-test") {
+        "boot"
+    } else {
+        "any"
+    };
+    let name = narf_boot::args().value("kthreads").unwrap_or(default);
+    if narf_scheduler::set_kthreads_default(name) {
+        if name != default {
+            let _ = writeln!(console::Writer, "  kthreads: {name}");
+        }
+    } else {
+        let _ = writeln!(console::Writer, "  kthreads: unknown value {name}");
+        let _ = narf_scheduler::set_kthreads_default(default);
     }
 }
 
@@ -6960,6 +7095,10 @@ fn run_async_demo() -> ! {
         console::Writer,
         "  scheduler: spawning 1 task, running to completion"
     );
+    // The initcalls and all that a task may count on after them are done, also
+    // where one failed: from here on this CPU serves its queue, and the others
+    // take a share of it.
+    narf_scheduler::release_boot_tasks();
     narf_scheduler::run_until_empty();
 
     let _ = writeln!(
@@ -6979,13 +7118,12 @@ fn run_async_demo() -> ! {
         let _ = writeln!(console::Writer, "  timer IRQs delivered: {} ticks", ticks);
     }
 
-    // Interactive boot (FB up → cursor pump + USB HID supervisor
-    // are alive): switch to run_forever so timer/IRQ wakes resume
-    // polling instead of exiting. Without this the kernel would
-    // proceed to the exit-kernel path and tear down still-live
-    // tasks. Headless boots (no FB) fall through to the existing
-    // 5 s pause + exit_kernel path.
-    if interactive {
+    // `run_until_empty` returns when nothing is left on THIS CPU. The tasks
+    // of a running system (init, drivers, reclaim workers) may all live on
+    // others just now, so go on as Linux's `cpu_startup_entry` does while any
+    // task lives, and wait for work here. Only a boot without any falls
+    // through to the 5 s pause and `exit_kernel`.
+    if interactive || narf_scheduler::total_task_count() > 0 {
         let _ = writeln!(
             console::Writer,
             "  Stage 1 exit-gate demo complete; entering interactive run_forever"
@@ -7330,16 +7468,16 @@ fn boot_userspace_init() {
             pid.raw(),
             entry
         );
-        // Boot-init's initial user tasks (init / getty / the login
-        // shell) stay BOOT-pinned: they live on the console / tty /
-        // job-control path, which isn't SMP-hardened (un-locked shared
-        // state, output-ordering the gates assert on). Their fork/exec
-        // CHILDREN — the actual workload — spawn with `user_task()` and
-        // migrate freely (see do_clone3 / sys_fork). `unthrottled()` is
-        // the BOOT-pinned spec.
+        // On the boot CPU, which is still in this function: the task must not
+        // run before its pid, cgroup and name are registered below, and the
+        // in-tree init has to have printed its report before getty prints the
+        // prompt that `smoke musl-demo` waits for on the same serial line. An
+        // installed init has neither need and runs on any CPU
+        // (`spawn_rooted_pid1`), and so do the children of these tasks
+        // (`do_clone3`, `sys_fork`).
         let tid = narf_userspace::user_task::spawn_user_process(
             proc,
-            narf_scheduler::TaskSpec::unthrottled(),
+            narf_scheduler::TaskSpec::boot_cpu(),
         );
         // Register PID <-> TID mapping so syscalls like kill(pid) work.
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
@@ -7865,6 +8003,15 @@ fn boot_userspace_init() {
                 (
                     "sigwake_wait_glibc",
                     narf_verification::NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF,
+                ),
+                // SA_RESTART for a wait for a child, and sa_mask.
+                (
+                    "sigaction_wait_smoke",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_ELF,
+                ),
+                (
+                    "sigaction_wait_glibc",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF,
                 ),
                 // flock(2) release on last close / exec CLOEXEC / fork share,
                 // per-inode conflicts (fish's history lock), musl + glibc.

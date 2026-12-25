@@ -177,7 +177,9 @@ microseconds) instead of generating an interrupt for every received frame.
 Registering an e1000 opts that interface into the stack's bounded software GRO
 path; the driver flushes held flows at RX-ring quiescence. GRO selection is
 per-interface, so another NIC sharing the CPU bypasses GRO unless its own RX
-poll loop also opts in and supplies a completion flush.
+poll loop also opts in and supplies a completion flush. The polled receive
+pumps of vmxnet3, mlx4 and mlx5 opt in too and flush at the end of each pass,
+before they sleep (`napi_complete_done`).
 
 For Ethernet/IPv4/TCP, e1000 advertises a bounded 64 KiB TSO frame. The public
 `TxContextDesc::ipv4_tso` constructor encodes the 8254x context descriptor;
@@ -236,8 +238,14 @@ softirq-context pump (net spec §3, "Receive pumps in softirq context"):
 Interactive class, one bounded `softirq_run` per interrupt, the vector
 re-enabled (ITR update, then EIMS) only when a poll leaves the ring empty,
 and a Default-class deferral task on the same CPU for work left after the
-softirq bound. igb (vector on the probe CPU) and e1000 (vector on the boot
-CPU) receive pumps follow the same model. The frame-ring transmit consumer and the 10 ms
+softirq bound. The igb, e1000, e100, genet and Atlantic (its PTP queue too) receive
+pumps follow the same model. The pump of a NIC with a vector but
+without softirq bounds (i40e, r8169, rtl8125) is an irq thread of that vector;
+the pumps of a NIC that polls (atheros, forcedeth, ixgbe, mlx4, mlx5, rtl8126,
+rtl8127, rtl8139, tg3, vmxnet3) share one CPU for the device, picked when it
+comes up. `narf_net::napi::PollGate` keeps a pump out while reset, suspend or
+resume runs on another CPU. Transmit consumers, link, service and recovery
+tasks run on any CPU. The frame-ring transmit consumer and the 10 ms
 maintenance worker have no queue locality and are spawned with
 `TaskSpec::kernel_any()`, never on the boot CPU by default.
 
@@ -1173,6 +1181,34 @@ gives `ethtool` link settings, registers, the EEPROM (read and write, magic
 packet). A function that reads as all-ones is treated as gone. Suspend and
 shutdown stop the device and arm wake-up; resume restores configuration
 space and restarts what was running.
+
+### ENA (Amazon Elastic Network Adapter)
+
+`narf-drivers-net-ena` exposes `register()`; the facade registers it as the
+`ena` initcall after `e1000`. It is a derived work of Linux v6.8
+`drivers/net/ethernet/amazon/ena/` and binds the five ids of `ena_pci_tbl`.
+
+- **Commands.** One admin queue of 32 commands and one event queue of 16
+  entries. Commands complete by the management interrupt, or by polling until
+  it is on. The driver negotiates the features the device lists and refuses a
+  controller older than 0.0.1.
+- **Queues.** A transmit and a receive queue per CPU, up to the device's
+  limits and its MSI-X vectors; vector 0 is the management interrupt. With
+  low-latency queues, descriptors and the first 96 (or 224) bytes of a frame
+  are written to the device's memory, whose BAR is mapped write-combining.
+- **Offloads.** TCP segmentation for IPv4 and IPv6 and IPv4 checksums as the
+  device offers them; a checksum it cannot do is finished in software. The
+  receive hash and its table follow `ethtool -X`.
+- **Watch.** Once a second: keep-alives (six seconds), transmits that never
+  completed (more than 128 of them, or a lost interrupt), empty receive rings
+  and a stuck admin queue. Each ends in a reset with the reason the device is
+  told; queues, table, moderation and counters outlive it.
+- **XDP.** `XDP_TX` and `ndo_xdp_xmit` use a second set of transmit queues, so
+  at most half of the device's queues can carry channels, and the MTU is
+  limited to 3498 bytes while a program is attached.
+
+`drivers/net/core/src/dim.rs` holds the adaptive interrupt moderation
+(`net_dim`), for any driver that counts its interrupts, packets and bytes.
 
 ### Wired module bring-up (RTL8139)
 

@@ -26,7 +26,8 @@ use alloc::{sync::Arc, vec::Vec};
 use narf_acpi::SdtHeader;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::sync::{contention_yield, execution_owner, ExecutionOwner, MAX_INDEFINITE_WAIT_MS};
+use crate::interpreter::WAIT_MS;
+use crate::sync::{execution_owner, wait_until, ExecutionOwner};
 use crate::AmlError;
 
 /// `sizeof(struct acpi_table_header)`.
@@ -73,6 +74,7 @@ pub(crate) struct LoadSerial;
 impl Drop for LoadSerial {
     fn drop(&mut self) {
         *LOADING.lock() = None;
+        crate::sync::released();
     }
 }
 
@@ -81,35 +83,26 @@ pub(crate) fn serial_held_by(owner: ExecutionOwner) -> bool {
     *LOADING.lock() == Some(owner)
 }
 
-/// Wait for the running load to end, for as long as for an AML mutex with no
-/// timeout ([`MAX_INDEFINITE_WAIT_MS`]); past that the evaluation is aborted.
+/// Wait for a running load, which needs the interpreter to finish: this gives
+/// it up meanwhile. Past [`WAIT_MS`] the evaluation is aborted.
 pub(crate) fn serialize() -> Result<LoadSerial, AmlError> {
-    serialize_until(narf_time::Deadline::after_ms(MAX_INDEFINITE_WAIT_MS))
+    serialize_until(narf_time::Deadline::after_ms(WAIT_MS))
 }
 
 fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError> {
     let owner = execution_owner();
-    let taken = narf_scheduler::responsive_spin_until(
-        || {
-            {
-                let mut loading = LOADING.lock();
-                if loading.is_none() {
-                    *loading = Some(owner);
-                    return true;
-                }
-            }
-            if !deadline.expired() {
-                contention_yield();
-            }
-            false
-        },
-        deadline,
-    );
-    if taken {
-        Ok(LoadSerial)
-    } else {
-        Err(AmlError::ExecutionLimit)
-    }
+    // Made with the claim, so that it is given back when the wait fails after
+    // it: the caller may not get the interpreter again.
+    let mut serial = None;
+    wait_until(u16::MAX, deadline, || {
+        let mut loading = LOADING.lock();
+        if loading.is_none() {
+            *loading = Some(owner);
+            serial = Some(LoadSerial);
+        }
+        Ok(serial.is_some())
+    })?;
+    serial.ok_or(AmlError::ExecutionLimit)
 }
 
 /// Register the install handler and return the tables installed before it,
@@ -332,7 +325,7 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     drop(serial);
     // The table is installed whether or not its objects loaded.
     if let Some((hook, bytes)) = report {
-        hook(bytes);
+        crate::interpreter::unlocked(|| hook(bytes))?;
     }
     if result.is_ok() {
         crate::gpe::table_loaded();

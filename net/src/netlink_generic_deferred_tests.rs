@@ -669,3 +669,58 @@ kernel_test_in!(
     "net/generic_deferred",
     terminal_publication_rechecks_family_authority_after_a_response_delivery
 );
+
+/// Two requests of a socket whose tasks run in the wrong order still reach the
+/// driver in the order they were sent; a place given up holds nobody.
+fn deferred_work_starts_in_request_order() -> TestResult {
+    static ORDER: IrqSafeSpinLock<StartOrder> = IrqSafeSpinLock::new(StartOrder::new());
+    let first = Arc::new(NativeReceipt::default());
+    let second = Arc::new(NativeReceipt::default());
+    let third = Arc::new(NativeReceipt::default());
+    let start = |receipt: &Arc<NativeReceipt>| {
+        let gate = Gate(receipt.clone(), 0);
+        Box::pin(start_in_order(
+            StartPlace::take(&ORDER),
+            Box::pin(async move {
+                let _ = gate.await;
+            }),
+        ))
+    };
+    let polls = |receipt: &Arc<NativeReceipt>| receipt.polls.load(Ordering::Acquire);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut one = start(&first);
+    let mut two = start(&second);
+    let given_up = StartPlace::take(&ORDER);
+    let mut three = start(&third);
+    if two.as_mut().poll(&mut cx).is_ready() || polls(&second) != 0 {
+        return TestResult::Fail("a later request overtook an earlier one");
+    }
+    drop(given_up);
+    if three.as_mut().poll(&mut cx).is_ready() || polls(&third) != 0 {
+        return TestResult::Fail("a place given up let later work start too early");
+    }
+    // The first has started, though it is not done: the second may start.
+    let _ = one.as_mut().poll(&mut cx);
+    let _ = two.as_mut().poll(&mut cx);
+    if polls(&first) != 1 || polls(&second) != 1 {
+        return TestResult::Fail("work did not start in its turn");
+    }
+    let _ = three.as_mut().poll(&mut cx);
+    if polls(&third) != 1 {
+        return TestResult::Fail("a place given up kept later work waiting");
+    }
+    for receipt in [&first, &second, &third] {
+        receipt.ready.store(true, Ordering::Release);
+    }
+    if one.as_mut().poll(&mut cx).is_pending()
+        || two.as_mut().poll(&mut cx).is_pending()
+        || three.as_mut().poll(&mut cx).is_pending()
+    {
+        return TestResult::Fail("started work did not finish");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/generic_deferred",
+    deferred_work_starts_in_request_order
+);

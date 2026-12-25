@@ -186,8 +186,8 @@ kernel_test_in!("memory/slab_large", smoke_slab_oversized_request_is_refused);
 
 /// A request above the largest block that would bring free memory under the
 /// `high` watermark plus the lowmem reserve is refused; the same request is
-/// served once the mark is back where it was. That bound is reached before the
-/// one at which the frame allocator itself refuses.
+/// served once the mark is back where it was. That bound is reached before user
+/// memory is refused.
 fn smoke_slab_large_request_keeps_the_reserve() -> TestResult {
     if !enough_memory() {
         return TestResult::Skip("not enough free memory");

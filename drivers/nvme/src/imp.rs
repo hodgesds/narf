@@ -6462,7 +6462,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
 /// never came free, in which case it was not touched).
 pub fn remove_controller(instance: u32, cap: &Cap<BusDeviceCap, Write>) -> Option<bool> {
     let slot = slot_of(instance)?;
-    slot.removed.store(true, Ordering::Release);
+    // Before the withdrawal, so that a `republish` that runs meanwhile sees it.
+    slot.removed.store(true, Ordering::SeqCst);
     slot.held.release();
     withdraw_controller_publications(instance);
     // The slot is already refusing new requests. If the in-flight one
@@ -6615,7 +6616,6 @@ fn rescan_held(
     slot: &'static InstalledController,
     mut ctrl: ControllerGuard,
 ) -> Result<(), NvmeError> {
-    let instance = slot.instance;
     if slot.removed.load(Ordering::Acquire) {
         return Err(NvmeError::NotReady);
     }
@@ -6629,9 +6629,24 @@ fn rescan_held(
     let authority = narf_bus::bootstrap_registry_authority();
     let (_handle, cap) = narf_bus::claim_device_cap(&authority, device.addr)
         .map_err(|_| NvmeError::ControllerFailed)?;
-    withdraw_controller_publications(instance);
-    register_controller(instance, device, cap);
+    republish(slot, device, cap);
     Ok(())
+}
+
+/// Replace a controller's publications by its present namespace set. A
+/// removal on another CPU may have withdrawn them in between: then nothing of
+/// the controller stays registered.
+fn republish(
+    slot: &'static InstalledController,
+    device: narf_bus::BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+) {
+    withdraw_controller_publications(slot.instance);
+    register_controller(slot.instance, device, cap);
+    // `remove_controller` marks the slot before it withdraws.
+    if slot.removed.load(Ordering::SeqCst) {
+        withdraw_controller_publications(slot.instance);
+    }
 }
 
 /// [`recover_slot`] under a gate the caller already holds. Returns the
@@ -6686,8 +6701,7 @@ fn recover_held(
             if report.namespaces_changed {
                 // Re-publication takes the gate itself.
                 drop(ctrl);
-                withdraw_controller_publications(instance);
-                register_controller(instance, device, cap);
+                republish(slot, device, cap);
                 let _ = writeln!(
                     narf_console::Writer,
                     "nvme: {name}: recovered; namespace set changed, re-published"
@@ -6798,8 +6812,7 @@ fn aer_poll_instance(instance: u32) {
     let Ok((_handle, cap)) = narf_bus::claim_device_cap(&authority, device.addr) else {
         return;
     };
-    withdraw_controller_publications(instance);
-    register_controller(instance, device, cap);
+    republish(slot, device, cap);
     let _ = writeln!(
         narf_console::Writer,
         "nvme: {}: namespace set changed (AER), re-published",

@@ -45,6 +45,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::ip_output::{get_random_u32, get_random_u32_below};
+use crate::local_ports::{LocalPorts, PortSet};
+
 /// Which alternative protocol an endpoint speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AltKind {
@@ -102,9 +105,6 @@ const SKB_OVERHEAD: usize = 576;
 const VMCI_MAX_DG_PAYLOAD_SIZE: usize = 17 * 4096 - 24;
 /// `sk_sndbuf` and `sk_rcvbuf` of a new socket (`sysctl_wmem_default`).
 const DEFAULT_BUFFER: usize = 212_992;
-/// The first and the number of the ports that a socket gets without asking.
-const FIRST_AUTO_PORT: u32 = 49_152;
-const AUTO_PORTS: u32 = 16_384;
 /// `VSOCK_DEFAULT_BUFFER_SIZE` (net/vmw_vsock/af_vsock.c).
 const VSOCK_DEFAULT_BUFFER_SIZE: u64 = 256 * 1024;
 
@@ -275,38 +275,91 @@ impl Endpoint {
 /// The endpoints by their id.
 type Registry = BTreeMap<u32, Endpoint>;
 
-/// A port of (`net_ns_id`, `addr`) that nobody has: the first one from a place
-/// that depends on the endpoint.
-fn free_port(g: &Registry, kind: AltKind, id: u32, net_ns_id: u64, addr: u32) -> Option<u32> {
-    let taken: BTreeSet<u32> = g
+/// `LAST_RESERVED_PORT` of vsock: the ports up to it need
+/// CAP_NET_BIND_SERVICE.
+pub const VSOCK_LAST_RESERVED_PORT: u32 = 1023;
+/// Where the search for a vsock port goes on; 0 before the first one.
+static VSOCK_PORT: AtomicU32 = AtomicU32::new(0);
+
+/// `__vsock_bind_connectible` without a port: a random one at first, and then
+/// the next one that is not `taken`.
+fn pick_vsock_port(taken: impl Fn(u32) -> bool) -> Option<u32> {
+    const FIRST: u32 = VSOCK_LAST_RESERVED_PORT + 1;
+    const MAX_PORT_RETRIES: u32 = 24;
+    // ENDPOINTS is locked, so nobody else counts.
+    let mut port = match VSOCK_PORT.load(Ordering::Relaxed) {
+        0 => FIRST + get_random_u32_below(u32::MAX - FIRST),
+        next => next,
+    };
+    let mut found = None;
+    for _ in 0..MAX_PORT_RETRIES {
+        // VMADDR_PORT_ANY is no port.
+        if port < FIRST || port == u32::MAX {
+            port = FIRST;
+        }
+        let candidate = port;
+        port += 1;
+        if !taken(candidate) {
+            found = Some(candidate);
+            break;
+        }
+    }
+    VSOCK_PORT.store(port, Ordering::Relaxed);
+    found
+}
+
+/// The port the kernel gives endpoint `id` at `addr` of `net_ns_id`, one that
+/// nobody has there: of `ports` for the IP protocols (`sctp_get_port_local`,
+/// `inet_csk_find_open_port`, or for a `connecting` one `__inet_hash_connect`),
+/// any but the reserved ones for vsock.
+fn pick_port(
+    g: &Registry,
+    id: u32,
+    net_ns_id: u64,
+    addr: u32,
+    ports: &LocalPorts,
+    connecting: bool,
+) -> Option<u32> {
+    let kind = g.get(&id)?.kind;
+    let others = g
         .values()
-        .filter(|e| e.id != id && e.is_bound_to(kind, net_ns_id, addr, e.port))
-        .map(|e| e.port)
-        .collect();
-    (0..AUTO_PORTS)
-        .map(|step| FIRST_AUTO_PORT + id.wrapping_add(step) % AUTO_PORTS)
-        .find(|port| !taken.contains(port))
+        .filter(|e| e.id != id && e.is_bound_to(kind, net_ns_id, addr, e.port));
+    if kind.is_vsock() {
+        let taken: BTreeSet<u32> = others.map(|e| e.port).collect();
+        return pick_vsock_port(|port| taken.contains(&port));
+    }
+    let mut taken = PortSet::default();
+    others.for_each(|e| taken.insert(e.port as u16));
+    let port = if kind == AltKind::Sctp {
+        ports.udp_port(|port| taken.contains(port))
+    } else if connecting {
+        let start = (u64::from(get_random_u32()) << 32) | u64::from(get_random_u32());
+        ports.connect_port(start, |port| taken.contains(port))
+    } else {
+        ports.bind_port(false, |port, _| taken.contains(port))
+    };
+    port.map(u32::from)
 }
 
 /// Give endpoint `id` a name if it has none, so that its peer can answer
-/// (`vsock_auto_bind`, `inet_autobind`).
-fn autobind(g: &mut Registry, id: u32, net_ns_id: u64) -> Result<(), i32> {
-    let me = g.get(&id).ok_or(EINVAL)?;
+/// (`vsock_auto_bind`, `inet_autobind`). `None` when no port is left.
+fn autobind(g: &mut Registry, id: u32, net_ns_id: u64, ports: &LocalPorts) -> Option<()> {
+    let me = g.get(&id)?;
     if me.port != 0 {
-        return Ok(());
+        return Some(());
     }
     let addr = match me.addr {
         0 if me.kind.is_vsock() => 1, // VMADDR_CID_LOCAL
         0 => 0x7f00_0001,
         addr => addr,
     };
-    let port = free_port(g, me.kind, id, net_ns_id, addr).ok_or(EADDRNOTAVAIL)?;
-    let me = g.get_mut(&id).ok_or(EINVAL)?;
+    let port = pick_port(g, id, net_ns_id, addr, ports, true)?;
+    let me = g.get_mut(&id)?;
     me.net_ns_id = net_ns_id;
     me.addr = addr;
     me.port = port;
     me.bound = true;
-    Ok(())
+    Some(())
 }
 
 /// A copy of a message to queue, made before the registry is locked.
@@ -499,8 +552,14 @@ pub fn alt_create(kind: AltKind) -> u32 {
     id
 }
 
-/// Bind to (addr, port) of `net_ns_id`; port 0 picks an ephemeral port.
-pub fn alt_bind(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<u32, i32> {
+/// Bind to (addr, port) of `net_ns_id`; port 0 picks one of `ports`.
+pub fn alt_bind(
+    id: u32,
+    net_ns_id: u64,
+    addr: u32,
+    port: u32,
+    ports: &LocalPorts,
+) -> Result<u32, i32> {
     let mut g = ENDPOINTS.lock();
     let ep = g.get(&id).ok_or(EINVAL)?;
     let (kind, already) = (ep.kind, ep.bound || ep.peer.is_some());
@@ -510,7 +569,7 @@ pub fn alt_bind(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<u32, i3
         return Err(EINVAL);
     }
     let port = if port == 0 {
-        free_port(&g, kind, id, net_ns_id, addr).ok_or(if kind.is_vsock() {
+        pick_port(&g, id, net_ns_id, addr, ports, false).ok_or(if kind.is_vsock() {
             EADDRNOTAVAIL // `__vsock_bind_connectible`
         } else {
             EADDRINUSE
@@ -545,8 +604,15 @@ pub fn alt_listen(id: u32, backlog: usize) -> Result<(), i32> {
 
 /// Connect to a listener / bound dgram endpoint of `net_ns_id`; the
 /// caller made sure that `addr` is a local address there. Creates the
-/// accepted peer endpoint for stream kinds.
-pub fn alt_connect(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<(), i32> {
+/// accepted peer endpoint for stream kinds. An unbound endpoint is given one
+/// of `ports`.
+pub fn alt_connect(
+    id: u32,
+    net_ns_id: u64,
+    addr: u32,
+    port: u32,
+    ports: &LocalPorts,
+) -> Result<(), i32> {
     let mut g = ENDPOINTS.lock();
     let me = g.get(&id).ok_or(EINVAL)?;
     let kind = me.kind;
@@ -572,7 +638,7 @@ pub fn alt_connect(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<(), 
         // Datagram connect just records the peer. DCCP, though its
         // data is datagrams, is connection-oriented and queues an
         // accepted endpoint below like the stream kinds.
-        autobind(&mut g, id, net_ns_id)?;
+        autobind(&mut g, id, net_ns_id, ports).ok_or(EADDRNOTAVAIL)?;
         if let Some(ep) = g.get_mut(&id) {
             ep.peer = Some(listener_id);
         }
@@ -605,7 +671,11 @@ pub fn alt_connect(id: u32, net_ns_id: u64, addr: u32, port: u32) -> Result<(), 
         vsock: listener.vsock,
         ..Endpoint::new(accepted_id, kind)
     };
-    autobind(&mut g, id, net_ns_id)?;
+    autobind(&mut g, id, net_ns_id, ports).ok_or(match kind {
+        // `sctp_autobind` failing is EAGAIN.
+        AltKind::Sctp => EAGAIN,
+        _ => EADDRNOTAVAIL,
+    })?;
     g.insert(accepted_id, accepted);
     if let Some(ep) = g.get_mut(&id) {
         ep.peer = Some(accepted_id);
@@ -688,13 +758,14 @@ pub fn alt_send(id: u32, data: &[u8]) -> Result<usize, i32> {
 }
 
 /// Send a datagram to the (addr, port) peer of `net_ns_id`, a local
-/// address there.
+/// address there. An unbound endpoint is given one of `ports`.
 pub fn alt_sendto(
     id: u32,
     net_ns_id: u64,
     addr: u32,
     port: u32,
     data: &[u8],
+    ports: &LocalPorts,
 ) -> Result<usize, i32> {
     let (kind, sndbuf) = kind_and_sndbuf(id).ok_or(EINVAL)?;
     let message = message_to_queue(kind, data, sndbuf)?;
@@ -710,7 +781,11 @@ pub fn alt_sendto(
         .map(|e| e.id)
         .ok_or(ECONNREFUSED)?;
     // So that the receiver can reply (`vsock_dgram_sendmsg`, `inet_autobind`).
-    autobind(&mut g, id, net_ns_id)?;
+    autobind(&mut g, id, net_ns_id, ports).ok_or(if kind.is_vsock() {
+        EADDRNOTAVAIL
+    } else {
+        EAGAIN
+    })?;
     queue_message(&mut g, id, peer, message)?;
     Ok(data.len())
 }
@@ -1010,13 +1085,14 @@ mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_alt_proto() -> TestResult {
+        let ports = LocalPorts::of(0, 0);
         // Vsock stream loopback.
         let listener = alt_create(AltKind::VsockStream);
-        if alt_bind(listener, 0, 1, 5201).is_err() || alt_listen(listener, 4).is_err() {
+        if alt_bind(listener, 0, 1, 5201, &ports).is_err() || alt_listen(listener, 4).is_err() {
             return TestResult::Fail("vsock bind/listen");
         }
         let client = alt_create(AltKind::VsockStream);
-        if alt_connect(client, 0, 2, 5201).is_err() {
+        if alt_connect(client, 0, 2, 5201, &ports).is_err() {
             return TestResult::Fail("vsock connect to host CID");
         }
         let Ok(server) = alt_accept(listener) else {
@@ -1031,10 +1107,10 @@ mod kernel_smoke {
         }
         // SCTP message boundaries.
         let sctp_l = alt_create(AltKind::Sctp);
-        let _ = alt_bind(sctp_l, 0, 0x7f00_0001, 5000);
+        let _ = alt_bind(sctp_l, 0, 0x7f00_0001, 5000, &ports);
         let _ = alt_listen(sctp_l, 4);
         let sctp_c = alt_create(AltKind::Sctp);
-        if alt_connect(sctp_c, 0, 0x7f00_0001, 5000).is_err() {
+        if alt_connect(sctp_c, 0, 0x7f00_0001, 5000, &ports).is_err() {
             return TestResult::Fail("sctp connect");
         }
         let Ok(sctp_s) = alt_accept(sctp_l) else {
@@ -1053,10 +1129,12 @@ mod kernel_smoke {
         // bind is EINVAL; connect(AF_UNSPEC) dissolves the peer.
         let dg_a = alt_create(AltKind::VsockDgram);
         let dg_b = alt_create(AltKind::VsockDgram);
-        if alt_bind(dg_b, 0, 1, 5202).is_err() || alt_bind(dg_b, 0, 1, 5203) != Err(EINVAL) {
+        if alt_bind(dg_b, 0, 1, 5202, &ports).is_err()
+            || alt_bind(dg_b, 0, 1, 5203, &ports) != Err(EINVAL)
+        {
             return TestResult::Fail("vsock dgram bind / double bind");
         }
-        if alt_sendto(dg_a, 0, 2, 5202, b"dg!").is_err() {
+        if alt_sendto(dg_a, 0, 2, 5202, b"dg!", &ports).is_err() {
             return TestResult::Fail("vsock dgram sendto host CID");
         }
         let Ok(peeked) = alt_recv_from(dg_b, &mut buf, true) else {
@@ -1068,7 +1146,7 @@ mod kernel_smoke {
         {
             return TestResult::Fail("vsock dgram peek/source");
         }
-        if alt_connect(dg_a, 0, 1, 5202).is_err()
+        if alt_connect(dg_a, 0, 1, 5202, &ports).is_err()
             || alt_info(dg_a).and_then(|i| i.peer).is_none()
             || alt_disconnect(dg_a).is_err()
             || alt_info(dg_a).and_then(|i| i.peer).is_some()
@@ -1085,10 +1163,13 @@ mod kernel_smoke {
     /// a connection keeps what its peer sent before it closed.
     fn smoke_alt_messages_of_closed_senders() -> TestResult {
         const PORT: u32 = 5211;
+        let ports = LocalPorts::of(0, 0);
         let message = [0x5au8; 1000];
         let mut buf = [0u8; 1000];
         let receiver = alt_create(AltKind::Sctp);
-        if alt_bind(receiver, 0, 0x7f00_0001, PORT).is_err() || alt_listen(receiver, 4).is_err() {
+        if alt_bind(receiver, 0, 0x7f00_0001, PORT, &ports).is_err()
+            || alt_listen(receiver, 4).is_err()
+        {
             return TestResult::Fail("sctp bind/listen");
         }
         /// Send until one fails: how many went, and the errno.
@@ -1102,7 +1183,7 @@ mod kernel_smoke {
         }
         for _ in 0..20 {
             let sender = alt_create(AltKind::Sctp);
-            let (sent, errno) = fill(|| alt_sendto(sender, 0, 0x7f00_0001, PORT, &message));
+            let (sent, errno) = fill(|| alt_sendto(sender, 0, 0x7f00_0001, PORT, &message, &ports));
             alt_close(sender);
             if sent == 0 || errno != EAGAIN {
                 return TestResult::Fail("a sender did not fill its buffer");
@@ -1117,7 +1198,7 @@ mod kernel_smoke {
         }
 
         let client = alt_create(AltKind::Sctp);
-        if alt_connect(client, 0, 0x7f00_0001, PORT).is_err() {
+        if alt_connect(client, 0, 0x7f00_0001, PORT, &ports).is_err() {
             return TestResult::Fail("sctp connect");
         }
         let Ok(server) = alt_accept(receiver) else {
@@ -1141,21 +1222,25 @@ mod kernel_smoke {
     /// A port that the program does not choose is one that nobody has, and a
     /// listener takes one connection more than its backlog.
     fn smoke_alt_automatic_port_and_backlog() -> TestResult {
+        const PORT: u32 = 5221;
         let holder = alt_create(AltKind::VsockStream);
         let other = alt_create(AltKind::VsockSeqpacket);
-        let first_choice = FIRST_AUTO_PORT + other % AUTO_PORTS;
-        if alt_bind(holder, 0, 1, first_choice).is_err() {
+        let ports = LocalPorts::of(0, 0);
+        if alt_bind(holder, 0, 1, PORT, &ports).is_err() {
             return TestResult::Fail("vsock bind");
         }
-        let chosen = alt_bind(other, 0, 1, 0);
-        if chosen.is_err() || chosen == Ok(first_choice) {
+        // The search comes to the holder's port first.
+        let next = VSOCK_PORT.swap(PORT, Ordering::Relaxed);
+        let chosen = alt_bind(other, 0, 1, 0, &ports);
+        VSOCK_PORT.store(next, Ordering::Relaxed);
+        if chosen.is_err() || chosen == Ok(PORT) {
             return TestResult::Fail("an automatic port that another socket has");
         }
         let _ = alt_listen(holder, 0);
         let clients = [(); 2].map(|()| alt_create(AltKind::VsockStream));
-        let first = alt_connect(clients[0], 0, 1, first_choice);
-        let second = alt_connect(clients[1], 0, 1, first_choice);
-        let kind = alt_connect(other, 0, 1, first_choice);
+        let first = alt_connect(clients[0], 0, 1, PORT, &ports);
+        let second = alt_connect(clients[1], 0, 1, PORT, &ports);
+        let kind = alt_connect(other, 0, 1, PORT, &ports);
         for id in [holder, other, clients[0], clients[1]] {
             alt_close(id);
         }
@@ -1168,4 +1253,42 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("net/alt-proto", smoke_alt_automatic_port_and_backlog);
+
+    /// Endpoints of the IP protocols are given ports of the range, each its
+    /// own; vsock ones ports above the reserved ones.
+    fn smoke_alt_proto_picks_ports_of_the_range() -> TestResult {
+        let ports = LocalPorts::of(0, 40000 | (40003 << 16));
+        for kind in [AltKind::Sctp, AltKind::Dccp, AltKind::Mptcp] {
+            let mut ids = Vec::new();
+            let mut given = Vec::new();
+            for _ in 0..5 {
+                let id = alt_create(kind);
+                ids.push(id);
+                given.push(alt_bind(id, 0, 0x7f00_0001, 0, &ports));
+            }
+            for id in ids {
+                alt_close(id);
+            }
+            if given.pop() != Some(Err(EADDRINUSE)) {
+                return TestResult::Fail("a fifth endpoint was given one of four ports");
+            }
+            given.sort_unstable();
+            if given != [Ok(40000), Ok(40001), Ok(40002), Ok(40003)] {
+                return TestResult::Fail("the endpoints did not get the ports of the range");
+            }
+        }
+        let ids = [AltKind::VsockStream; 2].map(alt_create);
+        let given = ids.map(|id| alt_bind(id, 0, 1, 0, &ports));
+        for id in ids {
+            alt_close(id);
+        }
+        let [Ok(first), Ok(second)] = given else {
+            return TestResult::Fail("a vsock endpoint was given no port");
+        };
+        if first.min(second) <= VSOCK_LAST_RESERVED_PORT || first == second {
+            return TestResult::Fail("vsock endpoints were not given free ports of their own");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/alt-proto", smoke_alt_proto_picks_ports_of_the_range);
 }
