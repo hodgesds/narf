@@ -4,7 +4,8 @@
 
 //! Macvlan devices (`drivers/net/macvlan.c`): creation over a
 //! lower device through the `macvlan` rtnl kind, mode parsing,
-//! TX forwarding, and deletion.
+//! deletion, what each mode receives and sends, the address and
+//! receive mode on the lower device, and its events.
 
 #![allow(dead_code)]
 
@@ -45,7 +46,7 @@ fn smoke_macvlan_create_xmit_delete() -> TestResult {
             ifname: Some(DEV),
             ..LinkReq::default()
         };
-        if (ops.validate)(&no_lower, None) != Err(22) {
+        if (ops.newlink)(&no_lower, None) != Err(22) {
             return Err("macvlan without lower not -EINVAL");
         }
         // Bad mode: -EINVAL. IFLA_MACVLAN_MODE=1, value 3.
@@ -82,7 +83,7 @@ fn smoke_macvlan_create_xmit_delete() -> TestResult {
         }
         // fill_info reports bridge mode.
         let info = (ops.fill_info)(DEV).ok_or("macvlan fill_info")?;
-        if info.len() != 8
+        if info.len() != 16
             || u32::from_ne_bytes([info[4], info[5], info[6], info[7]])
                 != macvlan::MACVLAN_MODE_BRIDGE
         {
