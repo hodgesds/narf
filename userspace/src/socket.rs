@@ -68,6 +68,7 @@ pub(crate) mod packet;
 pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
+pub(crate) mod tcp_port;
 mod tstamp;
 mod ulp;
 pub(crate) mod xfrm;
@@ -85,6 +86,7 @@ pub use proc_sockets::{
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
+use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
 
 // ── POSIX-numbered constants ────────────────────────────────────
@@ -2476,31 +2478,68 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
-    fn update_listener_device(&self) {
+    fn update_bound_device(&self) {
         if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
             return;
         }
-        self.update_bind_terms();
-        if let SocketState::InetListener {
-            listen_id: Some(id),
-            ..
-        }
-        | SocketState::Inet6Listener {
-            listen_id: Some(id),
-            ..
-        } = &*self.state.lock()
-        {
-            if let Some(tcb) = narf_net::tcp_stack::lookup_tcb(*id) {
+        self.tcp_update_bind();
+        let connection = match &*self.state.lock() {
+            SocketState::InetListener {
+                listen_id: Some(id),
+                ..
+            }
+            | SocketState::Inet6Listener {
+                listen_id: Some(id),
+                ..
+            } => {
                 let oif = self.options.lock().bindtodevice_index;
-                tcb.lock().oif = oif;
+                narf_net::tcp::core::set_bound_device(*id, oif);
+                return;
+            }
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                *tcb_id
+            }
+            _ => return,
+        };
+        // A connection asks for its new neighbour, so not under the lock, but
+        // until it has the device that the option names by then.
+        loop {
+            let oif = self.options.lock().bindtodevice_index;
+            narf_net::tcp::core::set_bound_device(connection, oif);
+            if self.options.lock().bindtodevice_index == oif {
+                return;
             }
         }
+    }
+
+    /// Bind the socket to the device `ifindex`, 0 for none
+    /// (`sk->sk_bound_dev_if`), as `SO_BINDTODEVICE` reports it.
+    fn set_device_option(&self, ifindex: u32) {
+        let name = (ifindex != 0)
+            .then(|| sockopt::ifindex_name(self.net_ns_id(), ifindex))
+            .flatten();
+        let mut o = self.options.lock();
+        o.bindtodevice_index = ifindex;
+        o.bindtodevice = name;
+    }
+
+    /// `ipv6_iface_scope_id(addr, sk->sk_bound_dev_if)`: the `sin6_scope_id`
+    /// of a stream socket's name is the device it is bound to when the
+    /// address is link-local, else 0.
+    fn stream_sockaddr_in6(&self, addr: [u8; 16], port: u16) -> SockAddr {
+        let scope_id = if inet6_is_link_local(&addr) {
+            self.options.lock().bindtodevice_index
+        } else {
+            0
+        };
+        make_sockaddr_in6_scoped(addr, port, scope_id)
     }
 
     /// Called at every point a socket is wired to a kernel TCB (listen,
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
+        self.tcp_share_port(id);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
         for (name, value) in tcb_int_options(&opts) {
@@ -2925,18 +2964,28 @@ impl SocketFile {
         socket
     }
 
-    /// Does `task` hold CAP_NET_ADMIN over this socket's network namespace —
-    /// `ns_capable(net->user_ns, CAP_NET_ADMIN)`?
-    pub(crate) fn task_net_admin(&self, task: u64) -> bool {
+    /// Does `task` hold `cap` over this socket's network namespace —
+    /// `ns_capable(net->user_ns, cap)`?
+    fn task_net_capable(&self, task: u64, cap: u32) -> bool {
         #[cfg(feature = "container")]
         if let Some(ns) = self.net_namespace.lock().as_ref() {
-            return crate::handlers::task_ns_capable(
-                task,
-                &ns.owner_user_ns(),
-                crate::handlers::CAP_NET_ADMIN,
-            );
+            return crate::handlers::task_ns_capable(task, &ns.owner_user_ns(), cap);
         }
-        crate::handlers::task_capable(task, crate::handlers::CAP_NET_ADMIN)
+        crate::handlers::task_capable(task, cap)
+    }
+
+    /// [`Self::task_net_capable`] for CAP_NET_ADMIN.
+    pub(crate) fn task_net_admin(&self, task: u64) -> bool {
+        self.task_net_capable(task, crate::handlers::CAP_NET_ADMIN)
+    }
+
+    /// `__inet_bind` / `__inet6_bind`: a non-zero port below the namespace's
+    /// `ip_unprivileged_port_start` needs CAP_NET_BIND_SERVICE over it
+    /// (EACCES).
+    fn port_denied(&self, port: u16) -> bool {
+        port != 0
+            && narf_net::local_ports::requires_bind_service(self.net_ns_id(), port)
+            && !self.task_net_capable(crate::handlers::current_task_id(), CAP_NET_BIND_SERVICE)
     }
 
     /// `dev_ioctl` for the bonding ioctls: `SIOCBOND*`, the same requests
@@ -4393,14 +4442,16 @@ impl SocketFile {
                 family: AF_UNIX,
                 body: a.to_body(),
             }),
-            SocketState::Inet6Listener { addr, port, .. } => Some(make_sockaddr_in6(*addr, *port)),
+            SocketState::Inet6Listener { addr, port, .. } => {
+                Some(self.stream_sockaddr_in6(*addr, *port))
+            }
             SocketState::Inet6Connected {
                 local_addr,
                 local_port,
                 ..
-            } => Some(make_sockaddr_in6(*local_addr, *local_port)),
+            } => Some(self.stream_sockaddr_in6(*local_addr, *local_port)),
             SocketState::Inet6Wired { tcb_id, .. } => narf_net::tcp_stack::endpoints6(*tcb_id)
-                .map(|(local, port, _, _)| make_sockaddr_in6(local, port)),
+                .map(|(local, port, _, _)| self.stream_sockaddr_in6(local, port)),
             _ => None,
         }
     }
@@ -4466,13 +4517,13 @@ impl SocketFile {
                 peer_addr,
                 peer_port,
                 ..
-            } => Some(make_sockaddr_in6(*peer_addr, *peer_port)),
+            } => Some(self.stream_sockaddr_in6(*peer_addr, *peer_port)),
             SocketState::Inet6Wired {
                 tcb_id,
                 peer_addr,
                 peer_port,
             } => narf_net::tcp_stack::has_peer_name(*tcb_id)
-                .then(|| make_sockaddr_in6(*peer_addr, *peer_port)),
+                .then(|| self.stream_sockaddr_in6(*peer_addr, *peer_port)),
             _ => None,
         }
     }
@@ -4484,7 +4535,7 @@ impl SocketFile {
     /// the hot path: only a bound or listening socket can strand a name, and
     /// those are a vanishing fraction of the sockets a system closes.
     pub fn has_registration(&self) -> bool {
-        let loopback_v6 = match &*self.state.lock() {
+        let registered = match &*self.state.lock() {
             SocketState::UnixBound { .. }
             | SocketState::UnixListener { .. }
             | SocketState::UnixConnected {
@@ -4499,24 +4550,12 @@ impl SocketFile {
             | SocketState::InetWired { .. }
             | SocketState::Inet6Wired { .. }
             | SocketState::AltProto { .. } => return true,
-            SocketState::InetConnected { .. } => false,
-            SocketState::Inet6Connected { .. } => true,
-            _ => return false,
+            SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => true,
+            _ => false,
         };
         // A loopback connection registers only the local port its connecting
         // end holds; the accepted end shares the listener's and owns none.
-        let me: *const SocketFile = self;
-        if loopback_v6 {
-            INET6_TCP_BINDS
-                .lock()
-                .iter()
-                .any(|b| Weak::as_ptr(&b.owner) == me)
-        } else {
-            INET_TCP_BINDS
-                .lock()
-                .iter()
-                .any(|b| Weak::as_ptr(&b.owner) == me)
-        }
+        registered && self.tcp_holds_port()
     }
 
     /// Tear down listener / dgram-bound registry entries owned by
@@ -4532,8 +4571,8 @@ impl SocketFile {
             Inet6([u8; 16], u16),
             UnixDgram(UnixPathKey),
             AbstractDgram((u64, Vec<u8>)),
-            InetDgram(u16, bool),
-            Inet6Dgram(u16, bool),
+            InetDgram(u16),
+            Inet6Dgram(u16),
             Alt(u32),
             Tcb(u32),
             None,
@@ -4573,7 +4612,7 @@ impl SocketFile {
                         narf_net::tcp_stack::remove_tcb(*id);
                         crate::handlers::clear_tcb_owner(*id);
                     }
-                    self.inet_tcp_release_port();
+                    self.tcp_release_port();
                     Reg::Inet(*addr, *port)
                 }
                 SocketState::Inet6Listener {
@@ -4586,7 +4625,7 @@ impl SocketFile {
                         narf_net::tcp_stack::remove_tcb(*id);
                         crate::handlers::clear_tcb_owner(*id);
                     }
-                    self.inet6_release_port();
+                    self.tcp_release_port();
                     Reg::Inet6(*addr, *port)
                 }
                 SocketState::UnixDgram { addr: Some(a), .. } => match a {
@@ -4597,28 +4636,16 @@ impl SocketFile {
                     UnixAddr::Abstract(n) => Reg::AbstractDgram((self.net_ns_id(), n.clone())),
                     UnixAddr::Unnamed => Reg::None,
                 },
-                SocketState::InetDgram {
-                    local_port,
-                    port_locked,
-                    ..
-                } => Reg::InetDgram(*local_port, *port_locked),
-                SocketState::Inet6Dgram {
-                    local_port,
-                    port_locked,
-                    ..
-                } => Reg::Inet6Dgram(*local_port, *port_locked),
+                SocketState::InetDgram { local_port, .. } => Reg::InetDgram(*local_port),
+                SocketState::Inet6Dgram { local_port, .. } => Reg::Inet6Dgram(*local_port),
                 SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
                     Reg::Tcb(*tcb_id)
                 }
                 SocketState::AltProto { id } => Reg::Alt(*id),
                 // `tcp_close` → `inet_put_port`: the last descriptor of a
                 // loopback connection gives its local port back.
-                SocketState::InetConnected { .. } => {
-                    self.inet_tcp_release_port();
-                    Reg::None
-                }
-                SocketState::Inet6Connected { .. } => {
-                    self.inet6_release_port();
+                SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => {
+                    self.tcp_release_port();
                     Reg::None
                 }
                 _ => Reg::None,
@@ -4653,11 +4680,11 @@ impl SocketFile {
                     remove_if_self(map, &p, self);
                 }
             }
-            Reg::InetDgram(port, port_locked) => {
-                self.inet_dgram_unregister(port, port_locked);
+            Reg::InetDgram(port) => {
+                self.inet_dgram_unregister(port);
             }
-            Reg::Inet6Dgram(port, port_locked) => {
-                self.inet6_dgram_unregister(port, port_locked);
+            Reg::Inet6Dgram(port) => {
+                self.inet6_dgram_unregister(port);
             }
             Reg::Tcb(id) => {
                 // `SO_LINGER {1, 0}` aborts with an RST (Linux `tcp_close` →
@@ -4850,9 +4877,6 @@ const SOCKADDR_IN6_BODY_LEN: usize = 26;
 const SOCKADDR_IN6_MIN_BODY_LEN: usize = 22;
 /// `CAP_NET_BIND_SERVICE` (include/uapi/linux/capability.h).
 const CAP_NET_BIND_SERVICE: u32 = 10;
-/// `ip_unprivileged_port_start` default: lower ports need
-/// CAP_NET_BIND_SERVICE (`inet_port_requires_bind_service`).
-const INET_PROT_SOCK: u16 = 1024;
 
 /// `__inet_bind` / `raw_bind`: `inet_addr_valid_or_nonlocal` — without
 /// IP_FREEBIND the address must be INADDR_ANY, local (all of 127/8 is on
@@ -4866,20 +4890,18 @@ pub(crate) fn inet4_bindable(ns: u64, ip: u32, freebind: bool) -> bool {
         || narf_net::iface::is_broadcast_in(ns, b)
 }
 
-/// `__inet_bind` / `__inet6_bind`: a non-zero port below
-/// `ip_unprivileged_port_start` needs CAP_NET_BIND_SERVICE (EACCES).
-pub(crate) fn inet_port_denied(port: u16) -> bool {
-    port != 0
-        && port < INET_PROT_SOCK
-        && !crate::handlers::task_capable(crate::handlers::current_task_id(), CAP_NET_BIND_SERVICE)
-}
-
 /// The `int` of an option value; a shorter one is EINVAL.
 fn read_u32(value: &[u8]) -> Result<u32, SockError> {
     value
         .first_chunk()
         .map(|int| u32::from_ne_bytes(*int))
         .ok_or(SockError::InvalidArg)
+}
+
+/// `ipv6_addr_type(addr) & IPV6_ADDR_LINKLOCAL`: an address that names a host
+/// only together with a device.
+fn inet6_is_link_local(addr: &[u8; 16]) -> bool {
+    narf_net::ipv6::addrs::scope_of(addr) == narf_net::ipv6::addrs::AddrScope::LinkLocal
 }
 
 /// `do_ip_setsockopt`'s int decode: a full int when `optlen >= 4`, else the
@@ -10294,7 +10316,7 @@ impl SocketFile {
                 Ok(v) => {
                     opts.reuseaddr = v != 0;
                     drop(opts);
-                    self.update_bind_terms();
+                    self.tcp_update_bind();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10395,7 +10417,7 @@ impl SocketFile {
                     opts.bindtodevice_index = idx;
                 }
                 drop(opts);
-                self.update_listener_device();
+                self.update_bound_device();
                 SocketOpResult::Ok(0)
             }
             (SOL_SOCKET, SO_TYPE)
@@ -12580,10 +12602,10 @@ impl SocketFile {
                     return SocketOpResult::Err(e);
                 }
                 let mut state = self.state.lock();
-                if !matches!(&*state, SocketState::Fresh) {
+                if Self::inet_portless(&state).is_none() {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                match self.inet_tcp_claim_port(ip, port) {
+                match self.tcp_bind_port(TcpAddr::V4(ip), port) {
                     Ok(port) => {
                         *state = SocketState::InetListener {
                             addr: ip,
@@ -12601,13 +12623,17 @@ impl SocketFile {
             SocketOp::Listen { backlog } => {
                 let mut state = self.state.lock();
                 // `__inet_listen_sk` → `inet_csk_listen_start` → `get_port(sk,
-                // 0)`: listen(2) on a never-bound TCP socket autobinds it to an
-                // ephemeral port on INADDR_ANY rather than failing.
-                if matches!(&*state, SocketState::Fresh) {
-                    match self.inet_tcp_claim_port(0, 0) {
+                // 0)`: listen(2) on a TCP socket without a port autobinds it to
+                // an ephemeral one, on INADDR_ANY if it was never bound, rather
+                // than failing.
+                if let Some(addr) = Self::inet_portless(&state) {
+                    let TcpAddr::V4(addr) = addr.unwrap_or(TcpAddr::V4(0)) else {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    };
+                    match self.tcp_claim_port(TcpAddr::V4(addr), 0, None) {
                         Ok(port) => {
                             *state = SocketState::InetListener {
-                                addr: 0,
+                                addr,
                                 port,
                                 backlog: 0,
                                 pending: VecDeque::new(),
@@ -12628,7 +12654,7 @@ impl SocketFile {
                         listening,
                     } => {
                         if !*listening {
-                            if let Err(e) = self.inet_tcp_start_listening(*addr, *port) {
+                            if let Err(e) = self.start_listening(&INET_LISTENERS, *addr, *port) {
                                 return SocketOpResult::Err(e);
                             }
                         }
@@ -12708,6 +12734,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // The listener may be bound to another device since.
+                        child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
@@ -12844,10 +12872,11 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif, priority, mark) = {
+                            let (syn_retries, port_range, oif, priority, mark) = {
                                 let o = self.options.lock();
                                 (
                                     o.tcp_syncnt as u8,
+                                    o.ext.ip_local_port_range,
                                     o.bindtodevice_index,
                                     o.ext.priority,
                                     o.ext.mark,
@@ -12870,9 +12899,12 @@ impl SocketFile {
                                     .map(|(a, _)| a.to_be_bytes())
                                     .filter(|a| *a != [0; 4]),
                                 local_port: bound.map_or(0, |(_, p)| p),
+                                port_range,
                                 oif,
                                 priority,
                                 mark,
+                                port_sharing: self.tcp_port_sharing(),
+                                ..Default::default()
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.
@@ -12883,7 +12915,7 @@ impl SocketFile {
                                 options,
                             ) {
                                 Ok(tcb_id) => {
-                                    let r = self.inet_connect_begun(
+                                    return self.inet_connect_begun(
                                         tcb_id,
                                         SocketState::InetWired {
                                             tcb_id,
@@ -12891,16 +12923,6 @@ impl SocketFile {
                                             peer_port: port,
                                         },
                                     );
-                                    // A bound port stays the socket's (its
-                                    // bind bucket); an autobind reservation
-                                    // the stack's own port choice replaced
-                                    // is given back.
-                                    if matches!(r, SocketOpResult::Err(SockError::InProgress))
-                                        && options.local_port == 0
-                                    {
-                                        self.inet_tcp_release_port();
-                                    }
-                                    return r;
                                 }
                                 // ENETUNREACH / EHOSTUNREACH / ECONNREFUSED /
                                 // ETIMEDOUT / ICMP-derived, as Linux reports.
@@ -12913,10 +12935,11 @@ impl SocketFile {
                         let ns = self.net_ns_id();
                         let to = ip.to_be_bytes();
                         if narf_net::tcp_stack::loopback_is_hooked(ns, to.into()) {
-                            let (src_ip, src_port, claimed) = match self.inet_loopback_source(ip) {
-                                Ok(source) => source,
-                                Err(e) => return SocketOpResult::Err(e),
-                            };
+                            let (src_ip, src_port, claimed) =
+                                match self.inet_loopback_source(ip, port) {
+                                    Ok(source) => source,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                };
                             let from = (src_ip.to_be_bytes(), src_port).into();
                             let unheard =
                                 self.inet_connect_hooks(from, (to, port).into(), false, |tcb_id| {
@@ -12927,7 +12950,7 @@ impl SocketFile {
                                     }
                                 });
                             if claimed {
-                                self.inet_tcp_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -12954,7 +12977,7 @@ impl SocketFile {
                 // keeps a bound port or draws an ephemeral one. The accepted
                 // child is the mirror image of that four-tuple.
                 let dst_ip = if ip == 0 { INADDR_LOOPBACK } else { ip };
-                let (src_ip, src_port, claimed) = match self.inet_loopback_source(dst_ip) {
+                let (src_ip, src_port, claimed) = match self.inet_loopback_source(dst_ip, port) {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
@@ -12968,7 +12991,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet_tcp_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
@@ -12983,8 +13006,12 @@ impl SocketFile {
                     None,
                 );
                 // `sk_clone_lock`: the child starts with the listener's
-                // timestamping state.
+                // timestamping state and device.
                 server_end.inherit_tstamp(&listener);
+                let bound = listener.options.lock().bindtodevice_index;
+                if bound != 0 {
+                    server_end.set_device_option(bound);
+                }
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -13000,6 +13027,7 @@ impl SocketFile {
                         local_port: port,
                     };
                 }
+                server_end.tcp_inherit_port(&listener, TcpAddr::V4(dst_ip), port);
                 {
                     let mut lst = listener.state.lock();
                     if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
@@ -13021,7 +13049,7 @@ impl SocketFile {
                         if inet_listen::accept_queue_is_full(pending, *backlog) {
                             drop(lst);
                             if claimed {
-                                self.inet_tcp_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             return SocketOpResult::Err(SockError::AcceptQueueFull);
                         }
@@ -13032,7 +13060,7 @@ impl SocketFile {
                         listener.listener_readiness.notify(narf_filesystem::POLL_IN);
                     } else {
                         if claimed {
-                            self.inet_tcp_release_port();
+                            self.tcp_unclaim_port(src_port);
                         }
                         return SocketOpResult::Err(SockError::ConnectionRefused);
                     }
@@ -13053,7 +13081,7 @@ impl SocketFile {
                 } else {
                     drop(state);
                     if claimed {
-                        self.inet_tcp_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     SocketOpResult::Err(SockError::AlreadyConnected)
                 }
@@ -13183,7 +13211,7 @@ impl SocketFile {
                         SocketState::InetWired { tcb_id, .. }
                             | SocketState::Inet6Wired { tcb_id, .. } if *tcb_id == id
                     ) {
-                        *state = SocketState::Fresh;
+                        *state = self.tcp_closed_state();
                     }
                 }
                 // `sk->sk_prot->disconnect`: nothing of the dead attempt stays.
@@ -13368,18 +13396,15 @@ impl SocketFile {
                 tx.close();
                 rx.close();
                 let (rx, tx) = (rx.clone(), tx.clone());
-                *state = SocketState::Fresh;
+                *state = self.tcp_closed_state();
                 drop(state);
                 // The peer gets the RST.
                 Self::psock_loopback_fin(&rx, &tx, true);
-                // The socket is unbound again, so its port goes back.
-                self.inet_tcp_release_port();
-                self.inet6_release_port();
                 narf_net::readiness::notify(0);
             }
             SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
                 let id = *tcb_id;
-                *state = SocketState::Fresh;
+                *state = self.tcp_closed_state();
                 drop(state);
                 // `connect(AF_UNSPEC)` is `tcp_disconnect`: an abort (RST).
                 let _ = narf_net::tcp_stack::close_linger(id, true);
@@ -13434,6 +13459,7 @@ impl SocketFile {
             }
             _ => {}
         }
+        self.tcp_stop_listening();
         // Back in TCP_CLOSE: publish the terminal HUP|OUT level and fire
         // it, so an epoll/poll waiter armed on the listener before the
         // shutdown/disconnect wakes with the hangup instead of parking
@@ -13462,69 +13488,21 @@ impl SocketFile {
         if !inet4_bindable(self.net_ns_id(), ip, freebind) {
             return Err(SockError::AddrNotAvail);
         }
-        if port.is_some_and(inet_port_denied) {
+        if port.is_some_and(|port| self.port_denied(port)) {
             return Err(SockError::Access);
         }
         Ok(())
     }
 
-    /// Reserve `(ip, port)` for this TCP socket — `inet_csk_get_port`.
-    /// Port 0 picks an ephemeral port. EADDRINUSE for a port that
-    /// [`Self::inet_tcp_bind_conflict`] refuses.
-    fn inet_tcp_claim_port(self: &Arc<Self>, ip: u32, port: u16) -> Result<u16, SockError> {
-        let ns = self.net_ns_id();
-        let listeners = INET_LISTENERS.lock();
-        let mut binds = INET_TCP_BINDS.lock();
-        // A socket whose last reference is gone but whose `Drop` has not
-        // reached `inet_tcp_release_port` yet: its ephemeral port goes back
-        // to the pool here, or pruning the record would leak the number.
-        binds.retain(|b| {
-            let live = b.owner.strong_count() != 0;
-            if !live && b.ephemeral {
-                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, b.port);
-            }
-            live
-        });
-        let relax = port != 0;
-        let conflicts = |binds: &Vec<InetTcpBind>, port: u16| {
-            self.inet_tcp_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
-        };
-        let (port, ephemeral) = if port == 0 {
-            let mut rejected = Vec::new();
-            let mut chosen = None;
-            for _ in 0..64 {
-                let Some(p) =
-                    crate::ephemeral_port::alloc(0, crate::ephemeral_port::SocketProto::Tcp)
-                else {
-                    break;
-                };
-                if conflicts(&binds, p) {
-                    rejected.push(p);
-                } else {
-                    chosen = Some(p);
-                    break;
-                }
-            }
-            for p in rejected {
-                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
-            }
-            // `inet_csk_find_open_port` exhausting the range → EADDRINUSE.
-            (chosen.ok_or(SockError::AddrInUse)?, true)
-        } else {
-            if conflicts(&binds, port) {
-                return Err(SockError::AddrInUse);
-            }
-            (port, false)
-        };
-        binds.push(InetTcpBind {
-            owner: Arc::downgrade(self),
-            terms: self.bind_terms(),
-            ns,
-            ip,
-            port,
-            ephemeral,
-        });
-        Ok(port)
+    /// The address of a stream socket that has no port yet, `None` inside when
+    /// it was never bound. `None` for any other socket.
+    fn inet_portless(state: &SocketState) -> Option<Option<TcpAddr>> {
+        match state {
+            SocketState::Fresh => Some(None),
+            SocketState::InetListener { addr, port: 0, .. } => Some(Some(TcpAddr::V4(*addr))),
+            SocketState::Inet6Listener { addr, port: 0, .. } => Some(Some(TcpAddr::V6(*addr))),
+            _ => None,
+        }
     }
 
     /// The local name a loopback connect to `dst` gets — `tcp_v4_connect`:
@@ -13534,7 +13512,11 @@ impl SocketFile {
     /// (`inet_hash_connect`, EADDRNOTAVAIL when the range is exhausted). The
     /// flag says a port was claimed here, for the caller to give back if the
     /// connect then fails.
-    fn inet_loopback_source(self: &Arc<Self>, dst: u32) -> Result<(u32, u16, bool), SockError> {
+    fn inet_loopback_source(
+        self: &Arc<Self>,
+        dst: u32,
+        dport: u16,
+    ) -> Result<(u32, u16, bool), SockError> {
         let bound = match &*self.state.lock() {
             SocketState::InetListener {
                 listening: false,
@@ -13549,34 +13531,16 @@ impl SocketFile {
         } else {
             dst
         };
-        match bound {
-            Some((addr, port)) if port != 0 => {
-                Ok((if addr == 0 { route_src } else { addr }, port, false))
-            }
-            _ => {
-                let port = self
-                    .inet_tcp_claim_port(route_src, 0)
-                    .map_err(|_| SockError::AddrNotAvail)?;
-                Ok((route_src, port, true))
-            }
+        let (addr, port) = bound.unwrap_or((0, 0));
+        let src = if addr == 0 { route_src } else { addr };
+        if port != 0 {
+            return Ok((src, port, false));
         }
-    }
-
-    /// Drop this socket's TCP port reservation (close, disconnect, or a
-    /// connect that failed after claiming one).
-    fn inet_tcp_release_port(&self) {
-        let me: *const SocketFile = self;
-        let mut freed = Vec::new();
-        INET_TCP_BINDS.lock().retain(|b| {
-            let gone = Weak::as_ptr(&b.owner) == me || b.owner.strong_count() == 0;
-            if gone && b.ephemeral {
-                freed.push(b.port);
-            }
-            !gone
-        });
-        for p in freed {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
-        }
+        let peer = (TcpAddr::V4(dst), dport);
+        let port = self
+            .tcp_claim_port(TcpAddr::V4(src), 0, Some(peer))
+            .map_err(|_| SockError::AddrNotAvail)?;
+        Ok((src, port, true))
     }
 
     /// AF_INET SOCK_DGRAM (UDP). The per-operation Linux semantics live in
@@ -14286,22 +14250,29 @@ impl SocketFile {
                 // `__inet6_bind`: a foreign family → EAFNOSUPPORT, then the
                 // privileged-port check (EACCES), double bind (EINVAL) and the
                 // port conflict (EADDRINUSE).
-                let (ip, port) = match inet6_sockaddr(&addr) {
+                let (ip, port, scope_id) = match inet6_sockaddr_scoped(&addr) {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if port != 0
-                    && port < INET_PROT_SOCK
-                    && !crate::handlers::task_capable(
-                        crate::handlers::current_task_id(),
-                        CAP_NET_BIND_SERVICE,
-                    )
-                {
+                if sockopt::is_multicast_v6(&ip) {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                if self.port_denied(port) {
                     return SocketOpResult::Err(SockError::Access);
                 }
+                if Self::inet_portless(&self.state.lock()).is_none() {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                if let Err(e) = self.inet6_bind_address(ip, scope_id) {
+                    return SocketOpResult::Err(e);
+                }
                 let mut state = self.state.lock();
-                if matches!(&*state, SocketState::Fresh) {
-                    let port = match self.inet6_claim_port(ip, port) {
+                if Self::inet_portless(&state).is_some() {
+                    // Once there is a port, IPV6_V6ONLY cannot change.
+                    if inet6_dgram::mapped_v4(&ip).is_some() && self.options.lock().ipv6_v6only {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    let port = match self.tcp_bind_port(TcpAddr::V6(ip), port) {
                         Ok(p) => p,
                         Err(e) => return SocketOpResult::Err(e),
                     };
@@ -14319,15 +14290,19 @@ impl SocketFile {
             }
             SocketOp::Listen { backlog } => {
                 let mut state = self.state.lock();
-                // `inet_csk_listen_start` autobinds a never-bound socket to an
-                // ephemeral port on the unspecified address.
-                if matches!(&*state, SocketState::Fresh) {
-                    let port = match self.inet6_claim_port([0u8; 16], 0) {
+                // `inet_csk_listen_start` autobinds a socket without a port to
+                // an ephemeral one, on the unspecified address if it was never
+                // bound.
+                if let Some(addr) = Self::inet_portless(&state) {
+                    let TcpAddr::V6(addr) = addr.unwrap_or(TcpAddr::V6([0u8; 16])) else {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    };
+                    let port = match self.tcp_claim_port(TcpAddr::V6(addr), 0, None) {
                         Ok(p) => p,
                         Err(e) => return SocketOpResult::Err(e),
                     };
                     *state = SocketState::Inet6Listener {
-                        addr: [0u8; 16],
+                        addr,
                         port,
                         backlog: 0,
                         pending: VecDeque::new(),
@@ -14345,7 +14320,7 @@ impl SocketFile {
                 } = &mut *state
                 {
                     if !*listening {
-                        if let Err(e) = self.inet6_start_listening(*addr, *port) {
+                        if let Err(e) = self.start_listening(&INET6_LISTENERS, *addr, *port) {
                             return SocketOpResult::Err(e);
                         }
                     }
@@ -14399,6 +14374,9 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
+                        // for a link-local peer is where its SYN arrived.
+                        child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         let (_, _, peer_addr, peer_port) =
@@ -14473,111 +14451,58 @@ impl SocketFile {
                 if !Self::inet_stream_connectable(&self.state.lock()) {
                     return SocketOpResult::Err(SockError::AlreadyConnected);
                 }
-                let (ip, port) = match inet6_sockaddr(&addr) {
+                let (ip, port, scope_id) = match inet6_sockaddr_scoped(&addr) {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                // Mirror the IPv4 local-destination guard so a wildcard `[::]`
-                // listener only catches local addresses (unspecified `::`,
-                // `::1`, v4-mapped local addresses, or configured interface
-                // addresses in this namespace), never remote destinations.
-                let listener = {
-                    let unspecified = [0u8; 16];
-                    let net_ns_id = self.net_ns_id();
-                    let is_v4_mapped_local = ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
-                        && (ip[12..16] == [0, 0, 0, 0]
-                            || narf_net::iface::is_local_addr_in(
-                                net_ns_id,
-                                [ip[12], ip[13], ip[14], ip[15]],
-                            ));
-                    let is_local = ip == unspecified
-                        || ip == IN6ADDR_LOOPBACK
-                        || is_v4_mapped_local
-                        || narf_net::ipv6::addrs::is_local_in(net_ns_id, &ip);
-                    if is_local {
-                        // A connection to `::1` arrives on loopback, one to
-                        // another address of this host on that address's
-                        // device, and one from a bound socket on its device.
-                        let bound = self.options.lock().bindtodevice_index;
-                        let local_dev = if bound != 0 {
-                            bound
-                        } else {
-                            inet6_dgram::local_arrival_ifindex(net_ns_id, &ip, 0)
-                        };
-                        let listeners = INET6_LISTENERS.lock();
-                        let (map, addrs) = (listeners.as_ref(), [ip, unspecified]);
-                        inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
-                    } else {
-                        None
-                    }
+                // `tcp_v6_connect`: an unspecified destination means loopback.
+                let ip = if ip == [0u8; 16] {
+                    IN6ADDR_LOOPBACK
+                } else {
+                    ip
                 };
-                let listener = match listener {
-                    Some(l) => l,
-                    None => {
-                        // A reset answers for a port of this host where nothing
-                        // listens, if the netfilter hooks let it.
-                        let ns = self.net_ns_id();
-                        let dst_ip = if ip == [0u8; 16] {
-                            IN6ADDR_LOOPBACK
-                        } else {
-                            ip
-                        };
-                        if narf_net::tcp_stack::loopback_is_hooked(ns, dst_ip.into())
-                            && (dst_ip == IN6ADDR_LOOPBACK
-                                || narf_net::ipv6::addrs::is_local_in(ns, &dst_ip))
+                let oif = match self.inet6_connect_device(&ip, scope_id) {
+                    Ok(oif) => oif,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
+                // As for IPv4, only a connection to an address of this host
+                // looks for a listener here, so that a wildcard `[::]` one
+                // never takes a connection to a remote destination.
+                let Some(local_dev) = self.inet6_local_device(&ip, oif) else {
+                    return self.inet6_connect_remote(ip, port, oif);
+                };
+                let listener = {
+                    let net_ns_id = self.net_ns_id();
+                    let listeners = INET6_LISTENERS.lock();
+                    let (map, addrs) = (listeners.as_ref(), [ip, [0u8; 16]]);
+                    inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
+                };
+                let Some(listener) = listener else {
+                    // A reset answers for a port of this host where nothing
+                    // listens, if the netfilter hooks let it.
+                    if narf_net::tcp_stack::loopback_is_hooked(self.net_ns_id(), ip.into()) {
+                        let (src_ip, src_port, claimed) = match self.inet6_loopback_source(ip, port)
                         {
-                            let (src_ip, src_port, claimed) =
-                                match self.inet6_loopback_source(dst_ip) {
-                                    Ok(source) => source,
-                                    Err(e) => return SocketOpResult::Err(e),
-                                };
-                            let from = (src_ip, src_port).into();
-                            let unheard = self.inet_connect_hooks(
-                                from,
-                                (dst_ip, port).into(),
-                                false,
-                                |tcb_id| SocketState::Inet6Wired {
-                                    tcb_id,
-                                    peer_addr: dst_ip,
-                                    peer_port: port,
-                                },
-                            );
-                            if claimed {
-                                self.inet6_release_port();
+                            Ok(source) => source,
+                            Err(e) => return SocketOpResult::Err(e),
+                        };
+                        let from = (src_ip, src_port).into();
+                        let to = (ip, port).into();
+                        let unheard = self.inet_connect_hooks(from, to, false, |tcb_id| {
+                            SocketState::Inet6Wired {
+                                tcb_id,
+                                peer_addr: ip,
+                                peer_port: port,
                             }
-                            if let Some(result) = unheard {
-                                return result;
-                            }
+                        });
+                        if claimed {
+                            self.tcp_unclaim_port(src_port);
                         }
-                        let syn_retries = self.options.lock().tcp_syncnt as u8;
-                        match narf_net::tcp_stack::connect6_start_in(
-                            self.net_ns_id(),
-                            ip,
-                            port,
-                            narf_net::tcp_stack::ConnectOptions {
-                                syn_retries,
-                                ..Default::default()
-                            },
-                        ) {
-                            Ok(tcb_id) => {
-                                let r = self.inet_connect_begun(
-                                    tcb_id,
-                                    SocketState::Inet6Wired {
-                                        tcb_id,
-                                        peer_addr: ip,
-                                        peer_port: port,
-                                    },
-                                );
-                                if matches!(r, SocketOpResult::Err(SockError::InProgress)) {
-                                    self.inet6_release_port();
-                                }
-                                return r;
-                            }
-                            Err(errno) => {
-                                return SocketOpResult::Err(SockError::from_stack(errno));
-                            }
+                        if let Some(result) = unheard {
+                            return result;
                         }
                     }
+                    return SocketOpResult::Err(SockError::ConnectionRefused);
                 };
                 // #1995 staging seam (kernel-test only): an armed hook runs
                 // here, after the registry lookup cloned the listener `Arc`
@@ -14592,30 +14517,23 @@ impl SocketFile {
                         hook(&listener);
                     }
                 }
-                // `tcp_v6_connect`: an unspecified destination means
-                // loopback (`if (ipv6_addr_any(&usin->sin6_addr)) ... =
-                // in6addr_loopback`); the source address and port are chosen
-                // as for IPv4, and the accepted child mirrors the four-tuple.
-                let dst_ip = if ip == [0u8; 16] {
-                    IN6ADDR_LOOPBACK
-                } else {
-                    ip
-                };
-                let (src_ip, src_port, claimed) = match self.inet6_loopback_source(dst_ip) {
+                // The source address and port are chosen as for IPv4, and the
+                // accepted child mirrors the four-tuple.
+                let (src_ip, src_port, claimed) = match self.inet6_loopback_source(ip, port) {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
                 let from = (src_ip, src_port).into();
-                let to = (dst_ip, port).into();
+                let to = (ip, port).into();
                 let unheard =
                     self.inet_connect_hooks(from, to, true, |tcb_id| SocketState::Inet6Wired {
                         tcb_id,
-                        peer_addr: dst_ip,
+                        peer_addr: ip,
                         peer_port: port,
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet6_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
@@ -14630,6 +14548,10 @@ impl SocketFile {
                     None,
                 );
                 server_end.inherit_tstamp(&listener);
+                // The device of `ir_iif`, as for a connection from elsewhere.
+                if inet6_is_link_local(&ip) || listener.options.lock().bindtodevice_index != 0 {
+                    server_end.set_device_option(local_dev);
+                }
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -14641,10 +14563,11 @@ impl SocketFile {
                         rx: a_to_b.clone(),
                         peer_addr: src_ip,
                         peer_port: src_port,
-                        local_addr: dst_ip,
+                        local_addr: ip,
                         local_port: port,
                     };
                 }
+                server_end.tcp_inherit_port(&listener, TcpAddr::V6(ip), port);
                 {
                     let mut lst = listener.state.lock();
                     if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
@@ -14666,7 +14589,7 @@ impl SocketFile {
                         if inet_listen::accept_queue_is_full(pending, *backlog) {
                             drop(lst);
                             if claimed {
-                                self.inet6_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             return SocketOpResult::Err(SockError::AcceptQueueFull);
                         }
@@ -14677,7 +14600,7 @@ impl SocketFile {
                         listener.listener_readiness.notify(narf_filesystem::POLL_IN);
                     } else {
                         if claimed {
-                            self.inet6_release_port();
+                            self.tcp_unclaim_port(src_port);
                         }
                         return SocketOpResult::Err(SockError::ConnectionRefused);
                     }
@@ -14688,7 +14611,7 @@ impl SocketFile {
                     *state = SocketState::Inet6Connected {
                         tx: a_to_b,
                         rx: b_to_a,
-                        peer_addr: dst_ip,
+                        peer_addr: ip,
                         peer_port: port,
                         local_addr: src_ip,
                         local_port: src_port,
@@ -14697,7 +14620,7 @@ impl SocketFile {
                 } else {
                     drop(state);
                     if claimed {
-                        self.inet6_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     SocketOpResult::Err(SockError::AlreadyConnected)
                 }
@@ -14781,57 +14704,176 @@ impl SocketFile {
         }
     }
 
-    /// AF_INET6 stream port reservation. Port 0 draws an ephemeral port;
-    /// EADDRINUSE for a port that [`Self::inet6_bind_conflict`] refuses.
-    fn inet6_claim_port(self: &Arc<Self>, ip: [u8; 16], port: u16) -> Result<u16, SockError> {
-        let listeners = INET6_LISTENERS.lock();
-        let mut binds = INET6_TCP_BINDS.lock();
-        // As in `inet_tcp_claim_port`: a dead owner's ephemeral port is
-        // returned, not dropped with its record.
-        binds.retain(|b| {
-            let live = b.owner.strong_count() != 0;
-            if !live && b.ephemeral {
-                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, b.port);
-            }
-            live
-        });
-        let relax = port != 0;
-        let conflicts = |binds: &Vec<Inet6TcpBind>, port: u16| {
-            self.inet6_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
+    /// The address part of `__inet6_bind` for a stream socket. A link-local
+    /// address needs a device: the one `sin6_scope_id` names, which the
+    /// socket is then bound to, or the one it is bound to already (EINVAL
+    /// without either). Any address but the unspecified one has to be this
+    /// host's and not tentative (EADDRNOTAVAIL, `ipv6_chk_addr`), a link-local
+    /// one or `::1` on that device.
+    fn inet6_bind_address(&self, ip: [u8; 16], scope_id: u32) -> Result<(), SockError> {
+        let ns = self.net_ns_id();
+        let (v6only, freebind, mut device) = {
+            let o = self.options.lock();
+            (
+                o.ipv6_v6only,
+                o.ip_freebind || o.ext.ip_transparent,
+                o.bindtodevice_index,
+            )
         };
-        let (port, ephemeral) = if port == 0 {
-            use crate::ephemeral_port::{alloc, free, SocketProto};
-            let mut rejected = Vec::new();
-            let mut chosen = None;
-            for _ in 0..64 {
-                let Some(p) = alloc(0, SocketProto::Tcp) else {
-                    break;
-                };
-                if !conflicts(&binds, p) {
-                    chosen = Some(p);
-                    break;
-                }
-                rejected.push(p);
+        if let Some(v4) = inet6_dgram::mapped_v4(&ip) {
+            if v6only {
+                return Err(SockError::InvalidArg);
             }
-            for p in rejected {
-                free(0, SocketProto::Tcp, p);
-            }
-            (chosen.ok_or(SockError::AddrInUse)?, true)
+            return if inet4_bindable(ns, u32::from_be_bytes(v4), freebind) {
+                Ok(())
+            } else {
+                Err(SockError::AddrNotAvail)
+            };
+        }
+        if ip == [0u8; 16] {
+            return Ok(());
+        }
+        let link_local = inet6_is_link_local(&ip);
+        if link_local && scope_id != 0 {
+            device = scope_id;
+        }
+        if link_local && device == 0 {
+            return Err(SockError::InvalidArg);
+        }
+        if device != 0 && sockopt::ifindex_name(ns, device).is_none() {
+            return Err(SockError::NoDevice);
+        }
+        let has = if ip == IN6ADDR_LOOPBACK {
+            self.inet6_local_device(&ip, device).is_some()
         } else {
-            if conflicts(&binds, port) {
-                return Err(SockError::AddrInUse);
-            }
-            (port, false)
+            narf_net::ipv6::addrs::snapshot_in(ns).iter().any(|a| {
+                a.addr == ip
+                    && a.ifindex != 0
+                    && u32::from(a.flags) & narf_net::netlink_route::IFA_F_TENTATIVE == 0
+                    && (!link_local || a.ifindex == device)
+            })
         };
-        binds.push(Inet6TcpBind {
-            owner: Arc::downgrade(self),
-            terms: self.bind_terms(),
-            ns: self.net_ns_id(),
-            ip,
-            port,
-            ephemeral,
-        });
-        Ok(port)
+        if !freebind && !has {
+            return Err(SockError::AddrNotAvail);
+        }
+        if link_local && scope_id != 0 {
+            self.set_device_option(scope_id);
+        }
+        Ok(())
+    }
+
+    /// The address checks of `tcp_v6_connect`, and the device the connection
+    /// is bound to, 0 for none. A link-local peer binds the socket to the
+    /// device `sin6_scope_id` names.
+    fn inet6_connect_device(&self, ip: &[u8; 16], scope_id: u32) -> Result<u32, SockError> {
+        if sockopt::is_multicast_v6(ip) {
+            return Err(SockError::NetUnreach);
+        }
+        let (bound, v6only) = {
+            let o = self.options.lock();
+            (o.bindtodevice_index, o.ipv6_v6only)
+        };
+        if v6only && inet6_dgram::mapped_v4(ip).is_some() {
+            return Err(SockError::NetUnreach);
+        }
+        if !inet6_is_link_local(ip) {
+            return Ok(bound);
+        }
+        match (bound, scope_id) {
+            (0, 0) => Err(SockError::InvalidArg),
+            (0, _) => {
+                self.set_device_option(scope_id);
+                self.update_bound_device();
+                Ok(scope_id)
+            }
+            (_, 0) => Ok(bound),
+            _ if bound == scope_id => Ok(bound),
+            _ => Err(SockError::InvalidArg),
+        }
+    }
+
+    /// The device a packet from this host to `ip` arrives on, when `ip` is an
+    /// address of this host: `lo` for `::1`, and for any other the device
+    /// that has it (`ip6_rcv_core`: `IP6CB(skb)->iif`). `None` is an address
+    /// elsewhere, or for a socket bound to the device `oif` one that is not
+    /// on that device: no local route leads there (`rt6_score_route`).
+    fn inet6_local_device(&self, ip: &[u8; 16], oif: u32) -> Option<u32> {
+        let ns = self.net_ns_id();
+        if let Some(v4) = inet6_dgram::mapped_v4(ip) {
+            let local = v4 == [0; 4] || narf_net::iface::is_local_addr_in(ns, v4);
+            return local.then_some(if oif == 0 {
+                sockopt::LOOPBACK_IFINDEX
+            } else {
+                oif
+            });
+        }
+        if *ip == IN6ADDR_LOOPBACK {
+            return (oif == 0 || oif == sockopt::LOOPBACK_IFINDEX)
+                .then_some(sockopt::LOOPBACK_IFINDEX);
+        }
+        narf_net::ipv6::addrs::snapshot_in(ns)
+            .into_iter()
+            .filter(|a| a.addr == *ip && a.ifindex != 0)
+            .map(|a| a.ifindex)
+            .find(|dev| oif == 0 || *dev == oif)
+    }
+
+    /// `tcp_v6_connect` to another host: send the SYN from the socket's bound
+    /// address and port, by the routes of the device `oif` it is bound to.
+    /// LINUX-GAP: `tcp_v6_connect` opens an IPv4 connection to a v4-mapped
+    /// address; here only one of this host can be reached.
+    fn inet6_connect_remote(
+        self: &Arc<Self>,
+        peer_addr: [u8; 16],
+        peer_port: u16,
+        oif: u32,
+    ) -> SocketOpResult {
+        if inet6_dgram::mapped_v4(&peer_addr).is_some() {
+            return SocketOpResult::Err(SockError::NetUnreach);
+        }
+        let (syn_retries, port_range, priority, mark) = {
+            let o = self.options.lock();
+            (
+                o.tcp_syncnt as u8,
+                o.ext.ip_local_port_range,
+                o.ext.priority,
+                o.ext.mark,
+            )
+        };
+        // As for IPv4, a bound socket keeps its name.
+        let bound = match &*self.state.lock() {
+            SocketState::Inet6Listener {
+                addr,
+                port,
+                listening: false,
+                ..
+            } => Some((*addr, *port)),
+            _ => None,
+        };
+        let options = narf_net::tcp_stack::ConnectOptions {
+            syn_retries,
+            local_addr6: bound.map(|(addr, _)| addr),
+            local_port: bound.map_or(0, |(_, port)| port),
+            port_range,
+            oif,
+            priority,
+            mark,
+            port_sharing: self.tcp_port_sharing(),
+            ..Default::default()
+        };
+        let started =
+            narf_net::tcp_stack::connect6_start_in(self.net_ns_id(), peer_addr, peer_port, options);
+        match started {
+            Ok(tcb_id) => self.inet_connect_begun(
+                tcb_id,
+                SocketState::Inet6Wired {
+                    tcb_id,
+                    peer_addr,
+                    peer_port,
+                },
+            ),
+            Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+        }
     }
 
     /// IPv6 counterpart of [`Self::inet_loopback_source`]: a loopback
@@ -14840,6 +14882,7 @@ impl SocketFile {
     fn inet6_loopback_source(
         self: &Arc<Self>,
         dst: [u8; 16],
+        dport: u16,
     ) -> Result<([u8; 16], u16, bool), SockError> {
         let bound = match &*self.state.lock() {
             SocketState::Inet6Listener {
@@ -14850,33 +14893,16 @@ impl SocketFile {
             } => Some((*addr, *port)),
             _ => None,
         };
-        match bound {
-            Some((addr, port)) if port != 0 => {
-                Ok((if addr == [0u8; 16] { dst } else { addr }, port, false))
-            }
-            _ => {
-                let port = self
-                    .inet6_claim_port(dst, 0)
-                    .map_err(|_| SockError::AddrNotAvail)?;
-                Ok((dst, port, true))
-            }
+        let (addr, port) = bound.unwrap_or(([0u8; 16], 0));
+        let src = if addr == [0u8; 16] { dst } else { addr };
+        if port != 0 {
+            return Ok((src, port, false));
         }
-    }
-
-    /// Drop this socket's AF_INET6 port reservation.
-    fn inet6_release_port(&self) {
-        let me: *const SocketFile = self;
-        let mut freed = Vec::new();
-        INET6_TCP_BINDS.lock().retain(|b| {
-            let gone = Weak::as_ptr(&b.owner) == me || b.owner.strong_count() == 0;
-            if gone && b.ephemeral {
-                freed.push(b.port);
-            }
-            !gone
-        });
-        for p in freed {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
-        }
+        let peer = (TcpAddr::V6(dst), dport);
+        let port = self
+            .tcp_claim_port(TcpAddr::V6(src), 0, Some(peer))
+            .map_err(|_| SockError::AddrNotAvail)?;
+        Ok((src, port, true))
     }
 
     fn do_send(&self, buf: &[u8], flags: u32, addr: Option<SockAddr>) -> Result<usize, SockError> {
@@ -15521,15 +15547,12 @@ impl Drop for SocketFile {
         }
         // `tcp_close` → `inet_put_port`: a loopback connection holds its
         // local port for as long as any descriptor refers to the socket.
-        let connected = match &*self.state.lock() {
-            SocketState::InetConnected { .. } => Some(false),
-            SocketState::Inet6Connected { .. } => Some(true),
-            _ => None,
-        };
-        match connected {
-            Some(false) => self.inet_tcp_release_port(),
-            Some(true) => self.inet6_release_port(),
-            None => {}
+        let connected = matches!(
+            &*self.state.lock(),
+            SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. }
+        );
+        if connected {
+            self.tcp_release_port();
         }
         let bypass_state = match &*self.state.lock() {
             SocketState::Bypass { state } => Some(state.clone()),
@@ -16838,23 +16861,8 @@ const INADDR_LOOPBACK: u32 = 0x7F00_0001;
 /// `in6addr_loopback`, `::1`.
 const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
-/// One AF_INET stream port reservation (the `inet_bind_bucket` owner list),
-/// held from bind(2) (or listen(2) autobind) until close whether or not the
-/// socket listens, so a second bind of the port is EADDRINUSE as
-/// `inet_csk_get_port` reports it. `owner` is weak: a socket dropped without
-/// `unregister` simply stops conflicting.
-struct InetTcpBind {
-    owner: Weak<SocketFile>,
-    terms: inet_listen::BindTerms,
-    ns: u64,
-    ip: u32,
-    port: u16,
-    ephemeral: bool,
-}
-static INET_TCP_BINDS: IrqSafeSpinLock<Vec<InetTcpBind>> = IrqSafeSpinLock::new(Vec::new());
-
-/// AF_INET6 listener registry keyed by (ipv6, port). Same loopback-
-/// only constraint as INET_LISTENERS.
+/// AF_INET6 listener registry, grouped by namespace, address and port. Same
+/// loopback-only constraint as INET_LISTENERS.
 static INET6_LISTENERS: IrqSafeSpinLock<Option<Inet6Map>> = IrqSafeSpinLock::new(None);
 
 /// Test-only staging seam for the #1995 ghost-connect window, AF_INET6
@@ -16869,17 +16877,6 @@ static INET6_LISTENERS: IrqSafeSpinLock<Option<Inet6Map>> = IrqSafeSpinLock::new
 #[cfg(feature = "kernel-test")]
 static INET6_CONNECT_PRE_ENQUEUE_HOOK: IrqSafeSpinLock<Option<fn(&SocketFile)>> =
     IrqSafeSpinLock::new(None);
-
-/// One AF_INET6 stream port reservation — see `InetTcpBind`.
-struct Inet6TcpBind {
-    owner: Weak<SocketFile>,
-    terms: inet_listen::BindTerms,
-    ns: u64,
-    ip: [u8; 16],
-    port: u16,
-    ephemeral: bool,
-}
-static INET6_TCP_BINDS: IrqSafeSpinLock<Vec<Inet6TcpBind>> = IrqSafeSpinLock::new(Vec::new());
 
 /// AF_UNIX datagram-bound registry: path → socket.
 static UNIX_DGRAM_BOUND: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =

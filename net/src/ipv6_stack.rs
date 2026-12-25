@@ -2844,6 +2844,7 @@ fn handle_icmp6(
                                 let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
                                 crate::tcp::core::signal_icmp6_error_in(
                                     net_ns_id,
+                                    ifindex,
                                     invoking.dst_ip,
                                     orig_dst_port,
                                     invoking.src_ip,
@@ -3270,6 +3271,7 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
                 sent.src_ip,
                 source_port,
             ),
+            ifindex,
             u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
             mtu,
             narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),

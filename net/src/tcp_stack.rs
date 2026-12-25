@@ -1197,9 +1197,11 @@ pub fn signal_icmp_error(
     );
 }
 
+/// `dif` is the device the error arrived on, 0 if that is not known.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
+    dif: u32,
     local_addr: [u8; 4],
     local_port: u16,
     remote_addr: [u8; 4],
@@ -1210,6 +1212,7 @@ pub fn signal_icmp_error_in(
 ) {
     crate::tcp::core::signal_icmp_error_in(
         net_ns_id,
+        dif,
         remote_addr,
         remote_port,
         local_addr,

@@ -4738,9 +4738,37 @@ the address `accept(2)` returns are the TCB's four-tuple
 (`tcp_stack::endpoints`/`endpoints6`). A loopback connect keeps a bound
 address and port, otherwise takes the route's source (127.0.0.1 for 127/8,
 else the local destination itself; an unspecified destination is loopback)
-and an ephemeral port (`EADDRNOTAVAIL` when none is free); the accepted
+and a port of `ip_local_port_range` (`EADDRNOTAVAIL` when none is free). That
+port may serve connections to different destinations at once, and is never one
+that a `bind` took. The accepted
 socket carries the mirror image. The local port stays reserved until the
-socket is released or disconnected with `connect(AF_UNSPEC)`.
+socket is released or its connection ends (a failed connect,
+`connect(AF_UNSPEC)`). A port and an address that `bind` named are kept beyond
+that (`SOCK_BINDPORT_LOCK`, `SOCK_BINDADDR_LOCK`).
+
+`socket/tcp_port.rs` holds the TCP ports that sockets of either family are bound
+to. `bind` is `EADDRINUSE` when another socket of the family has the port, an
+address that overlaps and a compatible device, unless both set `SO_REUSEPORT`
+and have one uid, or both set `SO_REUSEADDR` and the other one does not listen
+(`inet_bind_conflict`). With `IP_BIND_ADDRESS_NO_PORT`, `bind` to port 0 takes
+the address alone, and `connect` or `listen` the port. Connections count like
+sockets that do not listen, for as long as they have the port: the ones a closed
+listener has accepted, the ones `connect` gave a port, and those in TIME-WAIT,
+whose uid no longer matters. `listen` asks for the port once more by the same
+rule (`inet_csk_listen_start`): it is `EADDRINUSE` when another socket that
+shares the port by `SO_REUSEADDR` listens already, or after `shutdown` while a
+connection that the socket accepted is open and does not set `SO_REUSEADDR`.
+
+`/proc/sys/net/ipv4/{ip_local_port_range, ip_local_reserved_ports,
+ip_unprivileged_port_start, ip_autobind_reuse}` (`local_port_files.rs`) are
+`net.*` sysctls with a value for each network namespace (`net_sysctl.rs`, 0644,
+owned by root of the user namespace that owns it). Bounds that are out of order
+or reach below `ip_unprivileged_port_start` are `EINVAL`, and so is a start
+above the range's lower bound. A port below the start needs
+`CAP_NET_BIND_SERVICE` over the socket's network namespace (`EACCES`). The range
+and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
+DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
+`IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
 A followed pathname permission probe of `/proc/<pid>/ns/<flavour>` resolves
 the retained nsfs object, rather than treating its rendered
@@ -4752,15 +4780,31 @@ before creating a private network namespace.
 Two AF_INET stream sockets can bind and listen on the same wildcard address
 and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
 accepts connections arriving on its own interface. An unrestricted bind
-overlaps both device reservations. An AF_INET6 listener likewise accepts only
-connections arriving on the interface it is bound to, whether bound before or
-after `listen`. A connection to `::1` arrives on `lo`, and one to another
-address of this host on the interface that has the address.
+overlaps both device reservations. The same holds for AF_INET6 stream sockets,
+whether bound before or after `listen`. Of AF_INET6 stream sockets that all set
+`SO_REUSEADDR`, any number binds one port while none listens, and then one can
+listen. An IPv6 connection to `::1` arrives on
+`lo`, and one to another address of this host on the interface that has the
+address; a client bound to a different interface has no route there
+(`ENETUNREACH`), and without a listener for it the connection is
+`ECONNREFUSED`.
+
+An AF_INET6 stream socket binds to an address of this host only
+(`EADDRNOTAVAIL`, unless `IPV6_FREEBIND` or `IPV6_TRANSPARENT` is set). `connect`
+keeps the bound address and port and uses the routes of the bound interface. A
+link-local address in `bind` or `connect` needs an interface: a nonzero
+`sin6_scope_id` binds the socket to it, and with none, or in `connect` with
+another than the socket is bound to, the call is `EINVAL`. A tentative address
+cannot be bound yet. After a failed `connect` or `connect(AF_UNSPEC)` an AF_INET
+or AF_INET6 stream socket is still bound to what `bind` gave it. `getsockname`,
+`getpeername` and `accept` report that interface as the `sin6_scope_id` of a
+link-local address. `SO_BINDTODEVICE` on a connection to another host moves it
+to that interface.
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 (`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen
-(`inet_bind_conflict`, `socket/inet_listen.rs`). The options count as they are
+(`inet_bind_conflict`, `socket/tcp_port.rs`). The options count as they are
 at the time of the test, for both sockets. A port that the kernel picks is shared
 with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
@@ -4842,9 +4886,9 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
 - `bind` requires a 16-byte `sockaddr_in` (`EINVAL`), `AF_INET` or
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
-  Port 0 allocates a port of 32768-60999, searched from a random one
-  (`udp_lib_get_port`; TCP `bind` to port 0 does the same, and IPv4 and IPv6
-  sockets share the ports in use). Bindings conflict (`EADDRINUSE`) when
+  Port 0 allocates a port of `ip_local_port_range`, searched from a random one
+  (`udp_lib_get_port`), that conflicts with no binding of either family.
+  Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
   `SO_REUSEPORT` with one uid.

@@ -2268,12 +2268,22 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` and
+`ENODEV`. An IPv6 active open (`connect6_start_in`) takes the same with
+`local_addr6`; its routes are those of `ipv6::route::lookup_on_in(ns, dst,
+device, flow)`, and without one it is `ENETUNREACH`, also for an unknown device and
+for a link-local peer without `oif`. `listen_on_in(ns, addr, port, backlog, oif)` and
 `listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
 with a device binding: only segments that arrive on that device
-(`handle_segment_on`, `handle_segment6_on`: `dif`) match it. Passive opens
-inherit that binding, and accept-queue selection stays within listeners with
-the same binding.
+(`handle_segment_on`, `handle_segment6_on`: `dif`) match it, and of two on one
+address the bound one takes them. Passive opens inherit that binding, are
+answered by the routes of that device only, and stay within the listeners on
+the same address with the same binding when they reach an accept queue. An IPv6
+connection from a link-local peer to an unbound listener is bound to the device
+its SYN arrived on. Connections are told apart by addresses, ports and bound
+device, so the same four on two devices are two connections.
+`set_bound_device(id, oif)` changes the binding of a listener or a connection;
+a connection takes a new route and next hop with it. `bound_device(id)` reads
+it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted: a listener
 holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
 (further SYNs are dropped for the peer to retransmit; no SYN cookies),
@@ -2312,10 +2322,30 @@ of the peer's window once it has shrunk that to end before it
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
-An active open without a bound port walks 32768-60999 from an offset keyed by
-the namespace, both addresses and the remote port, and advances it by a small
-random step (`__inet_hash_connect`, RFC 6056 §3.3.4). UDP's own allocator
-(`udp_sock`) starts each search at a random port of the same range.
+`local_ports` keeps `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
+ip_unprivileged_port_start, ip_autobind_reuse}` of each network namespace (defaults 32768-60999,
+none, 1024, 0) and picks every port the kernel hands out, for IPv4 and IPv6.
+`LocalPorts::of(ns, sk_range)` is the namespace's range narrowed by a socket's
+`IP_LOCAL_PORT_RANGE`; none of its walks gives out a reserved port.
+- `connect_port`, an active open without a bound port: from an offset keyed by
+  the namespace, both addresses and the remote port, which advances by a small
+  random step (RFC 6056 §3.3.4), first the ports with the parity of the lower
+  bound, then the others (`__inet_hash_connect`). Ports that sockets were bound
+  to are left out for every active open, the kernel's own included; the socket
+  layer names them (`tcp::core::set_bound_ports`). A socket with a range of its
+  own takes both parities in turn.
+- `bind_port`, TCP `bind` to port 0: from a random port on, the parities in the
+  opposite order; with `SO_REUSEADDR` the lower half of the range first
+  (`inet_csk_find_open_port`). When none is left, `ip_autobind_reuse` (0 by
+  default) lets sockets with `SO_REUSEADDR` that do not listen share one.
+- `udp_port`: from a random port on in random odd steps (`udp_lib_get_port`).
+A bound address and port are kept by an active open of either family.
+`tcp::port_users` has every connection by its local port until nothing is left
+of it, TIME-WAIT included, with what decides who may share the port
+(`tcp::core::set_port_sharing`, inherited from a listener). `any` is the walk of
+`inet_csk_bind_conflict` for a `bind` above this stack, which
+`all_reuse_address` spares one that sets `SO_REUSEADDR`; `is_bound` keeps an
+active open off a port that a `bind` took, also after the listener is closed.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link
@@ -3026,6 +3056,8 @@ pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
 pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
+pub fn bound_device(id: u32) -> u32;
+pub fn set_bound_device(id: u32, oif: u32);
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8],
@@ -3045,7 +3077,8 @@ pub enum TcpQueueIoctl { Inq, Outq, OutqNsd }
 pub fn queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32>;
 pub fn take_sock_error(id: u32) -> i32;  // getsockopt(SO_ERROR); 0 = none
 pub fn release(id: u32);                 // socket closed: forget the TCB id
-pub fn signal_icmp_error_in(ns, local, lport, remote, rport,
+// `dif`: the device the error arrived on, 0 if that is not known.
+pub fn signal_icmp_error_in(ns, dif: u32, local, lport, remote, rport,
                             icmp_type: u8, icmp_code: u8, seq: u32);
 ```
 
