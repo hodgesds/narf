@@ -3229,8 +3229,8 @@ fn loopback_segment_passes(
 
 /// [`connect_start_in`] for a connection of this host to itself whose
 /// handshake the netfilter hooks have just dropped
-/// ([`loopback_handshake_passes`]). The SYN is sent as often as `options` say,
-/// to the hooks alone, and the connect ends with `ETIMEDOUT`.
+/// ([`loopback_handshake_passes`]). The SYN is sent again as any unanswered
+/// one is, to the hooks alone, and the connect ends with `ETIMEDOUT`.
 pub fn connect_unheard_in(
     net_ns_id: u64,
     from: SocketAddr,
@@ -3270,17 +3270,11 @@ pub fn connect_unheard_in(
         tcb.unheard = true;
         tcb.priority = options.priority;
         tcb.state = TcpState::SynSent;
-        tcb.syn_retries = options.syn_retries.clamp(1, 127);
+        tcb.syn_retries = options.syn_retries.min(127);
         install_tcb(tcb)
     };
-    // The first SYN has met the hooks. As at the end of `send_syn`.
-    let mut t = arc.lock();
-    let iss = t.iss;
-    t.snd_nxt = iss.wrapping_add(1);
-    note_sent(&mut t);
-    queue_retransmit(&mut t, iss, 1, FLAG_SYN);
-    arm_retransmit_timer(&mut t);
-    drop(t);
+    // The first SYN has met the hooks: it counts as sent, as in `send_syn`.
+    record_syn(&mut arc.lock(), FLAG_SYN);
     Ok(id)
 }
 

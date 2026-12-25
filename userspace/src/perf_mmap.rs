@@ -473,7 +473,7 @@ impl PerfEventFile {
     /// children inherit, whose ring `perf_mmap` refuses to map "due to all
     /// children writing to the same rb".
     pub(super) fn inherits_per_task(&self) -> bool {
-        self.target_cpu == -1 && self.attr.flags & PERF_ATTR_FLAG_INHERIT != 0
+        self.target_cpu() == -1 && self.attr.flags & PERF_ATTR_FLAG_INHERIT != 0
     }
 
     /// `is_write_backward`.
@@ -736,11 +736,11 @@ impl PerfEventFile {
                 return Err(FsError::InvalidData);
             }
             // "Don't allow cross-cpu buffers"
-            if output.target_cpu != self.target_cpu {
+            if output.target_cpu() != self.target_cpu() {
                 return Err(FsError::InvalidData);
             }
             // "If its not a per-cpu rb, it must be the same task."
-            if output.target_cpu == -1 && output.target_task() != self.target_task() {
+            if output.target_cpu() == -1 && output.target_task() != self.target_task() {
                 return Err(FsError::InvalidData);
             }
             // "Mixing clocks in the same buffer is trouble you don't need."
