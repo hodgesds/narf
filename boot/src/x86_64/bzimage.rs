@@ -219,13 +219,13 @@ pub struct ParsedBootParams {
 
 /// Whether `type_of_loader` names a kexec loader. The high nibble is
 /// the loader type (Linux `Documentation/arch/x86/boot.rst`): 0xD is
-/// kexec-tools, and Linux's `kexec_file_load` writes the same
-/// (`arch/x86/kernel/kexec-bzimage64.c`). 0xF is "no assigned ID",
-/// which NARF's own kexec writes
-/// (`narf_boot_protocol::kexec::build_zero_page`). GRUB (0x7), QEMU
-/// (0xB) and the other IDs are loaders that firmware started.
+/// kexec-tools, and Linux's `kexec_file_load`
+/// (`arch/x86/kernel/kexec-bzimage64.c`) and NARF's own kexec
+/// (`narf_boot_protocol::kexec::build_zero_page`) write the same. The
+/// others are loaders that firmware started, such as GRUB (0x7) and QEMU
+/// (0xB), or have no assigned ID (0xF).
 pub const fn kexec_loader(type_of_loader: u8) -> bool {
-    matches!(type_of_loader >> 4, 0xd | 0xf)
+    type_of_loader >> 4 == 0xd
 }
 
 /// The `efi_info` block of the zero page, decoded. Addresses are
@@ -782,8 +782,8 @@ mod tests {
     /// Only a kexec loader's ID says that a kernel ran before this one.
     fn smoke_kexec_loader_id() -> TestResult {
         for (id, kexec) in [
-            (0xd0, true),  // kexec-tools, kexec_file_load
-            (0xff, true),  // NARF's own kexec
+            (0xd0, true),  // kexec-tools, kexec_file_load, NARF
+            (0xff, false), // no assigned ID
             (0x72, false), // GRUB 2
             (0xb0, false), // QEMU
             (0x00, false),
@@ -1097,7 +1097,7 @@ mod tests {
             || !parsed.after_kexec
             || parsed.framebuffer.is_none()
             || parsed.efi.map(|efi| efi.systab) != Some(0x1_0000_1000)
-            || parsed.kernel_range != Some((0x1000_0000, 0x7000_0000))
+            || parsed.kernel_range != Some((0x1000_0000, 0x1600_0000))
         {
             return TestResult::Fail("kexec handoff fields did not round-trip");
         }

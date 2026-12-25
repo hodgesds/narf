@@ -675,7 +675,7 @@ const DEV_STATUS_TRANS_PENDING: u16 = 1 << 5;
 /// without a PCIe capability reports `NotPcie` (drain
 /// unobservable this way, recorded as such in the audit); a
 /// pending bit that never clears is `PendingTimeout` and the
-/// probe gate refuses reset-first classes on it.
+/// probe gate refuses reset-first classes on it after a kexec.
 pub fn drain_inherited_dma(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
