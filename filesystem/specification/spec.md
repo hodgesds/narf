@@ -1379,6 +1379,9 @@ reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
 
+`DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
+way: with its mode and owner and charged to that owner's quota, or not at all.
+
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
 the inode quota charge before publishing the node; overlayfs forwards all

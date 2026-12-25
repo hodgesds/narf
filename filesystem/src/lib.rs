@@ -4242,12 +4242,15 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Create an unnamed regular inode owned by this filesystem.
+    /// Create an unnamed regular inode owned by this filesystem, born with the
+    /// permission and special bits `mode` and the owner `uid:gid`, whose quota
+    /// is charged. If that cannot be, there is no inode and the refusal is the
+    /// answer.
     ///
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 

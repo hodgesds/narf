@@ -2897,6 +2897,21 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
+/// The part of `ext4_init_acl` / `simple_acl_create` that stores the access ACL
+/// a new inode is born with. An inode that cannot be given it must not stay: its
+/// group bits are the ACL's mask, which is more than its group is to have.
+fn init_access_acl(
+    node: &dyn narf_filesystem::FileOps,
+    inherited: &InheritedAcls,
+) -> Result<(), narf_filesystem::FsError> {
+    let Some(blob) = inherited.access.as_ref() else {
+        return Ok(());
+    };
+    let name = narf_filesystem::AclType::Access.xattr_name();
+    poll_blocking(node.set_xattr(name, blob, 0))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+}
+
 pub(crate) fn resolve_dir_absolute(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {

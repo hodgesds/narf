@@ -5763,7 +5763,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
                 return;
             }
         };
-        let tmpfile = match root.tmpfile(0o600).await {
+        let tmpfile = match root.tmpfile(0o600, 0, 0).await {
             Ok(file) => file,
             Err(_) => {
                 OUTCOME.store(6, Ordering::Relaxed);
@@ -7789,7 +7789,7 @@ fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
         return TestResult::Fail("overlay unlink(gone) failed");
     }
-    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600)) else {
+    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600, 0, 0)) else {
         return TestResult::Fail("overlay tmpfile failed");
     };
     exclusive.forbid_first_link();
@@ -7802,7 +7802,7 @@ fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     if root.lookup("gone").is_some() {
         return TestResult::Fail("a refused link brought a removed lower file back");
     }
-    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600)) else {
+    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600, 0, 0)) else {
         return TestResult::Fail("overlay tmpfile failed");
     };
     if !matches!(

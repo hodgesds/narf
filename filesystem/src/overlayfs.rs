@@ -2690,11 +2690,11 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let upper = self.upper.ensure().await?;
             self.mount.access.modify(upper.as_ref()).await?;
-            upper.tmpfile(mode).await
+            upper.tmpfile(mode, uid, gid).await
         })
     }
 
@@ -3036,7 +3036,9 @@ impl OverlayFile {
         self.mount.access.modify(upper.as_ref()).await?;
         let stat = self.lower.stat();
         if stat.mode.file_type == FileType::File && upper.supports_tmpfile() {
-            let file = upper.tmpfile(u32::from(stat.mode.perms)).await?;
+            let (uid, gid) = self.mount.access.ids().unwrap_or((0, 0));
+            let perms = u32::from(stat.mode.perms);
+            let file = upper.tmpfile(perms, uid, gid).await?;
             // Its `i_nlink` is 0, and it has no name to come.
             file.forbid_first_link();
             self.fill(file.as_ref(), owners).await?;
