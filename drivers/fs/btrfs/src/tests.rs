@@ -42,6 +42,7 @@ mod item_limits;
 mod member_selection;
 mod metadata_times;
 mod mirror_repair;
+mod node_check;
 mod ordered_data;
 mod overwrite_cost;
 mod release_cost;
