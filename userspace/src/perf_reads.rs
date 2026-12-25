@@ -121,6 +121,31 @@ impl StagedReads {
     }
 }
 
+/// The words of a read of `event` now for a sample of `task`, in `out`, or
+/// nothing if the event does not sample that or it cannot be told here. For any
+/// context.
+pub(super) fn read_now<'a>(
+    event: &PerfEventFile,
+    task: u64,
+    out: &'a mut [u64; WORDS],
+) -> &'a [u64] {
+    if event.attr.sample_type & PERF_SAMPLE_READ == 0 {
+        return &[];
+    }
+    let mut count = 0;
+    let told = event.try_sample_read(task, &mut |word| {
+        if let Some(to) = out.get_mut(count) {
+            *to = word;
+        }
+        count += 1;
+    });
+    if told.is_some() && count <= WORDS {
+        &out[..count]
+    } else {
+        &[]
+    }
+}
+
 // ── Tests ───────────────────────────────────────────────────────────
 
 /// Each event of a sample gets its own words, and one with more than there is

@@ -363,7 +363,8 @@ impl Core {
         let (samples, period) = self.meter.lock().hit(now, 1, every);
         let mut signal = false;
         for _ in 0..samples {
-            let goes_on = || bpf::allows(self.id, period, None, self.addr.load(Ordering::Acquire));
+            let addr = self.registers().first_byte();
+            let goes_on = || bpf::allows(self.id, period, None, addr);
             // The kernel hits one with any lock held.
             let goes_on = if user {
                 goes_on()
@@ -381,7 +382,7 @@ impl Core {
             overflow.counters = 1;
             overflow.spent = u32::from(spent);
             overflow.periods[0] = period;
-            overflow.addr = self.registers().first_byte();
+            overflow.addr = addr;
             // A signal for what the kernel did for the task is left to the
             // drain.
             let direct = user && self.attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0;

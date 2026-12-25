@@ -144,8 +144,25 @@ impl Place<'_> {
         user.map_or(0, |user| user_chain(&user, max, each))
     }
 
+    /// The cookie of the user's part of a sample of an event with `attr`, if the
+    /// sample is to have that later (`unwind_deferred_request`), else 0.
+    fn deferred_cookie(self, attr: &PerfEventAttr) -> u64 {
+        let needs = Needs::of(attr);
+        let has_user = || {
+            matches!(self, Self::Interrupted)
+                && narf_interrupts::interrupted_state()
+                    .is_some_and(|state| user_regs(&state).is_some())
+        };
+        if needs.deferred_frames != 0 && has_user() {
+            needs.request_deferred()
+        } else {
+            0
+        }
+    }
+
     /// `perf_callchain` for an event with `attr`: up to `max` entries, each part
-    /// after its mark.
+    /// after its mark. That is what the event's sample has too, so with
+    /// `defer_callchain` it has a cookie and no addresses of the user.
     pub(in crate::perf_event) fn sample_chain(
         self,
         attr: &PerfEventAttr,
@@ -168,6 +185,16 @@ impl Place<'_> {
         ] {
             if attr.flags & exclusion != 0 {
                 continue;
+            }
+            if mark == PERF_CONTEXT_USER {
+                // get_perf_callchain: "Foretell the coming of
+                // PERF_RECORD_CALLCHAIN_DEFERRED".
+                let cookie = self.deferred_cookie(attr);
+                if cookie != 0 {
+                    put(PERF_CONTEXT_USER_DEFERRED);
+                    put(cookie);
+                    continue;
+                }
             }
             let mut visit = |at: u32, address: u64| {
                 if at == 0 {
@@ -219,6 +246,7 @@ impl TraceContext {
         self.kernel_frames = 0;
         self.user_frames = 0;
         self.dump_bytes = 0;
+        self.cookie = 0;
         self.has_user = false;
         let Some(state) = narf_interrupts::interrupted_state() else {
             return false;

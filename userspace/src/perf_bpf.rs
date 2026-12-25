@@ -570,15 +570,12 @@ impl PerfEventFile {
             } else if on && !self.is_slot_event() {
                 let raw = if self.is_cgroup_clock() {
                     time_running
-                } else if self.is_task_software_clock() {
-                    // No child has a part in it. The registry's lock may be held
-                    // by the code that the program was called in.
-                    crate::task::try_with_task(target, |task| task.cputime.sample().total_ns())
-                        .ok_or(EBUSY)?
                 } else {
-                    self.raw_count()
+                    // The code that the program was called in may hold a lock
+                    // that this wants.
+                    self.try_unheld_count().ok_or(EBUSY)?
                 };
-                value = value.wrapping_add(self.since_base(raw));
+                value = value.wrapping_add(self.since_base(state.hold.count(raw)));
             }
             Ok([value, time_enabled, time_running])
         })

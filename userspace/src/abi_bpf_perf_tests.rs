@@ -107,6 +107,17 @@ fn read_of(map: i64, index: i32) -> Vec<u8> {
     code
 }
 
+/// `return ctx->addr == addr;`
+fn addr_is(addr: i32) -> Vec<u8> {
+    let mut code = [
+        insn(0x79, 0, 1, (8 * (PERF_REGS_WORDS + 1)) as i16, 0),
+        insn(0x17, 0, 0, 0, addr),
+    ]
+    .concat();
+    code.extend_from_slice(&succeeded().concat());
+    code
+}
+
 fn close(fd: i64) {
     let _ = call(Syscall::Close.raw(), a0(fd as u64));
 }
@@ -344,6 +355,71 @@ fn smoke_abi_bpf_perf_event_output() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/bpf_perf", smoke_abi_bpf_perf_event_output);
+
+/// The running task hits the first perf breakpoint of this CPU in user mode.
+fn hit_breakpoint() {
+    #[cfg(target_arch = "x86_64")]
+    let hit = || {
+        let state = narf_scheduler::UserState::default();
+        let _ = crate::perf_event::on_user_breakpoints(1, false, &state);
+    };
+    #[cfg(target_arch = "aarch64")]
+    let hit = || {
+        let state = narf_interrupts::InterruptedUserState {
+            user: true,
+            abi: 1,
+            ip: 0,
+            sp: 0,
+            regs: [0; 34],
+        };
+        crate::perf_event::on_user_breakpoints(1, &state);
+    };
+    narf_lib::sync::without_interrupts(hit);
+}
+
+/// A program of a breakpoint event runs at a hit and is told the first byte that
+/// is watched, which is not what an arm64 register holds.
+fn smoke_abi_bpf_perf_breakpoint_program() -> TestResult {
+    use narf_linux_perf_uapi::{PerfEventAttr, HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
+    const WATCHED: u64 = 0x1_0004;
+    with_setup(|| {
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_BREAKPOINT,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            sample_period_or_freq: 1,
+            sample_type: 1 << 3, // PERF_SAMPLE_ADDR
+            bp_type: HW_BREAKPOINT_W,
+            bp_addr_or_config1: WATCHED,
+            bp_len_or_config2: 4,
+            ..PerfEventAttr::default()
+        };
+        let ev = call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&raw const attr as u64, 0, -1i32 as u64, -1i32 as u64),
+        )
+        .filter(|fd| *fd >= 0)
+        .ok_or("a breakpoint event was not opened")?;
+        let prog = loaded(BPF_PROG_TYPE_PERF_EVENT, &addr_is(WATCHED as i32))?;
+        if ioctl(ev, PERF_EVENT_IOC_SET_BPF, prog as u64) != Some(0) {
+            return Err("a breakpoint event refused a program");
+        }
+        // A program that is told anything else drops the hit.
+        let sample = ring_after(ev, || {
+            hit_breakpoint();
+            Ok(())
+        })?;
+        if sample.len() != 16 || sample[8..] != WATCHED.to_ne_bytes() {
+            return Err("the program of a breakpoint event was not told what is watched");
+        }
+        close(prog);
+        close(ev);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/bpf_perf",
+    smoke_abi_bpf_perf_breakpoint_program
+);
 
 /// `perf_event_array_map_ops` and its errors.
 fn smoke_abi_bpf_perf_event_array_commands() -> TestResult {

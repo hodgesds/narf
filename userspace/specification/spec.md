@@ -5736,9 +5736,11 @@ the event's budget (`PERF_EVENT_IOC_REFRESH`), its sample and its signal. If it
 returns 0, none of these follows. It returns 0 too when a program runs already on
 the CPU (`bpf_overflow_handler`). Its context has the interrupted registers, with
 the address of the instruction from the PMU where that is exact, the period that
-ended and the event's address. The handler finds the program by the event's id in
-a table that it reads without a lock; an event that goes away takes its program out
-and waits for the last look.
+ended and the event's address. A program that walks the stack of an event which
+samples its call chain gets that of the sample; with `defer_callchain` this ends
+with the cookie of the record that will have the user's part. The handler finds the
+program by the event's id in a table that it reads without a lock; an event that
+goes away takes its program out and waits for the last look.
 
 `bpf_perf_event_output` takes an enabled `PERF_COUNT_SW_BPF_OUTPUT` event of the
 array that is on this CPU (`EOPNOTSUPP`), for the running task or for any

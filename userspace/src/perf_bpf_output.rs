@@ -92,6 +92,9 @@ pub(in crate::perf_event) fn stage(
         // SAFETY: published by `ensure_outputs`, never freed, and `writing` is
         // this caller's, which gives it to nobody else.
         let context = unsafe { outputs.context.load(Ordering::Acquire).as_mut() };
+        let needs = Needs::of(&event.attr);
+        let ip = place.ip();
+        let mut words = [0; reads::WORDS];
         let staged = Staged {
             event: event.id,
             task: who.task,
@@ -108,8 +111,11 @@ pub(in crate::perf_event) fn stage(
             period: 0,
             samples: 1,
             flags: OUTPUT | if place.user_mode() { USER_MODE } else { 0 },
-            ip: place.ip(),
-            share: place.share(context, Needs::of(&event.attr)),
+            ip,
+            // No output is about an address.
+            code_page_size: needs.pages(ip, 0).code_page_size,
+            share: place.share(context, needs),
+            reads: reads::read_now(event, who.task, &mut words),
             raw: &[],
         };
         let written = outputs.write(&staged, raw);
