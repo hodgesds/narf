@@ -884,6 +884,13 @@ impl Startup {
         // no DMA has yet been published and actual PCI BME remains parked.
         unsafe { self.cold.as_mut().ok_or(Error::Terminal)?.prepare().await }
             .map_err(Error::Cold)?;
+        self.retain_native()
+    }
+    // Out of line for the same reason as `retain_firmware`: the prepared
+    // owner and the transport made from it would both be in the frame that
+    // polls the preparation.
+    #[inline(never)]
+    fn retain_native(&mut self) -> Result<Identity, Error> {
         let prepared = self
             .cold
             .take()

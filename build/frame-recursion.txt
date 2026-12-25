@@ -25,7 +25,7 @@
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_drivers_wireless_rtw::rtw88::ht::Request as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
-x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
+<narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
 <narf_userspace::keyring::key::Key as core::ops::drop::Drop>::drop # frees nested keyrings in a loop; depth is one, since the links of each are taken before it drops
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drop glue for nested owned values; depth is the nesting depth of the contained type
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values

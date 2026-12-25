@@ -16,6 +16,6 @@
 # deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
 # OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
 x86_64 85552 # a system call that ends its task, to the coredump helper, its open files and the network stack (ci 51793273057); a test harness frame of 10 KB is at its head
-aarch64 78080 # the display bring-up of a Navi 48 card (ci 51677768021); shrink the frames of its boxed futures to lower it
-x86_64 native-ring 87280 # native-ring inlining of the same ath11k bring-up path; shrink the closure frames to lower it
+aarch64 77168 # the display bring-up of a Navi 48 card (ci 51793273057); shrink the frames of its boxed futures to lower it
+x86_64 native-ring 87280 # native-ring inlining of the same system call path; shrink the frames of the tcp and umh code to lower it
 aarch64 native-ring 78272 # native-ring inlining of the same display bring-up path (ci 51677768021)
