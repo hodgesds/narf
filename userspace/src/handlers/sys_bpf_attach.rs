@@ -91,6 +91,8 @@ const BPF_TRACE_FENTRY: u32 = 24;
 /// attachment, so it bypasses `resolve_target` and the claim table entirely.
 const BPF_TRACE_ITER: u32 = 28;
 const BPF_XDP: u32 = 37;
+/// The attach type of a link to a perf event, a tracepoint's too.
+const BPF_PERF_EVENT: u32 = 41;
 /// `__MAX_BPF_ATTACH_TYPE` as of Linux 6.18. Anything at or above it is not a
 /// value Linux defines, so it is `EINVAL` rather than `ENOTSUP`.
 const MAX_BPF_ATTACH_TYPE: u32 = 59;
@@ -110,6 +112,10 @@ const LC_PROG_FD: usize = 0;
 const LC_TARGET: usize = 4;
 const LC_ATTACH_TYPE: usize = 8;
 const LC_FLAGS: usize = 12;
+/// `link_create.perf_event.bpf_cookie`.
+const LC_PERF_COOKIE: usize = 16;
+/// `BPF_LINK_CREATE_LAST_FIELD`: up to `link_create.uprobe_multi.path_fd`.
+const LC_END: usize = 64;
 
 // `struct { … } link_update` field offsets.
 const LU_LINK_FD: usize = 0;
@@ -286,8 +292,11 @@ fn resolve_target(attach_type: u32, target: u32) -> Result<LinkTarget, i64> {
         BPF_XDP => iface_for_ifindex(target)
             .map(LinkTarget::Xdp)
             .ok_or(-ENODEV),
+        // `attach_type_to_prog_type` knows no type for it: only a link
+        // (`perf_link_create`) and `PERF_EVENT_IOC_SET_BPF` attach to an event.
+        BPF_PERF_EVENT => Err(-EINVAL),
         // LINUX-GAP: cgroup hooks, sockmap/sk_msg, LSM, flow dissector,
-        // struct_ops-as-a-link, netfilter, tcx, perf events, kprobe/uprobe
+        // struct_ops-as-a-link, netfilter, tcx, kprobe/uprobe
         // multi, and the rest. NARF has no surface for any of them —
         // `struct_ops` installs through its generated typed builder/link API, which is
         // a kernel-side trait slot rather than an fd-shaped link. `ENOTSUP`
@@ -584,12 +593,15 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
     if let Some(which) = narf_bpf::sockmap::Which::from_attach_type(u32_at(&attr, LC_ATTACH_TYPE)) {
         return sockmap_attach::link_create(&attr, which);
     }
+    if u32_at(&attr, LC_ATTACH_TYPE) == BPF_PERF_EVENT || is_perf_prog(u32_at(&attr, LC_PROG_FD)) {
+        return perf_link_create(&attr, size);
+    }
     // `link_create.flags`: for an XDP link they are the link's `XDP_FLAGS_*`
     // (`bpf_xdp_link_attach`: `link->flags`), which `dev_xdp_attach`
     // validates (mode bits only, one of them). Every other flag Linux defines
-    // selects behaviour of an attach type NARF does not have (perf-event
-    // cookies, kprobe-multi return probes, tcx ordering), so silently ignoring
-    // one would change what the caller thinks it installed.
+    // selects behaviour of an attach type NARF does not have (kprobe-multi
+    // return probes, tcx ordering), so silently ignoring one would change what
+    // the caller thinks it installed.
     let flags = u32_at(&attr, LC_FLAGS);
     if flags != 0 && u32_at(&attr, LC_ATTACH_TYPE) != BPF_XDP {
         return -EINVAL;
@@ -639,6 +651,63 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
         // errno `sys_bpf.rs` already uses for the same shape.
         None => -EMFILE,
     }
+}
+
+/// Whether `prog` is of a type that a link attaches to a perf event.
+/// LINUX-GAP: NARF has no `BPF_PROG_TYPE_KPROBE`.
+fn is_perf_prog_type(prog: &BpfProg) -> bool {
+    matches!(
+        prog.linux_prog_type(),
+        Some(
+            narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT | narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+        )
+    )
+}
+
+fn is_perf_prog(fd: u32) -> bool {
+    prog_from_fd(fd).is_ok_and(|prog| is_perf_prog_type(&prog))
+}
+
+/// `link_create` for a program of a perf event or for one that asks to be, and
+/// `bpf_perf_link_attach`.
+fn perf_link_create(attr: &[u8; ATTR_BUF], size: usize) -> i64 {
+    // CHECK_ATTR(BPF_LINK_CREATE).
+    if size > LC_END && attr[LC_END..size].iter().any(|b| *b != 0) {
+        return -EINVAL;
+    }
+    let prog = match prog_from_fd(u32_at(attr, LC_PROG_FD)) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // bpf_prog_attach_check_attach_type.
+    if !is_perf_prog_type(&prog) || u32_at(attr, LC_ATTACH_TYPE) != BPF_PERF_EVENT {
+        return -EINVAL;
+    }
+    if u32_at(attr, LC_FLAGS) != 0 {
+        return -EINVAL;
+    }
+    // perf_event_get: -EBADF for a file that is no perf event, too.
+    let target = u32_at(attr, LC_TARGET);
+    let event = match fd::with_table(current_task_id(), |t| t.get(target).map(|e| e.ops.clone())) {
+        Some(Some(ops)) => ops,
+        _ => return -EBADF,
+    };
+    match crate::perf_event::bpf_link::create(prog, event, u64_at(attr, LC_PERF_COOKIE)) {
+        // Without room for a descriptor the link goes again, and with it the
+        // attachment.
+        Ok(link) => open_cloexec_fd(link),
+        Err(e) => -e,
+    }
+}
+
+/// Whether `fd` is of a link to a perf event.
+fn is_perf_link(fd: u32) -> bool {
+    let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
+        Some(Some(o)) => o,
+        _ => return false,
+    };
+    ops.as_any()
+        .is_some_and(|a| a.is::<crate::perf_event::bpf_link::PerfEventLinkFile>())
 }
 
 /// Open a fresh close-on-exec fd over `ops`, returning the fd number or the
@@ -787,6 +856,19 @@ pub(crate) fn bpf_link_update(attr_uptr: u64, size: usize) -> i64 {
     if let Some(l) = sockmap_attach::sockmap_link_from_fd(u32_at(&attr, LU_LINK_FD)) {
         return sockmap_attach::link_update(&l, &attr, flags);
     }
+    if is_perf_link(u32_at(&attr, LU_LINK_FD)) {
+        // `bpf_perf_link_lops` has no `update_prog`, which matters only once
+        // both programs are found.
+        if let Err(e) = prog_from_fd(u32_at(&attr, LU_NEW_PROG_FD)) {
+            return e;
+        }
+        if flags & BPF_F_REPLACE != 0 {
+            if let Err(e) = prog_from_fd(u32_at(&attr, LU_OLD_PROG_FD)) {
+                return e;
+            }
+        }
+        return -EINVAL;
+    }
     let bpf_link = match link_from_fd(u32_at(&attr, LU_LINK_FD)) {
         Ok(l) => l,
         Err(e) => return e,
@@ -822,6 +904,10 @@ pub(crate) fn bpf_link_detach(attr_uptr: u64, size: usize) -> i64 {
     }
     if let Some(l) = sockmap_attach::sockmap_link_from_fd(u32_at(&attr, LD_LINK_FD)) {
         return sockmap_attach::link_detach(&l);
+    }
+    // `bpf_perf_link_lops` has no `detach`.
+    if is_perf_link(u32_at(&attr, LD_LINK_FD)) {
+        return -EOPNOTSUPP;
     }
     let bpf_link = match link_from_fd(u32_at(&attr, LD_LINK_FD)) {
         Ok(l) => l,

@@ -298,6 +298,16 @@ impl Core {
         let (samples, period) = self.meter.lock().hit(now, 1, every);
         let mut signal = false;
         for _ in 0..samples {
+            let goes_on = || bpf::allows(self.id, period, None, self.addr.load(Ordering::Acquire));
+            // The kernel hits one with any lock held.
+            let goes_on = if user {
+                goes_on()
+            } else {
+                narf_bpf::nmi::without_waiting(goes_on)
+            };
+            if !goes_on {
+                continue;
+            }
             let spent = rate::take_from_budget(&self.limit);
             if spent {
                 self.spent.store(true, Ordering::Release);

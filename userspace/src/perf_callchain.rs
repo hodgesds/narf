@@ -32,6 +32,9 @@ use narf_linux_perf_uapi::{
 };
 use narf_memory::AddressSpace;
 
+#[path = "perf_callchain_bpf.rs"]
+pub(super) mod program;
+
 /// The addresses that a staged sample holds in itself: the kernel's and the
 /// user's part at the default `kernel.perf_event_max_stack`.
 const INLINE_FRAMES: usize = 254;
@@ -214,6 +217,18 @@ impl Needs {
                     | PERF_SAMPLE_REGS_INTR
                     | PERF_SAMPLE_STACK_USER,
             ),
+        }
+    }
+
+    /// The registers and the call stacks of programs that ask for up to `depth`
+    /// addresses, or for a sample of another event.
+    pub(super) fn of_stacks(depth: u32) -> Self {
+        let frames = u16::try_from(depth).unwrap_or(u16::MAX).max(127);
+        Self {
+            kernel_frames: frames,
+            user_frames: frames,
+            user_stack: 0,
+            user_regs: true,
         }
     }
 
@@ -692,9 +707,16 @@ impl TraceContext {
             });
             self.kernel_frames = len;
         }
+        self.capture_user(needs);
+    }
+
+    /// The part of [`Self::capture`] that is about the user mode in `user`, once
+    /// the kernel's part is there. For an NMI too.
+    fn capture_user(&mut self, needs: Needs) {
         if !self.has_user {
             return;
         }
+        let mut len = self.kernel_frames;
         let user_limit = (len + usize::from(needs.user_frames)).min(RECORD_FRAMES);
         if user_limit == len && needs.user_stack == 0 {
             return;

@@ -50,7 +50,7 @@ pub mod kfuncs;
 pub mod link;
 pub mod map;
 pub mod mem;
-mod nmi;
+pub mod nmi;
 pub mod perf;
 pub mod perf_array;
 pub mod prog;

@@ -69,7 +69,26 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
         // The address space of the next task is in place already.
         needs = needs.without_user();
     }
+    // perf_fetch_caller_regs, with no frame pointer to go on from.
+    let here = super::note_task_sw_event as fn(u64, usize, u64) as usize as u64;
+    let kernel = narf_interrupts::InterruptedUserState {
+        user: false,
+        abi: PERF_SAMPLE_REGS_ABI_64,
+        ip: here,
+        sp: 0,
+        regs: [0; 34],
+    };
+    let at_site = |body: &dyn Fn() -> bool| {
+        if in_scheduler(event.attr.config) {
+            narf_interrupts::with_interrupted_state(here, Some(&kernel), body)
+        } else {
+            body()
+        }
+    };
     for _ in 0..samples {
+        if !at_site(&|| bpf::allows(event.id, period, None, addr)) {
+            continue;
+        }
         // __perf_event_overflow: "if (event_limit && atomic_dec_and_test(
         // &event->event_limit)) { ... perf_event_disable_inatomic(event); }"
         let spent = event.with_budget(rate::take_from_budget);
@@ -79,21 +98,8 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
         overflow.periods[0] = period;
         overflow.addr = addr;
         overflow.task = Some(task);
-        let stage = || capture_sample(cpu, &overflow, Some((event.id, needs, event.clock)), None);
-        let staged = if in_scheduler(event.attr.config) {
-            // perf_fetch_caller_regs, with no frame pointer to go on from.
-            let here = super::note_task_sw_event as fn(u64, usize, u64) as usize as u64;
-            let kernel = narf_interrupts::InterruptedUserState {
-                user: false,
-                abi: PERF_SAMPLE_REGS_ABI_64,
-                ip: here,
-                sp: 0,
-                regs: [0; 34],
-            };
-            narf_interrupts::with_interrupted_state(here, Some(&kernel), stage)
-        } else {
-            stage()
-        };
+        let clock = Some((event.id, needs, event.clock));
+        let staged = at_site(&|| capture_sample(cpu, &overflow, clock, None));
         if spent {
             if staged {
                 // The drain, which finds the end of the budget with the sample,

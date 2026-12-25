@@ -383,8 +383,16 @@ fn adjust(cpu: usize, slot: usize, frequency: u64, nsec: u64, count: u64) {
 /// that throttles has; `None` when no event has the counter. For the overflow
 /// handler, with the counters standing still where the PMU can do that.
 /// NMI-safe.
-pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
+pub(super) fn overflow(
+    cpu: usize,
+    slot: usize,
+    now: u64,
+    goes_on: impl FnOnce(u64) -> bool,
+) -> Option<bool> {
     let event = account(cpu, slot, now)?;
+    if !goes_on(event.id.load(Ordering::Relaxed)) {
+        return None;
+    }
     let spent = take_from_budget(&event.limit);
     if spent {
         event.spent.store(true, Ordering::Relaxed);
@@ -714,8 +722,15 @@ impl ClockMeter {
 
     /// `perf_event_overflow` for a clock that expired at `now` on this CPU,
     /// `cpu`, in its timer's interrupt. `excluded`: no overflow, because the
-    /// event leaves out what the CPU was doing.
-    pub(super) fn overflow(&self, cpu: usize, now: u64, excluded: bool) -> ClockOverflow {
+    /// event leaves out what the CPU was doing. `goes_on` is asked last, as in
+    /// [`overflow`].
+    pub(super) fn overflow(
+        &self,
+        cpu: usize,
+        now: u64,
+        excluded: bool,
+        goes_on: impl FnOnce() -> bool,
+    ) -> ClockOverflow {
         let Some(rate) = cpu_rate(cpu) else {
             return ClockOverflow {
                 sample: None,
@@ -759,7 +774,7 @@ impl ClockMeter {
             }
         }
         ClockOverflow {
-            sample: Some(take_from_budget(&self.limit)),
+            sample: goes_on().then(|| take_from_budget(&self.limit)),
             held_ns,
         }
     }

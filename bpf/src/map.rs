@@ -281,8 +281,8 @@ pub enum MapError {
     /// The operation is not one of this map kind, where Linux answers with its
     /// internal `ENOTSUPP`.
     NotSupported,
-    /// In an NMI: the map's lock is taken, maybe by the code that the NMI
-    /// interrupted. `EDEADLK`.
+    /// The map's lock is taken, maybe by the code that the program interrupted
+    /// ([`crate::nmi`]). `EDEADLK`.
     Deadlock,
     /// The `Cap<BpfMapCap, Grant>` was revoked. `EPERM`.
     AuthorityRevoked,

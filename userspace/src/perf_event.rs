@@ -23,6 +23,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::KernelCharge;
 #[path = "perf_attr.rs"]
 mod attr_rules;
+#[path = "perf_bpf.rs"]
+mod bpf;
+#[path = "perf_bpf_link.rs"]
+pub(crate) mod bpf_link;
 #[path = "perf_branches.rs"]
 mod branches;
 #[cfg(target_arch = "x86_64")]
@@ -62,6 +66,9 @@ mod software_clock;
 mod swevent;
 #[path = "perf_trace.rs"]
 pub(crate) mod trace;
+#[cfg(feature = "kernel-test")]
+pub(crate) use bpf::allows_for_test as bpf_allows_for_test;
+pub(crate) use bpf::install as install_bpf_ops;
 use callchain::{Needs, PendingContext, SampledContext};
 use cross_cpu::EventOp;
 #[cfg(target_arch = "x86_64")]
@@ -2776,29 +2783,36 @@ impl PerfEventFile {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let Some(slot) = state.slots[cpu].filter(|_| counts_it(cpu)) else {
+            state.slots[cpu]
+                .filter(|_| counts_it(cpu))
+                .map_or(0, |slot| self.slot_delta(&slot))
+        }
+    }
+
+    /// What a counting event's `slot`, a counter of this CPU, has counted that is
+    /// not folded in yet. The caller has the event's `sched` locked.
+    #[cfg(target_arch = "x86_64")]
+    fn slot_delta(&self, slot: &Slot<ArchCounter>) -> u64 {
+        if let Some(leader) = self.topdown_leader() {
+            let (last_slots, last_metrics) = *leader.topdown_saved.lock();
+            // SAFETY: a live slots or metric counter of this CPU, which the
+            // locked slot owns.
+            let Ok((slots, metrics)) =
+                (unsafe { narf_arch::x86_64::pmu::read_topdown(&slot.counter) })
+            else {
                 return 0;
             };
-            if let Some(leader) = self.topdown_leader() {
-                let (last_slots, last_metrics) = *leader.topdown_saved.lock();
-                // SAFETY: as above, a live slots or metric counter of this CPU.
-                let Ok((slots, metrics)) =
-                    (unsafe { narf_arch::x86_64::pmu::read_topdown(&slot.counter) })
-                else {
-                    return 0;
-                };
-                return narf_arch::x86_64::pmu::topdown_delta(
-                    &slot.counter,
-                    slots,
-                    metrics,
-                    last_slots,
-                    last_metrics,
-                );
-            }
-            // SAFETY: as above.
-            let now = unsafe { narf_arch::x86_64::pmu::read(&slot.counter) };
-            narf_arch::x86_64::pmu::counter_delta(&slot.counter, self.slot_prev(&slot), now)
+            return narf_arch::x86_64::pmu::topdown_delta(
+                &slot.counter,
+                slots,
+                metrics,
+                last_slots,
+                last_metrics,
+            );
         }
+        // SAFETY: as above.
+        let now = unsafe { narf_arch::x86_64::pmu::read(&slot.counter) };
+        narf_arch::x86_64::pmu::counter_delta(&slot.counter, self.slot_prev(slot), now)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -4360,7 +4374,6 @@ impl PerfEventFile {
 
     /// `__perf_event_set_bpf_prog` for the program behind the descriptor `fd`.
     fn set_bpf_prog(&self, fd: usize) -> Result<u64, FsError> {
-        use narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT;
         // bpf_prog_get: EBADF for no descriptor, EINVAL for one of something
         // else. The descriptor is cut to an unsigned int.
         let ops = fd::with_table(current_task_id(), |table| {
@@ -4372,36 +4385,7 @@ impl PerfEventFile {
             .as_any()
             .and_then(narf_bpf::prog_from_file_ops)
             .ok_or(FsError::InvalidData)?;
-        // LINUX-GAP: no program of type BPF_PROG_TYPE_PERF_EVENT, the only one
-        // that other events take, can be loaded.
-        if self.trace.is_none() {
-            return Err(FsError::InvalidData);
-        }
-        // A hit runs its programs where it is, with interrupts masked, so none
-        // that sleeps.
-        if prog.context() != narf_bpf_verifier::kfunc::Context::Atomic {
-            return Err(FsError::InvalidData);
-        }
-        let format = u16::try_from(self.attr.config)
-            .ok()
-            .and_then(narf_lib::tracepoint::format::describe);
-        match (format, prog.linux_prog_type()) {
-            (Some(format), Some(BPF_PROG_TYPE_TRACEPOINT)) => {
-                // "if (prog->aux->max_ctx_offset > off) return -EACCES;"
-                if prog.max_ctx_offset() > format.fields_end() {
-                    return Err(FsError::PermissionDenied);
-                }
-                // The programs take locks that have these tracepoints.
-                // LINUX-GAP: Linux's maps can fail to lock instead.
-                if format.system == "lock" {
-                    return Err(FsError::InvalidData);
-                }
-            }
-            // One of `narf-tracing`'s own events.
-            (None, None | Some(BPF_PROG_TYPE_RAW_TRACEPOINT | BPF_PROG_TYPE_TRACING)) => {}
-            _ => return Err(FsError::InvalidData),
-        }
-        trace::attach_program(self, prog).map_err(ioctl_error)?;
+        bpf::set_program(self, prog, 0).map_err(ioctl_error)?;
         Ok(0)
     }
 
@@ -4467,24 +4451,30 @@ impl PerfEventFile {
     }
 }
 
-/// `enum { … } fd_type` for `BPF_TASK_FD_QUERY`. NARF's
-/// `PERF_EVENT_IOC_SET_BPF` attaches to tracepoint-shaped events, so a queried
-/// fd that has a program is a tracepoint.
+/// `enum bpf_task_fd_type`: "tp name", for the only perf events with a program
+/// that `BPF_TASK_FD_QUERY` knows.
 const BPF_FD_TYPE_TRACEPOINT: u32 = 1;
 
-/// For `BPF_TASK_FD_QUERY`: if `fd` in the current task is a perf event with a
-/// BPF program attached, report the program's id, the kind of the descriptor
-/// and the tracepoint's name (`bpf_get_perf_event_info`). `narf-tracing`'s own
-/// events have none.
-pub(crate) fn bpf_task_fd_query(fd: u32) -> Option<(u32, u32, Option<alloc::string::String>)> {
-    let ops = fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone()))??;
-    let event = ops.as_any()?.downcast_ref::<PerfEventFile>()?;
-    let prog = trace::program_of(event)?;
-    let name = u16::try_from(event.attr.config)
-        .ok()
-        .and_then(narf_lib::tracepoint::format::name_of)
-        .map(|(_, name)| name);
-    Some((prog.id, BPF_FD_TYPE_TRACEPOINT, name))
+/// For `BPF_TASK_FD_QUERY` of a perf event: the id of its program, the kind of
+/// the descriptor and the tracepoint's name (`bpf_get_perf_event_info`).
+/// `narf-tracing`'s own events have none. `ENOENT` for an event without a
+/// program. `None` for another file.
+pub(crate) fn bpf_task_fd_query(
+    ops: &Arc<dyn FileOps>,
+) -> Option<Result<(u32, u32, Option<alloc::string::String>), i64>> {
+    let event = as_perf_event(ops)?;
+    let Some(prog) = bpf::program_of(event) else {
+        return Some(Err(ENOENT));
+    };
+    // "not supporting BPF_PROG_TYPE_PERF_EVENT yet"
+    if prog.linux_prog_type() == Some(narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT) {
+        return Some(Err(EOPNOTSUPP));
+    }
+    Some(Ok((
+        prog.id,
+        BPF_FD_TYPE_TRACEPOINT,
+        bpf::tracepoint_name(event),
+    )))
 }
 
 /// The cpu PMU's `rdpmc` sysfs attribute (Linux `get_attr_rdpmc`,
@@ -5360,9 +5350,13 @@ impl Overflows {
     }
 
     /// `perf_event_overflow` of the counter `slot` of this CPU, `cpu`, whose
-    /// period `last_period` ended.
-    fn add(&mut self, cpu: usize, slot: usize, last_period: u64) {
-        let Some(spent) = rate::overflow(cpu, slot, narf_time::local_clock()) else {
+    /// period `last_period` ended. `pmu`: what the PMU told of it alone.
+    fn add(&mut self, cpu: usize, slot: usize, last_period: u64, pmu: Option<&PmuSample>) {
+        let program = |id| {
+            let ip = pmu.and_then(PmuSample::precise_ip);
+            bpf::allows(id, last_period, ip, pmu.map_or(0, PmuSample::addr))
+        };
+        let Some(spent) = rate::overflow(cpu, slot, narf_time::local_clock(), program) else {
             return;
         };
         self.counters |= 1 << slot;
@@ -5570,7 +5564,7 @@ impl PmiOverflows {
 #[cfg(target_arch = "aarch64")]
 impl narf_arch::aarch64::pmu::OverflowClient for PmiOverflows {
     fn overflow(&mut self, slot: usize, last_period: u64) {
-        self.overflows.add(self.cpu, slot, last_period);
+        self.overflows.add(self.cpu, slot, last_period, None);
     }
 
     fn deliver(&mut self) {
@@ -5598,7 +5592,7 @@ impl narf_arch::x86_64::pmu::PmiClient for PmiOverflows {
     }
 
     fn overflow(&mut self, slot: usize, last_period: u64) {
-        self.overflows.add(self.cpu, slot, last_period);
+        self.overflows.add(self.cpu, slot, last_period, None);
     }
 
     fn deliver(&mut self) {
@@ -5615,9 +5609,10 @@ impl narf_arch::x86_64::pmu_ibs::IbsClient for PmiOverflows {
         sample: &narf_arch::x86_64::pmu_ibs::IbsSample,
     ) {
         let mut overflows = Overflows::new();
-        overflows.add(self.cpu, slot, last_period);
+        let sample = PmuSample::of_ibs(sample);
+        overflows.add(self.cpu, slot, last_period, Some(&sample));
         self.staged |= overflows.counters != 0;
-        overflows.capture(self.cpu, Some(&PmuSample::of_ibs(sample)));
+        overflows.capture(self.cpu, Some(&sample));
     }
 
     fn account(&mut self, slot: usize) {
@@ -5677,7 +5672,8 @@ fn pmi_nmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
         return narf_interrupts::IrqStatus::None;
     }
     let served = serve_pmi(true);
-    if served.staged {
+    // What a program wrote is to be handed on too, if there was no sample.
+    if served.staged || narf_lib::deferred_wake::has_pending_local() {
         SAMPLE_DRAIN_CPUS.set(cpu, Ordering::Release);
         let vector = PMI_VECTOR_NMI.load(Ordering::Acquire);
         if vector != 0 {
@@ -6714,8 +6710,8 @@ impl Drop for PerfEventFile {
             // The registry may be locked, and then the lists that hits look at
             // still have the event.
             trace::forget(self.id);
-            trace::detach_program(self.attr.config, self.id);
         }
+        bpf::free_program(self);
         if let Some(clock) = self.software_clock.take() {
             drop(clock);
         }
@@ -7101,6 +7097,7 @@ fn ioctl_error(errno: i64) -> FsError {
         EEXIST => FsError::AlreadyExists,
         ENOSPC => FsError::NoSpace,
         EOPNOTSUPP => FsError::OperationNotSupported,
+        EPROTO => FsError::Protocol,
         _ => FsError::InvalidData,
     }
 }

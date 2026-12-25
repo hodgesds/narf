@@ -28,16 +28,21 @@
 //!
 //! The staged samples go to the events' rings from a task ([`read_staged`]), or
 //! from the CPU that staged them as soon as it holds no lock ([`raised_work`]),
-//! or from whoever wants to see them in their rings ([`drain`]).
+//! or from whoever wants to see them in their rings ([`drain`]). What BPF programs
+//! write to events ([`output`]) goes with them.
 
+use super::callchain::program::Place;
 use super::callchain::{
     running_user_regs, state_of_words, state_words, Share, Site, TraceContext, STATE_WORDS,
 };
 use super::*;
+#[path = "perf_bpf_output.rs"]
+pub(super) mod output;
 #[cfg(feature = "kernel-test")]
 #[path = "perf_trace_tests.rs"]
 mod tests;
 use narf_bpf::interp::Outcome;
+use narf_bpf::map::MapKind;
 use narf_bpf::prog::BpfProg;
 use narf_lib::deferred_wake::{self, Work};
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
@@ -156,13 +161,29 @@ pub(super) fn open(
         meter: IrqSafeSpinLock::new(rate::TraceMeter::new(period, frequency)),
         filter: OnceLock::new(),
     });
-    if event.needs.any() {
+    hold_context(event.needs);
+    Ok(event)
+}
+
+/// Have hits keep what `needs` asks for, until [`release_context`].
+fn hold_context(needs: Needs) {
+    if needs.any() {
         let _registry = EVENTS.lock();
         CONTEXT_EVENTS.fetch_add(1, Ordering::Relaxed);
-        let all = Needs::unpack(ALL_NEEDS.load(Ordering::Relaxed)).and(event.needs);
+        let all = Needs::unpack(ALL_NEEDS.load(Ordering::Relaxed)).and(needs);
         ALL_NEEDS.store(all.pack(), Ordering::Release);
     }
-    Ok(event)
+}
+
+/// The end of [`hold_context`] with the same `needs`. Not with [`EVENTS`]
+/// locked.
+fn release_context(needs: Needs) {
+    if needs.any() {
+        let _registry = EVENTS.lock();
+        if CONTEXT_EVENTS.fetch_sub(1, Ordering::Relaxed) == 1 {
+            ALL_NEEDS.store(0, Ordering::Release);
+        }
+    }
 }
 
 /// Whether `config` is the id of a tracepoint. There is no telling which of
@@ -185,13 +206,8 @@ impl Drop for TraceEvent {
         if let Some(id) = linux_id(self.config) {
             let _ = tracepoint::use_event(id, false);
         }
-        if self.needs.any() {
-            // Nobody drops the last reference with the lock held.
-            let _registry = EVENTS.lock();
-            if CONTEXT_EVENTS.fetch_sub(1, Ordering::Relaxed) == 1 {
-                ALL_NEEDS.store(0, Ordering::Release);
-            }
-        }
+        // Nobody drops the last reference with the lock held.
+        release_context(self.needs);
     }
 }
 
@@ -270,6 +286,27 @@ struct Program {
     /// The event it was attached with.
     event: u64,
     prog: Arc<BpfProg>,
+    /// `bpf_cookie`.
+    cookie: u64,
+    /// The program looks at the call stack, which a task that leaves the CPU
+    /// has to be asked for before.
+    _stacks: Option<Arc<KeptStacks>>,
+}
+
+/// While it lives, hits keep call stacks as long as a program may ask for.
+struct KeptStacks(Needs);
+
+impl KeptStacks {
+    fn new(needs: Needs) -> Self {
+        hold_context(needs);
+        Self(needs)
+    }
+}
+
+impl Drop for KeptStacks {
+    fn drop(&mut self) {
+        release_context(self.0);
+    }
 }
 
 /// One list, or null for an empty one. Its content never changes.
@@ -496,10 +533,25 @@ pub(super) fn cgroup_changed(task: u64) {
 
 /// `perf_event_attach_bpf_prog`: run `prog` at every hit of the tracepoint of
 /// the event `file`, which has none yet.
-pub(super) fn attach_program(file: &PerfEventFile, prog: Arc<BpfProg>) -> Result<(), i64> {
+pub(super) fn attach_program(
+    file: &PerfEventFile,
+    prog: Arc<BpfProg>,
+    cookie: u64,
+) -> Result<(), i64> {
     /// `BPF_TRACE_MAX_PROGS`.
     const MAX_PROGRAMS: usize = 64;
     let config = file.attr.config;
+    // Before the lock, which it takes, and so dropped after it.
+    let stacks = if prog.walks_stack() || prog.has_map_of(MapKind::PerfEventArray) {
+        if !ensure_buffers() {
+            return Err(ENOMEM);
+        }
+        Some(Arc::new(KeptStacks::new(Needs::of_stacks(
+            prog.stack_depth(),
+        ))))
+    } else {
+        None
+    };
     let events = EVENTS.lock();
     let bucket = program_bucket(config);
     // SAFETY: the lock is held.
@@ -520,6 +572,8 @@ pub(super) fn attach_program(file: &PerfEventFile, prog: Arc<BpfProg>) -> Result
             config,
             event: file.id,
             prog,
+            cookie,
+            _stacks: stacks,
         });
     });
     drop(events);
@@ -692,7 +746,7 @@ fn install() {
 
 /// The frame pointer of the calling function.
 #[inline(always)]
-fn frame_pointer() -> u64 {
+pub(super) fn frame_pointer() -> u64 {
     let frame: u64;
     // SAFETY: a register read.
     unsafe {
@@ -705,7 +759,7 @@ fn frame_pointer() -> u64 {
 }
 
 /// The task that runs here, in a kernel test the one that the test plays.
-fn running_task() -> TaskInfo {
+pub(super) fn running_task() -> TaskInfo {
     let running = narf_scheduler::task_trace::current_info();
     #[cfg(feature = "kernel-test")]
     {
@@ -827,7 +881,7 @@ struct Hit<'a> {
 /// `perf_tp_event`, after the programs of the tracepoint had their say. For
 /// [`exclusively`].
 fn hand_on(hit: &mut Hit<'_>) {
-    if !programs_allow(hit.config, hit.record) {
+    if !programs_allow(hit) {
         return;
     }
     let cgroup = captured_cgroup_id(hit.current.task);
@@ -849,21 +903,38 @@ fn hand_on(hit: &mut Hit<'_>) {
 
 /// `trace_call_bpf`: run the tracepoint's programs, in the order they came.
 /// Whether the hit is still to be counted and sampled.
-fn programs_allow(config: u64, record: &[u8]) -> bool {
+fn programs_allow(hit: &Hit<'_>) -> bool {
+    // SAFETY: a hit is being handed on.
+    let list = unsafe { list_of(program_bucket(hit.config)) };
+    let mut own = list
+        .iter()
+        .filter(|program| program.config == hit.config)
+        .peekable();
+    if own.peek().is_none() {
+        return true;
+    }
+    // "since some bpf program is already running on this cpu, don't call into
+    // another bpf program (same or different) and don't send kprobe event into
+    // ring-buffer, so return zero here"
+    let Some(_active) = narf_bpf::perf::activate() else {
+        for program in own {
+            program.prog.count_miss();
+        }
+        return false;
+    };
     // bpf_prog_run_array: "u32 ret = 1;" and "ret &= run_prog(prog, ctx);".
     let mut all = 1;
-    // SAFETY: a hit is being handed on.
-    for program in unsafe { list_of(program_bucket(config)) } {
-        if program.config == config {
-            all &= run_program(&program.prog, record);
-        }
+    for program in own {
+        all &= run_program(program, hit);
     }
     all != 0
 }
 
-fn run_program(prog: &BpfProg, record: &[u8]) -> u32 {
+fn run_program(program: &Program, hit: &Hit<'_>) -> u32 {
+    let (prog, record) = (&program.prog, hit.record);
     let outcome = if prog.linux_prog_type() == Some(narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT) {
-        prog.run_tracepoint(record)
+        let site = bpf::CallSite::of_hit(hit.place(), hit.current, program.cookie);
+        prog.run_tracepoint_at(record, Some(&site))
     } else {
         // One of `narf-tracing`'s own events, whose context is its arguments.
         let mut ctx = [0u64; narf_bpf::interp::MAX_CTX_WORDS];
@@ -1041,6 +1112,22 @@ impl Hit<'_> {
         found
     }
 
+    /// Where a program of the tracepoint finds the code that hit it.
+    fn place(&self) -> Place<'_> {
+        if !self.left {
+            return Place::Running(self.site);
+        }
+        let contexts = CPUS[self.cpu].contexts.load(Ordering::Acquire);
+        // SAFETY: as in `find_context`. Nobody changes them while the programs
+        // of the hit run.
+        let kept = unsafe { contexts.as_ref() }
+            .filter(|kept| kept.left_task == self.current.task && self.current.task != 0);
+        match kept {
+            Some(kept) => Place::Left(kept.left_ip, Some(&kept.left)),
+            None => Place::Left(self.site.ip(), None),
+        }
+    }
+
     fn find_context(&self) -> (u64, Option<*const TraceContext>) {
         let needs = Needs::unpack(ALL_NEEDS.load(Ordering::Acquire));
         let contexts = CPUS[self.cpu].contexts.load(Ordering::Acquire);
@@ -1113,6 +1200,8 @@ const UNTHROTTLE: u32 = 1 << 2;
 const USER_MODE: u32 = 1 << 3;
 const HAS_INTERRUPTED: u32 = 1 << 4;
 const HAS_USER: u32 = 1 << 5;
+/// It is of [`output`].
+const OUTPUT: u32 = 1 << 6;
 
 /// The words of a staged sample before its registers.
 const HEAD_WORDS: usize = 13;
@@ -1201,6 +1290,67 @@ fn take_state(words: &mut &[u64], there: bool) -> Option<narf_interrupts::Interr
 }
 
 impl Staged<'_> {
+    /// How many words it takes, with `raw` bytes in place of its own, and its
+    /// flags.
+    fn measure(&self, raw: usize) -> (usize, u32) {
+        let mut flags = self.flags;
+        let mut words = HEAD_WORDS
+            + self.share.kernel_frames.len()
+            + self.share.user_frames.len()
+            + self.share.user_stack.len().div_ceil(8)
+            + raw.div_ceil(8);
+        for (state, flag) in [
+            (self.share.interrupted, HAS_INTERRUPTED),
+            (self.share.user, HAS_USER),
+        ] {
+            if state.is_some() {
+                flags |= flag;
+                words += STATE_WORDS;
+            }
+        }
+        (words, flags)
+    }
+
+    /// Write all but the raw bytes, which come last.
+    ///
+    /// # Safety
+    /// As [`Writer::words`], for the words that [`Self::measure`] told with the
+    /// same `raw`.
+    unsafe fn put(&self, to: &mut Writer, raw: usize) {
+        let (words, flags) = self.measure(raw);
+        let Share {
+            interrupted,
+            user,
+            kernel_frames,
+            user_frames,
+            user_stack,
+        } = self.share;
+        // SAFETY: the caller's contract; `measure` counts just these.
+        unsafe {
+            to.words(&[
+                words as u64,
+                self.event,
+                self.task,
+                pair(self.pid, self.tid),
+                self.time,
+                self.clock_time,
+                self.cgroup,
+                self.period,
+                pair(self.samples, flags),
+                self.ip,
+                pair(kernel_frames.len() as u32, user_frames.len() as u32),
+                user_stack.len() as u64,
+                raw as u64,
+            ]);
+            for state in [interrupted, user].into_iter().flatten() {
+                to.words(&state_words(state));
+            }
+            to.words(kernel_frames);
+            to.words(user_frames);
+            to.bytes(user_stack);
+        }
+    }
+
     /// Put it in the ring of `cpu`, the running CPU. Returns how many words are
     /// in the ring, or `None` when there was no room.
     fn write(&self, cpu: usize) -> Option<usize> {
@@ -1209,25 +1359,7 @@ impl Staged<'_> {
         if ring.is_null() {
             return None;
         }
-        let Share {
-            interrupted,
-            user,
-            kernel_frames,
-            user_frames,
-            user_stack,
-        } = self.share;
-        let mut flags = self.flags;
-        let mut words = HEAD_WORDS
-            + kernel_frames.len()
-            + user_frames.len()
-            + user_stack.len().div_ceil(8)
-            + self.raw.len().div_ceil(8);
-        for (state, flag) in [(interrupted, HAS_INTERRUPTED), (user, HAS_USER)] {
-            if state.is_some() {
-                flags |= flag;
-                words += STATE_WORDS;
-            }
-        }
+        let (words, _) = self.measure(self.raw.len());
         let head = this.head.load(Ordering::Relaxed);
         let used = head.wrapping_sub(this.tail.load(Ordering::Acquire)) as usize;
         let at = head as usize % RING_WORDS;
@@ -1249,27 +1381,7 @@ impl Staged<'_> {
                 to.words(&[WRAP]);
                 to = Writer(ring);
             }
-            to.words(&[
-                words as u64,
-                self.event,
-                self.task,
-                pair(self.pid, self.tid),
-                self.time,
-                self.clock_time,
-                self.cgroup,
-                self.period,
-                pair(self.samples, flags),
-                self.ip,
-                pair(kernel_frames.len() as u32, user_frames.len() as u32),
-                user_stack.len() as u64,
-                self.raw.len() as u64,
-            ]);
-            for state in [interrupted, user].into_iter().flatten() {
-                to.words(&state_words(state));
-            }
-            to.words(kernel_frames);
-            to.words(user_frames);
-            to.bytes(user_stack);
+            self.put(&mut to, self.raw.len());
             to.bytes(self.raw);
         }
         // SeqCst: `announce_to_reader` looks at NEWS after this.
@@ -1382,6 +1494,7 @@ pub(super) fn pending() -> bool {
             .iter()
             .take(narf_lib::smp::cpu_id_bound())
             .any(|cpu| cpu.head.load(Ordering::SeqCst) != cpu.tail.load(Ordering::Relaxed))
+        || output::pending()
 }
 
 /// Put every sample staged so far in its event's ring. Not with a lock held that
@@ -1409,6 +1522,7 @@ fn drain_cpus(cpus: core::ops::Range<usize>) {
     let mut notify = false;
     for cpu in cpus {
         notify |= drain_cpu(cpu, &mut files);
+        notify |= output::drain_cpu(cpu, &mut files);
     }
     if LOST.swap(false, Ordering::AcqRel) {
         report_lost();
@@ -1429,7 +1543,14 @@ impl Files {
     fn find(&mut self, id: u64) -> Option<Arc<PerfEventFile>> {
         self.0
             .entry(id)
-            .or_insert_with(|| EVENTS.lock().get(&id)?.file.upgrade())
+            .or_insert_with(|| {
+                let traced = EVENTS.lock().get(&id).map(|entry| entry.file.clone());
+                match traced {
+                    Some(file) => file.upgrade(),
+                    // One that a program wrote to.
+                    None => PERF_EVENT_REGISTRY.lock().find(id),
+                }
+            })
             .clone()
     }
 }
@@ -1547,6 +1668,13 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let identity = RecordIdentity { pid, tid, now };
     let mut notify = false;
     context.period = period;
+    if flags & OUTPUT != 0 {
+        // __bpf_perf_event_output: "return perf_event_output(event, sd, regs);",
+        // which is no overflow.
+        let written = event.sample_record(&context, task, identity, cpu, raw, cgroup);
+        event.pending_irq();
+        return written;
+    }
     for index in 0..samples {
         notify |= event.sample_record(&context, task, identity, cpu, raw, cgroup);
         deliver_sigtrap(&event, task, 0);
