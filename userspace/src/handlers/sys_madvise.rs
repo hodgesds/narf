@@ -261,13 +261,13 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // the whole range in now, as if the caller touched every page
         // for reading (resp. writing — COW splits included), and
         // report 0 only if the *entire* range ended up populated.
-        // Unlike WILLNEED this is not a hint: a hole, an unpopulatable
-        // page, or a range running past a file's EOF fails the call
-        // (ENOMEM; EINVAL for a segment the caller may not populate
-        // this way, such as a read-only mapping under POPULATE_WRITE
-        // or a device mapping), and pages installed before the
-        // failure stay installed — the man page's contract, not a
-        // rollback. The walk itself lives with the mapping owners
+        // Unlike WILLNEED this is not a hint: the first page that cannot
+        // be populated fails the call (ENOMEM for a hole; EFAULT where a
+        // touch is a signal, as past a file's EOF; EINVAL for a segment
+        // the caller may not populate this way, such as a read-only
+        // mapping under POPULATE_WRITE or a device mapping), and pages
+        // installed before the failure stay installed — the man page's
+        // contract, not a rollback. The walk itself lives with the mapping owners
         // (`mapped_file::populate_range`); it composes the #735 cache
         // population with the #737 batch installation and verifies
         // every page afterwards, because the batch alone is advisory.
@@ -285,6 +285,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 Err(crate::mapped_file::PopulateError::NoMemory) => {
                     ctx.set_return(errno_ret(ENOMEM))
                 }
+                Err(crate::mapped_file::PopulateError::Fault) => ctx.set_return(errno_ret(EFAULT)),
+                Err(crate::mapped_file::PopulateError::Killed) => ctx.set_return(errno_ret(EINTR)),
             }
         }
         // `ksm_madvise` on every mapped VMA of the range; a hole still

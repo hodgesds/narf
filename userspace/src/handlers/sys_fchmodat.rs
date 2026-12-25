@@ -160,7 +160,7 @@ fn chmod_dir(
         return;
     }
     let owners = dir.dir_owners();
-    let (iflags, forced) = (path_inode_flags(path), dir_setattr_forced(&*dir));
+    let (iflags, forced) = (dir.dir_inode_flags(), dir_setattr_forced(&*dir));
     let mode = match chmod_setattr_check(task, iflags, false, owners, forced, mode) {
         Ok(mode) => mode,
         Err(errno) => {

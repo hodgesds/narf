@@ -514,6 +514,8 @@ fn reset() {
     iface::set_iface_ipv4_fields(IFACE, CLIENT_IP, [0, 0, 0, 0]);
     iface::add_addr(IFACE, CLIENT_IP, 24);
     iface::add_addr(IFACE, SERVER_IP, 24);
+    // Every frame on this wire comes from an address of the host's own.
+    narf_lib::sysctl::ipv4::set_device_accept_local(IFACE, 1);
 
     // Both addresses live on this one NIC, so both resolve to its MAC.
     for ip in [CLIENT_IP, SERVER_IP] {

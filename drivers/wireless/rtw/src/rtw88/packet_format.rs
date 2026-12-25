@@ -456,6 +456,14 @@ fn classify_profile(frame: &[u8], own: [u8; 6], profile: DataProfile) -> Result<
         0xd0 if profile.mcs != 0 && recipient_control(frame) => Ok(Queue::Management),
         0xd0 if profile.mcs != 0 && originator_control(frame) => Ok(Queue::Management),
         0x08 if frame[1] & 3 == 1 && unicast(&frame[4..10]) => Ok(Queue::Data),
+        // The Null frame of a connection poll. `ieee80211_nullfunc_get` gives
+        // it priority 7, so it takes the VO ring where that is open.
+        0x48 | 0xc8
+            if narf_wireless::conn_monitor::null_frame_qos(frame)
+                .is_some_and(|qos| !qos || profile.qos) =>
+        {
+            Ok(profile.tid_queue(7).unwrap_or(Queue::Data))
+        }
         // QoS Control: TID (normal ack, no EOSP), byte1 zero; the A-MSDU
         // present bit only under the 5GHz `amsdu` admission above.
         0x88 if profile.qos
@@ -575,10 +583,16 @@ pub(super) fn transmit_profile(
     let qsel = match queue {
         Queue::Management => 18,
         _ if frame[0] == 0x88 => u32::from(frame[24] & 7),
+        Queue::Voice if matches!(frame[0], 0x48 | 0xc8) => 7,
         _ => 0,
     };
     let ordinary = queue.data() && (report.is_none() || frame[0] == 0x88);
     if frame[0] == 0x88 && !ordinary {
+        return Err(Error::Frame);
+    }
+    // A Null frame is sent for its ACK, at the lowest rate
+    // (`IEEE80211_TX_CTL_USE_MINRATE`).
+    if matches!(frame[0], 0x48 | 0xc8) && report.is_none() {
         return Err(Error::Frame);
     }
     let (management_id, management_rate) = profile.management();

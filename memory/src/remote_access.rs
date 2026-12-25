@@ -209,7 +209,7 @@ impl AddressSpace {
         let Some(region) = regions.containing(page) else {
             return false;
         };
-        if regions.guard_pages.contains(&page) {
+        if regions.guard_pages.contains(page) {
             return false;
         }
         let phys = region.backing_at(((page - region.base.as_u64()) >> 12) as usize);
@@ -275,7 +275,7 @@ impl AddressSpace {
                         }
                         // MADV_GUARD_INSTALL marker: handle_pte_marker →
                         // VM_FAULT_SIGSEGV, so GUP fails.
-                        if regions.guard_pages.contains(&page) {
+                        if regions.guard_pages.contains(page) {
                             return false;
                         }
                         let index = ((page - region.base.as_u64()) >> 12) as usize;
@@ -349,11 +349,15 @@ impl AddressSpace {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
                     let filled = crate::reclaim::retry_at_limit(|| {
-                        // SAFETY: forwarded caller contract; the demand path is
-                        // the one a hardware fault on this page would take.
-                        // A remote access is not a fault: fault_task 0, so the
-                        // fill counts nothing.
-                        unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                        // `get_vma_policy`: the mapping's, else the policy of
+                        // the task that makes the access.
+                        crate::mempolicy::with_mapping_policy(self.identity(), page, || {
+                            // SAFETY: forwarded caller contract; the demand
+                            // path is the one a hardware fault on this page
+                            // would take. A remote access is not a fault:
+                            // fault_task 0, so the fill counts nothing.
+                            unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                        })
                     });
                     if filled.is_err() {
                         return false;

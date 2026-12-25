@@ -16,6 +16,7 @@
 use crate::abi_test_support::*;
 
 const AF_INET: u64 = 2;
+const AF_INET6: u64 = 10;
 const AF_VSOCK: u64 = 40;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
@@ -26,6 +27,8 @@ const IPPROTO_DCCP: u64 = 33;
 const IPPROTO_SCTP: u64 = 132;
 const IPPROTO_MPTCP: u64 = 262;
 const SOL_SOCKET: u64 = 1;
+const SO_SNDBUF: u64 = 7;
+const SO_RCVBUF: u64 = 8;
 const SO_PROTOCOL: u64 = 38;
 const SO_ACCEPTCONN: u64 = 30;
 const MSG_PEEK: u64 = 0x02;
@@ -438,3 +441,496 @@ fn smoke_sctp_dccp_mptcp() -> TestResult {
     })
 }
 kernel_test_in!("userspace/alt_proto", smoke_sctp_dccp_mptcp);
+
+/// A connected pair over loopback, both ends non-blocking: client, server.
+fn pair(kind: u64, protocol: u64, port: u16) -> Result<(u64, u64), &'static str> {
+    let listener = open(AF_INET, kind | SOCK_NONBLOCK, protocol)?;
+    let client = open(AF_INET, kind | SOCK_NONBLOCK, protocol)?;
+    if bind(listener, &sin(LOOPBACK, port)) != 0
+        || listen(listener) != 0
+        || connect(client, &sin(LOOPBACK, port)) != 0
+    {
+        return Err("connecting over loopback failed");
+    }
+    let server = accept(listener);
+    close(listener);
+    if server < 0 {
+        return Err("accept over loopback failed");
+    }
+    Ok((client, server as u64))
+}
+
+fn set_opt(fd: u64, level: u64, name: u64, value: &[u8]) -> i64 {
+    let (ptr, len) = (value.as_ptr() as u64, value.len() as u64);
+    sys(Syscall::SocketSetSockOpt, a4(fd, level, name, ptr, len))
+}
+
+/// Send all of `buf` over and over until nothing more is taken; the sum.
+fn fill(fd: u64, buf: &[u8]) -> i64 {
+    let mut sum = 0;
+    loop {
+        match send(fd, buf, MSG_DONTWAIT) {
+            n if n > 0 => sum += n,
+            EAGAIN => return sum,
+            _ => return -1,
+        }
+    }
+}
+
+/// Receive until there is nothing; the sum, or -1 for a byte that is not
+/// `byte`.
+fn drain(fd: u64, buf: &mut [u8], byte: u8) -> i64 {
+    let mut sum = 0;
+    loop {
+        let n = recv(fd, buf, MSG_DONTWAIT);
+        if n <= 0 {
+            return if n == EAGAIN { sum } else { -1 };
+        }
+        if buf[..n as usize].iter().any(|b| *b != byte) {
+            return -1;
+        }
+        sum += n;
+    }
+}
+
+/// What waits is limited by the receiver's SO_RCVBUF and the sender's
+/// SO_SNDBUF: a stream takes what fits, then EAGAIN; a message is refused while
+/// the send buffer is full, or if it is larger by itself. A receive makes room
+/// again, which poll shows, and nothing that was accepted is lost.
+fn smoke_alt_send_is_limited_by_both_buffers() -> TestResult {
+    with_setup(|| {
+        let big = alloc::vec![0x5au8; 1 << 20];
+        let mut buf = alloc::vec![0u8; 1 << 16];
+
+        let (client, server) = pair(SOCK_STREAM, IPPROTO_MPTCP, 25131)?;
+        if set_opt(server, SOL_SOCKET, SO_RCVBUF, &8192i32.to_ne_bytes()) != 0 {
+            return Err("SO_RCVBUF failed");
+        }
+        let sndbuf = get_int_opt(client, SOL_SOCKET, SO_SNDBUF);
+        let limit = sndbuf + get_int_opt(server, SOL_SOCKET, SO_RCVBUF) / 2;
+        if sndbuf <= 0 || limit >= big.len() as i64 {
+            return Err("setup: the test needs a larger message than SO_SNDBUF");
+        }
+        if fill(client, &big) != limit {
+            return Err("an MPTCP stream did not take what its buffers hold");
+        }
+        if revents(client) & POLLOUT != 0 {
+            return Err("an MPTCP stream without room polled writable");
+        }
+        if recv(server, &mut buf[..100], MSG_DONTWAIT) != 100
+            || revents(client) & POLLOUT == 0
+            || fill(client, &big) != 100
+        {
+            return Err("a receive did not make room in an MPTCP stream");
+        }
+        if set_opt(server, SOL_SOCKET, SO_RCVBUF, &16384i32.to_ne_bytes()) != 0
+            || revents(client) & POLLOUT == 0
+        {
+            return Err("a larger SO_RCVBUF did not make room in an MPTCP stream");
+        }
+        if drain(server, &mut buf, 0x5a) != limit {
+            return Err("an MPTCP stream lost bytes");
+        }
+        close(client);
+        close(server);
+
+        let (client, server) = pair(SOCK_SEQPACKET, IPPROTO_SCTP, 25132)?;
+        if send(client, &big, 0) != EMSGSIZE {
+            return Err("an SCTP message over SO_SNDBUF was not EMSGSIZE");
+        }
+        let sndbuf = get_int_opt(client, SOL_SOCKET, SO_SNDBUF);
+        let rcvbuf = get_int_opt(server, SOL_SOCKET, SO_RCVBUF);
+        let sent = fill(client, &big[..1000]);
+        if sent <= 0 || sent > sndbuf + rcvbuf / 2 {
+            return Err("SCTP messages are not limited by the buffers");
+        }
+        if revents(client) & POLLOUT != 0 {
+            return Err("an SCTP socket without room polled writable");
+        }
+        if recv(server, &mut buf, MSG_DONTWAIT) != 1000
+            || revents(client) & POLLOUT == 0
+            || fill(client, &big[..1000]) != 1000
+        {
+            return Err("a receive did not make room for an SCTP message");
+        }
+        if drain(server, &mut buf, 0x5a) != sent {
+            return Err("an SCTP message was lost");
+        }
+        close(client);
+        close(server);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/alt_proto",
+    smoke_alt_send_is_limited_by_both_buffers
+);
+
+/// An unconnected socket has one send buffer for all its destinations: what
+/// waits at one receiver takes room from a send to another, and gives it back
+/// when that receiver goes away.
+fn smoke_alt_messages_share_the_send_buffer() -> TestResult {
+    with_setup(|| {
+        let message = [0x5au8; 1000];
+        let ports = [25133u16, 25134];
+        let mut receivers = [0u64; 2];
+        for (fd, port) in receivers.iter_mut().zip(ports) {
+            *fd = open(AF_INET, SOCK_SEQPACKET | SOCK_NONBLOCK, IPPROTO_SCTP)?;
+            if bind(*fd, &sin(LOOPBACK, port)) != 0 {
+                return Err("SCTP bind failed");
+            }
+        }
+        let sender = open(AF_INET, SOCK_SEQPACKET | SOCK_NONBLOCK, IPPROTO_SCTP)?;
+        let to = |port| sendto(sender, &message, &sin(LOOPBACK, port));
+        for _ in 0..1000 {
+            if to(ports[0]) != 1000 {
+                break;
+            }
+        }
+        if to(ports[0]) != EAGAIN || to(ports[1]) != EAGAIN || revents(sender) & POLLOUT != 0 {
+            return Err("messages to one receiver do not take room from another send");
+        }
+        close(receivers[0]);
+        if revents(sender) & POLLOUT == 0 || to(ports[1]) != 1000 {
+            return Err("a closed receiver kept messages in the send buffer");
+        }
+        close(receivers[1]);
+        close(sender);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/alt_proto",
+    smoke_alt_messages_share_the_send_buffer
+);
+
+/// `vsock_connectible_setsockopt` / `_getsockopt`: the buffer size stays within
+/// its minimum and maximum, an accepted socket has that of the listener, and
+/// the smaller one of the two ends is what a stream holds.
+fn smoke_vsock_buffer_size() -> TestResult {
+    const SIZE: u64 = 0;
+    const MIN_SIZE: u64 = 1;
+    const MAX_SIZE: u64 = 2;
+    const CONNECT_TIMEOUT: u64 = 8;
+    const DEFAULT: u64 = 256 * 1024;
+    fn get(fd: u64, name: u64) -> Result<[u64; 2], i64> {
+        let mut words = [0u64; 2];
+        let mut len = 16u32;
+        let (ptr, len_ptr) = (words.as_mut_ptr() as u64, &raw mut len as u64);
+        match sys(
+            Syscall::SocketGetSockOpt,
+            a4(fd, AF_VSOCK, name, ptr, len_ptr),
+        ) {
+            0 => Ok(words),
+            errno => Err(errno),
+        }
+    }
+    let set = |fd, name, value: u64| set_opt(fd, AF_VSOCK, name, &value.to_ne_bytes());
+    with_setup(|| {
+        let listener = open(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+        if get(listener, SIZE) != Ok([DEFAULT, 0]) || get(listener, MIN_SIZE) != Ok([128, 0]) {
+            return Err("wrong default AF_VSOCK buffer size");
+        }
+        if set(listener, SIZE, 1 << 20) != 0 || get(listener, SIZE) != Ok([DEFAULT, 0]) {
+            return Err("the buffer size went over its maximum");
+        }
+        if set(listener, MAX_SIZE, 1 << 20) != 0
+            || set(listener, SIZE, 1 << 20) != 0
+            || get(listener, SIZE) != Ok([1 << 20, 0])
+        {
+            return Err("a larger maximum did not allow a larger buffer");
+        }
+        if set(listener, SIZE, 1) != 0 || get(listener, SIZE) != Ok([128, 0]) {
+            return Err("the buffer size went under its minimum");
+        }
+        if set_opt(listener, AF_VSOCK, SIZE, &[0; 4]) != EINVAL
+            || set(listener, 99, 0) != ENOPROTOOPT
+        {
+            return Err("a short value or an unknown option was accepted");
+        }
+        let timeout = |sec: i64, usec: i64| {
+            let mut value = [0u8; 16];
+            value[..8].copy_from_slice(&sec.to_ne_bytes());
+            value[8..].copy_from_slice(&usec.to_ne_bytes());
+            set_opt(listener, AF_VSOCK, CONNECT_TIMEOUT, &value)
+        };
+        if get(listener, CONNECT_TIMEOUT) != Ok([2, 0])
+            || timeout(3, 500_000) != 0
+            || get(listener, CONNECT_TIMEOUT) != Ok([3, 500_000])
+            || timeout(-1, 0) != ERANGE
+        {
+            return Err("wrong AF_VSOCK connect timeout");
+        }
+        let datagram = open(AF_VSOCK, SOCK_DGRAM, 0)?;
+        if set(datagram, SIZE, 4096) != EOPNOTSUPP {
+            return Err("a datagram socket has a buffer size option");
+        }
+        close(datagram);
+
+        if set(listener, SIZE, 4096) != 0
+            || bind(listener, &svm(CID_LOCAL, 25135)) != 0
+            || listen(listener) != 0
+        {
+            return Err("AF_VSOCK bind/listen failed");
+        }
+        let client = open(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+        if connect(client, &svm(CID_LOCAL, 25135)) != 0 {
+            return Err("AF_VSOCK connect failed");
+        }
+        let server = match accept(listener) {
+            fd if fd >= 0 => fd as u64,
+            _ => return Err("AF_VSOCK accept failed"),
+        };
+        let bytes = [0x5au8; 10_000];
+        if get(server, SIZE) != Ok([4096, 0]) || fill(client, &bytes) != 4096 {
+            return Err("the receiver's buffer size does not limit a stream");
+        }
+        if revents(client) & POLLOUT != 0
+            || set(server, SIZE, 8192) != 0
+            || revents(client) & POLLOUT == 0
+            || fill(client, &bytes) != 4096
+        {
+            return Err("a larger buffer did not make room");
+        }
+        for fd in [client, server, listener] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/alt_proto", smoke_vsock_buffer_size);
+
+/// AF_VSOCK `SOCK_SEQPACKET` keeps the boundaries of messages: a receive gets
+/// one, and drops what the buffer has no room for (`virtio_transport`'s
+/// `VIRTIO_VSOCK_SEQ_EOM`). A message is no larger than the buffer.
+fn smoke_vsock_seqpacket_keeps_messages() -> TestResult {
+    with_setup(|| {
+        let listener = open(AF_VSOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0)?;
+        let client = open(AF_VSOCK, SOCK_SEQPACKET | SOCK_NONBLOCK, 0)?;
+        if bind(listener, &svm(CID_LOCAL, 25137)) != 0
+            || listen(listener) != 0
+            || connect(client, &svm(CID_LOCAL, 25137)) != 0
+        {
+            return Err("connecting an AF_VSOCK SOCK_SEQPACKET socket failed");
+        }
+        let server = match accept(listener) {
+            fd if fd >= 0 => fd as u64,
+            _ => return Err("AF_VSOCK accept failed"),
+        };
+        let mut buf = [0u8; 16];
+        for message in [&b"first"[..], b"second", b"3"] {
+            if send(client, message, 0) != message.len() as i64 {
+                return Err("AF_VSOCK SOCK_SEQPACKET send failed");
+            }
+        }
+        if recv(server, &mut buf, MSG_PEEK) != 5 || recv(server, &mut buf, 0) != 5 {
+            return Err("a receive does not end with the message");
+        }
+        if recv(server, &mut buf[..3], 0) != 3 || &buf[..3] != b"sec" {
+            return Err("a message that is longer than the buffer was not cut");
+        }
+        if recv(server, &mut buf, 0) != 1 || buf[0] != b'3' {
+            return Err("the rest of a message that was cut was not dropped");
+        }
+        if recv(server, &mut buf, MSG_DONTWAIT) != EAGAIN {
+            return Err("a message is left");
+        }
+        let large = alloc::vec![0u8; (256 << 10) + 1];
+        if send(client, &large, 0) != EMSGSIZE {
+            return Err("a message larger than the buffer was not EMSGSIZE");
+        }
+        // `write` and `writev` are one message too.
+        let (ptr, len) = (large.as_ptr() as u64, 100_000u64);
+        let iov = [ptr, 60_000, ptr, 40_000];
+        let mut received = alloc::vec![0u8; 100_001];
+        for sent in [
+            sys(Syscall::Write, a2(client, ptr, len)),
+            sys(Syscall::Writev, a2(client, iov.as_ptr() as u64, 2)),
+        ] {
+            if sent != 100_000 || recv(server, &mut received, 0) != 100_000 {
+                return Err("a long write to a socket with messages was divided");
+            }
+        }
+        close(server);
+        if send(client, b"x", 0x4000) != EPIPE {
+            return Err("a send to a peer that closed was not EPIPE");
+        }
+        close(client);
+        close(listener);
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/alt_proto", smoke_vsock_seqpacket_keeps_messages);
+
+/// `net.vsock.child_ns_mode` "local": the network namespaces made from this one
+/// have AF_VSOCK names of their own.
+#[cfg(feature = "container")]
+fn smoke_vsock_local_namespace() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const O_WRONLY: u64 = 1;
+    const MODE: &[u8] = b"/proc/sys/net/vsock/ns_mode\0";
+    const CHILD_MODE: &[u8] = b"/proc/sys/net/vsock/child_ns_mode\0";
+    fn mode_is(path: &[u8], expected: &[u8]) -> bool {
+        let mut buf = [0u8; 16];
+        let Some(fd) = call_open(path.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
+            return false;
+        };
+        let read = a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+        let n = sys(Syscall::Read, read);
+        close(fd as u64);
+        n == expected.len() as i64 && &buf[..expected.len()] == expected
+    }
+    fn set_child_mode(mode: &[u8]) -> i64 {
+        let Some(fd) = call_open(CHILD_MODE.as_ptr() as u64, O_WRONLY) else {
+            return i64::MIN;
+        };
+        if fd < 0 {
+            return fd;
+        }
+        let write = a2(fd as u64, mode.as_ptr() as u64, mode.len() as u64);
+        let n = sys(Syscall::Write, write);
+        close(fd as u64);
+        n
+    }
+    with_setup(|| {
+        // The mode can be set once, so not in the initial namespace.
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        if !mode_is(MODE, b"global\n") || !mode_is(CHILD_MODE, b"global\n") {
+            return Err("a namespace is not \"global\" by default");
+        }
+        if set_child_mode(b"none\n") != EINVAL || set_child_mode(b"local\n") != 6 {
+            return Err("child_ns_mode took a wrong value, or not \"local\"");
+        }
+        if set_child_mode(b"global\n") != EBUSY || !mode_is(CHILD_MODE, b"local\n") {
+            return Err("child_ns_mode was set twice");
+        }
+        let outer = open(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+        if bind(outer, &svm(CID_LOCAL, 25136)) != 0 || listen(outer) != 0 {
+            return Err("AF_VSOCK bind/listen failed");
+        }
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET) again");
+        }
+        if !mode_is(MODE, b"local\n") || set_child_mode(b"global\n") != EPERM {
+            return Err("the new namespace is not \"local\", or makes \"global\" ones");
+        }
+        let client = open(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+        if connect(client, &svm(CID_LOCAL, 25136)) != ECONNREFUSED {
+            return Err("a \"local\" namespace reached a listener outside");
+        }
+        let inner = open(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+        if bind(inner, &svm(CID_LOCAL, 25136)) != 0
+            || listen(inner) != 0
+            || connect(client, &svm(CID_LOCAL, 25136)) != 0
+            || accept(outer) != EAGAIN
+            || accept(inner) < 0
+        {
+            return Err("AF_VSOCK does not work within a \"local\" namespace");
+        }
+        for fd in [outer, client, inner] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("userspace/alt_proto", smoke_vsock_local_namespace);
+
+/// `__vsock_bind_connectible` / `inet_bind`: a port below 1024 needs
+/// CAP_NET_BIND_SERVICE, for AF_VSOCK and for the IPv6 sockets of the inet
+/// protocols too.
+fn smoke_alt_reserved_ports_need_the_capability() -> TestResult {
+    const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
+    /// `struct sockaddr_in6` for `::1`.
+    fn sin6(port: u16) -> [u8; 28] {
+        let mut b = [0u8; 28];
+        b[0..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+        b[2..4].copy_from_slice(&port.to_be_bytes());
+        b[23] = 1;
+        b
+    }
+    with_setup(|| {
+        for (caps, reserved) in [(u64::MAX, 0), (!CAP_NET_BIND_SERVICE, EACCES)] {
+            crate::handlers::__test_set_caps(FAKE_TASK, caps, caps);
+            for (port, expected) in [(1000u16, reserved), (25141, 0)] {
+                for kind in [SOCK_STREAM, SOCK_DGRAM] {
+                    let fd = open(AF_VSOCK, kind, 0)?;
+                    let bound = bind(fd, &svm(CID_LOCAL, u32::from(port)));
+                    close(fd);
+                    if bound != expected {
+                        return Err("wrong result for an AF_VSOCK bind and its capability");
+                    }
+                }
+                let fd = open(AF_INET6, SOCK_STREAM, IPPROTO_MPTCP)?;
+                let bound = bind(fd, &sin6(port));
+                close(fd);
+                if bound != expected {
+                    return Err("wrong result for an IPv6 MPTCP bind and its capability");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/alt_proto",
+    smoke_alt_reserved_ports_need_the_capability
+);
+
+/// The names of SCTP, DCCP and MPTCP endpoints are those of a network
+/// namespace, and a connect reaches its local addresses only. AF_VSOCK has
+/// one set of names.
+#[cfg(feature = "container")]
+fn smoke_alt_names_are_per_network_namespace() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    /// TEST-NET-3 (RFC 5737): assigned to no interface.
+    const NONLOCAL: u32 = 0xCB00_7109;
+    const PROTOCOLS: [(u64, u64, u16); 3] = [
+        (SOCK_STREAM, IPPROTO_MPTCP, 25151),
+        (SOCK_SEQPACKET, IPPROTO_SCTP, 25152),
+        (SOCK_DGRAM, IPPROTO_DCCP, 25153),
+    ];
+    with_setup(|| {
+        for (kind, protocol, port) in PROTOCOLS {
+            let outer = open(AF_INET, kind, protocol)?;
+            if bind(outer, &sin(0, port)) != 0 || listen(outer) != 0 {
+                return Err("bind/listen in the first namespace failed");
+            }
+        }
+        let vsock = open(AF_VSOCK, SOCK_STREAM, 0)?;
+        if bind(vsock, &svm(CID_LOCAL, 25154)) != 0 || listen(vsock) != 0 {
+            return Err("AF_VSOCK bind/listen failed");
+        }
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        for (kind, protocol, port) in PROTOCOLS {
+            let client = open(AF_INET, kind, protocol)?;
+            if connect(client, &sin(LOOPBACK, port)) != ECONNREFUSED {
+                return Err("a listener of another network namespace was reached");
+            }
+            let inner = open(AF_INET, kind, protocol)?;
+            if bind(inner, &sin(0, port)) != 0 || listen(inner) != 0 {
+                return Err("a port is taken by a socket of another network namespace");
+            }
+            if connect(client, &sin(NONLOCAL, port)) != ENETUNREACH {
+                return Err("a connect to an address that is not local reached a listener");
+            }
+            if connect(client, &sin(LOOPBACK, port)) != 0 || accept(inner) < 0 {
+                return Err("connecting within a network namespace failed");
+            }
+        }
+        let client = open(AF_VSOCK, SOCK_STREAM, 0)?;
+        if connect(client, &svm(CID_HOST, 25154)) != 0 {
+            return Err("AF_VSOCK names must not depend on the network namespace");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/alt_proto",
+    smoke_alt_names_are_per_network_namespace
+);

@@ -113,7 +113,10 @@ fn zstd_window(frame: &[u8]) -> Option<u64> {
 fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, FsError> {
     use ruzstd::io::Read;
     const STEP: usize = 64 * 1024;
-    if zstd_window(input).is_none_or(|window| window > MAX_UNCOMPRESSED as u64) {
+    let window = zstd_window(input)
+        .filter(|&window| window <= MAX_UNCOMPRESSED as u64)
+        .ok_or(FsError::InvalidData)?;
+    if !narf_lib::zstd::literals_fit(input, window) {
         return Err(FsError::InvalidData);
     }
     let mut ws = crate::workspace::ZSTD.get();

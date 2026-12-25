@@ -224,6 +224,11 @@ pub struct PktCtx<'a> {
     /// Packet mark (`skb->mark`; SO_MARK on the sending socket,
     /// matched by nft `meta mark` and fwmark policy routing).
     pub mark: u32,
+    /// `CHECKSUM_UNNECESSARY`: the transport checksum is known to be right.
+    pub csum_unnecessary: bool,
+    /// `IPCB(skb)->frag_max_size`: the packet was reassembled on its way, and
+    /// this was the length of its largest fragment. 0 for any other.
+    pub frag_max_size: usize,
 }
 
 impl<'a> PktCtx<'a> {
@@ -246,6 +251,8 @@ impl<'a> PktCtx<'a> {
             netfilter: None,
             conntrack_id: None,
             mark: 0,
+            csum_unnecessary: false,
+            frag_max_size: 0,
         }
     }
 
@@ -270,6 +277,8 @@ impl<'a> PktCtx<'a> {
             netfilter: None,
             conntrack_id: None,
             mark: 0,
+            csum_unnecessary: false,
+            frag_max_size: 0,
         }
     }
 
@@ -278,6 +287,13 @@ impl<'a> PktCtx<'a> {
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
         self
+    }
+
+    /// Go on with the datagram that the packet was the last fragment of.
+    pub(crate) fn reassembled(&mut self, whole: crate::ip_fragment::Reassembled) {
+        self.packet = PktBuf::Owned(whole.packet);
+        self.csum_unnecessary = whole.csum_unnecessary;
+        self.frag_max_size = whole.frag_max_size;
     }
 
     /// Borrow the packet bytes (read-only). Zero-copy.

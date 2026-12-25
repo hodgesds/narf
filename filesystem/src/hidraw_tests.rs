@@ -430,7 +430,7 @@ fn smoke_hidraw_platform_parent_and_identity_limits() -> TestResult {
             country: 0x21,
             name: long_name.clone(),
             phys: long_phys.clone(),
-            uniq: String::from("ab\0cd"),
+            uniq: String::from("a\nb\0cd"),
             report_descriptor: PTP.to_vec(),
             sysfs_parent: String::new(),
         });
@@ -458,9 +458,10 @@ fn smoke_hidraw_platform_parent_and_identity_limits() -> TestResult {
             return Err("hid subsystem link depth wrong under the platform parent");
         }
         // hid->name[128], phys[64], uniq[64] after strscpy: 127 / 63
-        // bytes, uniq up to its NUL. Group 0004 = MULTITOUCH_WIN_8.
+        // bytes, uniq up to its NUL and on one line. Group 0004 =
+        // MULTITOUCH_WIN_8.
         let want = format!(
-            "HID_ID=0018:000006CB:0000CE67\nHID_NAME={}\nHID_PHYS={}\nHID_UNIQ=ab\n\
+            "HID_ID=0018:000006CB:0000CE67\nHID_NAME={}\nHID_PHYS={}\nHID_UNIQ=a b\n\
              MODALIAS=hid:b0018g0004v000006CBp0000CE67\n",
             &long_name[..127],
             &long_phys[..63]
@@ -479,8 +480,8 @@ fn smoke_hidraw_platform_parent_and_identity_limits() -> TestResult {
             || user.get(127, 1) != [0]
             || ioctl(&f, hidiocgrawphys(256), BASE, &user) != Ok(64)
             || user.get(0, 63) != long_phys.as_bytes()[..63].to_vec()
-            || ioctl(&f, hidiocgrawuniq(256), BASE, &user) != Ok(3)
-            || user.get(0, 3) != b"ab\0".to_vec()
+            || ioctl(&f, hidiocgrawuniq(256), BASE, &user) != Ok(4)
+            || user.get(0, 4) != b"a\nb\0".to_vec()
         {
             return Err("string ioctls did not truncate like hid_device's fields");
         }
