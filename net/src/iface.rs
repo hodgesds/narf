@@ -118,6 +118,15 @@ pub struct DeviceConfig {
     pub addresses: Vec<HwAddr>,
 }
 
+/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
+/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
+/// solicited node), but not 224.0.0.1 nor the groups sockets join
+/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). r8169, rtl8126, rtl8127, e1000 and
+/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
+/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
+/// hear the groups that are missing from it.
+pub const STACK_REGISTERS_MC_GROUPS: bool = false;
+
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
     /// Whether [`Self::configure`] changes other devices, which needs
@@ -1811,10 +1820,11 @@ fn register_inner(
     Ok(name)
 }
 
-/// What was configured on the device `name`, which is gone: its place in a
-/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
-/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
-/// [`unregister`], which is on the kernel's deepest call path.
+/// What was configured on the device `name`, which is gone or leaves its
+/// namespace: its place in a bridge (`br_device_event` NETDEV_UNREGISTER), and
+/// its addresses, routes and neighbours (`inetdev_destroy`,
+/// `addrconf_ifdown`). Not part of [`unregister`], which is on the kernel's
+/// deepest call path.
 #[inline(never)]
 pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
@@ -1892,6 +1902,8 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 /// whose stack is given back before the next one runs.
 #[inline(never)]
 pub fn unregister(name: &str) -> bool {
+    // While the device is still there: `del_nbp` tells about the port.
+    crate::bridge::port_unregister(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2560,6 +2572,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+        crate::netdev_adj::sysfs_resync(&moved);
     }
     Ok(())
 }
@@ -4597,6 +4610,71 @@ pub fn dev_hw_addr_del(
             Ok(())
         },
     )
+}
+
+/// A reference on the promiscuity of a device, or with `allmulti` on that, for
+/// a caller that cannot fail: `ndo_set_rx_mode` returns nothing, so in Linux
+/// only a count at its limit refuses `dev_set_promiscuity`. What the driver
+/// refuses, or is too busy for, is counted all the same, and the driver is
+/// asked once more later ([`crate::rx_mode`]).
+pub(crate) fn dev_rx_mode_ref(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    let step = || dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc);
+    if crate::rx_mode::retry_busy(step).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+/// [`dev_rx_mode_ref`] that does not wait for a busy driver: it is told later.
+pub(crate) fn dev_rx_mode_ref_now(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    if dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+fn dev_rx_mode_step(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    if allmulti {
+        dev_set_allmulti(net_ns_id, ifindex, inc)
+    } else {
+        dev_set_promiscuity(net_ns_id, ifindex, inc)
+    }
+}
+
+/// Count a reference that the driver did not take, and ask it later.
+fn dev_rx_mode_count(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    {
+        let mut g = IFACES.lock();
+        let e = g
+            .as_mut()
+            .and_then(|v| {
+                v.iter_mut()
+                    .find(|e| e.net_ns_id == net_ns_id && e.ifindex == ifindex)
+            })
+            .ok_or(19)?;
+        let count = if allmulti {
+            &mut e.allmulti
+        } else {
+            &mut e.promiscuity
+        };
+        let next = count.wrapping_add_signed(inc);
+        if next == 0 && inc > 0 {
+            return Err(crate::raw_sock::errno::EOVERFLOW);
+        }
+        *count = next;
+    }
+    crate::rx_mode::defer_busy(ifindex);
+    Ok(())
 }
 
 /// The hardware addresses on a device's lists (tests and diagnostics).

@@ -544,12 +544,9 @@ fn install_procfs_net_hooks() {
     // filesystem owns the proc registry.
     fn bond_proc_add(name: &str, net_ns_id: u64) {
         let path = alloc::format!("net/bonding/{name}");
-        narf_filesystem::procfs::net::register_named_table(
-            &path,
-            name,
-            net_ns_id,
-            narf_net::bonding::proc_dev_show,
-        );
+        narf_filesystem::procfs::net::register_named_table(&path, name, net_ns_id, |name| {
+            narf_net::bonding::proc_dev_show(name, caller_net_admin())
+        });
     }
     fn bond_proc_remove(name: &str) {
         let path = alloc::format!("net/bonding/{name}");
@@ -569,7 +566,35 @@ fn install_procfs_net_hooks() {
         store: |bond, attr, buf| {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
+        flags: |name| {
+            narf_net::iface::ifindex_of(name)
+                .map_or(0, |ifindex| narf_net::bonding::dev_flags(name, ifindex))
+        },
+        slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
+        slave_show: narf_net::bonding::bonding_slave_sysfs_show,
     });
+    narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
+    let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
+    narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
+    // /sys/class/net/<port>/brport (br_sysfs_if.c).
+    let _ = narf_filesystem::sysfs::install_bridge_port_attrs(Some(
+        narf_filesystem::sysfs::BridgePortHooks {
+            is_bridge: narf_net::bridge::is_bridge_master,
+            bridge_of: narf_net::bridge::bridge_of_port,
+            attrs: narf_net::bridge::BRPORT_SYSFS_ATTRS,
+            show: narf_net::bridge::brport_sysfs_show,
+            store: |port, attr, buf| {
+                if !caller_net_admin() {
+                    return Err(narf_filesystem::FsError::OperationNotPermitted);
+                }
+                narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {
+                    34 => narf_filesystem::FsError::OutOfRange,
+                    errno => bond_store_errno(errno),
+                })
+            },
+        },
+    ));
+    narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
         set_iff: |name, flags, caller| {

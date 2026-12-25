@@ -385,7 +385,9 @@ fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
 
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
-fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
+/// `net_admin`: the reader is `capable(CAP_NET_ADMIN)`, see
+/// [`link_ops::fill_link`].
+fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8> {
     // struct ifinfomsg: family(u8) pad(u8) type(u16) index(i32) flags(u32) change(u32)
     let mut body = Vec::new();
     body.push(0u8); // ifi_family = AF_UNSPEC
@@ -432,7 +434,8 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     }
     // `rtnl_fill_link_ifindex` + `rtnl_link_fill` for a device of a link
     // kind (MACsec): IFLA_LINK and IFLA_LINKINFO.
-    body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex));
+    let info = link_ops::fill_link(&link.name, link.ifindex, net_admin);
+    body.extend_from_slice(&info);
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
@@ -1164,6 +1167,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             ifindex,
             flags: IFF_BROADCAST
                 | IFF_MULTICAST
+                | crate::bonding::dev_flags(&nic.name, ifindex)
                 | if nic.link_up { IFF_UP } else { 0 }
                 | if nic.link_up && nic.carrier {
                     IFF_RUNNING
@@ -1256,13 +1260,20 @@ pub fn build_dump(req: &[u8]) -> Vec<Vec<u8>> {
 }
 
 pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
-    build_get_in(net_ns_id, req, false, false)
+    build_get_in(net_ns_id, req, false, false, true)
 }
 
 /// Answer one `RTM_GET*` request: a `NLM_F_DUMP` request runs the Linux
 /// dumpit (`dump::run`); otherwise the doit. `strict` is the socket's
-/// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`.
-fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u8>> {
+/// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`, `net_admin` the
+/// reader's `CAP_NET_ADMIN`.
+fn build_get_in(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    ext_ack: bool,
+    net_admin: bool,
+) -> Vec<Vec<u8>> {
     let hdr = match parse_hdr(req) {
         Some(h) => h,
         None => return Vec::new(),
@@ -1275,7 +1286,7 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
     // `rtnetlink_rcv_msg`: `nlmsg_flags & NLM_F_DUMP` (either bit) selects
     // the dumpit.
     if hdr.flags & NLM_F_DUMP != 0 && dump::is_dump_type(hdr.msg_type) {
-        return dump::run(net_ns_id, req, strict, ext_ack);
+        return dump::run(net_ns_id, req, strict, ext_ack, net_admin);
     }
     let seq = hdr.seq;
     // Replies originate from the kernel netlink endpoint. Linux stamps
@@ -1317,7 +1328,7 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
                 }
             });
             if let Some(link) = selected {
-                let mut message = build_newlink(link, seq, pid);
+                let mut message = build_newlink(link, seq, pid, net_admin);
                 clear_multipart(&mut message);
                 out.push(message);
             } else {
@@ -1398,11 +1409,15 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
                 Err(errno) => out.push(build_error(errno, seq, pid, req)),
             }
         }
+        stats::RTM_GETSTATS => {
+            let reply = stats::get(net_ns_id, req, seq, strict);
+            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
-            return dump::run(net_ns_id, req, false, ext_ack);
+            return dump::run(net_ns_id, req, false, ext_ack, net_admin);
         }
         _ => {
             out.push(build_error(EOPNOTSUPP, seq, pid, req));
@@ -2831,6 +2846,14 @@ fn apply_mutation(
     let _rtnl = matches!(hdr.msg_type, RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR)
         .then(crate::rtnl::rtnl_lock);
     match hdr.msg_type {
+        // `rtnetlink_init` registers both for PF_BRIDGE too: `bridge link set`
+        // and `bridge vlan del` name a port, and the latter deletes no device.
+        RTM_SETLINK | RTM_DELLINK if request[NLMSG_HDRLEN] == dump::AF_BRIDGE => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            bridge::change(request, hdr.msg_type, authority.net_ns_id, msg)
+        }
         RTM_NEWLINK | RTM_SETLINK => {
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
@@ -2839,11 +2862,12 @@ fn apply_mutation(
             let ifname = requested_ifname(request)?;
             // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
             // and `validate` run before the device is looked up.
-            let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
+            let info = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
                 Some(raw) if hdr.msg_type == RTM_NEWLINK => link_ops::parse_linkinfo(raw)?,
-                _ => (None, None),
+                _ => link_ops::LinkInfoReq::default(),
             };
-            let ops = kind.and_then(link_ops::rtnl_link_ops_get);
+            let info_data = info.data;
+            let ops = info.kind.and_then(link_ops::rtnl_link_ops_get);
             let mut req = link_ops::LinkReq {
                 ifname,
                 link: find_attr(request, 16, link_ops::IFLA_LINK)
@@ -2915,7 +2939,20 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
-                changelink(&iface_name, Some(data))?;
+                let _ = link_ops::take_extack();
+                changelink(&iface_name, Some(data)).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
+            }
+            // IFLA_INFO_SLAVE_DATA to the kind of its master.
+            if let Some(data) = info.slave_data {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let _ = link_ops::take_extack();
+                link_ops::slave_changelink(&iface_name, data).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
             }
             // The move comes first; the rest changes the device where it is.
             if let Some(net_ns_id) = target_ns {
@@ -3664,12 +3701,19 @@ pub fn build_replies_and_notifications_in(
                 request,
                 options.strict_check,
                 options.ext_ack,
+                options.net_admin,
             ));
             continue;
         }
         // A doit's error is its (only) ACK; a successful doit's reply is
         // followed by the ACK when NLM_F_ACK asked for one.
-        let answer = build_get_in(net_ns_id, request, options.strict_check, options.ext_ack);
+        let answer = build_get_in(
+            net_ns_id,
+            request,
+            options.strict_check,
+            options.ext_ack,
+            options.net_admin,
+        );
         let failed = answer
             .iter()
             .any(|message| parse_hdr(message).is_some_and(|reply| reply.msg_type == NLMSG_ERROR));
@@ -3695,7 +3739,7 @@ pub fn build_replies_and_notifications_in(
 /// multicast (`rtnl_fill_ifinfo`, kernel-originated: seq and pid 0) for
 /// `RTNLGRP_LINK` (legacy mask 1).
 fn link_notification(link: &LinkInfo, msg_type: u16) -> (u32, Vec<u8>) {
-    let mut message = build_newlink(link, 0, 0);
+    let mut message = build_newlink(link, 0, 0, true);
     clear_multipart(&mut message);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&0u16.to_ne_bytes());
@@ -3970,7 +4014,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
                     || requested_name.is_some_and(|name| name == link.name)
             })
             .map(|link| {
-                let mut message = build_newlink(&link, 0, 0);
+                let mut message = build_newlink(&link, 0, 0, true);
                 clear_multipart(&mut message);
                 message
             })
@@ -3993,10 +4037,14 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/bridge.rs"]
+pub(crate) mod bridge;
 #[path = "netlink_route/dump.rs"]
 mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+#[path = "netlink_route/stats.rs"]
+pub mod stats;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 

@@ -1107,7 +1107,11 @@ compatibility-only values.
 Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
-hardware-address lists) with the registry lock released. Control transactions
+hardware-address lists) with the registry lock released. The multicast list has
+the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets
+(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
+multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
+the list as it is and do not hear the missing groups. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -1411,7 +1415,7 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `EADDRNOTAVAIL`.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
-built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+built in: `bond`, `bridge`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
 `IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
@@ -1419,7 +1423,8 @@ header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
-`changelink`, else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
+`changelink`, else `EOPNOTSUPP`; `IFLA_INFO_SLAVE_DATA` goes to the kind of
+its master (`link_ops::RtnlSlaveOps`: `bond`, `bridge`), else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
 `EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
 device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
@@ -1525,6 +1530,10 @@ with `NLMSG_ERROR`; a successful doit's reply precedes its `NLM_F_ACK`.
 Non-dump `RTM_GETLINK` resolves one interface by positive ifindex or else
 `IFLA_IFNAME`, returning a non-multipart reply, `ENODEV` when the named
 interface is absent, or `EINVAL` when neither selector is present.
+`RTM_GETSTATS` (`netlink_route::stats`, one device by ifindex or a dump)
+answers `RTM_NEWSTATS` with what the `filter_mask` asks for (none: `EINVAL`):
+`IFLA_STATS_LINK_64`, and `IFLA_STATS_LINK_XSTATS` / `_XSTATS_SLAVE` of the
+device's or its master's kind (`bond`). Offload statistics are not there.
 Non-dump `RTM_GETROUTE` runs the output lookup for `RTA_DST` (absent:
 0.0.0.0, the loopback route, as `inet_rtm_getroute`), with `RTA_OIF` as the
 output device (only its routes count, else on-link there; an unknown index
@@ -1796,8 +1805,10 @@ walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
 when it backtracks; a non-zero return stops). `iface::unregister` drops any
 links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
 carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
-`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
-sysfs links.
+`link_master_filtered`. `sysfs_links` names the `upper_*` / `lower_*` (same
+network namespace) and `master` links in a device's sysfs directory, and the
+hook of `install_sysfs_links_hook` brings both ends up to date on every link
+and unlink.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
@@ -3525,9 +3536,11 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
   (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
-  lists follow to the link while up, promiscuity / allmulti changes made
-  while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and
-  carrier down (not with `BRIDGE_BINDING`).
+  lists follow to the link while up (`vlan_dev_set_rx_mode`), promiscuity and
+  allmulti also while down (`vlan_dev_change_rx_flags`); stop takes the lists
+  off and carrier down (not with `BRIDGE_BINDING`). A device that goes gives
+  its promiscuity and allmulti references back (`vlan_dev_uninit`). A link that
+  is in the middle of another change is told later (`rx_mode::defer_busy`).
 - MTU above the link's: `ERANGE` (`vlan_dev_change_mtu`). An invalid new
   address: `EADDRNOTAVAIL`.
 - The link's events (`vlan_device_event` on the netdev notifier chain,
@@ -3585,15 +3598,16 @@ info "bonding" with firmware version 2. A bond never changes its namespace
 its slaves and unregister it.
 
 Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
-`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `alb`.
+`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `arp`, `alb`.
 
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `mcast_work`) run on the bond's own ordered workqueue, only
-  try rtnl and come back after a jiffy; a pending work holds a reference on
-  its bond, and none is queued once the bond is closed. A workqueue is
-  never freed: a new bond takes the one of a bond that is gone.
+  (`mii_work`, `arp_work`, `alb_work`, `ad_work`, `mcast_work`) run on the
+  bond's own ordered workqueue, only try rtnl and come back after a jiffy; a
+  pending work holds a reference on its bond, and none is queued once the
+  bond is closed. A workqueue is never freed: a new bond takes the one of a
+  bond that is gone.
 - `DeviceControl::configure` of a bond or MACsec device does not wait for
   `rtnl_lock`: a receive mode comes from the receive path or with a lock
   held. It tries rtnl; while another owner has it, or the device is being
@@ -3631,18 +3645,24 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   each option's names, range, modes and state. -EINVAL for a value outside
   it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
   -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
-  -ERANGE for an attribute shorter than its type. Not implemented, and
-  therefore -EOPNOTSUPP after those checks unless set to what the bond does
-  anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
-  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`, `arp_missed_max`),
-  LACP (`lacp_active` off, `lacp_rate` fast, `lacp_strict`,
-  `coupled_control` off, `broadcast_neighbor`, `ad_select`,
-  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`) and the
-  learning packets of `lp_interval`.
+  -ERANGE for an attribute shorter than its type.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
   slave is usable. With `miimon` 0 a slave's link always counts as up.
+- ARP and NS monitor (`arp`, `bond_arp_monitor`, every `arp_interval` ms, in
+  balance-rr, active-backup, balance-xor and broadcast): takes the place of
+  the MII monitor, each switching the other off. ARP requests go to up to 16
+  `arp_ip_target`, neighbour solicitations to up to 16 `ns_ip6_target`, with
+  the source address and VLAN tags of the route to the target, or from no
+  address without a route; a target behind another device is skipped. In
+  active-backup the active slave sends them and goes down after
+  `arp_missed_max` and a half intervals without a frame; without an active
+  slave the others probe in turn and the first that gets an answer takes
+  over. In the other modes every slave probes. `arp_validate` counts, on the
+  active slave, only answers of a target to an address of the bond, and on a
+  backup the probes of the active slave (`filter`: any ARP or IPv6 frame);
+  with `arp_all_targets` "all" the target silent for longest decides.
 - Active slave (`bond_select_active_slave`): the primary by
   `primary_reselect`, else the current one, else the first of the highest
   priority, else the one whose up delay ends first. A change moves the
@@ -3661,23 +3681,69 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
   (0: at random) and IGMP to the active one; active-backup the active slave;
   balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that
-  can transmit; broadcast every slave; balance-tlb and balance-alb the slave
-  that sent least, or by hash with `tlb_dynamic_lb` 0. A slave's `queue_id`
+  can transmit; broadcast every slave. A slave's `queue_id`
   takes the frames of that transmit queue. Offloads are the slaves'
   intersection; one the chosen slave lost since is done in software.
 - Receive (`bond_handle_frame`): a frame goes on as the bond's, with its
   VLAN tag. On an inactive slave a link-local one (LLDP) stays with the
   slave (`RxHandlerResult::Pass`) and the rest reaches only packet sockets
   bound to the slave (`RxHandlerResult::Exact`), unless `all_slaves_active`.
-- Carrier while a slave's link is up; 802.3ad needs `min_links` of them.
-  Speed is the sum over the slaves that transmit, in broadcast the lowest.
-- 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
-  sent. balance-alb does not balance received traffic yet.
-- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
-  and `/proc/net/bonding/<bond>`, which only the bond's network namespace
-  has, report the state in Linux's formats. The
-  files `ad_actor_*`, `ad_partner_*` and `ad_user_port_key` read empty
-  without CAP_NET_ADMIN.
+- Carrier while a slave's link is up; 802.3ad needs an active aggregator
+  with `min_links` enabled ports (`lacp_strict`: that collect and
+  distribute). Speed is the sum over the slaves that transmit, in broadcast
+  the lowest.
+- 802.3ad (`ad`, `bond_3ad.c`): each slave is a port and lends the bond one
+  aggregator. While the bond is up the receive, periodic, selection, mux,
+  transmit and churn machines run every 100 ms, and the receive machine for
+  each LACPDU. LACPDUs are 124 byte frames from the slave's own address to
+  01:80:c2:00:00:02, at most one per 300 ms, every 1 s or 30 s as the partner
+  asks (`lacp_active` off: only to a partner that is active). A partner times
+  out after 3 s (`lacp_rate` fast) or 90 s. A port of a partner that does not
+  answer is an aggregator of its own; one of them is used. `ad_select`
+  chooses the active aggregator: `stable` (kept until it has no port or
+  partner), `bandwidth`, `count`, `actor_port_prio`. Only its ports, once
+  they distribute, transmit; with `coupled_control` off a port collects
+  before it distributes. `broadcast_neighbor` sends ARP and IPv6 neighbour
+  discovery on all of them. `ad_actor_system`, `ad_actor_sys_prio` and
+  `ad_user_port_key` are the actor's identity. A marker PDU is answered on
+  the slave it came in on; other slow protocols are not touched.
+- balance-tlb and balance-alb (`alb`, `bond_alb.c`): the active slave has the
+  bond's address, each other slave its own (in balance-tlb the hardware of
+  every slave takes the bond's), and a change of the active slave exchanges
+  them. Unicast IP other than neighbour discovery is balanced: 256 entries by
+  transmit hash (balance-alb: by destination address) each keep a slave, the
+  one with the largest gap between speed and load, for 10 s; with
+  `tlb_dynamic_lb` 0 the hash picks the slave. The rest goes through the
+  active slave, and a frame on another one has that one's source address.
+  Learning packets go out every `lp_interval` s.
+- balance-alb also balances what it receives: ARP replies of the bond name
+  the slave chosen for the client (one of 256 by address) and are repeated
+  when that changes, 2 s after an ARP request of the bond (which teaches all
+  stations the active slave's address), and when a slave comes or goes. The
+  active slave is promiscuous for 10 s for the address of one that failed. A
+  frame for a slave's address goes up with the bond's. The clients in a VLAN
+  that leaves the bond are forgotten (`bond_alb_clear_vlan`).
+- A slave's own options come in its `IFLA_INFO_SLAVE_DATA`
+  (`bond_slave_changelink`): `queue_id`, `prio` (balance-tlb, balance-alb,
+  active-backup; chooses the active slave again unless there is a primary)
+  and `actor_port_prio` (802.3ad: its port's priority). A link message of a
+  slave has `IFLA_INFO_SLAVE_KIND` "bond" and `bond_fill_slave_info`'s state,
+  link, failure count, address, options and LACP states. The flags have
+  `IFF_MASTER` for a bond and `IFF_SLAVE` for its slaves.
+- Ioctls (`ioctl`, any socket): `SIOCBONDENSLAVE`, `RELEASE`, `SETHWADDR`,
+  `CHANGEACTIVE` (`CAP_NET_ADMIN`), `SLAVEINFOQUERY` and `INFOQUERY`, also
+  under their old `SIOCDEVPRIVATE` numbers, and `SIOCGMIIPHY` / `SIOCGMIIREG`,
+  where a bond is PHY 0 with only the link bit. `SIOCBOND*` on a device that
+  is no bond is -EOPNOTSUPP.
+- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`),
+  `/sys/class/net/<slave>/bonding_slave/*` (`BOND_SLAVE_SYSFS_ATTRS`, there
+  while the device is a slave: `install_slave_sysfs_hook`) and
+  `/proc/net/bonding/<bond>`, which only the bond's network namespace has,
+  report the state in Linux's formats; sysfs
+  and procfs show the LACP identities of both ends to a reader with
+  `CAP_NET_ADMIN` only, and so does netlink for the actor's settings
+  (`RtnlSlaveOps::admin_info`). `RTM_GETSTATS` has the LACPDU and marker
+  counters of an 802.3ad bond and of each slave (`bond_fill_linkxstats`).
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 
@@ -3717,6 +3783,74 @@ it); both default to 0, no limit, as on Linux. All tables together learn at
 most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
+
+### Bridge ports (`bridge::port`, Linux `br_setport`)
+
+`ip link set <port> type bridge_slave <options>` sets the options of a bridge
+port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
+`br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
+`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
+The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
+`mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
+default. Errnos are Linux's: -ERANGE for a cost outside 1..65535, a priority
+above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
+STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
+cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
+identifier is the priority in the upper 6 bits and the number in the lower 10.
+A bridge that was given no address has the lowest one of its ports; before the
+first one joins, its identifier has none. The bridge holds a promiscuity and an
+allmulti reference on a port while it is one, and the driver takes every frame.
+LINUX-GAP: a driver that does not look at the receive mode does not; of those,
+r8152 filters by its own address, so a port on it hears BPDUs but no frame for a
+station behind the bridge. A device that is not Ethernet or has no valid address
+cannot be a port (-EINVAL), nor can a bridge (-ELOOP). A port whose device goes
+away waits at most 100 ms for rtnl: closing the files of a dead task may leave
+nothing to yield to its holder. Without it no NETDEV_CHANGEUPPER is sent.
+
+Frames to the reserved group addresses 01-80-C2-00-00-0X are not forwarded; the
+port's own stack gets them (802.1X, LLDP). BPDUs are forwarded while STP is off,
+`group_fwd_mask` names others to forward (-EINVAL for BPDUs, pause frames and
+LACPDUs), and pause frames are dropped.
+
+### Spanning tree (`bridge::stp`, Linux `br_stp.c`, `br_stp_if.c`, `br_stp_timer.c`)
+
+One state machine (`Stp`) decides the states of the ports, with and without
+STP. A port without a link, or of a bridge that is down, is disabled: it forgets
+what it learned and its multicast groups, and the root and designated ports are
+chosen again. With a link it is listening, learning and forwarding, each for the
+forward delay; without STP it forwards at once. The bridge has carrier while a
+port forwards. Every change of a port's state is told in a link message of the
+bridge family, and so is its end, also when its device goes away.
+
+With `stp_state 1` the bridge sends BPDUs from its designated ports every hello
+time and after a better one came in, one a second and port at most
+(`BR_HOLD_TIME`), takes part in the election of the root, passes changes of the
+topology on (TCN) and ages addresses faster meanwhile. A blocked port takes over
+when the BPDUs it hears are older than the maximum age or the root port loses
+its link. `guard` disables a port that hears a BPDU until its link comes back;
+a `root_block` port that hears a better root listens, and forwards again after
+twice the forward delay without one. `stp_state 0` leaves blocked ports as they
+are until their BPDUs are too old, as Linux does. `hello_time` (1 to 10 s),
+`max_age` (6 to 40 s) and, while STP runs, `forward_delay` (2 to 30 s) are
+-ERANGE outside these limits. One kernel timer, armed for the earliest deadline,
+serves all bridges. There is no user space STP (`/sbin/bridge-stp`,
+`IFLA_BR_STP_MODE`).
+
+`bridge link` works too (`netlink_route::bridge`): `RTM_GETLINK` of the bridge
+family dumps the ports (`br_fill_ifinfo`: `IFLA_PROTINFO`, and with
+`RTEXT_FILTER_BRVLAN` the VLAN a port joined with), `RTM_SETLINK` sets the same
+options from `IFLA_PROTINFO`, or a state from one that is not nested
+(`br_setlink`), and each change is told to `RTNLGRP_LINK`
+(`br_ifinfo_notify`). `self`, the switch inside a NIC, is -EOPNOTSUPP, whatever
+its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
+`RTM_DELLINK` of this family included: NARF keeps one VLAN per port.
+
+`/sys/class/net/<port>/brport/` has the options and the state of a port
+(`br_sysfs_if.c`) with a link `bridge`, and the bridge's `brif/` a link to it;
+options NARF does not have get no file. A write needs CAP_NET_ADMIN, takes a
+number as `simple_strtoul` does (-EINVAL without a digit) and has the limits of
+the netlink option. The bridge's own directory `bridge/` is missing.
 
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
