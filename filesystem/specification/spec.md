@@ -4666,12 +4666,13 @@ the reader's network namespace (`procfs::net::install_conntrack_count`);
 `net.nf_conntrack_max`) and `nf_conntrack_buckets`, which takes and shows a
 number but has no hash table to size, are the host's: another namespace only
 reads them. The other keys beside them (`nf_conntrack_checksum`,
-`nf_conntrack_tcp_loose`, the timeouts) have a value of their own in each
-network namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in
-a new one. Their files (`narf_userspace::conntrack_sysctl`) belong to the
-namespace's root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as
-good (`net_ctl_permissions`). There is nothing for features that connection
-tracking does not have.
+`nf_conntrack_tcp_loose`, `_tcp_be_liberal`, `_tcp_ignore_invalid_rst`,
+`_tcp_max_retrans`, the timeouts) have a value of their own in each network
+namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
+one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
+root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
+(`net_ctl_permissions`). There is nothing for features that connection tracking
+does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

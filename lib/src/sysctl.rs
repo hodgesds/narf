@@ -109,6 +109,16 @@ pub mod conntrack {
         /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in
         /// the middle.
         pub tcp_loose: AtomicU32,
+        /// `nf_conntrack_tcp_be_liberal`: whether a segment out of the window
+        /// is the connection's all the same.
+        pub tcp_be_liberal: AtomicU32,
+        /// `nf_conntrack_tcp_ignore_invalid_rst`: whether a RST from before
+        /// what the peer acknowledged is one all the same.
+        pub tcp_ignore_invalid_rst: AtomicU32,
+        /// `nf_conntrack_tcp_max_retrans`: how often an ACK may come again
+        /// before the connection has only
+        /// [`tcp_timeout_max_retrans`](Self::tcp_timeout_max_retrans).
+        pub tcp_max_retrans: AtomicU32,
         /// `nf_conntrack_generic_timeout`, and so on for each.
         pub generic: AtomicU32,
         pub icmp: AtomicU32,
@@ -123,8 +133,12 @@ pub mod conntrack {
         pub tcp_last_ack: AtomicU32,
         pub tcp_time_wait: AtomicU32,
         pub tcp_close: AtomicU32,
-        /// `TCP_CONNTRACK_UNACK`: at most this long for a connection picked up
-        /// in the middle of which only one side was seen.
+        /// `TCP_CONNTRACK_RETRANS`: at most this long for a connection with
+        /// `tcp_max_retrans` retransmissions or a closed window.
+        pub tcp_timeout_max_retrans: AtomicU32,
+        /// `TCP_CONNTRACK_UNACK`: at most this long for one with data that was
+        /// not acknowledged, or picked up in the middle with only one side
+        /// seen.
         pub tcp_unacknowledged: AtomicU32,
     }
 
@@ -134,6 +148,9 @@ pub mod conntrack {
             Self {
                 checksum: AtomicU32::new(1),
                 tcp_loose: AtomicU32::new(1),
+                tcp_be_liberal: AtomicU32::new(0),
+                tcp_ignore_invalid_rst: AtomicU32::new(0),
+                tcp_max_retrans: AtomicU32::new(3),
                 generic: AtomicU32::new(600),
                 icmp: AtomicU32::new(30),
                 udp: AtomicU32::new(30),
@@ -146,6 +163,7 @@ pub mod conntrack {
                 tcp_last_ack: AtomicU32::new(30),
                 tcp_time_wait: AtomicU32::new(120),
                 tcp_close: AtomicU32::new(10),
+                tcp_timeout_max_retrans: AtomicU32::new(300),
                 tcp_unacknowledged: AtomicU32::new(300),
             }
         }

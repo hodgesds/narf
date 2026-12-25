@@ -238,10 +238,10 @@ fn ct_table_is_sized_by_ram() -> TestResult {
 kernel_test_in!("net/netfilter/conntrack", ct_table_is_sized_by_ram);
 
 /// A sysctl with another value until dropped.
-struct Changed<'a>(&'a AtomicU32, u32);
+pub(super) struct Changed<'a>(&'a AtomicU32, u32);
 
 impl<'a> Changed<'a> {
-    fn to(key: &'a AtomicU32, value: u32) -> Self {
+    pub(super) fn to(key: &'a AtomicU32, value: u32) -> Self {
         Self(key, key.swap(value, Ordering::Relaxed))
     }
 }
@@ -401,6 +401,42 @@ fn ct_udp_becomes_a_stream() -> TestResult {
 }
 kernel_test_in!("net/netfilter/conntrack", ct_udp_becomes_a_stream);
 
+/// `nf_ct_tcp_fixup`: a connection that went on while no rule needed tracking is
+/// not held against the windows from before that.
+fn ct_connections_outlast_a_rest() -> TestResult {
+    let ns = Ns::new(0x7566_7808);
+    let invalid = || ct_state(CtState::Invalid);
+    ns.rule(invalid(), Verdict::Drop);
+    let (us, them) = ((LOCAL, 22), (REMOTE, 4000));
+    kt_assert_eq!(ns.receive(&tcp(them, us, SYN)), Verdict::Accept);
+    kt_assert_eq!(ns.transmit(&tcp(us, them, SYN | ACK)), Verdict::Accept);
+    let ack = tcp(them, us, ACK);
+    kt_assert_eq!(ns.receive(&ack), Verdict::Accept);
+    // 2^30 further on.
+    let mut later = ack.clone();
+    later[24] = 0x40;
+    later[36..38].fill(0);
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum(them.0, us.0, &later[20..]);
+    later[36..38].copy_from_slice(&sum.to_be_bytes());
+    kt_assert_eq!(ns.receive(&later), Verdict::Drop);
+    let Some(state) = namespace::lookup(ns.0) else {
+        return TestResult::Fail("the namespace has no state");
+    };
+    state.filter.update(|ruleset| ruleset.flush(None));
+    kt_assert_eq!(ns.receive(&ack), Verdict::Accept);
+    ns.rule(invalid(), Verdict::Drop);
+    kt_assert_eq!(ns.receive(&later), Verdict::Accept);
+    // And from there the windows count again.
+    let mut stray = later;
+    stray[24] = 0x70;
+    stray[36..38].fill(0);
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum(them.0, us.0, &stray[20..]);
+    stray[36..38].copy_from_slice(&sum.to_be_bytes());
+    kt_assert_eq!(ns.receive(&stray), Verdict::Drop);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_connections_outlast_a_rest);
+
 /// `loopback_xmit` hands on the skb with its flow, so what comes in on
 /// loopback is not tracked a second time.
 fn ct_loopback_packets_keep_their_flow() -> TestResult {
@@ -443,6 +479,16 @@ fn ct_state_firewall_admits_answers_only() -> TestResult {
     kt_assert_eq!(ns.receive(&tcp(server, us, SYN | ACK)), Verdict::Accept);
     kt_assert_eq!(ns.transmit(&tcp(us, server, ACK)), Verdict::Accept);
     kt_assert_eq!(ns.receive(&tcp(server, us, ACK)), Verdict::Accept);
+    // With the ports of the connection but not in its window: at a sequence
+    // number far off, and the right one with an ACK of what was never sent.
+    for at in [4, 8] {
+        let mut stray = tcp(server, us, ACK);
+        stray[20 + at] = 0x40;
+        stray[36..38].fill(0);
+        let sum = crate::pkt_tcp::ipv4_pseudo_checksum(server.0, us.0, &stray[20..]);
+        stray[36..38].copy_from_slice(&sum.to_be_bytes());
+        kt_assert_eq!(ns.receive(&stray), Verdict::Drop);
+    }
     // An error about our packet, and one about a packet never sent.
     let unreachable = icmp(REMOTE, LOCAL, 3, 0, &syn);
     kt_assert_eq!(ns.receive(&unreachable), Verdict::Accept);

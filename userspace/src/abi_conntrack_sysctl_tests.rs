@@ -44,6 +44,9 @@ fn smoke_abi_conntrack_keys() -> TestResult {
         for name in [
             "checksum",
             "tcp_loose",
+            "tcp_be_liberal",
+            "tcp_ignore_invalid_rst",
+            "tcp_max_retrans",
             "generic_timeout",
             "icmp_timeout",
             "udp_timeout",
@@ -56,6 +59,7 @@ fn smoke_abi_conntrack_keys() -> TestResult {
             "tcp_timeout_last_ack",
             "tcp_timeout_time_wait",
             "tcp_timeout_close",
+            "tcp_timeout_max_retrans",
             "tcp_timeout_unacknowledged",
         ] {
             let before = value(name)?;

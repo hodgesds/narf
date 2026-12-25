@@ -1903,13 +1903,25 @@ masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
 or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
-protocol. A TCP segment moves its connection through `tcp_conntracks`
-(`conntrack::tcp`). One that has no place in the connection's state is of no
-flow: it changes nothing and does not keep the connection alive. A SYN in a
-connection, and a SYN/ACK or ACK in answer to it, pass as the connection's but do
+protocol. A TCP segment is held against the connection's windows
+(`conntrack::tcp`, `tcp_in_window`: sequence numbers, acknowledgements with SACK
+blocks, scaled windows) and moves it through `tcp_conntracks`. One that is out of
+the window, or has no place in the connection's state, is of no flow: it changes
+nothing and does not keep the connection alive. A SYN in a connection, a SYN/ACK
+or ACK in answer to it, and old data sent again pass as the connection's but do
 not keep it alive either (`TCP_CONNTRACK_IGNORE`), and what answers them brings
-the tracker back in step. A SYN after the connection ended begins a new flow in
-its place.
+the tracker back in step. A RST ends the connection where the peer expects the
+next segment; elsewhere in the window it stays, for a challenge ACK (RFC 5961),
+but no longer than `nf_conntrack_tcp_timeout_close` unless one comes. A SYN after
+the connection ended begins a new flow in its place. A connection that was open
+while nothing needed tracking goes on, by windows that its next segments tell
+(`nf_ct_tcp_fixup`).
+`nf_conntrack_tcp_be_liberal` lets segments out of the window be the
+connection's, as they are in a connection that was picked up in the middle until
+its windows are known; `nf_conntrack_tcp_ignore_invalid_rst` does so for a RST
+below what the peer acknowledged. `nf_conntrack_tcp_max_retrans` ACKs in a row
+or a closed window, and data without an acknowledgement, shorten the timeout to
+`nf_conntrack_tcp_timeout_max_retrans` and `_unacknowledged`.
 Where flows are tracked, received fragments are reassembled first, at
 PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
 sends without `IP_NODEFRAG`: chains from there on see the datagram. The received

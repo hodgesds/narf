@@ -11,7 +11,7 @@
 //! - A *reply* tuple (what we expect the response to look like; NAT
 //!   may rewrite this so it differs from `invert(original)`)
 //! - A state machine — `NEW` until a reply is seen, then `ESTABLISHED`.
-//!   TCP follows the states of the connection ([`tcp`]).
+//!   TCP follows the connection's states and windows ([`tcp`]).
 //! - An expiry deadline; an entry idle past it is gone.
 //!
 //! A flow is tracked only in a namespace whose ruleset reads connection
@@ -26,7 +26,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
@@ -149,6 +149,8 @@ pub struct ConntrackEntry {
     pub last_seen_ns: u64,
     /// Expiry deadline in monotonic ns. `last_seen_ns + per-state-ns`.
     pub expires_at_ns: u64,
+    /// [`Conntrack::rests`] when the flow's last packet was seen.
+    rests: u32,
 }
 
 impl ConntrackEntry {
@@ -175,6 +177,7 @@ impl ConntrackEntry {
             created_ns: now_ns,
             last_seen_ns: now_ns,
             expires_at_ns: now_ns + timeout_ns(timeout),
+            rests: 0,
         }
     }
 
@@ -338,6 +341,10 @@ pub struct Conntrack {
     max_entries: usize,
     /// The timeouts and switches of the table's network namespace.
     sysctl: sysctl::Namespace,
+    /// Whether packets are tracked at present.
+    tracking: AtomicBool,
+    /// How often packets passed without, after some were tracked.
+    rests: AtomicU32,
 }
 
 impl Conntrack {
@@ -348,6 +355,8 @@ impl Conntrack {
             looped: IrqSafeSpinLock::new(VecDeque::new()),
             max_entries,
             sysctl: sysctl::Namespace::Initial,
+            tracking: AtomicBool::new(false),
+            rests: AtomicU32::new(0),
         }
     }
 
@@ -379,6 +388,14 @@ impl Conntrack {
         self.flows.lock().find(t, now_ns)
     }
 
+    /// A packet passes that is not tracked, as nothing needs that at present.
+    fn rest(&self) {
+        // Only the first one writes.
+        if self.tracking.load(Ordering::Relaxed) && self.tracking.swap(false, Ordering::Relaxed) {
+            self.rests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// `nf_ct_kill`: forget flow `id`. `false` when it was gone already.
     fn kill(&self, id: u64) -> bool {
         self.flows.lock().remove(id)
@@ -399,7 +416,7 @@ impl Conntrack {
     /// packet begins none: that takes a SYN, or an ACK of a connection older
     /// than the table while `nf_conntrack_tcp_loose` is set (`tcp_new`), or an
     /// ICMP request (`nf_conntrack_icmp_packet`).
-    fn begin(&self, original: Tuple, segment: Option<&Segment>, now_ns: u64) -> Option<Flow> {
+    fn begin(&self, original: Tuple, segment: Option<&Segment<'_>>, now_ns: u64) -> Option<Flow> {
         let tcp = match segment {
             Some(segment) => {
                 let loose = self.sysctl.tcp_loose.load(Ordering::Relaxed) != 0;
@@ -416,7 +433,8 @@ impl Conntrack {
 
     fn new_flow(&self, original: Tuple, tcp: Option<TcpTrack>, now_ns: u64) -> Flow {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let entry = ConntrackEntry::new(id, original, tcp, &self.sysctl, now_ns);
+        let mut entry = ConntrackEntry::new(id, original, tcp, &self.sysctl, now_ns);
+        entry.rests = self.rests.load(Ordering::Relaxed);
         Arc::new(IrqSafeSpinLock::new(entry))
     }
 
@@ -700,7 +718,7 @@ pub(super) enum Outcome {
 /// `nf_conntrack_handle_packet`.
 fn handle_packet(
     e: &mut ConntrackEntry,
-    segment: Option<&Segment>,
+    segment: Option<&Segment<'_>>,
     reply: bool,
     sysctl: &Tunables,
     now_ns: u64,
@@ -725,6 +743,9 @@ fn track(table: &Conntrack, ctx: &mut PktCtx<'_>) -> Verdict {
     // Tracked before it went to loopback, or by an earlier hook.
     if ctx.ct.is_some() {
         return Verdict::Accept;
+    }
+    if !table.tracking.load(Ordering::Relaxed) {
+        table.tracking.store(true, Ordering::Relaxed);
     }
     // Nothing checks what this host sends.
     let check = ctx.hook == HookPoint::PreRouting
@@ -780,6 +801,15 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
             },
         };
         let mut e = flow.lock();
+        // Packets of the flow may have passed that were not seen
+        // (`nf_ct_tcp_fixup`).
+        let rests = table.rests.load(Ordering::Relaxed);
+        if e.rests != rests {
+            e.rests = rests;
+            if let Some(tcp) = e.tcp.as_mut() {
+                tcp.forget_windows();
+            }
+        }
         let reply = tuple != e.original;
         // Once both sides have sent something, every packet is of an
         // established connection.
@@ -844,16 +874,20 @@ fn related(table: &Conntrack, quoted: &[u8], outer: &Tuple, now_ns: u64) -> Opti
 /// translation (`nf_ct_netns_get`).
 fn if_used(ctx: &mut PktCtx<'_>, f: fn(&Conntrack, &mut PktCtx<'_>) -> Verdict) -> Verdict {
     if ctx.net_ns_id == 0 {
-        return if super::filter::filter().uses_conntrack() || super::nat::nat().has_rules() {
-            f(&CT, ctx)
-        } else {
-            Verdict::Accept
-        };
+        if super::filter::filter().uses_conntrack() || super::nat::nat().has_rules() {
+            return f(&CT, ctx);
+        }
+        CT.rest();
+        return Verdict::Accept;
     }
-    match ctx.netfilter() {
-        Some(ns) if ns.filter.uses_conntrack() || ns.nat.has_rules() => f(&ns.conntrack, ctx),
-        _ => Verdict::Accept,
+    let Some(ns) = ctx.netfilter() else {
+        return Verdict::Accept;
+    };
+    if ns.filter.uses_conntrack() || ns.nat.has_rules() {
+        return f(&ns.conntrack, ctx);
     }
+    ns.conntrack.rest();
+    Verdict::Accept
 }
 
 /// The flow that a packet which arrives on loopback in namespace `net_ns_id`

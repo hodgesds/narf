@@ -53,6 +53,9 @@ pub(crate) fn install() {
     install! {
         "checksum", checksum, 1;
         "tcp_loose", tcp_loose, 1;
+        "tcp_be_liberal", tcp_be_liberal, 1;
+        "tcp_ignore_invalid_rst", tcp_ignore_invalid_rst, 1;
+        "tcp_max_retrans", tcp_max_retrans, u32::from(u8::MAX);
         "generic_timeout", generic, SECONDS;
         "icmp_timeout", icmp, SECONDS;
         "udp_timeout", udp, SECONDS;
@@ -65,6 +68,7 @@ pub(crate) fn install() {
         "tcp_timeout_last_ack", tcp_last_ack, SECONDS;
         "tcp_timeout_time_wait", tcp_time_wait, SECONDS;
         "tcp_timeout_close", tcp_close, SECONDS;
+        "tcp_timeout_max_retrans", tcp_timeout_max_retrans, SECONDS;
         "tcp_timeout_unacknowledged", tcp_unacknowledged, SECONDS;
     }
 }

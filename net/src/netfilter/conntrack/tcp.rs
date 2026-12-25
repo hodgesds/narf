@@ -4,10 +4,18 @@
 
 //! The TCP tracker: `net/netfilter/nf_conntrack_proto_tcp.c`.
 //!
-//! A tracked connection is seen from the middle. A segment moves it through
-//! [`TRANSITIONS`], by the side that sent it and by its flags. One that has no
-//! place in the connection's state is invalid: it changes nothing and does not
-//! keep the connection alive.
+//! A tracked connection is seen from the middle. For each direction the
+//! tracker keeps what the sender may send and has sent ([`Peer`]), from the
+//! sequence numbers, acknowledgements (SACK blocks included) and windows that
+//! pass, and holds every segment against that ([`TcpTrack::in_window`],
+//! `tcp_in_window`). One outside is invalid: it changes nothing and does not
+//! keep the connection alive. The others move the connection through
+//! [`TRANSITIONS`].
+//!
+//! Based on "Real Stateful TCP Packet Filtering in IP Filter" by Guido van
+//! Rooij, as Linux has it.
+
+use core::sync::atomic::Ordering;
 
 use narf_lib::sysctl::conntrack::{timeout_ns, Tunables};
 
@@ -121,8 +129,8 @@ const IV: u8 = 10;
 const IG: u8 = 11;
 
 /// `tcp_conntracks`: the next state, by direction, kind of segment and state.
-/// The state is that of the connection as it looks from the middle: what passed
-/// here may not have arrived.
+/// The segment is in the window, and the state is that of the connection as it
+/// looks from the middle: what passed here may not have arrived.
 #[rustfmt::skip]
 const TRANSITIONS: [[[u8; 10]; 6]; 2] = {
     const SS: u8 = TcpCtState::SynSent as u8;
@@ -158,24 +166,36 @@ const TRANSITIONS: [[[u8; 10]; 6]; 2] = {
     ]
 };
 
+/// `before`: `a` is an earlier sequence number than `b`.
+fn before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+/// `after`.
+fn after(a: u32, b: u32) -> bool {
+    before(b, a)
+}
+
 /// A TCP segment, or the several that GRO or GSO made one packet of.
 #[derive(Copy, Clone, Debug)]
-pub(in crate::netfilter) struct Segment {
+pub(in crate::netfilter) struct Segment<'a> {
+    seq: u32,
     ack: u32,
+    /// The window as it is in the header, not scaled.
+    window: u16,
     flags: u8,
+    options: &'a [u8],
     /// `segment_seq_plus_len`: the sequence number after the segment.
     end: u32,
 }
 
-impl Segment {
+impl<'a> Segment<'a> {
     /// The segment that `body` is, all of the datagram after the IP header.
     /// `None` when the header is cut short or its flags do not go together
     /// (`tcp_error`, but for the checksum).
-    pub(in crate::netfilter) fn parse(body: &[u8]) -> Option<Self> {
+    pub(in crate::netfilter) fn parse(body: &'a [u8]) -> Option<Self> {
         let header = usize::from(*body.get(12)? >> 4) * 4;
-        if header < 20 || body.len() < header {
-            return None;
-        }
+        let options = body.get(..header)?.get(20..)?;
         let word =
             |at: usize| u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
         let (seq, flags) = (word(4), body[13]);
@@ -184,8 +204,11 @@ impl Segment {
         }
         let control = u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
         Some(Self {
+            seq,
             ack: word(8),
+            window: u16::from_be_bytes([body[14], body[15]]),
             flags,
+            options,
             end: seq
                 .wrapping_add((body.len() - header) as u32)
                 .wrapping_add(control),
@@ -214,6 +237,25 @@ impl Segment {
             Kind::None
         }
     }
+
+    /// `tcp_sack`: the highest sequence number that the segment acknowledges,
+    /// by itself or in a SACK block.
+    fn highest_ack(&self) -> u32 {
+        let mut highest = self.ack;
+        for (kind, data) in options(self.options) {
+            let blocks = data.chunks_exact(8);
+            if kind == TCPOPT_SACK && data.len() >= 8 && blocks.remainder().is_empty() {
+                for block in blocks {
+                    let right = u32::from_be_bytes([block[4], block[5], block[6], block[7]]);
+                    if after(right, highest) {
+                        highest = right;
+                    }
+                }
+                break;
+            }
+        }
+        highest
+    }
 }
 
 /// `tcp_valid_flags`.
@@ -230,77 +272,471 @@ fn flags_are_valid(flags: u8) -> bool {
     )
 }
 
+const TCPOPT_EOL: u8 = 0;
+const TCPOPT_NOP: u8 = 1;
+const TCPOPT_WINDOW: u8 = 3;
+const TCPOPT_SACK_PERM: u8 = 4;
+const TCPOPT_SACK: u8 = 5;
+/// `TCP_MAX_WSCALE` (RFC 7323, 2.3).
+const MAX_WSCALE: u8 = 14;
+
+/// The options of a header, each with its data, up to the first that is no
+/// good.
+fn options(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    core::iter::from_fn(move || loop {
+        match *rest {
+            [] | [TCPOPT_EOL, ..] | [_] => return None,
+            [TCPOPT_NOP, ref after @ ..] => rest = after,
+            [kind, len, ..] => {
+                let option = rest.get(2..usize::from(len))?;
+                rest = &rest[usize::from(len)..];
+                return Some((kind, option));
+            }
+        }
+    })
+}
+
+/// `IP_CT_TCP_FLAG_*` (`include/uapi/linux/netfilter/nf_conntrack_tcp.h`).
+pub const FLAG_WINDOW_SCALE: u8 = 0x01;
+pub const FLAG_SACK_PERM: u8 = 0x02;
 /// The side sent its FIN first.
-const FLAG_CLOSE_INIT: u8 = 0x04;
+pub const FLAG_CLOSE_INIT: u8 = 0x04;
+pub const FLAG_BE_LIBERAL: u8 = 0x08;
+pub const FLAG_DATA_UNACKNOWLEDGED: u8 = 0x10;
+/// [`Peer::max_ack`] was set.
+pub const FLAG_MAXACK_SET: u8 = 0x20;
 /// The answer to a SYN that was let through may be a challenge ACK (RFC 5961).
 const FLAG_EXP_CHALLENGE_ACK: u8 = 0x40;
 const FLAG_SIMULTANEOUS_OPEN: u8 = 0x80;
 
+/// `struct ip_ct_tcp_state`: what was seen of one side.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Peer {
+    /// `td_end`: the highest end of what it sent.
+    end: u32,
+    /// `td_maxend`: the highest end of what it may send.
+    max_end: u32,
+    /// `td_maxwin`: the largest window that it offered; 0 when nothing was
+    /// seen of it.
+    max_window: u32,
+    /// `td_maxack`: the highest acknowledgement that it sent.
+    max_ack: u32,
+    /// `td_scale`: by how much its window is scaled.
+    pub scale: u8,
+    /// `FLAG_*`.
+    pub flags: u8,
+}
+
+/// `MAXACKWINCONST`.
+const MIN_ACK_WINDOW: u32 = 66_000;
+
+impl Peer {
+    /// `tcp_options`: what the options of its SYN say. Without any, nothing
+    /// changes.
+    fn read_options(&mut self, seg: &Segment<'_>) {
+        if seg.options.is_empty() {
+            return;
+        }
+        self.scale = 0;
+        self.flags &= FLAG_BE_LIBERAL;
+        for (kind, data) in options(seg.options) {
+            match (kind, data) {
+                (TCPOPT_SACK_PERM, []) => self.flags |= FLAG_SACK_PERM,
+                (TCPOPT_WINDOW, [scale]) => {
+                    self.scale = (*scale).min(MAX_WSCALE);
+                    self.flags |= FLAG_WINDOW_SCALE;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `nf_ct_tcp_state_reset`.
+    fn reset(&mut self) {
+        *self = Self {
+            flags: self.flags & FLAG_BE_LIBERAL,
+            ..Self::default()
+        };
+    }
+
+    /// `MAXACKWINDOW`: how far behind its acknowledgements may be.
+    fn ack_window(&self) -> u32 {
+        self.max_window.max(MIN_ACK_WINDOW)
+    }
+}
+
+/// What the window check makes of a segment (`enum nf_ct_tcp_action`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Window {
+    Accept,
+    /// It passes as the connection's, and changes nothing.
+    Ignore,
+    Invalid,
+}
+
+/// What the state machine makes of a RST.
+enum Reset {
+    /// The connection is closed if the RST is in the window.
+    Check,
+    /// The same, but it may be an answer to a challenge: the connection stays
+    /// as it is.
+    Keep,
+    /// The connection is closed, wherever the RST is.
+    Close,
+    Invalid,
+}
+
 /// `struct ip_ct_tcp`.
 #[derive(Copy, Clone, Debug)]
 pub struct TcpTrack {
-    /// `FLAG_*` of the side that opened the connection, and of the one that
-    /// answers.
-    flags: [u8; 2],
+    /// Of the side that opened the connection, and of the one that answers.
+    pub seen: [Peer; 2],
     pub state: TcpCtState,
-    // The last segment: of which direction and kind, and where it ended.
+    // The last segment: of which direction and kind, and what was in it.
     last_dir: usize,
     last_kind: Kind,
+    last_seq: u32,
+    last_ack: u32,
     last_end: u32,
+    last_window: u16,
+    /// How often the last ACK came again.
+    retransmits: u8,
+    // What the options of a SYN say that was let through out of turn.
+    last_scale: u8,
     last_flags: u8,
 }
 
 impl TcpTrack {
     /// `tcp_new`: a connection that begins with `seg`, a SYN or, when `loose`,
     /// an ACK in the middle of it.
-    pub(in crate::netfilter) fn new(seg: &Segment, loose: bool) -> Option<Self> {
+    pub(in crate::netfilter) fn new(seg: &Segment<'_>, loose: bool) -> Option<Self> {
         let next = TRANSITIONS[0][seg.kind() as usize][TcpCtState::None as usize];
-        let picked_up = next == TcpCtState::Established as u8 && loose;
-        (next == TcpCtState::SynSent as u8 || picked_up).then_some(Self {
-            flags: [0; 2],
+        let mut opener = Peer {
+            end: seg.end,
+            max_end: seg.end,
+            max_window: u32::from(seg.window).max(1),
+            ..Peer::default()
+        };
+        let mut answerer = Peer::default();
+        if next == TcpCtState::SynSent as u8 {
+            opener.read_options(seg);
+        } else if next == TcpCtState::Established as u8 && loose {
+            // Its history is lost, so the window scaling is not known.
+            opener.max_end = seg.end.wrapping_add(opener.max_window);
+            opener.flags = FLAG_SACK_PERM | FLAG_BE_LIBERAL;
+            answerer.flags = opener.flags;
+        } else {
+            return None;
+        }
+        Some(Self {
+            seen: [opener, answerer],
             state: TcpCtState::None,
             last_dir: 0,
             last_kind: Kind::None,
+            last_seq: 0,
+            last_ack: 0,
             last_end: 0,
+            last_window: 0,
+            retransmits: 0,
+            last_scale: 0,
             last_flags: 0,
         })
     }
 
-    /// A SYN/ACK answers a SYN that was let through although it did not fit: both
-    /// sides agree and the tracker was wrong. Go on from that SYN.
-    fn resynchronize(&mut self) {
+    /// `nf_ct_tcp_fixup`: segments passed that were not seen. An open connection
+    /// goes on, by windows that the next ones tell.
+    pub(super) fn forget_windows(&mut self) {
+        if self.state == TcpCtState::Established {
+            for peer in &mut self.seen {
+                peer.max_window = 0;
+            }
+        }
+    }
+
+    /// `tcp_init_sender`: the side `dir` begins with the SYN or SYN/ACK `seg`.
+    fn init_sender(&mut self, dir: usize, seg: &Segment<'_>) {
+        let sender = &mut self.seen[dir];
+        sender.end = seg.end;
+        sender.max_end = seg.end;
+        sender.max_window = u32::from(seg.window).max(1);
+        sender.read_options(seg);
+        // RFC 7323, 2.2: windows are scaled when both sides sent the option.
+        let both = self.seen[0].flags & self.seen[1].flags & FLAG_WINDOW_SCALE != 0;
+        if dir == 1 && !both {
+            self.seen[0].scale = 0;
+            self.seen[1].scale = 0;
+        }
+    }
+
+    /// `tcp_in_window`: hold `seg` from side `dir` against the windows, and
+    /// move them by it when it is in.
+    ///
+    /// 1. `seq <= sender.max_end`: it is allowed to send that far.
+    /// 2. `end >= sender.end - receiver.max_window`: it is not all old.
+    /// 3. `sack <= receiver.end`: what it acknowledges was sent.
+    /// 4. `sack >= receiver.end - ack_window`: and is not long gone.
+    fn in_window(
+        &mut self,
+        dir: usize,
+        kind: Kind,
+        seg: &Segment<'_>,
+        sysctl: &Tunables,
+    ) -> Window {
+        let other = 1 - dir;
+        let (mut seq, mut ack, mut end) = (seg.seq, seg.ack, seg.end);
+        let mut window = u32::from(seg.window);
+        let mut sack = if self.seen[other].flags & FLAG_SACK_PERM != 0 {
+            seg.highest_ack()
+        } else {
+            ack
+        };
+
+        if self.seen[dir].max_window == 0 {
+            if seg.has(SYN) {
+                self.init_sender(dir, seg);
+                if !seg.has(ACK) {
+                    // A simultaneous open.
+                    return Window::Accept;
+                }
+            } else {
+                // In the middle of a connection: go by what the segment says.
+                let sender = &mut self.seen[dir];
+                sender.end = end;
+                sender.max_window = (window << sender.scale).max(1);
+                sender.max_end = end.wrapping_add(sender.max_window);
+                let receiver = &mut self.seen[other];
+                if receiver.max_window == 0 {
+                    // Nothing was seen of the other side.
+                    receiver.end = sack;
+                    receiver.max_end = sack;
+                } else if sack == receiver.end.wrapping_add(1) {
+                    // Likely the answer to a keepalive.
+                    receiver.end = sack;
+                }
+            }
+        } else if seg.has(SYN)
+            && after(end, self.seen[dir].end)
+            && matches!(self.state, TcpCtState::SynSent | TcpCtState::SynRecv)
+        {
+            // RFC 793: a TCP that begins anew has only to use higher sequence
+            // numbers than those before.
+            self.init_sender(dir, seg);
+            if dir == 1 && !seg.has(ACK) {
+                return Window::Accept;
+            }
+        }
+
+        let receiver = self.seen[other];
+        let sender = &mut self.seen[dir];
+        // Without an ACK, as if it were there and right. So with a RST whose
+        // ACK is 0, as broken stacks send it.
+        if !seg.has(ACK) || (seg.has(RST) && ack == 0) {
+            ack = receiver.end;
+            sack = receiver.end;
+        }
+        if seg.has(RST) && seq == 0 && self.state == TcpCtState::SynSent {
+            // The answer to a SYN.
+            seq = sender.end;
+            end = sender.end;
+        }
+
+        let liberal = sender.flags & FLAG_BE_LIBERAL != 0
+            || sysctl.tcp_be_liberal.load(Ordering::Relaxed) != 0;
+        let outside = |verdict: Window| if liberal { Window::Accept } else { verdict };
+        let oldest_end = sender.end.wrapping_sub(receiver.max_window).wrapping_sub(1);
+        let oldest_ack = receiver
+            .end
+            .wrapping_sub(sender.ack_window())
+            .wrapping_sub(1);
+        if !before(seq, sender.max_end.wrapping_add(1)) {
+            let overshot = end.wrapping_sub(sender.max_end).wrapping_add(1);
+            if receiver.max_window != 0
+                && after(end, oldest_end)
+                && after(sack, oldest_ack)
+                && overshot <= receiver.max_window
+                && before(sack, receiver.end.wrapping_add(1))
+            {
+                // Some send a little more than the window lets them. If the
+                // peer takes it, its ACK is not to look like one of data never
+                // seen.
+                sender.end = end;
+                sender.flags |= FLAG_DATA_UNACKNOWLEDGED;
+                return outside(Window::Ignore);
+            }
+            return outside(Window::Invalid);
+        }
+        if !before(sack, receiver.end.wrapping_add(1)) {
+            return outside(Window::Invalid);
+        }
+        if (receiver.max_window != 0 && !after(end, oldest_end)) || !after(sack, oldest_ack) {
+            return outside(Window::Ignore);
+        }
+
+        // RFC 7323, 2.2: the window of a SYN is never scaled.
+        if !seg.has(SYN) {
+            window <<= sender.scale;
+        }
+        let offered = window.wrapping_add(sack.wrapping_sub(ack));
+        sender.max_window = sender.max_window.max(offered);
+        if after(end, sender.end) {
+            sender.end = end;
+            sender.flags |= FLAG_DATA_UNACKNOWLEDGED;
+        }
+        if seg.has(ACK) && (sender.flags & FLAG_MAXACK_SET == 0 || after(ack, sender.max_ack)) {
+            sender.max_ack = ack;
+            sender.flags |= FLAG_MAXACK_SET;
+        }
+
+        let sender_max_end = sender.max_end;
+        let receiver = &mut self.seen[other];
+        if receiver.max_window != 0 && after(end, sender_max_end) {
+            receiver.max_window = receiver
+                .max_window
+                .wrapping_add(end.wrapping_sub(sender_max_end));
+        }
+        let may_send = sack.wrapping_add(window);
+        if after(may_send, receiver.max_end.wrapping_sub(1)) {
+            // One byte into a closed window is a probe.
+            receiver.max_end = may_send.wrapping_add(u32::from(window == 0));
+        }
+        if ack == receiver.end {
+            receiver.flags &= !FLAG_DATA_UNACKNOWLEDGED;
+        }
+
+        if kind == Kind::Ack {
+            let last = (
+                self.last_dir,
+                self.last_seq,
+                self.last_ack,
+                self.last_end,
+                self.last_window,
+            );
+            if last == (dir, seq, ack, end, seg.window) {
+                self.retransmits = self.retransmits.wrapping_add(1);
+            } else {
+                (
+                    self.last_dir,
+                    self.last_seq,
+                    self.last_ack,
+                    self.last_end,
+                    self.last_window,
+                ) = (dir, seq, ack, end, seg.window);
+                self.retransmits = 0;
+            }
+        }
+        Window::Accept
+    }
+
+    /// A SYN/ACK from side `dir` answers a SYN that was let through although it
+    /// did not fit: both sides agree and the tracker was wrong. Go on from that
+    /// SYN.
+    fn resynchronize(&mut self, dir: usize) {
         self.last_flags &= !FLAG_EXP_CHALLENGE_ACK;
-        self.flags = [0; 2];
+        self.seen[self.last_dir] = Peer {
+            end: self.last_end,
+            max_end: self.last_end,
+            max_window: u32::from(self.last_window).max(1),
+            // As `nf_conntrack_tcp_packet`, which keeps the old one.
+            max_ack: self.seen[self.last_dir].max_ack,
+            scale: self.last_scale,
+            flags: self.last_flags,
+        };
+        self.seen[dir].reset();
     }
 
     /// `TCP_CONNTRACK_IGNORE`: `seg` may be of the real connection between the
     /// two sides, of which the tracker may be out of step. It passes, and is
     /// remembered for the answer to it. If it was wrong, that is a RST.
-    fn ignore(&mut self, dir: usize, kind: Kind, seg: &Segment) {
+    fn ignore(&mut self, dir: usize, kind: Kind, seg: &Segment<'_>) {
         self.last_kind = kind;
         self.last_dir = dir;
+        self.last_seq = seg.seq;
         self.last_end = seg.end;
+        self.last_window = seg.window;
         if kind == Kind::Syn && dir == 0 {
+            let mut peer = Peer::default();
+            peer.read_options(seg);
+            self.last_flags = peer.flags;
+            self.last_scale = peer.scale;
             // The ACK that may come back is not that of the last FIN.
-            self.last_flags = if self.state == TcpCtState::LastAck {
-                FLAG_EXP_CHALLENGE_ACK
-            } else {
-                0
-            };
+            if self.state == TcpCtState::LastAck {
+                self.last_flags |= FLAG_EXP_CHALLENGE_ACK;
+            }
+        }
+        // It may be a challenge ACK to the SYN.
+        if self.state == TcpCtState::SynSent && kind == Kind::Ack && dir == 1 {
+            self.last_ack = seg.ack;
         }
     }
+
+    /// `case TCP_CONNTRACK_CLOSE` of a RST from side `dir`.
+    fn reset(&self, dir: usize, seg: &Segment<'_>, flow: Seen, sysctl: &Tunables) -> Reset {
+        // The ports may be in use again, and what is known is out of date.
+        if self.state.is_ending() {
+            return Reset::Close;
+        }
+        let established = self.state == TcpCtState::Established && flow.assured;
+        let peer = &self.seen[1 - dir];
+        // `max_ack` may be out of date when a SYN was let through.
+        if peer.flags & FLAG_MAXACK_SET != 0 && self.last_kind != Kind::Syn {
+            // Most likely the answer to a SYN that was let through.
+            if seg.seq == 0 && !established {
+                return Reset::Check;
+            }
+            if before(seg.seq, peer.max_ack)
+                && sysctl.tcp_ignore_invalid_rst.load(Ordering::Relaxed) == 0
+            {
+                return Reset::Invalid;
+            }
+            // Right where the peer expects it, or at the end of the data that
+            // just went there.
+            if !established
+                || seg.seq == peer.max_ack
+                || (self.last_kind == Kind::Ack && self.last_dir == dir && seg.seq == self.last_end)
+            {
+                return Reset::Check;
+            }
+            return Reset::Keep;
+        }
+        let answers_syn = flow.seen_reply && self.last_kind == Kind::Syn;
+        let answers_ack = !flow.assured && self.last_kind == Kind::Ack;
+        if (answers_syn || answers_ack) && seg.ack == self.last_end {
+            // It answers a SYN or an ACK that was let through, and may
+            // acknowledge data that was ignored.
+            return Reset::Close;
+        }
+        if self.state == TcpCtState::SynSent
+            && self.last_kind == Kind::Ack
+            && self.last_dir == 1
+            && seg.seq == self.last_ack
+        {
+            // The answer to a challenge ACK that was let through.
+            return Reset::Close;
+        }
+        Reset::Check
+    }
+}
+
+/// What the flow's status bits say.
+#[derive(Copy, Clone)]
+struct Seen {
+    seen_reply: bool,
+    assured: bool,
 }
 
 /// `nf_conntrack_tcp_packet`: note `seg` in `flow`, whose answering side sent
 /// it if `reply`.
 pub(in crate::netfilter) fn packet(
     flow: &mut ConntrackEntry,
-    seg: &Segment,
+    seg: &Segment<'_>,
     reply: bool,
     sysctl: &Tunables,
     now_ns: u64,
 ) -> Outcome {
-    let seen_reply = flow.seen_reply;
+    let status = Seen {
+        seen_reply: flow.seen_reply,
+        assured: flow.assured,
+    };
     let Some(tcp) = flow.tcp.as_mut() else {
         return Outcome::Invalid;
     };
@@ -314,12 +750,13 @@ pub(in crate::netfilter) fn packet(
     // A SYN to a connection that is over.
     let again = next == TcpCtState::SynSent as u8 && old >= TcpCtState::TimeWait;
     if again {
-        let closed = (tcp.flags[0] | tcp.flags[1]) & FLAG_CLOSE_INIT != 0;
+        let closed = (tcp.seen[0].flags | tcp.seen[1].flags) & FLAG_CLOSE_INIT != 0;
         let aborted = tcp.last_dir == dir && tcp.last_kind == Kind::Rst;
         if closed || aborted {
             return Outcome::Reopen;
         }
     }
+    let mut check = true;
     let mut new = match TcpCtState::ALL.get(usize::from(next)) {
         Some(state) if !again => *state,
         // Ignored, `IG` or such a SYN. But a SYN/ACK to a SYN that was
@@ -329,7 +766,7 @@ pub(in crate::netfilter) fn packet(
             && tcp.last_dir != dir
             && seg.ack == tcp.last_end =>
         {
-            tcp.resynchronize();
+            tcp.resynchronize(dir);
             old = TcpCtState::SynSent;
             TcpCtState::SynRecv
         }
@@ -356,19 +793,50 @@ pub(in crate::netfilter) fn packet(
         {
             new = TcpCtState::Established;
         }
+        TcpCtState::Close if kind == Kind::Rst => match tcp.reset(dir, seg, status, sysctl) {
+            Reset::Check => {}
+            Reset::Keep => new = old,
+            Reset::Close => check = false,
+            Reset::Invalid => return Outcome::Invalid,
+        },
         _ => {}
+    }
+    if check {
+        match tcp.in_window(dir, kind, seg, sysctl) {
+            Window::Accept => {}
+            Window::Ignore => return Outcome::Accept,
+            Window::Invalid => {
+                handle_invalid(flow, dir, kind, sysctl, now_ns);
+                return Outcome::Invalid;
+            }
+        }
     }
 
     // The segment is the connection's.
     tcp.last_kind = kind;
     tcp.last_dir = dir;
-    tcp.last_end = seg.end;
     tcp.state = new;
     if old != new && new == TcpCtState::FinWait {
-        tcp.flags[dir] |= FLAG_CLOSE_INIT;
+        tcp.seen[dir].flags |= FLAG_CLOSE_INIT;
     }
+    let unacknowledged = timeout_ns(&sysctl.tcp_unacknowledged);
+    let retransmitted = timeout_ns(&sysctl.tcp_timeout_max_retrans);
+    let max_retransmits = sysctl.tcp_max_retrans.load(Ordering::Relaxed);
     let mut idle = new.timeout(sysctl);
-    if !seen_reply {
+    let waits = (tcp.seen[0].flags | tcp.seen[1].flags) & FLAG_DATA_UNACKNOWLEDGED != 0;
+    if u32::from(tcp.retransmits) >= max_retransmits && idle > retransmitted {
+        idle = retransmitted;
+    } else if kind == Kind::Rst {
+        // Also of a connection that stays open for a challenge ACK. If none comes,
+        // it is over.
+        idle = TcpCtState::Close.timeout(sysctl);
+    } else if waits && idle > unacknowledged {
+        idle = unacknowledged;
+    } else if tcp.last_window == 0 && idle > retransmitted {
+        idle = retransmitted;
+    }
+
+    if !status.seen_reply {
         if kind == Kind::Rst {
             // Refused: there is no connection.
             return Outcome::Last;
@@ -380,7 +848,7 @@ pub(in crate::netfilter) fn packet(
         }
         if new == TcpCtState::Established {
             // Picked up in the middle, with one side seen.
-            idle = idle.min(timeout_ns(&sysctl.tcp_unacknowledged));
+            idle = idle.min(unacknowledged);
         }
     } else if matches!(old, TcpCtState::SynRecv | TcpCtState::Established)
         && new == TcpCtState::Established
@@ -389,4 +857,34 @@ pub(in crate::netfilter) fn packet(
     }
     flow.refresh(idle, now_ns);
     Outcome::Accept
+}
+
+/// `nf_tcp_handle_invalid`: a FIN or RST from each side, both out of the
+/// window, means that the connection has ended without the tracker, so it is
+/// not kept for as long as an established one.
+#[cold]
+fn handle_invalid(
+    flow: &mut ConntrackEntry,
+    dir: usize,
+    kind: Kind,
+    sysctl: &Tunables,
+    now_ns: u64,
+) {
+    const SHORT_NS: u64 = 120 * 1_000_000_000;
+    if !flow.assured || !matches!(kind, Kind::Rst | Kind::Fin) {
+        return;
+    }
+    let Some(tcp) = flow.tcp.as_mut() else {
+        return;
+    };
+    if tcp.last_dir != dir && matches!(tcp.last_kind, Kind::Rst | Kind::Fin) {
+        let left = flow.expires_at_ns.saturating_sub(now_ns);
+        let unacknowledged = timeout_ns(&sysctl.tcp_unacknowledged);
+        if left >= SHORT_NS && left > unacknowledged {
+            flow.expires_at_ns = now_ns + unacknowledged;
+        }
+    } else {
+        tcp.last_kind = kind;
+        tcp.last_dir = dir;
+    }
 }
