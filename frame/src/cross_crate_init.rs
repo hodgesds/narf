@@ -34,6 +34,9 @@ pub fn install_all_hooks() {
     narf_scheduler::install_process_task_resolver(narf_userspace::handlers::linux_id_to_task_raw);
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_task_tid_resolver(narf_userspace::handlers::task_to_linux_tid_raw);
+    // Page cache, tmpfs and copy-on-write pages follow the task's memory
+    // policy and `cpuset.mems`.
+    narf_userspace::install_mempolicy_hooks();
     install_console_signal_hook();
     install_proc_hooks();
     install_proc_ext_hooks();

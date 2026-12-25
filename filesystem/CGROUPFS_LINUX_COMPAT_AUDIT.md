@@ -58,7 +58,7 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Memory files | current, peak, min, low, high, max, events, events.local, stat, numa_stat, oom.group, reclaim, the swap.* and zswap.* files; events hierarchical and .local not; stat and numa_stat split anon, file and shmem per node | Every file is present at Linux's levels. Charged pages are split by kind and node and follow migration; events reach every ancestor; swap and zswap read 0 until they are charged. |
 | Cpuset v2 | Requested/effective CPU and memory masks; no v1 `memory_migrate` file | CPU affinity and future memory placement receive effective masks. The v1-only file was removed. |
 | Device controller | v2 has no `devices.*` files; `BPF_PROG_TYPE_CGROUP_DEVICE` programs attached with `BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)` decide device open and mknod | Programs attach with Linux's none/override/multi/replace rules and revisions, `BPF_PROG_QUERY` reports attached and effective lists, and device opens and mknod run the caller's effective programs, refusing with `EPERM` unless all allow. |
-| perf_event | v2 has no `perf_event.*` files; `perf_event_open(PERF_FLAG_PID_CGROUP)` takes a cgroup directory fd and a CPU and counts only while a task of that cgroup or a descendant runs there | Cgroup events open on a cgroupfs directory fd (`EBADF` otherwise, `EINVAL` with `cpu == -1` or a group leader in another cgroup), switch in and out with member tasks on their CPU, count software events and clocks for members only, and are scheduled with the PMU like task events. |
+| perf_event | v2 has no `perf_event.*` files; `perf_event_open(PERF_FLAG_PID_CGROUP)` takes a cgroup directory fd and a CPU and counts only while a task of that cgroup or a descendant runs there | Cgroup events open on a cgroupfs directory fd (`EBADF` otherwise, `ENOENT` for a removed cgroup, `EINVAL` with `cpu == -1` or a group leader in another cgroup), switch in and out with member tasks on their CPU and at a move of a running task, count software events and clocks for members only, and are scheduled with the PMU like task events. |
 | PSI feature selection | Linux exposes cgroup PSI only when PSI is configured and enabled | `cgroup-psi` gates the switch and all three pressure files; the base `cgroup` feature exposes none. `cgroup-all` opts in. |
 
 ## Remaining differences
@@ -123,10 +123,7 @@ conformance.
 5. **Mount and namespace breadth.** The unified initial hierarchy works, but
    named/v1 hierarchies, all cgroup2 mount options, the mountinfo root field of
    a cgroup namespace's mount, and complete `/proc/cgroups` bookkeeping are not implemented.
-6. **perf_event sampling breadth.** `PERF_SAMPLE_CGROUP` is still refused,
-   and a task moved out of a cgroup while it runs keeps that cgroup's events
-   until its next switch-out instead of switching them out at the move.
-7. **Freezer completion reporting.** `cgroup.events` reports `frozen 1` as
+6. **Freezer completion reporting.** `cgroup.events` reports `frozen 1` as
    soon as `cgroup.freeze` is written, while Linux waits until every thread
    in the subtree has entered the freezer trap.
 
