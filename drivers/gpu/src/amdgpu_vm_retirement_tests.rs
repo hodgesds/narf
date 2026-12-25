@@ -23,6 +23,10 @@ struct Engine {
     expired: AtomicBool,
     /// The failed jobs never reached the hardware.
     never_ran: AtomicBool,
+    /// The engine lost its device.
+    lost: AtomicBool,
+    /// Jobs it was given. It refuses them all.
+    submitted: AtomicU32,
 }
 impl crate::amdgpu_cs::Submitter for Engine {
     fn submit<'a>(
@@ -32,6 +36,7 @@ impl crate::amdgpu_cs::Submitter for Engine {
         _: &'a Arc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
+        self.submitted.fetch_add(1, Ordering::AcqRel);
         Box::pin(async { Err(FsError::Unsupported) })
     }
     fn signalled(&self, ticket: u64) -> bool {
@@ -44,6 +49,9 @@ impl crate::amdgpu_cs::Submitter for Engine {
         self.retired(ticket) || self.never_ran.load(Ordering::Acquire)
     }
     fn error(&self, _: u64) -> Option<FsError> {
+        if self.lost.load(Ordering::Acquire) {
+            return Some(FsError::NoDevice);
+        }
         self.failed
             .load(Ordering::Acquire)
             .then_some(FsError::TimedOut)
@@ -135,9 +143,12 @@ fn va_edits_wait_for_all_jobs_and_cancel_without_mutation() -> TestResult {
         assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
         assert!(vm.lookup(strip_hole(VA)).is_some());
         assert_eq!(vm.tlb_seq.load(Ordering::Acquire), sequence);
-        assert!(crate::amdgpu_gem::try_placement(CARD).is_none());
+        // Only this address space is held.
+        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+        assert!(vm.editing());
         drop(future);
         assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+        assert!(!vm.editing());
         assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
 
         let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
@@ -174,27 +185,288 @@ kernel_test_in!(
     va_edits_wait_for_all_jobs_and_cancel_without_mutation
 );
 
-fn va_edits_preserve_tables_on_error_timeout_and_missing_engine() -> TestResult {
+/// Neither a job that outlasts the engine's wait nor one that failed ends the
+/// edit: it keeps no gate, leaves the tables alone and goes through once every
+/// job of the space has stopped, one that was published meanwhile included.
+fn va_edits_outlast_long_and_failed_jobs() -> TestResult {
     const CARD: u32 = 0xfeed_0461;
+    let _registered = Registered(CARD);
+    let mut cx = Context::from_waker(Waker::noop());
+    for failed in [false, true] {
+        let engine = Arc::new(Engine::default());
+        crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+        let (vm, gem, handle) = mapped(CARD);
+        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+        let before = vm.leaf_entry(strip_hole(VA));
+        engine.expired.store(!failed, Ordering::Release);
+        engine.failed.store(failed, Ordering::Release);
+        assert_eq!(
+            dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None),
+            Err(FsError::Busy)
+        );
+        let mut future = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+        for completed in [0, 1] {
+            engine.completed.store(completed, Ordering::Release);
+            crate::amdgpu_fence_navi22::notify_all();
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+            assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+            assert!(vm.lookup(strip_hole(VA)).is_some());
+        }
+        vm.note_job((2 << 32) | 1);
+        engine.completed.store(3, Ordering::Release);
+        crate::amdgpu_fence_navi22::notify_all();
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        engine.completed.store(7, Ordering::Release);
+        crate::amdgpu_fence_navi22::notify_all();
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
+        drop(future);
+        assert!(vm.lookup(strip_hole(VA)).is_none());
+        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_outlast_long_and_failed_jobs
+);
+
+/// Poll `future` as fence changes would, until it ends or `polls` are over.
+fn poll_through<F: Future + ?Sized>(future: Pin<&mut F>, polls: u32) -> Poll<F::Output> {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut future = future;
+    for _ in 0..polls {
+        crate::amdgpu_fence_navi22::notify_all();
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Poll::Ready(output);
+        }
+    }
+    Poll::Pending
+}
+
+/// A reset of the GPU ends the jobs an edit waits for. The edit waits while
+/// the old engine is gone or lost, for a lost one from before the reset
+/// begins, and goes through with the next one. Without a reset it ends with
+/// ENODEV.
+fn va_edits_wait_for_a_reset_but_not_for_a_lost_card() -> TestResult {
+    const CARD: u32 = 0xfeed_046a;
+    let _registered = Registered(CARD);
+    for withdrawn in [false, true] {
+        let engine = Arc::new(Engine::default());
+        crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+        let (vm, gem, handle) = mapped(CARD);
+        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+        let address = req.as_ptr() as usize;
+        let before = vm.leaf_entry(strip_hole(VA));
+        if withdrawn {
+            crate::amdgpu_cs::unregister_submitter(CARD);
+        } else {
+            engine.lost.store(true, Ordering::Release);
+        }
+        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
+        assert_eq!(
+            poll_through(future.as_mut(), 1000),
+            Poll::Ready(Some(Err(FsError::NoDevice)))
+        );
+        drop(future);
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+
+        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
+        if !withdrawn {
+            assert!(poll_through(future.as_mut(), 3).is_pending());
+        }
+        let reset = crate::amdgpu_ctx::InReset::begin();
+        assert!(poll_through(future.as_mut(), 1000).is_pending());
+        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        let next = Arc::new(Engine::default());
+        next.completed.store(3, Ordering::Release);
+        crate::amdgpu_cs::register_submitter(CARD, next);
+        drop(reset);
+        assert_eq!(poll_through(future.as_mut(), 1), Poll::Ready(Some(Ok(0))));
+        assert!(vm.lookup(strip_hole(VA)).is_none());
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_wait_for_a_reset_but_not_for_a_lost_card
+);
+
+/// Any signal, and the freezer, end the wait for a job that never stops, with
+/// the space as it was, so that the ioctl can be made again. That holds for a
+/// healthy job and for one that failed.
+fn va_edits_end_for_a_signal_or_a_freeze() -> TestResult {
+    use narf_filesystem::killable::{replace_kill_hooks, KillHooks};
+    static SIGNAL: AtomicBool = AtomicBool::new(false);
+    static FREEZE: AtomicBool = AtomicBool::new(false);
+    static HOOKS: KillHooks = KillHooks {
+        current: || 0x046b,
+        pending: |_| false,
+        interrupted: |_| SIGNAL.load(Ordering::Acquire),
+        freezing: || FREEZE.load(Ordering::Acquire),
+        interruptible: |_| {},
+        arm: |_, _| {},
+        disarm: |_| {},
+        owner: || 0,
+    };
+    const CARD: u32 = 0xfeed_046b;
     let _registered = Registered(CARD);
     let engine = Arc::new(Engine::default());
     crate::amdgpu_cs::register_submitter(CARD, engine.clone());
     let (vm, gem, handle) = mapped(CARD);
     let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
     let before = vm.leaf_entry(strip_hole(VA));
-    for (failed, expected) in [(false, FsError::Busy), (true, FsError::TimedOut)] {
-        engine.expired.store(true, Ordering::Release);
-        engine.failed.store(failed, Ordering::Release);
+    let mut cx = Context::from_waker(Waker::noop());
+    let previous = replace_kill_hooks(Some(&HOOKS));
+    let mut ends = [(false, Poll::Pending); 4];
+    for (i, end) in ends.iter_mut().enumerate() {
+        engine.failed.store(i & 1 != 0, Ordering::Release);
+        let cause = if i & 2 != 0 { &FREEZE } else { &SIGNAL };
+        let mut future = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+        let parked = future.as_mut().poll(&mut cx).is_pending();
+        cause.store(true, Ordering::Release);
+        *end = (parked, future.as_mut().poll(&mut cx));
+        cause.store(false, Ordering::Release);
+    }
+    replace_kill_hooks(previous);
+    assert_eq!(ends, [(true, Poll::Ready(Some(Err(FsError::Restart)))); 4]);
+    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+    assert!(vm.lookup(strip_hole(VA)).is_some());
+    assert!(!vm.editing());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_end_for_a_signal_or_a_freeze
+);
+
+/// A request that Linux refuses is refused at once, not after the jobs.
+fn va_edits_refuse_bad_requests_before_waiting() -> TestResult {
+    const CARD: u32 = 0xfeed_046d;
+    let _registered = Registered(CARD);
+    crate::amdgpu_cs::register_submitter(CARD, Arc::new(Engine::default()));
+    let (vm, gem, handle) = mapped(CARD);
+    let read = uapi::AMDGPU_VM_PAGE_READABLE;
+    let mut cx = Context::from_waker(Waker::noop());
+    for (operation, handle, flags, va, error) in [
+        (uapi::AMDGPU_VA_OP_UNMAP, handle, 0, 0, FsError::InvalidData),
+        (
+            uapi::AMDGPU_VA_OP_UNMAP,
+            handle,
+            0,
+            VA + 4096,
+            FsError::NotFound,
+        ),
+        (
+            uapi::AMDGPU_VA_OP_CLEAR,
+            handle,
+            0,
+            VA + 1,
+            FsError::InvalidData,
+        ),
+        (
+            uapi::AMDGPU_VA_OP_REPLACE,
+            handle + 1,
+            read,
+            VA,
+            FsError::InvalidData,
+        ),
+        (u32::MAX, handle, 0, VA, FsError::InvalidData),
+    ] {
+        let req = request(operation, handle, flags, va);
         let mut future = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
         assert_eq!(
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Some(Err(expected)))
+            future.as_mut().poll(&mut cx),
+            Poll::Ready(Some(Err(error))),
+            "operation {operation} at {va:#x}"
         );
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-        assert!(vm.lookup(strip_hole(VA)).is_some());
     }
+    assert!(vm.lookup(strip_hole(VA)).is_some());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_refuse_bad_requests_before_waiting
+);
+
+/// While an edit waits, a new job of its address space is not submitted, so
+/// no stream of them can keep the edit waiting. One of another space is.
+fn va_edits_keep_new_jobs_of_their_space_out() -> TestResult {
+    const CARD: u32 = 0xfeed_046e;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    let (vm, gem, handle) = mapped(CARD);
+    let (other, other_gem, _) = mapped(CARD);
+    // One IB at the start of the mapped page, on the first graphics ring.
+    let mut ib = [0u8; 32];
+    ib[8..16].copy_from_slice(&VA.to_le_bytes());
+    ib[16..20].copy_from_slice(&64u32.to_le_bytes());
+    let mut chunk = [0u8; 16];
+    chunk[..4].copy_from_slice(&uapi::AMDGPU_CHUNK_ID_IB.to_le_bytes());
+    chunk[4..8].copy_from_slice(&8u32.to_le_bytes());
+    chunk[8..].copy_from_slice(&(ib.as_ptr() as u64).to_le_bytes());
+    let chunks = [chunk.as_ptr() as u64];
+    let ctx = crate::amdgpu_ctx::CtxState::new();
+    let mut cs = [0u8; 24];
+    cs[..4].copy_from_slice(&ctx.alloc(0).unwrap().to_le_bytes());
+    cs[8..12].copy_from_slice(&1u32.to_le_bytes());
+    cs[16..].copy_from_slice(&(chunks.as_ptr() as u64).to_le_bytes());
+    let syncobjs = IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let lists = crate::amdgpu_bo_list::BoListTable::new();
+    let open = |vm, gem| crate::amdgpu_cs::CsOpen {
+        vm,
+        gem,
+        ctx: &ctx,
+        syncobjs: &syncobjs,
+        bo_lists: &lists,
+        files: None,
+    };
+    let (own, foreign) = (open(&vm, &gem), open(&other, &other_gem));
+    let submit = |open| {
+        let cmd = 0xc018_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS);
+        Box::pin(crate::amdgpu_cs::dispatch_async(
+            CARD,
+            cmd,
+            cs.as_ptr() as usize,
+            open,
+        ))
+    };
+    // The engine answers a job it is given with this error.
+    let given = Poll::Ready(Err(FsError::Unsupported));
+
+    let req = request(uapi::AMDGPU_VA_OP_REPLACE, handle, 0x0e, VA);
+    let mut edit = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+    assert!(poll_through(edit.as_mut(), 1).is_pending());
+    let mut blocked = submit(&own);
+    assert!(poll_through(blocked.as_mut(), 100).is_pending());
+    assert_eq!(engine.submitted.load(Ordering::Acquire), 0);
+    assert_eq!(poll_through(submit(&foreign).as_mut(), 1), given);
+    assert_eq!(engine.submitted.load(Ordering::Acquire), 1);
+    assert!(poll_through(edit.as_mut(), 1).is_pending());
+
+    engine.completed.store(3, Ordering::Release);
+    assert_eq!(poll_through(edit.as_mut(), 1), Poll::Ready(Some(Ok(0))));
+    drop(edit);
+    assert_eq!(poll_through(blocked.as_mut(), 1), given);
+    assert_eq!(engine.submitted.load(Ordering::Acquire), 2);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_keep_new_jobs_of_their_space_out
+);
+
+fn va_edits_need_an_engine_and_retired_jobs() -> TestResult {
+    const CARD: u32 = 0xfeed_046c;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    let (vm, gem, handle) = mapped(CARD);
+    let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+    let before = vm.leaf_entry(strip_hole(VA));
     crate::amdgpu_cs::unregister_submitter(CARD);
     assert_eq!(
         dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None),
@@ -203,6 +475,7 @@ fn va_edits_preserve_tables_on_error_timeout_and_missing_engine() -> TestResult 
     assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
     // An error that has really retired (e.g. a completed queue reset) does
     // permit cleanup; signalling an error alone did not.
+    engine.failed.store(true, Ordering::Release);
     engine.completed.store(3, Ordering::Release);
     crate::amdgpu_cs::register_submitter(CARD, engine);
     assert_eq!(dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None), Ok(0));
@@ -210,7 +483,7 @@ fn va_edits_preserve_tables_on_error_timeout_and_missing_engine() -> TestResult 
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
-    va_edits_preserve_tables_on_error_timeout_and_missing_engine
+    va_edits_need_an_engine_and_retired_jobs
 );
 
 /// Jobs that failed before they reached the hardware do not keep a space's
@@ -226,10 +499,7 @@ fn va_edits_pass_jobs_that_never_ran() -> TestResult {
         let (vm, gem, handle) = mapped(CARD);
         let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
         let address = req.as_ptr() as usize;
-        assert_eq!(
-            dispatch(CMD, address, &vm, &gem, None),
-            Err(FsError::TimedOut)
-        );
+        assert_eq!(dispatch(CMD, address, &vm, &gem, None), Err(FsError::Busy));
         engine.never_ran.store(true, Ordering::Release);
         if parked {
             let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));

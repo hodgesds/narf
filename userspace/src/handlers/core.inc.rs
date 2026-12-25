@@ -17122,6 +17122,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         child_tid.raw(),
         flags,
     );
+    crate::task_events::forked(parent_pid, child_tid.raw(), flags);
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
     // == TaskId.raw() for THREAD where TID and PID diverge). For a new
@@ -20829,6 +20830,7 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         true
     });
     drop(mutation);
+    crate::task_events::note_ids(task_raw, pid_raw, pid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -20854,6 +20856,7 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
     drop(mutation);
+    crate::task_events::note_ids(task_raw, tid_raw, tgid_raw);
     #[cfg(feature = "cgroup")]
     crate::task::refresh_cgroup_id(task_raw);
 }
@@ -21320,6 +21323,9 @@ pub(crate) fn on_child_exit(child_pid: u64, child_tid: u64) {
     // (1) Reap entry — for wait4.
     let told = told_with(&entry);
     let autoreap = queue_zombie(parent, entry, Some(told));
+    if !autoreap && pid_to_task_raw(child_pid) == Some(child_tid) {
+        crate::task_events::became_zombie(child_tid);
+    }
     // (1b) NOW that the reapable entry is published, notify pidfd watchers. This
     // MUST follow the PENDING_EXITS push (it does not precede it): a reaper woken
     // by this pidfd POLLIN — systemd watches pidfd_spawn children EPOLLONESHOT,

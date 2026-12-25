@@ -4768,6 +4768,7 @@ fn do_execve_resolved(
     // interpreter as its script argument — a relative `./prog` stays
     // `./prog` in both, it is never rewritten to an absolute path.
     let exec_name = path_owned.clone();
+    let filename = crate::task_events::exec_name(&exec_name);
 
     // `fs/exec.c::do_open_execat` opens the image with
     // `do_file_open(fd, name, ...)`, and for execve that fd is AT_FDCWD: a
@@ -5367,6 +5368,8 @@ fn do_execve_resolved(
         path: cur_path,
         exe: exe_identity,
         old_tid: task_to_linux_tid_raw(task).unwrap_or(pid),
+        filename,
+        traced_call: crate::task_events::current_call(),
         new_task: false,
     });
     match crate::group_exec::de_thread(task, pid) {
@@ -5396,6 +5399,9 @@ pub(crate) struct ExecImage {
     exe: Option<crate::proc_identity::ExecutableFile>,
     /// The thread id the calling thread had, for the tracer.
     old_tid: u64,
+    /// `bprm->filename` and the system call, for the tracepoints.
+    filename: Option<alloc::string::String>,
+    traced_call: u32,
     /// The image runs on the group leader's task, which had already exited,
     /// and not on the one that called execve.
     pub(crate) new_task: bool,
@@ -5476,6 +5482,8 @@ pub(crate) fn exec_commit(
         path: cur_path,
         exe,
         old_tid,
+        filename,
+        traced_call,
         new_task,
     } = image.unbox();
     // The other threads are gone.
@@ -5546,6 +5554,7 @@ pub(crate) fn exec_commit(
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
         drop(image_files);
+        drop(filename);
         drop(argv_refs);
         drop(new_proc);
         drop(cur_argv);
@@ -5563,10 +5572,10 @@ pub(crate) fn exec_commit(
     // /proc/[pid]/cmdline + comm: preserve argv as NUL-separated
     // bytes, derive comm from argv[0]'s basename (Linux convention).
     set_proc_argv(task, &argv_refs);
-    if let Some(first) = argv_refs.first() {
+    let renamed = argv_refs.first().and_then(|first| {
         let basename = first.rsplit('/').next().unwrap_or(first);
-        set_proc_comm(task, basename);
-    }
+        publish_proc_comm(task, basename)
+    });
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
     let linked = exe.as_ref().and_then(executable_path);
@@ -5575,6 +5584,10 @@ pub(crate) fn exec_commit(
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
     crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
+    // After `perf_event_exec`, so that events which begin with the program see
+    // these.
+    crate::task_events::renamed(task, renamed);
+    crate::task_events::executed(task, filename, old_tid);
     drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
@@ -5738,6 +5751,7 @@ pub(crate) fn exec_commit(
         // for — once the new image is in place, with its registers
         // (`start_thread` comes before both on Linux), and start it with what
         // the tracer left in them.
+        crate::task_events::exec_returned(traced_call);
         let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
         // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
@@ -9950,11 +9964,26 @@ enum Sent {
         depth: usize,
         /// Nothing was pending in it before.
         was_empty: bool,
+        /// Its siginfo found no room.
+        lost: bool,
     },
     /// The user has too much queued, and it is a signal that must not go without
     /// its siginfo.
     Full,
 }
+
+impl Sent {
+    /// `TRACE_SIGNAL_*`.
+    const fn result(&self) -> SignalResult {
+        match self {
+            Self::Pending => SignalResult::AlreadyPending,
+            Self::Raised { lost: true, .. } => SignalResult::LoseInfo,
+            Self::Raised { lost: false, .. } => SignalResult::Delivered,
+            Self::Full => SignalResult::OverflowFail,
+        }
+    }
+}
+
 const SIGQUEUE_BUCKETS: usize = 64;
 
 #[repr(align(64))]
@@ -10075,12 +10104,13 @@ impl PendingQueue {
 
     /// [`Self::raise`] from a timer interrupt for a thread of `user`: unless it
     /// is pending already, the signal counts for that user (`SigQ`) until it is
-    /// taken or discarded. Never allocates and never drops a reference.
+    /// taken or discarded. Never allocates and never drops a reference. Returns
+    /// whether the set was empty, and whether the signal was pending already.
     pub(crate) fn raise_bare(
         &self,
         signum: u32,
         user: impl FnOnce() -> Option<crate::ucounts::Ucounts>,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let (was_empty, was_set) = pending_signal_bits_update_existing(self.key, |slot| {
             let was = *slot;
             *slot |= sig_bit(signum);
@@ -10094,7 +10124,7 @@ impl PendingQueue {
                 *slot = user().and_then(|user| user.charge(crate::ucounts::Counted::Signals, None));
             }
         }
-        Some(was_empty)
+        Some((was_empty, was_set))
     }
 
     /// The charge of a pending `signum` that was raised bare, which is taken now
@@ -10126,11 +10156,13 @@ impl PendingQueue {
         if standard && signum != 9 && self.is_pending(signum) {
             return Sent::Pending;
         }
+        let mut lost = false;
         // "Skip useless siginfo allocation for SIGKILL".
         if signum != 9 {
             let limit = (!standard || info.code < 0).then_some(limit);
             let charge = user.charge(crate::ucounts::Counted::Signals, limit);
             let place = self.next_place();
+            lost = charge.is_none();
             if charge.is_some() {
                 let queue = self.queue_of(signum);
                 queue.retain(|entry| !entry.lost);
@@ -10155,6 +10187,7 @@ impl PendingQueue {
         Sent::Raised {
             depth: self.len(),
             was_empty,
+            lost,
         }
     }
 
@@ -11652,6 +11685,7 @@ fn proc_image_mapping_for_range(
 pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
     crate::proc_identity::inherit(parent_task, child_task);
     crate::proc_task::fork(parent_task, child_task);
+    crate::task_events::inherit_name(parent_task, child_task);
 }
 
 /// Record the exec'd binary path for `/proc/[pid]/exe`. A relative
@@ -11890,10 +11924,18 @@ pub fn set_proc_argv_packed(pid: u64, packed: alloc::vec::Vec<u8>) {
 
 /// Set the per-task comm name, preserving the existing 15-character limit.
 pub fn set_proc_comm(pid: u64, name: &str) {
+    let names = publish_proc_comm(pid, name);
+    crate::task_events::renamed(pid, names);
+}
+
+/// [`set_proc_comm`] without its tracepoint event, for which it returns the old
+/// name and the new one.
+fn publish_proc_comm(pid: u64, name: &str) -> Option<crate::task_events::Names> {
     let comm = crate::proc_identity::Comm::new(name);
     #[cfg(feature = "syscall-trace")]
     crate::syscall::syscall_trace_note_comm(pid, comm.as_str());
     crate::proc_identity::update(pid, |state| state.comm = Some(comm));
+    crate::task_events::note_name(pid, comm.as_str())
 }
 
 /// Read-only accessor for the NUL-separated argv pack recorded
@@ -13731,10 +13773,12 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
             );
         }
     }
+    let what = info.errno_and_code();
     // Job-control stop/continue bookkeeping (SIGCONT resume + stop/cont
     // mutual cancellation) runs before the pending bit is set.
     let resumed_stopped_task = signal_stopcont_interaction(task, signum);
     if signal_ignored_at_generation(task, signum, info.forces(task)) {
+        crate::task_events::signal_generated(task, signum, what, false, || SignalResult::Ignored);
         // prepare_signal(SIGCONT) resumes stopped threads even when the signal
         // itself is then discarded. The ordinary notify path would have fired
         // this wake after setting the pending bit; preserve just the wake.
@@ -13747,7 +13791,9 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
         }
         return Some(0);
     }
-    post_thread_signal(task, signum, info, resumed_stopped_task)
+    let (sent, result) = post_thread_signal(task, signum, info, resumed_stopped_task);
+    crate::task_events::signal_generated(task, signum, what, false, || result);
+    sent
 }
 
 /// End the thread `task` because its process exits or execs, or got a SIGKILL:
@@ -13764,11 +13810,15 @@ fn post_thread_signal(
     signum: u32,
     info: GroupSigInfo,
     resumed_stopped_task: bool,
-) -> Option<usize> {
-    let raised = match send_signal(task, task, signum, info) {
+) -> (Option<usize>, SignalResult) {
+    let sent = send_signal(task, task, signum, info);
+    let result = sent.result();
+    let raised = match sent {
         Sent::Pending => None,
-        Sent::Full => return None,
-        Sent::Raised { depth, was_empty } => {
+        Sent::Full => return (None, result),
+        Sent::Raised {
+            depth, was_empty, ..
+        } => {
             signal_raise_notify(task, signum, was_empty);
             Some(depth)
         }
@@ -13779,7 +13829,7 @@ fn post_thread_signal(
         crate::jobctl::killed(task);
     }
     let Some(depth) = raised else {
-        return Some(0);
+        return (Some(0), result);
     };
     // On SMP the parent consuming CLD_CONTINUED and the resumed child can run
     // concurrently, so prefer the child on the sender's CPU when it is local.
@@ -13791,7 +13841,7 @@ fn post_thread_signal(
     {
         narf_scheduler::stackful::note_urgent_wake_preempt(task);
     }
-    Some(depth)
+    (Some(depth), result)
 }
 
 /// Send `signum` to the one thread `task` from the running one, which for a
@@ -13813,6 +13863,20 @@ pub(crate) enum GroupSigInfo {
 }
 
 impl GroupSigInfo {
+    /// `TP_STORE_SIGINFO`: its `si_errno` and `si_code`.
+    fn errno_and_code(&self) -> (i32, i32) {
+        match self {
+            GroupSigInfo::Kernel => (0, SI_KERNEL),
+            GroupSigInfo::Sender(code) => (0, *code),
+            GroupSigInfo::Queued(info) => match info.extra {
+                SiginfoExtra::Raw(raw) => {
+                    (i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]), info.code)
+                }
+                _ => (0, info.code),
+            },
+        }
+    }
+
     /// The `force` of `send_signal_locked`: the init process of a pid namespace
     /// gets a SIGKILL or SIGSTOP only from the kernel, or from a process that
     /// its namespace does not have, which is one of an ancestor's.
@@ -13847,8 +13911,13 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
     if signum == 0 || signum > 64 {
         return Some(0);
     }
+    let what = info.errno_and_code();
+    let generated = |result| {
+        crate::task_events::signal_generated(target, signum, what, true, || result);
+    };
     if signum == 9 {
         if signal_ignored_at_generation(target, 9, info.forces(target)) {
+            generated(SignalResult::Ignored);
             return Some(0);
         }
         let pid = task_to_pid_raw(target).unwrap_or(target);
@@ -13870,22 +13939,35 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         if !saw_target {
             zap_thread(target);
         }
+        generated(SignalResult::Delivered);
         return Some(0);
     }
     let resumed = signal_stopcont_interaction(target, signum);
     if signal_ignored_at_generation(target, signum, info.forces(target)) {
         let _ = resumed; // the continue already woke every stopped thread
+        generated(SignalResult::Ignored);
         return Some(0);
     }
     let key = shared_pending_key(target);
-    let (depth, was_empty) = match send_signal(key, target, signum, info) {
+    let sent = send_signal(key, target, signum, info);
+    let result = sent.result();
+    let (depth, was_empty) = match sent {
         // `complete_signal` does not run a second time.
-        Sent::Pending => return Some(0),
-        Sent::Raised { depth, was_empty } => (depth, was_empty),
-        Sent::Full => return None,
+        Sent::Pending => {
+            generated(result);
+            return Some(0);
+        }
+        Sent::Raised {
+            depth, was_empty, ..
+        } => (depth, was_empty),
+        Sent::Full => {
+            generated(result);
+            return None;
+        }
     };
     group_signal_notify(target, key, was_empty);
     complete_group_signal(target, signum);
+    generated(result);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if resumed && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask()) {
         narf_scheduler::stackful::note_urgent_wake_preempt(target);
@@ -14293,10 +14375,19 @@ pub fn raise_group_signal_irq(task: u64, signum: u32) -> bool {
     }
     let key = shared_pending_key(task);
     let raised = PendingQueue::lock(key).raise_bare(signum, || crate::cred::ucounts_irq(task));
-    let Some(was_empty) = raised else {
+    let Some((was_empty, was_set)) = raised else {
         return false;
     };
     irq_signal_notify(task, key, false, signum, was_empty);
+    crate::task_events::signal_generated(task, signum, (0, SI_KERNEL), true, || {
+        if signal_ignored_at_generation(task, signum, true) {
+            SignalResult::Ignored
+        } else if was_set {
+            SignalResult::AlreadyPending
+        } else {
+            SignalResult::Delivered
+        }
+    });
     true
 }
 
@@ -17524,6 +17615,7 @@ fn signal_delivery_loop(
         // anything is dequeued, so that no signal meant for the process is lost
         // with a thread that an exec ends.
         if crate::group_exec::condemned(task) {
+            crate::task_events::signal_delivered(9, || [0; 128], || None);
             exit_condemned_thread(ctx);
             return true;
         }
@@ -17739,6 +17831,11 @@ fn dispatch_signal(
     syscall_no: u32,
     prerewound: bool,
 ) -> Dispatched {
+    crate::task_events::signal_delivered(
+        signum,
+        || info.siginfo_bytes(),
+        || sigaction_lookup_full(task, signum as usize),
+    );
     let action = match sigaction_lookup_full(task, signum as usize) {
         Some(a) if a.handler != 0 => a,
         _ if default_action_is_not_for(task, signum) => {
@@ -18428,6 +18525,14 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     None
 }
 
+/// `trace_signal_generate` for a signal that the running thread `task` takes at
+/// once, without a pending set in between.
+fn forced_signal_generated(task: u64, signum: u32, info: &[u8; 128]) {
+    let word = |at: usize| i32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+    let what = (word(4), word(8));
+    crate::task_events::signal_generated(task, signum, what, false, || SignalResult::Delivered);
+}
+
 /// The `si_code` of the floating-point exception the current task just took
 /// (`simd`: #XM, else #MF), from its own FPU registers.
 #[cfg(target_arch = "x86_64")]
@@ -18497,11 +18602,13 @@ fn deliver_sync_signal(
     // instruction for ever (SIG_IGN's handler value is 1: "delivering" it
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
+    forced_signal_generated(task, signum, &ptrace_info);
     let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
         ForcedTrace::Done => return SyncDelivery::Answered(true),
         ForcedTrace::NoFrame(failed) => return SyncDelivery::NoFrame(failed),
         ForcedTrace::Deliver(info) => info,
     };
+    crate::task_events::signal_delivered(signum, || traced, || forced);
     let action = match forced {
         Some(a) => a,
         None => {
@@ -18970,6 +19077,7 @@ pub(crate) fn force_sigsys_seccomp(
         ..Default::default()
     }.siginfo_bytes();
     let action = force_sig_action(task, SIGSYS, force_coredump);
+    forced_signal_generated(task, SIGSYS, &ptrace_info);
     // A kill action's SIGSYS is `SA_IMMUTABLE`: its tracer does not see it.
     let traced = if force_coredump {
         ptrace_info
@@ -18981,6 +19089,7 @@ pub(crate) fn force_sigsys_seccomp(
             ForcedTrace::Deliver(info) => info,
         }
     };
+    crate::task_events::signal_delivered(SIGSYS, || traced, || action);
     let Some(action) = action else {
         terminate_current_task(ctx, task, SIGSYS, true);
         return;

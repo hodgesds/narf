@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
+use narf_lib::perf_pmu::MuxInterval;
 use narf_lib::sync::{without_interrupts, IrqSafeSpinLock};
 
 pub use super::pmu_events::CYCLE_IDX;
@@ -101,6 +102,8 @@ pub struct ArmPmu {
     /// No `PERF_PMU_CAP_NO_INTERRUPT`: its events can sample.
     pub has_irq: bool,
     pub caps: PmuCaps,
+    /// `hrtimer_interval_ms`.
+    pub mux_interval: MuxInterval,
     cache_map: CacheMap,
 }
 
@@ -680,6 +683,7 @@ pub fn register(desc: PmuDesc) -> Option<&'static ArmPmu> {
         cpus: desc.cpus,
         has_irq: desc.has_irq,
         caps,
+        mux_interval: MuxInterval::new(),
         cache_map: desc.cache_map,
     }));
     for cpu in desc.cpus.iter() {
