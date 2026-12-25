@@ -632,7 +632,8 @@ mod tests {
     }
     fn smoke_rtw8922a_probe_retains_failed_original_and_refuses_replacement() -> TestResult {
         let device = device();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // Zero ECAM is refused by Binding before any config access/FLR/park.
         kt_assert!(probe(device, cap).is_err());
         let original = {
@@ -649,7 +650,8 @@ mod tests {
             Some(Error::Reset(pci_reset::Error::Unsupported))
         );
         kt_assert_eq!(probe(device, cap), Ok(()));
-        let other = Cap::<BusDeviceCap, Write>::bootstrap();
+        let other = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // The broker mints a fresh cap for reprobe/detach. It is observation
         // only: the original native/reset authority slot is never replaced.
         kt_assert_eq!(probe(device, other), Ok(()));
@@ -681,7 +683,8 @@ mod tests {
         smoke_rtw8922a_probe_retains_failed_original_and_refuses_replacement
     );
     fn smoke_rtw8922a_legacy_unfenced_direct_probe_is_refused_before_hardware() -> TestResult {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // SAFETY: malformed inert zero-ECAM fixture; the BE refusal must run
         // before any bus/MMIO action and does not assume a real reset receipt.
         let result = unsafe { super::super::pci::bring_up(&device(), &cap) };

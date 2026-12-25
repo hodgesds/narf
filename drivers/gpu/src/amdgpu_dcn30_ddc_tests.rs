@@ -372,7 +372,12 @@ impl Io for Fake {
 }
 
 pub(crate) fn engine(fake: Fake) -> Engine<Fake> {
-    Engine::new_with(fake, Cap::bootstrap(), BASE, BASE1)
+    Engine::new_with(
+        fake,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        BASE,
+        BASE1,
+    )
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
     narf_scheduler::block_on_spin(future)
@@ -870,7 +875,13 @@ fn dcn30_ddc_constructor_binds_navi22_banks() -> TestResult {
     gpu.ip_blocks.push(dcn);
     gpu.regs.len = 0x100000;
     // SAFETY: the constructor only validates the inert map.
-    let ddc = unsafe { Ddc::new(&gpu, Cap::bootstrap(), 100_000) };
+    let ddc = unsafe {
+        Ddc::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            100_000,
+        )
+    };
     let Ok(mut ddc) = ddc else {
         return TestResult::Fail("Navi22 DDC refused");
     };
@@ -885,7 +896,15 @@ fn dcn30_ddc_constructor_binds_navi22_banks() -> TestResult {
     }
     gpu.regs.len = (BASE + u64::from(LAST_REG)) * 4 + 3;
     // SAFETY: as above.
-    if unsafe { Ddc::new(&gpu, Cap::bootstrap(), 100_000) }.is_ok() {
+    if unsafe {
+        Ddc::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            100_000,
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("truncated bank admitted");
     }
     TestResult::Pass

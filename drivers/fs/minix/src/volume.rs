@@ -18,7 +18,7 @@
 //! consecutive sectors to cover one MINIX block.
 //!
 //! Cap-bound DMA: a single `Cap<DmaBuffer, Write>` is minted at
-//! `mount()` and reused for every read. `Cap::bootstrap` is never
+//! `mount()` and reused for every read. `Cap::bootstrap_with` is never
 //! called from a per-call hot path (project memo).
 //!
 //! Write support: see `alloc_inode` / `alloc_zone` / `write_inode` /

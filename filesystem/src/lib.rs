@@ -80,6 +80,7 @@ extern crate alloc;
 pub mod bluetooth;
 pub mod bpffs;
 pub mod caller;
+mod creator;
 pub mod killable;
 pub mod stream_socket;
 pub mod sync_wait;
@@ -8385,7 +8386,8 @@ impl Mount {
             // also grafts the moved ROOT at `put_old`.
             mountpoint: self.mountpoint.clone(),
             parent: self.parent,
-            handle: Cap::<MountPoint, Write>::bootstrap(),
+            handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
             flags: Arc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
@@ -9693,7 +9695,8 @@ impl MountNamespace {
                 // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
                 parent: m.parent.and_then(|parent| new_ids.get(&parent).copied()),
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
@@ -10447,7 +10450,8 @@ pub fn __test_make_dirs(fs: &dyn FsInstance, rel: &str) {
 }
 
 pub fn bootstrap_mount_authority() -> Cap<MountPoint, Grant> {
-    Cap::<MountPoint, Grant>::bootstrap()
+    Cap::<MountPoint, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// FsInstance adapter that exposes a directory from another filesystem as a
@@ -11583,7 +11587,8 @@ impl VfsRegistry {
                 fs,
                 mountpoint: put_old_mountpoint,
                 parent: put_old_parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)

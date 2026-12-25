@@ -32,6 +32,8 @@
 #![cfg(any(not(test), feature = "kernel-test"))]
 #![allow(dead_code)]
 
+#[cfg(feature = "builtin")]
+mod creator;
 extern crate alloc;
 
 use narf_driver_macros::narf_driver;

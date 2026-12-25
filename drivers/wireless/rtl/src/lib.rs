@@ -47,6 +47,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "builtin")]
+mod creator;
 /// Kernel services under one name in both builds.
 pub mod platform;
 

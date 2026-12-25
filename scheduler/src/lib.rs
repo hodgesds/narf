@@ -71,6 +71,7 @@ extern crate alloc;
 
 #[cfg(feature = "native-ring")]
 mod authority;
+mod creator;
 #[cfg(all(feature = "kernel-test", feature = "native-ring"))]
 pub use authority::__set_task_active_domain_for_test;
 #[cfg(feature = "native-ring")]

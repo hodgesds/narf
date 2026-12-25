@@ -35,6 +35,7 @@
 
 extern crate alloc;
 
+mod creator;
 mod tests;
 
 pub mod acpi_notify;

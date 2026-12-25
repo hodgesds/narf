@@ -812,7 +812,7 @@ mod smoke {
         use crate::{registry, MemFs, MountPoint};
         use narf_capabilities::{Cap, Grant};
 
-        // `Cap::bootstrap()` allocates an object-table slot per call, so this
+        // `Cap::bootstrap_with` allocates an object-table slot per call, so this
         // smoke mints exactly one and reuses it for both mounts.
         let authority: Cap<MountPoint, Grant> = crate::bootstrap_mount_authority();
 

@@ -98,7 +98,9 @@ fn smoke_tracing_arm_disarm_cycle() -> TestResult {
     static SLOT: AtomicU32 = AtomicU32::new(0x9090_9090); // nop sled
     let addr = SLOT.as_ptr();
 
-    let cap: Cap<ProbeArming, Grant> = Cap::<ProbeArming, Grant>::bootstrap();
+    let cap: Cap<ProbeArming, Grant> =
+        Cap::<ProbeArming, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let before_armed = any_armed();
 
     // SAFETY: addr is 4-byte aligned static storage; patch_word only
@@ -116,7 +118,9 @@ fn smoke_tracing_arm_disarm_cycle() -> TestResult {
         return TestResult::Fail("any_armed() did not go true after arm");
     }
 
-    let revoked: Cap<ProbeArming, Grant> = Cap::<ProbeArming, Grant>::bootstrap();
+    let revoked: Cap<ProbeArming, Grant> =
+        Cap::<ProbeArming, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     revoked.revoke();
     // SAFETY: same as above; call should never reach patch_word.
     unsafe {
@@ -168,7 +172,9 @@ fn smoke_tracing_dispatch_fire_routes_handler() -> TestResult {
     }
 
     let pid = reserve_probe_id();
-    let cap: Cap<ProbeHandlerInstall, Grant> = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let cap: Cap<ProbeHandlerInstall, Grant> =
+        Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
 
     fire(pid, ProbeArgs::one(7));
     if HITS.load(Ordering::Relaxed) != 0 {
@@ -189,7 +195,9 @@ fn smoke_tracing_dispatch_fire_routes_handler() -> TestResult {
         _ => return TestResult::Fail("duplicate-id register accepted"),
     }
 
-    let revoked: Cap<ProbeHandlerInstall, Grant> = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let revoked: Cap<ProbeHandlerInstall, Grant> =
+        Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     revoked.revoke();
     let pid2 = reserve_probe_id();
     match handler_table().register(&revoked, pid2, Counter) {
@@ -284,7 +292,8 @@ fn smoke_tracing_hwtrace_surface() -> TestResult {
     use crate::{hwtrace, HwTraceConfig, HwTraceError, HwTraceMarker, HwTraceStatus};
     use narf_capabilities::{Cap, Invoke};
 
-    let cap: Cap<HwTraceMarker, Invoke> = Cap::bootstrap();
+    let cap: Cap<HwTraceMarker, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let cfg = HwTraceConfig::default();
 
     match hwtrace::start(&cap, &cfg) {
@@ -463,7 +472,9 @@ fn smoke_pluggable_event_sink() -> TestResult {
         return TestResult::Fail("default sink after init() is not flight-recorder");
     }
 
-    let cap: Cap<SinkMarker, Grant> = Cap::<SinkMarker, Grant>::bootstrap();
+    let cap: Cap<SinkMarker, Grant> =
+        Cap::<SinkMarker, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     // Install a fresh SerialSink, then emit one event and assert its
     // counter incremented. SerialSink's interior counter is the clean
     // observable signal.
@@ -489,7 +500,9 @@ fn smoke_pluggable_event_sink() -> TestResult {
     emit_event(0xBEEF, b"xy");
 
     // Revoked-cap should fail.
-    let revoked: Cap<SinkMarker, Grant> = Cap::<SinkMarker, Grant>::bootstrap();
+    let revoked: Cap<SinkMarker, Grant> =
+        Cap::<SinkMarker, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     revoked.revoke();
     if install_event_sink(&revoked, SerialSink::new()).is_ok() {
         return TestResult::Fail("revoked cap slipped past install_event_sink");

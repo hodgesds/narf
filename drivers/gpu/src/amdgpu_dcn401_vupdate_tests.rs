@@ -70,7 +70,7 @@ fn engine(fuses: u32) -> Engine<Fake> {
             forbidden: fuses as u8,
             ..Fake::default()
         },
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         Layout {
             base: BASE,
             pool: PipePool::from_fuses(fuses),

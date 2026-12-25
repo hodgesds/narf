@@ -142,7 +142,8 @@ mod tests {
     use alloc::boxed::Box;
     use narf_kernel_test::{kernel_test_in, TestResult};
     fn smoke_iwl_native_capability_and_complete_dword_bounds() -> TestResult {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut storage = Box::new([0x11223344u32, 0x55667788]);
         let region = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -179,7 +180,8 @@ mod tests {
     );
 
     fn smoke_iwl_revocation_prevents_actual_queue_submission() -> TestResult {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let region = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,

@@ -515,9 +515,10 @@ fn smoke_rtw89_b_mac_uses_current_native_authority_before_register_access() -> T
     let mut words = vec![0u32; 16384];
     let before = words.clone();
     // Fresh live BusDevice/Write fixture authority, minted via the
-    // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let authority: Cap<narf_bus::BusDeviceCap, Write> = Cap::bootstrap();
+    let authority: Cap<narf_bus::BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let region = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: words.as_mut_ptr() as u64,

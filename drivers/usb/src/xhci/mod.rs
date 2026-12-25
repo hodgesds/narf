@@ -8546,7 +8546,8 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLERS.lock().iter().any(|c| c.bus_addr == device.addr) {
         return Ok(());
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.

@@ -42,6 +42,7 @@
 
 extern crate alloc;
 
+mod creator;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
@@ -812,7 +813,9 @@ pub fn flush_event_sink() {
 /// — calling twice replaces the previous default with a fresh one
 /// (the prior box is dropped).
 pub fn init() {
-    let cap: Cap<SinkMarker, Grant> = Cap::<SinkMarker, Grant>::bootstrap();
+    let cap: Cap<SinkMarker, Grant> =
+        Cap::<SinkMarker, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     // Default install can't meaningfully fail: bootstrap() returns a
     // live cap. If a downstream re-init races with itself, the second
     // call wins; that's the documented behaviour above.

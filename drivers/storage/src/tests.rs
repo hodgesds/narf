@@ -745,7 +745,9 @@ fn smoke_vmd_rejects_unrelated_intel_device() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match vmd::probe(dev, cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(_) => TestResult::Fail("vmd: non-VMD device rejected with wrong error"),
@@ -1953,7 +1955,9 @@ fn smoke_rtsx_probe_rejects_non_rtsx() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match rtsx::probe(dev, cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(_) => TestResult::Fail("rtsx: non-RTSX device rejected with wrong error"),
@@ -2009,7 +2013,9 @@ fn smoke_mpt3sas_probe_declines_sas3008() -> TestResult {
     use crate::mpt3sas;
     use narf_bus::{BusDeviceCap, ProbeError};
     use narf_capabilities::Cap;
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match mpt3sas::probe(mpt3sas_synth_sas3008(), cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(_) => TestResult::Fail("mpt3sas: SAS3008 declined with the wrong error"),

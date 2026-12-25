@@ -45,6 +45,8 @@ extern crate alloc;
 
 use narf_driver_macros::narf_driver;
 
+#[cfg(feature = "builtin")]
+mod creator;
 /// Retirement smokes for the removed copy-mode family host.
 #[cfg(feature = "builtin")]
 #[path = "module_tests.rs"]

@@ -39,6 +39,8 @@ use narf_driver_macros::narf_driver;
 pub mod bootlog;
 /// Pure BPB decoder: shared by both builds.
 pub mod bpb;
+#[cfg(feature = "builtin")]
+mod creator;
 /// Pure directory-entry decoder: shared by both builds.
 pub mod dir;
 /// Pure FAT-entry decoder: shared by both builds.

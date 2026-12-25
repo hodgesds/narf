@@ -623,7 +623,8 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     use alloc::boxed::Box;
     use narf_capabilities::{Cap, Grant};
     setup();
-    let cap = Cap::<TestAttach, Grant>::bootstrap();
+    let cap = Cap::<TestAttach, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let _ = remove_xdp(&cap, IFACE);
     let dev = rec_dev(true);
     if register_xdp_device(IFACE, dev.clone()).is_err() || !dev.setups.lock().is_empty() {

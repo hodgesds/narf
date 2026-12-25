@@ -898,7 +898,8 @@ mod provision_tests {
         let narf_bus::BusAddr::Pcie(address) = host.address else {
             return TestResult::Fail("PCI fixture identity");
         };
-        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,

@@ -574,7 +574,8 @@ fn smoke_rtlwifi_native_word_access_is_current_aligned_and_bounded() -> narf_ker
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: exact private RAM/config function is exclusively owned above.
     let mut native = unsafe { PciIo::new(device, cap, region) };
     kt_assert_eq!(native.read16(2), Ok(0x3412));

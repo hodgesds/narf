@@ -90,7 +90,7 @@ fn setup_paths(
     if wmm {
         h.peer.lock().wmm = Some(parameters(4));
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let db = Arc::new(Database::new());
     db.install(domain());
     if qualified {
@@ -112,7 +112,8 @@ fn smoke_rtw8822ce_distinct_legacy_wmm_qualification_and_legacy_fallback() -> Te
             .model(|io| io.extension_request())
             .map_err(|_| "N22L request missing")?;
         for fault in 0..10 {
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let db = Arc::new(Database::new());
             db.install(domain());
             let mut bytes = record(&req, 0xfff, true);

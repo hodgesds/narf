@@ -69,7 +69,7 @@ const MAX_LISTED_PAST_DEVICE: u32 = 1 << 20;
 /// Cap → DmaBuffer pair owned by an ExfatVolume. Mirrors the
 /// `VolumeIo` pattern from the FAT driver. The cap is minted ONCE
 /// at `mount()` via `narf_io::register_with_cap`; never call
-/// `Cap::bootstrap` from a hot path (per the project's hot-path
+/// `Cap::bootstrap_with` from a hot path (per the project's hot-path
 /// caveat).
 #[derive(Debug)]
 struct VolumeIo {

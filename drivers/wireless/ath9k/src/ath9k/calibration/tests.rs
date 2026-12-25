@@ -438,7 +438,8 @@ fn smoke_ath9k_calibration_policy_span_limits_and_current_cap() -> TestResult {
     }
     use narf_bus::{BarKind, BusDeviceCap, MmioRegion};
     use narf_capabilities::{Cap, Write};
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: 0,
