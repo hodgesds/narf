@@ -157,7 +157,11 @@ pub fn try_forward_from(
     }
 
     // ── Route ──
-    let route = match route::route_lookup_in(net_ns_id, dst) {
+    let flow = route::Flow4 {
+        tos: packet[1],
+        ..route::Flow4::to(net_ns_id, dst)
+    };
+    let route = match route::route_lookup_flow(&flow) {
         Some(r) => r,
         None => {
             if icmp_ok {

@@ -1253,8 +1253,8 @@ fn legacy_rtm_flags(req: &[u8]) -> u32 {
 }
 
 /// The IPv4 routes NARF exposes, including the synthetic loopback route.
-fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
-    let mut routes = crate::route::route_list_in(net_ns_id);
+fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::FibAlias> {
+    let mut routes = crate::route::alias_list_in(net_ns_id);
     // A namespace's own `lo` gets its local routes from `fib_add_ifaddr`:
     // `local 127.0.0.0/8` only once 127.0.0.1/8 is configured and the
     // device is up.
@@ -1268,13 +1268,13 @@ fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
     // canonical loopback FIB entry.
     // Only the local-table entry counts: a 127/8 route on lo in another
     // table does not stand in for it.
-    if !routes.iter().any(|r| {
+    if !routes.iter().map(|a| &a.route).any(|r| {
         r.iface == "lo"
             && r.table == crate::route::TABLE_LOCAL
             && r.dst.addr.0 == [127, 0, 0, 0]
             && r.dst.prefix_len == 8
     }) {
-        routes.push(crate::route::Route {
+        let route = crate::route::Route {
             net_ns_id,
             dst: crate::route::Ipv4Net {
                 addr: crate::ipv4::Ipv4Addr([127, 0, 0, 0]),
@@ -1287,7 +1287,8 @@ fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
             scope: crate::route::Scope::Host,
             table: crate::route::TABLE_LOCAL,
             protocol: crate::route::RTPROT_KERNEL,
-        });
+        };
+        routes.push(route.into());
     }
     routes
 }
@@ -1326,7 +1327,8 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let flags = filter.entry_flags();
     let links = core::mem::take(&mut d.links);
-    for route in &routes {
+    for alias in &routes {
+        let route = &alias.route;
         if filter.table_id != 0 && route.table as u32 != filter.table_id {
             continue;
         }
@@ -1341,7 +1343,7 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         if !filter.matches(route.protocol, rt_type, link.ifindex) {
             continue;
         }
-        d.push(build_newroute(route, link.ifindex, d.seq, 0), flags);
+        d.push(build_newroute(alias, link.ifindex, d.seq, 0), flags);
     }
     d.links = links;
     Ok(())

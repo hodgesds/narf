@@ -120,6 +120,8 @@ pub struct UdpOptions {
     pub edt_ns: u64,
     /// `sk_mark` (SO_MARK): fwmark policy routing + nft meta mark.
     pub mark: u32,
+    /// SO_DONTROUTE (`SOCK_LOCALROUTE`): only a route without a gateway.
+    pub dontroute: bool,
 }
 
 impl Default for UdpOptions {
@@ -142,6 +144,7 @@ impl Default for UdpOptions {
             tstamp: None,
             edt_ns: 0,
             mark: 0,
+            dontroute: false,
         }
     }
 }
@@ -644,8 +647,16 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_marked_in(net_ns_id, dst.ip, options.bind_to_device, options.mark)
-        .ok_or(UdpError::NoInterface)?;
+    } = iface::ethernet_route_for(
+        crate::route::Flow4 {
+            mark: options.mark,
+            tos: options.ip_tos,
+            onlink: options.dontroute,
+            ..crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst.ip))
+        },
+        options.bind_to_device,
+    )
+    .ok_or(UdpError::NoInterface)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;

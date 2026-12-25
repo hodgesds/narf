@@ -166,6 +166,23 @@ pub struct AdminIpv4Route {
     pub table: u8,
     /// `rtm_protocol` of the request.
     pub protocol: u8,
+    /// `rtm_tos`: the type of service the route is for, 0 for any.
+    pub tos: u8,
+}
+
+/// The attributes an RTM_DELROUTE names an IPv4 route of an interface by
+/// (`fib_table_delete`). `None`, and protocol 0, match any.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminIpv4RouteKey {
+    pub dst: [u8; 4],
+    pub prefix_len: u8,
+    pub table: u8,
+    pub tos: u8,
+    pub metric: Option<u32>,
+    pub gateway: Option<[u8; 4]>,
+    pub protocol: u8,
+    pub scope: Option<u8>,
+    pub preferred_src: Option<[u8; 4]>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -394,13 +411,23 @@ impl AdminHandle {
         Ok(())
     }
 
-    pub fn add_ipv4_route(&self, route: AdminIpv4Route) -> Result<(), AdminError> {
+    /// Add a route as an RTM_NEWROUTE with the flags `nlflags` (NLM_F_CREATE,
+    /// NLM_F_EXCL, NLM_F_REPLACE, NLM_F_APPEND) does. What the table refuses is
+    /// [`AdminError::DeviceError`] with its errno (`fib_table_insert`). Only
+    /// with `any_iface`, which is for CAP_NET_ADMIN over the namespace, does
+    /// NLM_F_REPLACE take away a route out of another interface.
+    pub fn add_ipv4_route(
+        &self,
+        route: AdminIpv4Route,
+        nlflags: u16,
+        any_iface: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if route.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
-        crate::route::route_add(crate::route::Route {
+        let new = crate::route::Route {
             net_ns_id: iface.net_ns_id,
             dst: crate::route::Ipv4Net {
                 addr: crate::ipv4::Ipv4Addr(route.dst),
@@ -413,49 +440,37 @@ impl AdminHandle {
             scope: route.scope,
             table: route.table,
             protocol: route.protocol,
-        });
-        Ok(())
+        };
+        let alias = crate::route::FibAlias {
+            tos: route.tos,
+            ..new.into()
+        };
+        crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)
     }
 
-    pub fn del_ipv4_route(
-        &self,
-        dst: [u8; 4],
-        prefix_len: u8,
-        table: u8,
-    ) -> Result<(), AdminError> {
-        self.del_ipv4_route_matching(dst, prefix_len, table, None, None, 0)
-            .map(|_| ())
-    }
-
-    /// `fib_table_delete` on this interface: remove the first route at
-    /// `dst/prefix_len` in `table` whose metric, gateway and protocol match
-    /// those given (`None`/0 match anything). `Ok(false)` when none did.
-    pub fn del_ipv4_route_matching(
-        &self,
-        dst: [u8; 4],
-        prefix_len: u8,
-        table: u8,
-        metric: Option<u32>,
-        gateway: Option<[u8; 4]>,
-        protocol: u8,
-    ) -> Result<bool, AdminError> {
+    /// `fib_table_delete` on this interface: remove the first route that `key`
+    /// names. `Ok(false)` when there was none.
+    pub fn del_ipv4_route(&self, key: AdminIpv4RouteKey) -> Result<bool, AdminError> {
         self.check_live()?;
-        if prefix_len > 32 {
+        if key.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         Ok(crate::route::route_delete_matching_in(
             iface.net_ns_id,
             crate::route::Ipv4Net {
-                addr: crate::ipv4::Ipv4Addr(dst),
-                prefix_len,
+                addr: crate::ipv4::Ipv4Addr(key.dst),
+                prefix_len: key.prefix_len,
             },
-            table,
+            key.table,
             crate::route::RouteMatch {
                 iface: Some(&self.iface_name),
-                metric,
-                gateway: gateway.map(crate::ipv4::Ipv4Addr),
-                protocol,
+                metric: key.metric,
+                gateway: key.gateway.map(crate::ipv4::Ipv4Addr),
+                protocol: key.protocol,
+                tos: key.tos,
+                scope: key.scope,
+                preferred_src: key.preferred_src.map(crate::ipv4::Ipv4Addr),
             },
         ))
     }
@@ -636,7 +651,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for DelegatedAdminIdentity<'_> {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdminError {
-    /// Positive Linux errno from the device's hardware control callback.
+    /// Positive Linux errno from the device's hardware control callback, or
+    /// from the routing table.
     DeviceError(i32),
     AuthorityRevoked,
     NoIface,

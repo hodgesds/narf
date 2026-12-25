@@ -1044,8 +1044,8 @@ pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Resul
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
-pub fn add_ipv4_route(admin: &AdminHandle, route: Ipv4Route) -> Result<(), AdminError>;
-pub fn del_ipv4_route(admin: &AdminHandle, route: Ipv4RouteKey) -> Result<(), AdminError>;
+pub fn add_ipv4_route(admin: &AdminHandle, route: AdminIpv4Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
+pub fn del_ipv4_route(admin: &AdminHandle, key: AdminIpv4RouteKey) -> Result<bool, AdminError>;
 pub fn add_ipv6_route(admin: &AdminHandle, route: Ipv6Route) -> Result<(), AdminError>;
 pub fn del_ipv6_route(admin: &AdminHandle, route: Ipv6RouteKey) -> Result<(), AdminError>;
 pub fn set_neighbor(admin: &AdminHandle, neighbor: Neighbor) -> Result<(), AdminError>;
@@ -1398,9 +1398,12 @@ send none, and a SETLINK that changes nothing still sends one.
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
-an existing address or route is `EEXIST` under `NLM_F_EXCL` or without
-`NLM_F_REPLACE`; a new IPv4 route needs `NLM_F_CREATE` (`ENOENT`,
-`fib_table_insert`) while a new address or IPv6 route does not (only an IPv6
+an existing address or IPv6 route is `EEXIST` under `NLM_F_EXCL` or without
+`NLM_F_REPLACE`. IPv4 routes of one table, prefix, type of service and metric
+are one entry, whatever device they go out of (`fib_table_insert`): under
+`NLM_F_EXCL` another is `EEXIST`, `NLM_F_REPLACE` puts it in the place of the
+first, `NLM_F_APPEND` behind them, no flag before them, and the very same route
+twice is `EEXIST`. A new IPv4 route needs `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
 `NLM_F_EXCL` (`neigh_add`). Deleting a missing route returns `ESRCH`
@@ -1420,8 +1423,12 @@ over address prefixes for each table (`prefix_trie`), the routes of one prefix
 by metric. A lookup reads the local table, the tables of the fwmark rules that
 match in the order of their priority, main (32766) and default (32767), and the
 first one with a route answers (`fib_rules_lookup`); a table that no rule names
-is not read. Within a table the longest prefix wins, then the lowest metric. A
-lookup takes at most 33 steps however many routes there are, and allocates
+is not read. Within a table the longest prefix wins, then a route for the type
+of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
+have one), then the lowest metric; SO_DONTROUTE takes no route of universe
+scope. RTM_DELROUTE takes the first route that has the type of service, and the
+type, scope, preferred source, metric, gateway, device and protocol as far as
+the request names them. A lookup takes at most 33 steps however many routes there are, and allocates
 nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A

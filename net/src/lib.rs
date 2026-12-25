@@ -222,8 +222,8 @@ pub mod xfrm;
 pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
-    AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
-    StackAttachReply, StackDaemon,
+    AdminHandle, AdminIpv4Route, AdminIpv4RouteKey, AdminIpv6Route, AttachError, ControlRetirement,
+    StackAttach, StackAttachReply, StackDaemon,
 };
 
 // In-kernel test suites: compiled only under the `kernel-test` feature (or

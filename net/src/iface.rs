@@ -3027,26 +3027,23 @@ impl Ipv4Egress {
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
-    ethernet_route_marked_in(net_ns_id, dst, oif, 0)
+    let flow = crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(dst));
+    ethernet_route_for(flow, oif)
 }
 
-/// [`ethernet_route_in`] with `flowi4_mark` (SO_MARK fwmark policy
-/// routing, #4093).
-pub(crate) fn ethernet_route_marked_in(
-    net_ns_id: u64,
-    dst: [u8; 4],
-    oif: u32,
-    mark: u32,
-) -> Option<Ipv4Egress> {
+/// [`ethernet_route_in`] for packets with a mark (SO_MARK fwmark policy
+/// routing, #4093) or a type of service, or to the link only.
+pub(crate) fn ethernet_route_for(flow: crate::route::Flow4<'_>, oif: u32) -> Option<Ipv4Egress> {
+    let (net_ns_id, dst) = (flow.net_ns_id, flow.dst.0);
     if oif != 0 {
         let dev = by_index_in(net_ns_id, oif)?;
-        let route =
-            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
+        let route = crate::route::route_lookup_flow(&crate::route::Flow4 {
+            oif: Some(&dev.name),
+            ..flow
+        })?;
         return Some(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) =
-        crate::route::route_lookup_marked_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), mark)
-    {
+    if let Some(route) = crate::route::route_lookup_flow(&flow) {
         if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
             if dev.link_layer == LinkLayer::Ethernet {
                 return Some(Ipv4Egress::from_route(dev, route));

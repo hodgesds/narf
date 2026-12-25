@@ -11,9 +11,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::ipv4::Ipv4Addr;
 use crate::prefix_trie::PrefixTrie;
 use crate::route::{
-    fib_rule_add, held_in, remove_namespace, route_add, route_delete_in, route_list_in,
-    route_lookup_marked_in, route_lookup_raw_in, snapshot_in, table_exists_in, FibRule, Ipv4Net,
-    Route, Scope, RTPROT_KERNEL, TABLE_DEFAULT, TABLE_LOCAL, TABLE_MAIN,
+    alias_list_in, fib_rule_add, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
+    route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
+    route_lookup_raw_in, snapshot_in, table_exists_in, table_insert, FibAlias, FibRule, Flow4,
+    Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT, TABLE_LOCAL, TABLE_MAIN,
 };
 
 /// Made-up numbers, the same in every run (xorshift64*).
@@ -284,3 +285,124 @@ fn routes_are_listed_in_linux_order() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/route", routes_are_listed_in_linux_order);
+
+/// `fib_table_insert`: what NLM_F_EXCL, NLM_F_REPLACE, NLM_F_APPEND and none of
+/// them do with routes of one prefix and metric, and that the same route twice
+/// is EEXIST.
+fn route_flags_do_as_in_linux() -> TestResult {
+    use crate::netlink_route::{
+        NLM_F_APPEND as APPEND, NLM_F_CREATE as CREATE, NLM_F_EXCL as EXCL,
+        NLM_F_REPLACE as REPLACE,
+    };
+    use narf_lib::errno::{EEXIST, ENOENT};
+    const NS: u64 = 0x5eed_0007_0000_0013;
+    let add = |iface: &str, metric: u32, flags: u16| {
+        let mut r = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, metric);
+        r.iface = String::from(iface);
+        table_insert(r.into(), flags, true)
+            .err()
+            .map_or(0, i64::from)
+    };
+    let steps: [(&str, u32, u16, i64, &[&str]); 12] = [
+        ("a", 5, 0, ENOENT, &[]),
+        ("a", 5, REPLACE, ENOENT, &[]),
+        ("a", 5, REPLACE | CREATE, 0, &["a"]),
+        ("b", 5, CREATE | EXCL, EEXIST, &["a"]),
+        ("a", 5, CREATE, EEXIST, &["a"]),
+        ("b", 5, 0, ENOENT, &["a"]),
+        ("b", 5, CREATE | APPEND, 0, &["a", "b"]),
+        ("c", 5, CREATE, 0, &["c", "a", "b"]),
+        ("d", 5, REPLACE, 0, &["d", "a", "b"]),
+        ("d", 5, REPLACE, 0, &["d", "a", "b"]),
+        ("b", 5, REPLACE, EEXIST, &["d", "a", "b"]),
+        ("b", 1, CREATE | EXCL, 0, &["b", "d", "a", "b"]),
+    ];
+    // A handle for one device does not replace a route out of another one.
+    let mut failed = {
+        let mut other = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 5);
+        other.iface = String::from("z");
+        route_add(other);
+        let mine = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 5);
+        let refused = table_insert(mine.into(), REPLACE, false);
+        remove_namespace(NS);
+        refused != Err(narf_lib::errno::EPERM as i32)
+    };
+    for (iface, metric, flags, errno, left) in steps {
+        failed |= add(iface, metric, flags) != errno;
+        let held = route_list_in(NS);
+        failed |= !held
+            .iter()
+            .map(|r| r.iface.as_str())
+            .eq(left.iter().copied());
+    }
+    remove_namespace(NS);
+    if failed {
+        return TestResult::Fail("a flag of RTM_NEWROUTE does something else than in Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", route_flags_do_as_in_linux);
+
+/// A route with a type of service is for packets of that one, and is looked at
+/// first; a delete names it. SO_DONTROUTE takes only a route to the link.
+fn type_of_service_and_scope_choose_a_route() -> TestResult {
+    const NS: u64 = 0x5eed_0007_0000_0014;
+    const TOS: u8 = 0x10;
+    let ip = Ipv4Addr([198, 51, 100, 9]);
+    let metric = |tos, onlink| {
+        lookup_raw(&Flow4 {
+            tos,
+            onlink,
+            ..Flow4::to(NS, ip)
+        })
+        .map(|a| a.route.metric)
+    };
+    let run = || {
+        let mut via = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 1);
+        via.gateway = Some(Ipv4Addr([192, 0, 2, 1]));
+        via.scope = Scope::Universe;
+        let dst = via.dst;
+        route_add(via);
+        if !only_through_gateway_in(NS, ip) || metric(0, true).is_some() {
+            return Err("a route through a gateway served a sender that wants none");
+        }
+        route_add(route(NS, [198, 51, 0, 0], 16, TABLE_MAIN, 2));
+        let special = FibAlias {
+            tos: TOS,
+            ..route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 9).into()
+        };
+        table_insert(special, crate::netlink_route::NLM_F_CREATE, true).map_err(|_| "tos route")?;
+        if metric(0, false) != Some(1) || metric(TOS, false) != Some(9) {
+            return Err("a route did not serve exactly its type of service");
+        }
+        // The precedence bits do not take part.
+        if metric(TOS | 0xe3, false) != Some(9) || metric(0x08, false) != Some(1) {
+            return Err("the type of service was not compared by its own bits");
+        }
+        if metric(0, true) != Some(2) || only_through_gateway_in(NS, ip) {
+            return Err("a shorter prefix on the link was not taken");
+        }
+        if alias_list_in(NS).iter().map(|a| a.tos).ne([0, TOS, 0]) {
+            return Err("a route with a type of service is not listed first of its prefix");
+        }
+        let by_tos = RouteMatch {
+            tos: TOS,
+            ..RouteMatch::default()
+        };
+        let wide = RouteMatch {
+            scope: Some(Scope::Link as u8),
+            ..RouteMatch::default()
+        };
+        if route_delete_matching_in(NS, dst, TABLE_MAIN, wide)
+            || !route_delete_matching_in(NS, dst, TABLE_MAIN, by_tos)
+            || route_delete_matching_in(NS, dst, TABLE_MAIN, by_tos)
+        {
+            return Err("a delete took a route of another type of service or scope");
+        }
+        Ok(())
+    };
+    let r = run();
+    remove_namespace(NS);
+    result(r)
+}
+kernel_test_in!("net/route", type_of_service_and_scope_choose_a_route);
