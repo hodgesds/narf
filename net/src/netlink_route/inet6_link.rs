@@ -19,7 +19,9 @@ use crate::ipv6::conf;
 
 const IFLA_INET6_FLAGS: u16 = 1;
 const IFLA_INET6_CONF: u16 = 2;
+const IFLA_INET6_STATS: u16 = 3;
 const IFLA_INET6_CACHEINFO: u16 = 5;
+const IFLA_INET6_ICMP6STATS: u16 = 6;
 const IFLA_INET6_TOKEN: u16 = 7;
 const IFLA_INET6_ADDR_GEN_MODE: u16 = 8;
 const IFLA_INET6_RA_MTU: u16 = 9;
@@ -53,6 +55,14 @@ fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
     let values = sysctl::devconf(net_ns_id, name);
     let values: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
     push_rtattr(&mut out, IFLA_INET6_CONF, &values);
+    let (ip, icmp) = crate::ipv6::mib::link_stats(net_ns_id, name);
+    for (kind, stats) in [
+        (IFLA_INET6_STATS, &ip[..]),
+        (IFLA_INET6_ICMP6STATS, &icmp[..]),
+    ] {
+        let raw: Vec<u8> = stats.iter().flat_map(|n| n.to_ne_bytes()).collect();
+        push_rtattr(&mut out, kind, &raw);
+    }
     push_rtattr(&mut out, IFLA_INET6_TOKEN, &dev.token);
     let mode = sysctl::device_in(net_ns_id, name, sysctl::Key::AddrGenMode);
     push_rtattr(&mut out, IFLA_INET6_ADDR_GEN_MODE, &[mode as u8]);

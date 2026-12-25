@@ -433,6 +433,14 @@ pub fn init_device_conf(net_ns_id: u64, iface: &str, mtu: u32) {
     state.device_mut(net_ns_id, iface).conf.values[Key::Mtu as usize] = mtu;
 }
 
+/// `grab_header`: whether the device `iface` is one of namespace `net_ns_id` now. A file
+/// that is open may be that of one that is gone or has moved.
+pub fn has_device(net_ns_id: u64, iface: &str) -> bool {
+    let state = STATE.lock();
+    let dev = state.devices.get(&*key_of(net_ns_id, iface));
+    dev.is_some_and(|dev| dev.net_ns_id == net_ns_id)
+}
+
 /// Drop `iface`'s values when it goes away.
 pub fn forget_device_conf(iface: &str) {
     STATE.lock().devices.remove(iface);
@@ -452,6 +460,10 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
     // "Do not inherit" the secrets.
     conf.all.secret = None;
     conf.default.secret = None;
+    // The defaults of the module, whoever is inherited from.
+    for key in [Key::Autoconf, Key::DisableIpv6] {
+        conf.default.values[key as usize] = LINUX_DEFAULT.values[key as usize];
+    }
     state.nets.insert(net_ns_id, conf);
     state.device_mut(net_ns_id, "lo");
 }
@@ -476,21 +488,28 @@ pub fn secret(net_ns_id: u64, iface: Option<&str>) -> Option<[u8; 16]> {
 
 /// `addrconf_sysctl_stable_secret`: with a secret, a device makes its identifiers
 /// with it ([`GEN_MODE_STABLE_PRIVACY`]), and so do all of the namespace with one for
-/// `conf.default`.
-pub fn set_secret(net_ns_id: u64, iface: Option<&str>, secret: [u8; 16]) {
+/// `conf.default`. Returns whether the namespace, or the device in it, is there.
+pub fn set_secret(net_ns_id: u64, iface: Option<&str>, secret: [u8; 16]) -> bool {
     note(Key::AddrGenMode, GEN_MODE_STABLE_PRIVACY);
     let mut state = STATE.lock();
     let Some(iface) = iface else {
+        if net_ns_id != 0 && !state.nets.contains_key(&net_ns_id) {
+            return false;
+        }
         state.net_mut(net_ns_id).default.secret = Some(secret);
         let devices = state.devices.values_mut();
         for dev in devices.filter(|dev| dev.net_ns_id == net_ns_id) {
             dev.conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
         }
-        return;
+        return true;
     };
-    let conf = &mut state.device_mut(net_ns_id, iface).conf;
-    conf.secret = Some(secret);
-    conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
+    let dev = state.devices.get_mut(&*key_of(net_ns_id, iface));
+    let Some(dev) = dev.filter(|dev| dev.net_ns_id == net_ns_id) else {
+        return false;
+    };
+    dev.conf.secret = Some(secret);
+    dev.conf.values[Key::AddrGenMode as usize] = GEN_MODE_STABLE_PRIVACY;
+    true
 }
 
 /// `ipv6_gen_mode_random_init`: give the device `secret` unless it has one.

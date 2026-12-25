@@ -4927,6 +4927,12 @@ fn build_tcb_frame(
     // falls through to the `Vec` path (byte-for-byte the pre-P-F behaviour).
     // Both v4 and v6 take the zero-copy path; they differ only in the builder.
     let hop_limit = if t.is_ipv6 {
+        if crate::ipv6_stack::is_discarded(dev) {
+            return TxFrame::Owned(Vec::new());
+        }
+        // `ip6_xmit`.
+        let len = ipv6_frame_len(options.len(), payload.len()) - ETH_HDR_LEN;
+        crate::ipv6::mib::of(dev.net_ns_id, &dev.name).sent(len, false, true);
         crate::ipv6::conf::hop_limit(dev.net_ns_id, &dev.name)
     } else {
         0

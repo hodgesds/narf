@@ -412,6 +412,40 @@ fn each_mode_makes_its_link_local_address() -> TestResult {
 }
 kernel_test_in!("net/ipv6_conf", each_mode_makes_its_link_local_address);
 
+/// `ipv6_add_addr`: EEXIST. While another node keeps the first stable identifier, each
+/// advertisement of the prefix leads to the second one, which the device takes once.
+fn the_next_identifier_is_taken_once() -> TestResult {
+    with_iface("v6conf-nxt", |name| {
+        sysctl::set_secret(0, Some(name), global(0, 1));
+        let pio = ndp::RaPrefix {
+            prefix: global(11, 0),
+            prefix_len: 64,
+            on_link: true,
+            autonomous: true,
+            valid_lifetime_s: 7200,
+            preferred_lifetime_s: 3600,
+        };
+        let mut firsts = Vec::new();
+        for _ in 0..3 {
+            let cfg = SlaacConfig::default();
+            let made = slaac::process_pio(name, MAC, &pio, cfg, monotonic_ns());
+            for first in &made {
+                slaac::dad_failed(name, &first.addr);
+            }
+            firsts.extend(made.iter().map(|a| a.addr));
+        }
+        let kept: Vec<_> = within(name, &pio.prefix[..8])
+            .iter()
+            .map(|ifa| ifa.addr.addr)
+            .collect();
+        if firsts.len() != 3 || kept.len() != 1 || firsts.contains(&kept[0]) {
+            return Err("the device has not the second identifier once");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", the_next_identifier_is_taken_once);
+
 /// `inet6_set_link_af`, `inet6_fill_link_af`: the mode and the token of a device are set
 /// and shown in its link messages, and its addresses in advertised prefixes end with the
 /// token.
@@ -505,7 +539,6 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
 }
 kernel_test_in!("net/ipv6_conf", link_messages_have_and_set_ipv6);
 
-const NS: u8 = 135;
 const NA: u8 = 136;
 const RS: u8 = 133;
 const NODAD: u32 = addrs::IFA_F_NODAD;
@@ -1095,3 +1128,132 @@ fn the_source_follows_the_rules() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", the_source_follows_the_rules);
+
+/// `dev_forward_change`, `addrconf_join_solict`: a device is in the groups of its
+/// addresses, and in those of all routers while it is one, for which it then filters.
+fn a_router_joins_the_groups_of_all_routers() -> TestResult {
+    use crate::ipv6::mcast;
+    with_iface("v6conf-mc", |name| {
+        let routers = |scope: u8| {
+            let mut group = [0u8; 16];
+            group[..2].copy_from_slice(&[0xff, scope]);
+            group[15] = 2;
+            group
+        };
+        let users = |group: [u8; 16]| {
+            let groups = mcast::own_groups(0, name);
+            groups.get(&group).copied().unwrap_or(0)
+        };
+        let _ = configure(name, global(15, 0x77), NODAD);
+        let _ = configure(name, global(16, 0x77), NODAD);
+        let solicited = addrs::solicited_node_multicast(&global(15, 0x77));
+        if users(addrs::ALL_NODES_MULTICAST) != 1 || users(solicited) != 2 {
+            return Err("a device is not in the groups of its addresses");
+        }
+        // MAF_LOADED, and MAF_NOREPORT.
+        if mcast::flags(&solicited) != 4 || mcast::flags(&addrs::ALL_NODES_MULTICAST) != 0xc {
+            return Err("the flags of a group are not those of Linux");
+        }
+        let _ = write(name, Key::Forwarding, 1);
+        if [1, 2, 5].map(|scope| users(routers(scope))) != [1; 3] {
+            return Err("a router is not in the groups of all routers");
+        }
+        let _ = write(name, Key::Forwarding, 0);
+        if users(routers(2)) != 0 {
+            return Err("a host stayed in the group of all routers");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_router_joins_the_groups_of_all_routers);
+
+/// `snmp6_seq_show`, `snmp6_dev_seq_show`: what came in on a device and what it sent are
+/// counted for it and for its namespace.
+fn packets_are_counted_for_their_device() -> TestResult {
+    use crate::ipv6::mib;
+    const NET: u64 = 0x7636_0014;
+    const NAME: &str = "v6conf-mib";
+    with_namespace(NET, |net| {
+        iface::register(NAME, MAC, discard);
+        iface::set_net_ns(NAME, net);
+        let run = || {
+            iface::set_link_state(NAME, true);
+            let config = Ifa6Config {
+                flags: NODAD,
+                ..Ifa6Config::default()
+            };
+            let (own, peer) = (link_local(1), link_local(9));
+            let _ = addrs::configure_in(net, NAME, own, 64, config);
+            // A solicitation for our address, and one byte of it changed.
+            let group = addrs::solicited_node_multicast(&own);
+            let mut body = ndp::build_ns(own, [2, 0, 0, 0, 0, 9]);
+            let sum = crate::ipv6_stack::icmp6_checksum(peer, group, &body);
+            body[2..4].copy_from_slice(&sum.to_be_bytes());
+            let mut packet = alloc::vec![0x60, 0, 0, 0, 0, body.len() as u8, 58, 255];
+            packet.extend_from_slice(&peer);
+            packet.extend_from_slice(&group);
+            packet.extend_from_slice(&body);
+            let _ = crate::ipv6_stack::rx_frame_csum(net, NAME, &packet, false);
+            packet[60] ^= 1;
+            let _ = crate::ipv6_stack::rx_frame_csum(net, NAME, &packet, false);
+            for device in [Some(NAME), None] {
+                let text = mib::render(net, device);
+                let count = |name: &str| {
+                    let mut lines = text.lines().map(str::split_whitespace);
+                    lines.find_map(|mut words| {
+                        (words.next() == Some(name)).then(|| words.next()?.parse::<u64>().ok())?
+                    })
+                };
+                let expected = [
+                    ("Ip6InReceives", 2),
+                    ("Ip6InMcastPkts", 2),
+                    ("Ip6InDelivers", 2),
+                    ("Icmp6InMsgs", 2),
+                    ("Icmp6InCsumErrors", 1),
+                    ("Icmp6InNeighborSolicits", 1),
+                    ("Icmp6InType135", 1),
+                    ("Icmp6OutNeighborAdvertisements", 1),
+                ];
+                if expected.iter().any(|(name, n)| count(name) != Some(*n)) {
+                    return Err("a packet was not counted, or not for its device");
+                }
+                let has_index = count("ifIndex").is_some();
+                if has_index != device.is_some() || count("Udp6NoPorts").is_some() == has_index {
+                    return Err("a file has not the lines that it should have");
+                }
+            }
+            Ok(())
+        };
+        let outcome = run();
+        iface::unregister(NAME);
+        outcome
+    })
+}
+kernel_test_in!("net/ipv6_conf", packets_are_counted_for_their_device);
+
+/// `ip6_output`: a device that IPv6 is disabled on sends nothing and counts what it
+/// discards, which the sender does not hear of.
+fn a_device_without_ipv6_sends_nothing() -> TestResult {
+    use crate::ipv6::mib;
+    with_wire("v6conf-off", |name| {
+        iface::set_link_state(name, true);
+        let send = || {
+            let body = ndp::build_rs(MAC);
+            let to = addrs::ALL_NODES_MULTICAST;
+            let result = crate::ipv6_stack::send_icmp6(name, link_local(1), to, &body, 255);
+            let text = mib::render(0, Some(name));
+            let discards = text.lines().find_map(|l| l.strip_prefix("Ip6OutDiscards"));
+            let none = discards.map(str::trim) == Some("0");
+            (result.is_ok(), sent(RS).len(), none)
+        };
+        if send() != (true, 1, true) {
+            return Err("setup: a device with IPv6 did not send");
+        }
+        let _ = write(name, Key::DisableIpv6, 1);
+        if send() != (true, 0, false) {
+            return Err("a device without IPv6 sent, or did not count what it discarded");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_device_without_ipv6_sends_nothing);

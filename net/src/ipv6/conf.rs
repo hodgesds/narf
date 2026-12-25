@@ -23,6 +23,7 @@ use crate::per_net::PerNet;
 
 const EINVAL: i32 = narf_lib::errno::EINVAL as i32;
 const EACCES: i32 = narf_lib::errno::EACCES as i32;
+const ENOENT: i32 = narf_lib::errno::ENOENT as i32;
 
 /// `IPV6_MIN_MTU`: a device that carries less has no IPv6.
 const IPV6_MIN_MTU: u32 = 1280;
@@ -120,15 +121,14 @@ pub(super) fn heard_router(net_ns_id: u64, name: &str, flags: u8) -> bool {
     if flags & 0x40 != 0 {
         says |= IF_RA_OTHERCONF;
     }
-    let old = get(net_ns_id, name).flags;
-    let mut flags = (old & !(IF_RA_MANAGED | IF_RA_OTHERCONF)) | says;
-    if old & IF_RS_SENT != 0 {
-        flags |= IF_RA_RCVD;
-    }
-    if flags != old {
-        with(net_ns_id, name, |state| state.flags = flags);
-    }
-    (flags | IF_RA_RCVD) != (old | IF_RA_RCVD)
+    with(net_ns_id, name, |state| {
+        let old = state.flags & (IF_RA_MANAGED | IF_RA_OTHERCONF);
+        state.flags = (state.flags & !(IF_RA_MANAGED | IF_RA_OTHERCONF)) | says;
+        if state.flags & IF_RS_SENT != 0 {
+            state.flags |= IF_RA_RCVD;
+        }
+        old != says
+    })
 }
 
 /// The Reachable Time and the Retrans Timer of an advertisement in milliseconds, 0 for
@@ -226,6 +226,7 @@ pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     IDEVS.remove(net_ns_id);
+    super::mib::remove_namespace(net_ns_id);
 }
 
 /// `addrconf_init`: from now on writes to the files and what happens to devices come
@@ -251,6 +252,9 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             // `ipv6_add_dev`.
             let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
             sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+            if sysctl::device_in(net_ns_id, name, Key::Forwarding) != 0 {
+                super::mcast::routers_changed(net_ns_id, name, true);
+            }
             netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
             // One whose driver registers it up.
             if dev.link_up {
@@ -283,6 +287,7 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_UNREGISTER => {
             addrs::remove_interface(name);
             IDEVS.of(net_ns_id).lock().remove(name);
+            super::mib::remove_device(net_ns_id, name);
             netconf::notify_gone(net_ns_id, dev.ifindex);
         }
         _ => return nn::NOTIFY_DONE,
@@ -565,6 +570,10 @@ pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
 pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(), i32> {
     // `rtnl_net_trylock`, `restart_syscall`.
     let _rtnl = crate::rtnl::rtnl_lock();
+    // The device may have gone, or moved to another namespace, until now.
+    if matches!(target, Target::Device(iface) if !sysctl::has_device(net_ns_id, iface)) {
+        return Err(ENOENT);
+    }
     if let (Key::Mtu, Target::Device(iface)) = (key, target) {
         // `addrconf_sysctl_mtu`.
         let mtu = crate::iface::lookup_in(net_ns_id, iface).map_or(65_536, |dev| dev.mtu);
@@ -581,7 +590,9 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: i32) -> Result<(),
         Key::IgnoreRoutesWithLinkdown => {
             set_told(net_ns_id, target, key, Changed::IgnoreLinkdown, v);
         }
-        Key::ForceForwarding => set_told(net_ns_id, target, key, Changed::ForceForwarding, v),
+        Key::ForceForwarding => {
+            set_told(net_ns_id, target, key, Changed::ForceForwarding, v);
+        }
         _ => sysctl::store(net_ns_id, target, key, v),
     }
     Ok(())
@@ -597,8 +608,9 @@ fn place(target: Target<'_>) -> netconf::Place<'_> {
 }
 
 /// `addrconf_fixup_linkdown`, `addrconf_sysctl_force_forwarding`: a setting that is
-/// told of, and that every device takes from `conf.all`.
-fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32) {
+/// told of, and that every device takes from `conf.all`. Returns the devices that it
+/// changed for.
+fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32) -> Vec<String> {
     let differs = |old: i32| (old != 0) != (v != 0);
     match target {
         Target::All => {
@@ -614,6 +626,7 @@ fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32)
             if all {
                 netconf::notify(net_ns_id, netconf::Place::All, what);
             }
+            devices
         }
         Target::Default => {
             let changed = differs(sysctl::default_value(net_ns_id, key));
@@ -621,11 +634,14 @@ fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32)
             if changed {
                 netconf::notify(net_ns_id, place(target), what);
             }
+            Vec::new()
         }
         Target::Device(iface) => {
-            if differs(sysctl::set_device_in(net_ns_id, iface, key, v)) {
-                netconf::notify(net_ns_id, place(target), what);
+            if !differs(sysctl::set_device_in(net_ns_id, iface, key, v)) {
+                return Vec::new();
             }
+            netconf::notify(net_ns_id, place(target), what);
+            alloc::vec![String::from(iface)]
         }
     }
 }
@@ -633,7 +649,9 @@ fn set_told(net_ns_id: u64, target: Target<'_>, key: Key, what: Changed, v: i32)
 /// `addrconf_fixup_forwarding`: a namespace or a device that forwards is a router,
 /// which takes its own default routes from nobody (`rt6_purge_dflt_routers`).
 fn set_forwarding(net_ns_id: u64, target: Target<'_>, v: i32) {
-    set_told(net_ns_id, target, Key::Forwarding, Changed::Forwarding, v);
+    for name in set_told(net_ns_id, target, Key::Forwarding, Changed::Forwarding, v) {
+        super::mcast::routers_changed(net_ns_id, &name, v != 0);
+    }
     if v != 0 && target != Target::Default {
         super::ndp::purge_default_routers(net_ns_id);
     }

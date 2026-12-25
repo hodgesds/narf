@@ -95,7 +95,6 @@ pub fn release_network_namespace(net_ns_id: u64) {
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
-    ipv6::conf::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
@@ -103,6 +102,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);

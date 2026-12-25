@@ -28,6 +28,8 @@ pub mod dhcpv6;
 pub(crate) mod exception;
 pub mod icmp6_sock;
 mod ifid;
+pub mod mcast;
+pub mod mib;
 pub mod mld;
 pub mod ndp;
 mod ra;

@@ -868,6 +868,7 @@ pub(crate) fn try_forward6_csum(
 ) -> bool {
     use core::sync::atomic::Ordering;
 
+    use crate::ipv6::mib::{self, Ip6};
     use crate::ipv6::route::NextHop;
     use crate::ipv6_stack::Icmp6ErrorKind;
 
@@ -879,9 +880,14 @@ pub(crate) fn try_forward6_csum(
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
-    if crate::ip_local::is_martian6(iface_in, &src, &dst)
-        || crate::ipv6::conf::is_disabled(net_ns_id, iface_in)
-    {
+    let counters = mib::of(net_ns_id, iface_in);
+    counters.received(packet);
+    if crate::ipv6::conf::is_disabled(net_ns_id, iface_in) {
+        counters.ip(Ip6::InDiscards, 1);
+        return false;
+    }
+    if crate::ip_local::is_martian6(iface_in, &src, &dst) {
+        counters.ip(Ip6::InHdrErrors, 1);
         return false;
     }
     // `ipv6_rcv`: the first hook comes before the routing decision.
@@ -898,6 +904,7 @@ pub(crate) fn try_forward6_csum(
         return false;
     };
     if !narf_lib::sysctl::ipv6::forwards(net_ns_id, iface_in) {
+        counters.ip(Ip6::InAddrErrors, 1);
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a
@@ -918,6 +925,7 @@ pub(crate) fn try_forward6_csum(
     let (egress_name, next_hop) = match found {
         Ok(found) => found,
         Err(why) => {
+            counters.ip(Ip6::InNoRoutes, 1);
             let Some(code) = unreachable_code6(why) else {
                 return true;
             };
@@ -945,11 +953,14 @@ pub(crate) fn try_forward6_csum(
     match ip6_forward_decision(true, packet, crate::ipv6::conf::mtu(&egress)) {
         Ip6ForwardDecision::Drop => false,
         Ip6ForwardDecision::TimeExceeded => {
+            counters.ip(Ip6::InHdrErrors, 1);
             IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
             ip6_forward_error(net_ns_id, iface_in, packet, Icmp6ErrorKind::TimeExceeded(0));
             true
         }
         Ip6ForwardDecision::PacketTooBig(mtu) => {
+            counters.ip(Ip6::InTooBigErrors, 1);
+            counters.ip(Ip6::FragFails, 1);
             IP6_PACKET_TOO_BIG_COUNT.fetch_add(1, Ordering::Relaxed);
             ip6_forward_error(
                 net_ns_id,
@@ -982,6 +993,12 @@ pub(crate) fn try_forward6_csum(
                     return true;
                 }
             }
+            let outgoing = mib::of(net_ns_id, &egress_name);
+            outgoing.ip(Ip6::OutForwDatagrams, 1);
+            if crate::ipv6_stack::is_discarded(&egress) {
+                return true;
+            }
+            outgoing.sent(packet.len(), false, false);
             let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
             let Some(frame) =
                 ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)

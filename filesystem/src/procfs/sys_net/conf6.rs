@@ -13,9 +13,8 @@ use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6::{self, Key, Target};
 
-use super::super::net::{callers_net_ns_id, resolve_namespace};
+use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
 use super::super::{register_proc, ProcFile};
-use super::device_is_there;
 use crate::FsError;
 
 /// The directory below `conf/`.
@@ -92,8 +91,20 @@ impl Conf6 {
         }
     }
 
+    /// `grab_header`: the device of an open file may be gone, or be in another namespace
+    /// now (-ENOENT).
+    fn device_is_there(&self) -> Result<(), FsError> {
+        match &self.dir {
+            Dir::Device(iface) if !ipv6::has_device(self.net_ns_id(), iface) => {
+                Err(FsError::NotFound)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// What the file shows; EIO where there is no secret.
     fn show(&self) -> Result<String, FsError> {
+        self.device_is_there()?;
         let net_ns_id = self.net_ns_id();
         let Some(key) = self.key else {
             let secret = match &self.dir {
@@ -124,8 +135,11 @@ impl Conf6 {
             Dir::Default => None,
             Dir::Device(iface) => Some(iface.as_str()),
         };
-        ipv6::set_secret(self.net_ns_id(), iface, secret.octets());
-        Ok(())
+        if ipv6::set_secret(self.net_ns_id(), iface, secret.octets()) {
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
     }
 }
 
@@ -166,10 +180,14 @@ impl ProcFile for Conf6 {
         self.namespace.map_or((0, 0), |(_, root)| root)
     }
 
+    /// `net_ctl_permissions`: CAP_NET_ADMIN over the namespace is as good as being the
+    /// owner.
+    fn grants_owner_mode(&self) -> bool {
+        caller_is_net_admin(self.net_ns_id())
+    }
+
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
-        if let Dir::Device(iface) = &self.dir {
-            device_is_there(iface)?;
-        }
+        self.device_is_there()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
         let Some(key) = self.key else {
@@ -194,7 +212,6 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
     const DEV: &str = "smoke-secret6";
     ipv6::init_namespace(NET, 0);
     ipv6::init_device_conf(NET, DEV, 1500);
-    narf_lib::sysctl::ipv4::init_device_conf(DEV);
     let file = |namespace: u64, dir: Dir, key: Option<Key>| Conf6 {
         dir,
         key,
@@ -226,13 +243,30 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         if file(NET, Dir::All, None).write(b"::1\n").is_ok() {
             return Err("conf.all has a secret");
         }
+        // The device is in the initial namespace now.
+        ipv6::forget_device_conf(DEV);
+        ipv6::init_device_conf(0, DEV, 1500);
+        let hops = file(NET, dev(), Some(Key::HopLimit));
+        for old in [&secret, &hops] {
+            let write = old.write(b"::1\n");
+            if old.read_at(0, &mut buf) != Err(FsError::NotFound) || write != Err(FsError::NotFound)
+            {
+                return Err("a file stayed with a device that left its namespace");
+            }
+        }
+        let new = file(0, dev(), Some(Key::HopLimit));
+        if new.write(b"65\n").is_err() || new.read() != b"65\n" {
+            return Err("a device cannot be set where it is now");
+        }
         Ok(())
     };
     let outcome = run();
     ipv6::remove_namespace(NET);
     ipv6::forget_device_conf(DEV);
-    narf_lib::sysctl::ipv4::forget_device_conf(DEV);
-    if outcome.is_ok() && ipv6::write(NET, Target::All, Key::MaxAddresses, 1).is_ok() {
+    if outcome.is_ok()
+        && (ipv6::write(NET, Target::All, Key::MaxAddresses, 1).is_ok()
+            || file(NET, Dir::Default, None).write(b"::1\n").is_ok())
+    {
         return TestResult::Fail("a namespace that is gone took a value");
     }
     match outcome {

@@ -1155,11 +1155,20 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     push(new, iface);
 }
 
-/// `iface` takes `new`, which it has made itself.
+/// `iface` takes `new`, which it has made itself, unless it has that address already
+/// (`ipv6_add_addr`: EEXIST).
 pub(super) fn push(new: NamespacedAddr, iface: &str) {
     let (net_ns_id, addr) = (new.net_ns_id, new.addr.addr);
     let due = new.dad.map_or(0, |dad| dad.next_ns);
-    ADDRS.of_mut(net_ns_id).lock().push(new);
+    {
+        let table = ADDRS.of_mut(net_ns_id);
+        let mut table = table.lock();
+        let known = |e: &NamespacedAddr| e.addr.iface == iface && e.addr.addr == addr;
+        if table.iter().any(known) {
+            return;
+        }
+        table.push(new);
+    }
     mc_hw_addr(net_ns_id, iface, &addr, true);
     super::timer::arm_at(due);
 }
@@ -1601,6 +1610,8 @@ fn label(addr: &[u8; 16]) -> u8 {
         [0x20, 0x01, 0, 0, ..] => 6,
         [0x20, 0x02, ..] => 2,
         a if a[0] & 0xfe == 0xfc => 5,
+        a if a[0] == 0xfe && a[1] & 0xc0 == 0xc0 => 11,
+        [0x3f, 0xfe, ..] => 12,
         _ => 1,
     }
 }

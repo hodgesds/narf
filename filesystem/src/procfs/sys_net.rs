@@ -509,7 +509,7 @@ fn device_names() -> Option<DeviceNames> {
     *DEVICE_NAMES.lock()
 }
 
-fn device_net(key: &str) -> Option<u64> {
+pub(super) fn device_net(key: &str) -> Option<u64> {
     (device_names()?.net)(key)
 }
 
@@ -522,7 +522,7 @@ fn callers_net() -> u64 {
 fn has_devices(dir: &[&str]) -> bool {
     matches!(
         dir,
-        ["net", "bonding" | "vlan"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
+        ["net", "bonding" | "vlan" | "dev_snmp6"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
     )
 }
 
@@ -1731,13 +1731,14 @@ fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
     alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
 }
 
-/// The interface `iface` came (`present`) or went: `devinet_sysctl_register` and
-/// `addrconf_sysctl_register`, or their `unregister`.
+/// The interface `iface` came (`present`) or went: `devinet_sysctl_register`,
+/// `addrconf_sysctl_register` and `snmp6_register_dev`, or their `unregister`.
 pub fn dev_conf_event(iface: &str, present: bool) {
     if present {
         register_dev_conf(iface);
         return;
     }
+    super::net::dev_snmp6_event(iface, false);
     for family in ["ipv4", "ipv6"] {
         super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
     }
@@ -1754,6 +1755,7 @@ pub fn register_dev_conf(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
     conf6::register(Some(iface));
+    super::net::dev_snmp6_event(iface, true);
     for key in DevKey::ALL {
         super::register_proc(
             &dev_conf_path(iface, key),
