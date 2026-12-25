@@ -123,6 +123,8 @@ pub enum HibernateError {
     SecondaryCpus(u32),
     /// Secondary CPUs are online and nothing can stop them.
     NoCpuHotplug,
+    /// A firmware method that another task runs did not end.
+    FirmwareBusy,
     /// No TPM for the image's key slot.
     NoTpm,
     ImageFile(ImageFileError),
@@ -486,7 +488,19 @@ struct Secondary {
 }
 
 impl Secondary {
+    /// No CPU is stopped under a task that sleeps in a firmware method, which
+    /// the device callbacks and the power-down of this CPU could wait for.
     fn stop() -> Result<Self, HibernateError> {
+        crate::nonboot_cpu::stop_firmware_methods().map_err(|_| HibernateError::FirmwareBusy)?;
+        let stopped = Self::stop_cpus();
+        match stopped {
+            Ok(_) => narf_aml::sync::cpus_are_parked(),
+            Err(_) => narf_aml::sync::allow_evaluations(),
+        }
+        stopped
+    }
+
+    fn stop_cpus() -> Result<Self, HibernateError> {
         use narf_scheduler::cpu_lifecycle::{self, CpuLifecycle};
         let me = narf_lib::percpu::current_cpu() as u32;
         let cap: Cap<CpuLifecycle, Invoke> =
@@ -544,6 +558,8 @@ impl Secondary {
             // again.
             let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
         }
+        // Stopped by `stop`, here or in the kernel this image was taken from.
+        narf_aml::sync::allow_evaluations();
     }
 }
 

@@ -73,11 +73,13 @@ pub mod resource;
 pub mod serial_bus;
 #[doc(hidden)]
 pub mod serial_bus_fixture;
+pub mod sleep_mutex;
 pub mod sync;
 pub mod table_load;
 pub mod wmi;
 
 mod e2e_tests;
+mod interpreter;
 mod load;
 mod tests;
 
@@ -224,6 +226,10 @@ pub enum AmlError {
     /// transient EC stall from a field that cannot be read at all, and
     /// from a missing method.
     Timeout,
+    /// `Acquire`, `Release` or a call of a Serialized method against the
+    /// order of the sync levels (ACPICA `AE_AML_MUTEX_ORDER`). The method
+    /// aborts, as in ACPICA.
+    MutexOrder,
 }
 
 /// Recursion budgets for AML evaluation and namespace build
@@ -356,7 +362,8 @@ pub struct AmlNode {
     /// Bits[2:0] = ArgCount, bit 3 = SerializeFlag, bits[7:4] =
     /// SyncLevel. The evaluator reads bits[2:0] to know how many
     /// TermArgs to consume from the byte stream when this method
-    /// is invoked. 0 for non-Method nodes.
+    /// is invoked, and `interpreter` the rest to serialize it. For `Mutex`:
+    /// raw `SyncFlags`, bits[3:0] = SyncLevel. 0 for every other node.
     pub method_flags: u8,
     /// For `BufferField`: full path of the source Buffer + bit
     /// offset + bit length. Reads return the bit-slice as an
@@ -2004,15 +2011,15 @@ fn parse_term_list_inner(
                     EXT_MUTEX_OP => {
                         let name = read_name_string(p, parent)?;
                         let path = full_path(name, parent);
-                        // SyncFlags (1 byte).
-                        p.skip(1)?;
+                        // SyncFlags (1 byte): bits[3:0] = SyncLevel.
+                        let sync_flags = p.read_u8()?;
                         push_node(AmlNode {
                             path,
                             kind: NodeKind::Mutex,
                             processor_id: None,
                             value: None,
                             method_body: (0, 0),
-                            method_flags: 0,
+                            method_flags: sync_flags,
                             buffer_field: None,
                         });
                         *count += 1;
@@ -2674,11 +2681,11 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
 /// deletes it when that method returns, as acpi_ds_terminate_control_method
 /// deletes the nodes a method created.
 ///
-/// LINUX-GAP: ACPICA auto-serializes a method that creates named objects
-/// (dsmethod.c::acpi_ds_auto_serialize_method), so a second caller of the
-/// same method waits. NARF does not serialize methods: a node that another
-/// live frame still owns fails this frame closed with `TypeMismatch` instead
-/// of rebinding the first frame's field to this frame's buffer.
+/// A method that creates fields is serialized (`interpreter::begin_method`),
+/// so a second caller waits for the first. Only a method that calls itself
+/// finds a node that another live frame still owns: that fails closed with
+/// `TypeMismatch` instead of rebinding the first frame's field to this frame's
+/// buffer, where ACPICA fails with `AE_ALREADY_EXISTS`.
 pub(crate) fn register_bound_buffer_field(
     path: &str,
     buffer: alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>,

@@ -67,6 +67,8 @@ pub mod twt;
 pub mod txpower;
 pub mod txq;
 pub mod wifi_pm_policy;
+#[cfg(feature = "kernel")]
+mod wiphy_work;
 pub mod wmm;
 
 #[cfg(feature = "kernel")]

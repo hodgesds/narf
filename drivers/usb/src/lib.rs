@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod asix;
 pub mod attach;
 pub mod ax88179;
 pub mod bluetooth_hooks;
@@ -46,6 +47,7 @@ mod enumeration_wait;
 pub mod fingerprint;
 pub mod firmware;
 pub mod gadget_cdc_acm;
+mod giveback;
 pub mod hid;
 pub mod hub;
 pub mod intr;
@@ -238,6 +240,10 @@ pub fn register_initcalls() {
         lan95xx::register();
         InitResult::Ok
     });
+    narf_init::register(Stage::Subsys, "usb-asix", || {
+        asix::register();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Subsys, "usb-cdc-ncm", || {
         #[cfg(not(feature = "ncm-module-only"))]
         cdc_ncm::register_initcalls();
@@ -405,6 +411,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-lan95xx", || {
         lan95xx::register();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "usb-asix", || {
+        asix::register();
         InitResult::Ok
     });
 }
@@ -650,6 +660,10 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         last_epoch,
                         epoch
                     );
+                    // Binds in tasks of their own fail now that their
+                    // slots are gone; what they published until then has
+                    // to be there for the detach to find.
+                    class_registry::wait_for_probes(c.id(), None).await;
                     usb_authorization::controller_reset(c.id());
                     attach::detach_all_bindings(c.id());
                     claimed_root = 0;

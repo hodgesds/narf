@@ -59,7 +59,7 @@ pub struct SendOptions {
     pub nodefrag: bool,
 }
 
-pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32) -> Option<iface::Ipv4Egress> {
+pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32, tos: u8) -> Option<iface::Ipv4Egress> {
     if iface::is_local_addr_in(ns, dst) {
         let dev = iface::lookup_in(ns, "lo")?;
         if oif != 0 && iface::by_index_in(ns, oif).is_none() {
@@ -71,7 +71,11 @@ pub(super) fn route(ns: u64, dst: [u8; 4], oif: u32) -> Option<iface::Ipv4Egress
             src: if dst[0] == 127 { [127, 0, 0, 1] } else { dst },
         });
     }
-    iface::ethernet_route_in(ns, dst, oif)
+    let flow = crate::route::Flow4 {
+        tos,
+        ..crate::route::Flow4::to(ns, crate::ipv4::Ipv4Addr(dst))
+    };
+    iface::ethernet_route_for(flow, oif)
 }
 
 /// Send the caller's transport header, checksum and payload intact.
@@ -86,7 +90,8 @@ pub fn send(
 ) -> Result<(), IcmpError2> {
     let total = data.len() + if options.hdrincl { 0 } else { IPV4_HDR_LEN };
     let wire_len = u16::try_from(total).map_err(|_| IcmpError2::MsgTooLong)?;
-    let route = route(ns, dst, options.route.oif).ok_or(IcmpError2::NetworkUnreachable)?;
+    let route =
+        route(ns, dst, options.route.oif, options.tos).ok_or(IcmpError2::NetworkUnreachable)?;
     let src = options.route.src.unwrap_or(route.src);
     let mtu = crate::ip_output::fragsize(options.pmtudisc, route.dev.mtu);
     if options.hdrincl {

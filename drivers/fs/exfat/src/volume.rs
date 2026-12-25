@@ -196,6 +196,10 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// Which file has its entry at a slot position, for the files that
     /// something holds a node of ([`FileId`]).
     file_ids: IrqSafeSpinLock<BTreeMap<u64, Weak<FileId>>>,
+    /// The directories that went to another directory since the mount, by first
+    /// cluster, each with the `ancestors` of the directory that it is in now.
+    /// The list in a node is that of its lookup. Changed under `write_lock`.
+    moved_dirs: IrqSafeSpinLock<BTreeMap<u32, Vec<u32>>>,
     /// Volume-wide generation fold (#681): bumping it invalidates
     /// every retained page on the volume at once. Per-file bumps
     /// ([`ExfatVolume::bump_cache_generation`]) are the write
@@ -393,6 +397,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
+            moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
             writable_epoch: AtomicU64::new(0),
         }))
     }
@@ -560,6 +565,40 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// The file whose entry was at slot position `slot` is removed.
     pub(crate) fn forget_file_id(&self, slot: u64) {
         self.file_ids.lock().remove(&slot);
+    }
+
+    /// Whether the directory whose `ancestors` are `dir` is now the one at
+    /// `cluster` or below it. The caller holds [`Self::write_lock`].
+    pub(crate) fn is_within(&self, dir: &[u32], cluster: u32) -> bool {
+        let moved = self.moved_dirs.lock();
+        let mut chain = dir;
+        let mut jumps = moved.len();
+        while let Some((at, above)) = chain.split_last() {
+            if *at == cluster {
+                return true;
+            }
+            chain = match moved.get(at) {
+                // A way up passes a directory once, unless two of them share a
+                // cluster on a damaged volume: nothing moves there.
+                Some(_) if jumps == 0 => return true,
+                Some(now) => {
+                    jumps -= 1;
+                    now.as_slice()
+                }
+                None => above,
+            };
+        }
+        false
+    }
+
+    /// The directory at `cluster` is now in the one whose `ancestors` are `dir`.
+    pub(crate) fn note_moved_dir(&self, cluster: u32, dir: &[u32]) {
+        self.moved_dirs.lock().insert(cluster, dir.to_vec());
+    }
+
+    /// What was at `cluster` is removed. Another directory may come to be there.
+    pub(crate) fn forget_moved_dir(&self, cluster: u32) {
+        self.moved_dirs.lock().remove(&cluster);
     }
 
     /// The live [`MmapAnchor`] for the file whose entry sits at slot

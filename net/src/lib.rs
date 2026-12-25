@@ -69,6 +69,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     netlink_route::link_ops::remove_namespace(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
+    local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
@@ -123,10 +124,15 @@ pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_route_tests;
 pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;
 pub(crate) mod l2_fdb;
+pub mod local_ports;
+#[cfg(any(test, feature = "kernel-test"))]
+mod local_ports_tests;
 pub mod macsec;
 pub mod macvlan;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -172,11 +178,14 @@ pub mod pkt_sctp;
 pub mod pkt_tcp;
 pub mod pkt_tftp;
 pub mod pkt_udp;
+mod prefix_trie;
 pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+#[cfg(any(test, feature = "kernel-test"))]
+mod route_tests;
 pub mod rps;
 pub mod rss;
 pub mod rtnl;
@@ -223,8 +232,8 @@ pub mod xfrm;
 pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
-    AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
-    StackAttachReply, StackDaemon,
+    AdminHandle, AdminIpv4Route, AdminIpv4RouteKey, AdminIpv6Route, AdminIpv6RouteKey, AttachError,
+    ControlRetirement, StackAttach, StackAttachReply, StackDaemon,
 };
 
 // In-kernel test suites: compiled only under the `kernel-test` feature (or
