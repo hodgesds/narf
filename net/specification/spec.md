@@ -1902,14 +1902,20 @@ Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP request, any other protocol.
+or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
+protocol. Where flows are tracked, received fragments are reassembled first, at
+PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
+sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
+fragments meet only chains of a lower priority one by one, a raw socket's none.
 `ct state` is `established` for every packet of a flow whose responder answered
 and for every answer, `related` for an ICMP error to the sender of the packet
 of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, sized by RAM as in
-`nf_conntrack_init_start`; when it is full the longest-idle unassured entry of
+namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
+`nf_conntrack_init_start`; that and the timeouts of each protocol and TCP state
+(`tcp_conntracks`) are `narf_lib::sysctl::conntrack`, one for all namespaces.
+When it is full the longest-idle unassured entry of
 those eight makes room, and with none the packet is dropped (`early_drop`).
 Assured flows are never evicted.
 
@@ -1981,9 +1987,16 @@ IP_PKTINFO).
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
 after PRE_ROUTING, before the delivery-or-forward decision
-(`ip_route_input_slow` with `route_localnet` = 0, which has no switch here),
-and IPv6 input drops a `::1` source or destination, and a v4-mapped source on
-any device (`ip6_rcv_core`). Packet taps still see them.
+(`ip_route_input_slow`; `conf/<dev>/route_localnet` admits them), IPv6 input a
+`::1` source or destination and, on any device, a v4-mapped source
+(`ip6_rcv_core`). The same places drop a source that no other host can have:
+for IPv4 a group, the limited broadcast, an address of the namespace's own
+(`fib_validate_source`, whatever `rp_filter` is; `conf/<dev>/accept_local`
+admits it) and 0.0.0.0, except to the limited broadcast, to 224.0.0.0/24 and
+for IGMP, and drop the destination 0.0.0.0 from any other source; for IPv6 a group, and a destination group of scope 0 or, away from
+`lo`, 1. Packet taps still see them. IPv4 drops, `rp_filter`'s among them, are
+counted in `ip_local::MARTIAN_SOURCES` and `MARTIAN_DESTINATIONS` and, with
+`conf/<dev>/log_martians`, logged under `net_ratelimit`, except for groups.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
@@ -1994,8 +2007,8 @@ datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
 ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
 defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
-loopback target is dropped; a request for any address local to the
-namespace is answered from the device it arrived on, with that device's MAC
+(without `route_localnet`) loopback target is dropped; a request for any
+address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);
 an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
 same way and teaches no neighbour. With the default `arp_accept=0`, an
@@ -2058,6 +2071,13 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
+Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
+through `stir` a device's MAC address goes into the pool when it is opened and
+when the address changes (`add_device_randomness`).
+`get_random_bytes` always answers, `get_random_bytes_seeded` also says whether
+from the seeded pool, and `random_ready` whether that is seeded. The hash keys
+behind initial sequence numbers, ephemeral ports, IP IDs and RPS are drawn once
+(`OnceKey`); one drawn before the pool is seeded is replaced when it is.
 A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
 SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
 segment without RST passes `tcp_validate_incoming`'s checks before it is
@@ -2137,9 +2157,13 @@ fragmented only after resolution, before device transmission.
 
 Received IPv4 fragments addressed to this host are reassembled by
 `ip_fragment::ip_defrag` at Linux's `ip_local_deliver` point: after the input
-routing decision (forwarded fragments are never reassembled) and before
-netfilter LOCAL_IN, which sees the whole datagram. Queues are keyed by
-(namespace, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
+routing decision and before netfilter LOCAL_IN, which sees the whole datagram.
+Fragments to forward are not reassembled, except where flows are tracked: there
+`ip_defrag_user` does it at PRE_ROUTING, and `ip_forward::try_forward_from` sends
+the datagram on in fragments no larger than the largest it came in
+(`Reassembled::frag_max_size`, `ip_output::ip_refragment`), with DF if that one
+had it; with DF that one has to fit the egress MTU. Queues are keyed by
+(namespace, user, saddr, daddr, id, protocol) and follow `ip_frag_queue` /
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
@@ -2225,7 +2249,11 @@ first send, and expose Linux `SOL_NETLINK` membership and feature-option
 round trips. Group membership is not limited to the legacy 32-bit
 `sockaddr_nl.nl_groups` mask; `NETLINK_ADD_MEMBERSHIP`,
 `NETLINK_DROP_MEMBERSHIP`, and `NETLINK_LIST_MEMBERSHIPS` retain and report
-the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
+the full group-number bitmap. A protocol has 32 groups, rtnetlink `RTNLGRP_MAX`
+(39), and generic netlink those of its registered families in whole words of 64
+(`netlink_generic::multicast_groups`): a group above that is `EINVAL`, and the
+bitmap has that size once the socket has asked for a group
+(`netlink_realloc_groups`). Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
@@ -2450,7 +2478,11 @@ encapsulations).
   `if_id`, `XFRMA_SA_DIR`), the SPD (`policy.rs`: in/out/fwd, priorities,
   selectors, templates, `SETDEFAULT`, policy lifetimes) and the
   `LINUX_MIB_XFRM*` counters (`Mib`, `stat_snapshot`). `remove_namespace`
-  drops both. `replay.rs` is the legacy, bitmap and ESN windows.
+  drops both. A namespace other than the initial one has at most 4096
+  states and 4096 policies (`-ENOMEM`; Linux has no number). `alloc_spi`
+  gives an SPI of the range that no SA of the protocol has, as long as there is
+  one, else `-ENOENT`.
+  `replay.rs` is the legacy, bitmap and ESN windows.
   `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
   `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
   the SA.
@@ -3549,6 +3581,13 @@ own code with the driver's observable behaviour.
   Handshake messages go to one workqueue item (`system_unbound_wq`); a
   backlog of 512 or one within the last second means "under load":
   MAC2 / cookie replies and the per-source rate limiter (20/s, burst 5).
+  No ephemeral key and no cookie nonce is made before the random pool is
+  seeded: Linux waits for it, here the initiation is tried again by the
+  retransmit timer.
+- `device::expire_all_sessions` (`wg_vm_notification`) stops sending on every
+  current session, gives up every handshake under way and lets the next one
+  start at once. The boot code registers it for a copied virtual machine
+  (`csprng::register_vmfork_notifier`).
 - *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
   after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
   Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of

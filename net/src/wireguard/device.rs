@@ -240,6 +240,18 @@ static DEVICES: IrqSafeSpinLock<Vec<Arc<WgDevice>>> = IrqSafeSpinLock::new(Vec::
 static DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// `wg_vm_notification`: this machine may be a copy of one that sends on the same
+/// sessions with the same counters. Every peer gets a new session first.
+pub fn expire_all_sessions() {
+    let devices = DEVICES.lock().clone();
+    for device in &devices {
+        let peers = device.cfg.lock().peers.clone();
+        for peer in &peers {
+            device.expire_peer(peer);
+        }
+    }
+}
+
 /// The device with ifindex `ifindex`.
 pub fn by_ifindex(ifindex: u32) -> Option<Arc<WgDevice>> {
     if DEVICE_COUNT.load(Ordering::Acquire) == 0 {
@@ -1002,6 +1014,11 @@ pub fn send_handshake_initiation(dev: &Arc<WgDevice>, peer: &Arc<Peer>, retry: b
             None
         } else {
             let m = st.handshake.create_initiation(&identity, idx, &ts);
+            if m.is_none() && !crate::ip_output::random_ready() {
+                // Linux waits for the random pool. Here the retransmit timer
+                // tries again.
+                st.timers.initiation_sent(now, jitter());
+            }
             m.map(|mut m| {
                 st.cookie.add_macs(&mut m, now);
                 st.timers.initiation_sent(now, jitter());
@@ -1011,6 +1028,7 @@ pub fn send_handshake_initiation(dev: &Arc<WgDevice>, peer: &Arc<Peer>, retry: b
     };
     let Some(msg) = msg else {
         dev.index_remove_handshake(peer, idx);
+        peer_timer_sync(peer);
         return;
     };
     let _ = send_to_peer(dev, peer, &msg);
@@ -1598,16 +1616,31 @@ impl WgDevice {
             .precompute_device_keys(new.has_identity().then(|| new.public()));
         let peers = self.cfg.lock().peers.clone();
         for p in &peers {
-            {
-                let mut st = p.state.lock();
-                st.handshake.precompute_static_static(&new);
-                st.keypairs.expire_current();
-            }
+            p.state.lock().handshake.precompute_static_static(&new);
+            self.expire_peer(p);
             if send_staged_now {
                 send_staged(self, p);
             }
         }
         self.bump_gen();
+    }
+
+    /// `wg_noise_expire_current_peer_keypairs`: nothing more is sent on the
+    /// peer's sessions, a handshake under way is given up, and the next one may
+    /// start at once.
+    fn expire_peer(&self, peer: &Arc<Peer>) {
+        let index = {
+            let mut st = peer.state.lock();
+            let index =
+                (st.handshake.state != HandshakeState::Zeroed).then_some(st.handshake.local_index);
+            st.handshake.zero();
+            st.timers.forget_last_initiation();
+            st.keypairs.expire_current();
+            index
+        };
+        if let Some(index) = index {
+            self.index_remove_handshake(peer, index);
+        }
     }
 
     /// `wg_peer_remove`.

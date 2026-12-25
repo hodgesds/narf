@@ -8,7 +8,7 @@ use super::*;
 /// Stage one byte range of an already imported vector. No user pointer is
 /// retained by the socket; guarded copies still catch an unmap after import.
 /// `len` is at most [`MAX_USER_COPY`].
-fn gather_iovecs(
+pub(super) fn gather_iovecs(
     iovecs: &[ImportedRwIovec],
     mut offset: usize,
     len: usize,
@@ -225,7 +225,7 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
     }
 
     if let Some(lock) = endpoint.ops.tty_write_lock() {
-        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+        write_tty_user(ctx, &endpoint, lock, count, |offset, len| {
             gather_iovecs(&iovecs, offset, len)
         });
         return;

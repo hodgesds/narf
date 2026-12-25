@@ -981,12 +981,13 @@ impl IommuContext {
     }
 
     /// Translate a buffer's host-physical address into a device-
-    /// usable IOVA via the active IOMMU backend. In identity
-    /// mode (the only mode active right now) the IOVA equals
-    /// the buffer's `phys`. The `fixed_iova` argument is
-    /// retained as a hint for future per-domain modes that may
-    /// honour caller-chosen virtual addresses; identity mode
-    /// ignores it.
+    /// usable IOVA via the active IOMMU backend. In identity mode
+    /// the IOVA equals the buffer's `phys`; in PerDomain mode only
+    /// a buffer already mapped into a domain (device-scoped
+    /// allocation) has a device address, and that IOVA is returned
+    /// — an unscoped physical buffer refuses, never a fabricated
+    /// translation. `fixed_iova` is a legacy hint identity mode
+    /// ignores and PerDomain never honours.
     pub fn map(&self, buf: &DmaBuffer, fixed_iova: u64) -> Result<u64, IoError> {
         if buf.domain() != self.domain {
             return Err(IoError::DomainMismatch);
@@ -994,7 +995,10 @@ impl IommuContext {
         let iova = match iommu::mode() {
             iommu::IommuMode::Disabled => fixed_iova.max(buf.phys.as_u64()),
             iommu::IommuMode::Identity => iommu::map_phys(buf.phys.as_u64())?,
-            iommu::IommuMode::PerDomain => return Err(IoError::NotMapped),
+            iommu::IommuMode::PerDomain => match buf.iommu.as_deref() {
+                Some((_, iova)) => *iova,
+                None => return Err(IoError::NotMapped),
+            },
         };
         self.mappings.fetch_add(1, Ordering::Relaxed);
         Ok(iova)
