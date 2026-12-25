@@ -3443,6 +3443,10 @@ impl FileOps for OverlayFile {
         self.active().is_shmem()
     }
 
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.active().with_shared_policy(f)
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         self.active().supports_mmap_fault()
     }
