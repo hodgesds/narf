@@ -631,6 +631,58 @@ fn write_setattr_and_namespace_rules() -> TestResult {
     TestResult::Pass
 }
 
+/// An owner is the one asked for or refused, before anything is written: the
+/// nodes hold 16 bits of an id.
+fn write_owner_ids_are_exact() -> TestResult {
+    let nor = blank(16);
+    {
+        let mut fs = ok!(mount(&nor, false), "blank mount");
+        for (uid, gid) in [(65536, 0), (0, 65536), (65536 + 42, 65536 + 43)] {
+            for kind in [
+                NewKind::File,
+                NewKind::Dir,
+                NewKind::Symlink(b"target"),
+                NewKind::Special(S_IFIFO, (0, 0)),
+            ] {
+                check!(
+                    fs.create(1, b"n", kind, 0o755, uid, gid) == Err(FsError::Overflow),
+                    "an id of more than 16 bits was taken at creation"
+                );
+                check!(walk(&fs, "n").is_none(), "a refused inode has a name");
+            }
+        }
+        let f = ok!(
+            fs.create(1, b"f", NewKind::File, 0o644, 65535, 65534),
+            "create with the highest ids"
+        );
+        for attr in [
+            SetAttr {
+                uid: Some(65536),
+                ..SetAttr::default()
+            },
+            SetAttr {
+                gid: Some(65536 + 7),
+                perms: Some(0o600),
+                ..SetAttr::default()
+            },
+        ] {
+            check!(
+                fs.setattr(f, attr) == Err(FsError::Overflow),
+                "an id of more than 16 bits was taken by chown"
+            );
+        }
+        check!(fs.write(f, 0, b"data") == Ok(4), "write");
+        check!(fs.read(f, 1, &mut []) == Ok(0), "read of no bytes");
+    }
+    let mut fs = ok!(mount(&nor, true), "remount");
+    let st = walk(&fs, "f").and_then(|f| fs.stat(f)).unwrap_or_default();
+    check!(
+        st.uid == 65535 && st.gid == 65534 && st.mode == S_IFREG | 0o644,
+        "owner after remount"
+    );
+    TestResult::Pass
+}
+
 fn gc_churn_beyond_device_size() -> TestResult {
     let nor = blank(16);
     let mut fs = ok!(mount(&nor, false), "blank mount");
@@ -1139,6 +1191,7 @@ kernel_test_in!("drivers/fs/jffs2", fixture_read_write_round_trip);
 kernel_test_in!("drivers/fs/jffs2", write_truncate_never_resurrects);
 kernel_test_in!("drivers/fs/jffs2", read_large_hole_and_oversized_node);
 kernel_test_in!("drivers/fs/jffs2", write_setattr_and_namespace_rules);
+kernel_test_in!("drivers/fs/jffs2", write_owner_ids_are_exact);
 kernel_test_in!("drivers/fs/jffs2", gc_churn_beyond_device_size);
 kernel_test_in!("drivers/fs/jffs2", power_cut_leaves_old_or_new);
 kernel_test_in!("drivers/fs/jffs2", mount_compat_feature_rules);

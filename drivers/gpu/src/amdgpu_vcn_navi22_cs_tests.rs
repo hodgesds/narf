@@ -272,6 +272,87 @@ kernel_test_in!(
     vcn_navi22_cs_jpeg_parse_matches_amdgpu_jpeg_dec_parse_cs
 );
 
+/// The JPEG 2.0/3.0 registers of the kernel's own frame and those every
+/// client shares are the kernel's: an IB that names one is refused, written
+/// or polled. The registers Mesa's
+/// decoder writes (radeon_vcn_dec.h's `vcnip*` offsets) all pass.
+fn vcn_navi22_cs_jpeg_ib_names_no_register_of_the_kernels_frame() -> TestResult {
+    use crate::amdgpu_navi22_submit::jrbc;
+    let kernel = [
+        jrbc::GPCOM_CMD,
+        jrbc::GPCOM_DATA0,
+        jrbc::GPCOM_DATA1,
+        jrbc::IB_SIZE,
+        jrbc::REF_DATA,
+        jrbc::COND_RD_TIMER,
+        jrbc::STATUS,
+        jrbc::IB_VMID,
+        jrbc::JPEG_VMID,
+        jrbc::IB_LOW,
+        jrbc::IB_HIGH,
+        jrbc::RB_MEM_WR_LOW,
+        jrbc::RB_MEM_WR_HIGH,
+        jrbc::RB_MEM_RD_LOW,
+        jrbc::RB_MEM_RD_HIGH,
+        jrbc::IH_CTRL,
+        // The ring's own registers (amdgpu_vcn_navi22): WPTR, CNTL, RPTR,
+        // SIZE, VMID and base address.
+        0x4080,
+        0x4081,
+        0x408a,
+        0x4093,
+        0x40d0,
+        0x40e6,
+        0x40e7,
+        // The tiling configuration of the decoder and of the encoder, and
+        // the rest of the block up to its last register.
+        0x4026,
+        0x406c,
+        0x40ee,
+        0x40f1,
+        0x4112,
+        0x4141,
+        0x4148,
+        0x4160,
+        0x41c2,
+    ];
+    for reg in kernel {
+        for packet in [jrbc::packet(reg, 0, 0), jrbc::packet(reg, 3, 3)] {
+            // Behind an allowed packet: every pair is looked at.
+            let ib = [jrbc::packet(0x4000, 0, 0), 1, packet, 0];
+            if check_jpeg_ib(&ib) != Err(MsgError::JpegPacket) {
+                return TestResult::Fail("a register of the kernel's frame was accepted");
+            }
+        }
+    }
+    // JPEG_CNTL, RB_BASE/WPTR/RPTR/SIZE, INT_EN, TIER_CNTL2, OUTBUF_CNTL/
+    // WPTR/RPTR, PITCH, UV_PITCH, the GFX10 tiling pair, ADDR_MODE, INDEX,
+    // DATA, DEC_SOFT_RST, the IB condition pair and the LMI JPEG addresses.
+    let mesa = [
+        0x4000, 0x4001, 0x4002, 0x4003, 0x4004, 0x400a, 0x400f, 0x401c, 0x401d, 0x401e, 0x401f,
+        0x4020, 0x4024, 0x4025, 0x4027, 0x402c, 0x402d, 0x402f, 0x408e, 0x408f, 0x40e0, 0x40e1,
+        0x40e2, 0x40e3,
+    ];
+    for reg in mesa {
+        let ib = [
+            jrbc::packet(reg, 0, 0),
+            1,
+            jrbc::packet(reg, 3, 3),
+            1,
+            0x6000_0000,
+            0, // CP_PACKETJ_NOP
+        ];
+        if check_jpeg_ib(&ib).is_err() {
+            return TestResult::Fail("a register Mesa's decoder writes was refused");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vcn-navi22",
+    vcn_navi22_cs_jpeg_ib_names_no_register_of_the_kernels_frame
+);
+
 const MMHUB: u32 = 0x1a000;
 /// HDP segment 0 (dword), as on the RX 6750 XT.
 const HDP: u32 = 0xf20;

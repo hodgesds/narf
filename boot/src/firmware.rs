@@ -216,8 +216,10 @@ pub fn efi_memory_map_descriptor_size() -> usize {
 /// [`record_efi_memory_map`] enforces; anything malformed records
 /// nothing and returns `false`. This does not adopt runtime
 /// services — the map is evidence for ESRT/BGRT reservation and
-/// the later adoption slice, and efivars keep refusing while
-/// `firmware_handoff().efi_system_table` stays `None`.
+/// the adoption in the frame's EFI bring-up; efivars keep
+/// refusing until that adoption installs the runtime table, and
+/// `firmware_handoff().efi_system_table` stays `None` on this
+/// path so no SVAM transition can be attempted.
 ///
 /// # Safety
 /// Single-threaded boot path: called once from `parse_raw`
@@ -548,10 +550,12 @@ pub(crate) unsafe fn record_efi_config_tables_kexec(
 }
 
 /// Firmware state a kexec loader carried over, recorded at
-/// `parse_raw` for the EFI-runtime adoption slice (#4269).
-/// Presence here is not adoption: runtime services stay absent
-/// and efivarfs refuses until that slice maps the runtime regions
-/// at the virtual addresses the previous kernel chose.
+/// `parse_raw` for EFI-runtime adoption (#4269). The frame's EFI
+/// bring-up consumes it: runtime regions are mapped at the
+/// virtual addresses the previous kernel chose and the converted
+/// RuntimeServices pointer is adopted — `SetVirtualAddressMap`
+/// is never re-run. Any malformed carryover leaves runtime
+/// services absent and efivarfs refusing, as before.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KexecFirmware {
     pub systab: u64,

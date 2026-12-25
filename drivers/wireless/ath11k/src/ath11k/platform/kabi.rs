@@ -134,12 +134,6 @@ pub fn run_until(done: impl Fn() -> bool, budget_ms: u64) -> bool {
     }
 }
 
-/// Drive one self-advancing future to completion on the calling upcall
-/// (the kernel's `block_on_spin` contract: it must not need another task).
-pub fn block_on_spin<F: Future>(future: F) -> F::Output {
-    narf_module_rt::exec::block_on(future)
-}
-
 /// The kernel's DRBG, installed as the entropy source the kernel-free
 /// `narf-crypto` draws from (SAE commit scalars, nonces).
 pub fn install_entropy() {

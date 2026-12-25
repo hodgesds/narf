@@ -219,6 +219,8 @@ impl DirOps for PstoreRoot {
             mtime_ns: changed_ns,
             has_times: true,
             tracked: true,
+            flags: None,
+            statx_flags: 0,
         }
     }
 
@@ -342,6 +344,8 @@ impl FileOps for PstoreFile {
             mtime_ns: self.entry.mtime_ns,
             has_times: true,
             tracked: true,
+            flags: None,
+            statx_flags: 0,
         }
     }
 }

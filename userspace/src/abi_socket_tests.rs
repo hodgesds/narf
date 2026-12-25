@@ -8358,8 +8358,9 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
             return Err("empty NETLINK_LIST_MEMBERSHIPS probe reported nonzero length");
         }
 
-        // Join group 65 → highest group forces a 3-word (12-byte) bitmap.
-        let group = 65u32.to_ne_bytes();
+        // Join group 33: rtnetlink has more than 32 groups, so the bitmap has
+        // two words (8 bytes).
+        let group = 33u32.to_ne_bytes();
         if call(
             Syscall::SocketSetSockOpt.raw(),
             SyscallArgs {
@@ -8377,7 +8378,7 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
             return Err("NETLINK_ADD_MEMBERSHIP failed");
         }
 
-        // The NULL-optval probe now reports the required 12-byte length.
+        // The NULL-optval probe now reports the required 8-byte length.
         let mut probe_len = 0u32.to_ne_bytes();
         let r = call(
             Syscall::SocketGetSockOpt.raw(),
@@ -8394,13 +8395,13 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
         if r != 0 {
             return Err("NETLINK_LIST_MEMBERSHIPS probe after join did not return 0");
         }
-        if u32::from_ne_bytes(probe_len) != 12 {
+        if u32::from_ne_bytes(probe_len) != 8 {
             return Err("NETLINK_LIST_MEMBERSHIPS probe reported the wrong required length");
         }
 
         // A follow-up read of the reported length returns the bitmap with the
-        // group-65 bit set in the third word, and updates optlen to 12.
-        let mut bitmap = [0u8; 12];
+        // group-33 bit set in the second word, and updates optlen to 8.
+        let mut bitmap = [0u8; 8];
         let mut read_len = (bitmap.len() as u32).to_ne_bytes();
         let r = call(
             Syscall::SocketGetSockOpt.raw(),
@@ -8417,14 +8418,14 @@ fn smoke_abi_netlink_list_memberships_length_probe() -> TestResult {
         if r != 0 {
             return Err("NETLINK_LIST_MEMBERSHIPS bitmap read did not return 0");
         }
-        if u32::from_ne_bytes(read_len) != 12 {
-            return Err("NETLINK_LIST_MEMBERSHIPS read did not update optlen to 12");
+        if u32::from_ne_bytes(read_len) != 8 {
+            return Err("NETLINK_LIST_MEMBERSHIPS read did not update optlen to 8");
         }
-        // group 65 → word 2 (bytes 8..12), bit (65-1) % 32 == 0.
-        if u32::from_ne_bytes(bitmap[8..12].try_into().unwrap()) != 1
+        // group 33 → word 1 (bytes 4..8), bit (33-1) % 32 == 0.
+        if u32::from_ne_bytes(bitmap[4..8].try_into().unwrap()) != 1
             || u32::from_ne_bytes(bitmap[0..4].try_into().unwrap()) != 0
         {
-            return Err("NETLINK_LIST_MEMBERSHIPS bitmap did not report group 65");
+            return Err("NETLINK_LIST_MEMBERSHIPS bitmap did not report group 33");
         }
 
         let _ = call(Syscall::Close.raw(), a0(fd));
