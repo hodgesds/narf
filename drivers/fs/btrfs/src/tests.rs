@@ -8136,6 +8136,57 @@ fn smoke_btrfs_zstd_window_is_limited() -> TestResult {
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_window_is_limited);
 
+/// A zstd block decodes to at most `Block_Maximum_Size`, the smaller of the
+/// window and 128 KiB (RFC 8878 section 3.1.1.2.4); a frame with a larger one
+/// is refused. A block below it is decoded.
+fn smoke_btrfs_zstd_block_is_limited() -> TestResult {
+    // An RLE block of eight bytes, then a last compressed block without
+    // literals: `copies` sequences whose three codes are RLE coded, each a
+    // match of 65539 bytes with 16 zero extra bits.
+    let decode = |window: u8, copies: u8| {
+        let size = 7 + 2 * copies;
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, window];
+        frame.extend_from_slice(&[0x42, 0, 0, b'n']);
+        frame.extend_from_slice(&[(size << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&[0, copies, 0x54, 0, 0, 52]);
+        frame.resize(frame.len() + 2 * usize::from(copies), 0);
+        frame.push(1);
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match decode(7 << 3, 1) {
+        Some(data) if data.len() == 8 + 65539 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 64 KiB did not decode"),
+    }
+    if decode(0, 1).is_some() {
+        return TestResult::Fail("a block larger than its frame's window was decoded");
+    }
+    if decode(7 << 3, 2).is_some() {
+        return TestResult::Fail("a block larger than 128 KiB was decoded");
+    }
+    // The decoder that refused a frame decodes the next one.
+    if decode(7 << 3, 1).is_none() {
+        return TestResult::Fail("a frame after a refused one did not decode");
+    }
+    // One last compressed block in a window of 1 KiB: literals that are one
+    // byte repeated, and no sequences.
+    let literals = |size: u32| {
+        let mut frame = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+        frame.extend_from_slice(&[(5 << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&((size << 4) | 0b1101).to_le_bytes()[..3]);
+        frame.extend_from_slice(b"n\0");
+        crate::extent::decompress(format::COMPRESS_ZSTD, &frame, 4096).ok()
+    };
+    match literals(1000) {
+        Some(data) if data.len() == 1000 && data.iter().all(|&b| b == b'n') => {}
+        _ => return TestResult::Fail("a block of 1000 literals did not decode"),
+    }
+    if literals(2000).is_some() {
+        return TestResult::Fail("more literals than the frame's window were decoded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_zstd_block_is_limited);
+
 fn smoke_btrfs_lzo_read() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_sparse(FIXTURE_LZO_SPARSE) {

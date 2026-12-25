@@ -295,7 +295,10 @@ instead of decoding and re-tiling its items (`write::patch_leaf`,
 
 A compressed extent takes at most 128 KiB on disk and holds at most 128 KiB,
 and a zstd frame asks for a window of at most 128 KiB
-(`ZSTD_BTRFS_MAX_WINDOWLOG`); any other is `InvalidData`.
+(`ZSTD_BTRFS_MAX_WINDOWLOG`); any other is `InvalidData`. So is a zstd block
+whose sequences or whose literals come to more than the window or 128 KiB,
+whichever is smaller (RFC 8878 `Block_Maximum_Size`): the decoder never holds
+more than a window and a few blocks.
 
 Uncompressed reads covered entirely by valid data checksums retain windows up to
 128 KiB in the shared extent cache. Keys include shared-core identity,
