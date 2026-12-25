@@ -51,6 +51,11 @@ impl<I: Io> Owner<I> {
             .as_ref()
             .is_some_and(super::station::State::ready)
     }
+    pub(super) fn station_wow_settled(&self) -> bool {
+        self.station
+            .as_ref()
+            .is_some_and(super::station::State::wow_settled)
+    }
     pub(super) fn station_check(&mut self) -> Result<(), super::station::Error> {
         let station = self.station.as_ref().ok_or(super::station::Error::State)?;
         if !self.active
@@ -103,6 +108,12 @@ impl<I: Io> Owner<I> {
         self.io.irq_rearm().map_err(super::station::Error::Native)?;
         Ok(frames)
     }
+    /// `ieee80211_cqm_beacon_loss_notify` is owed since the last call.
+    pub(super) fn station_take_beacon_loss(&mut self) -> bool {
+        self.station
+            .as_mut()
+            .is_some_and(super::station::State::take_beacon_loss)
+    }
     pub(super) fn station_receive_left(&self) -> bool {
         self.station
             .as_ref()
@@ -124,14 +135,17 @@ impl<I: Io> Owner<I> {
                 .station
                 .as_ref()
                 .is_some_and(station::State::sleep_idle);
-        let (sleeping, restored) = self
+        let (sleeping, wake) = self
             .io
             .station_sleep_service(identity, enabled, idle, force, admission)
             .await
             .map_err(station::Error::Native)?;
-        if restored {
-            if let Some(station) = self.station.as_mut() {
-                station.sleep_restored();
+        if let Some(station) = self.station.as_mut() {
+            if let Some(wake) = wake {
+                station.sleep_restored(wake);
+            }
+            if sleeping {
+                station.sleep_entered();
             }
         }
         Ok(sleeping)

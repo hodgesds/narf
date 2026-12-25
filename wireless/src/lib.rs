@@ -23,6 +23,7 @@ pub mod association;
 #[cfg(feature = "kernel")]
 pub mod caps;
 pub mod ccmp;
+pub mod conn_monitor;
 pub mod cqm;
 pub mod dfs_csa;
 pub mod eapol;
@@ -639,7 +640,9 @@ pub trait WirelessNetIface: Interface {
 
     /// Create one additional netdev/vdev under this interface's physical
     /// wiphy.  The implementation registers the new interface before
-    /// returning it, so callers can immediately emit `NEW_INTERFACE`.
+    /// returning it, so callers can immediately emit `NEW_INTERFACE`. It does so
+    /// with `narf_net::iface::register_requested`: `name` is user space's choice,
+    /// and the caller has kept it with `narf_net::iface::keep_name`.
     fn new_virtual_interface(
         &self,
         _name: &str,
@@ -989,6 +992,13 @@ pub trait WirelessNetIface: Interface {
     /// registration route.
     fn mgmt_rx_stypes(&self) -> u16 {
         0
+    }
+
+    /// [`Self::mgmt_tx`] also sends NL80211_CMD_FRAME of a station or P2P
+    /// client, to its AP or on another channel (`offchannel_ok`,
+    /// `duration`), while the driver keeps its own SME.
+    fn supports_station_mgmt_tx(&self) -> bool {
+        false
     }
 
     /// `rdev->ops->mgmt_tx_cancel_wait` exists

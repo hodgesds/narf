@@ -791,6 +791,17 @@ impl GfxContext {
         }
         Ok(())
     }
+    /// MES reset this queue, so the CP reads nothing before the write pointer
+    /// any more. A stale read pointer would refuse the next packets.
+    pub(crate) fn skip_unread(&mut self) {
+        // SAFETY: this context's own writeback slot. The queue is idle.
+        unsafe {
+            core::ptr::write_volatile(
+                self.wb.cpu_mut_ptr_at::<u32>(WB_RPTR_OFFSET),
+                self.ring.wptr() as u32,
+            );
+        }
+    }
     /// Tell the context how far the engine has consumed its ring.
     ///
     /// How far the CP has consumed this ring, read back from the writeback
@@ -1940,6 +1951,22 @@ impl ComputeContext {
         }
         self.mqd.flush().map_err(|_| ComputeCtxError::Revoked)?;
         Ok(())
+    }
+
+    /// `amdgpu_gfx_mqd_reset_restore`: the descriptor as it was before the
+    /// queue ran, and an empty ring.
+    ///
+    /// # Safety
+    /// The queue is unmapped and the MEC runs nothing of it.
+    pub(crate) unsafe fn restore(&mut self) -> Result<(), ComputeCtxError> {
+        self.write_mqd()?;
+        // SAFETY: forwarded; the slots are this context's own.
+        unsafe {
+            self.ring.clear();
+            core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u32>(WB_RPTR_OFFSET), 0);
+            core::ptr::write_volatile(self.wb.cpu_mut_ptr_at::<u64>(WB_WPTR_OFFSET), 0);
+        }
+        self.wb.flush().map_err(|_| ComputeCtxError::Revoked)
     }
 
     /// The MES legacy-queue mapping for this compute queue.
