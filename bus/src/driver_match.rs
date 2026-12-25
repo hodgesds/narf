@@ -740,13 +740,16 @@ pub fn probe_all(
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
         for m in candidates {
-            // Inherited-state reset gate (#4268): an armed
-            // reset-first function (storage/network/display)
+            // Inherited-state reset gate (#4268): after a kexec, an
+            // armed reset-first function (storage/network/display)
             // may only be probed by a reset-declared driver;
             // bus-reset declarations reset + re-park first.
             match crate::reset_audit::probe_gate(d, m.name) {
                 crate::reset_audit::GateDecision::Allow => {}
-                crate::reset_audit::GateDecision::Refuse => continue,
+                crate::reset_audit::GateDecision::Refuse => {
+                    probe_refused(m.name, d);
+                    continue;
+                }
                 crate::reset_audit::GateDecision::AllowAfterBusReset => {
                     let reset = crate::pci_reset::reset_function(authority, d);
                     let ok = reset.is_ok()
@@ -756,6 +759,7 @@ pub fn probe_all(
                         });
                     crate::reset_audit::note_bus_reset(d.addr, ok);
                     if !ok {
+                        probe_refused(m.name, d);
                         continue;
                     }
                 }
@@ -882,6 +886,30 @@ fn probe_log(name: &str, vid: u16, did: u16, pre: bool, err: Option<ProbeError>)
             }
         }
     }
+    f(w.as_str());
+}
+
+/// The probe trace's line for a match the reset gate turned down, so that
+/// a device without its driver has a reason in the log.
+fn probe_refused(name: &str, device: &BusDevice) {
+    if !PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: `h` was stored as `ProbeLogHook as usize` via
+    // `set_probe_log_hook`.
+    let f: ProbeLogHook = unsafe { core::mem::transmute(h) };
+    let mut buf = [0u8; 256];
+    let mut w = TruncatingWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(
+        &mut w,
+        "probe: {} [{:04x}:{:04x}] refused: armed before kexec, and not reset",
+        name, device.id.vendor, device.id.device
+    );
     f(w.as_str());
 }
 

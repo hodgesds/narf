@@ -168,6 +168,12 @@ fn pci_park_inherited_interrupts_disables_msi_and_msix() -> TestResult {
     {
         return TestResult::Fail("already-parked interrupts were rewritten or misreported");
     }
+    // Out of reset, MSI-X is off and unmasked: masked, but nobody armed it.
+    cfg.write32(0xa0, 0x0007_0011);
+    if pci::park_inherited_interrupts(&cap, &device) != Ok(false) || cfg.read32(0xa0) != 0x4007_0011
+    {
+        return TestResult::Fail("MSI-X that was never enabled counted as inherited");
+    }
     // Probe re-parks a function a previous driver left enabled, and
     // parks mastering/decode + INTx with it.
     cfg.write32(0x80, 0x01ab_a005);

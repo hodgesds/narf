@@ -563,9 +563,10 @@ pub const fn parked_msix_control(control: u16) -> u16 {
 /// policy. PME_Status is preserved (written back as 0, the
 /// RW1C no-op), so parking does not erase the evidence.
 ///
-/// Returns whether anything was actually parked. An absent function
-/// (all-ones Command) is `NotReady` and is never written; a function
-/// without MSI/MSI-X caps is `Ok(false)`.
+/// Returns whether MSI, MSI-X or PME was enabled and is now parked. A
+/// function whose MSI-X was off gets its Function Mask set all the same,
+/// and is `Ok(false)`, as is one without the caps. An absent function
+/// (all-ones Command) is `NotReady` and is never written.
 pub fn park_inherited_interrupts(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
@@ -575,7 +576,7 @@ pub fn park_inherited_interrupts(
         return Err(PciError::NotReady);
     }
     let cfg = pcie_cfg_phys(device)?;
-    let mut parked = false;
+    let mut armed = false;
     // SAFETY: `device` is a live PCIe function (Command read back
     // above); the walker only does bounded aligned cfg reads.
     // A cap-walk error other than "no cap list" must not read
@@ -602,7 +603,7 @@ pub fn park_inherited_interrupts(
             if unsafe { cfg_read16(cfg, off + 2) } & MSI_CONTROL_ENABLE != 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            armed = true;
         }
     }
     // SAFETY: as above.
@@ -626,7 +627,9 @@ pub fn park_inherited_interrupts(
             if back & MSIX_CONTROL_ENABLE != 0 || back & MSIX_CONTROL_MASK_ALL == 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            // The mask alone is this kernel's: out of reset a function is
+            // disabled and unmasked, and nobody armed it.
+            armed |= control & MSIX_CONTROL_ENABLE != 0;
         }
     }
     // Inherited PME enable (PMCSR bit 8, PCI PM 1.2 §3.2.4):
@@ -654,10 +657,10 @@ pub fn park_inherited_interrupts(
             if unsafe { cfg_read16(cfg, pmcsr_off) } & PM_PMCSR_PME_ENABLE != 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            armed |= pmcsr & PM_PMCSR_PME_ENABLE != 0;
         }
     }
-    Ok(parked)
+    Ok(armed)
 }
 
 /// PCIe Device Status bit 5: Transactions Pending — a
