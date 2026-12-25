@@ -21,9 +21,14 @@ timing (≤ 50 MHz) when card, host and board configuration allow; otherwise
 one data line, legacy timing and at most 25 MHz. PCI interfaces 0 (PIO) and 1 (standard registers
 with DMA capability) are supported; like Linux `sdhci_pci_enable_dma`, the
 DMA decision follows the capability register, not the interface byte. Vendor interface 2 and
-multi-slot PCI functions are rejected. A platform supplies its own owned
-`pio::Registers` implementation and explicit soldered-card configuration;
-this does not configure platform clocks, pin muxes or power GPIOs.
+multi-slot PCI functions are rejected. The platform (non-PCI) owner
+(#2984) is the DT driver in `native`: `sdhci_iproc_of_match`
+compatibles, `reg` translated through ancestor `ranges`, clock and
+`vmmc`/`vqmmc` supplies resolved and enabled through the clk/regulator
+frameworks before the aperture is touched, PIO + polled completion.
+Pin mux and WL_REG_ON/reset GPIOs remain board firmware state, as on
+the Pi-class boards this binds; a host with no card or a memory card
+declines to the storage SDHCI driver.
 
 ## 3. Public interface
 

@@ -1,8 +1,8 @@
 //! Mapped-file + socket plan tests (#4261/#4262, remainder of
 //! #4054). Synthetic fixtures to the upstream format (regfile /
 //! ghost-file / sk-inet / sk-unix protos @ criu b4ebcc721708), not
-//! yet a real `criu dump` capture — that fixture set is a named
-//! remainder on #4157.
+//! a real `criu dump` capture — that fixture set is a follow-on
+//! validation; resume acceptance is the synthetic fixture.
 
 use narf_criu_image::mapped_files::*;
 use narf_criu_image::mm_core::{

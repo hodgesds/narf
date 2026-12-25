@@ -84,6 +84,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1660,6 +1661,8 @@ pub(crate) async fn lock_placement(card: u32) -> PlacementGuard {
 }
 /// Client admission races the placement mutex against terminal device loss.
 /// Both waiter registrations are removed on success, refusal or cancellation.
+/// `Interrupted` if the calling task is killed: the gate is taken for as long
+/// as a reset of the GPU lasts.
 pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsError> {
     let state = placement_state(card)?;
     // Only a caller that sleeps on the mutex needs a device-loss wakeup.
@@ -1672,7 +1675,7 @@ pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsE
         id: NEXT_PLACEMENT_WAITER.fetch_add(1, Ordering::Relaxed),
     };
     let mut acquire = core::pin::pin!(state.gate.lock());
-    core::future::poll_fn(|cx| {
+    killable(core::future::poll_fn(|cx| {
         if waiter.ready.arm(waiter.id, 1, cx.waker()).is_ready() {
             return core::task::Poll::Ready(Err(FsError::NoDevice));
         }
@@ -1688,8 +1691,9 @@ pub(crate) async fn lock_placement_live(card: u32) -> Result<PlacementGuard, FsE
             }
             core::task::Poll::Pending => core::task::Poll::Pending,
         }
-    })
+    }))
     .await
+    .unwrap_or(Err(FsError::Interrupted))
 }
 pub(crate) fn try_placement(card: u32) -> Option<PlacementGuard> {
     Some(PlacementGuard {
@@ -2029,7 +2033,7 @@ fn note_dumb_failure<T>(card: u32, bytes: u64, result: &Result<T, FsError>) {
 /// before it is refused with `NoSpace`.
 async fn create_async(state: &GemState, arg: usize) -> Result<u64, FsError> {
     let Some(card) = state.card else {
-        return create_locked(state, arg, None);
+        return report_create(arg, create_locked(state, arg, None)?);
     };
     ensure_placement_live(card)?;
     let req = parse_create(arg)?;
@@ -2072,7 +2076,13 @@ async fn create_async(state: &GemState, arg: usize) -> Result<u64, FsError> {
                 }
             }
         };
-        return finish_create(state, arg, object);
+        // A failed insert drops the object, which returns its memory (once a
+        // clear still queued for it is done: `VramClear`).
+        let handle = state.insert(object)?;
+        // The report may have to wait for its page, and other clients and a
+        // reset need the gate.
+        drop(gate);
+        return report_create(arg, handle);
     }
 }
 
@@ -2844,8 +2854,9 @@ fn create(state: &GemState, arg: usize) -> Result<u64, FsError> {
         Some(card) => Some(try_placement_live(card)?.ok_or(FsError::Busy)?),
         None => None,
     };
-    let result = create_locked(state, arg, gate.as_ref());
+    let handle = create_locked(state, arg, gate.as_ref());
     drop(gate);
+    let result = handle.and_then(|handle| report_create(arg, handle));
     note_create_failure(state, arg, &result);
     result
 }
@@ -3059,12 +3070,12 @@ fn place_vram(
 /// synchronous path of in-kernel callers; [`create_async`] is a user
 /// open's). Admission spans heap lookup, reservation and CARD_OBJECTS
 /// publication. A card-less software object has no device placement to
-/// exclude.
+/// exclude. The caller reports the new handle ([`report_create`]).
 fn create_locked(
     state: &GemState,
     arg: usize,
     gate: Option<&PlacementGuard>,
-) -> Result<u64, FsError> {
+) -> Result<u32, FsError> {
     if state.card != gate.map(PlacementGuard::card) {
         return Err(FsError::InvalidData);
     }
@@ -3073,7 +3084,7 @@ fn create_locked(
         Some(object) => object,
         None => req.object(state.card, GemPlacement::new_system(req.byte_len)?),
     };
-    finish_create(state, arg, object)
+    state.insert(object)
 }
 
 /// `amdgpu_gem_userptr_ioctl` on `drm_amdgpu_gem_userptr { addr, size,
@@ -3173,12 +3184,8 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// Give a new buffer a handle and report it.
-fn finish_create(state: &GemState, arg: usize, object: GemObject) -> Result<u64, FsError> {
-    // A failed insert drops the object, which returns its memory (once a
-    // clear still queued for it is done: `VramClear`).
-    let handle = state.insert(object)?;
-
+/// Report the handle of a new buffer. Never under the placement gate.
+fn report_create(arg: usize, handle: u32) -> Result<u64, FsError> {
     // `drm_amdgpu_gem_create_out`: handle, _pad.
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&handle.to_le_bytes());
@@ -3224,10 +3231,22 @@ fn wait_idle(state: &GemState, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// `amdgpu_gem_op_ioctl`.
+/// Whether the `padding` of a `drm_amdgpu_gem_op` is 0. Programs built before
+/// Linux 6.17 pass 16 bytes, without the last two fields, which then count as 0
+/// (`drm_ioctl`).
+fn op_padding_is_zero(cmd: u32, arg: usize) -> Result<bool, FsError> {
+    if drm_uapi::ioc_size(cmd) < 24 {
+        return Ok(true);
+    }
+    // SAFETY: as above.
+    let padding = unsafe { copy_in(arg.wrapping_add(20), 4)? };
+    Ok(padding.iter().all(|byte| *byte == 0))
+}
+
+/// `amdgpu_gem_op_ioctl`, by the 16 bytes that every caller passes.
 fn op(state: &GemState, arg: usize) -> Result<u64, FsError> {
     // SAFETY: as above.
-    let bytes = unsafe { copy_in(arg, 24)? };
+    let bytes = unsafe { copy_in(arg, 16)? };
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let which = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let value = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -3255,6 +3274,12 @@ fn op(state: &GemState, arg: usize) -> Result<u64, FsError> {
         // Linux records a preference here; validation applies it later.
         // Pinned objects retain their existing placement until unpinned.
         uapi::AMDGPU_GEM_OP_SET_PLACEMENT => {
+            if object.is_foreign() && value & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0 {
+                return Err(FsError::InvalidData);
+            }
+            if object.is_userptr() {
+                return Err(FsError::OperationNotPermitted);
+            }
             // Serialize policy changes with the allowed-domain check and
             // backing commit; logical sharing no longer pins a move.
             let _placement = object.placement.lock();
@@ -3306,7 +3331,12 @@ pub fn dispatch(cmd: u32, arg: usize, state: &GemState) -> Result<u64, FsError> 
         uapi::DRM_AMDGPU_GEM_CREATE => create(state, arg),
         uapi::DRM_AMDGPU_GEM_MMAP => mmap(state, arg),
         uapi::DRM_AMDGPU_GEM_WAIT_IDLE => wait_idle(state, arg),
-        uapi::DRM_AMDGPU_GEM_OP => op(state, arg),
+        uapi::DRM_AMDGPU_GEM_OP => {
+            if !op_padding_is_zero(cmd, arg)? {
+                return Err(FsError::InvalidData);
+            }
+            op(state, arg)
+        }
         uapi::DRM_AMDGPU_GEM_METADATA => metadata(state, arg),
         uapi::DRM_AMDGPU_GEM_USERPTR => userptr(state, arg),
         _ => Err(FsError::Unsupported),

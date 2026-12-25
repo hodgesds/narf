@@ -484,6 +484,15 @@ impl GtPlatform {
         (!self.is_gen12() && !matches!(self, Self::Gen9(_)))
             || matches!(self, Self::Gen12(Gen12Platform::Dg1))
     }
+    /// `vm->has_read_only`: graphics 11 and 12 write through a page table
+    /// entry that says read only (`gen8_ppgtt_create`).
+    pub const fn has_read_only_ptes(self) -> bool {
+        self.is_xe2()
+            || matches!(
+                self,
+                Self::Gen9(_) | Self::Integrated(Generation::Skylake | Generation::Broxton)
+            )
+    }
     /// `vm->total` for a full PPGTT: `BIT_ULL(RUNTIME_INFO->ppgtt_size)`.
     /// Elkhart Lake and Jasper Lake are 36-bit (`ehl_info`/`jsl_info` in
     /// `i915_pci.c`), still a four-level walk (`i915_vm_is_4lvl` is

@@ -90,6 +90,10 @@ impl LayerAccess {
 
     /// `inode_permission` on a directory of a layer.
     async fn dir(&self, dir: &dyn DirOps, want: AccessRequest) -> Result<(), FsError> {
+        // "Nobody gets write access to an immutable file."
+        if want.write && dir.dir_inode_flags() & crate::FS_IMMUTABLE_FL != 0 {
+            return Err(FsError::OperationNotPermitted);
+        }
         let Some(mounter) = &self.0 else {
             return Ok(());
         };
@@ -143,9 +147,12 @@ impl LayerAccess {
         self.dir(dir, want).await
     }
 
-    /// `check_sticky`: a name in `dir`, of something with the owners
-    /// `victim`, is removed or replaced.
+    /// `may_delete`, but for [`Self::modify`]: a name in `dir`, of something
+    /// with the owners `victim`, is removed or replaced.
     pub(crate) fn remove(&self, dir: &dyn DirOps, victim: (u32, u32)) -> Result<(), FsError> {
+        if dir.dir_inode_flags() & crate::FS_APPEND_FL != 0 {
+            return Err(FsError::OperationNotPermitted);
+        }
         let Some(mounter) = &self.0 else {
             return Ok(());
         };
