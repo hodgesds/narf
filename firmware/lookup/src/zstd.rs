@@ -13,9 +13,10 @@
 //!   dictionaries, and Linux's call passes none either).
 //! * The output buffer is reserved fallibly, once, at the declared size.
 //! * Decoding runs in 64 KiB steps, so for a frame that is not single-segment
-//!   the decoder holds at most one window plus one block (128 KiB) besides
-//!   the output. ruzstd enforces `Block_Maximum_Size` on every block
-//!   (RFC 8878 §3.1.1.2.4) and the window limit set here.
+//!   the decoder holds at most one window plus one block besides the
+//!   output. ruzstd enforces the window limit set here, and
+//!   `Block_Maximum_Size` (RFC 8878 §3.1.1.2.4, 128 KiB) on all of a block
+//!   but its literals, which are at most 1 MiB.
 //! * The frame must regenerate exactly the declared size, and its
 //!   `Content_Checksum`, when present, must match.
 //! * Only skippable frames may follow the frame. Linux's one-shot

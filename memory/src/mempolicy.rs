@@ -24,8 +24,12 @@
 //!   to the policy home node (or faulting CPU), then allowed fallbacks.
 //! - `MPOL_BIND` → restrict strictly to the nodemask, nearest-first;
 //!   only nodes in the mask are tried.
-//! - `MPOL_INTERLEAVE` → round-robin across the nodemask, advancing a
-//!   per-CPU counter each allocation.
+//! - `MPOL_INTERLEAVE` → the nodemask in turn, by the page's place in its
+//!   mapping, with nearest-by-distance fallback to any allowed node.
+//!
+//! An allocation that is not a fault's own (page cache, tmpfs through a system
+//! call, a copy-on-write break, `mlock` and `MAP_POPULATE`) asks the syscall
+//! layer for the policy instead ([`install_policy_hook`]).
 //!
 //! The active slot is **per-CPU** rather than per-task so the memory
 //! crate stays decoupled from the task/scheduler crates: the fault
@@ -34,7 +38,9 @@
 //! that never sets a policy leaves the slot at `MPOL_DEFAULT`, which
 //! reproduces today's local-first behavior exactly.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
 
@@ -51,6 +57,10 @@ enum Charge {
     CurrentTask,
     /// The caller, who knows whose page it is.
     ByCaller,
+    /// The allocator, for a copy-on-write break, which may take the reserve.
+    CowBreak,
+    /// The caller, for a page allocated as the kernel's own.
+    Kernel,
 }
 
 impl Charge {
@@ -58,6 +68,8 @@ impl Charge {
         match self {
             Charge::CurrentTask => AllocContext::User,
             Charge::ByCaller => AllocContext::UserUncharged,
+            Charge::CowBreak => AllocContext::UserReserve,
+            Charge::Kernel => AllocContext::Kernel,
         }
     }
 }
@@ -82,6 +94,10 @@ pub const MPOL_INTERLEAVE: u32 = 3;
 pub const MPOL_LOCAL: u32 = 4;
 pub const MPOL_PREFERRED_MANY: u32 = 5;
 pub const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
+/// Mode flags: the node mask names physical nodes, whatever the cpuset is, or
+/// places in the cpuset's own set.
+pub const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+pub const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
 
 /// Max CPUs whose active policy we track. A CPU index at or above this
 /// falls back to slot 0 (correctness-preserving).
@@ -137,10 +153,11 @@ pub struct Mempolicy {
     pub nodemask: u64,
     /// Hard allocation boundary (for example `cpuset.mems.effective`).
     pub allowed: u64,
-    /// Distance anchor for MPOL_BIND (`u32::MAX` = lowest masked node).
+    /// Distance anchor for MPOL_BIND and MPOL_PREFERRED_MANY (`u32::MAX` = the
+    /// CPU's own node).
     pub home_node: u32,
-    /// Position in the cycle of ordinary and weighted interleave: the page
-    /// number for a page fault, the task's sequence for hugetlb mappings.
+    /// Position in the cycle of ordinary and weighted interleave: the page's
+    /// place in its mapping, or the task's sequence for a page without one.
     pub interleave_index: u64,
 }
 
@@ -218,6 +235,20 @@ fn first_node(mask: u64) -> Option<usize> {
     } else {
         Some(mask.trailing_zeros() as usize)
     }
+}
+
+/// The node of `mask` nearest to `anchor`, `anchor` itself when it is in the
+/// mask; `None` for an empty mask.
+pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize> {
+    (0..MAX_NUMA_NODES)
+        .filter(|node| (mask >> node) & 1 != 0)
+        .min_by_key(|&node| distance_key(anchor, node))
+}
+
+/// What orders nodes by how near they are to `anchor`.
+fn distance_key(anchor: usize, node: usize) -> (bool, u32, usize) {
+    let from = anchor.min(MAX_NUMA_NODES - 1);
+    (node != anchor, frame::node_distance(from, node), node)
 }
 
 /// Resolve an ordinary interleave sequence position.
@@ -433,8 +464,12 @@ fn alloc_with(
     if allowed == 0 {
         return Err(FrameAllocError::Exhausted);
     }
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
     match policy.mode {
-        MPOL_BIND => alloc_bind(policy.nodemask & allowed, policy.home_node, charge),
+        MPOL_BIND => alloc_bind(policy.nodemask & allowed, anchor, charge),
         MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE => {
             let mask = if policy.nodemask == 0 {
                 allowed
@@ -446,11 +481,14 @@ fn alloc_with(
             } else {
                 interleave_pick(mask, policy.interleave_index)
             };
-            // Linux interleave falls back only within the policy
-            // nodemask. The unconstrained path used to spill to
-            // any node nearest-first, so cpuset users got stricter
-            // semantics than everyone else.
-            let result = alloc_preferred_within(node, mask, charge);
+            // The cycle only names the node to try first: `policy_nodemask`
+            // leaves the mask empty for both interleave modes, so a full node
+            // spills to the nearest one of the cpuset, in the policy or not.
+            let result = if unconstrained {
+                alloc_preferred(node, charge)
+            } else {
+                alloc_preferred_within(node, allowed, charge)
+            };
             if let Ok(allocated) = result {
                 // SAFETY: the topology hook is provided by the kernel and
                 // allocation returned a valid physical frame.
@@ -464,62 +502,152 @@ fn alloc_with(
             let preferred = policy.nodemask & allowed;
             let node = first_node(preferred).unwrap_or(local);
             if unconstrained {
-                u_alloc_on(node, charge)
+                alloc_preferred(node, charge)
             } else {
                 alloc_preferred_within(node, allowed, charge)
             }
         }
         MPOL_PREFERRED_MANY => {
-            let preferred = policy.nodemask & allowed;
-            let anchor = if policy.home_node == u32::MAX {
-                local
-            } else {
-                policy.home_node as usize
-            };
-            alloc_preferred_many(preferred, allowed, anchor, charge)
+            alloc_preferred_many(policy.nodemask & allowed, allowed, anchor, charge)
         }
         // DEFAULT and LOCAL mean local-first, but never outside cpuset.mems.
+        MPOL_LOCAL if unconstrained => alloc_preferred(local, charge),
         _ if unconstrained => u_alloc_on(local, charge),
         _ => alloc_preferred_within(local, allowed, charge),
     }
 }
 
+/// The node of `nodes` with memory that is nearest to `anchor`.
+fn node_to_reclaim(nodes: u64, anchor: usize) -> Option<usize> {
+    nearest_node(nodes & frame::online_node_mask(), anchor)
+}
+
+/// None of `nodes` has a page left. Ask the reclaimer of the one nearest to
+/// `anchor` for one: the error carries the ticket to wait for it with
+/// ([`crate::reclaim::wait_to_retry`], or a page fault's own wait), where Linux
+/// reclaims from the policy's nodes inside the allocation. Without memory on
+/// any of them there is nothing to wait for.
+fn nodes_full(nodes: u64, anchor: usize, charge: Charge) -> FrameAllocError {
+    // A copy-on-write break has other nodes to go to, so nobody dies for it.
+    let kill = !matches!(charge, Charge::CowBreak) && crate::reclaim::user_pressure_arms_oom();
+    node_to_reclaim(nodes, anchor)
+        .and_then(|node| crate::reclaim::request_reclaim_ticket(node, 1, kill))
+        .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// A page of a file was refused, and the error has come through a filesystem,
+/// which does not say why. Ask for room in the task's memory cgroup if that is
+/// full, or else on the nearest node of the policy that places the page, since a
+/// page freed anywhere else would not help the next try.
+fn request_room(of: PolicyOf) -> Option<crate::reclaim::ReclaimTicket> {
+    crate::memcg::request_reclaim_if_full().or_else(|| {
+        let kill = crate::reclaim::user_pressure_arms_oom();
+        crate::reclaim::request_reclaim_ticket(pressure_node(of), 1, kill)
+    })
+}
+
+/// Ask for room for the page at `va` of address space `space`, whose policy is
+/// the mapping's: shared memory, and a private copy of a file's page.
+pub(crate) fn request_mapping_room(space: u64, va: u64) -> Option<crate::reclaim::ReclaimTicket> {
+    request_room(PolicyOf::Mapping { space, va })
+}
+
+/// Ask for room for a page of a regular file's cache, which only the task's own
+/// policy places ([`alloc_cache_frame`]).
+pub fn request_cache_room() -> Option<crate::reclaim::ReclaimTicket> {
+    // The task's own policy, without taking a turn of its interleave cycle.
+    request_room(PolicyOf::File {
+        file: None,
+        position: 0,
+    })
+}
+
+fn pressure_node(of: PolicyOf) -> usize {
+    let policy = policy_of(of);
+    let local = frame::local_node();
+    let nodes = if policy.mode == MPOL_BIND {
+        policy.nodemask & policy.allowed
+    } else {
+        policy.allowed
+    };
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
+    node_to_reclaim(nodes, anchor).unwrap_or_else(|| frame::reclaim_node(local))
+}
+
+/// `nodes` in the order Linux's zonelist of `anchor` has them: `anchor` itself,
+/// then by distance.
+fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NODES]) -> &[usize] {
+    let mut count = 0usize;
+    for node in 0..MAX_NUMA_NODES {
+        if (nodes >> node) & 1 != 0 {
+            order[count] = node;
+            count += 1;
+        }
+    }
+    let order = &mut order[..count];
+    order.sort_unstable_by_key(|&node| distance_key(anchor, node));
+    order
+}
+
+/// Take a page from the first of `nodes` that has one. Each is given with the
+/// node a hit or a miss is counted against.
+fn alloc_first(
+    nodes: impl Iterator<Item = (usize, usize)>,
+    anchor: usize,
+    charge: Charge,
+) -> Result<PhysFrame, FrameAllocError> {
+    let mut full = 0u64;
+    let mut pressure = None;
+    for (node, preferred) in nodes {
+        match u_alloc_strict(node, preferred, charge) {
+            Ok(frame) => return Ok(frame),
+            // The task's memory cgroup has no room, which is so on every node.
+            Err(FrameAllocError::ReservePressure(ticket)) if ticket.memcg => {
+                return Err(FrameAllocError::ReservePressure(ticket));
+            }
+            // This node's zone is down to its reserve. Another node may have
+            // its memory in the other zone.
+            Err(error @ FrameAllocError::ReservePressure(_)) => {
+                pressure = pressure.or(Some(error));
+            }
+            Err(_) => {}
+        }
+        full |= 1 << node;
+    }
+    Err(pressure.unwrap_or_else(|| nodes_full(full, anchor, charge)))
+}
+
+/// The nodes of `preferred`, then the rest of `allowed`, each nearest first
+/// (`alloc_pages_preferred_many`).
 fn alloc_preferred_many(
     preferred: u64,
     allowed: u64,
     anchor: usize,
     charge: Charge,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let mut candidates = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if (preferred >> node) & 1 != 0 {
-            candidates[count] = node;
-            count += 1;
-        }
+    let (mut first, mut rest) = ([0usize; MAX_NUMA_NODES], [0usize; MAX_NUMA_NODES]);
+    let first = nodes_by_distance(preferred, anchor, &mut first);
+    let rest = nodes_by_distance(allowed & !preferred, anchor, &mut rest);
+    let nodes = first
+        .iter()
+        .map(|&node| (node, node))
+        .chain(rest.iter().map(|&node| (node, anchor)));
+    alloc_first(nodes, anchor, charge)
+}
+
+/// Allocate on `node`, or else on the nearest node with room, where no cpuset
+/// limits the task. The default zone's own fallback passes over a node whose
+/// memory is all below 4 GiB, which a policy can name all the same.
+fn alloc_preferred(node: usize, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let online = frame::online_node_mask();
+    if online == 0 || frame::strict_zone(node) == frame::default_zone() {
+        u_alloc_on(node, charge)
+    } else {
+        alloc_preferred_within(node, online, charge)
     }
-    candidates[..count].sort_unstable_by_key(|&node| (frame::node_distance(anchor, node), node));
-    for &node in &candidates[..count] {
-        match u_alloc_strict(node, node, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    for node in 0..MAX_NUMA_NODES {
-        if (allowed >> node) & 1 != 0 && (preferred >> node) & 1 == 0 {
-            match u_alloc_strict(node, anchor, charge) {
-                Ok(frame) => return Ok(frame),
-                Err(error @ FrameAllocError::ReservePressure(_)) => {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    Err(FrameAllocError::Exhausted)
 }
 
 /// Allocate on `preferred` when allowed, then try the remaining allowed
@@ -529,85 +657,23 @@ fn alloc_preferred_within(
     allowed: u64,
     charge: Charge,
 ) -> Result<PhysFrame, FrameAllocError> {
-    if preferred < MAX_NUMA_NODES && (allowed >> preferred) & 1 != 0 {
-        match u_alloc_strict(preferred, preferred, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    let mut rest = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if node != preferred && (allowed >> node) & 1 != 0 {
-            rest[count] = node;
-            count += 1;
-        }
-    }
-    rest[..count].sort_unstable_by_key(|&node| (frame::node_distance(preferred, node), node));
-    for &node in &rest[..count] {
-        {
-            match u_alloc_strict(node, preferred, charge) {
-                Ok(frame) => return Ok(frame),
-                Err(error @ FrameAllocError::ReservePressure(_)) => {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    Err(FrameAllocError::Exhausted)
+    let mut order = [0usize; MAX_NUMA_NODES];
+    let nodes = nodes_by_distance(allowed, preferred, &mut order);
+    alloc_first(
+        nodes.iter().map(|&node| (node, preferred)),
+        preferred,
+        charge,
+    )
 }
 
-/// MPOL_BIND: try only nodes set in `mask`, nearest-first by distance
-/// from the lowest masked node. Never spills outside the mask.
-fn alloc_bind(mask: u64, home_node: u32, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
-    let Some(first) = first_node(mask) else {
-        // An empty BIND mask allocates nowhere; it must not
-        // degrade to anywhere (MPOL_F_STATIC_NODES relies on it).
-        return Err(FrameAllocError::Exhausted);
-    };
-    let anchor = if home_node == u32::MAX {
-        first
-    } else {
-        (home_node as usize).min(MAX_NUMA_NODES - 1)
-    };
-    let mut candidates = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if (mask >> node) & 1 != 0 {
-            candidates[count] = node;
-            count += 1;
-        }
-    }
-    for i in 1..count {
-        let mut j = i;
-        while j > 0 {
-            let a = candidates[j - 1];
-            let b = candidates[j];
-            let da = frame::node_distance(anchor, a);
-            let db = frame::node_distance(anchor, b);
-            if db < da || (db == da && b < a) {
-                candidates.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    let preferred = candidates[0];
-    for &node in &candidates[..count] {
-        match u_alloc_strict(node, preferred, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    Err(FrameAllocError::Exhausted)
+/// MPOL_BIND: only the nodes set in `mask`, the nearest to `anchor` first: the
+/// home node, or the CPU's own (`policy_nodemask`). An empty mask allocates
+/// nowhere; it must not degrade to anywhere (MPOL_F_STATIC_NODES relies on it).
+fn alloc_bind(mask: u64, anchor: usize, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let mut order = [0usize; MAX_NUMA_NODES];
+    let nodes = nodes_by_distance(mask, anchor, &mut order);
+    let preferred = nodes.first().copied().unwrap_or(anchor);
+    alloc_first(nodes.iter().map(|&node| (node, preferred)), anchor, charge)
 }
 
 /// Allocate honoring the **current CPU's active policy**. This is the
@@ -636,3 +702,413 @@ fn alloc_policied(local: usize, ahead: u64, charge: Charge) -> Result<PhysFrame,
     policy.interleave_index = policy.interleave_index.wrapping_add(ahead);
     alloc_with(policy, local, charge)
 }
+
+/// Whose policy an allocation follows that is not a page fault's with a
+/// published one ([`set_active`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PolicyOf {
+    /// The mapping at `va` of address space `space`, else the task's own
+    /// (`get_vma_policy`).
+    Mapping { space: u64, va: u64 },
+    /// The policy `file` has for this page of a shared-memory file, else the
+    /// task's own, at this interleave position (`shmem_get_pgoff_policy`).
+    File {
+        file: Option<RangePolicy>,
+        position: u64,
+    },
+    /// The task's own, for a page without a mapping: it takes the task's
+    /// running interleave position (`interleave_nodes`).
+    Task,
+}
+
+/// A policy as `mbind(2)` was given it: the mode with its flags, the user's
+/// node mask, and the home node (`u32::MAX` for none).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RangePolicy {
+    pub mode: u32,
+    pub nodemask: u64,
+    pub home_node: u32,
+}
+
+/// Pages `[start, end)` of a shared-memory file and their policy.
+#[derive(Copy, Clone, Debug)]
+struct PolicyRange {
+    start: u64,
+    end: u64,
+    policy: RangePolicy,
+}
+
+/// The policies of a shared-memory file (Linux `struct shared_policy`), by
+/// page. `mbind` of a mapping of the file sets them, every mapping of it in
+/// any process follows them, and they last as long as the file does.
+#[derive(Debug)]
+pub struct SharedPolicy {
+    /// In file order, never overlapping, and neighbours differ. A change
+    /// makes a new list with interrupts on and only puts it here under the lock.
+    ranges: narf_lib::sync::IrqSafeSpinLock<Option<Arc<Vec<PolicyRange>>>>,
+}
+
+/// Some file has, or had, a policy. Raised before the first one is there, and
+/// never lowered.
+static SHARED_POLICY_POSSIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether any shared-memory file can have a policy of its own: from `mbind`, or
+/// from the `mpol=` option of a tmpfs mount.
+#[inline]
+pub fn shared_policy_possible() -> bool {
+    SHARED_POLICY_POSSIBLE.load(Ordering::Acquire)
+}
+
+/// A shared-memory file cannot take another policy: there is no memory for it,
+/// or the file has [`SharedPolicy::MAX_RANGES`] (`-ENOMEM`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SharedPolicyFull;
+
+impl SharedPolicy {
+    /// How many ranges with a policy of their own a file can have. Linux takes
+    /// what the kernel's memory holds, at one range for each mapping that
+    /// `mbind` has split, of which a process has `vm.max_map_count` (65530).
+    pub const MAX_RANGES: usize = 65536;
+
+    pub const fn new() -> Self {
+        Self {
+            ranges: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
+
+    /// The policy of page `index` (`mpol_shared_policy_lookup`).
+    pub fn at(&self, index: u64) -> Option<RangePolicy> {
+        let guard = self.ranges.lock();
+        let ranges = guard.as_ref()?;
+        let found = ranges.partition_point(|range| range.end <= index);
+        ranges
+            .get(found)
+            .filter(|range| range.start <= index)
+            .map(|range| range.policy)
+    }
+
+    /// Give pages `[start, end)` the policy `policy`, or none
+    /// (`mpol_set_shared_policy`).
+    pub fn set(
+        &self,
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<(), SharedPolicyFull> {
+        if start >= end {
+            return Ok(());
+        }
+        if policy.is_some() {
+            SHARED_POLICY_POSSIBLE.store(true, Ordering::Release);
+        }
+        loop {
+            let old = self.ranges.lock().clone();
+            let next = match &old {
+                Some(ranges) => Self::with_range(ranges, start, end, policy)?,
+                None => Self::with_range(&[], start, end, policy)?,
+            };
+            let next = (!next.is_empty()).then(|| Arc::new(next));
+            let mut current = self.ranges.lock();
+            let unchanged = match (current.as_ref(), old.as_ref()) {
+                (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                let replaced = core::mem::replace(&mut *current, next);
+                // The list is freed with the lock let go.
+                drop(current);
+                drop(replaced);
+                return Ok(());
+            }
+            // Another `mbind` came first: apply this one to its result.
+        }
+    }
+
+    /// How many ranges of pages have a policy.
+    #[doc(hidden)]
+    pub fn range_count(&self) -> usize {
+        self.ranges.lock().as_ref().map_or(0, |ranges| ranges.len())
+    }
+
+    /// `ranges` with `[start, end)` given to `policy`: what it overlaps is cut
+    /// (`shared_policy_replace`), and equal neighbours become one.
+    fn with_range(
+        ranges: &[PolicyRange],
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<Vec<PolicyRange>, SharedPolicyFull> {
+        let first = ranges.partition_point(|range| range.end <= start);
+        let last = ranges.partition_point(|range| range.start < end);
+        let cut = &ranges[first..last];
+        let left = cut
+            .first()
+            .filter(|range| range.start < start)
+            .map(|range| PolicyRange {
+                end: start,
+                ..*range
+            });
+        let right = cut
+            .last()
+            .filter(|range| range.end > end)
+            .map(|range| PolicyRange {
+                start: end,
+                ..*range
+            });
+        let own = policy.map(|policy| PolicyRange { start, end, policy });
+        let mut next: Vec<PolicyRange> = Vec::new();
+        next.try_reserve_exact(ranges.len() - cut.len() + 3)
+            .map_err(|_| SharedPolicyFull)?;
+        next.extend_from_slice(&ranges[..first]);
+        let after = ranges.get(last).copied();
+        for range in [left, own, right, after].into_iter().flatten() {
+            match next.last_mut() {
+                Some(before) if before.end == range.start && before.policy == range.policy => {
+                    before.end = range.end;
+                }
+                _ => next.push(range),
+            }
+        }
+        next.extend_from_slice(ranges.get(last + 1..).unwrap_or_default());
+        if next.len() > Self::MAX_RANGES {
+            return Err(SharedPolicyFull);
+        }
+        Ok(next)
+    }
+}
+
+impl Default for SharedPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The syscall layer's policy tables, which know the current task.
+static POLICY_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the lookup of the current task's policies. It answers
+/// [`Mempolicy::DEFAULT`] when neither a policy nor a cpuset applies, may be
+/// called under a file's lock, and must not allocate from this module.
+pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy) {
+    POLICY_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// `fn(space, bottom, new_bottom)`: the stack mapping of address space `space`
+/// that began at `bottom` begins at `new_bottom` now.
+pub type StackGrowthHook = fn(u64, u64, u64);
+
+static STACK_GROWTH_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what keeps a stack's memory policy with it when it grows. It is called
+/// under the address space's VMA transaction.
+pub fn install_stack_growth_hook(hook: StackGrowthHook) {
+    STACK_GROWTH_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Tell the syscall layer about a stack that grew ([`StackGrowthHook`]).
+pub(crate) fn stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    let v = STACK_GROWTH_HOOK.load(Ordering::Acquire);
+    if v != 0 {
+        // SAFETY: only `install_stack_growth_hook` stores here, a
+        // `StackGrowthHook`.
+        let hook: StackGrowthHook = unsafe { core::mem::transmute(v) };
+        hook(space, bottom, new_bottom);
+    }
+}
+
+fn policy_of(of: PolicyOf) -> Mempolicy {
+    let v = POLICY_HOOK.load(Ordering::Acquire);
+    if v == 0 {
+        return Mempolicy::DEFAULT;
+    }
+    // SAFETY: only `install_policy_hook` stores here, a
+    // `fn(PolicyOf) -> Mempolicy`.
+    let f: fn(PolicyOf) -> Mempolicy = unsafe { core::mem::transmute(v) };
+    f(of)
+}
+
+fn alloc_by(policy: Mempolicy, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let local = frame::local_node();
+    if policy == Mempolicy::DEFAULT {
+        u_alloc_on(local, charge)
+    } else {
+        alloc_with(policy, local, charge)
+    }
+}
+
+/// A page-cache page (Linux `filemap_alloc_folio`). It follows the task's own
+/// policy even in a page fault: a range policy does not reach the cache of a
+/// regular file. The caller charges it.
+pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)
+}
+
+/// [`alloc_cache_frame`] for a block of `1 << order` pages. The policy's node
+/// is asked first, and a block outside a binding or the cpuset is refused, as
+/// if there were none: the caller goes on without a cached block.
+pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::Task);
+    let local = frame::local_node();
+    if policy == Mempolicy::DEFAULT {
+        return frame::alloc_pages_on(local, order);
+    }
+    let nodes = policy.nodemask & policy.allowed;
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
+    let (first, bound) = match policy.mode {
+        MPOL_BIND => (nearest_node(nodes, anchor), nodes),
+        MPOL_PREFERRED_MANY => (nearest_node(nodes, anchor), policy.allowed),
+        MPOL_PREFERRED => (first_node(nodes), policy.allowed),
+        MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE if nodes != 0 => {
+            let weighted = policy.mode == MPOL_WEIGHTED_INTERLEAVE;
+            (
+                Some(interleave_node_at(nodes, weighted, policy.interleave_index)),
+                policy.allowed,
+            )
+        }
+        _ => (nearest_node(policy.allowed, local), policy.allowed),
+    };
+    let first = first.unwrap_or(local);
+    let block = frame::alloc_pages_on_zoned(first, frame::strict_zone(first), order)?;
+    // SAFETY: the kernel provides the topology hook, and the allocation
+    // returned a valid physical frame.
+    let node = unsafe { frame::narf_phys_node(block.start_address().raw()) };
+    if (bound >> node) & 1 == 0 {
+        frame::free_pages(block, order);
+        return Err(FrameAllocError::Exhausted);
+    }
+    Ok(block)
+}
+
+/// The page at interleave position `position` of a tmpfs file or a memfd,
+/// under the policy `file` the file has for it, else the task's. The caller
+/// charges it.
+pub(crate) fn alloc_shmem_frame(
+    file: Option<RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::File { file, position }),
+        Charge::ByCaller,
+    )
+}
+
+/// The page at `index` of shared anonymous memory. The caller charges it.
+pub fn alloc_shared_anonymous_frame(
+    file: Option<RangePolicy>,
+    index: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::File {
+            file,
+            position: index,
+        }),
+        Charge::Kernel,
+    )
+}
+
+/// The copy a write to a shared private page at `va` makes (Linux
+/// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the
+/// policy allows, the first try fails with the ticket of a reclaim cycle there.
+/// The caller waits for that and asks again with `waited`; then the copy comes
+/// from any node if it must. Linux would go on to its OOM killer there, and
+/// refusing the write would kill the writer with SIGSEGV.
+pub(crate) fn alloc_cow_frame(
+    space: u64,
+    va: u64,
+    waited: bool,
+) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::Mapping { space, va });
+    match alloc_by(policy, Charge::CowBreak) {
+        Ok(copy) => Ok(copy),
+        Err(error @ FrameAllocError::ReservePressure(_)) if !waited => Err(error),
+        Err(_) => u_alloc_on(frame::local_node(), Charge::CowBreak),
+    }
+}
+
+/// The page a private mapping of a file keeps at `va` of address space `space`
+/// (`do_cow_fault` → `vma_alloc_folio`).
+pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(policy_of(PolicyOf::Mapping { space, va }), Charge::Kernel)
+}
+
+/// The page of a mapping that `mmap` fills before it is there, at interleave
+/// position `position`. A new VMA has no policy of its own, so it is `own`, the
+/// one a shared-memory file has for the page (`vm_ops->get_policy`), or else the
+/// task's, whatever was mapped at the address before. `file`: a private copy of
+/// a file's page, which no memory cgroup is charged for.
+pub fn alloc_new_mapping_frame(
+    own: Option<RangePolicy>,
+    position: u64,
+    file: bool,
+) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::File {
+        file: own,
+        position,
+    });
+    let charge = if file {
+        Charge::Kernel
+    } else {
+        Charge::CurrentTask
+    };
+    alloc_by(policy, charge)
+}
+
+/// One page of a batch that fills a mapping ahead of its faults: each goes
+/// where a fault at its own address `va` would put it.
+pub(crate) fn alloc_demand_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::Mapping { space, va }),
+        Charge::CurrentTask,
+    )
+}
+
+/// The anonymous page at `va` of address space `space` that a system call fills
+/// without a fault. It asks for the policy here: the published one belongs to
+/// the CPU, and a system call can be moved to another one meanwhile.
+pub(crate) fn alloc_filled_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    let policy = match policy_of(PolicyOf::Mapping { space, va }) {
+        Mempolicy::DEFAULT => active(),
+        policy => policy,
+    };
+    alloc_by(policy, Charge::CurrentTask)
+}
+
+/// Run `fault`, which demand-allocates the page at `va` of address space
+/// `space`, under that mapping's policy, as the page-fault path does.
+pub(crate) fn with_mapping_policy<R>(space: u64, va: u64, fault: impl FnOnce() -> R) -> R {
+    set_active(policy_of(PolicyOf::Mapping { space, va }));
+    let result = fault();
+    clear_active();
+    result
+}
+
+/// A binding with every node full names the node to wait for, so that a fault
+/// waits for room there and tries again. Nodes without memory give nothing to
+/// wait for.
+#[cfg(feature = "kernel-test")]
+fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let node = frame::online_node_mask().trailing_zeros() as usize;
+    // The request stays for the node's reclaimer: a task may have joined its own
+    // to it. It is for one page, and lets nobody be killed without a waiter.
+    let ticket = match nodes_full(1 << node, node, Charge::CurrentTask) {
+        FrameAllocError::ReservePressure(ticket) => ticket,
+        _ => return TestResult::Fail("a full node with memory gave no ticket"),
+    };
+    if ticket.node != node || ticket.memcg {
+        return TestResult::Fail("the ticket is for another node, or for a cgroup");
+    }
+    let empty = MAX_NUMA_NODES - 1;
+    if frame::node_total(empty) == 0
+        && nodes_full(1 << empty, node, Charge::CurrentTask) != FrameAllocError::Exhausted
+    {
+        return TestResult::Fail("a node without memory was asked for some");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory", smoke_mempolicy_full_binding_waits_for_its_node);

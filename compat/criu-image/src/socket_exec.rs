@@ -34,9 +34,11 @@
 //! dup-fd sockets, and GPU/io_uring/BPF fds refuse by name in
 //! the planner and have no operation here; the plan and seam
 //! list are revalidated before the first OS call so a
-//! hand-built plan cannot smuggle one past. Fork/stdio/
-//! signals/resume remain the #4157 production backend, which
-//! calls this executor for its `CreateSocket` steps.
+//! hand-built plan cannot smuggle one past. The #4157
+//! production backend ([`crate::production`]) calls the
+//! per-socket entry point for each `CreateSocket` step
+//! inside the forked child, after validating the whole
+//! socket plan before the fork.
 //!
 //! [`LinuxSocketOs`] is the Linux-ABI binding (raw x86_64
 //! syscalls, no libc): the restorer runs as a Linux-ABI
@@ -371,50 +373,33 @@ pub fn execute_sockets<O: SocketOs>(
     os: &mut O,
 ) -> (SocketExecJournal, Result<(), SocketExecError<O::Error>>) {
     let mut journal = SocketExecJournal::default();
-    match execute_inner(plan, os, &mut journal) {
-        Ok(()) => (journal, Ok(())),
-        Err(e) => {
-            // Unwind exactly what completed, reverse order:
-            // unlink pathname unix sockets this execution
-            // bound, close created sockets. A pathname whose
-            // bind failed (pre-existing path) is not in
-            // `bound` and is never unlinked.
-            for socket in plan
-                .sockets
-                .sockets
-                .iter()
-                .filter(|s| journal.bound.contains(&s.fd))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                if let PlannedSocketKind::UnixListener { name, .. }
-                | PlannedSocketKind::UnixBound { name, .. } = &socket.kind
-                {
-                    if !name.is_empty() && name[0] != 0 {
-                        os.unlink_path(name);
-                    }
-                }
-            }
-            for fd in journal.created.iter().rev() {
-                os.close(*fd);
-            }
-            journal.unwound = !journal.created.is_empty();
-            (journal, Err(e))
+    let result = validate_socket_plan(plan).and_then(|ordered| {
+        for socket in &ordered {
+            create_one_socket(socket, os, &mut journal)?;
         }
+        Ok(())
+    });
+    if let Err(e) = result {
+        unwind_sockets(plan, os, &mut journal);
+        return (journal, Err(e));
     }
+    (journal, Ok(()))
 }
 
-fn execute_inner<O: SocketOs>(
+/// Revalidate the whole socket plan (seams, stdio
+/// refusals, fd collisions, dup ids, each socket's shape,
+/// exact seam sequence) before any OS call, returning the
+/// sockets in fd order. The production backend runs this
+/// before forking so a hand-built plan refuses with no
+/// child to kill.
+pub(crate) fn validate_socket_plan<E>(
     plan: &RestorePlan,
-    os: &mut O,
-    journal: &mut SocketExecJournal,
-) -> Result<(), SocketExecError<O::Error>> {
+) -> Result<Vec<PlannedSocket>, SocketExecError<E>> {
     validate_seams(plan).map_err(|m| refused(alloc::format!("{m}")))?;
     for entry in &plan.stdio {
         refuse_seam_fd(entry.fd, entry.fd_type)?;
     }
-    let mut ordered: Vec<&PlannedSocket> = plan.sockets.sockets.iter().collect();
+    let mut ordered: Vec<PlannedSocket> = plan.sockets.sockets.clone();
     ordered.sort_by_key(|s| s.fd);
     for (i, socket) in ordered.iter().enumerate() {
         if plan.stdio.iter().any(|e| e.fd == socket.fd)
@@ -452,105 +437,152 @@ fn execute_inner<O: SocketOs>(
         })
         .cloned()
         .collect();
-    if seam_socket_ops != expected_seam_ops(&ordered) {
+    if seam_socket_ops != expected_seam_ops(&ordered.iter().collect::<Vec<_>>()) {
         return Err(refused(String::from(
             "seam socket operations disagree with the socket plan",
         )));
     }
 
-    for socket in &ordered {
-        let (family, base_type, proto, binds, backlog, shutdown) = shape(socket);
-        os.create(family, base_type | socket.sock_flags, proto, socket.fd)
+    Ok(ordered)
+}
+
+/// Create one planned socket at its exact fd: v6only
+/// before bind, bind + sockname verification, listen,
+/// recorded shutdown. The socket is re-checked here so a
+/// hand-built one cannot bypass the planner's refusals.
+/// On failure the caller unwinds via [`unwind_sockets`]
+/// (the journal records exactly what completed).
+pub(crate) fn create_one_socket<O: SocketOs>(
+    socket: &PlannedSocket,
+    os: &mut O,
+    journal: &mut SocketExecJournal,
+) -> Result<(), SocketExecError<O::Error>> {
+    check_socket(socket)?;
+
+    let (family, base_type, proto, binds, backlog, shutdown) = shape(socket);
+    os.create(family, base_type | socket.sock_flags, proto, socket.fd)
+        .map_err(|source| SocketExecError::Os {
+            op: "create",
+            source,
+        })?;
+    journal.created.push(socket.fd);
+    if let Some(on) = socket.v6only {
+        os.set_v6only(socket.fd, on)
             .map_err(|source| SocketExecError::Os {
-                op: "create",
+                op: "set IPV6_V6ONLY",
                 source,
             })?;
-        journal.created.push(socket.fd);
-        if let Some(on) = socket.v6only {
-            os.set_v6only(socket.fd, on)
-                .map_err(|source| SocketExecError::Os {
-                    op: "set IPV6_V6ONLY",
-                    source,
-                })?;
-        }
-        if binds {
-            match &socket.kind {
-                PlannedSocketKind::TcpListener {
-                    family, addr, port, ..
-                }
-                | PlannedSocketKind::TcpBound {
-                    family, addr, port, ..
-                }
-                | PlannedSocketKind::UdpBound {
-                    family, addr, port, ..
-                } => {
-                    os.bind_inet(socket.fd, *family, addr, *port)
-                        .map_err(|source| SocketExecError::Os { op: "bind", source })?;
-                    journal.bound.push(socket.fd);
-                    // Read the bound name back: resuming with
-                    // a different endpoint than recorded is a
-                    // different socket, however bind reported.
-                    let (got_family, got_addr, got_port) =
-                        os.sockname_inet(socket.fd)
-                            .map_err(|source| SocketExecError::Os {
-                                op: "getsockname",
-                                source,
-                            })?;
-                    let want_words = if *family == AF_INET { 1 } else { 4 };
-                    let mut want_addr = alloc::vec![0u32; want_words];
-                    want_addr[..addr.len()].copy_from_slice(addr);
-                    if got_family != *family || got_port != *port || got_addr != want_addr {
-                        return Err(refused(alloc::format!(
-                            "fd {}: bound inet name (family {got_family}, \
+    }
+    if binds {
+        match &socket.kind {
+            PlannedSocketKind::TcpListener {
+                family, addr, port, ..
+            }
+            | PlannedSocketKind::TcpBound {
+                family, addr, port, ..
+            }
+            | PlannedSocketKind::UdpBound {
+                family, addr, port, ..
+            } => {
+                os.bind_inet(socket.fd, *family, addr, *port)
+                    .map_err(|source| SocketExecError::Os { op: "bind", source })?;
+                journal.bound.push(socket.fd);
+                // Read the bound name back: resuming with
+                // a different endpoint than recorded is a
+                // different socket, however bind reported.
+                let (got_family, got_addr, got_port) =
+                    os.sockname_inet(socket.fd)
+                        .map_err(|source| SocketExecError::Os {
+                            op: "getsockname",
+                            source,
+                        })?;
+                let want_words = if *family == AF_INET { 1 } else { 4 };
+                let mut want_addr = alloc::vec![0u32; want_words];
+                want_addr[..addr.len()].copy_from_slice(addr);
+                if got_family != *family || got_port != *port || got_addr != want_addr {
+                    return Err(refused(alloc::format!(
+                        "fd {}: bound inet name (family {got_family}, \
                              addr {got_addr:?}, port {got_port}) disagrees \
                              with the recorded bind (family {family}, \
                              addr {want_addr:?}, port {port})",
-                            socket.fd
-                        )));
-                    }
-                }
-                PlannedSocketKind::UnixListener { name, .. }
-                | PlannedSocketKind::UnixBound { name, .. } => {
-                    os.bind_unix(socket.fd, name)
-                        .map_err(|source| SocketExecError::Os { op: "bind", source })?;
-                    journal.bound.push(socket.fd);
-                    let got =
-                        os.sockname_unix(socket.fd)
-                            .map_err(|source| SocketExecError::Os {
-                                op: "getsockname",
-                                source,
-                            })?;
-                    if got != *name {
-                        return Err(refused(alloc::format!(
-                            "fd {}: bound unix name {got:?} disagrees with \
-                             the recorded name {name:?}",
-                            socket.fd
-                        )));
-                    }
-                }
-                PlannedSocketKind::TcpUnconnected { .. } | PlannedSocketKind::UdpUnbound { .. } => {
-                    unreachable!("binds is false")
+                        socket.fd
+                    )));
                 }
             }
-        }
-        if let Some(backlog) = backlog {
-            os.listen(socket.fd, backlog)
-                .map_err(|source| SocketExecError::Os {
-                    op: "listen",
-                    source,
-                })?;
-            journal.listening.push(socket.fd);
-        }
-        if shutdown != 0 {
-            os.shutdown(socket.fd, shutdown)
-                .map_err(|source| SocketExecError::Os {
-                    op: "shutdown",
-                    source,
-                })?;
-            journal.shutdown_applied.push(socket.fd);
+            PlannedSocketKind::UnixListener { name, .. }
+            | PlannedSocketKind::UnixBound { name, .. } => {
+                os.bind_unix(socket.fd, name)
+                    .map_err(|source| SocketExecError::Os { op: "bind", source })?;
+                journal.bound.push(socket.fd);
+                let got = os
+                    .sockname_unix(socket.fd)
+                    .map_err(|source| SocketExecError::Os {
+                        op: "getsockname",
+                        source,
+                    })?;
+                if got != *name {
+                    return Err(refused(alloc::format!(
+                        "fd {}: bound unix name {got:?} disagrees with \
+                             the recorded name {name:?}",
+                        socket.fd
+                    )));
+                }
+            }
+            PlannedSocketKind::TcpUnconnected { .. } | PlannedSocketKind::UdpUnbound { .. } => {
+                unreachable!("binds is false")
+            }
         }
     }
+    if let Some(backlog) = backlog {
+        os.listen(socket.fd, backlog)
+            .map_err(|source| SocketExecError::Os {
+                op: "listen",
+                source,
+            })?;
+        journal.listening.push(socket.fd);
+    }
+    if shutdown != 0 {
+        os.shutdown(socket.fd, shutdown)
+            .map_err(|source| SocketExecError::Os {
+                op: "shutdown",
+                source,
+            })?;
+        journal.shutdown_applied.push(socket.fd);
+    }
     Ok(())
+}
+
+/// Unwind exactly what completed, reverse order: unlink
+/// pathname unix sockets this execution bound, close
+/// created sockets. A pathname whose bind failed
+/// (pre-existing path) is not in `bound` and is never
+/// unlinked; abstract names are never unlinked.
+pub(crate) fn unwind_sockets<O: SocketOs>(
+    plan: &RestorePlan,
+    os: &mut O,
+    journal: &mut SocketExecJournal,
+) {
+    for socket in plan
+        .sockets
+        .sockets
+        .iter()
+        .filter(|s| journal.bound.contains(&s.fd))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if let PlannedSocketKind::UnixListener { name, .. }
+        | PlannedSocketKind::UnixBound { name, .. } = &socket.kind
+        {
+            if !name.is_empty() && name[0] != 0 {
+                os.unlink_path(name);
+            }
+        }
+    }
+    for fd in journal.created.iter().rev() {
+        os.close(*fd);
+    }
+    journal.unwound = !journal.created.is_empty();
 }
 
 #[cfg(test)]

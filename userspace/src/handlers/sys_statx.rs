@@ -398,13 +398,17 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // object is not a mount root, and sets the value bit only for the root of
     // the visible mount. systemd 258 uses this attribute (rather than an
     // extra mountinfo scan) for its early API-filesystem mount probe.
+    // `vfs_getattr_nosec` advertises automounts and DAX likewise, which no
+    // inode here has.
     let out = Statx {
         stx_blksize: 4096,
-        stx_attributes: if is_mount_root {
-            STATX_ATTR_MOUNT_ROOT
-        } else {
-            0
-        },
+        // `STATX_ATTR_IMMUTABLE` and the like have the bits of `FS_*_FL`.
+        stx_attributes: u64::from(attrs.flags.unwrap_or(0) & attrs.statx_flags)
+            | if is_mount_root {
+                STATX_ATTR_MOUNT_ROOT
+            } else {
+                0
+            },
         stx_mode: mode_word,
         stx_size: s.size,
         stx_blocks: s.blocks,
@@ -426,7 +430,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // `st_dev` split into the major/minor statx reports separately.
         stx_dev_major: ((attrs.dev >> 8) & 0xfff) as u32,
         stx_dev_minor: ((attrs.dev & 0xff) | ((attrs.dev >> 12) & !0xff)) as u32,
-        stx_attributes_mask: STATX_ATTR_MOUNT_ROOT,
+        stx_attributes_mask: u64::from(attrs.statx_flags)
+            | STATX_ATTR_AUTOMOUNT
+            | STATX_ATTR_MOUNT_ROOT
+            | STATX_ATTR_DAX,
         stx_mask: (filled
             & if mask == 0 {
                 filled

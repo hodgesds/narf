@@ -228,7 +228,8 @@ pub(super) fn fragment(
     Ok(bytes)
 }
 
-/// Encode an 802.3 Ethernet frame for transmission on the WFDMA data queue.
+/// Encode an Ethernet II or 802.3 frame for transmission on the WFDMA data
+/// queue. The hardware builds the 802.11 and LLC/SNAP headers.
 pub(super) fn ethernet(
     frame: &[u8],
     payload: u64,
@@ -340,14 +341,13 @@ fn ethernet_for(
     if token == 0 || token >= TOKEN_LIMIT || wcid >= 20 {
         return Err(Error::Bounds);
     }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype < 0x0600 {
-        return Err(Error::Bounds);
-    }
+    // `MT_TXD1_ETH_802_3`: the field after the addresses is an EtherType, not
+    // the length of an 802.3 frame.
+    let ethernet = u32::from(u16::from_be_bytes([frame[12], frame[13]]) >= 0x0600);
     let subtype = if qos { 8 } else { 0 };
     let mut words = [
         (frame.len() as u32 + 32) | (queue << 25),
-        (1 << 31) | (u32::from(tid) << 20) | (1 << 15) | u32::from(wcid),
+        (1 << 31) | (u32::from(tid) << 20) | (ethernet << 15) | u32::from(wcid),
         (2 << 4) | subtype,
         (1 << 28) | (15 << 11) | (u32::from(protected) << 1),
         0,
@@ -357,8 +357,10 @@ fn ethernet_for(
     ];
     if let Some(vif) = modern_vif {
         words[0] += (u32::from(vif.wmm()) * 4) << 25;
-        words[1] =
-            (u32::from(vif.omac()) << 25) | (u32::from(tid) << 21) | (1 << 20) | u32::from(wcid);
+        words[1] = (u32::from(vif.omac()) << 25)
+            | (u32::from(tid) << 21)
+            | (ethernet << 20)
+            | u32::from(wcid);
         words[6] = (1 << 4) | (1 << 3) | (1 << 2); // MSDU count, DIS_MAT, DAS.
         words[7] = 0;
     }
