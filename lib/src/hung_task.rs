@@ -76,6 +76,20 @@ static SLOTS: [Slot; MAX_BLOCKED] = [const {
 static OVERFLOWED: AtomicU64 = AtomicU64::new(0);
 static CURRENT_TASK_HOOK: AtomicUsize = AtomicUsize::new(0);
 static NOW_NS_HOOK: AtomicUsize = AtomicUsize::new(0);
+static WAIT_HOOK: crate::sync::OnceLock<fn(bool)> = crate::sync::OnceLock::new();
+
+/// Install, once, what is told that the running task begins (`true`) or ends a
+/// recorded wait: until then it sleeps uninterruptibly whenever it sleeps. It
+/// may not block or allocate.
+pub fn set_wait_hook(hook: fn(bool)) {
+    let _ = WAIT_HOOK.set(hook);
+}
+
+fn tell_wait(on: bool) {
+    if let Some(hook) = WAIT_HOOK.get() {
+        hook(on);
+    }
+}
 
 /// Install the hooks: `current_task` names the task being polled on this
 /// CPU (0 outside any task), `now_ns` reads the monotonic clock. Both run
@@ -174,6 +188,7 @@ impl BlockedWait {
             // Published last: a reader takes a slot only once this is set.
             slot.since_ns.store(now_ns().max(1), Ordering::Release);
             self.slot = index as u16;
+            tell_wait(true);
             return;
         }
         OVERFLOWED.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +203,7 @@ impl BlockedWait {
         slot.since_ns.store(0, Ordering::Relaxed);
         slot.owner.store(0, Ordering::Release);
         self.slot = NO_SLOT;
+        tell_wait(false);
     }
 
     /// Whether a wait is recorded.

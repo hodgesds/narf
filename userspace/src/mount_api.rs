@@ -639,6 +639,12 @@ pub fn build_fs_with_options(
     gid: u32,
 ) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
     crate::handlers::mount_types::register_mount_types();
+    // `get_fs_type` autoload (#3978): an unregistered explicit
+    // type loads its staged `fs-<name>` .ko first; root never
+    // reaches this path.
+    if narf_filesystem::lookup_fstype(fsname).is_none() {
+        narf_modules::request_fs_module(fsname);
+    }
     let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
         return Ok(None);
     };
@@ -1402,6 +1408,9 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
     // agree on which names exist ("" included — it names no filesystem).
     let (uid, gid) = crate::handlers::current_fs_ids();
     crate::handlers::mount_types::register_mount_types();
+    if narf_filesystem::lookup_fstype(&fsname).is_none() {
+        narf_modules::request_fs_module(&fsname);
+    }
     if narf_filesystem::lookup_fstype(&fsname).is_none() {
         ctx.set_return(err(ENODEV));
         return;

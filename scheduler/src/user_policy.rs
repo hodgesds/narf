@@ -361,6 +361,17 @@ pub fn user_task_cputime(id: TaskId) -> Option<Arc<crate::cputime::TaskCputime>>
         .map(|control| control.cputime.clone())
 }
 
+/// Run `read`, which takes no lock, on what [`user_task_cputime`] returns. No
+/// reference is taken, so that this is for interrupts too.
+pub(crate) fn with_task_cputime<R>(
+    id: TaskId,
+    read: impl FnOnce(&crate::cputime::TaskCputime) -> R,
+) -> Option<R> {
+    let controls = CONTROLS.lock();
+    let control = controls.get(&id)?;
+    Some(read(&control.cputime))
+}
+
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling> {
     let control = CONTROLS.lock().get(&id).cloned()?;
     let config = control.desired.lock().config;
@@ -525,6 +536,13 @@ fn publish_with_control(
             } else {
                 config.nice
             });
+        control.cputime.trace.set_prio(match config.policy {
+            // `effective_prio`: MAX_DL_PRIO - 1, MAX_RT_PRIO - 1 -
+            // rt_priority, and NICE_TO_PRIO(nice).
+            UserPolicy::Deadline => -1,
+            _ if config.policy.is_realtime() => 99 - i32::from(config.rt_priority),
+            _ => 120 + i32::from(config.nice),
+        });
         control.generation.fetch_add(1, Ordering::Release);
     }
     if let Some(cell) = control.cell.lock().upgrade() {
