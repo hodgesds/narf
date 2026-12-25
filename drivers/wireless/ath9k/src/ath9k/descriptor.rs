@@ -138,7 +138,8 @@ fn transmit_series_inner(
     }
     let admitted = match (fc >> 2) & 3 {
         0 => fc & 0x4300 == 0 && matches!((fc >> 4) & 15, 0 | 4 | 10 | 11 | 12 | 13),
-        2 => fc & 0x03f0 == 0x0100,
+        // Data, or the Null frame of `ieee80211_send_nullfunc`.
+        2 => fc & 0x03f0 == 0x0100 || narf_wireless::conn_monitor::null_frame_qos(frame).is_some(),
         _ => false,
     };
     if !admitted {

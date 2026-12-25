@@ -3,7 +3,7 @@
 //! executor-input sub-slice of #4157 (slice 1 of #4054), on top of the
 //! slice-0 parser and the slice-1 plan gate ([`crate::restore`]).
 //!
-//! This module still restores nothing. It decodes exactly the pinned
+//! This module decodes only; [`crate::production`] consumes it. It decodes exactly the pinned
 //! subset the single-static-process executor will consume, and refuses
 //! everything else *by name* before any tree is built:
 //!

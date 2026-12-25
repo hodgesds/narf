@@ -9,6 +9,10 @@ pub(super) fn park_blocking_read(
     ctx: &mut dyn TrapContext,
     ops: &dyn narf_filesystem::FileOps,
 ) -> bool {
+    // Before the look at the file, which is not to be waited on once it is hung
+    // up: a hangup after that ends the park.
+    let tty_id = ops.tty_id().unwrap_or(0);
+    let hangups = narf_filesystem::console_tty::port_by_id(tty_id).map_or(0, |port| port.hangups());
     if ops.block_on_input() {
         if let (Some(uctx), Some(hook)) = (
             crate::user_task::current_user_task(),
@@ -22,10 +26,10 @@ pub(super) fn park_blocking_read(
             // SAFETY: live per-task context, exclusively held in syscall.
             unsafe {
                 let uc = &*uctx;
-                uc.console_read_tty.store(
-                    ops.tty_id().unwrap_or(0),
-                    core::sync::atomic::Ordering::Release,
-                );
+                uc.console_read_tty
+                    .store(tty_id, core::sync::atomic::Ordering::Release);
+                uc.console_read_hangups
+                    .store(hangups, core::sync::atomic::Ordering::Release);
                 uc.console_read_pending
                     .store(true, core::sync::atomic::Ordering::Release);
                 // The rewound read is restart-pending, so a signal that
@@ -52,6 +56,19 @@ pub(super) fn park_blocking_read(
         ops,
         narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
     )
+}
+
+/// End a read that a signal or the freezer stopped before it had anything
+/// ([`narf_filesystem::FsError::Restart`], Linux's `-ERESTARTSYS`): the
+/// task freezes here if it has to (`try_to_freeze` in `get_signal`), and
+/// the call runs again from its original arguments, unless a handler
+/// without `SA_RESTART` makes it `-EINTR` on the way out
+/// ([`restart_interrupted_syscall`]).
+pub(super) fn restart_read(ctx: &mut dyn TrapContext) {
+    if let Some(uctx) = crate::user_task::current_user_task() {
+        crate::user_task::refrigerator(uctx);
+    }
+    restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
 }
 
 pub(super) enum TransactionalReadError {
@@ -619,6 +636,11 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
                 return;
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                drop(_position_guard);
+                restart_read(ctx);
+                return;
+            }
             Err(error) => {
                 if total == 0 {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));

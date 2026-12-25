@@ -298,7 +298,7 @@ impl PidExtFile {
                 _ => None,
             },
             mountinfo_generation: AtomicU64::new(if field.polls_mounts() {
-                hook_ns_mountinfo_generation(task)
+                hook_ns_mountinfo_generation(task).unwrap_or(0)
             } else {
                 0
             }),
@@ -373,9 +373,9 @@ impl PidExtFile {
             // empty body.
             PidExtField::TimerslackNs => format!("{}\n", super::hook_timerslack_get(pid)?),
             PidExtField::CoredumpFilter => format!("{:08x}\n", hook_coredump_get(task)),
-            PidExtField::Mountinfo => render_mountinfo(task),
-            PidExtField::Mountstats => render_mountstats(task),
-            PidExtField::Mounts => render_mounts(task),
+            PidExtField::Mountinfo => render_mountinfo(task)?,
+            PidExtField::Mountstats => render_mountstats(task)?,
+            PidExtField::Mounts => render_mounts(task)?,
             PidExtField::Personality => {
                 may_trace(task)?;
                 let personality = super::hook_personality(task);
@@ -409,8 +409,8 @@ impl PidExtFile {
                 match self.field {
                     // `proc_exe_link`: a kernel thread runs no program.
                     PidExtField::Exe => hook_exe_path(task).ok_or(FsError::NotFound)?,
-                    PidExtField::Cwd => hook_cwd_path(task).unwrap_or_default(),
-                    _ => hook_root_path(task).unwrap_or_else(|| "/".to_string()),
+                    PidExtField::Cwd => hook_cwd_path(task)?.unwrap_or_default(),
+                    _ => hook_root_path(task)?.unwrap_or_else(|| "/".to_string()),
                 }
             }
         };
@@ -540,9 +540,11 @@ impl FileOps for PidExtFile {
             // `environ_open` and `auxv_open`: `__mem_open(.., PTRACE_MODE_READ)`.
             PidExtField::Environ | PidExtField::Auxv => file.mm.open(self.task)?,
             PidExtField::Stack => file.opened_by_admin = Some(ops()?.sys_admin()),
-            // `proc_mounts_operations`: the cursor of the poll is the open
-            // file's.
-            field if field.polls_mounts() => {}
+            // `mounts_open_common`: -EINVAL without a mount namespace. The
+            // cursor of the poll is the open file's.
+            field if field.polls_mounts() => {
+                hook_ns_mountinfo_generation(self.task).ok_or(FsError::InvalidData)?;
+            }
             _ => return Ok(None),
         }
         Ok(Some(Arc::new(file)))
@@ -561,7 +563,8 @@ impl FileOps for PidExtFile {
         // can spin their monitor loop. Linux adds the mount-namespace change
         // edge to the normal readable readiness rather than replacing it.
         let mut ready = crate::POLL_IN;
-        if current != observed {
+        // A task that has exited changes no mounts any more.
+        if current.is_some_and(|current| current != observed) {
             // Linux's proc_mounts_poll() returns both EPOLLPRI and EPOLLERR
             // for a mount-namespace event (fs/proc_namespace.c). libmount
             // treats that pair as its rescan trigger before systemd reaps a
@@ -616,8 +619,9 @@ impl FileOps for PidExtFile {
             // The poll or epoll instance that returns this event advances its
             // cursor; a parent epoll merely querying a nested monitor must
             // leave the edge available for the monitor to drain.
-            self.mountinfo_generation
-                .store(hook_ns_mountinfo_generation(self.task), Ordering::Release);
+            if let Some(current) = hook_ns_mountinfo_generation(self.task) {
+                self.mountinfo_generation.store(current, Ordering::Release);
+            }
             return crate::POLL_PRI | crate::POLL_ERR;
         }
         0
@@ -1044,11 +1048,12 @@ fn render_limits(pid: u64) -> String {
 /// view (via the `NS_MOUNTINFO_HOOK`); otherwise fall back to the
 /// global VfsRegistry.  Format per line:
 ///   `mount_id parent_id major:minor root mount_point opts - fstype source opts`
-fn render_mountinfo(pid: u64) -> String {
-    // Per-ns view first. The hook returns the task's private mount-ns
-    // mount list (one "id\tparent\tpath\tfsname" line per mount) when it has
-    // unshared CLONE_NEWNS; None ⇒ fall back to the global registry.
-    if let Some(rows) = super::hook_ns_mountinfo(pid) {
+fn render_mountinfo(pid: u64) -> Result<String, FsError> {
+    // The hook returns what the task sees of its mount namespace (one
+    // "id\tparent\tpath\tfsname" line per mount), and its rows are the whole
+    // answer: a root that reaches no mount shows none. With no hook installed,
+    // the global registry.
+    if let Some(rows) = super::hook_ns_mountinfo(pid)? {
         let mut s = String::new();
         for line in rows.lines() {
             let mut it = line.splitn(10, '\t');
@@ -1085,10 +1090,7 @@ fn render_mountinfo(pid: u64) -> String {
                 },
             );
         }
-        if s.is_empty() {
-            let _ = writeln!(s, "1 0 0:1 / / rw - rootfs rootfs rw");
-        }
-        return s;
+        return Ok(s);
     }
     let mut s = String::new();
     for (id, parent, path, fs_name, mnt_opts, sb_opts, super_flags, source, root, propagation) in
@@ -1114,7 +1116,7 @@ fn render_mountinfo(pid: u64) -> String {
         // Guarantee at least one line so parsers don't fail.
         let _ = writeln!(s, "1 0 0:1 / / rw - rootfs rootfs rw");
     }
-    s
+    Ok(s)
 }
 
 /// The fields of one `show_mountinfo` row.
@@ -1159,10 +1161,10 @@ fn push_mountinfo_row(s: &mut String, row: MountinfoRow<'_>) {
 
 /// `/proc/<pid>/mountstats`: `fs/proc_namespace.c::show_vfsstat`, without the
 /// statistics that only a filesystem with `show_stats` (NFS) adds.
-fn render_mountstats(task: u64) -> String {
+fn render_mountstats(task: u64) -> Result<String, FsError> {
     use super::{mangle_into, MANGLE_NAME, MANGLE_PATH};
     let mut s = String::new();
-    for (path, fs_name, _, source) in super::ns_vfsmnt_rows(task) {
+    for (path, fs_name, _, source) in super::ns_vfsmnt_rows(task)? {
         s.push_str("device ");
         mangle_into(&mut s, &source, MANGLE_NAME);
         s.push_str(" mounted on ");
@@ -1171,7 +1173,7 @@ fn render_mountstats(task: u64) -> String {
         mangle_into(&mut s, &fs_name, MANGLE_NAME);
         s.push('\n');
     }
-    s
+    Ok(s)
 }
 
 /// `/proc/<pid>/mounts` — the task's mount table (fstab-style rows).
@@ -1179,14 +1181,10 @@ fn render_mountstats(task: u64) -> String {
 /// Linux ref: `fs/proc_namespace.c:show_vfsmnt`. Same rows as
 /// /proc/mounts, for this task's namespace; each row is
 ///   `device mountpoint fstype options 0 0`.
-fn render_mounts(pid: u64) -> String {
+fn render_mounts(pid: u64) -> Result<String, FsError> {
     // `mounts_open` binds the file to the TASK's mount namespace; the rows
     // are `show_vfsmnt`'s, shared with `/proc/mounts`.
-    let mut s = super::render_proc_mounts(pid);
-    if s.is_empty() {
-        let _ = writeln!(s, "rootfs / rootfs rw,relatime 0 0");
-    }
-    s
+    super::render_proc_mounts(pid)
 }
 
 /// `/proc/<pid>/statm` — seven space-separated page-count fields.
@@ -2515,7 +2513,8 @@ kernel_test_in!(
 
 /// Smoke: `render_mountinfo` produces at least 1 line.
 fn smoke_mountinfo_at_least_one_line() -> TestResult {
-    let out = render_mountinfo(1);
+    let _hook = super::MountinfoHookGuard::none();
+    let out = render_mountinfo(1).unwrap_or_default();
     if out.lines().count() >= 1 {
         TestResult::Pass
     } else {
@@ -2537,7 +2536,7 @@ fn mountinfo_hook_for_stacked_file_test(pid: u64) -> Option<String> {
 
 fn smoke_mountinfo_uses_installed_namespace_hook() -> TestResult {
     let _hook = super::MountinfoHookGuard::install(mountinfo_hook_for_stacked_file_test);
-    let out = render_mountinfo(0x4d49);
+    let out = render_mountinfo(0x4d49).unwrap_or_default();
     if out.lines().any(|line| {
         line.split_whitespace().nth(4) == Some("/proc/sys/kernel/domainname")
             && line.contains(" - proc proc rw")
@@ -2561,7 +2560,7 @@ fn mountinfo_hook_needs_mangling(pid: u64) -> Option<String> {
 
 fn smoke_mountinfo_mangles_like_show_mountinfo() -> TestResult {
     let _hook = super::MountinfoHookGuard::install(mountinfo_hook_needs_mangling);
-    let out = render_mountinfo(0x4d51);
+    let out = render_mountinfo(0x4d51).unwrap_or_default();
     let want = "9 1 0:1 / /mnt/a\\040b\\134c#d rw - fuse.my\\040fs\\0431 fuse.my\\040fs\\0431 rw\n";
     if out != want {
         return TestResult::Fail("/proc/<pid>/mountinfo fields are not octal-escaped");
@@ -2582,7 +2581,7 @@ fn mounts_hook_private_namespace(pid: u64) -> Option<String> {
 
 fn smoke_pid_mounts_renders_the_tasks_namespace() -> TestResult {
     let _hook = super::MountinfoHookGuard::install(mounts_hook_private_namespace);
-    if render_mounts(0x4d52) != "tmpfs /private-ns-only tmpfs rw 0 0\n" {
+    if render_mounts(0x4d52).unwrap_or_default() != "tmpfs /private-ns-only tmpfs rw 0 0\n" {
         return TestResult::Fail("/proc/<pid>/mounts ignored the task's mount namespace");
     }
     TestResult::Pass
@@ -2590,6 +2589,30 @@ fn smoke_pid_mounts_renders_the_tasks_namespace() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/pid_ext",
     smoke_pid_mounts_renders_the_tasks_namespace
+);
+
+/// A task without a mount namespace has no `mountinfo`, `mounts` and
+/// `mountstats` (`mounts_open_common`: -EINVAL), and one whose root reaches no
+/// mount has empty ones. The global table's rows are neither's.
+fn mounts_hook_no_rows(pid: u64) -> Option<String> {
+    (pid == 0x4d53).then(String::new)
+}
+
+fn smoke_pid_mounts_never_falls_back_to_the_global_table() -> TestResult {
+    let _hook = super::MountinfoHookGuard::install(mounts_hook_no_rows);
+    for render in [render_mountinfo, render_mounts, render_mountstats] {
+        if render(0x4d53) != Ok(String::new()) {
+            return TestResult::Fail("a task that sees no mount was shown some");
+        }
+        if render(0x4d54) != Err(FsError::InvalidData) {
+            return TestResult::Fail("a task without a mount namespace was shown mounts");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/pid_ext",
+    smoke_pid_mounts_never_falls_back_to_the_global_table
 );
 
 /// Smoke: `render_wchan` for an unknown pid (no task-info hook)
@@ -3048,6 +3071,8 @@ kernel_test_in!(
 /// Smoke: root read() returns "/" when no hook installed (default fallback).
 fn smoke_root_link_defaults_to_slash() -> TestResult {
     let _allow = super::task_ops::AllowAll::install();
+    let _hooks = super::__TestTaskHooks::save();
+    super::ROOT_PATH_HOOK.store(0, Ordering::Release);
     use super::poll_once;
     let f = PidExtFile::new(1, PidExtField::Root);
     let mut buf = [0u8; 8];
@@ -3104,7 +3129,8 @@ kernel_test_in!(
 /// Smoke: /proc/<pid>/mounts renders at least one fstab-style row with
 /// the trailing "0 0" dump/pass columns.
 fn smoke_mounts_has_fstab_row() -> TestResult {
-    let out = render_mounts(1);
+    let _hook = super::MountinfoHookGuard::install(mounts_hook_private_namespace);
+    let out = render_mounts(0x4d52).unwrap_or_default();
     let ok = out.lines().next().map(|l| {
         let toks: Vec<&str> = l.split_whitespace().collect();
         toks.len() == 6 && toks[4] == "0" && toks[5] == "0"
