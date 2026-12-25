@@ -3008,7 +3008,13 @@ carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
 the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
 gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
-child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+child gets no policy of a `VM_DONTCOPY` mapping. Neighbouring ranges with one
+policy are one range, and an address space has at most `vm.max_map_count` of
+them: one more is `ENOMEM`, as splitting the VMA is, and a fork without the
+memory to copy them fails. The `mseal(2)` seals of an address space are kept and
+limited in the same way (`userspace/src/range_map.rs`), and a fork child's
+mappings are sealed as the parent's are, and a sealed stack stays sealed where
+it grows. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
 the new one unchanged, which matters for a mapping that refuses splits:

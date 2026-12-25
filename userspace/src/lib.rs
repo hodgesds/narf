@@ -111,6 +111,7 @@ pub mod proc_task;
 mod proc_task_tests;
 pub mod process;
 pub mod ptrace;
+mod range_map;
 #[cfg(target_arch = "x86_64")]
 mod resctrl;
 mod rlimit;
@@ -374,15 +375,22 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
 pub fn fork_mapped_file_address_space(
     parent: &narf_memory::AddressSpace,
     child: &narf_memory::AddressSpace,
-) {
+) -> Result<(), narf_memory::AddressSpaceError> {
     let (parent_id, child_id) = (parent.identity(), child.identity());
+    let no_memory = narf_memory::AddressSpaceError::AllocationFailed;
     mapped_file::fork_address_space(parent_id, child_id);
     // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
     mapped_file::withhold_dont_fork(parent, child_id);
+    // The others keep their memory policies and seals.
+    let withheld = mapped_file::withheld_mappings(parent)?;
+    handlers::fork_address_space_mbind_ranges(parent_id, child_id, &withheld)
+        .map_err(|_| no_memory)?;
+    handlers::fork_address_space_seals(parent_id, child_id, &withheld).map_err(|_| no_memory)?;
     // `dup_mm` copies `start_brk` with the rest of the mm; the child's heap
     // must keep growing from where the parent's does.
     #[cfg(target_arch = "x86_64")]
     compat32::mm::fork(parent_id, child_id);
+    Ok(())
 }
 
 /// Filesystem truncation bridge installed during common boot init.

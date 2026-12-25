@@ -863,6 +863,41 @@ kernel_test_in!(
     smoke_abi_mem2_madvise_guard_install_sealed_eperm
 );
 
+/// `dup_mmap` copies `VM_SEALED`: what is sealed in the parent is sealed in a
+/// fork child, and nothing else is.
+fn smoke_abi_mem2_mseal_is_inherited_by_a_fork_child() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    with_setup(|| {
+        with_mseal_as(|base, _len| {
+            // One by one, in an order that leaves gaps to close.
+            for page in [0, 2, 1] {
+                if call(Syscall::Mseal.raw(), a2(base + page * PAGE, PAGE, 0)) != Some(0) {
+                    return Err("mseal over a mapped page should succeed");
+                }
+            }
+            let parent = MSEAL_AS
+                .lock()
+                .clone()
+                .ok_or("test address space vanished")?;
+            // SAFETY: paging is live and `parent` is a well-formed address space.
+            let child =
+                unsafe { parent.clone_for_fork() }.map_err(|_| "forking the address space")?;
+            *MSEAL_AS.lock() = Some(alloc::sync::Arc::new(child));
+            if call(Syscall::Munmap.raw(), a1(base + PAGE, PAGE)) != Some(EPERM) {
+                return Err("the child's copy of a sealed page is not sealed");
+            }
+            if call(Syscall::Munmap.raw(), a1(base + 3 * PAGE, PAGE)) != Some(0) {
+                return Err("a page that is not sealed was sealed by the fork");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mseal_is_inherited_by_a_fork_child
+);
+
 // ── madvise: the advice a mapping keeps ──────────────────────────────
 
 /// `madvise_vma_behavior`: the flag ends with the mapping, a hole is -ENOMEM

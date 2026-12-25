@@ -5096,18 +5096,31 @@ pub(crate) fn mappings_with(
     })
 }
 
-/// The `VM_DONTCOPY` mappings of an address space, which a fork child does
-/// not get, nor their VMA policies (`dup_mmap` skips the VMA before
+/// `[start, end)` of the `VM_DONTCOPY` mappings of an address space, a driver's
+/// and those under `MADV_DONTFORK`, in address order. A fork child does not get
+/// them, nor what is kept for them elsewhere (`dup_mmap` skips the VMA before
 /// `vma_dup_policy`).
-pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
-    existing_mapping_owners(address_space_id).map_or_else(Vec::new, |bucket| {
-        bucket
-            .lock()
-            .iter()
-            .filter(|mapping| mapping.vm_flags.dont_copy)
-            .map(|mapping| (mapping.base, mapping.len))
-            .collect()
-    })
+pub(crate) fn withheld_mappings(
+    parent: &AddressSpace,
+) -> Result<Vec<(u64, u64)>, AddressSpaceError> {
+    let mut withheld = Vec::new();
+    let mut keep = |range: (u64, u64)| {
+        withheld
+            .try_reserve(1)
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        withheld.push(range);
+        Ok::<_, AddressSpaceError>(())
+    };
+    if let Some(bucket) = existing_mapping_owners(parent.identity()) {
+        for mapping in bucket.lock().iter().filter(|m| m.vm_flags.dont_copy) {
+            keep((mapping.base, mapping.base.saturating_add(mapping.len)))?;
+        }
+    }
+    for range in mappings_with(parent, RegionPerms::DONT_FORK) {
+        keep(range)?;
+    }
+    withheld.sort_unstable();
+    Ok(withheld)
 }
 
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the

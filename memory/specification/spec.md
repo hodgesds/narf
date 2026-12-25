@@ -1877,7 +1877,10 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent: &AddressSpace, child: &AddressSpace));
+/// An error ends the fork.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent: &AddressSpace, child: &AddressSpace) -> Result<(), AddressSpaceError>,
+);
 /// Retire upper-layer VMA ownership once all leaves are invalidated and their
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.

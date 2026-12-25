@@ -106,7 +106,7 @@ static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
 type AddressSpaceUnusedHook = fn(u64) -> bool;
 static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceUnusedHook>> =
     IrqSafeSpinLock::new(None);
-type AddressSpaceForkHook = fn(&AddressSpace, &AddressSpace);
+type AddressSpaceForkHook = fn(&AddressSpace, &AddressSpace) -> Result<(), AddressSpaceError>;
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
     IrqSafeSpinLock::new(None);
 /// Monotonic address-space incarnation allocator. Zero remains the lazy,
@@ -306,7 +306,8 @@ pub fn install_address_space_unused_hook(hook: AddressSpaceUnusedHook) {
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
-/// child while the parent's VMA transaction still excludes mutation.
+/// child while the parent's VMA transaction still excludes mutation. An error
+/// ends the fork.
 pub fn install_address_space_fork_hook(hook: AddressSpaceForkHook) {
     *ADDRESS_SPACE_FORK_HOOK.lock() = Some(hook);
 }
@@ -15628,7 +15629,7 @@ impl AddressSpace {
         // without the global hook lock or the IRQ-safe shared-owner shard.
         let fork_hook = *ADDRESS_SPACE_FORK_HOOK.lock();
         if let Some(fork_hook) = fork_hook {
-            fork_hook(self, &child);
+            fork_hook(self, &child)?;
         }
         child.protection_keys.copy_from(&self.protection_keys);
         drop(vma_guard);
