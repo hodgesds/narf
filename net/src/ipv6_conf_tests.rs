@@ -13,7 +13,8 @@ use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
-use crate::ipv6::{conf, ndp};
+use crate::ipv6::addrs::{self, AddrState, Ifa6Config};
+use crate::ipv6::{conf, ndp, slaac};
 use crate::netlink_route::{self as rt, netconf};
 
 type Outcome = Result<(), &'static str>;
@@ -89,6 +90,37 @@ fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
 fn number(message: &[u8], head: usize, kind: u16) -> Option<i32> {
     let raw = attr(message, head, kind)?;
     Some(i32::from_ne_bytes(raw.try_into().ok()?))
+}
+
+/// `2001:db8:0:6d:<net>::<last>`.
+fn global(net: u8, last: u8) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[..8].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0x6d, 0, net]);
+    a[15] = last;
+    a
+}
+
+/// The addresses of `iface` that begin like `prefix`.
+fn within(iface: &str, prefix: &[u8]) -> Vec<addrs::Ifa> {
+    let mut all = addrs::shown_in(0);
+    all.retain(|ifa| ifa.addr.iface == iface && ifa.addr.addr.starts_with(prefix));
+    all
+}
+
+const LINK_LOCAL: [u8; 2] = [0xfe, 0x80];
+
+/// Set `key` of `iface` as a write to its file does.
+fn write(iface: &str, key: Key, v: i32) -> Result<(), i32> {
+    conf::write(0, Target::Device(iface), key, v)
+}
+
+/// Configure `addr` as an RTM_NEWADDR does.
+fn configure(iface: &str, addr: [u8; 16], flags: u32) -> Result<(), i32> {
+    let config = Ifa6Config {
+        flags,
+        ..Ifa6Config::default()
+    };
+    addrs::configure_in(0, iface, addr, 64, config)
 }
 
 /// `addrconf_init_net`: a new namespace starts with Linux's values, or with those that
@@ -240,3 +272,113 @@ fn netconf_requests_are_answered() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", netconf_requests_are_answered);
+
+/// `addrconf_disable_ipv6`: the addresses of the device go, it takes no others and no
+/// packets, and it makes its own again once IPv6 is back.
+fn disabling_takes_the_addresses_away() -> TestResult {
+    with_iface("v6conf-dis", |name| {
+        sysctl::set_device(name, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
+        iface::set_link_state(name, true);
+        let addr = global(1, 1);
+        if configure(name, addr, addrs::IFA_F_NODAD).is_err() || within(name, &[]).len() != 2 {
+            return Err("a device that is up has not its link-local address and another");
+        }
+        // `RTNLGRP_IPV6_IFADDR`.
+        let gone = told(0, 1 << 8, || {
+            let _ = write(name, Key::DisableIpv6, 1);
+        });
+        let gone = gone.iter().filter(|m| m[4..6] == [21, 0]).count();
+        if !within(name, &[]).is_empty() || gone != 2 {
+            return Err("an address outlived IPv6 on its device, or nobody was told");
+        }
+        let routes = crate::ipv6::route::list_all();
+        if routes.iter().any(|r| r.iface == name) {
+            return Err("a route outlived IPv6 on its device");
+        }
+        if configure(name, addr, 0) != Err(13) {
+            return Err("a new address is not refused with EACCES");
+        }
+        iface::set_link_state(name, false);
+        iface::set_link_state(name, true);
+        if !within(name, &[]).is_empty() {
+            return Err("a device without IPv6 made itself an address");
+        }
+        let _ = write(name, Key::DisableIpv6, 0);
+        if within(name, &LINK_LOCAL).len() != 1 || configure(name, addr, 0).is_err() {
+            return Err("the device has no link-local address, or takes no others, again");
+        }
+        // Below `IPV6_MIN_MTU` it has none either.
+        iface::set_mtu(name, 1279);
+        if !within(name, &[]).is_empty() || configure(name, addr, 0) != Err(22) {
+            return Err("a device whose MTU is too small has IPv6");
+        }
+        iface::set_mtu(name, 1500);
+        if within(name, &LINK_LOCAL).len() != 1 || sysctl::device(name, Key::Mtu) != 1500 {
+            return Err("IPv6 did not start with an MTU that is large enough");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", disabling_takes_the_addresses_away);
+
+/// `addrconf_addr_gen`: the link-local address as each `addr_gen_mode` makes it, and the
+/// one that RFC 7217 has next where another node has the first
+/// (`addrconf_dad_failure`).
+fn each_mode_makes_its_link_local_address() -> TestResult {
+    const STABLE: [u8; 8] = [0xa7, 0x24, 0x51, 0xc2, 0x49, 0x91, 0x95, 0xfd];
+    const SECOND: [u8; 8] = [0xc2, 0xca, 0x08, 0xe6, 0xaf, 0x43, 0xb7, 0xe7];
+    let mut secret = [0u8; 16];
+    secret[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    secret[15] = 1;
+    with_iface("v6conf-gen", |name| {
+        let again = || {
+            iface::set_link_state(name, false);
+            iface::set_link_state(name, true);
+            within(name, &LINK_LOCAL)
+        };
+        let _ = write(name, Key::AddrGenMode, sysctl::GEN_MODE_NONE);
+        if !again().is_empty() {
+            return Err("mode 1 made an address");
+        }
+        let _ = write(name, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
+        let own = addrs::link_local_from_mac(MAC);
+        // The write alone is enough.
+        if !matches!(&within(name, &LINK_LOCAL)[..], [ifa] if ifa.addr.addr == own) {
+            return Err("mode 0 did not make the address from the MAC");
+        }
+        if write(name, Key::AddrGenMode, sysctl::GEN_MODE_STABLE_PRIVACY) != Err(22) {
+            return Err("mode 2 was taken without a secret");
+        }
+        sysctl::set_secret(0, Some(name), secret);
+        let made = again();
+        let [ifa] = made.as_slice() else {
+            return Err("mode 2 did not make one address");
+        };
+        if ifa.addr.addr[8..] != STABLE || ifa.flags & addrs::IFA_F_STABLE_PRIVACY == 0 {
+            return Err("the stable identifier is not the one of RFC 7217 as Linux makes it");
+        }
+        slaac::dad_failed(name, &ifa.addr.addr);
+        let next = within(name, &LINK_LOCAL);
+        let states: Vec<_> = next
+            .iter()
+            .map(|a| (&a.addr.addr[8..], a.addr.state))
+            .collect();
+        if states
+            != [
+                (&STABLE[..], AddrState::Duplicate),
+                (&SECOND[..], AddrState::Tentative),
+            ]
+        {
+            return Err("the next identifier did not take the place of one that is taken");
+        }
+        iface::set_link_state(name, false);
+        sysctl::set_device(name, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
+        iface::set_link_state(name, true);
+        let _ = write(name, Key::AddrGenMode, sysctl::GEN_MODE_RANDOM);
+        if within(name, &LINK_LOCAL).len() != 2 {
+            return Err("mode 3 did not make an address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", each_mode_makes_its_link_local_address);

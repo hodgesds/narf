@@ -33,9 +33,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::addrs::{
-    self, ifid_eui48, link_local_from_mac, random_iid, slaac_compose, AddrScope, AddrState,
-    Ipv6IfAddr,
+    self, link_local_from_mac, random_iid, slaac_compose, AddrScope, AddrState, Ipv6IfAddr,
 };
+use super::ifid::{self, Made};
 use super::ndp::RaPrefix;
 
 /// Configuration knob for SLAAC's privacy addresses.
@@ -132,7 +132,7 @@ pub fn process_pio(
     };
     // The registry holds a new address as Tentative until DAD passes
     // (`addrs::dad_pass`).
-    let install = |a: &SlaacAddress| {
+    let install = |a: &SlaacAddress, made: Made| {
         addrs::autoconf_in(
             net_ns_id,
             Ipv6IfAddr {
@@ -145,19 +145,23 @@ pub fn process_pio(
                 valid_deadline_ns: deadline(a.valid_lifetime_s),
                 temporary: a.temporary,
             },
+            made,
             max_addresses,
             now_ns,
         )
     };
-    // Stable: EUI-64 IID.
+    // The stable one, with the identifier that the device has for it.
+    let Some(made) = ifid::for_prefix(net_ns_id, iface, mac, &pio.prefix) else {
+        return out;
+    };
     let stable = SlaacAddress {
-        addr: slaac_compose(&pio.prefix, pio.prefix_len, &ifid_eui48(iface, mac)),
+        addr: made.addr,
         prefix_len: pio.prefix_len,
         preferred_lifetime_s: pio.preferred_lifetime_s,
         valid_lifetime_s: pio.valid_lifetime_s,
         temporary: false,
     };
-    if !install(&stable) {
+    if !install(&stable, made) {
         return out;
     }
     out.push(stable);
@@ -184,7 +188,11 @@ pub fn process_pio(
             valid_lifetime_s: pio.valid_lifetime_s.min(cfg.temp_valid_lifetime_s),
             temporary: true,
         };
-        if install(&temporary) {
+        let made = Made {
+            addr: temporary.addr,
+            flags: 0,
+        };
+        if install(&temporary, made) {
             out.push(temporary);
         }
     }

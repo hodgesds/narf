@@ -879,7 +879,9 @@ pub(crate) fn try_forward6_csum(
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
-    if crate::ip_local::is_martian6(iface_in, &src, &dst) {
+    if crate::ip_local::is_martian6(iface_in, &src, &dst)
+        || crate::ipv6::conf::is_disabled(net_ns_id, iface_in)
+    {
         return false;
     }
     // `ipv6_rcv`: the first hook comes before the routing decision.

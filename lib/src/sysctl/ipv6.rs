@@ -15,7 +15,7 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::IrqSafeSpinLock;
 
@@ -70,6 +70,12 @@ pub enum Key {
     RaHonorPioPflag = 61,
     RegenMinAdvance = 62,
 }
+
+/// `net.ipv6.idgen_retries`: how many identifiers of RFC 7217 a device tries besides
+/// the first where other nodes have them. One for every namespace.
+pub static IDGEN_RETRIES: AtomicU32 = AtomicU32::new(3);
+/// `net.ipv6.idgen_delay`: the seconds before it asks for the next one.
+pub static IDGEN_DELAY: AtomicU32 = AtomicU32::new(1);
 
 /// `DEVCONF_MAX`: how many values `IFLA_INET6_CONF` has.
 pub const DEVCONF_MAX: usize = 60;

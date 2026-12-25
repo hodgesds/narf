@@ -622,6 +622,10 @@ fn xmit_ipv6_tstamped(
     info: crate::iface::TxSkbInfo,
     tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), ()> {
+    // `ip6_output`.
+    if crate::ipv6::conf::is_disabled(iface.net_ns_id, &iface.name) {
+        return Err(());
+    }
     let len = ETH_HDR_LEN + IPV6_HDR_LEN + spec.body.len();
     let (sport, dport) = if spec.next_header == NEXT_HEADER_UDP && spec.body.len() >= 4 {
         (
@@ -2634,7 +2638,9 @@ fn rx_frame_l2_at_csum(
         return false;
     }
     // `ip6_rcv_core`, before anything looks at the payload.
-    if crate::ip_local::is_martian6(iface, &ip.src_ip, &ip.dst_ip) {
+    if crate::ip_local::is_martian6(iface, &ip.src_ip, &ip.dst_ip)
+        || crate::ipv6::conf::is_disabled(net_ns_id, iface)
+    {
         return false;
     }
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];

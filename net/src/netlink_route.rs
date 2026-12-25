@@ -262,6 +262,8 @@ pub const FR_ACT_TO_TBL: u8 = 1;
 pub const EOPNOTSUPP: i32 = 95;
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
+/// `addrconf_add_dev`: IPv6 is disabled on the device.
+pub const EACCES: i32 = 13;
 pub const EEXIST: i32 = 17;
 pub const ENODEV: i32 = 19;
 pub const EINVAL: i32 = 22;
@@ -653,21 +655,23 @@ fn remaining_lifetime(deadline_ns: u64, now_ns: u64) -> u32 {
     secs.min(u64::from(INFINITY_LIFE_TIME - 1)) as u32
 }
 
-/// The 32-bit `inet6_ifaddr.flags` for an address.
-fn ipv6_ifa_flags(addr: &crate::ipv6::addrs::Ipv6IfAddr) -> u32 {
-    crate::ipv6::addrs::ifa_flags(addr)
-}
-
+/// `inet6_fill_ifaddr` for an address that has nothing but what `addr` says.
 fn build_newaddr_v6(
     addr: &crate::ipv6::addrs::Ipv6IfAddr,
     ifindex: u32,
     seq: u32,
     pid: u32,
 ) -> Vec<u8> {
+    build_ifaddr6(&addr.clone().into(), ifindex, seq, pid)
+}
+
+/// `inet6_fill_ifaddr`.
+fn build_ifaddr6(ifa: &crate::ipv6::addrs::Ifa, ifindex: u32, seq: u32, pid: u32) -> Vec<u8> {
+    let addr = &ifa.addr;
     let mut body = Vec::new();
     body.push(AF_INET6);
     body.push(addr.prefix_len);
-    let flags = ipv6_ifa_flags(addr);
+    let flags = ifa.flags;
     // `put_ifaddrmsg`: the legacy u8 field carries the low byte.
     body.push(flags as u8);
     // `put_ifaddrmsg(..., rt_scope(ifa->scope), ...)`: an RT_SCOPE_* value
@@ -677,7 +681,9 @@ fn build_newaddr_v6(
     ));
     body.extend_from_slice(&ifindex.to_ne_bytes());
     push_rtattr(&mut body, IFA_ADDRESS, &addr.addr);
-    // `inet6_fill_ifaddr` order: IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS.
+    if ifa.rt_priority != 0 {
+        push_rtattr(&mut body, IFA_RT_PRIORITY, &ifa.rt_priority.to_ne_bytes());
+    }
     let now = narf_scheduler::narf_time::monotonic_ns();
     let preferred = remaining_lifetime(addr.preferred_deadline_ns, now);
     let valid = remaining_lifetime(addr.valid_deadline_ns, now);
@@ -2647,7 +2653,7 @@ fn change_own_loopback_ipv6(
     addr: [u8; 16],
     prefix_len: u8,
 ) -> Result<(), (i32, Option<&'static str>)> {
-    let up = crate::iface::namespace_loopback(net_ns_id).is_some_and(|lo| lo.up);
+    let up = crate::ipv6::addrs::has_loopback(net_ns_id);
     let builtin = builtin_loopback_ipv6();
     let mut configured: Vec<([u8; 16], u8)> = crate::ipv6::addrs::list_iface_in(net_ns_id, "lo")
         .iter()
@@ -2665,6 +2671,7 @@ fn change_own_loopback_ipv6(
         if prefix_len > 128 {
             return Err((EINVAL, Some("ipv6: Invalid prefix length")));
         }
+        crate::ipv6::conf::may_have_addresses(net_ns_id, "lo").map_err(|errno| (errno, None))?;
         return crate::ipv6::addrs::add_for_task_in(
             net_ns_id,
             crate::ipv6::addrs::Ipv6IfAddr {
@@ -3591,7 +3598,7 @@ fn apply_mutation(
                     .iter()
                     .map(|existing| (existing.addr, existing.prefix_len))
                     .collect();
-                if iface == "lo" {
+                if iface == "lo" && crate::ipv6::addrs::has_loopback(0) {
                     let builtin = builtin_loopback_ipv6();
                     addrs.push((builtin.addr, builtin.prefix_len));
                 }
@@ -3640,9 +3647,13 @@ fn apply_mutation(
                     *msg = Some("ipv6: address lifetime invalid");
                     return Err(EINVAL);
                 }
-                return admin
-                    .add_ipv6(addr, prefix_len, config)
-                    .map_err(admin_errno);
+                return admin.add_ipv6(addr, prefix_len, config).map_err(|error| {
+                    let errno = admin_errno(error);
+                    if errno == EACCES {
+                        *msg = Some("ipv6: IPv6 is disabled on this device");
+                    }
+                    errno
+                });
             }
             // `inet6_addr_del` matches prefix length and address.
             if !configured(admin.iface_name())
@@ -4418,8 +4429,8 @@ pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) 
 const IPV6_IFADDR_GROUP: u32 = 1 << (9 - 1);
 
 /// `inet6_ifa_notify`: `addr` as it is now, kernel-originated.
-fn ifaddr6_message(addr: &crate::ipv6::addrs::Ipv6IfAddr, ifindex: u32) -> Vec<u8> {
-    let mut message = build_newaddr_v6(addr, ifindex, 0, 0);
+fn ifaddr6_message(ifa: &crate::ipv6::addrs::Ifa, ifindex: u32) -> Vec<u8> {
+    let mut message = build_ifaddr6(ifa, ifindex, 0, 0);
     clear_multipart(&mut message);
     message
 }
@@ -4427,12 +4438,12 @@ fn ifaddr6_message(addr: &crate::ipv6::addrs::Ipv6IfAddr, ifindex: u32) -> Vec<u
 /// Multicast the state of an IPv6 address the kernel changed on its own, as
 /// `msg_type` (RTM_NEWADDR, RTM_DELADDR): the end of its duplicate address
 /// detection. NetworkManager waits for it.
-pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, addr: &crate::ipv6::addrs::Ipv6IfAddr) {
+pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, ifa: &crate::ipv6::addrs::Ifa) {
     let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
         return;
     };
-    if let Some(ifindex) = ifindex_for_name_in(net_ns_id, &addr.iface) {
-        let mut message = ifaddr6_message(addr, ifindex);
+    if let Some(ifindex) = ifindex_for_name_in(net_ns_id, &ifa.addr.iface) {
+        let mut message = ifaddr6_message(ifa, ifindex);
         message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
         sink(net_ns_id, IPV6_IFADDR_GROUP, &message);
     }
@@ -4493,9 +4504,10 @@ fn configured_ifaddr6(net_ns_id: u64, request: &[u8]) -> Option<Vec<u8>> {
     );
     let addr = find_attr(request, 8, IFA_LOCAL).or_else(|| find_attr(request, 8, IFA_ADDRESS))?;
     let iface = iface_name_for_index_in(net_ns_id, ifindex)?;
-    let known = crate::ipv6::addrs::list_iface_in(net_ns_id, &iface);
-    let entry = known.iter().find(|a| addr.get(..16) == Some(&a.addr[..]))?;
-    Some(ifaddr6_message(entry, ifindex))
+    let known = crate::ipv6::addrs::shown_in(net_ns_id);
+    let mut of_device = known.iter().filter(|ifa| ifa.addr.iface == iface);
+    let ifa = of_device.find(|ifa| addr.get(..16) == Some(&ifa.addr.addr[..]))?;
+    Some(ifaddr6_message(ifa, ifindex))
 }
 
 fn cap_acknowledgement(message: &mut Vec<u8>) {

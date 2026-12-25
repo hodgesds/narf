@@ -308,6 +308,9 @@ fn select_source_v6(
     if link_local && effective_scope == 0 {
         return Err(SockError::InvalidArg);
     }
+    if dst == LOOPBACK && !narf_net::ipv6::addrs::is_loopback_in(ns, &dst) {
+        return Err(SockError::AddrNotAvail);
+    }
     if dst == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &dst) {
         return Ok((dst, if link_local { effective_scope } else { 0 }));
     }
@@ -474,7 +477,7 @@ impl SocketFile {
             Some(v4) => inet4_bindable(self.net_ns_id(), u32::from_be_bytes(v4), false),
             None => {
                 *ip == UNSPEC
-                    || *ip == LOOPBACK
+                    || narf_net::ipv6::addrs::is_loopback_in(self.net_ns_id(), ip)
                     || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), ip)
             }
         };

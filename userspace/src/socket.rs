@@ -14992,7 +14992,8 @@ impl SocketFile {
             });
         }
         if *ip == IN6ADDR_LOOPBACK {
-            return (oif == 0 || oif == sockopt::LOOPBACK_IFINDEX)
+            let on_lo = oif == 0 || oif == sockopt::LOOPBACK_IFINDEX;
+            return (on_lo && narf_net::ipv6::addrs::is_loopback_in(ns, ip))
                 .then_some(sockopt::LOOPBACK_IFINDEX);
         }
         narf_net::ipv6::addrs::snapshot_in(ns)

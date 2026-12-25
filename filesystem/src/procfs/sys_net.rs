@@ -1153,6 +1153,18 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv6/idgen_retries",
+        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/idgen_delay",
+        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
         read: || read_atomic(&IPV6_BINDV6ONLY),
         write: Some(|s| write_bool_atomic(&IPV6_BINDV6ONLY, s)),
