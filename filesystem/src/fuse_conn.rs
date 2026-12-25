@@ -43,9 +43,14 @@ use core::task::{Context, Poll, Waker};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 mod entry;
+mod open;
 mod request;
 mod tests;
 
+use open::{
+    caller_keeps_suidgid, caller_lock_owner, FuseHandle, IoUse, O_EXCL, O_LARGEFILE, O_NOCTTY,
+    O_RDWR, O_TRUNC,
+};
 use request::{encode, request_of, wire_unique, Background};
 
 use crate::fuse::*;
@@ -53,8 +58,8 @@ use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
-    MessageFetch, MessageOps, Mode, ModeCheck, NsOwner, Stat, PAGE_SIZE, POLL_ERR, POLL_IN,
-    POLL_OUT,
+    MessageFetch, MessageOps, Mode, ModeCheck, NsOwner, ServedCreate, Stat, PAGE_SIZE, POLL_ERR,
+    POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -157,7 +162,6 @@ fn fetch_bytes(at: usize, len: usize, fetch: &mut MessageFetch<'_>) -> Result<Ve
 
 /// A file the server registered for passthrough (`struct fuse_backing`), with
 /// the access its descriptor was opened for.
-#[derive(Clone)]
 pub(crate) struct FuseBacking {
     pub(crate) file: Arc<dyn FileOps>,
     readable: bool,
@@ -213,6 +217,11 @@ struct FuseInode {
     known: IrqSafeSpinLock<KnownAttr>,
     /// `FUSE_I_BAD`: the server said something of the node that cannot be.
     bad: AtomicBool,
+    /// Made with `O_TMPFILE | O_EXCL`: never to be linked (no `I_LINKABLE`).
+    unlinkable: AtomicBool,
+    io: IrqSafeSpinLock<IoUse>,
+    /// `direct_io_waitq`: the last of what bypasses the page cache ended.
+    io_wait: narf_lib::readiness::WaitQueue,
     /// `i_mapping`, once there is something in it: what the server stored with
     /// FUSE_NOTIFY_STORE. Reads take what is there and do not add to it. Its key
     /// in the page cache is not the node's id, which another inode may get
@@ -263,6 +272,19 @@ fn invalid_attr(attr: &FuseAttr) -> bool {
         S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK,
     ];
     !formats.contains(&(attr.mode & S_IFMT)) || attr.size > MAX_FILE_SIZE
+}
+
+/// `S_IFMT` of a node that `mknod` makes.
+fn node_format(file_type: FileType) -> Option<u32> {
+    Some(match file_type {
+        FileType::File => S_IFREG,
+        FileType::Symlink => S_IFLNK,
+        FileType::Special => S_IFCHR,
+        FileType::Block => S_IFBLK,
+        FileType::Socket => S_IFSOCK,
+        FileType::Fifo => S_IFIFO,
+        FileType::Dir => return None,
+    })
 }
 
 fn file_type(format: u32) -> FileType {
@@ -392,13 +414,56 @@ impl FuseInode {
         Ok(())
     }
 
-    /// `fuse_do_setattr`.
-    async fn setattr(&self, input: FuseSetattrIn) -> Result<(), FsError> {
+    /// `fuse_do_setattr`, through the open file `fh` if there is one.
+    async fn setattr(&self, mut input: FuseSetattrIn, fh: Option<u64>) -> Result<(), FsError> {
         self.check_good()?;
+        if let Some(fh) = fh {
+            input.valid |= FATTR_FH;
+            input.fh = fh;
+        }
+        // A server that takes the set-user-ID and set-group-ID bits off itself
+        // is told when: a new owner always does, a new size unless the caller
+        // may keep them.
+        let kills = self.conn.has(FuseInitFlag::HandleKillprivV2);
+        let owned = input.valid & (FATTR_UID | FATTR_GID) != 0 && self.format != S_IFDIR;
+        let sized = input.valid & FATTR_SIZE != 0;
+        if kills && (owned || (sized && !caller_keeps_suidgid())) {
+            input.valid |= FATTR_KILL_SUIDGID;
+        }
+        if sized {
+            input.valid |= FATTR_LOCKOWNER;
+            input.lock_owner = caller_lock_owner();
+        }
         let reply = (self.conn)
             .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
             .await?;
         self.take_attr(&reply, 0)
+    }
+
+    /// `vfs_utimes`: the times to set, `now` for those of this moment, which the
+    /// server lets everybody set who may write.
+    async fn set_times(
+        &self,
+        atime: Option<crate::WallNs>,
+        mtime: Option<crate::WallNs>,
+        now: bool,
+        fh: Option<u64>,
+    ) -> Result<(), FsError> {
+        let mut input = FuseSetattrIn::default();
+        if let Some(atime) = atime {
+            let (secs, nanos) = crate::wall_ns_split(atime);
+            input.valid |= FATTR_ATIME | if now { FATTR_ATIME_NOW } else { 0 };
+            (input.atime, input.atimensec) = (secs as u64, nanos);
+        }
+        if let Some(mtime) = mtime {
+            let (secs, nanos) = crate::wall_ns_split(mtime);
+            input.valid |= FATTR_MTIME | if now { FATTR_MTIME_NOW } else { 0 };
+            (input.mtime, input.mtimensec) = (secs as u64, nanos);
+        }
+        if input.valid == 0 {
+            return Ok(());
+        }
+        self.setattr(input, fh).await
     }
 
     fn mapping(&self) -> &FileMapping {
@@ -653,6 +718,8 @@ pub struct FuseRequestContext {
     pub uid: u32,
     pub gid: u32,
     pub pid: u32,
+    /// `current_umask()`, for what the caller makes.
+    pub umask: u32,
 }
 
 pub type FuseRequestContextProvider = fn() -> FuseRequestContext;
@@ -695,13 +762,18 @@ pub struct FuseCaller {
     pub gids: [u32; 3],
 }
 
-/// What `fuse_allow_current_process` asks about the calling task.
+/// What a FUSE filesystem asks about the calling task.
 #[derive(Debug)]
 pub struct FuseCallerProvider {
     pub ids: fn() -> FuseCaller,
     /// `current_in_userns`, with the owner of the connection's user namespace
     /// (`None` for the initial one).
     pub in_user_ns: fn(Option<&dyn NsOwner>) -> bool,
+    /// `capable(CAP_FSETID)`.
+    pub keeps_suidgid: fn() -> bool,
+    /// What tells `current->files` from others: the owner of the record locks
+    /// that the calling task sets.
+    pub lock_owner: fn() -> u64,
 }
 
 static CALLER_PROVIDER: AtomicPtr<FuseCallerProvider> = AtomicPtr::new(core::ptr::null_mut());
@@ -932,8 +1004,9 @@ pub struct FuseConnection {
     no_syncfs: AtomicBool,
     no_access: AtomicBool,
     no_create: AtomicBool,
+    no_tmpfile: AtomicBool,
     next_backing_id: AtomicU32,
-    backing_files: IrqSafeSpinLock<BTreeMap<i32, FuseBacking>>,
+    backing_files: IrqSafeSpinLock<BTreeMap<i32, Arc<FuseBacking>>>,
     /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
     /// stacked less deep than this, and this connection's files count as
     /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
@@ -1011,6 +1084,7 @@ impl FuseConnection {
             no_syncfs: AtomicBool::new(false),
             no_access: AtomicBool::new(false),
             no_create: AtomicBool::new(false),
+            no_tmpfile: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
@@ -1067,6 +1141,9 @@ impl FuseConnection {
                         format,
                         known: IrqSafeSpinLock::new(KnownAttr::default()),
                         bad: AtomicBool::new(false),
+                        unlinkable: AtomicBool::new(false),
+                        io: IrqSafeSpinLock::new(IoUse::default()),
+                        io_wait: narf_lib::readiness::WaitQueue::new(),
                         pages: OnceLock::new(),
                     });
                     inodes.insert(entry.nodeid, Arc::downgrade(&fresh));
@@ -1376,6 +1453,7 @@ impl FuseConnection {
             readable,
             writable,
         };
+        let backing = Arc::new(backing);
         self.backing_files.lock().insert(id as i32, backing);
         Ok(id as i32)
     }
@@ -1389,14 +1467,14 @@ impl FuseConnection {
         removed.map(|_| ()).ok_or(FsError::NotFound)
     }
 
-    fn backing(&self, id: i32) -> Option<FuseBacking> {
+    fn backing(&self, id: i32) -> Option<Arc<FuseBacking>> {
         self.backing_files.lock().get(&id).cloned()
     }
 
     pub(crate) fn backing_for_open(
         &self,
         reply: &FuseOpenOut,
-    ) -> Result<Option<FuseBacking>, FsError> {
+    ) -> Result<Option<Arc<FuseBacking>>, FsError> {
         if reply.open_flags & FOPEN_PASSTHROUGH == 0 {
             return Ok(None);
         }
@@ -2108,18 +2186,24 @@ impl FuseConnection {
         nodeid: u64,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, FsError> {
+        self.exchange(opcode, nodeid, &body).await?.into_result()
+    }
+
+    /// [`Self::request`] with the server's error as it is.
+    async fn exchange(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+    ) -> Result<FuseReply, FsError> {
         // Those that Linux forces do not wait (`fuse_get_req`).
         if opcode != FuseOpcode::Init && opcode != FuseOpcode::ReleaseDir {
             self.admit().await?;
         } else if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
-        let unique = self.submit(opcode, nodeid, &body);
-        let reply = self.await_reply(opcode, unique).await?;
-        match reply.error {
-            0 => Ok(reply.body),
-            e => Err(errno_to_fs_error(e)),
-        }
+        let unique = self.submit(opcode, nodeid, body);
+        self.await_reply(opcode, unique).await
     }
 
     /// A request that a server need not implement. Linux takes its first
@@ -2759,16 +2843,8 @@ impl FileOps for DevFuse {
 pub struct FuseFile {
     conn: Arc<FuseConnection>,
     inode: Arc<FuseInode>,
-    /// Daemon file handle from FUSE_OPEN, if opened. Guarded because
-    /// `open` happens lazily inside an async read.
-    fh: IrqSafeSpinLock<Option<u64>>,
-    /// The server answered FUSE_OPEN with [`FOPEN_NOFLUSH`].
-    noflush: AtomicBool,
-    /// The server answered FUSE_OPEN with [`FOPEN_DIRECT_IO`].
-    direct_io: AtomicBool,
-    /// Opened `O_TMPFILE | O_EXCL`: never to be linked.
-    exclusive_tmpfile: AtomicBool,
-    passthrough: IrqSafeSpinLock<Option<FuseBacking>>,
+    /// The open file, or what the kernel opened for itself on the first use.
+    handle: IrqSafeSpinLock<Option<Arc<FuseHandle>>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
     readiness: Arc<AtomicU32>,
@@ -2784,60 +2860,53 @@ impl core::fmt::Debug for FuseFile {
 }
 
 impl FuseFile {
-    async fn ensure_open(&self) -> Result<u64, FsError> {
-        self.inode.check_good()?;
-        if let Some(fh) = *self.fh.lock() {
-            return Ok(fh);
+    fn new(inode: Arc<FuseInode>, handle: Option<Arc<FuseHandle>>) -> Self {
+        FuseFile {
+            conn: Arc::clone(&inode.conn),
+            poll_kh: inode.conn.alloc_unique(),
+            inode,
+            handle: IrqSafeSpinLock::new(handle),
+            poll_registered: Arc::new(AtomicBool::new(false)),
+            readiness: Arc::new(AtomicU32::new(POLL_IN | POLL_OUT)),
         }
-        if self.conn.no_open.load(Ordering::Acquire) {
-            *self.fh.lock() = Some(0);
-            return Ok(0);
-        }
-        // FUSE_OPEN: O_RDONLY (0). The daemon returns a file handle.
-        let body = pod_as_bytes(&FuseOpenIn {
-            flags: 0,
-            open_flags: 0,
-        });
-        let reply = match self
-            .conn
-            .request(FuseOpcode::Open, self.inode.nodeid, body)
-            .await
-        {
-            Ok(reply) => reply,
-            Err(FsError::Unsupported) => {
-                self.conn.no_open.store(true, Ordering::Release);
-                *self.fh.lock() = Some(0);
-                return Ok(0);
-            }
-            Err(error) => return Err(error),
-        };
-        let out: FuseOpenOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-        if let Some(backing) = self.conn.backing_for_open(&out)? {
-            *self.passthrough.lock() = Some(backing);
-        }
-        self.finish_open(out.open_flags);
-        *self.fh.lock() = Some(out.fh);
-        Ok(out.fh)
     }
 
-    /// `fuse_finish_open`, and what `fuse_open` does after it. Without a
-    /// FUSE_OPEN (`no_open`) the page cache is kept.
-    fn finish_open(&self, open_flags: u32) {
-        self.noflush
-            .store(open_flags & FOPEN_NOFLUSH != 0, Ordering::Release);
-        self.direct_io
-            .store(open_flags & FOPEN_DIRECT_IO != 0, Ordering::Release);
-        if open_flags & FOPEN_KEEP_CACHE == 0 {
-            self.inode.invalidate(0, u64::MAX);
+    /// The file on the server. One that nobody opened, as a lower file of an
+    /// overlay, is opened now, for writing where that is asked for.
+    async fn opened(&self, write: bool) -> Result<Arc<FuseHandle>, FsError> {
+        let known = self.known_handle();
+        if let Some(handle) = known.filter(|handle| !write || handle.writable()) {
+            self.inode.check_good()?;
+            return Ok(handle);
         }
+        let flags = O_LARGEFILE | if write { O_RDWR } else { 0 };
+        let handle = self.inode.open(flags).await?;
+        let old = self.handle.lock().replace(Arc::clone(&handle));
+        drop(old);
+        Ok(handle)
+    }
+
+    async fn ensure_open(&self) -> Result<u64, FsError> {
+        Ok(self.opened(false).await?.fh)
+    }
+
+    fn known_handle(&self) -> Option<Arc<FuseHandle>> {
+        self.handle.lock().clone()
+    }
+
+    /// The file that a change of the attributes comes through, if it is one that
+    /// may write.
+    fn writable_fh(&self) -> Option<u64> {
+        let handle = self.known_handle().filter(|handle| handle.writable());
+        handle.map(|handle| handle.fh)
     }
 
     /// `fuse_getattr`, of the open file if it is one: a directory's handle is of
     /// another kind.
     async fn getattr(&self) -> Result<(), FsError> {
-        let fh = { *self.fh.lock() };
-        let fh = fh.filter(|_| self.inode.format == S_IFREG);
-        self.inode.getattr(fh).await
+        let handle = self.known_handle();
+        let handle = handle.filter(|_| self.inode.format == S_IFREG);
+        self.inode.getattr(handle.map(|handle| handle.fh)).await
     }
 }
 
@@ -2861,7 +2930,7 @@ impl FileOps for FuseFile {
     }
 
     fn forbid_first_link(&self) {
-        self.exclusive_tmpfile.store(true, Ordering::Relaxed);
+        self.inode.unlinkable.store(true, Ordering::Relaxed);
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -2882,13 +2951,14 @@ impl FileOps for FuseFile {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let fh = self.ensure_open().await?;
-            let backing = { self.passthrough.lock().clone() };
-            if let Some(backing) = backing {
+            let handle = self.opened(false).await?;
+            let fh = handle.fh;
+            let cached = !handle.has(FOPEN_DIRECT_IO);
+            // With FOPEN_DIRECT_IO only a mapping is of the backing.
+            if let Some(backing) = handle.backing.as_ref().filter(|_| cached) {
                 return backing.read(offset, buf).await;
             }
             let max_read = usize::from(self.conn.max_pages()) * 4096;
-            let cached = !self.direct_io.load(Ordering::Acquire);
             let mut read = 0usize;
             while read < buf.len() {
                 let mut chunk_len = core::cmp::min(buf.len() - read, max_read);
@@ -2909,7 +2979,7 @@ impl FileOps for FuseFile {
                     size: chunk_len as u32,
                     read_flags: 0,
                     lock_owner: 0,
-                    flags: 0,
+                    flags: handle.flags(),
                     padding: 0,
                 });
                 let data = self
@@ -2935,14 +3005,16 @@ impl FileOps for FuseFile {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let fh = self.ensure_open().await?;
+            let handle = self.opened(true).await?;
+            let fh = handle.fh;
             let _changing = self.inode.changing(offset, buf.len() as u64);
-            let backing = { self.passthrough.lock().clone() };
-            if let Some(backing) = backing {
+            let direct = handle.has(FOPEN_DIRECT_IO);
+            if let Some(backing) = handle.backing.as_ref().filter(|_| !direct) {
                 let written = backing.write(offset, buf).await?;
                 self.inode.grow(offset.saturating_add(written as u64));
                 return Ok(written);
             }
+            let kills = self.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
             let page_limit = usize::from(self.conn.max_pages()) * 4096;
             let max_write = core::cmp::min(self.conn.max_write() as usize, page_limit);
             let mut written = 0usize;
@@ -2955,9 +3027,9 @@ impl FileOps for FuseFile {
                     fh,
                     offset: chunk_offset,
                     size: chunk_len as u32,
-                    write_flags: 0,
+                    write_flags: if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 },
                     lock_owner: 0,
-                    flags: 0,
+                    flags: handle.flags(),
                     padding: 0,
                 };
                 let mut body = pod_as_bytes(&header);
@@ -3008,13 +3080,12 @@ impl FileOps for FuseFile {
         Box::pin(async move {
             let old_size = self.stat().size;
             let _changing = self.inode.changing(0, u64::MAX);
-            self.inode
-                .setattr(FuseSetattrIn {
-                    valid: FATTR_SIZE,
-                    size: len,
-                    ..Default::default()
-                })
-                .await?;
+            let input = FuseSetattrIn {
+                valid: FATTR_SIZE,
+                size: len,
+                ..Default::default()
+            };
+            self.inode.setattr(input, self.writable_fh()).await?;
             if len < old_size {
                 // The daemon has the new size now; revoke the PTEs that
                 // were installed before it, or they keep serving pages the
@@ -3033,20 +3104,75 @@ impl FileOps for FuseFile {
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.setattr(FuseSetattrIn {
+        let input = FuseSetattrIn {
             valid: FATTR_UID | FATTR_GID,
             uid,
             gid,
             ..Default::default()
-        }))
+        };
+        Box::pin(self.inode.setattr(input, self.writable_fh()))
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.setattr(FuseSetattrIn {
+        let input = FuseSetattrIn {
             valid: FATTR_MODE,
             mode: self.inode.format | u32::from(perms),
             ..Default::default()
+        };
+        Box::pin(self.inode.setattr(input, self.writable_fh()))
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<crate::WallNs>,
+        mtime_ns: Option<crate::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        let fh = self.writable_fh();
+        Box::pin(self.inode.set_times(atime_ns, mtime_ns, false, fh))
+    }
+
+    fn touch_times<'a>(&'a self, now: crate::WallNs) -> FsFuture<'a, ()> {
+        let fh = self.writable_fh();
+        Box::pin(self.inode.set_times(Some(now), Some(now), true, fh))
+    }
+
+    /// `fuse_setattr`: a server that takes the set-user-ID and set-group-ID bits
+    /// off itself is not sent another mode for it.
+    fn kills_suidgid(&self) -> bool {
+        self.conn.has(FuseInitFlag::HandleKillpriv) || self.conn.has(FuseInitFlag::HandleKillprivV2)
+    }
+
+    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        // A name that FUSE_CREATE made is open already.
+        if self.inode.format != S_IFREG || (made && self.known_handle().is_some()) {
+            return None;
+        }
+        Some(Box::pin(async move {
+            let handle = self.inode.open(flags).await?;
+            let file = FuseFile::new(Arc::clone(&self.inode), Some(handle));
+            Ok(Arc::new(file) as Arc<dyn FileOps>)
         }))
+    }
+
+    fn truncated_by_open(&self) -> bool {
+        self.known_handle().is_some_and(|handle| handle.truncated)
+    }
+
+    fn status_flags_changed(&self, flags: u32, mask: u32) {
+        if let Some(handle) = self.known_handle() {
+            handle.set_flags(flags, mask);
+        }
+    }
+
+    fn is_stream(&self) -> bool {
+        self.known_handle()
+            .is_some_and(|handle| handle.has(FOPEN_STREAM))
+    }
+
+    fn positioned(&self) -> bool {
+        !self
+            .known_handle()
+            .is_some_and(|handle| handle.has(FOPEN_STREAM | FOPEN_NONSEEKABLE))
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
@@ -3141,10 +3267,11 @@ impl FileOps for FuseFile {
 
     fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            let fh = self.ensure_open().await?;
-            if self.noflush.load(Ordering::Acquire) {
+            let handle = self.opened(false).await?;
+            if handle.has(FOPEN_NOFLUSH) {
                 return Ok(());
             }
+            let fh = handle.fh;
             // The server drops the owner's record locks on this file, so it
             // must be the owner that SETLK gave (`fuse_flush`).
             let body = pod_as_bytes(&FuseFlushIn {
@@ -3165,7 +3292,8 @@ impl FileOps for FuseFile {
     }
 
     fn has_flush(&self) -> bool {
-        !self.conn.no_flush.load(Ordering::Acquire) && !self.noflush.load(Ordering::Acquire)
+        let noflush = |handle: Arc<FuseHandle>| handle.has(FOPEN_NOFLUSH);
+        !self.conn.no_flush.load(Ordering::Acquire) && !self.known_handle().is_some_and(noflush)
     }
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
@@ -3365,7 +3493,7 @@ impl FileOps for FuseFile {
                 return Err(FsError::Unsupported);
             }
             let fh_in = self.ensure_open().await?;
-            let fh_out = target.ensure_open().await?;
+            let fh_out = target.opened(true).await?.fh;
             let _changing = target.inode.changing(off_out, len);
             let opcode = if self.conn.negotiated_minor() >= 45 {
                 FuseOpcode::CopyFileRange64
@@ -3570,9 +3698,9 @@ impl FileOps for FuseFile {
 
     fn poll_readiness(&self) -> u32 {
         if !self.poll_registered.swap(true, Ordering::AcqRel) {
-            if let Some(fh) = *self.fh.lock() {
+            if let Some(handle) = self.known_handle() {
                 let body = pod_as_bytes(&FusePollIn {
-                    fh,
+                    fh: handle.fh,
                     kh: self.poll_kh,
                     flags: FUSE_POLL_SCHEDULE_NOTIFY,
                     events: POLL_IN | POLL_OUT,
@@ -3591,30 +3719,6 @@ impl FileOps for FuseFile {
             }
         }
         self.readiness.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for FuseFile {
-    fn drop(&mut self) {
-        // Best-effort RELEASE, and FORGET by `Lookup`. We can't await in
-        // `Drop`, so we just enqueue the requests (fire-and-forget); the
-        // daemon drains them on its next read. A dead connection drops them
-        // harmlessly.
-        if !self.conn.is_connected() {
-            return;
-        }
-        if !self.conn.no_open.load(Ordering::Acquire) {
-            if let Some(fh) = *self.fh.lock() {
-                let body = pod_as_bytes(&FuseReleaseIn {
-                    fh,
-                    flags: 0,
-                    release_flags: 0,
-                    lock_owner: 0,
-                });
-                self.conn
-                    .submit_background_noreply(FuseOpcode::Release, self.inode.nodeid, &body);
-            }
-        }
     }
 }
 
@@ -3816,21 +3920,6 @@ impl FuseDir {
             .map(|_| ())
     }
 
-    fn file_of(&self, inode: Arc<FuseInode>) -> FuseFile {
-        FuseFile {
-            conn: Arc::clone(&self.conn),
-            inode,
-            fh: IrqSafeSpinLock::new(None),
-            noflush: AtomicBool::new(false),
-            direct_io: AtomicBool::new(false),
-            exclusive_tmpfile: AtomicBool::new(false),
-            passthrough: IrqSafeSpinLock::new(None),
-            poll_kh: self.conn.alloc_unique(),
-            poll_registered: Arc::new(AtomicBool::new(false)),
-            readiness: Arc::new(AtomicU32::new(POLL_IN | POLL_OUT)),
-        }
-    }
-
     fn dir_of(&self, inode: Arc<FuseInode>) -> Arc<dyn DirOps> {
         Arc::new(FuseDir {
             conn: Arc::clone(&self.conn),
@@ -3867,22 +3956,57 @@ impl FuseDir {
         Ok(node)
     }
 
-    /// FUSE_CREATE and FUSE_TMPFILE: the node, and the file opened.
-    fn new_open_file(&self, name: Option<&str>, reply: &[u8]) -> Result<Arc<dyn FileOps>, FsError> {
+    /// `mode` of something new without the bits of `umask`, unless the server
+    /// takes them off itself (`fc->dont_mask`).
+    fn masked(&self, mode: u32, umask: u32) -> u32 {
+        match self.conn.has(FuseInitFlag::DontMask) {
+            true => mode,
+            false => mode & !umask,
+        }
+    }
+
+    /// `fuse_create_open`, with FUSE_CREATE for a `name` and with FUSE_TMPFILE
+    /// without one: a file made and opened in one, with these flags of open(2).
+    /// `None` if the server has no such request.
+    async fn create_open(
+        &self,
+        name: Option<&str>,
+        flags: u32,
+        mode: u32,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        const ENOSYS: i32 = 38;
+        let umask = request_context().umask;
+        let kills = self.conn.has(FuseInitFlag::HandleKillprivV2)
+            && flags & (O_TRUNC | O_EXCL) == O_TRUNC
+            && !caller_keeps_suidgid();
+        let prefix = pod_as_bytes(&FuseCreateIn {
+            flags: flags & !O_NOCTTY,
+            mode: S_IFREG | self.masked(mode, umask),
+            umask,
+            open_flags: if kills { FUSE_OPEN_KILL_SUIDGID } else { 0 },
+        });
+        let opcode = match name {
+            Some(_) => FuseOpcode::Create,
+            None => FuseOpcode::Tmpfile,
+        };
+        // `slash_name`.
+        let names = [name.unwrap_or("/")];
+        let reply = self.named_exchange(opcode, &prefix, &names).await?;
+        if reply.error == -ENOSYS {
+            return Ok(None);
+        }
+        let reply = reply.into_result()?;
         let open = reply.get(core::mem::size_of::<FuseEntryOut>()..);
         let open: FuseOpenOut = open.and_then(pod_from_bytes).ok_or(EIO)?;
         let node = match name {
-            Some(name) => self.new_entry(name, S_IFREG, reply, 0)?,
+            Some(name) => self.new_entry(name, S_IFREG, &reply, 0)?,
             None => {
-                let entry: FuseEntryOut = pod_from_bytes(reply).ok_or(EIO)?;
+                let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(EIO)?;
                 self.conn.accept(&entry, Some(S_IFREG), 0)?
             }
         };
-        let file = self.file_of(node);
-        *file.passthrough.lock() = self.conn.backing_for_open(&open)?;
-        *file.fh.lock() = Some(open.fh);
-        file.finish_open(open.open_flags);
-        Ok(Arc::new(file))
+        let handle = node.opened(flags, Some(open)).await?;
+        Ok(Some(Arc::new(FuseFile::new(node, Some(handle)))))
     }
 
     /// `fuse_mkdir`.
@@ -3893,8 +4017,8 @@ impl FuseDir {
         umask: u16,
     ) -> Result<Arc<dyn DirOps>, FsError> {
         let prefix = pod_as_bytes(&FuseMkdirIn {
-            mode: S_IFDIR | u32::from(mode),
-            umask: u32::from(umask),
+            mode: self.masked(mode.into(), umask.into()),
+            umask: umask.into(),
         });
         let reply = self
             .named_request(FuseOpcode::Mkdir, &prefix, &[name])
@@ -3903,25 +4027,25 @@ impl FuseDir {
         Ok(self.dir_of(node))
     }
 
-    /// `fuse_mknod`. `mode` has the type of the node and its permissions, the
-    /// umask already taken off.
+    /// `fuse_mknod`. `mode` has the type of the node and its permissions.
     async fn make_node(
         &self,
         name: &str,
         mode: u32,
         rdev: u32,
     ) -> Result<Arc<dyn FileOps>, FsError> {
+        let umask = request_context().umask;
         let prefix = pod_as_bytes(&FuseMknodIn {
-            mode,
+            mode: self.masked(mode, umask),
             rdev,
-            umask: 0,
+            umask,
             padding: 0,
         });
         let reply = self
             .named_request(FuseOpcode::Mknod, &prefix, &[name])
             .await?;
         let node = self.new_entry(name, mode & S_IFMT, &reply, 0)?;
-        Ok(Arc::new(self.file_of(node)))
+        Ok(Arc::new(FuseFile::new(node, None)))
     }
 
     async fn named_request(
@@ -3930,6 +4054,18 @@ impl FuseDir {
         prefix: &[u8],
         names: &[&str],
     ) -> Result<Vec<u8>, FsError> {
+        let reply = self.named_exchange(opcode, prefix, names).await?;
+        reply.into_result()
+    }
+
+    async fn named_exchange(
+        &self,
+        opcode: FuseOpcode,
+        prefix: &[u8],
+        names: &[&str],
+    ) -> Result<FuseReply, FsError> {
+        /// `ENOENT`, `EINTR` and `EEXIST`.
+        const WRONGLY_KNOWN: [i32; 3] = [-2, -4, -17];
         let name_bytes: usize = names.iter().map(|name| name.len() + 1).sum();
         let mut body = Vec::with_capacity(prefix.len() + name_bytes);
         body.extend_from_slice(prefix);
@@ -3941,15 +4077,15 @@ impl FuseDir {
             body.push(0);
         }
         self.inode.check_good()?;
-        let reply = self.conn.request(opcode, self.nodeid, body).await;
+        let reply = self.conn.exchange(opcode, self.nodeid, &body).await?;
         // A name that is there after all, or one that is not: what is known of
         // it is wrong.
-        if let Err(FsError::Busy | FsError::NotFound | FsError::Interrupted) = reply {
+        if WRONGLY_KNOWN.contains(&reply.error) {
             for name in names {
                 self.inode.forget_entry(name);
             }
         }
-        reply
+        Ok(reply)
     }
 
     /// `fuse_lookup`: the node of `name` in this directory. The server is asked
@@ -4189,11 +4325,24 @@ impl DirOps for FuseDir {
     }
 
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.setattr(FuseSetattrIn {
+        let input = FuseSetattrIn {
             valid: FATTR_MODE,
             mode: S_IFDIR | u32::from(perms),
             ..Default::default()
-        }))
+        };
+        Box::pin(self.inode.setattr(input, None))
+    }
+
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<crate::WallNs>,
+        mtime_ns: Option<crate::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(self.inode.set_times(atime_ns, mtime_ns, false, None))
+    }
+
+    fn touch_dir_times<'a>(&'a self, now: crate::WallNs) -> FsFuture<'a, ()> {
+        Box::pin(self.inode.set_times(Some(now), Some(now), true, None))
     }
 
     fn dir_owners(&self) -> (u32, u32) {
@@ -4202,12 +4351,13 @@ impl DirOps for FuseDir {
     }
 
     fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        Box::pin(self.inode.setattr(FuseSetattrIn {
+        let input = FuseSetattrIn {
             valid: FATTR_UID | FATTR_GID,
             uid,
             gid,
             ..Default::default()
-        }))
+        };
+        Box::pin(self.inode.setattr(input, None))
     }
 
     fn fs_stack_depth(&self) -> u32 {
@@ -4241,7 +4391,7 @@ impl DirOps for FuseDir {
                 // No file: a walk goes on with `lookup_dir_async`.
                 return Err(FsError::NotFound);
             }
-            Ok(Arc::new(self.file_of(node)) as Arc<dyn FileOps>)
+            Ok(Arc::new(FuseFile::new(node, None)) as Arc<dyn FileOps>)
         })
     }
 
@@ -4354,11 +4504,8 @@ impl DirOps for FuseDir {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
-    /// `fuse_create_open`: the server is told the mode, the umask already
-    /// taken off, and gives the file its owner itself: the request says who
-    /// is asking. The flags of the open always have `O_CREAT`. `O_EXCL` is sent
-    /// too, as this is asked for a name that was not there: a server that finds
-    /// it taken answers EEXIST, and an open without `O_EXCL` walks again.
+    /// `fuse_create`. The server gives the file its owner itself: the request
+    /// says who is asking.
     fn create_with_attrs<'a>(
         &'a self,
         name: &'a str,
@@ -4366,32 +4513,48 @@ impl DirOps for FuseDir {
         _uid: u32,
         _gid: u32,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let mode = S_IFREG | u32::from(perms & 0o7777);
-            // `fuse_atomic_open`: a server that has no FUSE_CREATE
-            // (`fc->no_create`) makes the file with FUSE_MKNOD, and it is
-            // opened like any other.
-            if self.conn.no_create.load(Ordering::Acquire) {
-                return self.make_node(name, mode, 0).await;
-            }
-            let prefix = pod_as_bytes(&FuseCreateIn {
-                flags: 0o302, // O_RDWR | O_CREAT | O_EXCL
-                mode,
-                umask: 0,
-                open_flags: 0,
-            });
-            let reply = match self
-                .named_request(FuseOpcode::Create, &prefix, &[name])
-                .await
-            {
-                Err(FsError::Unsupported) => {
-                    self.conn.no_create.store(true, Ordering::Release);
-                    return self.make_node(name, mode, 0).await;
+        Box::pin(self.make_node(name, S_IFREG | u32::from(perms & 0o7777), 0))
+    }
+
+    /// `fuse_atomic_open`, `fuse_tmpfile` and `fuse_mknod`. A server that has no
+    /// FUSE_CREATE (`fc->no_create`) makes the file with FUSE_MKNOD, and it is
+    /// opened like any other.
+    fn create_served<'a>(
+        &'a self,
+        what: ServedCreate<'a>,
+        mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        let mode = u32::from(mode & 0o7777);
+        Some(Box::pin(async move {
+            match what {
+                ServedCreate::Open { name, flags } => {
+                    if !self.conn.no_create.load(Ordering::Acquire) {
+                        if let Some(file) = self.create_open(Some(name), flags, mode).await? {
+                            return Ok(file);
+                        }
+                        self.conn.no_create.store(true, Ordering::Release);
+                    }
+                    self.make_node(name, S_IFREG | mode, 0).await
                 }
-                reply => reply?,
-            };
-            self.new_open_file(Some(name), &reply)
-        })
+                ServedCreate::Tmpfile { flags } => {
+                    if !self.conn.no_tmpfile.load(Ordering::Acquire) {
+                        if let Some(file) = self.create_open(None, flags, mode).await? {
+                            return Ok(file);
+                        }
+                        self.conn.no_tmpfile.store(true, Ordering::Release);
+                    }
+                    Err(FsError::OperationNotSupported)
+                }
+                ServedCreate::Node {
+                    name,
+                    file_type,
+                    rdev,
+                } => {
+                    let format = node_format(file_type).ok_or(FsError::InvalidData)?;
+                    self.make_node(name, format | mode, rdev as u32).await
+                }
+            }
+        }))
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
@@ -4416,15 +4579,7 @@ impl DirOps for FuseDir {
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let type_bits = match file_type {
-                FileType::File => S_IFREG,
-                FileType::Symlink => S_IFLNK,
-                FileType::Special => S_IFCHR,
-                FileType::Block => S_IFBLK,
-                FileType::Socket => S_IFSOCK,
-                FileType::Fifo => S_IFIFO,
-                FileType::Dir => return Err(FsError::InvalidData),
-            };
+            let type_bits = node_format(file_type).ok_or(FsError::InvalidData)?;
             self.make_node(name, type_bits | 0o644, rdev as u32).await
         })
     }
@@ -4530,7 +4685,7 @@ impl DirOps for FuseDir {
             if !Arc::ptr_eq(&self.conn, &source.conn) {
                 return Err(FsError::CrossDevice);
             }
-            if source.exclusive_tmpfile.load(Ordering::Relaxed) {
+            if source.inode.unlinkable.load(Ordering::Relaxed) {
                 return Err(FsError::NotFound);
             }
             self.link_entry(&source.inode, name).await
@@ -4539,17 +4694,8 @@ impl DirOps for FuseDir {
 
     fn tmpfile<'a>(&'a self, mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let body = pod_as_bytes(&FuseCreateIn {
-                flags: 2, // O_RDWR
-                mode: S_IFREG | (mode & 0o7777),
-                umask: 0,
-                open_flags: 0,
-            });
-            let reply = self
-                .conn
-                .request(FuseOpcode::Tmpfile, self.nodeid, body)
-                .await?;
-            self.new_open_file(None, &reply)
+            let made = self.create_open(None, O_RDWR | O_LARGEFILE, mode & 0o7777);
+            made.await?.ok_or(FsError::Unsupported)
         })
     }
 
@@ -4563,7 +4709,7 @@ impl DirOps for FuseDir {
                 .named_request(FuseOpcode::Symlink, &[], &[name, target])
                 .await?;
             let node = self.new_entry(name, S_IFLNK, &reply, 0)?;
-            Ok(Arc::new(self.file_of(node)) as Arc<dyn FileOps>)
+            Ok(Arc::new(FuseFile::new(node, None)) as Arc<dyn FileOps>)
         })
     }
 

@@ -42,7 +42,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = endpoint.ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !endpoint.ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }

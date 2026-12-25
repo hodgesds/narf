@@ -2695,8 +2695,7 @@ labelled MemFs `tmpfs`). `FileSystemType::listed` is false for the aliases
 mount(2) accepts beside a Linux type; `/proc/filesystems` leaves them out.
 `root_parent_ino` is `parent_ino(mnt_root)`: a bind of a subdirectory
 reports the directory above it in the source filesystem.
-FUSE offers FUSE_ATOMIC_O_TRUNC (NARF still truncates an `O_TRUNC` open with
-SETATTR); a request on a disconnected connection is `NotConnected`
+A request on a disconnected FUSE connection is `NotConnected`
 (ENOTCONN), and a daemon's error reply maps to the FsError of that errno.
 
 The registry table is in attachment order, and a path walk reaches the
@@ -3860,8 +3859,12 @@ live until the final daemon endpoint closes.
 When `FUSE_PASSTHROUGH` is negotiated, `FUSE_DEV_IOC_BACKING_OPEN` and
 `FUSE_DEV_IOC_BACKING_CLOSE` manage connection-scoped backing-file IDs.
 An `OPEN` or `CREATE` reply carrying `FOPEN_PASSTHROUGH` and a live
-`backing_id` routes file reads and writes directly to that backing file;
-metadata and lifecycle operations remain on the FUSE connection. Unknown
+`backing_id` routes file reads and writes directly to that backing file, unless
+it has `FOPEN_DIRECT_IO` too;
+metadata and lifecycle operations remain on the FUSE connection. As in
+`fs/fuse/iomode.c` every file open on an inode with a backing has that one, and
+none is open that uses the page cache: an open that the server answers
+otherwise is `EIO`. Unknown
 IDs, non-zero backing-map flags/padding, and passthrough without successful
 capability negotiation are rejected.
 
@@ -3943,9 +3946,26 @@ matching Linux's connection-level timeout behavior.
   `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
-- `FUSE_CREATE` carries the mode of the new file, less the umask, and the
-  flags `O_RDWR | O_CREAT | O_EXCL`; no `FUSE_SETATTR` follows it. A server
-  that answers it with `ENOSYS` gets `FUSE_MKNOD` from then on.
+- `open(2)` sends `FUSE_OPEN` after the checks of the mode and before `O_TRUNC`
+  cuts the file off (`FileOps::open_file`). Every open has a handle of its own,
+  with its `FOPEN_*` flags, and a `FUSE_RELEASE` with the flags that it has at its
+  end. The request has the flags of the open less `O_CREAT`, `O_EXCL` and
+  `O_NOCTTY`, and `O_TRUNC` only with `FUSE_ATOMIC_O_TRUNC`; then no `FUSE_SETATTR`
+  for the size follows. An `execve(2)` adds `__FMODE_EXEC` (0x20). The kernel's own
+  use of a file that nobody opened (the layers of an overlay) opens it when it is
+  first read or written.
+- `DirOps::create_served` makes files and nodes with the mode that the caller
+  gave: `FUSE_CREATE` with the flags of the open, `FUSE_TMPFILE`, `FUSE_MKNOD`. The
+  umask is off the mode unless the server negotiated `FUSE_DONT_MASK`, and beside
+  it in any case, as for `FUSE_MKDIR`. No `FUSE_SETATTR` follows. A server that
+  answers `FUSE_CREATE` with `ENOSYS` gets `FUSE_MKNOD` from then on.
+- `FOPEN_NONSEEKABLE` and `FOPEN_STREAM` make lseek(2), pread(2) and the like
+  `ESPIPE` (`FileOps::positioned`); a stream has no position at all.
+- `FUSE_SETATTR` names the open file that a change comes through (`FATTR_FH`), for
+  a new size the owner of the caller's record locks, and times of this moment as
+  such. With `FUSE_HANDLE_KILLPRIV_V2` it, `FUSE_OPEN` and `FUSE_WRITE` say when the
+  set-user-ID and set-group-ID bits are to go; with that or `FUSE_HANDLE_KILLPRIV`
+  the VFS does not change the mode for it (`FileOps::kills_suidgid`).
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
   unlink, rmdir, same- and cross-directory rename/link, symlink, open, read,
   write, flush, fsync/fdatasync, extended attributes, access checks,

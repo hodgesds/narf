@@ -4981,6 +4981,7 @@ fn do_execve_resolved(
                 None => return Err(-EIO),
             }
         }
+        let ops = open_served_file(ops, FMODE_EXEC, false).map_err(|errno| -errno)?;
         // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
@@ -6010,6 +6011,10 @@ fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::H
     proc_link_inode(tid, field)
 }
 
+/// `__FMODE_EXEC`: with it in the flags of an open, a server sees that the file
+/// is to be executed.
+pub(crate) const FMODE_EXEC: u64 = 0x20;
+
 /// What `do_open_execat` asks of the file it has found (`may_open` with
 /// MAY_EXEC): it is a regular file, and the task may execute it by its mode and
 /// ACL. A capability overrides those only for a file with at least one x bit.
@@ -6076,6 +6081,7 @@ pub(crate) fn read_linked_image(
     }
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    let ops = open_served_file(ops, FMODE_EXEC, false)?;
     let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
     Ok(read_file_image(ops, &description, run))
 }

@@ -15,10 +15,14 @@ use core::pin::Pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
-use super::{answer_sizes, FuseConnection, FuseRequestContext, ENOTCONN, FUSE_INT_REQ_BIT};
+use super::{
+    answer_sizes, errno_to_fs_error, FuseConnection, FuseReply, FuseRequestContext, ENOTCONN,
+    FUSE_INT_REQ_BIT,
+};
 use crate::fuse::*;
 use crate::{FsError, POLL_IN};
 
@@ -73,43 +77,60 @@ pub(super) fn encode(
     message
 }
 
-/// See [`FuseConnection::admit`].
-struct InitEnd<'a> {
-    conn: &'a FuseConnection,
+/// See [`FuseConnection::wait_until`].
+struct Until<'a> {
+    queue: &'a WaitQueue,
     id: u64,
+    ready: &'a (dyn Fn() -> bool + Sync),
 }
 
-impl Future for InitEnd<'_> {
+impl Future for Until<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let conn = self.conn;
-        let ended = || match conn.init_pending.load(Ordering::Acquire) && conn.is_connected() {
-            true => 0,
-            false => POLL_IN,
-        };
-        (conn.init_wait)
-            .arm(self.id, POLL_IN, cx.waker(), ended)
+        let level = || if (self.ready)() { POLL_IN } else { 0 };
+        (self.queue)
+            .arm(self.id, POLL_IN, cx.waker(), level)
             .map(|_| ())
     }
 }
 
-impl Drop for InitEnd<'_> {
+impl Drop for Until<'_> {
     fn drop(&mut self) {
-        self.conn.init_wait.disarm(self.id);
+        self.queue.disarm(self.id);
+    }
+}
+
+impl FuseReply {
+    pub(super) fn into_result(self) -> Result<Vec<u8>, FsError> {
+        match self.error {
+            0 => Ok(self.body),
+            error => Err(errno_to_fs_error(error)),
+        }
     }
 }
 
 impl FuseConnection {
+    /// `wait_event_killable`: wait on `queue`, which is woken after `ready` may
+    /// have come true.
+    pub(super) async fn wait_until(
+        &self,
+        queue: &WaitQueue,
+        ready: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), FsError> {
+        let id = self.alloc_unique();
+        crate::killable::killable(Until { queue, id, ready })
+            .await
+            .ok_or(FsError::Interrupted)
+    }
+
     /// `fuse_get_req`: a request waits for the end of the FUSE_INIT, which says
     /// what it may be like, unless its caller is killed. ENOTCONN on a dead
     /// connection, ECONNREFUSED on one whose FUSE_INIT failed.
     pub(super) async fn admit(&self) -> Result<(), FsError> {
-        if self.init_pending.load(Ordering::Acquire) {
-            let id = self.alloc_unique();
-            crate::killable::killable(InitEnd { conn: self, id })
-                .await
-                .ok_or(FsError::Interrupted)?;
+        let ended = || !self.init_pending.load(Ordering::Acquire) || !self.is_connected();
+        if !ended() {
+            self.wait_until(&self.init_wait, &ended).await?;
         }
         if !self.is_connected() {
             return Err(FsError::NotConnected);

@@ -126,8 +126,11 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if explicit_in.is_some() && input.ops.is_stream()
-        || explicit_out.is_some() && output.ops.is_stream()
+    let positioned = |endpoint: &CopyFdEndpoint| {
+        !endpoint.ops.is_stream() && endpoint.ops.positioned()
+    };
+    if explicit_in.is_some() && !positioned(&input)
+        || explicit_out.is_some() && !positioned(&output)
     {
         ctx.set_return(errno_ret(EINVAL)); // lacks PREAD/PWRITE
         return;

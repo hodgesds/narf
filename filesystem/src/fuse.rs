@@ -149,6 +149,7 @@ pub enum FuseInitFlag {
     FileOps = 1 << 2,
     AtomicOTrunc = 1 << 3,
     BigWrites = 1 << 5,
+    DontMask = 1 << 6,
     FlockLocks = 1 << 10,
     AutoInvalData = 1 << 12,
     DoReaddirplus = 1 << 13,
@@ -157,9 +158,11 @@ pub enum FuseInitFlag {
     WritebackCache = 1 << 16,
     NoOpenSupport = 1 << 17,
     ParallelDirops = 1 << 18,
+    HandleKillpriv = 1 << 19,
     MaxPages = 1 << 22,
     NoOpenDirSupport = 1 << 24,
     ExplicitInvalData = 1 << 25,
+    HandleKillprivV2 = 1 << 28,
     SetxattrExt = 1 << 29,
     InitExt = 1 << 30,
 }
@@ -177,19 +180,23 @@ pub const FUSE_UNIQUE_RESEND: u64 = 1 << 63;
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
 /// What the page cache has of the file is still good.
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+/// The file has a position, but nobody can move it.
+pub const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+/// What was read of the directory may be kept for its next open.
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
+/// The file has no position at all.
+pub const FOPEN_STREAM: u32 = 1 << 4;
 /// The server has nothing to do when a descriptor of this file is closed.
 pub const FOPEN_NOFLUSH: u32 = 1 << 5;
+/// The server takes several writes at once, with [`FOPEN_DIRECT_IO`].
+pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
 pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
-/// LINUX-GAP: with FUSE_ATOMIC_O_TRUNC negotiated Linux sends `O_TRUNC` in
-/// FUSE_OPEN and skips the size SETATTR (`fuse_send_open`, `fuse_do_setattr`'s
-/// `ATTR_OPEN` case). NARF opens FUSE files lazily and truncates an `O_TRUNC`
-/// open with SETATTR(size = 0) in every case, which every daemon serves; the
-/// flag is offered because libfuse refuses a filesystem `want` the kernel did
-/// not offer, and xdg-document-portal wants it.
+/// What FUSE_INIT offers a server (`fuse_new_init`).
 pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::PosixLocks as u64
     | FuseInitFlag::AtomicOTrunc as u64
     | FuseInitFlag::BigWrites as u64
+    | FuseInitFlag::DontMask as u64
     | FuseInitFlag::FlockLocks as u64
     | FuseInitFlag::AutoInvalData as u64
     | FuseInitFlag::DoReaddirplus as u64
@@ -197,6 +204,8 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::AsyncDio as u64
     | FuseInitFlag::NoOpenSupport as u64
     | FuseInitFlag::ParallelDirops as u64
+    | FuseInitFlag::HandleKillpriv as u64
+    | FuseInitFlag::HandleKillprivV2 as u64
     | FuseInitFlag::MaxPages as u64
     | FuseInitFlag::NoOpenDirSupport as u64
     | FuseInitFlag::ExplicitInvalData as u64
@@ -282,6 +291,9 @@ pub struct FuseOpenIn {
     pub open_flags: u32,
 }
 
+/// `fuse_open_in::open_flags`: as [`FATTR_KILL_SUIDGID`], with `O_TRUNC`.
+pub const FUSE_OPEN_KILL_SUIDGID: u32 = 1;
+
 /// `struct fuse_open_out` — OPEN / OPENDIR reply: the daemon's file
 /// handle. 16 bytes.
 #[repr(C)]
@@ -318,6 +330,14 @@ pub struct FuseWriteIn {
     pub flags: u32,
     pub padding: u32,
 }
+
+/// `write_flags`: the data comes from the page cache, not from a caller.
+pub const FUSE_WRITE_CACHE: u32 = 1;
+pub const FUSE_WRITE_LOCKOWNER: u32 = 2;
+/// As [`FATTR_KILL_SUIDGID`].
+pub const FUSE_WRITE_KILL_SUIDGID: u32 = 4;
+/// `read_flags`.
+pub const FUSE_READ_LOCKOWNER: u32 = 2;
 
 /// The least that a server may offer for a read of `/dev/fuse`.
 pub const FUSE_MIN_READ_BUFFER: usize = 8192;
@@ -429,6 +449,16 @@ pub const FATTR_MODE: u32 = 1 << 0;
 pub const FATTR_UID: u32 = 1 << 1;
 pub const FATTR_GID: u32 = 1 << 2;
 pub const FATTR_SIZE: u32 = 1 << 3;
+pub const FATTR_ATIME: u32 = 1 << 4;
+pub const FATTR_MTIME: u32 = 1 << 5;
+/// `fh` is the open file that the change was made through.
+pub const FATTR_FH: u32 = 1 << 6;
+pub const FATTR_ATIME_NOW: u32 = 1 << 7;
+pub const FATTR_MTIME_NOW: u32 = 1 << 8;
+pub const FATTR_LOCKOWNER: u32 = 1 << 9;
+pub const FATTR_CTIME: u32 = 1 << 10;
+/// The set-user-ID and set-group-ID bits go with this change.
+pub const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
 /// `struct fuse_release_in` — RELEASE / RELEASEDIR request body. 24 bytes.
 #[repr(C)]

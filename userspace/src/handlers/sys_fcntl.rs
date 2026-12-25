@@ -793,6 +793,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
         // pinned description stays valid even if a CLONE_FILES sibling closes
         // this numeric fd while the readiness callback is installed.
         description.set_status_flags(new_flags);
+        ops.status_flags_changed(requested, mask);
         let _ = fd::with_table(task, |table| {
             if table
                 .description(fd)

@@ -4298,6 +4298,7 @@ fn smoke_fs_fuse_request_context() -> TestResult {
             uid: 1001,
             gid: 1002,
             pid: 1003,
+            umask: 0o22,
         }
     }
 
@@ -5168,7 +5169,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             }
             let backing = hdr.nodeid.saturating_sub(FUSE_BACKED_NODE);
             let out = FuseOpenOut {
-                fh: 0x42,
+                fh: if hdr.nodeid == 4 { 0x44 } else { 0x42 },
                 open_flags: if backing != 0 { FOPEN_PASSTHROUGH } else { 0 },
                 padding: backing as u32,
             };
@@ -5489,8 +5490,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         35 | 51 => {
             if opcode == 51 {
                 let input: FuseCreateIn = pod_from_bytes(body)?;
-                if hdr.nodeid != FUSE_ROOT_ID || input.flags != 2 || input.mode != (S_IFREG | 0o600)
-                {
+                let read_write = input.flags & 3 == 2;
+                if hdr.nodeid != FUSE_ROOT_ID || !read_write || input.mode != (S_IFREG | 0o600) {
                     return Some(fuse_reply(unique, -22, &[]));
                 }
             }
@@ -6470,7 +6471,15 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
-        let made = fs.root().create_with_attrs("new", 0o600, 1000, 1000).await;
+        let root = fs.root();
+        let what = crate::ServedCreate::Open {
+            name: "new",
+            flags: 0o302,
+        };
+        let made = match root.create_served(what, 0o600) {
+            Some(made) => made.await,
+            None => Err(crate::FsError::Unsupported),
+        };
         let right = matches!(
             made,
             Ok(file) if file.owners() == (77, 78) && file.stat().mode.perms == 0o600
@@ -6536,7 +6545,12 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
     narf_scheduler::spawn(async move {
         let mut right = true;
         for name in ["first", "second"] {
-            let made = fs.root().create_with_attrs(name, 0o4640, 0, 0).await;
+            let root = fs.root();
+            let what = crate::ServedCreate::Open { name, flags: 0o302 };
+            let made = match root.create_served(what, 0o4640) {
+                Some(made) => made.await,
+                None => Err(crate::FsError::Unsupported),
+            };
             right &= matches!(made, Ok(file) if file.stat().mode.perms == 0o4640);
         }
         OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
@@ -7545,7 +7559,12 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
     static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
-    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+    static CALLER: FuseCallerProvider = FuseCallerProvider {
+        ids,
+        in_user_ns,
+        keeps_suidgid: || true,
+        lock_owner: || 0,
+    };
 
     fn ids() -> FuseCaller {
         let uid = UID.load(Ordering::Relaxed);

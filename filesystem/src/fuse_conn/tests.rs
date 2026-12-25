@@ -397,3 +397,214 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_names_and_attributes_hold);
+
+/// Whoever asks may not keep the set-user-ID bit, and has the record locks of
+/// owner 9.
+static PLAIN_CALLER: FuseCallerProvider = FuseCallerProvider {
+    ids: FuseCaller::default,
+    in_user_ns: |_| true,
+    keeps_suidgid: || false,
+    lock_owner: || 9,
+};
+
+/// Run `checks` as [`PLAIN_CALLER`].
+fn as_plain_caller(checks: impl FnOnce() -> Checked) -> TestResult {
+    let before = __test_swap_caller_provider(Some(&PLAIN_CALLER));
+    let checked = checks();
+    __test_swap_caller_provider(before);
+    result(checked)
+}
+
+fn entry_of(nodeid: u64, mode: u32) -> FuseEntryOut {
+    FuseEntryOut {
+        nodeid,
+        attr: node_attr(nodeid, mode),
+        ..Default::default()
+    }
+}
+
+/// `fuse_send_open`, `fuse_create_open` and `fuse_release`: the server sees the
+/// flags of the open, but for those that are over with it, the mode of a new
+/// file with the umask beside it, and whom to take the set-user-ID bit from.
+fn smoke_fs_fuse_open_passes_the_flags_on() -> TestResult {
+    use core::cell::Cell;
+    const O_WRONLY: u32 = 1;
+    const O_APPEND: u32 = 0o2000;
+
+    as_plain_caller(|| {
+        let conn = Arc::new(FuseConnection::new());
+        let flags = FuseInitFlag::AtomicOTrunc as u64
+            | FuseInitFlag::HandleKillprivV2 as u64
+            | FuseInitFlag::DontMask as u64;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        let fs = FuseFs::new("fuse-open", Arc::clone(&conn));
+        let root = fs.root();
+        let opened = Cell::new((0, 0));
+        let created = Cell::new((0, 0, 0));
+        let written = Cell::new((0, 0));
+        let released = Cell::new(0);
+        let changed = Cell::new((0, 0));
+        let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let entry = pod_as_bytes(&entry_of(2, S_IFREG | 0o644));
+            let open = pod_as_bytes(&FuseOpenOut {
+                fh: 7,
+                ..Default::default()
+            });
+            Some(Ok(if is(FuseOpcode::Lookup) {
+                entry
+            } else if is(FuseOpcode::Open) {
+                let input: FuseOpenIn = pod_from_bytes(body)?;
+                opened.set((input.flags, input.open_flags));
+                open
+            } else if is(FuseOpcode::Create) {
+                let input: FuseCreateIn = pod_from_bytes(body)?;
+                created.set((input.flags, input.mode, input.open_flags));
+                [entry, open].concat()
+            } else if is(FuseOpcode::Write) {
+                let input: FuseWriteIn = pod_from_bytes(body)?;
+                written.set((input.flags, input.write_flags & FUSE_WRITE_KILL_SUIDGID));
+                pod_as_bytes(&FuseWriteOut {
+                    size: input.size,
+                    padding: 0,
+                })
+            } else if is(FuseOpcode::Setattr) {
+                let input: FuseSetattrIn = pod_from_bytes(body)?;
+                changed.set((input.valid, input.lock_owner));
+                pod_as_bytes(&FuseAttrOut {
+                    attr: node_attr(2, S_IFREG | 0o644),
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Release) {
+                released.set(pod_from_bytes::<FuseReleaseIn>(body)?.flags);
+                Vec::new()
+            } else {
+                return None;
+            }))
+        };
+        let node = serve(&conn, root.lookup_async("f"), &server)?.map_err(|_| "no file")?;
+        let flags = O_WRONLY | O_APPEND | O_TRUNC;
+        let open = node.open_file(flags | O_EXCL | O_NOCTTY | 0o100, false);
+        let open = open.ok_or("nothing to open")?;
+        let file = serve(&conn, open, &server)?.map_err(|_| "the open failed")?;
+        check(
+            opened.get() == (flags, FUSE_OPEN_KILL_SUIDGID),
+            "FUSE_OPEN did not get the flags of the open",
+        )?;
+        check(
+            file.truncated_by_open() && file.stat().size == 0 && !node.truncated_by_open(),
+            "the server cut the file off, and it still shows its size",
+        )?;
+        file.status_flags_changed(0, O_APPEND);
+        let write = serve(&conn, file.write(0, b"data"), &server)?;
+        check(
+            write == Ok(4) && written.get() == (O_WRONLY, FUSE_WRITE_KILL_SUIDGID),
+            "FUSE_WRITE did not get the flags that the file has now",
+        )?;
+        serve(&conn, file.truncate(5), &server)?.map_err(|_| "truncate failed")?;
+        let through = FATTR_SIZE | FATTR_FH | FATTR_LOCKOWNER | FATTR_KILL_SUIDGID;
+        check(
+            changed.get() == (through, 9),
+            "a new size did not come through the open file and its caller",
+        )?;
+        drop(file);
+        serve_queued(&conn, &server);
+        check(released.get() == O_WRONLY, "FUSE_RELEASE got other flags")?;
+
+        // A server that takes the umask off itself gets all of the mode.
+        for (dont_mask, mode) in [(true, 0o666), (false, 0)] {
+            if !dont_mask {
+                conn.negotiated_flags.store(0, Ordering::Release);
+            }
+            let what = ServedCreate::Open {
+                name: "new",
+                flags: 0o302,
+            };
+            let made = root.create_served(what, 0o666).ok_or("nothing to make")?;
+            let made = serve(&conn, made, &server)?.map_err(|_| "FUSE_CREATE failed")?;
+            let mode = match mode {
+                0 => 0o666 & !request_context().umask,
+                mode => mode,
+            };
+            check(
+                created.get() == (0o302, S_IFREG | mode, 0) && made.open_file(2, true).is_none(),
+                "FUSE_CREATE got another mode, or the file did not come open",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_open_passes_the_flags_on);
+
+/// `fuse_file_io_open`: a file on a backing and one that uses the page cache are
+/// not open on one inode at a time. An open that the server answers so is EIO.
+/// A file with FOPEN_NONSEEKABLE has no position to choose.
+fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
+    use core::cell::Cell;
+
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        conn.__test_negotiate_passthrough(1);
+        let store = crate::MemFs::with_seeds("fuse-modes", &[("f", b"back")]);
+        let backing = store.root().lookup("f").ok_or("no backing file")?;
+        let id = conn.register_backing(backing, true, true);
+        let id = id.map_err(|_| "no backing")? as u32;
+        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn));
+        let answer = Cell::new(0);
+        let releases = Cell::new(0);
+        let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            Some(Ok(if is(FuseOpcode::Lookup) {
+                pod_as_bytes(&entry_of(2, S_IFREG | 0o644))
+            } else if is(FuseOpcode::Open) {
+                pod_as_bytes(&FuseOpenOut {
+                    fh: 7,
+                    open_flags: answer.get(),
+                    padding: id,
+                })
+            } else if is(FuseOpcode::Release) {
+                releases.set(releases.get() + 1);
+                Vec::new()
+            } else {
+                return None;
+            }))
+        };
+        let root = fs.root();
+        let node = serve(&conn, root.lookup_async("f"), &server)?.map_err(|_| "no file")?;
+        let open = |flags: u32| {
+            answer.set(flags);
+            let open = node.open_file(2, false).ok_or("nothing to open")?;
+            serve(&conn, open, &server)
+        };
+        let eio = |opened: Result<Arc<dyn FileOps>, FsError>| matches!(opened, Err(FsError::Io(_)));
+
+        let cached = open(FOPEN_NONSEEKABLE)?.map_err(|_| "a plain open failed")?;
+        check(
+            !cached.positioned() && node.positioned(),
+            "FOPEN_NONSEEKABLE is lost",
+        )?;
+        let direct = open(FOPEN_DIRECT_IO)?.map_err(|_| "a direct open failed")?;
+        check(
+            eio(open(FOPEN_PASSTHROUGH)?),
+            "a backing went with a file that uses the page cache",
+        )?;
+        drop(cached);
+        drop(direct);
+        let through = open(FOPEN_PASSTHROUGH)?.map_err(|_| "passthrough failed")?;
+        let again = open(FOPEN_PASSTHROUGH)?.map_err(|_| "a second passthrough failed")?;
+        check(
+            eio(open(0)?) && eio(open(FOPEN_DIRECT_IO)?),
+            "a file without the backing went with those that have it",
+        )?;
+        check(
+            eio(open(FOPEN_PASSTHROUGH | FOPEN_KEEP_CACHE)?),
+            "a backing went with FOPEN_KEEP_CACHE",
+        )?;
+        drop((through, again));
+        drop(open(0)?.map_err(|_| "the backing outlasted its files")?);
+        serve_queued(&conn, &server);
+        // Four opens failed after the server had opened the file.
+        check(releases.get() == 9, "an open file was not released")
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_open_modes_exclude_each_other);

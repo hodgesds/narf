@@ -763,8 +763,8 @@ changing it, chdir(2), chroot(2) and access(2) ask with FUSE_ACCESS, and a
 daemon without that request allows everything. access(2) of a file takes both,
 the mode and FUSE_ACCESS, which carries the caller's real ids but for
 `AT_EACCESS`. chmod and chown are the daemon's to allow too: FUSE_SETATTR goes
-out without an owner check (`ATTR_FORCE`), and mkdir(2) hands FUSE_MKDIR the
-mode and the umask. `user.*` xattrs are always checked by the mode. With
+out without an owner check (`ATTR_FORCE`), and what is made has the mode less the
+umask, which the daemon sees beside it. `user.*` xattrs are always checked by the mode. With
 `default_permissions` the VFS goes by the owner and mode for directories as
 well, and checks the owner for a chmod or chown. It asks for a directory's with
 FUSE_GETATTR when they have expired, and once more before it refuses by ones

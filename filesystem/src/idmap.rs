@@ -41,8 +41,8 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MessageOps, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs,
-    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
-    WallNs,
+    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, ServedCreate, Stat,
+    UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -458,6 +458,13 @@ impl DirOps for IdmappedDir {
         })
     }
 
+    fn touch_dir_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.dir_owners())?;
+            self.inner.touch_dir_times(now).await
+        })
+    }
+
     fn dir_owners(&self) -> (u32, u32) {
         self.map.owners_in(self.inner.dir_owners())
     }
@@ -561,6 +568,15 @@ impl DirOps for IdmappedDir {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             Ok(self.file(self.inner.create_with_attrs(name, perms, uid, gid).await?))
         })
+    }
+
+    fn create_served<'a>(
+        &'a self,
+        what: ServedCreate<'a>,
+        mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        let made = self.inner.create_served(what, mode)?;
+        Some(Box::pin(async move { Ok(self.file(made.await?)) }))
     }
 
     fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
@@ -1396,6 +1412,34 @@ impl FileOps for IdmappedFile {
         };
         let file = self.inner.open_with(flags, &context)?;
         Ok(file.map(|file| self.map.file(file)))
+    }
+
+    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        let opened = self.inner.open_file(flags, made)?;
+        Some(Box::pin(async move { Ok(self.map.file(opened.await?)) }))
+    }
+
+    fn truncated_by_open(&self) -> bool {
+        self.inner.truncated_by_open()
+    }
+
+    fn status_flags_changed(&self, flags: u32, mask: u32) {
+        self.inner.status_flags_changed(flags, mask)
+    }
+
+    fn positioned(&self) -> bool {
+        self.inner.positioned()
+    }
+
+    fn kills_suidgid(&self) -> bool {
+        self.inner.kills_suidgid()
+    }
+
+    fn touch_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.map.check_owned(self.inner.owners())?;
+            self.inner.touch_times(now).await
+        })
     }
 
     fn user_io(&self) -> Option<&dyn UserIo> {

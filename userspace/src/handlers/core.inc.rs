@@ -2334,7 +2334,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES)); // -EACCES
             return;
         }
-        let Some((ops, source)) = linked_file(owner, link) else {
+        let Some((mut ops, source)) = linked_file(owner, link) else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
@@ -2446,6 +2446,13 @@ fn open_impl_reserved(
             }
             match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
                 Ok(denied) => {
+                    ops = match open_served_file(ops, flags, false) {
+                        Ok(ops) => ops,
+                        Err(errno) => {
+                            ctx.set_return(errno_ret(errno));
+                            return;
+                        }
+                    };
                     if flags & 0o1000 != 0 {
                         let active = source.mount_reference();
                         match truncate_on_open(task, &ops, None, active, denied) {
@@ -2636,8 +2643,20 @@ fn open_impl_reserved(
                 } else {
                     0o600
                 };
-                let node = match poll_blocking(dir.tmpfile(tmp_mode)) {
+                let served = dir.create_served(
+                    narf_filesystem::ServedCreate::Tmpfile {
+                        flags: served_open_flags(flags),
+                    },
+                    (create_mode & 0o7777) as u16,
+                );
+                let owned_by_server = served.is_some();
+                let made = served.unwrap_or_else(|| dir.tmpfile(tmp_mode));
+                let node = match poll_blocking(made) {
                     Some(Ok(node)) => node,
+                    Some(Err(error)) if owned_by_server => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
                     // `may_o_create`'s answers, and a server's that is gone.
                     Some(Err(
                         error @ (narf_filesystem::FsError::PermissionDenied
@@ -2657,8 +2676,10 @@ fn open_impl_reserved(
                 };
                 // inode_init_owner: stamp the creating task's fsuid/fsgid so a
                 // later `linkat` materialises a file the creator actually owns.
-                let accessor = current_accessor(task);
-                let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
+                if !owned_by_server {
+                    let accessor = current_accessor(task);
+                    let _ = poll_blocking(node.set_owners(accessor.uid, accessor.gid));
+                }
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
@@ -2959,10 +2980,9 @@ fn open_impl_reserved(
             // (`mnt_want_write` in `open_last_lookups`) a name that is not
             // there cannot be made, and that comes before `may_o_create`.
             let read_only = mnt_want_write(path).is_err();
-            let accessor = current_accessor(task);
             // `open(O_CREAT)` -> `vfs_create` -> `shmem_create` ->
             // `simple_acl_create`. A parent with a default ACL replaces the
-            // umask with it, so `permissions` cannot be computed until the
+            // umask with it, so the mode cannot be computed until the
             // parent is known — see `inherit_acls_from_parent`.
             //
             // The mode mask is `S_IALLUGO` (07777), not 0777:
@@ -2975,11 +2995,6 @@ fn open_impl_reserved(
             // meant `open(path, O_CREAT, 02755)` silently produced a
             // non-setgid file and `mode_strip_sgid` had nothing to guard.
             let mut inherited_access: Option<alloc::vec::Vec<u8>> = None;
-            let mut permissions = (create_mode & !current_umask() & 0o777) as u16;
-            // `inode_init_owner` hands the new file the parent's group when
-            // the parent is setgid; without a parent in hand the creating
-            // task's own ids are the answer.
-            let mut owner = (accessor.uid, accessor.gid);
             // Async parent resolution so O_CREAT works in subdirectories of
             // a disk-backed (ext2) rootfs, not just sync-resolvable mounts.
             let create_result = fast_create
@@ -3009,17 +3024,11 @@ fn open_impl_reserved(
                     }
                     let inherited =
                         inherit_acls_from_parent(&*parent, (create_mode & 0o7777) as u16, false);
-                    permissions = inherited.mode;
-                    inherited_access = inherited.access;
-                    owner = (inherited.uid, inherited.gid);
+                    inherited_access = inherited.access.clone();
                     // `IS_DIRSYNC(dir)`: the new name commits before the
                     // open returns.
-                    match poll_blocking(parent.create_with_attrs(
-                        &leaf,
-                        permissions,
-                        owner.0,
-                        owner.1,
-                    )) {
+                    let made = create_opened(&*parent, &leaf, flags, create_mode, &inherited);
+                    match poll_blocking(made) {
                         Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
                         other => other,
                     }
@@ -3040,17 +3049,11 @@ fn open_impl_reserved(
                             (create_mode & 0o7777) as u16,
                             false,
                         );
-                        permissions = inherited.mode;
-                        inherited_access = inherited.access;
-                        owner = (inherited.uid, inherited.gid);
+                        inherited_access = inherited.access.clone();
                         // `IS_DIRSYNC(dir)`: the new name commits before the
                         // open returns.
-                        match poll_blocking(parent.create_with_attrs(
-                            &leaf,
-                            permissions,
-                            owner.0,
-                            owner.1,
-                        )) {
+                        let made = create_opened(&*parent, &leaf, flags, create_mode, &inherited);
+                        match poll_blocking(made) {
                             Some(Ok(file)) => Some(dirsync_parent(path, &*parent).map(|()| file)),
                             other => other,
                         }
@@ -3476,6 +3479,14 @@ fn open_impl_reserved(
         }
     }
 
+    let ops = match open_served_file(ops, flags, created) {
+        Ok(ops) => ops,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+
     // O_TRUNC: `do_open` -> `handle_truncate` -> `do_truncate(..., 0, ...)`
     // for an existing regular file, whatever the access mode (Linux
     // truncates on O_RDONLY|O_TRUNC too). This open path accepted O_TRUNC
@@ -3632,6 +3643,73 @@ fn open_impl_reserved(
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
 }
 
+/// `lookup_open`: make the file `leaf` that an open with these flags did not
+/// find. A server makes and opens it in one, and gets the mode with the umask
+/// beside it (`fuse_create_open`); it is `inherited` from the caller and the
+/// parent elsewhere.
+fn create_opened<'a>(
+    parent: &'a dyn narf_filesystem::DirOps,
+    leaf: &'a str,
+    flags: u64,
+    mode: u32,
+    inherited: &InheritedAcls,
+) -> narf_filesystem::FsFuture<'a, Arc<dyn narf_filesystem::FileOps>> {
+    const O_EXCL: u32 = 0o200;
+    const O_TRUNC: u32 = 0o1000;
+    let mut flags = served_open_flags(flags);
+    if flags & O_EXCL != 0 {
+        flags &= !O_TRUNC;
+    }
+    let what = narf_filesystem::ServedCreate::Open { name: leaf, flags };
+    parent
+        .create_served(what, served_mode(mode, inherited))
+        .unwrap_or_else(|| {
+            parent.create_with_attrs(leaf, inherited.mode, inherited.uid, inherited.gid)
+        })
+}
+
+/// The mode of something new for a server: `S_IALLUGO` of what the caller asked
+/// for, less the set-group-ID bit if `inherited` has lost it
+/// (`mode_strip_sgid`).
+fn served_mode(mode: u32, inherited: &InheritedAcls) -> u16 {
+    let mode = (mode & 0o7777) as u16;
+    if inherited.mode & 0o2000 == 0 {
+        mode & !0o2000
+    } else {
+        mode
+    }
+}
+
+/// `f_flags` as `build_open_flags` leaves them for a server to see.
+fn served_open_flags(flags: u64) -> u32 {
+    // `force_o_largefile`.
+    #[cfg(target_arch = "aarch64")]
+    const O_LARGEFILE: u32 = 0o400000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_LARGEFILE: u32 = 0o100000;
+    (flags as u32 & !crate::fd::O_CLOEXEC) | O_LARGEFILE
+}
+
+/// `do_dentry_open`'s `->open` where that is more than taking a reference: a
+/// server opens the file `ops` with these flags of open(2). The error is a
+/// positive errno.
+#[inline(never)]
+pub(crate) fn open_served_file(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    flags: u64,
+    made: bool,
+) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+    let opened = match ops.open_file(served_open_flags(flags), made) {
+        None => None,
+        Some(opened) => Some(
+            poll_blocking(opened)
+                .ok_or(EIO)?
+                .map_err(copy_fs_errno)?,
+        ),
+    };
+    Ok(opened.unwrap_or(ops))
+}
+
 /// `may_open`'s `inode_permission(idmap, inode, acc_mode)`: the mode bits,
 /// the ACCESS ACL and the capabilities that override them. Errors are
 /// POSITIVE errnos.
@@ -3785,6 +3863,9 @@ fn truncate_on_open(
         return Err(EACCES);
     }
     swapfile_check(ops.as_ref())?;
+    if ops.truncated_by_open() {
+        return Ok(true);
+    }
     file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
     // An empty file is truncated like any other, with nothing to cut off.
     if stat.size == 0 {
@@ -4780,22 +4861,33 @@ fn mknod_create(
         let (perms, uid, gid) = (inherited.mode, inherited.uid, inherited.gid);
         made_or_refused(poll_blocking(parent.create_with_attrs(&leaf, perms, uid, gid)))
     };
-    let is_device_or_fifo = fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO;
+    let file_type = match fmt {
+        S_IFBLK => narf_filesystem::FileType::Block,
+        S_IFCHR => narf_filesystem::FileType::Special,
+        S_IFIFO => narf_filesystem::FileType::Fifo,
+        _ => narf_filesystem::FileType::File,
+    };
+    let served = parent.create_served(
+        narf_filesystem::ServedCreate::Node {
+            name: &leaf,
+            file_type,
+            rdev: dev,
+        },
+        served_mode(mode as u32, &inherited),
+    );
+    let is_device_or_fifo =
+        served.is_none() && (fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO);
     // The created node handle, so the requested mode can be persisted below.
-    let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if fmt == S_IFCHR
-        || fmt == S_IFBLK
+    let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if let Some(served) = served
     {
+        made_or_refused(poll_blocking(served))
+    } else if fmt == S_IFCHR || fmt == S_IFBLK {
         // A char/block device node (udev coldplug creating /dev/<name>). Route
         // to the directory's `mknod` so a devfs parent materialises a node that
         // stats as the right special device with st_rdev == dev. Filesystems
         // that don't support device nodes fall back to a plain file so the node
         // at least EXISTS (matching the old behaviour for the elogind sandbox
         // nodes). `dev` is the Linux dev_t as passed by userspace.
-        let file_type = if fmt == S_IFBLK {
-            narf_filesystem::FileType::Block
-        } else {
-            narf_filesystem::FileType::Special
-        };
         match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
             Ok(None) => create(),
             made => made,
@@ -10144,7 +10236,7 @@ fn file_remove_privs(
         return Ok(());
     }
     drop_file_caps(file, path)?;
-    kill_suidgid(file, mode.perms, task)
+    kill_suidgid(file, task)
 }
 
 /// [`file_remove_privs`] for a write through `endpoint`.
@@ -10163,7 +10255,7 @@ fn endpoint_remove_privs(
         let key = name.and_then(|name| xattr_name_key(&name, Some(&endpoint.ops)));
         drop_file_caps(file, key.as_deref())
     })?;
-    kill_suidgid(file, mode.perms, task)
+    kill_suidgid(file, task)
 }
 
 /// `fs/attr.c::setattr_should_drop_suidgid`, and `ATTR_KILL_SUID` and
@@ -10194,15 +10286,26 @@ fn endpoint_remove_privs(
 /// working: without it, anyone who can write a set-user-ID-root binary
 /// keeps it set-user-ID-root, which turns "can modify this file" into
 /// "can become root".
+///
+/// A server may do that itself. For one that does not, the mode is asked for
+/// again before it is changed (`fuse_setattr`).
 fn kill_suidgid(
     file: &dyn narf_filesystem::FileOps,
-    mode: u16,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    let kill = droppable_suidgid(file, mode, task);
+    const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+    let droppable = || {
+        let mode = file.stat().mode.perms;
+        (mode, droppable_suidgid(file, mode, task))
+    };
     // A CAP_FSETID holder keeps the bits — that is the capability's entire
     // definition.
-    if kill == 0 || task_capable(task, CAP_FSETID) {
+    if droppable().1 == 0 || task_capable(task, CAP_FSETID) || file.kills_suidgid() {
+        return Ok(());
+    }
+    finish_refresh(file.refresh_attrs(AT_STATX_FORCE_SYNC))?;
+    let (mode, kill) = droppable();
+    if kill == 0 {
         return Ok(());
     }
     match poll_blocking(file.set_perms(mode & !kill)) {
@@ -11296,12 +11399,14 @@ impl XattrTarget {
     /// was validated, and there is nothing to update.
     fn set_times(
         &self,
-        atime: Option<narf_filesystem::WallNs>,
-        mtime: Option<narf_filesystem::WallNs>,
+        (atime, mtime, touch): UtimesRequest,
     ) -> Result<(), i64> {
-        let set = match self {
-            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
-            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+        let now = atime.filter(|_| touch);
+        let set = match (self, now) {
+            (Self::File(file), Some(now)) => poll_blocking(file.touch_times(now)),
+            (Self::File(file), None) => poll_blocking(file.set_times_async(atime, mtime)),
+            (Self::Dir(dir), Some(now)) => poll_blocking(dir.touch_dir_times(now)),
+            (Self::Dir(dir), None) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
         };
         match set {
             Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
@@ -12305,7 +12410,7 @@ pub(crate) fn do_utimes(
                 return;
             }
         }
-        if let Err(errno) = target.set_times(atime, mtime) {
+        if let Err(errno) = target.set_times((atime, mtime, touch)) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -12361,7 +12466,7 @@ fn utimes_fd(
             return;
         }
     }
-    if let Err(errno) = target.set_times(atime, mtime) {
+    if let Err(errno) = target.set_times((atime, mtime, touch)) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -14175,7 +14280,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     if !use_current_pos {
         use narf_filesystem::FileType;
         let ty = endpoint.ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !endpoint.ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE)); // -ESPIPE
             return;
         }
@@ -22909,6 +23014,7 @@ fn fuse_request_context() -> narf_filesystem::fuse_conn::FuseRequestContext {
         uid: accessor.uid,
         gid: accessor.gid,
         pid: task_to_pid_raw(task).unwrap_or(task) as u32,
+        umask: current_umask(),
     }
 }
 
@@ -22918,6 +23024,10 @@ static FUSE_CALLER: narf_filesystem::fuse_conn::FuseCallerProvider =
     narf_filesystem::fuse_conn::FuseCallerProvider {
         ids: fuse_caller_ids,
         in_user_ns: fuse_caller_in_user_ns,
+        keeps_suidgid: || task_capable(current_task_id(), CAP_FSETID),
+        lock_owner: || {
+            fd::with_table(current_task_id(), |table| table.record_lock_owner(false)).unwrap_or(0)
+        },
     };
 
 fn fuse_caller_ids() -> narf_filesystem::fuse_conn::FuseCaller {

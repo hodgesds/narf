@@ -2238,6 +2238,12 @@ pub trait FileOps: Send + Sync {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
     }
 
+    /// Set both times to `now` (`ATTR_TOUCH`). A server is told that they are of
+    /// this moment, which whoever may write to the file is allowed.
+    fn touch_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
+        self.set_times_async(Some(now), Some(now))
+    }
+
     /// Stable inode identity for this file, unique within its filesystem.
     /// Disk-backed filesystems return the real on-disk inode number;
     /// synthetic filesystems leave the default `0` (meaning "no stable
@@ -3353,6 +3359,38 @@ pub trait FileOps: Send + Sync {
         self.open_instance_checked(flags & 3 != 0)
     }
 
+    /// The `->open` of a file that a server keeps, with the flags of open(2):
+    /// the open file that takes the place of this one. The VFS asks after its
+    /// checks of the mode and before `O_TRUNC` cuts the file off. `None` if there
+    /// is nothing to open, and for a file that this open has `made` if it came
+    /// open ([`DirOps::create_served`]).
+    fn open_file<'a>(&'a self, _flags: u32, _made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
+    }
+
+    /// Whether [`Self::open_file`] has cut the file off already, as `O_TRUNC`
+    /// asked for (`FUSE_ATOMIC_O_TRUNC`).
+    fn truncated_by_open(&self) -> bool {
+        false
+    }
+
+    /// `F_SETFL` set the status flags in `mask` to those in `flags`.
+    fn status_flags_changed(&self, _flags: u32, _mask: u32) {}
+
+    /// Whether lseek(2), pread(2) and pwrite(2) may choose a position
+    /// (`FMODE_LSEEK`, `FMODE_PREAD`, `FMODE_PWRITE`): `ESPIPE` if not. Pipes and
+    /// sockets are known by their type.
+    fn positioned(&self) -> bool {
+        true
+    }
+
+    /// Whether the filesystem's server takes the set-user-ID and set-group-ID
+    /// bits off a file that is written to, cut off or given to somebody else
+    /// (`FUSE_HANDLE_KILLPRIV`), so that the VFS leaves the mode alone.
+    fn kills_suidgid(&self) -> bool {
+        false
+    }
+
     /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
     /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
     fn user_io(&self) -> Option<&dyn UserIo> {
@@ -3615,6 +3653,21 @@ pub const POLL_WRNORM: u32 = 0x0100;
 /// to #4124's band-bit note); `tcp_poll` does not. `POLLRDBAND`
 /// (0x0080) stays absent: neither reports it for ordinary data.
 pub const POLL_WRBAND: u32 = 0x0200;
+
+/// What [`DirOps::create_served`] makes.
+#[derive(Copy, Clone, Debug)]
+pub enum ServedCreate<'a> {
+    /// A regular file that open(2) makes and opens with these flags.
+    Open { name: &'a str, flags: u32 },
+    /// One without a name (`O_TMPFILE`), opened with these flags.
+    Tmpfile { flags: u32 },
+    /// A node of this type, for this device.
+    Node {
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    },
+}
 
 /// Names one inode of a superblock: what Linux compares when it compares two
 /// `struct inode *` of the same `s_inodes`.
@@ -3994,6 +4047,11 @@ pub trait DirOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// [`FileOps::touch_times`] for the directory inode.
+    fn touch_dir_times<'a>(&'a self, now: WallNs) -> FsFuture<'a, ()> {
+        self.set_dir_times_async(Some(now), Some(now))
+    }
+
     /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or
     /// renamed in an immutable one, and only made in an append-only one.
     fn dir_inode_flags(&self) -> u32 {
@@ -4134,6 +4192,18 @@ pub trait DirOps: Send + Sync {
                 }
             }
         })
+    }
+
+    /// Have the filesystem's server make a file or a node: it gives it an owner,
+    /// and gets the `mode` as the caller of the system call gave it, with the
+    /// umask beside it (`fuse_create_open`, `fuse_mknod`). `None` where the VFS
+    /// sees to both ([`Self::create_with_attrs`], [`Self::mknod`]).
+    fn create_served<'a>(
+        &'a self,
+        _what: ServedCreate<'a>,
+        _mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
     }
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
