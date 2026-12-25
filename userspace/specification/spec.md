@@ -4832,6 +4832,8 @@ fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published
 (0644). Still not Linux: the wait status carries `WCOREDUMP` for every
 core-dumping signal, whether or not a core was written.
+A file name whose directory cannot be looked up from the crashing task's root
+and working directory leaves no core: no other directory is tried.
 
 **Killable filesystem waits** (`killable_wait`). A task parked on a
 filesystem future is ended by a fatal signal (SIGKILL pending; no other
