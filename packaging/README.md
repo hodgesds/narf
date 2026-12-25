@@ -1,5 +1,8 @@
 # NARF release packaging
 
+For an experimental browser boot with a BusyBox serial console, see
+[QEMU Wasm](./qemu-wasm/README.md).
+
 The default x86_64 payload is a self-contained native NARF EFI application.
 `cargo narf build efi-image` builds it without Limine; `cargo narf pkg package` and
 `cargo narf pkg install` use that same build path. See [native EFI](../docs/NATIVE_UEFI.md)
