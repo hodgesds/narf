@@ -20,9 +20,7 @@ use super::{
 };
 use crate::fuse::*;
 use crate::page_cache::WritebackFolio;
-use crate::writeback::{
-    self, InodeWritebackOps, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
-};
+use crate::writeback::{self, InodeWritebackOps, WbInode, WbSyncMode, WritebackControl, I_DIRTY};
 use crate::{FsError, FsFuture, PAGE_SIZE};
 
 /// Successive pages that one FUSE_WRITE brings to the server
@@ -68,7 +66,7 @@ impl FuseInode {
     }
 
     /// `fuse_write_file_get`: a file that is open for writing.
-    fn writer(&self) -> Option<Arc<FuseHandle>> {
+    pub(super) fn writer(&self) -> Option<Arc<FuseHandle>> {
         let mut writers = self.writers.lock();
         writers.retain(|writer| writer.strong_count() != 0);
         writers.iter().find_map(|writer| writer.upgrade())
@@ -139,6 +137,7 @@ impl FuseInode {
         self.outdate(STATX_MTIME | STATX_CTIME | STATX_BLOCKS);
         self.page_writes.lock().in_flight -= 1;
         self.page_wait.wake(crate::POLL_IN);
+        self.conn.written_wait.wake(crate::POLL_IN);
     }
 
     /// `fuse_set_nowrite`, by the holder of the inode's lock: the pages on their
@@ -199,6 +198,7 @@ impl InodeWritebackOps for FuseInode {
                     // Nobody has the file open to write to the server with.
                     error = Err(EIO);
                     folio.end(error);
+                    self.conn.written_wait.wake(crate::POLL_IN);
                     continue;
                 };
                 let next = folios
@@ -217,6 +217,15 @@ impl InodeWritebackOps for FuseInode {
             }
             error
         })
+    }
+
+    fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        Box::pin(self.write_times(wbc))
+    }
+
+    /// `fuse_page_mkwrite`.
+    fn note_mapped_store(&self) {
+        self.touch();
     }
 }
 
@@ -255,7 +264,8 @@ impl FuseHandle {
         let inode = &self.inode;
         inode.check_good()?;
         inode.write_all().await?;
-        if self.has(FOPEN_NOFLUSH) {
+        let delays = inode.conn.has(FuseInitFlag::WritebackCache);
+        if self.has(FOPEN_NOFLUSH) && !delays {
             return Ok(());
         }
         let body = pod_as_bytes(&FuseFlushIn {
@@ -271,14 +281,18 @@ impl FuseHandle {
             inode.nodeid,
             body,
         )
-        .await
+        .await?;
+        if delays {
+            inode.outdate(STATX_BLOCKS);
+        }
+        Ok(())
     }
 
     /// Whether [`Self::flush`] has something to do.
     pub(super) fn needs_flush(&self) -> bool {
         let conn = &self.inode.conn;
-        let asked =
-            !self.has(FOPEN_NOFLUSH) && !conn.no_flush.load(core::sync::atomic::Ordering::Acquire);
+        let asked = (!self.has(FOPEN_NOFLUSH) || conn.has(FuseInitFlag::WritebackCache))
+            && !conn.no_flush.load(core::sync::atomic::Ordering::Acquire);
         asked || self.inode.host().is_some_and(|host| host.owes_sync())
     }
 
@@ -346,7 +360,7 @@ impl FuseHandle {
     /// `fuse_vma_close`, and what `fuse_release` leaves to it: the last use of
     /// the file went, and what was stored through a mapping of it is still here.
     pub(super) fn last_use(self: Arc<Self>) {
-        let dirty = |host: &&Arc<WbInode>| host.state() & I_DIRTY_PAGES != 0;
+        let dirty = |host: &&Arc<WbInode>| host.state() & I_DIRTY != 0;
         let Some(host) = self.inode.host().filter(dirty).cloned() else {
             return;
         };

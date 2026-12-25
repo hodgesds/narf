@@ -268,6 +268,10 @@ impl FuseInode {
     /// `fuse_short_read`: the server had data up to `end` alone, so the file ends
     /// there, unless something is known of it since it had `version`.
     fn ends_early(&self, end: u64, version: u64) {
+        if self.keeps_size() {
+            // There is a hole: what is behind it did not reach the server yet.
+            return;
+        }
         let mut known = self.known.lock();
         if version >= known.version && end < known.attr.size && !known.unstable {
             known.version = self.conn.next_attr_version();

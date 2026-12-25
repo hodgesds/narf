@@ -1191,3 +1191,110 @@ kernel_test_in!("filesystem", smoke_fs_fuse_what_may_be_mapped);
 fn open_again(conn: &Arc<FuseConnection>) -> Result<Arc<FuseInode>, &'static str> {
     Ok(conn.iget(&entry_of(2, S_IFREG | 0o644), 0))
 }
+
+/// `FUSE_WRITEBACK_CACHE`: a write ends before the server has it, the size and
+/// the times are the kernel's until the server has them, and it has all of that
+/// before a FUSE_FSYNC or other attributes.
+fn smoke_fs_fuse_writeback_cache_delays_writes() -> TestResult {
+    use core::cell::{Cell, RefCell};
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let flags = FuseInitFlag::WritebackCache as u64;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        conn.negotiated_minor.store(45, Ordering::Release);
+        conn.max_write.store(1 << 20, Ordering::Release);
+        let file = open_node(&conn, 10, 2, FOPEN_KEEP_CACHE)?;
+        let sent: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+        let written = RefCell::new(Vec::new());
+        let times = Cell::new((0, 0));
+        let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+            sent.borrow_mut().push(header.opcode);
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            // It knows nothing of what it did not get.
+            let attr = pod_as_bytes(&FuseAttrOut {
+                attr: node_attr(2, S_IFREG | 0o600),
+                attr_valid: 1000,
+                ..Default::default()
+            });
+            Some(Ok(if is(FuseOpcode::Read) {
+                b"0123456789".to_vec()
+            } else if is(FuseOpcode::Write) {
+                let input: FuseWriteIn = pod_from_bytes(body)?;
+                let data = body.get(core::mem::size_of::<FuseWriteIn>()..)?;
+                written.borrow_mut().push((input.offset, data.to_vec()));
+                pod_as_bytes(&FuseWriteOut {
+                    size: input.size,
+                    padding: 0,
+                })
+            } else if is(FuseOpcode::Setattr) {
+                let input: FuseSetattrIn = pod_from_bytes(body)?;
+                times.set((input.valid, input.mtime));
+                attr
+            } else if is(FuseOpcode::Getattr) {
+                attr
+            } else {
+                (is(FuseOpcode::Fsync) || is(FuseOpcode::Flush)).then(Vec::new)?
+            }))
+        };
+
+        let end = PAGE + 3;
+        let write = poll_once(file.write(PAGE, b"end").as_mut());
+        check(
+            write == Poll::Ready(Ok(3)) && !conn.has_request() && file.stat().size == end,
+            "a write past the end waited for the server",
+        )?;
+        let write = serve(&conn, file.write(4, b"four"), &server)?;
+        check(
+            write == Ok(4) && *sent.borrow() == [FuseOpcode::Read as u32],
+            "a write into a page did not read the rest of it, or more",
+        )?;
+        let node = fuse_node(&conn).ok_or("no inode")?;
+        node.outdate(STATX_BASIC_STATS);
+        serve(&conn, file.stat_async(), &server)?.map_err(|_| "stat failed")?;
+        let mtime = node.attr().mtime;
+        check(
+            file.stat().size == end && file.stat().mode.perms == 0o600,
+            "the server's size counted, or its mode did not",
+        )?;
+
+        sent.borrow_mut().clear();
+        let fsync = serve(&conn, file.fsync(false), &server)?;
+        let order = [FuseOpcode::Write, FuseOpcode::Setattr, FuseOpcode::Fsync];
+        check(
+            fsync == Ok(()) && *sent.borrow() == order.map(|opcode| opcode as u32),
+            "fsync did not send the data, the times and FUSE_FSYNC in this order",
+        )?;
+        let mut whole = alloc::vec![0u8; end as usize];
+        whole[..10].copy_from_slice(b"0123four89");
+        whole[PAGE_SIZE..].copy_from_slice(b"end");
+        check(
+            *written.borrow() == [(0, whole)]
+                && times.get() == (FATTR_MTIME | FATTR_CTIME | FATTR_FH, mtime),
+            "the server got other data or times",
+        )?;
+
+        // chmod(2): the data goes first.
+        check(
+            poll_once(file.write(0, b"x").as_mut()) == Poll::Ready(Ok(1)),
+            "a page that is there was not enough for a write",
+        )?;
+        sent.borrow_mut().clear();
+        let chmod = serve(&conn, file.set_perms(0o600), &server)?;
+        check(
+            chmod == Ok(()) && sent.borrow().first() == Some(&(FuseOpcode::Write as u32)),
+            "the mode changed before the server had the data",
+        )?;
+        check(
+            times.get().0 & (FATTR_MODE | FATTR_CTIME) == FATTR_MODE | FATTR_CTIME
+                && file.stat().size == end,
+            "a new mode came without its time, or changed the size",
+        )?;
+        let cut = serve(&conn, file.truncate(5), &server)?;
+        check(
+            cut == Ok(()) && file.stat().size == 5 && times.get().0 & FATTR_MTIME != 0,
+            "a new size did not count",
+        )?;
+        serve(&conn, file.flush(0), &server)?.map_err(|_| "a close failed")
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_writeback_cache_delays_writes);

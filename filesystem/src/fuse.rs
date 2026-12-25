@@ -204,6 +204,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::DoReaddirplus as u64
     | FuseInitFlag::ReaddirplusAuto as u64
     | FuseInitFlag::AsyncDio as u64
+    | FuseInitFlag::WritebackCache as u64
     | FuseInitFlag::NoOpenSupport as u64
     | FuseInitFlag::ParallelDirops as u64
     | FuseInitFlag::HandleKillpriv as u64

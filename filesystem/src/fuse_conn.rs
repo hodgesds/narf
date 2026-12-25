@@ -43,6 +43,7 @@ use core::task::{Context, Poll, Waker};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 mod cache;
+mod delayed;
 mod entry;
 mod open;
 mod request;
@@ -289,6 +290,19 @@ fn invalid_attr(attr: &FuseAttr) -> bool {
     !formats.contains(&(attr.mode & S_IFMT)) || attr.size > MAX_FILE_SIZE
 }
 
+/// Attributes of the server with times that can be.
+fn checked_times(mut attr: FuseAttr) -> FuseAttr {
+    const LAST_NANOSECOND: u32 = 999_999_999;
+    for nanos in [
+        &mut attr.atimensec,
+        &mut attr.mtimensec,
+        &mut attr.ctimensec,
+    ] {
+        *nanos = (*nanos).min(LAST_NANOSECOND);
+    }
+    attr
+}
+
 /// `S_IFMT` of a node that `mknod` makes.
 fn node_format(file_type: FileType) -> Option<u32> {
     Some(match file_type {
@@ -397,8 +411,12 @@ impl FuseInode {
         if flags & AT_STATX_DONT_SYNC != 0 {
             return false;
         }
+        let here = match self.keeps_size() {
+            true => STATX_SIZE | STATX_MTIME | STATX_CTIME,
+            false => 0,
+        };
         let known = self.known.lock();
-        known.stale & wanted != 0 || !FuseConnection::holds(known.valid)
+        known.stale & wanted & !here != 0 || !FuseConnection::holds(known.valid)
     }
 
     /// `fuse_do_getattr`, on the open file `fh` if there is one.
@@ -449,6 +467,14 @@ impl FuseInode {
             input.valid |= FATTR_LOCKOWNER;
             input.lock_owner = caller_lock_owner();
         }
+        let here = self.keeps_size();
+        let _lock = match here && !sized {
+            true => Some(self.lock().await?),
+            false => None,
+        };
+        if here {
+            self.prepare_setattr(&mut input).await?;
+        }
         let reply = (self.conn)
             .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
             .await;
@@ -456,7 +482,13 @@ impl FuseInode {
             // Whether the server did it is not known.
             self.outdate(STATX_BASIC_STATS);
         }
-        self.take_attr(&reply?, 0)
+        let reply = reply?;
+        self.take_attr(&reply, 0)?;
+        if here {
+            let out: FuseAttrOut = pod_from_bytes(&reply).ok_or(EIO)?;
+            self.finish_setattr(&input, &out.attr);
+        }
+        Ok(())
     }
 
     /// `vfs_utimes`: the times to set, `now` for those of this moment, which the
@@ -504,17 +536,9 @@ impl FuseInode {
     /// those itself (`FUSE_EXPLICIT_INVAL_DATA`). With `FUSE_AUTO_INVAL_DATA`
     /// another time does too.
     fn set_attr(&self, attr: &FuseAttr, valid: u64, version: u64) {
-        const LAST_NANOSECOND: u32 = 999_999_999;
-        let mut attr = *attr;
+        let mut attr = checked_times(*attr);
         attr.mode = self.format | (attr.mode & 0o7777);
-        for nanos in [
-            &mut attr.atimensec,
-            &mut attr.mtimensec,
-            &mut attr.ctimensec,
-        ] {
-            *nanos = (*nanos).min(LAST_NANOSECOND);
-        }
-        let (size, mtime) = (attr.size, (attr.mtime, attr.mtimensec));
+        let here = self.keeps_size();
         let old = {
             let mut known = self.known.lock();
             if version != 0 && (known.version > version || known.unstable) {
@@ -523,8 +547,16 @@ impl FuseInode {
             known.version = self.conn.next_attr_version();
             known.valid = valid;
             known.stale = 0;
+            if here {
+                // The server may not know of the last writes.
+                let kept = &known.attr;
+                attr.size = kept.size;
+                (attr.mtime, attr.mtimensec) = (kept.mtime, kept.mtimensec);
+                (attr.ctime, attr.ctimensec) = (kept.ctime, kept.ctimensec);
+            }
             core::mem::replace(&mut known.attr, attr)
         };
+        let (size, mtime) = (attr.size, (attr.mtime, attr.mtimensec));
         let (old_size, old_mtime) = (old.size, (old.mtime, old.mtimensec));
         let flags = self.conn.negotiated_flags();
         let auto = flags & FuseInitFlag::AutoInvalData as u64 != 0;
@@ -996,10 +1028,16 @@ pub struct FuseConnection {
     init_wait: narf_lib::readiness::WaitQueue,
     /// The same, for the end of a background request.
     background_wait: narf_lib::readiness::WaitQueue,
+    /// The same, for the end of a write of pages.
+    written_wait: narf_lib::readiness::WaitQueue,
     negotiated_minor: AtomicU32,
     negotiated_flags: AtomicU64,
     max_write: AtomicU32,
     max_pages: AtomicU16,
+    /// `sb->s_time_gran`: the nanoseconds that the server's times go by.
+    time_gran: AtomicU32,
+    /// Bytes written to the page cache since its limits were looked at.
+    unbalanced: AtomicUsize,
     /// `bdi->ra_pages`: how far a file is read ahead.
     readahead_pages: AtomicU32,
     max_background: AtomicU32,
@@ -1084,10 +1122,13 @@ impl FuseConnection {
             init_failed: AtomicBool::new(false),
             init_wait: narf_lib::readiness::WaitQueue::new(),
             background_wait: narf_lib::readiness::WaitQueue::new(),
+            written_wait: narf_lib::readiness::WaitQueue::new(),
             negotiated_minor: AtomicU32::new(0),
             negotiated_flags: AtomicU64::new(0),
             max_write: AtomicU32::new(4096),
             max_pages: AtomicU16::new(32),
+            time_gran: AtomicU32::new(1),
+            unbalanced: AtomicUsize::new(0),
             readahead_pages: AtomicU32::new(cache::READAHEAD_PAGES),
             max_background: AtomicU32::new(FUSE_DEFAULT_MAX_BACKGROUND),
             congestion_threshold: AtomicU32::new(FUSE_DEFAULT_CONGESTION_THRESHOLD),
@@ -1155,7 +1196,11 @@ impl FuseConnection {
                         nodeid: entry.nodeid,
                         generation: entry.generation,
                         format,
-                        known: IrqSafeSpinLock::new(KnownAttr::default()),
+                        // `fuse_init_inode`: from here on it may be its own size.
+                        known: IrqSafeSpinLock::new(KnownAttr {
+                            attr: checked_times(entry.attr),
+                            ..Default::default()
+                        }),
                         bad: AtomicBool::new(false),
                         unlinkable: AtomicBool::new(false),
                         io: IrqSafeSpinLock::new(IoUse::default()),
@@ -1551,6 +1596,7 @@ impl FuseConnection {
         self.abort_background();
         self.init_wait.wake(POLL_IN);
         self.background_wait.wake(POLL_IN);
+        self.written_wait.wake(POLL_IN);
         // `fuse_abort_conn` → `wake_up_all(&fiq->waitq)`: a poller learns of
         // the disconnect from its recomputed readiness.
         self.request_wait
@@ -3208,6 +3254,15 @@ impl FileOps for FuseFile {
                     nanoseconds: time.tv_nsec,
                 })
             };
+            let mut out = out;
+            if self.inode.keeps_size() {
+                let attr = self.inode.attr();
+                out.stat.size = attr.size;
+                (out.stat.mtime.tv_sec, out.stat.mtime.tv_nsec) =
+                    (attr.mtime as i64, attr.mtimensec);
+                (out.stat.ctime.tv_sec, out.stat.ctime.tv_nsec) =
+                    (attr.ctime as i64, attr.ctimensec);
+            }
             Ok(FsStatx {
                 mask: out.stat.mask,
                 block_size: out.stat.blksize,
@@ -3338,7 +3393,7 @@ impl FileOps for FuseFile {
         Box::pin(async move {
             let set = self.conn.set_xattr(self.inode.nodeid, name, value, flags);
             set.await?;
-            self.inode.outdate(STATX_CTIME);
+            self.inode.touch_ctime();
             Ok(())
         })
     }
@@ -3354,7 +3409,7 @@ impl FileOps for FuseFile {
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.conn.remove_xattr(self.inode.nodeid, name).await?;
-            self.inode.outdate(STATX_CTIME);
+            self.inode.touch_ctime();
             Ok(())
         })
     }
@@ -4084,9 +4139,11 @@ impl FuseDir {
     /// `name` in this directory is gone (`fuse_entry_unlinked`).
     fn unlinked(&self, name: &str) {
         if let Some(Some(node)) = self.inode.forget_entry(name) {
-            let mut known = node.known.lock();
-            known.attr.nlink = known.attr.nlink.saturating_sub(1);
-            known.stale |= STATX_CTIME;
+            {
+                let mut known = node.known.lock();
+                known.attr.nlink = known.attr.nlink.saturating_sub(1);
+            }
+            node.touch_ctime();
         }
         self.changed();
     }
@@ -4134,12 +4191,12 @@ impl FuseDir {
             .flatten()
             .flatten()
             {
-                node.outdate(STATX_CTIME);
+                node.touch_ctime();
             }
         } else {
             target.unlinked(new_name);
             if let Some((Some(node), _)) = self.inode.known_entry(name) {
-                node.outdate(STATX_CTIME);
+                node.touch_ctime();
             }
             self.inode.move_entry(name, &target.inode, new_name);
         }
@@ -4156,7 +4213,11 @@ impl FuseDir {
         let reply = self
             .named_request(FuseOpcode::Link, &prefix, &[name])
             .await?;
-        self.new_entry(name, node.format, &reply, 0).map(|_| ())
+        self.new_entry(name, node.format, &reply, 0)?;
+        if node.keeps_size() {
+            node.touch_ctime();
+        }
+        Ok(())
     }
 }
 
@@ -4242,7 +4303,7 @@ impl DirOps for FuseDir {
         Box::pin(async move {
             let set = self.conn.set_xattr(self.nodeid, name, value, flags);
             set.await?;
-            self.inode.outdate(STATX_CTIME);
+            self.inode.touch_ctime();
             Ok(())
         })
     }
@@ -4258,7 +4319,7 @@ impl DirOps for FuseDir {
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.conn.remove_xattr(self.nodeid, name).await?;
-            self.inode.outdate(STATX_CTIME);
+            self.inode.touch_ctime();
             Ok(())
         })
     }
@@ -4797,6 +4858,9 @@ impl FuseFs {
         self.conn.negotiated_flags.store(flags, Ordering::Release);
         self.conn.max_write.store(max_write, Ordering::Release);
         self.conn.max_pages.store(max_pages, Ordering::Release);
+        if (1..=1_000_000_000).contains(&out.time_gran) {
+            self.conn.time_gran.store(out.time_gran, Ordering::Release);
+        }
         // `process_init_reply`: a server before 7.6 does not say how far.
         let readahead = match minor {
             0..=5 => self.conn.max_read() as u32,

@@ -4289,6 +4289,15 @@ reclaimed like any other). A daemon's notification about any other node is
   its way outlasts an invalidation; a new size waits for those on their way.
   `FileMapping::invalidate_range` and `truncate_range` take pages from user mappings too
   (`page_cache::install_unmap_hook`).
+- With `FUSE_WRITEBACK_CACHE` a write(2) ends in the page cache, but for one that takes
+  the set-user-ID bit off with `FUSE_HANDLE_KILLPRIV_V2`; a page that is written in part
+  is read first unless it is past the end. The size, `mtime` and `ctime` of a regular file
+  are the kernel's then, by the daemon's `time_gran`, and no answer changes them but that
+  to a new size. The daemon gets the times with a `FUSE_SETATTR` of their own, and has
+  all data and times before a mode, an owner or times change and before it cuts the file
+  off itself. An answer that ends early is a hole. A mount's dirty pages are at most 1% of
+  the dirty threshold, or one request; a writer waits there until the daemon took some or
+  a fatal signal comes.
 - With `FOPEN_DIRECT_IO` a shared mapping is `ENODEV`, or with
   `FUSE_DIRECT_IO_ALLOW_MMAP` through the page cache, which the open file then uses. A
   passthrough file is mapped as its backing, and nothing else maps an inode that has one.

@@ -145,6 +145,16 @@ impl FuseInode {
         const ENOSYS: i32 = 38;
         self.check_good()?;
         let conn = &self.conn;
+        // The server cuts the file off with the open: what it does not have yet is
+        // not to come after that.
+        let cuts = flags & O_TRUNC != 0
+            && conn.has(FuseInitFlag::AtomicOTrunc)
+            && conn.has(FuseInitFlag::WritebackCache);
+        let (mut _lock, mut _no_writes) = (None, None);
+        if cuts {
+            _lock = Some(self.lock().await?);
+            _no_writes = Some(self.hold_page_writes().await?);
+        }
         let mut answer = None;
         if !conn.no_open.load(Ordering::Acquire) {
             // `fuse_send_open`.
@@ -209,6 +219,7 @@ impl FuseInode {
             known.stale |= STATX_MODSIZE;
             drop(known);
             self.resized(0);
+            self.touch();
         } else if !handle.has(FOPEN_KEEP_CACHE) {
             self.invalidate(0, u64::MAX);
         }

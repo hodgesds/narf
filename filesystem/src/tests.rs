@@ -5124,7 +5124,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
                 max_readahead: 0,
-                flags: init.flags,
+                // Its writes are counted when they are made.
+                flags: init.flags & !(FuseInitFlag::WritebackCache as u32),
                 max_background: 0,
                 congestion_threshold: 0,
                 max_write: 256 * 1024,

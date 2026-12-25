@@ -119,14 +119,19 @@ impl FuseHandle {
             inode.grow(offset, *written.as_ref().unwrap_or(&0) as u64);
             return written;
         }
+        let delays = self.backing.is_none() && self.delays_writes().await?;
         let _lock = inode.lock().await?;
         if let Some(backing) = &self.backing {
             let written = backing.write(offset, buf).await?;
             inode.grow(offset, written as u64);
             return Ok(written);
         }
+        inode.touch();
         if self.flags() & O_DIRECT == 0 {
-            return self.write_through(offset, buf).await;
+            return match delays {
+                true => self.write_delayed(offset, buf).await,
+                false => self.write_through(offset, buf).await,
+            };
         }
         // `generic_file_direct_write`, `fuse_direct_IO`.
         inode.write_back(offset, len as u64).await?;
@@ -293,6 +298,7 @@ impl FuseHandle {
         }
         let extends = mode & FALLOC_FL_KEEP_SIZE == 0;
         let _unstable = extends.then(|| inode.size_changes());
+        inode.touch();
         let body = pod_as_bytes(&FuseFallocateIn {
             fh: self.fh,
             offset,
@@ -327,6 +333,7 @@ impl FuseHandle {
         self.inode.write_back(offset, len).await?;
         let _lock = target.lock().await?;
         target.write_back(offset_out, len).await?;
+        target.touch();
         let mut input = FuseCopyFileRangeIn {
             fh_in: self.fh,
             off_in: offset,
