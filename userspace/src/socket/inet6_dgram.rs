@@ -63,33 +63,15 @@ fn conflicts(map: &Inet6DgramMap, ns: u64, port: u16, addr: [u8; 16], me: &Socke
     })
 }
 
-/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
-/// and reserve it for `me` at `addr`.
+/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
+/// either family, and reserve it for `me` at `addr`.
 fn alloc_port(
     map: &Inet6DgramMap,
     ns: u64,
     me: &Arc<SocketFile>,
     addr: inet_port::BindAddr,
 ) -> Option<u16> {
-    use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
-    let mut rejected = Vec::new();
-    for _ in 0..EPHEMERAL_COUNT {
-        let Some(port) = alloc(0, SocketProto::Udp) else {
-            break;
-        };
-        if conflicts(map, ns, port, UNSPEC, me) || inet_port::reserve(me, port, addr).is_err() {
-            rejected.push(port);
-        } else {
-            for p in rejected {
-                free(0, SocketProto::Udp, p);
-            }
-            return Some(port);
-        }
-    }
-    for p in rejected {
-        free(0, SocketProto::Udp, p);
-    }
-    None
+    inet_port::pick_and_reserve(me, addr, |port| conflicts(map, ns, port, UNSPEC, me))
 }
 
 fn lookup(
@@ -471,7 +453,7 @@ impl SocketFile {
             Ok(v) => v,
             Err(e) => return SocketOpResult::Err(e),
         };
-        if inet_port_denied(requested_port) {
+        if self.port_denied(requested_port) {
             return SocketOpResult::Err(SockError::Access);
         }
         // This takes the interface registry's lock, so it comes before the
@@ -662,7 +644,6 @@ impl SocketFile {
                     }
                 }
             }
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
             inet_port::release(self, port);
         }
     }
@@ -1135,7 +1116,7 @@ impl SocketFile {
         }
     }
 
-    pub(super) fn inet6_dgram_unregister(&self, port: u16, port_locked: bool) {
+    pub(super) fn inet6_dgram_unregister(&self, port: u16) {
         let ns = self.net_ns_id();
         if let Some(map) = INET6_DGRAM_BOUND.lock().as_mut() {
             if let Some(socks) = map.get_mut(&(ns, port)) {
@@ -1144,9 +1125,6 @@ impl SocketFile {
                     map.remove(&(ns, port));
                 }
             }
-        }
-        if port != 0 && !port_locked {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         inet_port::release(self, port);
     }
