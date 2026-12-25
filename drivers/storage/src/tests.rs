@@ -2863,7 +2863,7 @@ fn smoke_ahci_identify_topology() -> TestResult {
     set_word(&mut id, 217, 1); // non-rotating
     set_word(&mut id, 169, 1); // TRIM
     let f = identify_ata_features(&id);
-    let t = ata_topology(&f);
+    let t = ata_topology(&f, 512);
     if f.log2_per_physical != 3
         || f.lowest_aligned_lba != 7
         || t.physical_block_size != 4096
@@ -2875,13 +2875,95 @@ fn smoke_ahci_identify_topology() -> TestResult {
     }
     // A zero block: 512-byte physical sectors, rotational (word 217 not
     // reported), and no discard reach.
-    let t = ata_topology(&identify_ata_features(&[0u8; 512]));
+    let t = ata_topology(&identify_ata_features(&[0u8; 512]), 512);
     if t.physical_block_size != 512 || !t.rotational || t.max_discard_sectors != 0 {
         return TestResult::Fail("an unreported topology must take sd's defaults");
+    }
+    // The same words of a disk with sectors of 4096 bytes count those.
+    let t = ata_topology(&f, 4096);
+    if t.physical_block_size != 32768
+        || t.alignment_offset != 7 * 4096
+        || t.max_discard_sectors != 65535 * 64 * 8
+    {
+        return TestResult::Fail("the topology counts logical sectors");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/ahci", smoke_ahci_identify_topology);
+
+/// IDENTIFY words 106, 117 and 118 → the size of a logical sector, and with
+/// it that of the disk. One of a size that no block device has is a disk
+/// without sectors.
+fn smoke_ahci_identify_sector_size() -> TestResult {
+    use crate::ahci::DiskInfo;
+    let disk = |w106: u16, words: u32| {
+        let mut id = [0u8; 512];
+        for (n, v) in [
+            (60, 5000u16),
+            (106, w106),
+            (117, words as u16),
+            (118, (words >> 16) as u16),
+        ] {
+            id[2 * n..2 * n + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let info = DiskInfo::from_identify(3, &id);
+        (info.port, info.sectors, info.sector_bytes)
+    };
+    for (w106, words, want) in [
+        // Not reported, or not valid: 512 bytes.
+        (0, 0, (3, 5000, 512)),
+        (0x4000 | (1 << 13) | 3, 2048, (3, 5000, 512)),
+        (1 << 12, 2048, (3, 5000, 512)),
+        (0xC000 | (1 << 12), 2048, (3, 5000, 512)),
+        (0x4000 | (1 << 12), 256, (3, 5000, 512)),
+        (0x4000 | (1 << 12), 2048, (3, 5000, 4096)),
+        (0x4000 | (1 << 12), 32768, (3, 5000, 65536)),
+        // 520, 131072 and 0 bytes, and more than 32 bits hold.
+        (0x4000 | (1 << 12), 260, (3, 0, 512)),
+        (0x4000 | (1 << 12), 65536, (3, 0, 512)),
+        (0x4000 | (1 << 12), 0, (3, 0, 512)),
+        (0x4000 | (1 << 12), 0x8000_0000, (3, 0, 512)),
+    ] {
+        if disk(w106, words) != want {
+            return TestResult::Fail("a logical sector size differs from libata's");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ahci", smoke_ahci_identify_sector_size);
+
+/// A command moves whole logical sectors: as many as the transfer buffer
+/// holds, and never more bytes than its staging region or the caller's
+/// buffer has.
+fn smoke_ahci_transfers_count_logical_sectors() -> TestResult {
+    use crate::ahci::{sectors_per_chunk, transfer_bytes, AHCI_XFER_BYTES};
+    for (sector, chunk) in [(512, 256), (4096, 32), (65536, 2)] {
+        if sectors_per_chunk(sector) != chunk {
+            return TestResult::Fail("a chunk is not what the transfer buffer holds");
+        }
+        let bytes = usize::from(chunk) * sector;
+        if transfer_bytes(sector, chunk, AHCI_XFER_BYTES, bytes) != Some(bytes) {
+            return TestResult::Fail("a full chunk is refused");
+        }
+        if transfer_bytes(sector, chunk + 1, AHCI_XFER_BYTES, usize::MAX).is_some() {
+            return TestResult::Fail("a command is longer than its staging region");
+        }
+        if transfer_bytes(sector, chunk, AHCI_XFER_BYTES, bytes - 1).is_some() {
+            return TestResult::Fail("a command is longer than the caller's buffer");
+        }
+        if transfer_bytes(sector, 0, AHCI_XFER_BYTES, bytes).is_some() {
+            return TestResult::Fail("a command without sectors");
+        }
+    }
+    if transfer_bytes(65536, u16::MAX, usize::MAX, usize::MAX) != Some(65535 * 65536) {
+        return TestResult::Fail("the longest request of the block layer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/ahci",
+    smoke_ahci_transfers_count_logical_sectors
+);
 
 /// Position-sensitive test pattern for the AHCI data-path smokes.
 fn audit_ahci_pattern(i: usize) -> u8 {
@@ -3298,8 +3380,8 @@ fn smoke_ahci_device_pm_round_trip() -> TestResult {
 }
 kernel_test_in!("drivers/storage/ahci", smoke_ahci_device_pm_round_trip);
 
-/// #981: resume revalidation compares the IDENTIFY serial, not just
-/// capacity + model. A same-model, same-capacity disk with a
+/// #981: resume revalidation compares the IDENTIFY serial and the sector
+/// size, not just capacity + model. A same-model, same-capacity disk with a
 /// different serial must fail revalidation — pre-fix the inline
 /// condition accepted it, because the serial was computed into the
 /// fresh record but never compared.
@@ -3308,23 +3390,36 @@ fn smoke_ahci_resume_revalidation_compares_serial() -> TestResult {
     let old = DiskInfo {
         port: 0,
         sectors: 1_000_000,
+        sector_bytes: 512,
         features: AtaFeatures::default(),
         model: alloc::string::String::from("TESTDISK-1"),
         serial: alloc::string::String::from("SN-AAAA"),
         firmware: alloc::string::String::from("1.0"),
     };
-    if !disk_identity_matches(&old, 1_000_000, "TESTDISK-1", "SN-AAAA") {
-        return TestResult::Fail("identical IDENTIFY must revalidate");
+    let mut now = old.clone();
+    now.firmware = alloc::string::String::from("2.0");
+    if !disk_identity_matches(&old, &now) {
+        return TestResult::Fail("a disk with new firmware must revalidate");
     }
     // The #981 case: same model, same capacity, swapped serial.
-    if disk_identity_matches(&old, 1_000_000, "TESTDISK-1", "SN-BBBB") {
+    now.serial = alloc::string::String::from("SN-BBBB");
+    if disk_identity_matches(&old, &now) {
         return TestResult::Fail("a serial swap must fail revalidation");
     }
-    if disk_identity_matches(&old, 1_000_000, "OTHERDISK", "SN-AAAA") {
+    let mut now = old.clone();
+    now.model = alloc::string::String::from("OTHERDISK");
+    if disk_identity_matches(&old, &now) {
         return TestResult::Fail("a model change must fail revalidation");
     }
-    if disk_identity_matches(&old, 2_000_000, "TESTDISK-1", "SN-AAAA") {
+    let mut now = old.clone();
+    now.sectors = 2_000_000;
+    if disk_identity_matches(&old, &now) {
         return TestResult::Fail("a capacity change must fail revalidation");
+    }
+    let mut now = old.clone();
+    now.sector_bytes = 4096;
+    if disk_identity_matches(&old, &now) {
+        return TestResult::Fail("a change of the sector size must fail revalidation");
     }
     TestResult::Pass
 }
@@ -3344,6 +3439,7 @@ fn smoke_ahci_publication_plan_multi_disk() -> TestResult {
         DiskInfo {
             port,
             sectors,
+            sector_bytes: 512,
             features: AtaFeatures::default(),
             model: alloc::string::String::from(model),
             serial: alloc::string::String::from(serial),

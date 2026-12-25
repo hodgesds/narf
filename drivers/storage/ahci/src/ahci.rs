@@ -83,9 +83,9 @@ use narf_io::{alloc_coherent, DmaBuffer};
 pub use narf_drivers_storage_core::ata_id::*;
 
 /// Size of the per-controller bulk-transfer DMA buffer (#930).
-/// The block path chunks requests at this size: 128 KiB = 256
-/// sectors per command, carried by a single PRDT entry (the PRDT
-/// byte-count field tops out at 4 MiB).
+/// The block path chunks requests at this size: 128 KiB
+/// ([`sectors_per_chunk`]) per command, carried by a single PRDT entry
+/// (the PRDT byte-count field tops out at 4 MiB).
 pub const AHCI_XFER_BYTES: usize = 128 * 1024;
 
 /// A DMA staging region for one transfer: the physical address of
@@ -314,6 +314,19 @@ pub struct PortInfo {
     pub kind: PortKind,
 }
 
+/// Sectors of `sector` bytes that the transfer buffer
+/// ([`AHCI_XFER_BYTES`]) holds: two of the largest.
+pub const fn sectors_per_chunk(sector: usize) -> u16 {
+    (AHCI_XFER_BYTES / sector) as u16
+}
+
+/// Bytes of `n_sectors` sectors of `sector` bytes, if there are any and
+/// they fit both a staging region of `cap` bytes and a buffer of `have`.
+pub fn transfer_bytes(sector: usize, n_sectors: u16, cap: usize, have: usize) -> Option<usize> {
+    let bytes = usize::from(n_sectors) * sector;
+    (bytes != 0 && bytes <= cap && bytes <= have).then_some(bytes)
+}
+
 /// One published ATA disk on a controller (#931): everything the
 /// block surface, the registry identity, and the suspend/resume
 /// revalidation need to know about the disk behind a port.
@@ -323,6 +336,9 @@ pub struct DiskInfo {
     pub port: u8,
     /// User-addressable sectors from IDENTIFY DEVICE.
     pub sectors: u64,
+    /// Bytes of a logical sector, the unit of every LBA and count of the
+    /// disk: a block size of the block layer.
+    pub sector_bytes: u32,
     /// Feature set from the same IDENTIFY block.
     pub features: AtaFeatures,
     /// IDENTIFY model string (words 27–46), trimmed.
@@ -333,16 +349,42 @@ pub struct DiskInfo {
     pub firmware: alloc::string::String,
 }
 
+impl DiskInfo {
+    /// What IDENTIFY DEVICE says of the disk on `port`. One whose sectors
+    /// are of a size that the block layer has not is a disk without any, as
+    /// in Linux's `sd_read_capacity`.
+    pub fn from_identify(port: u8, id: &[u8; 512]) -> Self {
+        let size = identify_sector_bytes(id);
+        let (sectors, sector_bytes) = if narf_block::is_valid_block_size(size) {
+            (identify_n_sectors(id), size)
+        } else {
+            (0, 512)
+        };
+        Self {
+            port,
+            sectors,
+            sector_bytes,
+            features: identify_ata_features(id),
+            model: identify_model_string(id),
+            serial: identify_serial(id),
+            firmware: identify_firmware(id),
+        }
+    }
+}
+
 /// Whether a freshly IDENTIFYed disk is the same device the published
-/// record describes (#981): user-addressable sectors, model string,
+/// record describes (#981): number and size of the sectors, model string,
 /// and serial number must all match. Firmware and feature set are
 /// refreshed from the new IDENTIFY, not compared — they describe the
 /// device's current capabilities, not which device it is. The
 /// suspend/resume revalidation calls this; a mismatch keeps the
 /// controller suspended rather than serving a stranger's disk under
 /// the old name.
-pub fn disk_identity_matches(old: &DiskInfo, sectors: u64, model: &str, serial: &str) -> bool {
-    sectors == old.sectors && model == old.model && serial == old.serial
+pub fn disk_identity_matches(old: &DiskInfo, new: &DiskInfo) -> bool {
+    new.sectors == old.sectors
+        && new.sector_bytes == old.sector_bytes
+        && new.model == old.model
+        && new.serial == old.serial
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1312,6 +1354,16 @@ impl Ahci {
         self.disks.lock().iter().find(|d| d.port == port).cloned()
     }
 
+    /// Bytes of a logical sector of the disk behind `port`; 512 where the
+    /// port carries no published one.
+    pub fn sector_bytes(&self, port: u8) -> usize {
+        self.disks
+            .lock()
+            .iter()
+            .find(|d| d.port == port)
+            .map_or(512, |d| d.sector_bytes as usize)
+    }
+
     /// Replace the published-disk table (probe fills it before the
     /// controller is installed; the resume path refreshes it after
     /// revalidation, #932).
@@ -1775,9 +1827,9 @@ pub unsafe fn dsm_trim(
 }
 
 /// Issue ATA `WRITE DMA EXT` (opcode 0x35) for `n_sectors`
-/// 512-byte sectors starting at `lba`, sourcing from `data`,
-/// staged through the scratch page's data area (≤
-/// [`SCRATCH_DATA_MAX`] bytes).
+/// sectors ([`Ahci::sector_bytes`]) starting at `lba`, sourcing from
+/// `data`, staged in the scratch page or in the transfer buffer: one
+/// command, of at most [`AHCI_XFER_BYTES`].
 ///
 /// # Safety
 /// Same as `ahci_read_lba`.
@@ -1788,22 +1840,11 @@ pub unsafe fn ahci_write_lba(
     n_sectors: u16,
     data: &[u8],
 ) -> Result<(), AhciError> {
-    // SAFETY: forwarded caller contract; the data area is the
-    // scratch page's own region past the command structures.
-    unsafe {
-        ahci_write_lba_xfer(
-            ahci,
-            port_idx,
-            lba,
-            n_sectors,
-            data,
-            DmaStage {
-                phys: ahci.scratch_phys() + SCRATCH_DATA_OFF as u64,
-                cap: SCRATCH_DATA_MAX,
-            },
-            false,
-        )
-    }
+    let bytes = usize::from(n_sectors) * ahci.sector_bytes(port_idx);
+    let stage = chunk_stage(ahci, bytes).ok_or(AhciError::BarMapFailed)?;
+    // SAFETY: forwarded caller contract; the stage is a region of `ahci`'s
+    // own.
+    unsafe { ahci_write_lba_xfer(ahci, port_idx, lba, n_sectors, data, stage, false) }
 }
 
 /// Issue ATA `WRITE DMA FUA EXT` (opcode 0x3D) (#841): like
@@ -1831,8 +1872,8 @@ pub unsafe fn ahci_write_lba_fua(
 /// the controller's scratch page; the payload is staged in
 /// `stage` — the scratch page's data area for small transfers, the
 /// per-controller transfer buffer for bulk ones (#930). The PRDT
-/// carries a single entry, so `n_sectors * 512 <= stage.cap` and
-/// `stage.cap` must stay within the PRDT 4 MiB byte-count limit.
+/// carries a single entry, so the sectors must fit `stage.cap`
+/// ([`transfer_bytes`]), and `stage.cap` the PRDT's 4 MiB byte count.
 ///
 /// # Safety
 /// Same as `ahci_read_lba`; `stage` must name a coherent DMA
@@ -1847,12 +1888,9 @@ pub unsafe fn ahci_write_lba_xfer(
     fua: bool,
 ) -> Result<(), AhciError> {
     let data_buf = stage.phys;
-    if n_sectors == 0 || (n_sectors as usize) * 512 > stage.cap {
-        return Err(AhciError::BarMapFailed);
-    }
-    if data.len() < (n_sectors as usize) * 512 {
-        return Err(AhciError::BarMapFailed);
-    }
+    let sector = ahci.sector_bytes(port_idx);
+    let bytes =
+        transfer_bytes(sector, n_sectors, stage.cap, data.len()).ok_or(AhciError::BarMapFailed)?;
     let off = PORT_BASE_OFF + (port_idx as u64) * PORT_STRIDE;
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -1875,7 +1913,7 @@ pub unsafe fn ahci_write_lba_xfer(
     // is what publishes these stores before the device can look.
     // SAFETY: coherent DMA reached through the kernel direct map; `data` is a kernel slice that
     // cannot overlap the staging region, and the entry check
-    // `n_sectors * 512 <= stage.cap` keeps the copy inside it.
+    // `bytes <= stage.cap` keeps the copy inside it.
     unsafe {
         core::ptr::write_bytes(
             narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
@@ -1885,7 +1923,7 @@ pub unsafe fn ahci_write_lba_xfer(
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
             narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-            (n_sectors as usize) * 512,
+            bytes,
         );
     }
 
@@ -1964,7 +2002,6 @@ pub unsafe fn ahci_write_lba_xfer(
         );
     }
     let prdt = cmd_tbl + 0x80;
-    let bytes = (n_sectors as u32) * 512;
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
@@ -1977,7 +2014,7 @@ pub unsafe fn ahci_write_lba_xfer(
         );
         core::ptr::write_volatile(
             narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
-            bytes - 1,
+            (bytes - 1) as u32,
         );
     }
 
@@ -2029,12 +2066,11 @@ pub unsafe fn ahci_write_lba_xfer(
     Ok(())
 }
 
-/// Issue ATA `READ DMA EXT` (opcode 0x25) for `n_sectors` 512-byte
-/// sectors starting at `lba`, copying the result into `out`. `out`
-/// must be at least `n_sectors * 512` bytes. The transfer is staged
-/// through the scratch page's data area (≤ [`SCRATCH_DATA_MAX`]
-/// bytes); bulk callers use [`ahci_read_lba_xfer`] with the
-/// per-controller transfer buffer (#930).
+/// Issue ATA `READ DMA EXT` (opcode 0x25) for `n_sectors`
+/// sectors ([`Ahci::sector_bytes`]) starting at `lba`, copying the
+/// result into `out`, which must have room for them. The transfer is
+/// staged in the scratch page or in the transfer buffer: one command, of
+/// at most [`AHCI_XFER_BYTES`].
 ///
 /// # Safety
 /// Same as `identify_device`.
@@ -2045,28 +2081,19 @@ pub unsafe fn ahci_read_lba(
     n_sectors: u16,
     out: &mut [u8],
 ) -> Result<(), AhciError> {
-    // SAFETY: forwarded caller contract; the data area is the
-    // scratch page's own region past the command structures.
-    unsafe {
-        ahci_read_lba_xfer(
-            ahci,
-            port_idx,
-            lba,
-            n_sectors,
-            out,
-            DmaStage {
-                phys: ahci.scratch_phys() + SCRATCH_DATA_OFF as u64,
-                cap: SCRATCH_DATA_MAX,
-            },
-        )
-    }
+    let bytes = usize::from(n_sectors) * ahci.sector_bytes(port_idx);
+    let stage = chunk_stage(ahci, bytes).ok_or(AhciError::BarMapFailed)?;
+    // SAFETY: forwarded caller contract; the stage is a region of `ahci`'s
+    // own.
+    unsafe { ahci_read_lba_xfer(ahci, port_idx, lba, n_sectors, out, stage) }
 }
 
 /// Shared READ DMA EXT body. Command structures live in the
 /// controller's scratch page; the payload lands in `stage` before
 /// being copied to `out` — the scratch page's data area for small
 /// transfers, the per-controller transfer buffer for bulk ones
-/// (#930). Single PRDT entry, so `n_sectors * 512 <= stage.cap`.
+/// (#930). Single PRDT entry, so the sectors must fit `stage.cap`
+/// ([`transfer_bytes`]).
 ///
 /// # Safety
 /// Same as `identify_device`; `stage` must name a coherent DMA
@@ -2080,12 +2107,9 @@ pub unsafe fn ahci_read_lba_xfer(
     stage: DmaStage,
 ) -> Result<(), AhciError> {
     let data_buf = stage.phys;
-    if n_sectors == 0 || (n_sectors as usize) * 512 > stage.cap {
-        return Err(AhciError::BarMapFailed);
-    }
-    if out.len() < (n_sectors as usize) * 512 {
-        return Err(AhciError::BarMapFailed);
-    }
+    let sector = ahci.sector_bytes(port_idx);
+    let bytes =
+        transfer_bytes(sector, n_sectors, stage.cap, out.len()).ok_or(AhciError::BarMapFailed)?;
     let off = PORT_BASE_OFF + (port_idx as u64) * PORT_STRIDE;
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2114,7 +2138,7 @@ pub unsafe fn ahci_read_lba_xfer(
     // transfer buffer.
     // SAFETY: identity-mapped DMA; the prefix extent is the
     // scratch's first 0x600 bytes and the data extent is
-    // `n_sectors * 512 <= stage.cap` (checked at entry).
+    // `bytes <= stage.cap` (checked at entry).
     unsafe {
         core::ptr::write_bytes(
             narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
@@ -2124,7 +2148,7 @@ pub unsafe fn ahci_read_lba_xfer(
         core::ptr::write_bytes(
             narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
             0,
-            (n_sectors as usize) * 512,
+            bytes,
         );
     }
 
@@ -2218,7 +2242,6 @@ pub unsafe fn ahci_read_lba_xfer(
         );
     }
     let prdt = cmd_tbl + 0x80;
-    let bytes = (n_sectors as u32) * 512;
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
@@ -2231,7 +2254,7 @@ pub unsafe fn ahci_read_lba_xfer(
         );
         core::ptr::write_volatile(
             narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
-            bytes - 1,
+            (bytes - 1) as u32,
         );
     }
 
@@ -2282,7 +2305,7 @@ pub unsafe fn ahci_read_lba_xfer(
     // visible; fence so the bulk copy cannot be hoisted above it.
     compiler_fence(Ordering::Acquire);
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
-    // with the read payload (n_sectors*512 ≤ stage.cap and
+    // with the read payload (bytes ≤ stage.cap and
     // ≤ out.len(), both checked at entry); `out` is a kernel slice
     // that cannot overlap the staging region. Bulk copy
     // rather than a per-byte volatile loop: the payload is coherent
@@ -2292,7 +2315,7 @@ pub unsafe fn ahci_read_lba_xfer(
         core::ptr::copy_nonoverlapping(
             narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
             out.as_mut_ptr(),
-            (n_sectors as usize) * 512,
+            bytes,
         );
     }
     // SAFETY: caller-asserted.
@@ -2301,14 +2324,14 @@ pub unsafe fn ahci_read_lba_xfer(
     Ok(())
 }
 
-/// Pick the staging region for one chunk of `chunk_sectors`
-/// sectors (#978): a chunk that fits the scratch page's data area
+/// Pick the staging region for one chunk of `chunk_bytes`
+/// bytes (#978): a chunk that fits the scratch page's data area
 /// keeps using it (no transfer-buffer allocation for small
 /// transfers); a larger chunk stages through the per-controller
 /// transfer buffer ([`AHCI_XFER_BYTES`], #930). Returns `None`
 /// when a bulk chunk has no transfer buffer (allocation failure).
-fn chunk_stage(ahci: &Ahci, chunk_sectors: u16) -> Option<DmaStage> {
-    if (chunk_sectors as usize) * 512 <= SCRATCH_DATA_MAX {
+fn chunk_stage(ahci: &Ahci, chunk_bytes: usize) -> Option<DmaStage> {
+    if chunk_bytes <= SCRATCH_DATA_MAX {
         Some(DmaStage {
             phys: ahci.scratch_phys() + SCRATCH_DATA_OFF as u64,
             cap: SCRATCH_DATA_MAX,
@@ -2335,8 +2358,8 @@ fn chunk_stage(ahci: &Ahci, chunk_sectors: u16) -> Option<DmaStage> {
 /// this controller's `irq_vector` is 0). This keeps the function safe
 /// to call even when MSI-X / MSI / INTx negotiation failed at probe.
 ///
-/// Bulk transfers chunk at [`AHCI_XFER_BYTES`] (256 sectors) over
-/// the per-controller transfer buffer (#978 — the same treatment
+/// Bulk transfers chunk at [`AHCI_XFER_BYTES`] over the
+/// per-controller transfer buffer (#978 — the same treatment
 /// the sync block path got in #930); chunks that fit the scratch
 /// page's data area keep using it. Chunks complete sequentially,
 /// so the staging buffer is never shared between two in-flight
@@ -2351,14 +2374,16 @@ pub async unsafe fn ahci_read_lba_async(
     n_sectors: u16,
     out: &mut [u8],
 ) -> Result<(), AhciError> {
-    if n_sectors == 0 || out.len() < (n_sectors as usize) * 512 {
+    let sector = ahci.sector_bytes(port_idx);
+    if transfer_bytes(sector, n_sectors, usize::MAX, out.len()).is_none() {
         return Err(AhciError::BarMapFailed);
     }
     let mut done: u16 = 0;
     while done < n_sectors {
-        let want = XFER_SECTORS.min(n_sectors - done);
-        let off = done as usize * 512;
-        let stage = match chunk_stage(ahci, want) {
+        let want = sectors_per_chunk(sector).min(n_sectors - done);
+        let bytes = usize::from(want) * sector;
+        let off = usize::from(done) * sector;
+        let stage = match chunk_stage(ahci, bytes) {
             Some(stage) => stage,
             None => return Err(AhciError::BarMapFailed),
         };
@@ -2371,7 +2396,7 @@ pub async unsafe fn ahci_read_lba_async(
                 port_idx,
                 lba + done as u64,
                 want,
-                &mut out[off..off + want as usize * 512],
+                &mut out[off..off + bytes],
                 stage,
             )
             .await
@@ -2384,8 +2409,8 @@ pub async unsafe fn ahci_read_lba_async(
 /// Shared READ DMA EXT body for [`ahci_read_lba_async`]: one chunk
 /// of at most `stage.cap` bytes, staged in `stage` — the scratch
 /// page's data area for small chunks, the per-controller transfer
-/// buffer for bulk ones (#978). Single PRDT entry, so
-/// `n_sectors * 512 <= stage.cap`.
+/// buffer for bulk ones (#978). Single PRDT entry, so the sectors must
+/// fit `stage.cap` ([`transfer_bytes`]).
 ///
 /// # Safety
 /// Same as [`ahci_read_lba`]; `stage` must name a coherent DMA
@@ -2398,12 +2423,9 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     out: &mut [u8],
     stage: DmaStage,
 ) -> Result<(), AhciError> {
-    if n_sectors == 0 || (n_sectors as usize) * 512 > stage.cap {
-        return Err(AhciError::BarMapFailed);
-    }
-    if out.len() < (n_sectors as usize) * 512 {
-        return Err(AhciError::BarMapFailed);
-    }
+    let sector = ahci.sector_bytes(port_idx);
+    let bytes =
+        transfer_bytes(sector, n_sectors, stage.cap, out.len()).ok_or(AhciError::BarMapFailed)?;
     let off = PORT_BASE_OFF + (port_idx as u64) * PORT_STRIDE;
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2503,7 +2525,6 @@ pub async unsafe fn ahci_read_lba_async_xfer(
         );
     }
     let prdt = cmd_tbl + 0x80;
-    let bytes = (n_sectors as u32) * 512;
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
@@ -2516,7 +2537,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
         );
         core::ptr::write_volatile(
             narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
-            bytes - 1,
+            (bytes - 1) as u32,
         );
     }
 
@@ -2549,7 +2570,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // it.
     compiler_fence(Ordering::Acquire);
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
-    // with the read payload (n_sectors*512 ≤ stage.cap bytes,
+    // with the read payload (bytes ≤ stage.cap,
     // checked at entry); `out` is a kernel slice that cannot overlap
     // the staging region. Bulk copy rather than a per-byte volatile
     // loop — see `ahci_read_lba`.
@@ -2557,7 +2578,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
         core::ptr::copy_nonoverlapping(
             narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
             out.as_mut_ptr(),
-            (n_sectors as usize) * 512,
+            bytes,
         );
     }
     // SAFETY: caller-asserted.
@@ -2580,14 +2601,16 @@ pub async unsafe fn ahci_write_lba_async(
     n_sectors: u16,
     data: &[u8],
 ) -> Result<(), AhciError> {
-    if n_sectors == 0 || data.len() < (n_sectors as usize) * 512 {
+    let sector = ahci.sector_bytes(port_idx);
+    if transfer_bytes(sector, n_sectors, usize::MAX, data.len()).is_none() {
         return Err(AhciError::BarMapFailed);
     }
     let mut done: u16 = 0;
     while done < n_sectors {
-        let want = XFER_SECTORS.min(n_sectors - done);
-        let off = done as usize * 512;
-        let stage = match chunk_stage(ahci, want) {
+        let want = sectors_per_chunk(sector).min(n_sectors - done);
+        let bytes = usize::from(want) * sector;
+        let off = usize::from(done) * sector;
+        let stage = match chunk_stage(ahci, bytes) {
             Some(stage) => stage,
             None => return Err(AhciError::BarMapFailed),
         };
@@ -2600,7 +2623,7 @@ pub async unsafe fn ahci_write_lba_async(
                 port_idx,
                 lba + done as u64,
                 want,
-                &data[off..off + want as usize * 512],
+                &data[off..off + bytes],
                 stage,
             )
             .await
@@ -2625,12 +2648,9 @@ pub async unsafe fn ahci_write_lba_async_xfer(
     data: &[u8],
     stage: DmaStage,
 ) -> Result<(), AhciError> {
-    if n_sectors == 0 || (n_sectors as usize) * 512 > stage.cap {
-        return Err(AhciError::BarMapFailed);
-    }
-    if data.len() < (n_sectors as usize) * 512 {
-        return Err(AhciError::BarMapFailed);
-    }
+    let sector = ahci.sector_bytes(port_idx);
+    let bytes =
+        transfer_bytes(sector, n_sectors, stage.cap, data.len()).ok_or(AhciError::BarMapFailed)?;
     let off = PORT_BASE_OFF + (port_idx as u64) * PORT_STRIDE;
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2649,7 +2669,7 @@ pub async unsafe fn ahci_write_lba_async_xfer(
     let data_buf = stage.phys;
     // Bulk zero + payload copy — see `ahci_write_lba` for why these
     // are not per-byte volatile loops.
-    // SAFETY: identity-mapped DMA; n_sectors*512 ≤ stage.cap
+    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap
     // (checked at entry) keeps the copy inside the staging region,
     // and `data` is a kernel slice that cannot overlap it.
     unsafe {
@@ -2661,7 +2681,7 @@ pub async unsafe fn ahci_write_lba_async_xfer(
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
             narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-            (n_sectors as usize) * 512,
+            bytes,
         );
     }
     // SAFETY: identity-mapped DMA.
@@ -2736,7 +2756,6 @@ pub async unsafe fn ahci_write_lba_async_xfer(
         );
     }
     let prdt = cmd_tbl + 0x80;
-    let bytes = (n_sectors as u32) * 512;
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
@@ -2749,7 +2768,7 @@ pub async unsafe fn ahci_write_lba_async_xfer(
         );
         core::ptr::write_volatile(
             narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
-            bytes - 1,
+            (bytes - 1) as u32,
         );
     }
 
@@ -2779,10 +2798,10 @@ pub async unsafe fn ahci_write_lba_async_xfer(
 
 /// Issue ATA `READ FPDMA QUEUED` (NCQ, opcode 0x60) for a single
 /// outstanding command on slot `tag` (0..31), reading `n_sectors`
-/// 512-byte sectors at `lba`. Polled completion on PORT_CI bit
-/// `tag` clearing.
+/// sectors ([`Ahci::sector_bytes`]) at `lba`. Polled completion on
+/// PORT_CI bit `tag` clearing.
 ///
-/// Bulk transfers chunk at [`AHCI_XFER_BYTES`] (256 sectors) over
+/// Bulk transfers chunk at [`AHCI_XFER_BYTES`] over
 /// the per-controller transfer buffer (#978); each chunk is a
 /// separate NCQ command on the same `tag` that completes (polled)
 /// before the next is issued, so the 32-tag queue depth is
@@ -2807,14 +2826,16 @@ pub unsafe fn ahci_read_lba_ncq(
     n_sectors: u16,
     out: &mut [u8],
 ) -> Result<(), AhciError> {
-    if tag >= 32 || n_sectors == 0 || out.len() < (n_sectors as usize) * 512 {
+    let sector = ahci.sector_bytes(port_idx);
+    if tag >= 32 || transfer_bytes(sector, n_sectors, usize::MAX, out.len()).is_none() {
         return Err(AhciError::BarMapFailed);
     }
     let mut done: u16 = 0;
     while done < n_sectors {
-        let want = XFER_SECTORS.min(n_sectors - done);
-        let off = done as usize * 512;
-        let stage = match chunk_stage(ahci, want) {
+        let want = sectors_per_chunk(sector).min(n_sectors - done);
+        let bytes = usize::from(want) * sector;
+        let off = usize::from(done) * sector;
+        let stage = match chunk_stage(ahci, bytes) {
             Some(stage) => stage,
             None => return Err(AhciError::BarMapFailed),
         };
@@ -2829,7 +2850,7 @@ pub unsafe fn ahci_read_lba_ncq(
                 /*write=*/ false,
                 lba + done as u64,
                 want,
-                &mut out[off..off + want as usize * 512],
+                &mut out[off..off + bytes],
                 &[],
                 stage,
             )
@@ -2855,15 +2876,17 @@ pub unsafe fn ahci_write_lba_ncq(
     n_sectors: u16,
     data: &[u8],
 ) -> Result<(), AhciError> {
-    if tag >= 32 || n_sectors == 0 || data.len() < (n_sectors as usize) * 512 {
+    let sector = ahci.sector_bytes(port_idx);
+    if tag >= 32 || transfer_bytes(sector, n_sectors, usize::MAX, data.len()).is_none() {
         return Err(AhciError::BarMapFailed);
     }
     let mut sink = [0u8; 0];
     let mut done: u16 = 0;
     while done < n_sectors {
-        let want = XFER_SECTORS.min(n_sectors - done);
-        let off = done as usize * 512;
-        let stage = match chunk_stage(ahci, want) {
+        let want = sectors_per_chunk(sector).min(n_sectors - done);
+        let bytes = usize::from(want) * sector;
+        let off = usize::from(done) * sector;
+        let stage = match chunk_stage(ahci, bytes) {
             Some(stage) => stage,
             None => return Err(AhciError::BarMapFailed),
         };
@@ -2879,7 +2902,7 @@ pub unsafe fn ahci_write_lba_ncq(
                 lba + done as u64,
                 want,
                 &mut sink,
-                &data[off..off + want as usize * 512],
+                &data[off..off + bytes],
                 stage,
             )
         }?;
@@ -2902,6 +2925,10 @@ unsafe fn ahci_lba_ncq(
     data_in: &[u8],
     stage: DmaStage,
 ) -> Result<(), AhciError> {
+    let have = if write { data_in.len() } else { out.len() };
+    let sector = ahci.sector_bytes(port_idx);
+    let bytes =
+        transfer_bytes(sector, n_sectors, stage.cap, have).ok_or(AhciError::BarMapFailed)?;
     let off = PORT_BASE_OFF + (port_idx as u64) * PORT_STRIDE;
     // SAFETY: caller-asserted.
     let _ = unsafe { ahci.port_idle(port_idx) };
@@ -2921,10 +2948,10 @@ unsafe fn ahci_lba_ncq(
     // Zero scratch + (for writes) copy caller payload in. Bulk ops —
     // see `ahci_read_lba` for why these are not per-byte volatile
     // loops.
-    // SAFETY: identity-mapped DMA; the public NCQ wrappers check
-    // n_sectors*512 ≤ stage.cap, keeping the copy inside the
-    // staging region, and `data_in` is a kernel slice that cannot
-    // overlap it.
+    // SAFETY: identity-mapped DMA; bytes ≤ stage.cap and
+    // ≤ data_in.len() (checked at entry), keeping the copy inside
+    // the staging region, and `data_in` is a kernel slice that
+    // cannot overlap it.
     unsafe {
         core::ptr::write_bytes(
             narf_memory::PhysAddr::new(base).kernel_mut_ptr::<u8>(),
@@ -2935,7 +2962,7 @@ unsafe fn ahci_lba_ncq(
             core::ptr::copy_nonoverlapping(
                 data_in.as_ptr(),
                 narf_memory::PhysAddr::new(data_buf).kernel_mut_ptr::<u8>(),
-                (n_sectors as usize) * 512,
+                bytes,
             );
         }
     }
@@ -3033,7 +3060,6 @@ unsafe fn ahci_lba_ncq(
         );
     }
     let prdt = cmd_tbl + 0x80;
-    let bytes = (n_sectors as u32) * 512;
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(
@@ -3046,7 +3072,7 @@ unsafe fn ahci_lba_ncq(
         );
         core::ptr::write_volatile(
             narf_memory::PhysAddr::new(prdt + 12).kernel_mut_ptr::<u32>(),
-            bytes - 1,
+            (bytes - 1) as u32,
         );
     }
 
@@ -3103,8 +3129,8 @@ unsafe fn ahci_lba_ncq(
     if !write {
         compiler_fence(Ordering::Acquire);
         // SAFETY: `data_buf` is the base of the DMA area the HBA
-        // filled for this read (n_sectors*512 ≤ stage.cap and
-        // ≤ out.len(), both checked by the public wrapper); `out` is a
+        // filled for this read (bytes ≤ stage.cap and
+        // ≤ out.len(), both checked at entry); `out` is a
         // kernel slice that cannot overlap the staging region.
         // Bulk copy rather than a per-byte volatile loop — see
         // `ahci_read_lba`.
@@ -3112,7 +3138,7 @@ unsafe fn ahci_lba_ncq(
             core::ptr::copy_nonoverlapping(
                 narf_memory::PhysAddr::new(data_buf).kernel_ptr::<u8>(),
                 out.as_mut_ptr(),
-                (n_sectors as usize) * 512,
+                bytes,
             );
         }
     }
@@ -3847,10 +3873,6 @@ pub struct AhciBlockSync {
     port: u8,
 }
 
-/// Sectors per bulk-transfer chunk: the per-controller transfer
-/// buffer ([`AHCI_XFER_BYTES`]) holds exactly this many.
-const XFER_SECTORS: u16 = (AHCI_XFER_BYTES / 512) as u16;
-
 impl AhciBlockSync {
     /// The block surface for the disk on `port` of `ahci`. The
     /// port is expected to carry a published [`DiskInfo`]; the
@@ -3892,7 +3914,7 @@ impl AhciBlockSync {
 
 impl narf_block::BlockDeviceSync for AhciBlockSync {
     fn lba_size(&self) -> u32 {
-        512
+        self.ahci.sector_bytes(self.port) as u32
     }
     fn capacity(&self) -> u64 {
         // Per-disk IDENTIFY capacity cached at probe (0 = unknown).
@@ -3918,10 +3940,10 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         n_blocks: u16,
         out: &mut [u8],
     ) -> Result<(), narf_block::BlockIoError> {
-        // #930: the pre-fix `n_blocks * 512 > 4096` rejection is
-        // gone — the only size contract left is the caller's own
-        // buffer. Transfers chunk at the transfer buffer's size.
-        if out.len() < (n_blocks as usize) * 512 {
+        // #930: the only size contract is the caller's own buffer.
+        // Transfers chunk at the transfer buffer's size.
+        let sector = self.ahci.sector_bytes(self.port);
+        if out.len() < usize::from(n_blocks) * sector {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         if n_blocks == 0 {
@@ -3939,8 +3961,9 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         };
         let mut done: u16 = 0;
         while done < n_blocks {
-            let want = XFER_SECTORS.min(n_blocks - done);
-            let off = done as usize * 512;
+            let want = sectors_per_chunk(sector).min(n_blocks - done);
+            let bytes = usize::from(want) * sector;
+            let off = usize::from(done) * sector;
             // SAFETY: the request gate serialises transfers,
             // scratch and transfer-buffer use on this controller.
             unsafe {
@@ -3949,7 +3972,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
                     self.port,
                     lba + done as u64,
                     want,
-                    &mut out[off..off + want as usize * 512],
+                    &mut out[off..off + bytes],
                     stage,
                 )
             }
@@ -3959,7 +3982,8 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         Ok(())
     }
     fn write(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), narf_block::BlockIoError> {
-        if data.len() < (n_blocks as usize) * 512 {
+        let sector = self.ahci.sector_bytes(self.port);
+        if data.len() < usize::from(n_blocks) * sector {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         if n_blocks == 0 {
@@ -3975,8 +3999,9 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         };
         let mut done: u16 = 0;
         while done < n_blocks {
-            let want = XFER_SECTORS.min(n_blocks - done);
-            let off = done as usize * 512;
+            let want = sectors_per_chunk(sector).min(n_blocks - done);
+            let bytes = usize::from(want) * sector;
+            let off = usize::from(done) * sector;
             // SAFETY: the request gate serialises transfers,
             // scratch and transfer-buffer use on this controller.
             unsafe {
@@ -3985,7 +4010,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
                     self.port,
                     lba + done as u64,
                     want,
-                    &data[off..off + want as usize * 512],
+                    &data[off..off + bytes],
                     stage,
                     false,
                 )
@@ -4047,7 +4072,8 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
             self.write(lba, n_blocks, data)?;
             return self.flush();
         }
-        if data.len() < (n_blocks as usize) * 512 {
+        let sector = self.ahci.sector_bytes(self.port);
+        if data.len() < usize::from(n_blocks) * sector {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         if n_blocks == 0 {
@@ -4061,8 +4087,9 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         };
         let mut done: u16 = 0;
         while done < n_blocks {
-            let want = XFER_SECTORS.min(n_blocks - done);
-            let off = done as usize * 512;
+            let want = sectors_per_chunk(sector).min(n_blocks - done);
+            let bytes = usize::from(want) * sector;
+            let off = usize::from(done) * sector;
             // SAFETY: the request gate serialises transfers,
             // scratch and transfer-buffer use on this controller.
             unsafe {
@@ -4071,7 +4098,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
                     self.port,
                     lba + done as u64,
                     want,
-                    &data[off..off + want as usize * 512],
+                    &data[off..off + bytes],
                     stage,
                 )
             }
@@ -4084,8 +4111,9 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         self.disk().map(|d| d.features.trim).unwrap_or(false)
     }
     fn topology(&self) -> narf_block::BlockTopology {
-        self.disk()
-            .map_or_else(Default::default, |d| ata_topology(&d.features))
+        self.disk().map_or_else(Default::default, |d| {
+            ata_topology(&d.features, d.sector_bytes)
+        })
     }
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
         if n_blocks == 0 {
@@ -5225,8 +5253,8 @@ fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Devi
     }
     // Revalidate every published disk before trusting it again:
     // after resume the device behind a port must be the device
-    // that was there before — same capacity, same model, same
-    // serial (#981). Anything else means the medium changed under a
+    // that was there before — same capacity, same sectors, same
+    // model, same serial (#981). Anything else means the medium changed under a
     // suspended system; keep the controller suspended and fail
     // rather than serve a stranger's disk under the old name.
     // (`Ahci::ports` keeps the probe-time classification; the
@@ -5241,20 +5269,11 @@ fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Devi
         // the PM handler and the port classified as an ATA disk.
         let id = unsafe { ctrl.identify_device(disk.port) }
             .map_err(|_| DeviceSuspendError::DriverError)?;
-        let sectors = identify_n_sectors(&id);
-        let model = identify_model_string(&id);
-        let serial = identify_serial(&id);
-        if !disk_identity_matches(&disk, sectors, &model, &serial) {
+        let now = DiskInfo::from_identify(disk.port, &id);
+        if !disk_identity_matches(&disk, &now) {
             return Err(DeviceSuspendError::DriverError);
         }
-        fresh.push(DiskInfo {
-            port: disk.port,
-            sectors,
-            features: identify_ata_features(&id),
-            model,
-            serial,
-            firmware: identify_firmware(&id),
-        });
+        fresh.push(now);
     }
     ctrl.set_disks(fresh);
     ctrl.suspended.store(false, Ordering::Release);
@@ -5370,14 +5389,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // SAFETY: the HBA is not installed yet, so we own it; the
         // port classified as an ATA disk.
         if let Ok(id) = unsafe { dev.identify_device(p.index) } {
-            disks.push(DiskInfo {
-                port: p.index,
-                sectors: identify_n_sectors(&id),
-                features: identify_ata_features(&id),
-                model: identify_model_string(&id),
-                serial: identify_serial(&id),
-                firmware: identify_firmware(&id),
-            });
+            disks.push(DiskInfo::from_identify(p.index, &id));
         }
     }
     // Compat first-disk fields (`capacity()`'s pre-#931 source and
@@ -5475,9 +5487,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         }
         // Register `<name>p<n>` for each MBR / GPT partition.
         // Reads only; an unpartitioned disk just keeps the
-        // whole-disk entry. Every partition goes through the
-        // registry's `PolicyGuard` like its parent.
-        let _ = narf_block::partition::scan_and_register_partitions(surface, name);
+        // whole-disk entry, and one without sectors is not read. Every
+        // partition goes through the registry's `PolicyGuard` like its
+        // parent.
+        if surface.capacity() != 0 {
+            let _ = narf_block::partition::scan_and_register_partitions(surface, name);
+        }
         narf_drivers::record_bound(narf_drivers::BoundDriver {
             name: alloc::string::String::from(name),
             kind: narf_drivers::BoundKind::Block,

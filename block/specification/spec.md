@@ -433,7 +433,7 @@ meaningful only while `supports_trim()` is true. `PolicyGuard` forwards it,
 (and the device-mapper table over it) report the stacked view at the payload
 offset (`stacked`). NVMe reports DSM / Write Zeroes reach (OPTPERF hints are
 not decoded), AHCI decodes IDENTIFY words 106/209/217 and TRIM
-(`ata_topology`), virtio-blk is rotational. `DiskStats::inflight_rw()` splits
+(`ata_topology`, in the disk's logical sectors), virtio-blk is rotational. `DiskStats::inflight_rw()` splits
 the in-flight count into reads and writes (discards and flushes count as
 writes), for `/sys/block/<disk>/inflight`.
 
