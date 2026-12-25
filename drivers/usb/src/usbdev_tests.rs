@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::usbdev::{
     self, alloc_devnum, devpath, free_devnum, interfaces_of, Interface, Owner, UsbDevSpec,
 };
-use crate::xhci::PortSpeed;
+use crate::xhci::{PortSpeed, Topology};
 
 /// A configuration descriptor: header, then `(number, alt, class,
 /// subclass, protocol, endpoints)` interface descriptors, each followed
@@ -66,10 +66,16 @@ kernel_test_in!(
 
 fn smoke_usbdev_devpath_from_route() -> TestResult {
     let cases = [
-        (1u8, 0u32, "1"),
+        (1u8, 0u64, "1"),
         (2, 0x3, "2.3"),
         (2, 0x13, "2.3.1"),
         (4, 0x0f2, "4.2.15"),
+        // A route string says 15 for port 20 as well.
+        (
+            4,
+            Topology::for_downstream(0x2, 1, 20).route_string,
+            "4.2.20",
+        ),
     ];
     for (rh, route, want) in cases {
         if devpath(rh, route) != want {
@@ -180,3 +186,54 @@ fn smoke_usbdev_interfaces_and_claims() -> TestResult {
     }
 }
 kernel_test_in!("drivers/usb/usbdev", smoke_usbdev_interfaces_and_claims);
+
+/// `usb_register_bus`: a bus keeps its number, whatever appears later.
+fn a_bus_keeps_its_number() -> TestResult {
+    // Ids that no controller has.
+    let first = usbdev::__bus_number_for_test(0xF0, false);
+    let second = usbdev::__bus_number_for_test(0xF1, false);
+    if second == first
+        || usbdev::__bus_number_for_test(0xF0, true) == second
+        || usbdev::__bus_number_for_test(0xF0, false) != first
+    {
+        return TestResult::Fail("a bus number moved or was given twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/usbdev", a_bus_keeps_its_number);
+
+/// hcd.c: an EHCI root hub reports no transaction translator, and OHCI and
+/// UHCI have a USB 1.1 root hub.
+fn root_hub_descriptors_follow_the_controller() -> TestResult {
+    use crate::usb_sysfs::Hcd;
+    let hub = usbdev::RootHub {
+        controller: 0,
+        busnum: 1,
+        usb3: false,
+        ports: 2,
+    };
+    // Hcd, bcdUSB, idProduct, bDeviceProtocol, wMaxPacketSize, bInterval.
+    for (hcd, bcd, product, protocol, packet, interval) in [
+        (Hcd::XHCI, 0x0200u16, 2, 1, 4, 12),
+        (Hcd::EHCI, 0x0200, 2, 0, 4, 12),
+        (Hcd::OHCI, 0x0110, 1, 0, 2, 255),
+        (Hcd::UHCI, 0x0110, 1, 0, 2, 255),
+    ] {
+        let d = usbdev::root_hub_descriptors_for(&hub, hcd);
+        let got = (u16::from_le_bytes([d[2], d[3]]), d[10], d[6], d[40], d[42]);
+        if d.len() != 43 || got != (bcd, product, protocol, packet, interval) {
+            return TestResult::Fail("wrong root hub descriptors");
+        }
+    }
+    if Hcd::UHCI.root_hub_speed(false) != PortSpeed::Full
+        || Hcd::EHCI.root_hub_speed(false) != PortSpeed::High
+        || Hcd::XHCI.root_hub_speed(true) != PortSpeed::Super
+    {
+        return TestResult::Fail("wrong root hub speed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/usbdev",
+    root_hub_descriptors_follow_the_controller
+);

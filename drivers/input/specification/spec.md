@@ -280,8 +280,9 @@ separate; this gates delivery. The gate is per node and covers only the
 evdev-node dispatch: the global-ring feeds (the fb cursor pump's pointer
 ring) and the hidraw tee stay live — the ring's consumers are always-open
 in-kernel handlers, and the hidraw bridge already drops reports while no fd
-is open. Evdev-only pumps (keyboard, consumer, PTP) skip the call while
-closed, freezing their diff baseline; pumps that take `Option<&DeviceNode>`
+is open. A keyboard and its consumer row are not gated, because the console has
+every keyboard open (`kbd_connect`). An evdev-only pump (PTP) skips the call while
+closed, freezing its diff baseline; pumps that take `Option<&DeviceNode>`
 (touchscreen, pen, RMI, Elan) receive `None`, which keeps the shared slot
 bookkeeping and global-ring stream advancing and skips only the node
 dispatch, so the next frame after open re-reports every live contact.
@@ -291,9 +292,14 @@ LED output (issue #2824): the pump registers the LED sink
 LED-state change wakes every live I2C-HID pump, and a wake that produces no
 input report flushes the pending LED output (diffed against the last driven
 state, so an unchanged state touches no bus). LED changes therefore reach
-the device on demand — userspace `EV_LED` write, lock-key press, or LED-class
-brightness write — instead of waiting for the next input report of the
+the device on demand — userspace `EV_LED` write, a change of the console's lock
+flags, or LED-class brightness write — instead of waiting for the next input report of the
 matching class.
+
+A PS/2 keyboard repeats by itself. It gets the rate of its evdev node (`EVIOCSREP`,
+`KDKBDREP`) with command 0xF3 when it is reset (250 ms, 33 ms at first) and at every
+change (`i8042::on_rep`), one exchange at a time with its LEDs, and the node then says
+the step that the keyboard has.
 
 PS/2 resume (issue #2840, Linux v7.4-rc5 `drivers/input/mouse/
 psmouse-base.c::{__psmouse_reconnect,psmouse_reconnect}`,

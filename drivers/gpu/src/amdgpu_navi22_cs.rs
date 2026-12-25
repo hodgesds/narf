@@ -546,7 +546,7 @@ impl Submitter {
                 return;
             };
             let job = guard.job();
-            if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
                 self.jobs.lock().fail_queued(ticket, FsError::Canceled);
@@ -635,7 +635,7 @@ impl Submitter {
         let vm = &job.vm;
         let submission = &job.submission;
         let health = &job.health;
-        if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+        if health.lost_vram() {
             health.mark_canceled();
             return Err(FsError::Canceled);
         }
@@ -674,8 +674,8 @@ impl Submitter {
             return Err(FsError::InvalidData);
         }
         // The IB runs in the client's VMID, but the outer ring runs in
-        // VMID 0. The common CS retirement path publishes the scheduler
-        // ticket through the retained GEM mapping after hardware completion.
+        // VMID 0: what it writes for the job is at kernel addresses
+        // (`amdgpu_gart::writes`).
         let mut last_throttle = None;
         loop {
             // The admission permit is held only around one emit
@@ -716,7 +716,7 @@ impl Submitter {
                     return Err(FsError::Canceled);
                 }
                 let boot = owner.owner().ok_or(FsError::NoDevice)?;
-                if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+                if health.lost_vram() {
                     health.mark_canceled();
                     return Err(FsError::Canceled);
                 }
@@ -735,8 +735,14 @@ impl Submitter {
                     wait_for_progress(observed, deadline).await;
                     continue;
                 };
+                let writes = crate::amdgpu_gart::writes(
+                    self.card,
+                    submission.fence_buffer.as_ref(),
+                    job.ticket,
+                )?;
                 let result = {
                     let mut ring_state = self.rings[id].lock();
+                    ring_state.set_writes(writes);
                     boot.submit(
                         ring,
                         &mut ring_state,
@@ -755,6 +761,9 @@ impl Submitter {
                             ticket | (1 << 63),
                         );
                         self.jobs.lock().published(job.ticket, ticket, grant.vmid);
+                        if writes.flush.is_some() {
+                            crate::amdgpu_gart::settle_after(self.card, job.ticket);
+                        }
                         break;
                     }
                     Err(crate::amdgpu_cp_navi22::Error::Busy) => (
@@ -794,7 +803,12 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         submission: &crate::amdgpu_cs::Submission,
     ) -> Result<(), FsError> {
         self.jobs.lock().terminal.map_or(Ok(()), Err)?;
-        submission_ring(&submission.ibs).map(|_| ())
+        let id = submission_ring(&submission.ibs)?;
+        // amdgpu_cs_p2_ib: the VCN and JPEG rings are no_user_fence.
+        if fence_slot(id).is_none() && submission.user_fence.is_some() {
+            return Err(FsError::InvalidData);
+        }
+        Ok(())
     }
     fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
         ring_id(ip_type, ip_instance, ring)
@@ -852,7 +866,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
-            if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
+            if health.lost_vram() {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
@@ -1019,6 +1033,8 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
             );
         }
     }
+    let window = boot.memory().ok().and_then(|gmc| gmc.gart_window());
+    crate::amdgpu_gart::attach(card, window);
     crate::amdgpu_vcn_navi22_cs::register(boot, first, last);
     crate::amdgpu_rdna2_client::set_backend(crate::amdgpu_rdna2_client::Backend::Navi22);
     install(card, reader, vmids);
@@ -1301,6 +1317,8 @@ pub fn register_raphael(boot: &mut crate::amdgpu_raphael_boot::ColdBoot) {
         ),
         None => crate::amdgpu_vcn_navi22_cs::unregister(),
     }
+    let window = boot.memory().and_then(|gmc| gmc.gart_window());
+    crate::amdgpu_gart::attach(card, window);
     crate::amdgpu_rdna2_client::set_backend(crate::amdgpu_rdna2_client::Backend::Raphael);
     install(card, reader, vmids);
     if media.is_some() {
@@ -1338,6 +1356,7 @@ fn withdraw_keeping(keep_media_sessions: bool, keep_vmids: bool) {
         crate::amdgpu_cs::unregister_submitter(card);
         crate::amdgpu_gem::unregister_vram_heap(card);
         crate::amdgpu_vm::unregister_table_heap(card);
+        crate::amdgpu_gart::detach(card);
     }
     if keep_media_sessions {
         crate::amdgpu_vcn_navi22_cs::suspend();

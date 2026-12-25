@@ -4542,30 +4542,33 @@ fn smoke_userspace_signalfd_epoll_wakes_on_signal() -> TestResult {
 kernel_test_in!("userspace", smoke_userspace_signalfd_epoll_wakes_on_signal);
 
 /// The stall watchdog's stranded-poller probe (`dbg_stranded_poll_waiters`)
-/// must ask the SAME readiness question `poll_scan` asks — namely
-/// `poll_readiness_at(<fd's current offset>)` — not the offset-less
-/// `poll_readiness()`. They are different oracles: `/dev/kmsg` overrides only
-/// the offset-aware query (readable iff `offset < live_len`), leaving the
-/// offset-less one at the trait default `POLL_IN | POLL_OUT`. That mismatch
-/// made every fully-drained kmsg reader parked in `ppoll` report as a
-/// permanent `STALL-WD poll-stranded ... revents=0x1` false positive while
-/// `poll_scan` correctly kept re-parking it.
+/// runs from the timer interrupt, where a file's own `poll` may neither sleep
+/// nor consume what it reports. It reads the level that the file's wait queue
+/// publishes and calls no poll method.
 ///
-/// Negative arm: a drained offset-gated fd must NOT be reported.
-/// Positive arm: the same FileOps at a readable offset MUST still be reported.
+/// Negative arm: a level without the wanted bit is not reported, nor is a file
+/// that publishes no level.
+/// Positive arm: a published level with the wanted bit is reported.
 /// Closed arm: a recorded-but-closed fd is POLLNVAL to `poll_scan` (immediate
 /// return), so a task still parked on one is stranded and MUST be reported.
-fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
-    use core::sync::atomic::Ordering;
+fn smoke_poll_watchdog_reads_the_published_level() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// `DevKmsg` twin: overrides ONLY `poll_readiness_at` (readable below
-    /// `len`); the offset-less `poll_readiness` stays at the trait default
-    /// (always `POLL_IN | POLL_OUT`) — exactly the divergence under test.
+    static POLLED: AtomicU32 = AtomicU32::new(0);
+
+    /// Counts its poll calls, which always answer "readable".
     #[derive(Debug)]
-    struct OffsetGated {
-        len: u64,
+    struct Published {
+        level: Option<narf_lib::readiness::Readiness>,
     }
-    impl narf_filesystem::FileOps for OffsetGated {
+    impl Published {
+        fn new(level: Option<u32>) -> Arc<Self> {
+            Arc::new(Self {
+                level: level.map(narf_lib::readiness::Readiness::new),
+            })
+        }
+    }
+    impl narf_filesystem::FileOps for Published {
         fn read<'a>(
             &'a self,
             _off: u64,
@@ -4585,37 +4588,41 @@ fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
                 mtime_cycles: 0,
             }
         }
-        fn poll_readiness_at(&self, offset: u64) -> u32 {
-            if offset < self.len {
-                narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT
-            } else {
-                narf_filesystem::POLL_OUT
-            }
+        fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
+            self.level.as_ref()
+        }
+        fn poll_readiness(&self) -> u32 {
+            POLLED.fetch_add(1, Ordering::Relaxed);
+            narf_filesystem::POLL_IN
+        }
+        fn poll_readiness_at(&self, _offset: u64) -> u32 {
+            self.poll_readiness()
         }
     }
 
+    POLLED.store(0, Ordering::Relaxed);
     crate::fd::__test_reset();
     // Fabricated tid far above anything a kernel-test boot allocates, so the
     // registry entry and fd table are exclusively this test's.
     const TID: u64 = 0xFACE_D0D0;
     let task = crate::task::Task::new_registered(TID, TID);
 
-    // fd_a: drained (offset == len) — `poll_scan` re-parks on it.
-    // fd_b: readable (offset 0)     — `poll_scan` returns POLLIN.
-    let (fd_a, fd_b) = crate::fd::with_table(TID, |t| {
-        let a = t.open(crate::fd::FdEntry {
-            ops: Arc::new(OffsetGated { len: 4096 }),
-            offset: 4096,
-            flags: 0,
-            status_flags: 0,
-        });
-        let b = t.open(crate::fd::FdEntry {
-            ops: Arc::new(OffsetGated { len: 4096 }),
-            offset: 0,
-            flags: 0,
-            status_flags: 0,
-        });
-        (a.expect("fixture fd"), b.expect("fixture fd"))
+    // fd_a: a published level without POLLIN. fd_b: one with it. fd_d: none.
+    let (fd_a, fd_b, fd_d) = crate::fd::with_table(TID, |t| {
+        let mut open = |level| {
+            t.open(crate::fd::FdEntry {
+                ops: Published::new(level),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            })
+            .expect("fixture fd")
+        };
+        (
+            open(Some(narf_filesystem::POLL_OUT)),
+            open(Some(narf_filesystem::POLL_IN)),
+            open(None),
+        )
     })
     .unwrap();
 
@@ -4624,12 +4631,13 @@ fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
     let fd_c: u32 = 99;
 
     // Fabricate the park record `record_poll_wait` would have written for a
-    // parked `ppoll([{fd_a, POLLIN}, {fd_b, POLLIN}, {fd_c, POLLIN}], 3, NULL)`.
+    // parked `ppoll([{fd_a, POLLIN}, {fd_b, ..}, {fd_c, ..}, {fd_d, ..}], 4, NULL)`.
     let want = narf_filesystem::POLL_IN as u64;
     task.uctx.poll_wait_fds[0].store((want << 32) | (fd_a as u64 + 1), Ordering::Relaxed);
     task.uctx.poll_wait_fds[1].store((want << 32) | (fd_b as u64 + 1), Ordering::Relaxed);
     task.uctx.poll_wait_fds[2].store((want << 32) | (fd_c as u64 + 1), Ordering::Relaxed);
-    task.uctx.poll_wait_nfds.store(3, Ordering::Release);
+    task.uctx.poll_wait_fds[3].store((want << 32) | (fd_d as u64 + 1), Ordering::Relaxed);
+    task.uctx.poll_wait_nfds.store(4, Ordering::Release);
     task.uctx.parked_in_syscall.store(true, Ordering::Release);
 
     // The probe is a TWO-SAMPLE latch: the first sighting only arms it, so a
@@ -4645,6 +4653,8 @@ fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
     let hit_c = reported
         .iter()
         .any(|r| r.0 == TID && r.2 == fd_c as i32 && r.3 & narf_filesystem::POLL_NVAL != 0);
+
+    let hit_d = reported.iter().any(|r| r.0 == TID && r.2 == fd_d as i32);
 
     // Progress arm: a poller whose `poll_common` scan ran between two
     // sightings is re-executing its syscall and re-scanning — a working
@@ -4670,7 +4680,7 @@ fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
         );
     }
     if hit_a {
-        return TestResult::Fail("watchdog reported a drained offset-gated fd as stranded-ready");
+        return TestResult::Fail("watchdog reported a fd whose published level is not ready");
     }
     if !hit_b {
         return TestResult::Fail("watchdog missed a genuinely POLLIN-ready parked fd");
@@ -4678,12 +4688,18 @@ fn smoke_poll_watchdog_oracle_matches_poll_scan() -> TestResult {
     if !hit_c {
         return TestResult::Fail("watchdog missed a parked-on-closed-fd (POLLNVAL) strand");
     }
+    if hit_d {
+        return TestResult::Fail("watchdog judged a file that publishes no level");
+    }
+    if POLLED.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("watchdog called a file's poll method");
+    }
     if hit_progressed {
         return TestResult::Fail("watchdog reported a poller that re-scanned between sightings");
     }
     TestResult::Pass
 }
-kernel_test_in!("userspace", smoke_poll_watchdog_oracle_matches_poll_scan);
+kernel_test_in!("userspace", smoke_poll_watchdog_reads_the_published_level);
 
 /// A blocking `poll` must keep polling the files it resolved at ENTRY, so a
 /// `close()` from a sibling thread cannot turn an in-flight poll into an
@@ -4761,7 +4777,9 @@ fn smoke_poll_holds_files_across_sibling_close() -> TestResult {
     }];
 
     // Entry-time resolution, exactly as the blocking path performs it.
-    crate::poll::install_poll_files(TID, &fds);
+    if crate::poll::install_poll_files(TID, &fds).is_err() {
+        return TestResult::Fail("no memory for the files of a poll");
+    }
     // A sibling thread closes the fd while this poll is parked.
     crate::fd::with_table(TID, |t| t.close(fd));
 
@@ -4803,6 +4821,87 @@ fn smoke_poll_holds_files_across_sibling_close() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace", smoke_poll_holds_files_across_sibling_close);
+
+/// Linux `do_exit` runs `exit_files` before `exit_notify`: when a task dies in
+/// the middle of a `poll`, the files that the call held are closed with the
+/// table, not when the parent collects the task.
+fn smoke_poll_death_releases_the_polled_files() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug)]
+    struct SaysClosed;
+    impl Drop for SaysClosed {
+        fn drop(&mut self) {
+            CLOSED.store(true, Ordering::Release);
+        }
+    }
+    impl narf_filesystem::FileOps for SaysClosed {
+        fn read<'a>(
+            &'a self,
+            _off: u64,
+            _buf: &'a mut [u8],
+        ) -> narf_filesystem::FsFuture<'a, usize> {
+            alloc::boxed::Box::pin(async move { Ok(0) })
+        }
+        fn write<'a>(&'a self, _off: u64, buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+            let n = buf.len();
+            alloc::boxed::Box::pin(async move { Ok(n) })
+        }
+        fn stat(&self) -> narf_filesystem::Stat {
+            narf_filesystem::Stat {
+                size: 0,
+                blocks: 0,
+                mode: narf_filesystem::Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+    }
+
+    crate::fd::__test_reset();
+    CLOSED.store(false, Ordering::Release);
+    const TID: u64 = 0xFACE_D0D4;
+    let task = crate::task::Task::new_registered(TID, TID);
+    let Some(fd) = crate::fd::install(
+        TID,
+        crate::fd::FdEntry {
+            ops: Arc::new(SaysClosed),
+            offset: 0,
+            flags: 0,
+            status_flags: 0,
+        },
+    ) else {
+        crate::task::release_task(TID);
+        return TestResult::Fail("could not open the poll subject fd");
+    };
+    let fds = [crate::poll::PollFd {
+        fd: fd as i32,
+        events: narf_filesystem::POLL_IN as u16,
+        revents: 0,
+    }];
+    crate::poll::install_poll_files(TID, &fds);
+    let held = !task.poll_files.lock().is_empty();
+    let early = CLOSED.load(Ordering::Acquire);
+
+    // What `finish_exit` does before the task becomes a zombie. The `Task`
+    // itself stays, as it does until the parent waits for it.
+    crate::fd::detach(TID);
+    let closed = CLOSED.load(Ordering::Acquire);
+    let released = task.poll_files.lock().is_empty();
+
+    crate::task::release_task(TID);
+    crate::fd::__test_reset();
+
+    if !held || early {
+        return TestResult::Fail("the poll did not hold its file");
+    }
+    if !released || !closed {
+        return TestResult::Fail("an exited task still holds the file it polled");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_poll_death_releases_the_polled_files);
 
 /// A fully cell-backed poll set must be identifiable as durable so the park
 /// path can avoid joining the global I/O-waker herd. A mixed set must not take
@@ -5006,8 +5105,7 @@ fn smoke_installed_poll_files_ready_is_exact_per_fd() -> TestResult {
             events: narf_filesystem::POLL_IN as u16,
             revents: 0,
         }];
-        crate::poll::install_poll_files(tid, &fds);
-        Some(())
+        crate::poll::install_poll_files(tid, &fds).ok()
     }
 
     // (c) No poll files installed → not ready (a blocking recv parks elsewhere).

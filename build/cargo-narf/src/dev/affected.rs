@@ -487,6 +487,10 @@ pub struct Plan {
     pub run_firmware_boot: bool,
     /// `boot-smoke`'s Raspberry Pi 4 board leg (aarch64).
     pub run_raspi4b: bool,
+    /// `boot-smoke`'s Devicetree leg (#1048): QEMU `virt` with
+    /// `acpi=off` (DT enumeration end-to-end, ACPI absent) plus the
+    /// embedded-config exact census.
+    pub run_dt_boot_smoke: bool,
     /// `boot-smoke`'s LUKS leg, against images made by real cryptsetup.
     pub run_encrypted_root: bool,
     /// `boot-smoke`'s boot without an NVMe controller.
@@ -1751,6 +1755,18 @@ pub fn plan_with_modules(
                 || (path_arch(f) == Some("aarch64")
                     && ["console/", "interrupts/"].iter().any(|d| f.starts_with(d)))
         });
+    // #1048: DT enumeration / embedded composition changes get the
+    // ACPI-absent virt boot + embedded census leg.
+    p.run_dt_boot_smoke = p.full
+        || p.run_firmware_boot
+        || code_files.iter().any(|f| {
+            f.starts_with("firmware/fdt/")
+                || *f == "bus/src/dt_match.rs"
+                || *f == "configs/embedded.toml"
+                || *f == "build/cargo-narf/src/dev/embedded_census.rs"
+                || *f == "build/cargo-narf/src/dev/embedded_budget.rs"
+                || names_any(f, &["dt", "fdt"])
+        });
     // Judged by the changed crates: `seeds` also names `narf-verification`
     // for the embedded userspace images, which this shard does not test.
     let virtio_mmio = VIRTIO_MMIO_CRATES
@@ -1761,7 +1777,7 @@ pub fn plan_with_modules(
     } else {
         // The firmware and board legs and the virtio-mmio shard have parts
         // that only run on aarch64.
-        let both = p.run_firmware_boot || p.run_raspi4b || virtio_mmio;
+        let both = p.run_firmware_boot || p.run_raspi4b || p.run_dt_boot_smoke || virtio_mmio;
         // Files that reach no kernel image say nothing about its arches.
         let image_files: Vec<&String> = code_files
             .iter()
@@ -1905,6 +1921,7 @@ pub fn plan_with_modules(
         p.run_native_ring = false;
         p.run_firmware_boot = false;
         p.run_raspi4b = false;
+        p.run_dt_boot_smoke = false;
         p.run_encrypted_root = false;
         p.run_absent_nvme = false;
         p.run_packaging = false;
@@ -1967,6 +1984,7 @@ pub fn plan_with_modules(
         p.run_user_mode = false;
         p.run_gpu_tests = false;
         p.run_boot_smoke = true;
+        p.run_dt_boot_smoke = false;
         p.run_kernel_test = false;
         p.run_musl_demo = false;
         p.run_net_smoke = false;
@@ -3237,6 +3255,7 @@ fn plan_value(p: &Plan) -> serde_json::Value {
         "run_user_mode": p.run_user_mode, "run_gpu_tests": p.run_gpu_tests,
         "test_arches": p.test_arches, "run_firmware_boot": p.run_firmware_boot,
         "run_raspi4b": p.run_raspi4b,
+        "run_dt_boot_smoke": p.run_dt_boot_smoke,
         "run_encrypted_root": p.run_encrypted_root,
         "run_absent_nvme": p.run_absent_nvme,
         "run_release_smoke": p.run_release_smoke,
@@ -4457,6 +4476,10 @@ mod tests {
         let p = run(&["net/src/genet.rs"]);
         assert!(p.run_raspi4b && !p.run_firmware_boot && p.test_arches.len() == 2);
         assert!(!run(&["net/src/psci_idle.rs"]).run_raspi4b);
+        // #1048: DT/embedded changes get the ACPI-absent DT leg.
+        assert!(run(&["firmware/fdt/src/lib.rs"]).run_dt_boot_smoke);
+        assert!(run(&["configs/embedded.toml"]).run_dt_boot_smoke);
+        assert!(!run(&["net/src/logic.rs"]).run_dt_boot_smoke);
         // A file no image contains does not widen a one-arch diff.
         let p = run(&["frame/src/x86_64/trap.rs", ".github/workflows/release.yml"]);
         assert_eq!(p.test_arches, ["x86_64"]);

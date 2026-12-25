@@ -68,12 +68,24 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+#[path = "pmu_sampling.rs"]
+mod sampling;
+pub use sampling::{
+    arm_sampling, arm_sampling_with_reload, check_sample_period, disable_all, disarm_sampling,
+    enable_all, handle_overflow_interrupt, hold_slot, in_interrupt, pause_sampling, restart_slot,
+    sampling_count, sampling_state, set_slot_period, slot_count, slot_last_period, slot_period,
+    start_slot, stop_slot, take_loop_stuck, PmiClient, PmiOutcome, SamplePeriod,
+};
+
 use super::pmu_events::{
     alt_extra_reg, constraint_class, extra_reg_for, schedulable, ExtraReg, ExtraRegIdx, PmuModel,
     EXTRA_REG_MAX, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED, INTEL_PMC_IDX_FIXED_SLOTS,
     INTEL_PMC_IDX_METRIC_BASE, INTEL_TD_CFG_METRIC_CLEAR, INTEL_TD_METRIC_NUM, X86_RAW_EVENT_MASK,
 };
+use super::pmu_extra::{ExtraCounter, ExtraEvent};
 use super::pmu_hybrid::{CorePmu, CounterClass, HwEvent};
+use super::pmu_ibs::IbsUnit;
+use super::pmu_lbr::BranchFilter;
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::msr::{rdmsr, rdmsr_or_gp, wrmsr_or_gp};
 
@@ -490,8 +502,12 @@ pub const MAX_GP_COUNTERS: u8 = 8;
 pub const MAX_FIXED_COUNTERS: u8 = 16;
 /// [`PmuCounter::sample_slot`] of fixed counter 0.
 pub const FIXED_SAMPLE_SLOT_BASE: usize = MAX_GP_COUNTERS as usize;
-/// Sampling slots per CPU: the GP counters, then the fixed counters.
-pub const SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// The core PMU's sampling slots per CPU: the GP counters, then the fixed
+/// counters.
+pub const CORE_SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// Sampling slots per CPU: the core PMU's, then the fetch and the op unit of
+/// IBS.
+pub const SAMPLE_SLOTS: usize = CORE_SAMPLE_SLOTS + 2;
 /// `ARCH_PERFMON_EVENTS_COUNT`: `intel_pmu_init` refuses a PMU whose
 /// CPUID.0AH:EAX[31:24] event-mask length is shorter.
 const ARCH_PERFMON_EVENTS_COUNT: u32 = 7;
@@ -666,7 +682,7 @@ static PERF_CAPS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
 
 /// IA32_PERF_CAPABILITIES of the current CPU `cpu` (0 without PDCM).
-fn perf_capabilities(cpu: usize) -> u64 {
+pub(super) fn perf_capabilities(cpu: usize) -> u64 {
     let cached = PERF_CAPS[cpu].load(Ordering::Acquire);
     if cached != u64::MAX {
         return cached;
@@ -850,6 +866,8 @@ pub enum CounterKind {
     /// A PERF_METRICS field (`idx` = 48 + field): no counter of its own,
     /// read through fixed counter 3 + IA32_PERF_METRICS.
     Metric,
+    /// What an event of another PMU than the core one has ([`alloc_extra`]).
+    Extra(ExtraCounter),
 }
 
 /// A live hardware counter slot.
@@ -876,6 +894,9 @@ pub struct PmuCounter {
     pub(crate) fw: bool,
     /// The shared extra register (OFFCORE_RSP, ...) this event holds.
     pub(crate) er: Option<ExtraRegIdx>,
+    /// The branches that each sample of the event is to have
+    /// (`event->hw.branch_reg`).
+    pub branches: Option<BranchFilter>,
 }
 
 impl PmuCounter {
@@ -889,10 +910,31 @@ impl PmuCounter {
             }
             CounterKind::Fixed | CounterKind::Slots => {
                 Some(FIXED_SAMPLE_SLOT_BASE + self.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as usize)
-                    .filter(|&slot| slot < SAMPLE_SLOTS)
+                    .filter(|&slot| slot < CORE_SAMPLE_SLOTS)
             }
-            CounterKind::Metric => None,
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit.slot()),
+            CounterKind::Metric | CounterKind::Extra(_) => None,
         }
+    }
+
+    /// The IBS unit that this is, if it is one.
+    fn ibs_unit(&self) -> Option<IbsUnit> {
+        match self.kind {
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit),
+            _ => None,
+        }
+    }
+
+    /// Whether a reading is the event's count itself and not a point to count
+    /// from ([`counter_delta`] then takes the count for `prev`).
+    pub fn shows_count(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(extra) if extra.shows_count())
+    }
+
+    /// Whether this is a register that counts by itself: there is nothing to stop
+    /// and nothing to give back.
+    pub fn runs_by_itself(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(ExtraCounter::Free(_)))
     }
 
     /// The fixed counter number of a fixed or slots counter.
@@ -929,15 +971,6 @@ static RDPMC_USER_DISABLE_CAP: [AtomicU8; narf_lib::percpu::MAX_CPUS] =
 /// select keeps it (Linux keeps it in `hwc->config`).
 static RDPMC_USER_DISABLED_GP: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
-/// Bit N = sampling slot N is armed for overflow interrupts.
-static SAMPLE_ARMED_MASK: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
-static SAMPLE_PERIODS: [[AtomicU64; SAMPLE_SLOTS]; narf_lib::percpu::MAX_CPUS] =
-    [const { [const { AtomicU64::new(0) }; SAMPLE_SLOTS] }; narf_lib::percpu::MAX_CPUS];
-static SAMPLE_LOADED_PERIODS: [[AtomicU64; SAMPLE_SLOTS]; narf_lib::percpu::MAX_CPUS] =
-    [const { [const { AtomicU64::new(0) }; SAMPLE_SLOTS] }; narf_lib::percpu::MAX_CPUS];
-static SAMPLE_OVERFLOW_PERIODS: [[AtomicU64; SAMPLE_SLOTS]; narf_lib::percpu::MAX_CPUS] =
-    [const { [const { AtomicU64::new(0) }; SAMPLE_SLOTS] }; narf_lib::percpu::MAX_CPUS];
 
 /// Linux `struct er_account`: one shared extra MSR of a CPU.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -996,64 +1029,13 @@ impl CpuPmuState {
 static CPU_PMU_STATE: [IrqSafeSpinLock<CpuPmuState>; narf_lib::percpu::MAX_CPUS] =
     [const { IrqSafeSpinLock::new(CpuPmuState::new()) }; narf_lib::percpu::MAX_CPUS];
 
-fn sample_preload(width: u8, period: u64) -> Result<u64, PmuError> {
-    if period == 0 || width == 0 || width >= 64 {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    let modulus = 1u64 << width;
-    if period >= modulus {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    Ok(modulus - period)
-}
-
-/// Minimum sampling reload period (counter ticks), mirroring aarch64's
-/// `MIN_SAMPLE_PERIOD` (`arch/src/aarch64/pmu.rs`).
-///
-/// Without a floor, frequency mode collapses the period on an idle CPU:
-/// the cycles counter does not advance while the CPU is halted, so the
-/// elapsed time between overflows is huge and the feedback controller
-/// (`frequency_period`, bounded 4x per correction) walks the period down
-/// to 1; the next activity then overflows after a single tick and the CPU
-/// storms PMIs, never leaving interrupt context. 10_000 ticks is ~3.3 us
-/// at 3 GHz — far below any real sampling rate, far above a storm.
-pub const fn minimum_sample_period() -> u64 {
-    10_000
-}
-
-/// `x86_perf_event_set_period`: an Intel period longer than
-/// `x86_pmu.max_period` is shortened to it.
-fn clamp_period(counter: &PmuCounter, period: u64) -> u64 {
-    match counter.vendor {
-        PmuVendor::Intel => period.min(intel_max_period(counter.width, counter.fw)),
-        PmuVendor::Amd => period,
-    }
-}
-
-/// The reload period actually stored for a sampled counter: clamped, and
-/// never below [`minimum_sample_period`]. The initial period is not
-/// floored (a short first overflow is a legitimate one-shot phase), but
-/// every reload is, so an explicit tiny period cannot storm PMIs either.
-fn floored_reload_period(counter: &PmuCounter, period: u64) -> u64 {
-    clamp_period(counter, period.max(minimum_sample_period()))
-}
-
-/// Intel overflow bits to acknowledge for a `GLOBAL_STATUS` read: every
-/// GP/fixed/metrics bit that was set, armed or not. A latched bit for an
-/// unarmed slot (left by a paused/released counter that kept counting)
-/// keeps LVT-PC asserting; clearing only the armed subset re-pends the
-/// PMI forever with nothing to service. Linux `handle_pmi_common`
-/// acknowledges the full status it read for the same reason.
+/// The bits of a `GLOBAL_STATUS` value that every Intel PMU lets the overflow
+/// interrupt acknowledge, for one that refuses the value as a whole: every
+/// GP/fixed/metrics bit that was set, sampling or not. A latched bit of a
+/// counter that nothing samples on keeps LVT-PC asserting.
 fn intel_overflow_ack(status: u64, gp_slots: u32) -> u64 {
     let fixed = ((1u64 << MAX_FIXED_COUNTERS) - 1) << 32;
     status & (u64::from(gp_slots) | fixed | GLOBAL_STATUS_PERF_METRICS_OVF)
-}
-
-/// AMD PerfMonV2 overflow bits to acknowledge for a `GlobalStatus` read:
-/// every GP bit that was set, armed or not (see [`intel_overflow_ack`];
-/// Linux `amd_pmu_v2_handle_irq` clears the full status word it read).
-fn amd_overflow_ack(status: u32, gp_slots: u32) -> u32 {
-    status & gp_slots
 }
 
 /// Clear one slot's latched overflow-status bit on the current CPU, so a
@@ -1181,6 +1163,8 @@ fn reserve_counter(
                     )
                     .is_ok()
             }
+            // Not a counter of this PMU, and never picked.
+            CounterKind::Extra(_) => return Err(PmuError::UnsupportedEvent),
         };
         if taken {
             return Ok((kind, idx));
@@ -1201,6 +1185,7 @@ fn unreserve_counter(cpu: usize, kind: CounterKind, idx: u8) {
             METRIC_ALLOC_MASK[cpu]
                 .fetch_and(!(1 << (idx - INTEL_PMC_IDX_METRIC_BASE)), Ordering::AcqRel);
         }
+        CounterKind::Extra(_) => {}
     }
 }
 
@@ -1256,12 +1241,23 @@ fn fixed_clear_bits() -> u64 {
 }
 
 /// Replace fixed counter `n`'s IA32_FIXED_CTR_CTRL nibble bits in `clear`
-/// with `set`. Caller holds the CPU's [`CPU_PMU_STATE`] lock.
+/// with `set`. Interrupts are masked. The overflow interrupt, which is not,
+/// updates the register too, but only to stop counters
+/// ([`sampling::stop_slot`]): those stay stopped here, and one it stopped
+/// between the read and the write has the update start over.
 fn update_fixed_ctrl(n: u8, clear: u64, set: u64) {
-    let cur = rdmsr_or_gp(MSR_PERF_FIXED_CTR_CTRL).unwrap_or(0);
-    let new = (cur & !intel_fixed_bits_by_idx(n, clear)) | intel_fixed_bits_by_idx(n, set);
-    if new != cur {
-        let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_CTRL, new);
+    let cpu = narf_lib::percpu::current_cpu();
+    loop {
+        let stopped = sampling::stopped_fixed_bits(cpu);
+        let cur = rdmsr_or_gp(MSR_PERF_FIXED_CTR_CTRL).unwrap_or(0);
+        let new = ((cur & !intel_fixed_bits_by_idx(n, clear)) | intel_fixed_bits_by_idx(n, set))
+            & !stopped;
+        if new != cur {
+            let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_CTRL, new);
+        }
+        if sampling::stopped_fixed_bits(cpu) == stopped {
+            return;
+        }
     }
 }
 
@@ -1311,9 +1307,6 @@ pub unsafe fn alloc_counter_filtered(
     os: bool,
     usr: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     // Validate the vendor-specific mapping before looking for a free slot.
     // Otherwise an unsupported event can incorrectly report EBUSY merely
@@ -1386,6 +1379,7 @@ pub unsafe fn alloc_counter_filtered(
         width,
         fw,
         er: None,
+        branches: None,
     })
 }
 
@@ -1424,9 +1418,6 @@ pub unsafe fn alloc_event(
     usr: bool,
     user_rdpmc: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     if backend.vendor == PmuVendor::Amd {
         // SAFETY: forwarded caller contract.
@@ -1515,6 +1506,7 @@ pub unsafe fn alloc_event(
                 update_fixed_ctrl(3, fixed_clear, bits);
             }
         }
+        CounterKind::Extra(_) => {}
     }
     write_global_ctrl(&inv);
     drop(state);
@@ -1530,7 +1522,41 @@ pub unsafe fn alloc_event(
         width: inv.width,
         fw: inv.full_width_write,
         er: er.map(|got| got.idx),
+        branches: None,
     })
+}
+
+/// Have an event of another PMU than the core one count on the current CPU
+/// (`pmu->add` with `PERF_EF_START`). The counter is read, sampled and released
+/// like any other.
+///
+/// # Safety
+/// CPL = 0 with interrupts masked, on the CPU that will own the counter.
+pub unsafe fn alloc_extra(event: &ExtraEvent) -> Result<PmuCounter, PmuError> {
+    let extra = ExtraCounter::get(event)?;
+    Ok(PmuCounter {
+        idx: 0,
+        event: PmuEvent::Raw(0),
+        os: true,
+        usr: true,
+        vendor: PmuVendor::Intel,
+        cpu: narf_lib::percpu::current_cpu() as u16,
+        kind: CounterKind::Extra(extra),
+        width: 64,
+        fw: false,
+        er: None,
+        branches: None,
+    })
+}
+
+/// What the next reading of `counter` is after, once the reading `now` has been
+/// counted: `now`, unless the counter had to be set back so that it does not
+/// saturate. On the counter's CPU, interrupts masked.
+pub fn rebase(counter: &PmuCounter, now: u64) -> u64 {
+    match counter.kind {
+        CounterKind::Extra(extra) => extra.rebase(now),
+        _ => now,
+    }
 }
 
 /// Counts between two raw reads `prev` and `now` of `counter`, modulo the
@@ -1540,6 +1566,7 @@ pub unsafe fn alloc_event(
 pub fn counter_delta(counter: &PmuCounter, prev: u64, now: u64) -> u64 {
     match counter.kind {
         CounterKind::Metric => now.wrapping_sub(prev),
+        CounterKind::Extra(extra) => extra.delta(prev, now),
         _ => width_delta(counter.width, prev, now),
     }
 }
@@ -1667,6 +1694,9 @@ pub fn topdown_delta(
 /// `counter` must be a value returned by `alloc_counter` that has not
 /// yet been passed to `release`.  CPL = 0.
 pub unsafe fn read(counter: &PmuCounter) -> u64 {
+    if let CounterKind::Extra(extra) = counter.kind {
+        return extra.read();
+    }
     // SAFETY: caller-asserted.
     unsafe {
         match (counter.vendor, counter.kind) {
@@ -1675,362 +1705,8 @@ pub unsafe fn read(counter: &PmuCounter) -> u64 {
                 rdmsr(MSR_PERF_FIXED_CTR_BASE + u32::from(counter.idx - INTEL_PMC_IDX_FIXED))
             }
             (PmuVendor::Intel, CounterKind::Metric) => rdmsr(MSR_PERF_METRICS),
+            (PmuVendor::Intel, CounterKind::Extra(_)) => 0,
             (PmuVendor::Amd, _) => rdmsr(amd_ctr_msr(counter.idx)),
-        }
-    }
-}
-
-/// Events counted since the most recent sampling preload/reload.
-///
-/// # Safety
-/// Same current-CPU live-counter requirements as [`read`].
-pub unsafe fn sampling_residual(counter: &PmuCounter, period: u64) -> Result<u64, PmuError> {
-    detect().ok_or(PmuError::NoPmu)?;
-    let slot = counter.sample_slot().ok_or(PmuError::UnsupportedEvent)?;
-    let loaded = SAMPLE_LOADED_PERIODS[counter.cpu as usize][slot].load(Ordering::Acquire);
-    let period = if loaded == 0 {
-        clamp_period(counter, period)
-    } else {
-        loaded
-    };
-    let preload = sample_preload(counter.width, period)?;
-    // SAFETY: forwarded caller contract.
-    let raw = unsafe { read(counter) };
-    let mask = (1u64 << counter.width) - 1;
-    Ok(raw.wrapping_sub(preload) & mask)
-}
-
-/// Arm a live counter for interrupt-on-overflow sampling.
-///
-/// The counter is preloaded to `2^width - period` and its event-select
-/// APIC-interrupt bit (or fixed-counter PMI bit) is enabled. The caller
-/// must route LVT-PC before enabling the event.
-///
-/// # Safety
-/// CPL=0 and `counter` is a live allocation on the current CPU.
-pub unsafe fn arm_sampling(counter: &PmuCounter, period: u64) -> Result<(), PmuError> {
-    // SAFETY: forwarded caller contract.
-    unsafe { arm_sampling_with_reload(counter, period, period) }
-}
-
-/// Arm sampling with a possibly shorter first overflow period.
-///
-/// `initial_period` is loaded into hardware now; after that overflow the IRQ
-/// path records it as the period that fired and reloads `reload_period`.
-/// Intel periods are capped at `x86_pmu.max_period`
-/// (`x86_perf_event_set_period`). A metric event cannot sample, nor a slots
-/// event while metric events read through it (`intel_pmu_hw_config`).
-///
-/// # Safety
-/// CPL=0 and `counter` is a live allocation on the current CPU.
-pub unsafe fn arm_sampling_with_reload(
-    counter: &PmuCounter,
-    initial_period: u64,
-    reload_period: u64,
-) -> Result<(), PmuError> {
-    let cpu = narf_lib::percpu::current_cpu();
-    if counter.cpu as usize != cpu {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    detect().ok_or(PmuError::NoPmu)?;
-    let slot = counter.sample_slot().ok_or(PmuError::UnsupportedEvent)?;
-    if counter.kind == CounterKind::Slots && METRIC_ALLOC_MASK[cpu].load(Ordering::Acquire) != 0 {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    let initial_period = clamp_period(counter, initial_period);
-    let reload_period = floored_reload_period(counter, reload_period);
-    let preload = sample_preload(counter.width, initial_period)?;
-    let _ = sample_preload(counter.width, reload_period)?;
-    // Resolve the event-select before publishing anything, so an error
-    // leaves the slot exactly as it was.
-    let sel = if counter.fixed_index().is_none() {
-        let mut sel = apply_privilege_filter(
-            event_to_evtsel(counter.event, counter.vendor)?,
-            counter.os,
-            counter.usr,
-        );
-        sel.apic_int = true;
-        Some(sel)
-    } else {
-        None
-    };
-    // Publish the periods and the armed bit BEFORE enabling interrupt
-    // generation, and clear any stale latched overflow for the slot: a
-    // paused/released counter keeps counting and latches its status bit,
-    // and enabling INT first would deliver that PMI while the handler
-    // still sees the slot unarmed (it then has nothing to clear and the
-    // interrupt re-pends forever).
-    SAMPLE_PERIODS[cpu][slot].store(reload_period, Ordering::Release);
-    SAMPLE_LOADED_PERIODS[cpu][slot].store(initial_period, Ordering::Release);
-    SAMPLE_ARMED_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
-    clear_slot_overflow_status(counter, slot);
-    if let Some(n) = counter.fixed_index() {
-        let _state = CPU_PMU_STATE[cpu].lock();
-        let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_BASE + u32::from(n), preload);
-        update_fixed_ctrl(n, 0, INTEL_FIXED_0_ENABLE_PMI);
-    } else if let Some(sel) = sel {
-        // SAFETY: caller owns this live slot on the current CPU.
-        unsafe {
-            match counter.vendor {
-                PmuVendor::Intel => write_pmc(counter.idx, preload, counter.fw),
-                PmuVendor::Amd => {
-                    let _ = wrmsr_or_gp(amd_ctr_msr(counter.idx), preload);
-                }
-            }
-            program_counter(counter.idx, sel, counter.vendor);
-        }
-    }
-    Ok(())
-}
-
-/// Events remaining before the next overflow of a live sampled counter.
-///
-/// # Safety
-/// Same current-CPU live-counter requirements as [`sampling_residual`].
-pub unsafe fn sampling_period_left(counter: &PmuCounter) -> Result<u64, PmuError> {
-    let cpu = narf_lib::percpu::current_cpu();
-    if counter.cpu as usize != cpu {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    let slot = counter.sample_slot().ok_or(PmuError::UnsupportedEvent)?;
-    let loaded = SAMPLE_LOADED_PERIODS[cpu][slot].load(Ordering::Acquire);
-    if loaded == 0 {
-        return Err(PmuError::UnsupportedEvent);
-    }
-    // SAFETY: forwarded caller contract.
-    let consumed = unsafe { sampling_residual(counter, loaded)? };
-    Ok(loaded.saturating_sub(consumed).max(1))
-}
-
-/// Change the reload period used after the next overflow of an armed counter.
-///
-/// This only updates the per-CPU IRQ handoff state, so it is safe to call from
-/// normal context even when the owning task has migrated away from that CPU.
-/// The current reload remains in effect until the next overflow.
-pub fn update_sampling_period(counter: &PmuCounter, period: u64) {
-    let cpu = counter.cpu as usize;
-    let Some(slot) = counter.sample_slot() else {
-        return;
-    };
-    if period != 0
-        && cpu < narf_lib::percpu::MAX_CPUS
-        && SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire) & (1 << slot) != 0
-    {
-        // The feedback controller must never drive the reload below the
-        // floor (#3096): an idle CPU's halted cycles counter walks the
-        // period to 1, and the next activity then storms PMIs.
-        SAMPLE_PERIODS[cpu][slot].store(
-            clamp_period(counter, period.max(minimum_sample_period())),
-            Ordering::Release,
-        );
-    }
-}
-
-/// Period that produced the most recently acknowledged overflow for sampling
-/// slot `idx` of `cpu` ([`PmuCounter::sample_slot`]; equal to the counter
-/// index for GP counters).
-pub fn last_overflow_period(cpu: usize, idx: usize) -> u64 {
-    SAMPLE_OVERFLOW_PERIODS
-        .get(cpu)
-        .and_then(|slots| slots.get(idx))
-        .map_or(0, |period| period.load(Ordering::Acquire))
-}
-
-/// Acknowledge and re-arm counters that caused the current PMI.
-///
-/// Returns a bitmask of sampled GP-counter slots; fixed-counter overflows
-/// are acknowledged and re-armed too but only reported by
-/// [`handle_sampling_overflow_slots`].
-///
-/// # Safety
-/// CPL=0, called from the current CPU's LVT-PC interrupt handler.
-pub unsafe fn handle_sampling_overflow() -> u8 {
-    // SAFETY: forwarded caller contract.
-    (unsafe { handle_sampling_overflow_slots() } & 0xff) as u8
-}
-
-/// [`handle_sampling_overflow_slots`] for a PMI delivered as an NMI.
-///
-/// Its MSR writes go through the per-CPU exception probe, and an NMI can land
-/// while the interrupted code holds that probe armed (a guarded user copy
-/// masks IRQs, not NMIs). Overwriting the armed recovery would leave the
-/// interrupted copy's next fault unrecoverable, so the probe cell is saved
-/// and restored around the handler.
-///
-/// # Safety
-/// CPL=0, called from the current CPU's NMI handler for its LVT-PC.
-pub unsafe fn handle_sampling_overflow_slots_nmi() -> u32 {
-    // SAFETY: forwarded caller contract; the probe cell is restored.
-    super::probe::nested_register_access(|| unsafe { handle_sampling_overflow_slots() })
-}
-
-/// Acknowledge and re-arm counters that caused the current PMI, returning a
-/// bitmask of sampling slots ([`PmuCounter::sample_slot`]: GP counters in
-/// bits 0-7, fixed counter N in bit `FIXED_SAMPLE_SLOT_BASE + N`).
-///
-/// Intel uses architectural GLOBAL_STATUS/OVF_CTRL (GP bits 0-7, fixed bits
-/// 32+; a PERF_METRICS overflow, bit 48, is acknowledged with them as in
-/// `handle_pmi_common`); AMD uses PerfMonV2 Status/StatusClr when enumerated
-/// and the legacy counter-sign transition on earlier extended-core PMUs.
-///
-/// # Safety
-/// CPL=0, called from the current CPU's LVT-PC interrupt handler.
-pub unsafe fn handle_sampling_overflow_slots() -> u32 {
-    let Some(backend) = detect() else {
-        return 0;
-    };
-    let cpu = narf_lib::percpu::current_cpu();
-    let armed = SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire);
-    let gp_slots = genmask(u32::from(MAX_GP_COUNTERS)) as u32;
-    let mut status = 0;
-    let mut amd_status = 0u32;
-    let fired = match backend.vendor {
-        PmuVendor::Intel => {
-            // SAFETY: architectural perfmon status MSR exists for this backend.
-            status = unsafe { rdmsr(MSR_IA32_PERF_GLOBAL_STATUS) };
-            let mut fired = (status as u32) & armed & gp_slots;
-            for n in 0..u32::from(MAX_FIXED_COUNTERS) {
-                let slot = FIXED_SAMPLE_SLOT_BASE as u32 + n;
-                if status & (1 << (32 + n)) != 0 && armed & (1 << slot) != 0 {
-                    fired |= 1 << slot;
-                }
-            }
-            fired
-        }
-        PmuVendor::Amd if amd_perfmon_v2() => {
-            // SAFETY: PerfMonV2 enumerates the architectural AMD global bank.
-            amd_status = unsafe { rdmsr(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS) } as u32;
-            amd_status & armed & gp_slots
-        }
-        PmuVendor::Amd => {
-            // Legacy AMD PMUs expose overflow through the counter sign bit:
-            // a negative preload wraps into the non-negative half. This is the
-            // same predicate used by Linux before PerfMonV2.
-            let mut fired = 0;
-            let top = 1u64 << (backend.counter_width - 1);
-            for idx in 0..backend.n_counters.min(MAX_GP_COUNTERS) {
-                // SAFETY: idx is within the detected current-CPU PMC bank.
-                let value = unsafe { rdmsr(amd_ctr_msr(idx)) };
-                if armed & (1 << idx) != 0 && value & top == 0 {
-                    fired |= 1 << idx;
-                }
-            }
-            fired
-        }
-    };
-    let metrics_ovf = status & GLOBAL_STATUS_PERF_METRICS_OVF;
-    // Acknowledge every status bit read, not only the armed subset: a
-    // latched bit for an unarmed slot keeps LVT-PC asserting, and
-    // returning without clearing it re-pends this PMI forever.
-    let ack = match backend.vendor {
-        PmuVendor::Intel => intel_overflow_ack(status, gp_slots),
-        PmuVendor::Amd if amd_perfmon_v2() => u64::from(amd_overflow_ack(amd_status, gp_slots)),
-        PmuVendor::Amd => 0,
-    };
-    if fired == 0 && metrics_ovf == 0 {
-        if ack != 0 {
-            match backend.vendor {
-                PmuVendor::Intel => {
-                    let _ = wrmsr_or_gp(MSR_IA32_PERF_GLOBAL_OVF_CTRL, ack);
-                }
-                PmuVendor::Amd => {
-                    let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, ack);
-                }
-            }
-        }
-        return 0;
-    }
-    let width = backend.counter_width;
-    let modulus = 1u64 << width;
-    let fw = backend.vendor == PmuVendor::Intel && perf_capabilities(cpu) & PERF_CAP_FW_WRITES != 0;
-    for slot in 0..SAMPLE_SLOTS {
-        if fired & (1 << slot) == 0 {
-            continue;
-        }
-        SAMPLE_OVERFLOW_PERIODS[cpu][slot].store(
-            SAMPLE_LOADED_PERIODS[cpu][slot].load(Ordering::Acquire),
-            Ordering::Release,
-        );
-        let mut period = SAMPLE_PERIODS[cpu][slot]
-            .load(Ordering::Acquire)
-            .max(minimum_sample_period());
-        if backend.vendor == PmuVendor::Intel {
-            period = period.min(intel_max_period(width, fw));
-        }
-        if period == 0 || period >= modulus {
-            continue;
-        }
-        if slot >= FIXED_SAMPLE_SLOT_BASE {
-            let n = (slot - FIXED_SAMPLE_SLOT_BASE) as u32;
-            let _ = wrmsr_or_gp(MSR_PERF_FIXED_CTR_BASE + n, modulus - period);
-        } else {
-            match backend.vendor {
-                PmuVendor::Intel => write_pmc(slot as u8, modulus - period, fw),
-                PmuVendor::Amd => {
-                    let _ = wrmsr_or_gp(amd_ctr_msr(slot as u8), modulus - period);
-                }
-            }
-        }
-        SAMPLE_LOADED_PERIODS[cpu][slot].store(period, Ordering::Release);
-    }
-    match backend.vendor {
-        PmuVendor::Intel => {
-            // Clear every overflow flag read above, armed or not.
-            let _ = wrmsr_or_gp(MSR_IA32_PERF_GLOBAL_OVF_CTRL, ack);
-        }
-        PmuVendor::Amd if amd_perfmon_v2() => {
-            // PerfCntrGlobalStatus is read-only; StatusClr is W1C.
-            let _ = wrmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR, ack);
-        }
-        PmuVendor::Amd => {}
-    }
-    fired
-}
-
-/// Remove a counter from the PMI re-arm set before releasing it.
-pub fn disarm_sampling(counter: &PmuCounter) {
-    let cpu = narf_lib::percpu::current_cpu();
-    let Some(slot) = counter.sample_slot() else {
-        return;
-    };
-    if counter.cpu as usize == cpu {
-        SAMPLE_ARMED_MASK[cpu].fetch_and(!(1 << slot), Ordering::AcqRel);
-        // Drop any latched overflow with the armed bit, so the slot does
-        // not hand a stale status bit to its next allocator. (The counter
-        // may keep counting and re-latch; arm clears again before INT-on
-        // and the PMI handler clears unarmed bits it reads.)
-        clear_slot_overflow_status(counter, slot);
-        SAMPLE_PERIODS[cpu][slot].store(0, Ordering::Release);
-        SAMPLE_LOADED_PERIODS[cpu][slot].store(0, Ordering::Release);
-        SAMPLE_OVERFLOW_PERIODS[cpu][slot].store(0, Ordering::Release);
-    }
-}
-
-/// Disable interrupt generation for a sampled counter while retaining the
-/// allocation and normal counting configuration.
-///
-/// # Safety
-/// CPL=0 and `counter` is a live allocation on the current CPU.
-pub unsafe fn pause_sampling(counter: &PmuCounter) -> Result<(), PmuError> {
-    disarm_sampling(counter);
-    match counter.kind {
-        CounterKind::Metric => Ok(()),
-        CounterKind::Fixed | CounterKind::Slots => {
-            let n = counter.idx - INTEL_PMC_IDX_FIXED;
-            let _state = CPU_PMU_STATE[narf_lib::percpu::current_cpu()].lock();
-            update_fixed_ctrl(n, INTEL_FIXED_0_ENABLE_PMI, 0);
-            Ok(())
-        }
-        CounterKind::Gp => {
-            let mut sel = apply_privilege_filter(
-                event_to_evtsel(counter.event, counter.vendor)?,
-                counter.os,
-                counter.usr,
-            );
-            sel.apic_int = false;
-            // SAFETY: caller owns this live slot.
-            unsafe { program_counter(counter.idx, sel, counter.vendor) };
-            Ok(())
         }
     }
 }
@@ -2048,6 +1724,10 @@ pub unsafe fn release(counter: PmuCounter) {
     let cpu = narf_lib::percpu::current_cpu();
     debug_assert_eq!(counter.cpu as usize, cpu);
     disarm_sampling(&counter);
+    if let CounterKind::Extra(extra) = counter.kind {
+        extra.put();
+        return;
+    }
     // x86_pmu_del: `__set_bit(event->hw.idx, cpuc->dirty)`. A metric field
     // has no counter of its own to zero.
     if counter.kind != CounterKind::Metric {
@@ -2077,6 +1757,7 @@ pub unsafe fn release(counter: PmuCounter) {
                         update_fixed_ctrl(3, fixed_clear_bits(), 0);
                     }
                 }
+                CounterKind::Extra(_) => {}
             }
             // Clear allocation bit.
             unreserve_counter(cpu, counter.kind, counter.idx);
@@ -2109,6 +1790,8 @@ pub const fn rdpmc_index(counter: &PmuCounter) -> u32 {
             (counter.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as u32) | INTEL_PMC_FIXED_RDPMC_BASE
         }
         CounterKind::Metric => INTEL_PMC_FIXED_RDPMC_METRICS,
+        // Events of these PMUs show user space no counter to read.
+        CounterKind::Extra(_) => 0,
     }
 }
 
@@ -2410,18 +2093,6 @@ pub unsafe fn clear_overflow(general_mask: u32, fixed_mask: u8) {
 pub mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
-
-    fn smoke_pmu_sampling_preload_bounds() -> TestResult {
-        if sample_preload(48, 1000) != Ok((1u64 << 48) - 1000)
-            || sample_preload(48, 0) != Err(PmuError::UnsupportedEvent)
-            || sample_preload(48, 1u64 << 48) != Err(PmuError::UnsupportedEvent)
-            || sample_preload(64, 1) != Err(PmuError::UnsupportedEvent)
-        {
-            return TestResult::Fail("PMU sampling preload validation");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("arch/pmu", smoke_pmu_sampling_preload_bounds);
 
     // ── Test 1: Intel CPUID 0x0A decode ───────────────────────────
     //
@@ -2790,6 +2461,7 @@ pub mod tests {
         model: 0x9a,
         version: 5,
         events_maskl: 0,
+        perf_metrics: false,
     };
 
     fn adl(pmu: CorePmu, caps: u64) -> Option<CounterInventory> {
@@ -2808,6 +2480,7 @@ pub mod tests {
             width,
             fw: false,
             er: None,
+            branches: None,
         }
     }
 
@@ -3083,68 +2756,22 @@ pub mod tests {
     }
     kernel_test_in!("arch/x86_64/pmu", topdown_values_match_linux);
 
-    /// Sampling slots: GP N -> N, fixed N -> 8 + N, metrics never; Intel
-    /// periods capped at x86_pmu.max_period.
-    fn sample_slots_and_period_cap() -> TestResult {
-        let mut fw = counter(CounterKind::Gp, 3, 48);
-        fw.fw = true;
-        let mut amd = counter(CounterKind::Gp, 2, 48);
-        amd.vendor = PmuVendor::Amd;
+    /// Sampling slots: GP N -> N, fixed N -> 8 + N, metrics never.
+    fn sample_slots_by_counter_kind() -> TestResult {
         let ok = counter(CounterKind::Gp, 3, 48).sample_slot() == Some(3)
             && counter(CounterKind::Gp, 9, 48).sample_slot().is_none()
             && counter(CounterKind::Fixed, 33, 48).sample_slot() == Some(9)
             && counter(CounterKind::Slots, 35, 48).sample_slot() == Some(11)
-            && counter(CounterKind::Metric, 48, 48).sample_slot().is_none()
-            && clamp_period(&counter(CounterKind::Gp, 0, 48), 1 << 40) == (1 << 31) - 1
-            && clamp_period(&fw, 1 << 40) == 1 << 40
-            && clamp_period(&fw, 1 << 47) == (1 << 47) - 1
-            && clamp_period(&amd, 1 << 47) == 1 << 47;
+            && counter(CounterKind::Metric, 48, 48).sample_slot().is_none();
         if !ok {
-            return TestResult::Fail("sample slots / max_period");
+            return TestResult::Fail("sample slots");
         }
         TestResult::Pass
     }
-    kernel_test_in!("arch/x86_64/pmu", sample_slots_and_period_cap);
+    kernel_test_in!("arch/x86_64/pmu", sample_slots_by_counter_kind);
 
-    /// Frequency-mode collapse (#3096): the reload handoff must never
-    /// store a period below the floor. The feedback controller walks the
-    /// period down 4x per sample when the elapsed time between overflows
-    /// is huge (idle CPU, halted cycles counter); without the floor it
-    /// reaches 1 and the next activity storms PMIs.
-    fn sampling_period_update_has_floor() -> TestResult {
-        let counter = counter(CounterKind::Gp, 3, 48);
-        let Some(slot) = counter.sample_slot() else {
-            return TestResult::Fail("GP counter 3 has no sample slot");
-        };
-        let cpu = counter.cpu as usize;
-        if cpu >= narf_lib::percpu::MAX_CPUS || slot >= SAMPLE_SLOTS {
-            return TestResult::Fail("test counter outside the per-CPU tables");
-        }
-        // The test counter is synthetic (no PMU under TCG); arm its slot
-        // by hand and restore the tables afterwards.
-        let armed_before = SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire);
-        let period_before = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
-        SAMPLE_ARMED_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
-        update_sampling_period(&counter, 1);
-        let floored = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
-        update_sampling_period(&counter, 50_000);
-        let kept = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
-        if armed_before & (1 << slot) == 0 {
-            SAMPLE_ARMED_MASK[cpu].fetch_and(!(1 << slot), Ordering::AcqRel);
-        }
-        SAMPLE_PERIODS[cpu][slot].store(period_before, Ordering::Release);
-        if minimum_sample_period() != 10_000 || floored != 10_000 || kept != 50_000 {
-            return TestResult::Fail("reload period below the floor was stored");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("arch/x86_64/pmu", sampling_period_update_has_floor);
-
-    /// A latched overflow bit for an unarmed slot must still be
-    /// acknowledged: clearing only the armed subset leaves LVT-PC
-    /// asserting and the PMI re-pends with nothing to service (the
-    /// perf-top hang shape). The reload floor likewise applies at arm
-    /// time, not only to frequency feedback.
+    /// A latched overflow bit of a counter that nothing samples on must still
+    /// be acknowledged, or it keeps LVT-PC asserting with nothing to service.
     fn overflow_ack_clears_unarmed_bits() -> TestResult {
         let gp_slots = 0xffu32;
         // GP2 armed+fired, GP5 stale-unarmed, fixed1 stale, metrics set,
@@ -3155,20 +2782,6 @@ pub mod tests {
         let want = (1u64 << 2) | (1 << 5) | (1u64 << 33) | GLOBAL_STATUS_PERF_METRICS_OVF;
         if ack != want {
             return TestResult::Fail("Intel ack dropped an unarmed overflow bit");
-        }
-        if amd_overflow_ack(0b1010_0100, gp_slots) != 0b1010_0100
-            || amd_overflow_ack(0xffff_ff00, gp_slots) != 0
-        {
-            return TestResult::Fail("AMD ack dropped an unarmed overflow bit");
-        }
-        let amd = PmuCounter {
-            vendor: PmuVendor::Amd,
-            ..counter(CounterKind::Gp, 3, 48)
-        };
-        if floored_reload_period(&amd, 1) != minimum_sample_period()
-            || floored_reload_period(&amd, 50_000) != 50_000
-        {
-            return TestResult::Fail("arm-time reload period below the floor");
         }
         TestResult::Pass
     }

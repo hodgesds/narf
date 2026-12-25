@@ -171,6 +171,25 @@ also consult upstream Linux GPL sources.
   transfer may be outstanding per endpoint (isochronous
   pipeline depth 1, unlike xHCI), and stale handles fail
   closed by generation after disconnect.
+  An unlinked queue head, its descriptors and its transfer buffers
+  stay allocated until a running controller has let go of them:
+  three frame boundaries on all three kinds, on EHCI also an
+  async-advance cycle, an overlay at rest and a second cycle (Linux
+  `end_unlink_async`; a cycle counts as ended after 10 ms,
+  `ehci_iaa_watchdog`), on OHCI also `HcControlCurrentED` and
+  `HcBulkCurrentED` elsewhere. Queue heads are released in the order
+  they were unlinked in. An endpoint with a cancelled transfer refuses
+  a new one until then, and goes on with the data toggle that the
+  controller left.
+  Each legacy controller is a bus of its own, numbered after the
+  xHCI buses that are there at boot (`usbdev::root_hubs`; a bus keeps
+  its number for good, `usb_register_bus`), with a root hub in sysfs that
+  names its driver (`usb_sysfs::Hcd`). Its devices are registered
+  with `usbdev`, so sysfs, usbfs and the authorization attributes
+  cover them as they do xHCI devices; `legacy::run_authorization`
+  carries the writes out. Control transfers on one device wait for each
+  other (`submit_control`). A controller that stopped or is gone loses its
+  devices (`usb_hc_died`), and so does a port that is no longer enabled.
 
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most
@@ -256,6 +275,9 @@ also consult upstream Linux GPL sources.
   the driver requests the 12-byte `0x2a` descriptor and sends `SET_HUB_DEPTH`
   before port power. The xHCI route supplies the depth, zero for an external
   hub connected directly to a root port. A failed depth request aborts attach.
+  A hub at level 6 (Linux `MAX_TOPO_LEVEL`, five hubs above it) is refused at
+  every speed and on every host controller, before it is asked anything
+  (`HubError::TooDeep`); it stays configured without a driver.
   `port_speed` uses USB 2 low/high flags only on USB 2 hubs. Children of
   SuperSpeed hubs use SuperSpeed. On SuperSpeedPlus hubs the driver reads
   extended port status and matches its RX speed ID and lane count against the
@@ -299,6 +321,9 @@ also consult upstream Linux GPL sources.
   key/modifier transitions to both the console ring and `/dev/input/eventN`.
   Unplug, controller recovery and binding destruction release held keys and
   remove the evdev node. The USB identity comes from the Device Descriptor.
+  The node declares the three lock LEDs. A change of them wakes the supervisor,
+  which sends the boot output report (`hid::sync_leds`, SET_REPORT); on the older
+  controllers the report loop does.
 - HID boot-interface selectors return an endpoint together with its owning
   alternate-zero interface. Declared boot interfaces take precedence over
   subclass-zero compatibility matches; a declared boot mouse prevents its
@@ -350,6 +375,14 @@ also consult upstream Linux GPL sources.
   wait). The sync backend bridges to the async xHCI control path
   with `block_on_spin` (the `btusb` precedent — the halting
   `block_on` would panic inside the supervisor's executor poll).
+  That backend serves the bind, the reset and system sleep. The
+  report pump never waits for the device: a report that needs
+  registers read back goes to the binding's worker (`hid::rmi_work`,
+  Linux `attn_fifo`: 16 reports, 1 s for each read attempt), which
+  uses awaited transfers and holds no spin lock while it waits. The
+  reset and system sleep wait for its read to end (Linux
+  `page_mutex`) before they take the pump away. What is queued when
+  the pad goes to sleep is dropped (`rmi_disable_irq`).
   The pump (`hid::rmi_elan::PumpState::emit_contacts`) issues a
   fresh monotonic tracking id per new contact (Linux
   `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849) and
@@ -454,6 +487,12 @@ also consult upstream Linux GPL sources.
 - `Xhci::address_device_with(..., Topology)` retains the topology for later
   Evaluate Context operations; marking a downstream device as a hub must not
   erase its route string or parent-TT fields.
+- `xhci::Route` (`Topology::route_string`, `HubBinding`, `UsbDev`, `Placement`)
+  is the xHCI route string in bits 0 to 19, where a hub port from 15 up reads 15
+  (xHCI 4.5.2), and above it what each port number has past 15. Only the low
+  part goes to the controller. Lookups, `devpath` and authorization use the
+  whole, so two ports of a hub never share a route. `xhci::route_port` reads the
+  port at one tier.
 - `EndpointConfig` retains raw USB `wMaxPacketSize` and `bInterval` values.
   `Xhci::configure_endpoints` translates USB 2.0 periodic endpoints into xHCI
   Max Packet, Max Burst, Interval, CErr, and Max ESIT Payload fields using the
@@ -1558,7 +1597,14 @@ also consult upstream Linux GPL sources.
     interfaces `authorized`; `/sys/bus/usb/drivers_probe` probes a named
     interface. `dispatch_after_address` decides before
     `usbdev::register`; an unauthorized device is registered but returns
-    `Unbound` with no configuration set and no class bound. The
+    `Unbound` with no configuration set and no class bound. A decision
+    ends with its device: when its port is seen empty, when it could not
+    be attached (an approval), and after a controller reset when the
+    device found there has other descriptors or another serial number
+    (`descriptors_changed`) or the port stays empty for 2 s
+    (`HUB_DEBOUNCE_TIMEOUT`). A device whose port reports a connect change
+    is detached unless the port is enabled and the device still answers with
+    its device descriptor (`hub_port_connect_change`). The
     supervisor applies written values in place (`run_pending`):
     `attach::unconfigure_in_place` (usbfs claims dropped, classes and hub
     subtree unbound, endpoints dropped, SET_CONFIGURATION 0; slot and

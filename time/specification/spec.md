@@ -260,21 +260,24 @@ pub fn next_deadline() -> Option<Instant>;
 | `hrtimer_try_to_cancel` / `hrtimer_cancel` | same (1 / 0 / -1; cancel waits out a running callback) |
 | `hrtimer_forward`, `hrtimer_get_remaining`, `hrtimer_active` | `HrTimer::forward`, `hrtimer_get_remaining`, `HrTimer::is_active` |
 | `hrtimer_interrupt` (hard expiry, re-program) | `hrtimer_interrupt()` from each CPU's own timer interrupt; returns the next event for the arch code to program |
-| `HRTIMER_SOFTIRQ` (`_SOFT` bases) | `hrtimer_run_softirq()` from the executor loop (raised by the hard interrupt) |
-| `hrtimer_run_queues` (low-res tick) | `hrtimer_run_queues()` from periodic-only clockevents (uncalibrated LAPIC InitialCount fallback) |
+| `hrtimer_interrupt`'s retries, `hang_detected`, `hrtimer_rearm` | the hard queues run at most three times per pass; if the next expiry is past even then, the pass counts a hang and the CPU's next event is `now + min(max_hang_time, 100 ms)`. Until it, no path expires hard timers on that CPU and no enqueue programs the clockevent earlier (`__hrtimer_reprogram`). `/proc/timer_list` prints `nr_events`, `nr_retries`, `nr_hangs` and `max_hang_time` |
+| `HRTIMER_SOFTIRQ` (`_SOFT` bases) | `hrtimer_run_softirq()` from the executor loop (raised by the hard interrupt); it runs the hard queues too, but only when the CPU's next event is due |
+| `struct tick_sched` in `/proc/timer_list` | `clockevent::tick_sched_stats(cpu)`: `nohz`, `last_tick`, `tick_stopped`, `idle_calls`, `idle_sleeps`, `idle_entrytime`, `idle_waketime`, `last_jiffies`, `next_timer`, `idle_expires`, kept by `set_idle_tick` and `restart_local_tick` |
+| `hrtimer_run_queues` (low-res tick) | `hrtimer_run_queues()` from periodic-only clockevents (uncalibrated LAPIC InitialCount fallback); one run of the queues per tick, without retries |
 | `tick_program_event` | the arch arm callback (`set_arm_callback`): LAPIC TSC-deadline or TMICT one-shot, aarch64 `CNTP_TVAL` |
 | `tick_device_uses_broadcast` / `CLOCK_EVT_FEAT_C3STOP` | x86 `timer_pump::update_broadcast()`: HPET broadcast only without a one-shot LAPIC primary or without ARAT |
 | `hrtimer_reprogram` / `retrigger_next_event` / `trigger_dyntick_cpu` | local earlier event: program at once; remote earlier event: publish under the remote base lock, then one reschedule IPI whose handler re-programs (`retrigger_next_event`) |
 | `tick_handle_periodic_broadcast` (global clockevent) | `hrtimer_run_all_bases()` from HPET / shared clockevent ticks |
 | `hrtimer_get_next_event` (nohz) | `next_event_cycles_local()` (lock-free, IRQ-safe) |
 | `hrtimers_cpu_dying` | `hrtimers_cpu_dying(cpu)`: moves every queued timer to the calling CPU |
+| `trace_hrtimer_start`, `trace_timer_cancel` | every enqueue makes `hrtimer_start`, that of a periodic timer after its callback too, and every timer that leaves the wheel makes `timer_cancel`, before `timer_expire_entry` too |
 | `struct hrtimer_sleeper`, `hrtimer_wakeup`, `schedule_hrtimeout_range` | `SleepHandle` (`arm`, `start`, `refresh_waker`, drop = cancel); expiry wakes by reference |
 | `clock_was_set` | `clock_was_set()` republishes the vvar page, re-evaluates every base and calls the hook of `set_clock_was_set_notifier` (`timerfd_clock_was_set`); called by every wall-clock step (`clock_settime`, `settimeofday`, `ADJ_SETOFFSET`, an NTP step) and by a resume, not by slews |
 | `hrtimer_setup` on a timer in use | `HrTimer::set_clock(clock)`, for a timer that is not queued |
 | `struct alarm`, `alarm_bases[]` (`kernel/time/alarmtimer.c`) | a timer set up with `HrtimerMode::ALARM`, which is an alarm exactly while it is queued: no second queue. `alarmtimer::take_soonest()` walks the bases for the first one of CLOCK_REALTIME and CLOCK_BOOTTIME, for `alarmtimer_suspend` (`power/` §3.3). It also takes what `alarmtimer::freezerset(clock, expires)` left for a sleeper that the freezer got first |
 | `current->timer_slack_ns`, `PR_SET_TIMERSLACK`, `/proc/<pid>/timerslack_ns` | `UserTaskCtx::timer_slack_ns` (`userspace/`), the range of nanosleep and futex park timers; 0 for SCHED_FIFO/RR (`__setscheduler_params`) |
 | `select_estimate_accuracy` (fs/select.c) | `userspace::timer_slack::select_estimate_accuracy`: poll/select/epoll timeouts park with 0.1 % of the time left (0.5 % niced), ≤ 100 ms, ≥ the task slack |
-| `timer_list.c` `print_timer` / `print_active_timers` | `snapshot_base(cpu, index, &mut Vec<TimerSnapshot>)` (one lock hold into pre-reserved space), `cpu_base_stats`, `clock_base_offset`; sleepers carry `owner_task` and `site` (Linux's former `CONFIG_TIMER_STATS` `start_pid` / `start_site`) |
+| `timer_list.c` `print_timer` / `print_active_timers` | `snapshot_base(cpu, index, &mut Vec<TimerSnapshot>)` (one lock hold into pre-reserved space), `cpu_base_stats`, `clock_base_offset`, `clock_base_addr`; sleepers carry `owner_task` and `site` (Linux's former `CONFIG_TIMER_STATS` `start_pid` / `start_site`) |
 
 Users today: `SleepUntil` (every kernel `sleep*`), the user-task park timer
 behind nanosleep/clock_nanosleep, poll/ppoll/select/pselect/epoll_wait,

@@ -335,6 +335,11 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
                 return;
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                drop(_position_guard);
+                handler_sys_read::restart_read(ctx);
+                return;
+            }
             Err(error) => {
                 if total == 0 {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
@@ -386,5 +391,6 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     if !endpoint.ops.is_stream() {
         endpoint.description.set_offset(offset);
     }
+    endpoint.description.accessed(&*endpoint.ops);
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

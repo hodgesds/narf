@@ -158,7 +158,7 @@ pub struct HubBinding {
     pub hub: UsbHub,
     /// Route string of the path to *this* hub. Tier-0 hubs (sitting
     /// directly on the root hub) have route_string=0.
-    pub route_string: u32,
+    pub route_string: xhci::Route,
     /// Number of hub hops from root to *this* hub. Used so a
     /// downstream device's tier = parent_tier + 1 in the route-string
     /// encoding.
@@ -209,14 +209,23 @@ pub static HUBS: xhci::PerController<Vec<HubBinding>> = crate::per_controller_ve
 /// Number of populated 4-bit hops in an xHCI route string. A hub on a
 /// root-hub port has route zero/tier zero; a hub reached through port N
 /// of that hub has one populated nibble and tier one.
-pub(crate) const fn route_tier(route_string: u32) -> u32 {
-    let route = route_string & 0x000F_FFFF;
+pub(crate) const fn route_tier(route_string: xhci::Route) -> u32 {
+    let route = (route_string & xhci::ROUTE_STRING_MASK) as u32;
     if route == 0 {
         0
     } else {
         let significant_bits = 32 - route.leading_zeros();
         significant_bits.div_ceil(4)
     }
+}
+
+/// Linux `MAX_TOPO_LEVEL`: the level (root hub 0, a device on a root port
+/// 1) at which a device may sit but no hub may.
+pub(crate) const MAX_TOPO_LEVEL: u32 = 6;
+
+/// `udev->level` of the device behind `route_string`.
+pub(crate) const fn route_level(route_string: xhci::Route) -> u32 {
+    route_tier(route_string) + 1
 }
 
 /// Idle window before the supervisor suspends a downstream port,
@@ -768,13 +777,14 @@ pub(crate) async fn release_slot(
 /// into a silent `UnknownClass`: one line per (root port, route, step),
 /// at most [`ATTACH_LOG_LIMIT`] per boot.
 const ATTACH_LOG_LIMIT: usize = 64;
-static ATTACH_LOGGED: IrqSafeSpinLock<alloc::collections::BTreeSet<(u8, u8, u32, &'static str)>> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeSet::new());
+static ATTACH_LOGGED: IrqSafeSpinLock<
+    alloc::collections::BTreeSet<(u8, u8, xhci::Route, &'static str)>,
+> = IrqSafeSpinLock::new(alloc::collections::BTreeSet::new());
 
 fn note_attach_log(
     controller: u8,
     root_port: u8,
-    route: u32,
+    route: xhci::Route,
     is_failure: bool,
     step: &'static str,
     detail: &dyn core::fmt::Debug,
@@ -793,7 +803,7 @@ fn note_attach_log(
         "  usb-attach: xhci{} root_port={} route=0x{:05x}{}{}: {:?}",
         controller,
         root_port,
-        route,
+        route & xhci::ROUTE_STRING_MASK,
         sep,
         step,
         detail
@@ -803,7 +813,7 @@ fn note_attach_log(
 pub(crate) fn note_attach_failure(
     controller: u8,
     root_port: u8,
-    route: u32,
+    route: xhci::Route,
     step: &'static str,
     detail: &dyn core::fmt::Debug,
 ) {
@@ -813,14 +823,14 @@ pub(crate) fn note_attach_failure(
 fn note_attach_info(
     controller: u8,
     root_port: u8,
-    route: u32,
+    route: xhci::Route,
     step: &'static str,
     detail: &dyn core::fmt::Debug,
 ) {
     note_attach_log(controller, root_port, route, false, step, detail);
 }
 
-fn log_attach_outcome(controller: u8, root_port: u8, route: u32, outcome: &AttachOutcome) {
+fn log_attach_outcome(controller: u8, root_port: u8, route: xhci::Route, outcome: &AttachOutcome) {
     if matches!(outcome, AttachOutcome::UnknownClass) {
         note_attach_failure(controller, root_port, route, "class_match", outcome);
     } else {
@@ -890,7 +900,7 @@ pub async fn try_attach_root(xhci_dev: &Xhci, port: u8) -> AttachOutcome {
 pub async fn try_attach_via_hub(
     xhci_dev: &Xhci,
     parent: &UsbHub,
-    parent_route: u32,
+    parent_route: xhci::Route,
     parent_tier: u32,
     parent_root_port: u8,
     hub_port: u8,
@@ -989,7 +999,7 @@ pub async fn try_attach_via_hub(
 ///      step nothing polls the slot.
 ///   2. Hub subtree: if the slot is a hub, every bound downstream
 ///      device is detached recursively (their ports die with the
-///      hub), then the hub's own [`HUBS`] entry is removed.
+///      hub), after the hub's own [`HUBS`] entry is removed.
 ///   3. Controller teardown: Disable Slot (its completion is the
 ///      hardware-quiescence proof), then `reclaim_slot` releases
 ///      all of the slot's DMA and returns the id to the pool, so a
@@ -1027,6 +1037,9 @@ pub async fn try_attach_via_hub(
 /// `hdev->maxchild` of the hub in `slot_id` of `controller`: the port count
 /// its hub descriptor gave, `None` when that slot is not a bound hub.
 pub(crate) fn hub_num_ports(controller: u8, slot_id: u8) -> Option<u8> {
+    if let Some(c) = crate::legacy::controller_by_id(controller) {
+        return c.hub_descriptor(slot_id).map(|hub| hub.num_ports);
+    }
     HUBS.of(controller)
         .lock()
         .iter()
@@ -1070,33 +1083,58 @@ fn unbind_classes(controller: u8, slot_id: u8) {
     crate::class_registry::dispatch_unbind(controller, slot_id);
 }
 
-/// `hub_disconnect`: detach every device below hub `slot_id`, then drop
-/// its registry entry.
+/// `hub_disconnect`: drop the registry entry of hub `slot_id`, then detach
+/// every device that was below it.
 async fn unbind_hub_subtree(xhci_dev: &Xhci, slot_id: u8) {
-    let subtree: Vec<u8> = {
-        let g = HUBS.of(xhci_dev.id()).lock();
-        let mut out = Vec::new();
-        if let Some(h) = g.iter().find(|h| h.hub.slot_id == slot_id) {
-            for dp in 1..=h.hub.descriptor.num_ports.min(64) {
-                let bit = 1u64 << (dp as u32 & 63);
-                if h.bound_downstream & bit == 0 {
-                    continue;
-                }
-                let child_route =
-                    xhci::Topology::for_downstream(h.route_string, h.tier, dp).route_string;
-                if let Some(child) = xhci_dev.slot_for_route(h.root_hub_port, child_route) {
-                    out.push(child);
-                }
+    // The entry goes first, so nothing below finds the hub again.
+    let Some(h) = take_hub(xhci_dev.id(), slot_id) else {
+        return;
+    };
+    for dp in 1..=h.hub.descriptor.num_ports.min(63) {
+        if h.bound_downstream & (1u64 << dp) == 0 {
+            continue;
+        }
+        let route = xhci::Topology::for_downstream(h.route_string, h.tier, dp).route_string;
+        if let Some(child) = xhci_dev.slot_for_route(h.root_hub_port, route) {
+            if child != slot_id {
+                alloc::boxed::Box::pin(detach_slot(xhci_dev, child)).await;
             }
         }
-        out
-    };
-    for child in subtree {
-        alloc::boxed::Box::pin(detach_slot(xhci_dev, child)).await;
     }
-    HUBS.of(xhci_dev.id())
-        .lock()
-        .retain(|h| h.hub.slot_id != slot_id);
+}
+
+/// Take hub `slot_id` out of the registry.
+pub(crate) fn take_hub(controller: u8, slot_id: u8) -> Option<HubBinding> {
+    let mut hubs = HUBS.of(controller).lock();
+    let at = hubs.iter().position(|h| h.hub.slot_id == slot_id)?;
+    Some(hubs.remove(at))
+}
+
+/// Whether the device in `slot` is still there after its port reported a
+/// connect change (`hub_port_connect_change`). A port that is not enabled
+/// has a device that nobody reset yet. On an enabled one the device is asked:
+/// a new one has no address and does not answer.
+pub(crate) async fn device_stayed(xhci_dev: &Xhci, slot: Option<u8>, enabled: bool) -> bool {
+    let Some(slot) = slot.filter(|_| enabled) else {
+        return false;
+    };
+    // Another transfer on endpoint 0 (usbfs) goes first.
+    let patience = narf_time::Deadline::after_ms(2_000);
+    loop {
+        match xhci_dev.get_device_descriptor(slot).await {
+            Ok(now) => {
+                return crate::usbdev::find(xhci_dev.id(), slot).is_none_or(|known| {
+                    crate::usb_authorization::same_descriptor(&known.descriptor, &now)
+                });
+            }
+            Err(xhci::XhciError::NotReady) if !patience.expired() => {
+                narf_time::sleep_ms(5).await;
+            }
+            // Still in use, so the device answers somebody.
+            Err(xhci::XhciError::NotReady) => return true,
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Drop every binding on `controller` its supervisor owns, without touching the
@@ -1170,7 +1208,7 @@ async fn dispatch_after_address(
     slot_id: u8,
     port: u8,
     (speed, lanes): (PortSpeed, (u8, u8)),
-    this_route: u32,
+    this_route: xhci::Route,
     root_port: u8,
     parent_hub_slot: Option<u8>,
 ) -> AttachOutcome {
@@ -1210,14 +1248,14 @@ async fn dispatch_after_address(
 
     // usb_dev_authorized, decided before the device becomes visible so
     // its `authorized` never reads a stale answer.
-    let authorized = crate::usbdev::busnum_for(xhci_dev, root_port).is_none_or(|bus| {
-        crate::usb_authorization::admit(bus, (xhci_dev.id(), root_port, this_route))
+    let admitted = crate::usbdev::busnum_for(xhci_dev, root_port).is_none_or(|bus| {
+        crate::usb_authorization::admit(bus, (xhci_dev.id(), root_port, this_route), &descriptor)
     });
 
     // The device's registry record: bus/device numbers, devpath, every
     // configuration descriptor and the strings (usb_new_device). Class
     // binders below run against the live slot either way.
-    let _ = crate::usbdev::register(
+    let authorized = crate::usbdev::register(
         xhci_dev,
         slot_id,
         descriptor,
@@ -1229,7 +1267,8 @@ async fn dispatch_after_address(
             lanes,
         },
     )
-    .await;
+    .await
+    .map_or(admitted, |dev| crate::usb_authorization::confirm(&dev));
 
     if !authorized {
         // usb_generic_driver_probe: an unauthorized device stays
@@ -1270,7 +1309,7 @@ pub(crate) struct Addressed {
     /// The port on its parent: the xHCI port on a root port.
     pub port: u8,
     pub speed: PortSpeed,
-    pub route: u32,
+    pub route: xhci::Route,
     pub root_port: u8,
     pub parent_hub_slot: Option<u8>,
     /// bDeviceClass / bDeviceProtocol / idVendor / idProduct.
@@ -1427,6 +1466,21 @@ async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
     let mut bound = match UsbHub::attach(xhci_dev, slot_id, iface, dev_protocol, speed, &full).await
     {
         Ok(b) => b,
+        Err(hub::HubError::TooDeep) => {
+            // `hub_probe` failed with -E2BIG: the device stays configured
+            // without a driver.
+            note_attach_failure(
+                xhci_dev.id(),
+                root_port,
+                this_route,
+                "hub_attach",
+                &format_args!("Unsupported bus topology: hub nested too deep"),
+            );
+            if let Some(usb) = &usb {
+                crate::usb_sysfs::publish_interfaces(usb);
+            }
+            return Ok(AttachOutcome::Unbound);
+        }
         Err(e) => {
             note_attach_failure(xhci_dev.id(), root_port, this_route, "hub_attach", &e);
             return Err(());
@@ -1471,7 +1525,7 @@ async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
             narf_console::Writer,
             "  usb-hub: attached on root_port={} route=0x{:05x} tier={} num_ports={} multi_tt={} tt={}",
             root_port,
-            this_route,
+            this_route & xhci::ROUTE_STRING_MASK,
             tier,
             bound.descriptor.num_ports,
             bound.is_multi_tt(),

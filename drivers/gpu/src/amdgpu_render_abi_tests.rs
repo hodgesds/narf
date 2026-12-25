@@ -140,7 +140,7 @@ impl Submitter for Instant {
 /// One CS on DRM card `card` whose FENCE chunk names byte 16 of `fence_bo`,
 /// on an engine that completes it at once: the ioctl's result and the handle
 /// it returned. Nothing samples the engine after the ioctl, so what the
-/// buffer holds then is what the ioctl stored.
+/// buffer holds then is what the ioctl left in it.
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
@@ -212,25 +212,28 @@ fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u
     (result, ticket)
 }
 
-fn render_abi_user_fence_reaches_the_bo_after_completion() -> TestResult {
+/// Only the ring writes a user fence, so a job that no ring ran leaves the
+/// old value, as in Linux. The buffer is not kept past the job.
+fn render_abi_user_fence_of_a_job_no_ring_ran_keeps_the_old_value() -> TestResult {
     let gem = GemState::new();
     let fence_bo = create(&gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
-    let (result, ticket) = submit_with_user_fence(0xfee1, &gem, fence_bo);
     let object = gem.object(fence_bo).unwrap();
-    // SAFETY: a live system-memory object of at least 24 bytes.
-    let written = unsafe {
-        core::ptr::read_volatile(
-            narf_memory::PhysAddr::new(object.phys() + 16).kernel_mut_ptr::<u64>(),
-        )
-    };
-    if result != Ok(0) || ticket != 1 << 32 | 7 || written != ticket {
-        return TestResult::Fail("user fence not written with the CS handle on completion");
+    object.store_u64(16, 5).unwrap();
+    let (result, ticket) = submit_with_user_fence(0xfee1, &gem, fence_bo);
+    if result != Ok(0) || ticket != 1 << 32 | 7 {
+        return TestResult::Fail("CS with a user fence");
+    }
+    if object.load_u64(16) != Some(5) {
+        return TestResult::Fail("something besides the ring wrote the user fence");
+    }
+    if crate::amdgpu_cs::deferred(0xfee1) != 0 {
+        return TestResult::Fail("the job's end did not let its fence buffer go");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    render_abi_user_fence_reaches_the_bo_after_completion
+    render_abi_user_fence_of_a_job_no_ring_ran_keeps_the_old_value
 );
 
 fn render_abi_metadata_mmap_layout_and_prime_identity() -> TestResult {
@@ -1360,6 +1363,7 @@ fn userptr_object(card: Option<u32>, frames: &[narf_memory::PhysFrame], flags: u
             system: true,
             byte_len,
             backing: Backing::User(pins),
+            gart: crate::amdgpu_gart::Entry::default(),
         })),
         byte_len,
         alignment: PAGE_SIZE,
@@ -1454,8 +1458,39 @@ fn userptr_mmap_offset_is_eperm_and_ordinary_buffers_map() -> TestResult {
             ),
             Err(FsError::OperationNotPermitted)
         );
+        // Its pages are the process's: amdgpu_gem_op_ioctl places it nowhere.
+        let mut placement = [0u8; 16];
+        placement[..4].copy_from_slice(&handle.to_le_bytes());
+        placement[4..8].copy_from_slice(&uapi::AMDGPU_GEM_OP_SET_PLACEMENT.to_le_bytes());
+        for domain in [uapi::AMDGPU_GEM_DOMAIN_VRAM, uapi::AMDGPU_GEM_DOMAIN_GTT] {
+            placement[8..16].copy_from_slice(&u64::from(domain).to_le_bytes());
+            assert_eq!(
+                op(&state, placement.as_ptr() as usize),
+                Err(FsError::OperationNotPermitted)
+            );
+        }
+        assert_eq!(
+            state.object(handle).unwrap().preferred_domains(),
+            u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT)
+        );
     }
     let plain = create(&state, 8192, u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT));
+    // An ordinary buffer takes one, with the struct of 16 bytes and with that
+    // of 24, whose padding is 0 or EINVAL.
+    let mut request = [0u8; 24];
+    request[..4].copy_from_slice(&plain.to_le_bytes());
+    request[4..8].copy_from_slice(&uapi::AMDGPU_GEM_OP_SET_PLACEMENT.to_le_bytes());
+    request[8..16].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    for (size, padding, wanted) in [
+        (16, 0, Ok(0)),
+        (16, 1, Ok(0)),
+        (24, 0, Ok(0)),
+        (24, 1, Err(FsError::InvalidData)),
+    ] {
+        request[20] = padding;
+        let cmd = amd(uapi::DRM_AMDGPU_GEM_OP) | (size << 16);
+        assert_eq!(dispatch(cmd, request.as_ptr() as usize, &state), wanted);
+    }
     let offset = mmap_offset(plain);
     let own = state.object(plain).unwrap().frames(0, 8192).unwrap();
     assert_eq!(own.len(), 2);
@@ -1476,7 +1511,7 @@ kernel_test_in!(
 
 /// amdgpu_cs_p1_user_fence: a userptr as the FENCE chunk's buffer is EINVAL
 /// and its page keeps its contents (the ordinary buffer that takes the
-/// fence is `render_abi_user_fence_reaches_the_bo_after_completion`).
+/// fence is `render_abi_user_fence_of_a_job_no_ring_ran_keeps_the_old_value`).
 fn userptr_user_fence_is_einval_and_leaves_the_page() -> TestResult {
     const FILL: u64 = 0x5a5a_5a5a_5a5a_5a5a;
     let frame = narf_memory::alloc_frame().unwrap();

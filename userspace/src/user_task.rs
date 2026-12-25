@@ -584,6 +584,9 @@ pub struct UserTaskCtx {
     /// tty's input, so a VT reader does not spin on queued serial bytes
     /// meant for `ttyS0`, nor a `ttyS0` reader on key presses.
     pub console_read_tty: AtomicU32,
+    /// How often that tty had been hung up before the read looked at it. The
+    /// park ends when it is hung up again.
+    pub console_read_hangups: AtomicU32,
 
     /// Absolute monotonic-ns deadline of an *in-flight* `epoll_wait`/`poll`
     /// call, or `0` when no such call is parked. `u64::MAX` is never stored
@@ -663,6 +666,11 @@ pub struct UserTaskCtx {
     /// (the frame takes `syscall_parked_restarting` before it runs again).
     #[cfg(target_arch = "aarch64")]
     pub ptrace_reissue_pc: AtomicU64,
+    /// The system call that the task is in, plus 1, if its entry made a
+    /// tracepoint event and its exit did not yet (`crate::task_events`).
+    pub(crate) traced_call: AtomicU32,
+    /// The same of the task that made this one, for the child's own return.
+    pub(crate) traced_fork: AtomicU32,
     /// Scheduler-owned wake handle retained for this task's lifetime.
     ///
     /// Wait-specific registries still provide precise readiness routing, but
@@ -704,6 +712,9 @@ pub struct UserTaskCtx {
     /// write the remaining time back (`poll_select_finish`), including a
     /// signal delivery that turns the parked call into -EINTR. Zero = none.
     pub ppoll_timeout_ptr: AtomicU64,
+    /// The `pollfd` array of a parked poll or ppoll, for the signal delivery
+    /// that ends the call as -EINTR: its `revents` go back as 0. Zero = none.
+    pub poll_fds_ptr: AtomicU64,
     /// True while a handler-driven futex wait (`futex_block`) has entries
     /// queued, so a teardown that never lets the handler unqueue them
     /// sweeps them instead (`futex_drop_task_waiters`).
@@ -1060,6 +1071,7 @@ impl UserTaskCtx {
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
+            &self.poll_fds_ptr,
         ] {
             field.store(0, Ordering::Release);
         }
@@ -1211,6 +1223,7 @@ impl UserTaskCtx {
             wait_child_options: AtomicU32::new(0),
             console_read_pending: AtomicBool::new(false),
             console_read_tty: AtomicU32::new(0),
+            console_read_hangups: AtomicU32::new(0),
             blocking_deadline_ns: AtomicU64::new(0),
             sock_timeo_deadline_ns: AtomicU64::new(0),
             sock_timeo_key: AtomicU64::new(0),
@@ -1222,6 +1235,8 @@ impl UserTaskCtx {
             syscall_restart_kind: AtomicU32::new(SYSCALL_RESTART_SYS),
             #[cfg(target_arch = "aarch64")]
             ptrace_reissue_pc: AtomicU64::new(0),
+            traced_call: AtomicU32::new(0),
+            traced_fork: AtomicU32::new(0),
             scheduler_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             signal_waker: narf_lib::sync::IrqSafeSpinLock::new(None),
             futex_wait_cache: narf_lib::sync::IrqSafeSpinLock::new(None),
@@ -1231,6 +1246,7 @@ impl UserTaskCtx {
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
+            poll_fds_ptr: AtomicU64::new(0),
             futex_block_active: AtomicBool::new(false),
             dbg_park_checks: AtomicU64::new(0),
             poll_wait_fds: [const { AtomicU64::new(0) }; POLL_WAIT_RECORD_MAX],
@@ -2261,7 +2277,10 @@ fn park_should_block(
         // Non-sigwait park — release the sticky waiter reservation (see above).
         uc.sigwait_reserve.store(0, Ordering::Release);
         narf_input::register_byte_waker(waker);
-        if crate::fd::console_input_ready(uc.console_read_tty.load(Ordering::Acquire)) {
+        if crate::fd::console_input_ready(
+            uc.console_read_tty.load(Ordering::Acquire),
+            uc.console_read_hangups.load(Ordering::Acquire),
+        ) {
             uc.console_read_pending.store(false, Ordering::Release);
             return false; // a byte is ready → re-execute the read
         }
@@ -2694,6 +2713,7 @@ pub fn register_process_exit_observer(o: ExitObserver) {
 /// `signal->live`). Must be called EXACTLY ONCE per task exit, or the
 /// count under/over-shoots.
 pub fn notify_task_exited(pid: u64, tid: u64) {
+    crate::task_events::exiting(pid, tid);
     let thread = THREAD_EXIT_OBSERVERS.lock().clone();
     for o in thread.iter() {
         o(pid, tid);
@@ -2704,6 +2724,10 @@ pub fn notify_task_exited(pid: u64, tid: u64) {
         .then(|| crate::group_exec::of(tid))
         .flatten();
     if !group_dead {
+        // `exit_notify`: a leader waits for the other threads.
+        if crate::handlers::pid_to_task_raw(pid) == Some(tid) {
+            crate::task_events::became_zombie(tid);
+        }
         // Linux `exit_mm` for a thread whose group lives on: its user
         // reference goes in its own context, after the thread observers'
         // last user-memory access (clear_child_tid). The group's last
@@ -3114,6 +3138,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
@@ -3990,6 +4016,7 @@ impl core::future::Future for UserTaskFuture {
             // so a keystroke alone must un-park a blocked console read.
             if crate::fd::console_input_ready(
                 this.task.uctx.console_read_tty.load(Ordering::Acquire),
+                this.task.uctx.console_read_hangups.load(Ordering::Acquire),
             ) || crate::handlers::has_interrupting_signal(signal_task)
             {
                 crate::handlers::drop_signal_waker(signal_task);
@@ -4065,6 +4092,7 @@ impl core::future::Future for UserTaskFuture {
         // task's mm. Taking the slot makes a fault one-shot as well: put_user
         // failure does not make clone fail and is not retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        crate::task_events::fork_returned(&this.task.uctx);
         // The segment state the task starts with (`UserProcess::segs`: empty
         // for a fresh image, the parent's for fork/clone): TLS descriptors
         // and DS/ES/FS/GS, before the FS/GS bases below since a selector load
@@ -4733,6 +4761,7 @@ impl core::future::Future for UserTaskFuture {
         // Linux schedule_tail performs this only after switching to the new
         // task's mm. Faults are ignored and the slot is never retried.
         complete_set_child_tid(&mut this.set_child_tid, &this.task);
+        crate::task_events::fork_returned(&this.task.uctx);
 
         // Program an explicit per-task TPIDR_EL0 after activating the task AS.
         // `process.fs_base` now carries a kernel-staged variant-I thread
@@ -4936,6 +4965,8 @@ pub fn install_user_task_hooks() {
     // Task-bound software counters (page faults, migrations, alignment,
     // cgroup switches) are attributed through this hook by `narf_lib::perf`.
     narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+    narf_bpf::prog::set_unload_hook(crate::perf_event::on_bpf_unload);
+    crate::perf_event::hotplug::install_hooks();
     narf_lib::kstat::set_task_fault_hook(crate::task::count_current_faults);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();

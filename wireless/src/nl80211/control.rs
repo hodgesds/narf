@@ -2840,6 +2840,17 @@ fn wowlan_attrs(config: &crate::WowlanConfig) -> Vec<u8> {
     out
 }
 
+/// `NL80211_ATTR_IFNAME`: an `NLA_NUL_STRING` of at most `IFNAMSIZ - 1` bytes in
+/// `nl80211_policy`, and its NUL.
+fn interface_name<'a>(attrs: &[(u16, &'a [u8])]) -> Result<&'a str, i32> {
+    use narf_net::iface::{ifname_attr, IFNAMSIZ};
+    let raw = attr(attrs, 4).ok_or(EINVAL)?;
+    if !raw.iter().take(IFNAMSIZ).any(|byte| *byte == 0) {
+        return Err(EINVAL);
+    }
+    ifname_attr(raw)
+}
+
 /// The netdev a request names by NL80211_ATTR_IFINDEX in the sender's
 /// namespace (`nl80211_pre_doit` with NEED_NETDEV): missing -EINVAL, not a
 /// wireless netdev of this namespace -ENODEV.
@@ -2875,22 +2886,7 @@ fn virtual_interface_handle(
                 return Err(EOPNOTSUPP);
             }
             let wiphy = u32_attr(&attrs, 1)?.ok_or(EINVAL)?;
-            let raw_name = attr(&attrs, 4).ok_or(EINVAL)?;
-            let raw_name = raw_name.strip_suffix(&[0]).unwrap_or(raw_name);
-            let name = core::str::from_utf8(raw_name).map_err(|_| EINVAL)?;
-            if name.is_empty()
-                || name.len() > 15 // IFNAMSIZ - 1
-                || raw_name.contains(&0)
-            {
-                return Err(EINVAL);
-            }
-            if narf_net::iface::lookup(name).is_some()
-                || crate::registry::list()
-                    .iter()
-                    .any(|iface| iface.name() == name)
-            {
-                return Err(EEXIST);
-            }
+            let name = interface_name(&attrs)?;
             let iftype = u32_attr(&attrs, 5)?.ok_or(EINVAL)?;
             if !matches!(iftype, 2 | 3 | 8 | 9 | 10) {
                 return Err(EOPNOTSUPP);
@@ -2905,7 +2901,19 @@ fn virtual_interface_handle(
                 .filter(|iface| super::in_namespace(iface.as_ref(), context.net_ns_id))
                 .ok_or(ENODEV)?;
             let admin = authority(&context, radio.as_ref())?;
+            // The control-only interfaces are known by their name too.
+            let in_use = |name: &str| {
+                crate::registry::list()
+                    .iter()
+                    .any(|iface| iface.name() == name)
+            };
             if routes_async_control(radio.as_ref(), iftype) {
+                if !narf_net::iface::dev_valid_name(name) {
+                    return Err(EINVAL);
+                }
+                if in_use(name) || narf_net::iface::lookup(name).is_some() {
+                    return Err(EEXIST);
+                }
                 return virtual_async::create(
                     radio,
                     admin,
@@ -2919,9 +2927,16 @@ fn virtual_interface_handle(
             if !radio.supports_virtual_interfaces() {
                 return Err(EOPNOTSUPP);
             }
+            // `cfg80211_register_netdevice`: nobody else gets the name before
+            // the driver has registered its device.
+            let name = narf_net::iface::keep_name(name)?;
+            if in_use(name.as_str()) {
+                return Err(EEXIST);
+            }
             let iface = radio
-                .new_virtual_interface(name, iftype, mac)
+                .new_virtual_interface(name.as_str(), iftype, mac)
                 .map_err(virtual_interface_errno)?;
+            name.registered();
             let actual_wiphy = crate::registry::wiphy_index(iface.wiphy_id()).ok_or(ENODEV)?;
             Ok(alloc::vec![GenlReply {
                 command: NEW_INTERFACE,
@@ -3687,8 +3702,12 @@ fn mlme_handle(
     }
     // cfg80211 rejects these on a driver that offloads its SME (-EOPNOTSUPP
     // before the op is attempted).
+    let station_frame = command == FRAME
+        && matches!(iface.current_iftype(), 2 | 8)
+        && iface.supports_station_mgmt_tx();
     if !(iface.supports_userspace_mlme()
-        || matches!(iface.current_iftype(), 3 | 9) && iface.supports_ap_userspace_mlme())
+        || matches!(iface.current_iftype(), 3 | 9) && iface.supports_ap_userspace_mlme()
+        || station_frame)
     {
         return Err(EOPNOTSUPP);
     }
@@ -3720,7 +3739,7 @@ fn mlme_handle(
             Ok(Vec::new())
         }
         FRAME => {
-            reject_unknown(&attrs, &[3, 38, 51, 87, 108])?;
+            reject_unknown(&attrs, &[3, 38, 51, 87, 108, 135])?;
             // `nl80211_tx_mgmt` is NL80211_FLAG_NEED_NETDEV_UP.
             station::netdev_up(iface.as_ref())?;
             let frame = attr(&attrs, 51).ok_or(EINVAL)?;
@@ -3737,8 +3756,12 @@ fn mlme_handle(
                 frame: frame.to_vec(),
                 offchannel_ok: attr(&attrs, 108).is_some(),
                 duration: u32_attr(&attrs, 87)?.unwrap_or(0),
-                no_cck: false,
+                no_cck: attr(&attrs, 135).is_some(),
             };
+            if station_frame {
+                let wait = attr(&attrs, 87).map(|_| request.duration);
+                mgmt_rx::station_request_check(iface.as_ref(), &request, wait)?;
+            }
             let cookie = FRAME_COOKIE
                 .fetch_update(
                     core::sync::atomic::Ordering::Relaxed,

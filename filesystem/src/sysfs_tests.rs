@@ -2349,6 +2349,46 @@ fn smoke_sysfs_cpumask_pb_format() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs/cpu", smoke_sysfs_cpumask_pb_format);
 
+/// The files of an Arm PMUv3: `cpus`, the six format fields, the events its
+/// PMCEID registers name, and the four numbers of `caps`.
+#[cfg(target_arch = "aarch64")]
+fn check_arm_pmu_dir(
+    dir: &crate::sysfs::Kobject,
+    pmu: &narf_arch::aarch64::pmu::ArmPmu,
+) -> Result<(), &'static str> {
+    use narf_arch::aarch64::pmu_events::{EVENT_ATTRS, FORMAT_ATTRS};
+    let child = |name: &str| dir.get_child(name).ok_or("an Arm PMU lacks a directory");
+    if dir.attr_show("cpus") != Some(alloc::format!("{}\n", pmu.cpus.list())) {
+        return Err("cpus does not list the CPUs of the PMU");
+    }
+    let format = child("format")?;
+    for (name, field) in &FORMAT_ATTRS {
+        if format.attr_show(name).as_deref() != Some(*field) {
+            return Err("a format field of the Arm PMU is wrong");
+        }
+    }
+    let events = child("events")?;
+    for (name, id) in &EVENT_ATTRS {
+        let expected = pmu
+            .caps
+            .event_visible(*id)
+            .then(|| alloc::format!("event=0x{id:04x}\n"));
+        if events.attr_show(name) != expected {
+            return Err("an event alias does not match PMCEID");
+        }
+    }
+    let caps = child("caps")?;
+    if caps.attr_show("slots") != Some(alloc::format!("0x{:08x}\n", pmu.caps.slots()))
+        || caps.attr_show("bus_slots").is_none()
+        || caps.attr_show("bus_width").is_none()
+        || caps.attr_show("threshold_max").is_none()
+        || caps.attr_show("branches").is_some()
+    {
+        return Err("caps of the Arm PMU is wrong");
+    }
+    Ok(())
+}
+
 /// Linux perf discovers PMU type numbers and raw-event bitfields through
 /// `/sys/bus/event_source/devices`. No core PMU has a `cpumask`: perf's
 /// `pmu_is_uncore` would take it for an uncore PMU and force system-wide
@@ -2365,9 +2405,15 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         Some(devices) => devices,
         None => return TestResult::Fail("perf event-source devices directory missing"),
     };
+    #[cfg(target_arch = "x86_64")]
     let core_pmus: Vec<_> = ["cpu", "cpu_core", "cpu_atom"]
         .into_iter()
         .filter_map(|name| devices.get_child(name))
+        .collect();
+    // One for each PMU that firmware describes, under its own name.
+    #[cfg(target_arch = "aarch64")]
+    let core_pmus: Vec<_> = narf_arch::aarch64::pmu::pmus()
+        .filter_map(|pmu| devices.get_child(&pmu.name))
         .collect();
     if core_pmus.iter().any(|pmu| pmu.has_attr("cpumask")) {
         return TestResult::Fail("a core PMU publishes cpumask, which perf reads as uncore");
@@ -2388,7 +2434,7 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
             || (eax & 0xff != 0 && (eax >> 8) & 0xff > 1 && eax >> 24 >= 7)
     };
     #[cfg(target_arch = "aarch64")]
-    let expect_core_pmu = true;
+    let expect_core_pmu = narf_arch::aarch64::pmu::pmus().next().is_some();
     if core_pmus.is_empty() == expect_core_pmu {
         return TestResult::Fail("core PMU presence does not follow the detected PMU");
     }
@@ -2398,12 +2444,23 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
             None => return TestResult::Fail("core PMU format directory missing"),
         };
         #[cfg(target_arch = "x86_64")]
-        let format_valid = format.attr_show("event").as_deref() == Some("config:0-7\n")
-            && format.attr_show("umask").is_some();
+        let format_valid = matches!(
+            format.attr_show("event").as_deref(),
+            // Intel's, and AMD's.
+            Some("config:0-7\n" | "config:0-7,32-35\n")
+        ) && format.attr_show("umask").is_some();
         #[cfg(target_arch = "aarch64")]
         let format_valid = format.attr_show("event").as_deref() == Some("config:0-15\n")
             && format.attr_show("umask").is_none();
-        if cpu.attr_show("type").as_deref() != Some("4\n") || !format_valid {
+        // PERF_TYPE_RAW, or a type of `pmu_idr`.
+        #[cfg(target_arch = "x86_64")]
+        let type_valid = cpu.attr_show("type").as_deref() == Some("4\n");
+        #[cfg(target_arch = "aarch64")]
+        let type_valid = cpu
+            .attr_show("type")
+            .and_then(|text| text.trim_end().parse::<u32>().ok())
+            .is_some_and(|type_| narf_arch::aarch64::pmu::pmu_by_type(type_).is_some());
+        if !type_valid || !format_valid {
             return TestResult::Fail("core PMU discovery attributes invalid");
         }
     }
@@ -2416,25 +2473,13 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         return TestResult::Fail("software PMU type missing");
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        let Some(cpu) = devices.get_child("cpu") else {
-            return TestResult::Fail("aarch64 cpu PMU missing");
-        };
-        let events = match cpu.get_child("events") {
-            Some(events) => events,
-            None => return TestResult::Fail("aarch64 PMU events directory missing"),
-        };
-        for (name, event) in [
-            ("cycles", 0x11u16),
-            ("instructions", 0x08),
-            ("cache-misses", 0x03),
-            ("branch-instructions", 0x0c),
-            ("branch-misses", 0x10),
-        ] {
-            let advertised = events.attr_show(name).is_some();
-            if advertised != narf_arch::aarch64::pmu::event_supported(event) {
-                return TestResult::Fail("aarch64 PMU alias does not match PMCEID");
-            }
+    for pmu in narf_arch::aarch64::pmu::pmus() {
+        let verdict = devices
+            .get_child(&pmu.name)
+            .ok_or("an Arm PMU has no directory")
+            .and_then(|dir| check_arm_pmu_dir(&dir, pmu));
+        if let Err(what) = verdict {
+            return TestResult::Fail(what);
         }
     }
     TestResult::Pass
@@ -2534,6 +2579,7 @@ mod perf_x86_layout {
             perf_capabilities: 0,
             perfmon_ext: None,
             cpu: 0,
+            branches: 0,
         }
     }
 
@@ -2756,6 +2802,20 @@ mod perf_x86_layout {
         {
             return TestResult::Fail("AnyThread-deprecated PMU must use intel_arch_formats_attr");
         }
+        // Its topdown events are there with PERF_METRICS only.
+        let metrics = X86PmuIdent {
+            perf_capabilities: 1 << 15,
+            ..tigerlake
+        };
+        let with = layout(metrics, plain);
+        if read(&devices, &["cpu", "events"], "slots").is_some()
+            || read(&with, &["cpu", "events"], "slots").as_deref() != Some("event=0x00,umask=0x4\n")
+            || read(&with, &["cpu", "events"], "topdown-be-bound").as_deref()
+                != Some("event=0x00,umask=0x83\n")
+            || read(&with, &["cpu", "events"], "topdown-heavy-ops").is_some()
+        {
+            return TestResult::Fail("Ice Lake's topdown events");
+        }
         // Unknown v5 model with bus cycles marked unavailable (EBX bit 2):
         // generic_arch_v5+, and intel_arch_events_quirk hides bus-cycles.
         let unknown = X86PmuIdent {
@@ -2804,8 +2864,8 @@ mod perf_x86_layout {
     kernel_test_in!("filesystem/sysfs/perf", perf_x86_non_hybrid_layout);
 
     /// No architectural perfmon (a VM hiding leaf 0xA): Linux registers no
-    /// core PMU. A non-Intel CPU keeps NARF's legacy `cpu`, without
-    /// `cpumask`. A second populate reconciles the device set.
+    /// core PMU. An AMD CPU has AMD's `cpu`, without `cpumask`. A second
+    /// populate reconciles the device set.
     fn perf_x86_no_pmu_non_intel_and_repopulate() -> TestResult {
         let plain = topology_from(&[CpuType::Unknown; 4], false);
         let no_pmu = X86PmuIdent {
@@ -2825,9 +2885,31 @@ mod perf_x86_layout {
         let devices = layout(amd, plain);
         if children(&devices) != ["cpu"]
             || names(&devices, &["cpu"]) != ["rdpmc", "type"]
-            || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7\n")
+            || names(&devices, &["cpu", "format"]) != ["cmask", "edge", "event", "inv", "umask"]
+            || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7,32-35\n")
+            || names(&devices, &["cpu", "caps"]) != ["max_precise"]
         {
-            return TestResult::Fail("non-Intel cpu PMU layout changed");
+            return TestResult::Fail("AMD cpu PMU layout");
+        }
+        // amd_zen2_perfmon_event_map: PMCx076, and no reference cycles.
+        if read(&devices, &["cpu", "events"], "cpu-cycles").as_deref() != Some("event=0x76\n")
+            || read(&devices, &["cpu", "events"], "cache-references").as_deref()
+                != Some("event=0x60,umask=0xff\n")
+            || read(&devices, &["cpu", "events"], "ref-cycles").is_some()
+        {
+            return TestResult::Fail("AMD cpu PMU events");
+        }
+        let zen4 = X86PmuIdent {
+            model: 0x75,
+            branches: 16,
+            ..amd
+        };
+        let devices = layout(zen4, plain);
+        if read(&devices, &["cpu", "caps"], "branches").as_deref() != Some("16\n")
+            || read(&devices, &["cpu", "events"], "ref-cycles").as_deref()
+                != Some("event=0x120,umask=0x01\n")
+        {
+            return TestResult::Fail("the AMD Zen 4 cpu PMU");
         }
         let devices = layout(i3_1220p(), i3_1220p_topology(12));
         let plain_intel = topology_from(&[CpuType::Unknown; 4], true);
@@ -3677,3 +3759,273 @@ fn smoke_sysfs_rtc_device() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
+
+/// `bonding_slave/` comes when a device becomes a bond's slave and goes when
+/// it leaves, and `flags` has IFF_SLAVE meanwhile.
+fn smoke_sysfs_bonding_slave_dir() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::sysfs::{BondingAttrHooks, NetIfaceInfo};
+
+    static FLAGS: AtomicU32 = AtomicU32::new(0);
+
+    fn device() -> Vec<NetIfaceInfo> {
+        alloc::vec![NetIfaceInfo {
+            name: "slave0".to_string(),
+            mtu: 1500,
+            ifindex: 5,
+            ..NetIfaceInfo::default()
+        }]
+    }
+
+    let installed = crate::sysfs::bonding_attr_hooks();
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(device);
+    crate::sysfs::install_bonding_attrs(BondingAttrHooks {
+        is_bond: |_| false,
+        attrs: &[],
+        show: |_, _| None,
+        store: |_, _, _| Ok(()),
+        flags: |_| FLAGS.load(Ordering::Relaxed),
+        slave_attrs: &["state"],
+        slave_show: |slave, attr| Some(alloc::format!("{slave} {attr}\n")),
+    });
+    FLAGS.store(0, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("slave0", false);
+
+    let result = (|| {
+        let dev = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .and_then(|n| n.get_child("slave0"))
+            .ok_or("the device has no directory")?;
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave under a device that is no slave");
+        }
+        FLAGS.store(0x800, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        let dir = dev.get_child("bonding_slave").ok_or("no bonding_slave")?;
+        if dir.attr_show("state").as_deref() != Some("slave0 state\n") {
+            return Err("bonding_slave/state does not read");
+        }
+        if dev.attr_show("flags").as_deref() != Some("0x1802\n") {
+            return Err("flags without IFF_SLAVE");
+        }
+        // Published again, it is still there.
+        crate::sysfs::sync_net_iface("slave0", false);
+        if dev.get_child("bonding_slave").is_none() {
+            return Err("bonding_slave lost when the device was published again");
+        }
+        FLAGS.store(0, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave stays after the release");
+        }
+        Ok(())
+    })();
+    if let Some(hooks) = installed {
+        crate::sysfs::install_bonding_attrs(hooks);
+    }
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bonding_slave_dir);
+
+/// `netdev_adjacent_sysfs_add`: the links between a device under a PCI
+/// function and its master, relative as Linux has them, and gone with it.
+fn smoke_sysfs_net_adjacency_links() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{NetIfaceInfo, NetPciParent};
+
+    static LINKED: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        alloc::vec![
+            NetIfaceInfo {
+                name: "adj0".to_string(),
+                ifindex: 6,
+                pci_parent: Some(NetPciParent {
+                    segment: 0,
+                    bus: 0x02,
+                    device: 0,
+                    function: 0,
+                    vendor_id: 0x8086,
+                    device_id: 0x100e,
+                    subsystem_vendor_id: 0,
+                    subsystem_device_id: 0,
+                    class: 0x020000,
+                    driver: "e1000".to_string(),
+                }),
+                ..NetIfaceInfo::default()
+            },
+            NetIfaceInfo {
+                name: "adjbond".to_string(),
+                ifindex: 7,
+                ..NetIfaceInfo::default()
+            },
+        ]
+    }
+
+    fn links(name: &str) -> Vec<(String, String)> {
+        let link = |link: &str, to: &str| (link.to_string(), to.to_string());
+        match name {
+            _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
+            "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
+            _ => alloc::vec![link("lower_adj0", "adj0")],
+        }
+    }
+
+    LINKED.store(false, Ordering::Relaxed);
+    let installed = crate::sysfs::install_net_links_hook(Some(links));
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    crate::sysfs::populate_net_class();
+
+    let result = (|| {
+        let devices = crate::sysfs::get_root()
+            .get_child("devices")
+            .ok_or("no /sys/devices")?;
+        let find = |path: &[&str]| {
+            path.iter()
+                .try_fold(devices.clone(), |dir, name| dir.get_child(name))
+        };
+        let slave = find(&["pci0000:02", "0000:02:00.0", "net", "adj0"]).ok_or("no adj0")?;
+        let bond = find(&["virtual", "net", "adjbond"]).ok_or("no adjbond")?;
+        LINKED.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        let to_bond = Some("../../../../virtual/net/adjbond");
+        if slave.get_symlink("master").as_deref() != to_bond
+            || slave.get_symlink("upper_adjbond").as_deref() != to_bond
+        {
+            return Err("the slave's master or upper_ link is wrong");
+        }
+        if bond.get_symlink("lower_adj0").as_deref()
+            != Some("../../../pci0000:02/0000:02:00.0/net/adj0")
+        {
+            return Err("the bond's lower_ link is wrong");
+        }
+        LINKED.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        if slave.get_symlink("master").is_some()
+            || slave.get_symlink("upper_adjbond").is_some()
+            || bond.get_symlink("lower_adj0").is_some()
+        {
+            return Err("a link stays after the devices were unlinked");
+        }
+        if slave.get_symlink("subsystem").is_none() {
+            return Err("another symlink of the device was removed");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_net_links_hook(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_net_adjacency_links);
+
+/// `brport/` comes when a device becomes a bridge's port, with links to and
+/// from the bridge, and goes when it leaves.
+fn smoke_sysfs_bridge_port_dir() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{BridgePortHooks, NetIfaceInfo};
+
+    static PORT: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        ["br0", "port0"]
+            .into_iter()
+            .map(|name| NetIfaceInfo {
+                name: name.to_string(),
+                mtu: 1500,
+                ..NetIfaceInfo::default()
+            })
+            .collect()
+    }
+
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    let installed = crate::sysfs::install_bridge_port_attrs(Some(BridgePortHooks {
+        is_bridge: |name| name == "br0",
+        bridge_of: |name| {
+            (name == "port0" && PORT.load(Ordering::Relaxed)).then(|| "br0".to_string())
+        },
+        attrs: &[("state", 0o444), ("flush", 0o200), ("priority", 0o644)],
+        show: |port, attr| (attr != "flush").then(|| alloc::format!("{port} {attr}\n")),
+        store: |_, attr, _| match attr {
+            "flush" => Ok(()),
+            _ => Err(crate::FsError::OutOfRange),
+        },
+    }));
+    PORT.store(false, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("br0", false);
+    crate::sysfs::sync_net_iface("port0", false);
+
+    let result = (|| {
+        let net = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .ok_or("no net devices")?;
+        let port = net.get_child("port0").ok_or("the port has no directory")?;
+        let bridge = net.get_child("br0").ok_or("the bridge has no directory")?;
+        let brif = bridge.get_child("brif").ok_or("a bridge without brif")?;
+        if port.get_child("brport").is_some() {
+            return Err("brport under a device that is no port");
+        }
+        PORT.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        let dir = port.get_child("brport").ok_or("no brport")?;
+        if dir.attr_show("state").as_deref() != Some("port0 state\n")
+            || dir.attr_show("flush").is_some()
+        {
+            return Err("the files of brport do not read as they should");
+        }
+        if !matches!(dir.attr_store("flush", b"1"), Some(Ok(())))
+            || !matches!(
+                dir.attr_store("priority", b"64"),
+                Some(Err(crate::FsError::OutOfRange))
+            )
+            || dir.attr_store("state", b"1").is_some()
+        {
+            return Err("the files of brport do not store as they should");
+        }
+        if dir.get_symlink("bridge").as_deref() != Some("../../br0")
+            || brif.get_symlink("port0").as_deref() != Some("../../port0/brport")
+        {
+            return Err("the port and the bridge do not lead to each other");
+        }
+        PORT.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        if port.get_child("brport").is_some() || brif.get_symlink("port0").is_some() {
+            return Err("brport stays when the port leaves");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_bridge_port_attrs(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bridge_port_dir);

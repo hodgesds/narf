@@ -115,6 +115,15 @@ pub struct UeventEnv {
     pub extras: Vec<(String, String)>,
 }
 
+/// A string that a device, its firmware or user space supplied, as the value of
+/// a variable in the text of a `uevent` attribute. An event takes its variables
+/// from the lines of that text, so the value is one line; like any string of an
+/// event it ends at its first NUL.
+pub fn uevent_value(value: &str) -> String {
+    let end = value.find('\0').unwrap_or(value.len());
+    value[..end].replace('\n', " ")
+}
+
 impl UeventEnv {
     /// Render to newline-separated `KEY=value` text, `\n\n` terminated.
     /// Format mirrors Linux `lib/kobject_uevent.c:uevent_net_broadcast_untagged`
@@ -143,14 +152,19 @@ impl UeventEnv {
         let action = self.action.as_str();
         let mut buf: Vec<u8> = Vec::new();
         // Header: "action@devpath\0"
+        // These are C strings on Linux: each ends at its first NUL, and a
+        // record holds one variable.
+        let c_str = |s: &str, buf: &mut Vec<u8>| {
+            buf.extend(s.bytes().take_while(|b| *b != 0));
+        };
         buf.extend_from_slice(action.as_bytes());
         buf.push(b'@');
-        buf.extend_from_slice(self.devpath.as_bytes());
+        c_str(&self.devpath, &mut buf);
         buf.push(0);
         let kv = |k: &str, v: &str, buf: &mut Vec<u8>| {
-            buf.extend_from_slice(k.as_bytes());
+            c_str(k, buf);
             buf.push(b'=');
-            buf.extend_from_slice(v.as_bytes());
+            c_str(v, buf);
             buf.push(0);
         };
         kv("ACTION", action, &mut buf);
@@ -201,18 +215,20 @@ impl Ring {
         self.entries.push_back(env);
     }
 
-    /// Read up to `max` entries whose seqnum >= `from_seqnum`.
-    /// Returns the slice as a Vec and the next seqnum to read from.
-    fn read_from(&self, from_seqnum: u64, max: usize) -> (Vec<UeventEnv>, u64) {
+    /// Read up to `max` entries whose seqnum >= `from_seqnum` and that `scope`
+    /// has. Returns them as a Vec and the next seqnum to read from.
+    fn read_from(&self, from_seqnum: u64, max: usize, scope: UeventScope) -> (Vec<UeventEnv>, u64) {
         let mut out = Vec::new();
         let mut last_seqnum = from_seqnum;
         for ev in &self.entries {
             if ev.seqnum >= from_seqnum {
-                if out.len() >= max {
-                    break;
+                if scope.has(ev) {
+                    if out.len() >= max {
+                        break;
+                    }
+                    out.push(ev.clone());
                 }
                 last_seqnum = ev.seqnum + 1;
-                out.push(ev.clone());
             }
         }
         (out, last_seqnum)
@@ -353,12 +369,39 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
         // snapshot taken at construction time.
         UeventReader {
             next_seqnum: start,
+            scope: UeventScope::Initial,
             overrun: false,
         }
     }
 }
 
 // ── UeventReader ──────────────────────────────────────────────────────
+
+/// The events that a reader gets, by the network namespace of its socket
+/// (`kobject_uevent_net_broadcast`). Sysfs has the network devices of the initial
+/// one, so the events of those are its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UeventScope {
+    /// The initial network namespace.
+    #[default]
+    Initial,
+    /// Another one that the initial user namespace owns: every event but those
+    /// of a class that has a network namespace.
+    Untagged,
+    /// One of another user namespace ("restrict uevents to initial user
+    /// namespace").
+    Nothing,
+}
+
+impl UeventScope {
+    fn has(self, event: &UeventEnv) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Untagged => !matches!(event.subsystem.as_str(), "net" | "ieee80211"),
+            Self::Nothing => false,
+        }
+    }
+}
 
 /// Read-cursor into the uevent ring.  Create with `UeventReader::new()`
 /// to start from the current tail (newest events only); create with
@@ -370,6 +413,7 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
 #[derive(Debug, Clone)]
 pub struct UeventReader {
     next_seqnum: u64,
+    scope: UeventScope,
     /// Sticky "you missed events" flag — the analogue of Linux's
     /// `NETLINK_S_CONGESTED` bit. Set when a drain finds the cursor below
     /// the ring's floor, cleared by [`UeventReader::take_overrun`], so an
@@ -391,6 +435,7 @@ impl UeventReader {
     pub fn new() -> Self {
         Self {
             next_seqnum: next_seqnum(),
+            scope: UeventScope::Initial,
             overrun: false,
         }
     }
@@ -405,8 +450,14 @@ impl UeventReader {
             .unwrap_or(ring.next_seqnum);
         Self {
             next_seqnum: oldest,
+            scope: UeventScope::Initial,
             overrun: false,
         }
+    }
+
+    /// The reader gets the events of `scope` from here on.
+    pub fn set_scope(&mut self, scope: UeventScope) {
+        self.scope = scope;
     }
 
     /// Drain up to `max` pending events.  Returns a vec of
@@ -415,7 +466,7 @@ impl UeventReader {
     pub fn drain(&mut self, max: usize) -> Vec<UeventEnv> {
         self.refresh_overrun();
         let ring = UEVENT_RING.lock();
-        let (evs, next) = ring.read_from(self.next_seqnum, max);
+        let (evs, next) = ring.read_from(self.next_seqnum, max, self.scope);
         drop(ring);
         self.next_seqnum = next;
         evs
@@ -432,7 +483,7 @@ impl UeventReader {
     fn refresh_overrun(&mut self) {
         let floor = UEVENT_RING.lock().floor;
         if self.next_seqnum < floor {
-            self.overrun = true;
+            self.overrun = self.scope != UeventScope::Nothing;
             self.next_seqnum = floor;
         }
     }
@@ -459,7 +510,7 @@ impl UeventReader {
     /// Peek without advancing.
     pub fn peek(&self, max: usize) -> Vec<UeventEnv> {
         let ring = UEVENT_RING.lock();
-        let (evs, _) = ring.read_from(self.next_seqnum.max(ring.floor), max);
+        let (evs, _) = ring.read_from(self.next_seqnum.max(ring.floor), max, self.scope);
         evs
     }
 
@@ -476,7 +527,7 @@ impl UeventReader {
         // it lost data. `&self` here, so compare without latching; the
         // latch happens in `take_overrun` on the recv that follows.
         let floor = UEVENT_RING.lock().floor;
-        self.next_seqnum < floor || !self.peek(1).is_empty()
+        self.scope != UeventScope::Nothing && (self.next_seqnum < floor || !self.peek(1).is_empty())
     }
 }
 

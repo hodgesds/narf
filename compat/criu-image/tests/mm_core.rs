@@ -3,8 +3,8 @@
 //! Synthetic images built to the upstream format (images/{mm,vma,
 //! core,core-x86,creds,sa}.proto @ criu b4ebcc721708, the slice-0
 //! pin): field numbers are the real ones, payloads hand-encoded.
-//! Not yet a real Linux `criu dump` fixture set — named remainder
-//! on #4157.
+//! Not a real Linux `criu dump` fixture set — follow-on validation;
+//! the resume acceptance fixture is generated in code.
 
 use narf_criu_image::mm_core::*;
 use narf_criu_image::*;

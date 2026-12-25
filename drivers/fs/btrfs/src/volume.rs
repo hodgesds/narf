@@ -678,6 +678,15 @@ struct LiveSubvol {
     dead: bool,
 }
 
+/// The inode numbers of one fs tree ([`VolCore::take_inode_number`]).
+#[derive(Copy, Clone, Debug, Default)]
+struct InodeNumbers {
+    /// The highest one that is known to be or to have been in use.
+    highest: u64,
+    /// `highest` counts what is on disk (`btrfs_init_root_free_objectid`).
+    counted: bool,
+}
+
 /// A live tree root pinned against reallocation while a lock-free reader
 /// walks from it ([`BtrfsVolume::pin_live_root`]).
 pub(crate) struct RootPin<B: BlockDevice> {
@@ -1026,8 +1035,7 @@ impl<B: BlockDevice> VolCore<B> {
 
     /// Record a change to inode `ino` in fs tree `tree`: a content
     /// mutation (bytes or length), the inode's destruction, or a
-    /// create landing a new file on a (possibly recycled) inode
-    /// number. Assigns a fresh tick rather than incrementing, so the
+    /// create. Assigns a fresh tick rather than incrementing, so the
     /// value afterwards names the new instance / epoch and no earlier
     /// tenant's. Content mutations issue an epoch before changing bytes
     /// or length and another once they are done (a fill runs concurrently
@@ -1080,8 +1088,42 @@ impl<B: BlockDevice> VolCore<B> {
             .fetch_max(id, core::sync::atomic::Ordering::AcqRel);
     }
 
+    /// `btrfs_get_free_objectid` for fs tree `tree`: an inode number above
+    /// every one that is on disk and every one given or deleted since the mount.
+    /// `Ok(None)` if the tree's highest is not known yet: the caller reads it and
+    /// asks again with `highest_on_disk`. `NoSpace` when there are no more.
+    pub(crate) fn take_inode_number(
+        &self,
+        tree: u64,
+        highest_on_disk: Option<u64>,
+    ) -> Result<Option<u64>, FsError> {
+        let mut numbers = self.inode_numbers.lock();
+        let numbers = numbers.entry(tree).or_default();
+        if let Some(on_disk) = highest_on_disk {
+            numbers.highest = numbers.highest.max(on_disk);
+            numbers.counted = true;
+        }
+        if !numbers.counted {
+            return Ok(None);
+        }
+        let next = numbers.highest.saturating_add(1);
+        if next >= format::LAST_FREE_OBJECTID {
+            return Err(FsError::NoSpace);
+        }
+        numbers.highest = next;
+        Ok(Some(next))
+    }
+
+    /// The last name of inode `ino` of fs tree `tree` goes: its number stays
+    /// taken.
+    pub(crate) fn retire_inode_number(&self, tree: u64, ino: u64) {
+        let mut numbers = self.inode_numbers.lock();
+        let numbers = numbers.entry(tree).or_default();
+        numbers.highest = numbers.highest.max(ino);
+    }
+
     /// Forget every generation issued for fs tree `tree` (subvolume
-    /// destruction), with its orphans and directory counts. Its id is not
+    /// destruction), with its orphans and counts. Its id is not
     /// given to another subvolume ([`Self::take_subvol_id`]).
     pub(crate) fn prune_cache_generations(&self, tree: u64) {
         self.inode_tables
@@ -1091,6 +1133,7 @@ impl<B: BlockDevice> VolCore<B> {
             .retain(|&(t, _), _| t != tree);
         self.orphans.lock().retain(|&(t, _)| t != tree);
         self.dir_index_cnt.lock().retain(|&(t, _), _| t != tree);
+        self.inode_numbers.lock().remove(&tree);
     }
 
     /// `btrfs_set_inode_index`: take directory `dir` of fs tree `tree`'s
@@ -1109,8 +1152,7 @@ impl<B: BlockDevice> VolCore<B> {
     }
 
     /// The directory `dir` of fs tree `tree` was removed: its count goes
-    /// with its inode (`btrfs_evict_inode`). Inode numbers are issued
-    /// max+1, so a later directory can be given the same one.
+    /// with its inode (`btrfs_evict_inode`).
     pub(crate) fn forget_dir_index(&self, tree: u64, dir: u64) {
         self.dir_index_cnt.lock().remove(&(tree, dir));
     }
@@ -1668,19 +1710,19 @@ pub(crate) struct InodeTables {
 /// Values are NOT per-inode counters: every assignment — the first
 /// read of an inode, a content mutation, a create — draws a fresh
 /// core-wide tick. A generation therefore names one file *instance*
-/// at one mutation epoch: two different inodes (or two successive
-/// tenants of one recycled inode number) can never hold the same
-/// value, so a retained page's recorded generation can only ever
-/// match the file instance that published it. That uniqueness is what makes the generation half of the
-/// page cache's (identity, generation) guard sound even when an
-/// identity anchor's address is recycled.
+/// at one mutation epoch: two different inodes can never hold the
+/// same value, so a retained page's recorded generation can only
+/// ever match the file instance that published it. That uniqueness
+/// is what makes the generation half of the page cache's
+/// (identity, generation) guard sound even when an identity
+/// anchor's address is recycled.
 ///
 /// It is also what makes forgetting an entry safe: a forgotten key
 /// is reissued from the same tick source, so its next value differs
 /// from every value any page was ever retained under, and a
-/// recycled inode (or a reopened one) can only miss, never alias an
-/// old instance. Entries are kept only for inodes with a live
-/// [`MmapAnchor`]: the anchor's `Drop` forgets its inode's entry,
+/// reopened inode can only miss, never alias an old instance.
+/// Entries are kept only for inodes with a live [`MmapAnchor`]:
+/// the anchor's `Drop` forgets its inode's entry,
 /// and a bump of an inode without one forgets instead of
 /// inserting, so the map tracks the files open now rather than
 /// every file ever touched.
@@ -1734,6 +1776,9 @@ pub struct VolCore<B: BlockDevice> {
     /// handed to a later one while the filesystem is mounted: a reader
     /// paused at a directory position is not given a different entry there.
     dir_index_cnt: IrqSafeSpinLock<BTreeMap<(u64, u64), u64>>,
+    /// The highest inode number of each fs tree that something was made in or
+    /// deleted from since the mount (`btrfs_root::free_objectid`).
+    inode_numbers: IrqSafeSpinLock<BTreeMap<u64, InodeNumbers>>,
     /// The highest subvolume id that is or was in use since the mount
     /// (`btrfs_root::free_objectid` of the root tree, less one); 0 until one
     /// is asked for or deleted.
@@ -3373,21 +3418,24 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
-    /// The checks a node read applies: its recorded bytenr, and its
-    /// checksum when the mount verifies them.
+    /// The checks a node read applies (`btrfs_validate_extent_buffer`): its
+    /// recorded bytenr, its checksum when the mount verifies them, and its
+    /// structure ([`btree::check_node`]).
     fn node_verifies_as_read(&self, logical: u64, buf: &[u8]) -> Result<bool, FsError> {
         if format::le64(buf, 48)? != logical {
             return Ok(false);
         }
-        Ok(!self.verify_checksums
+        let intact = !self.verify_checksums
             || crate::checksum::verify(
                 self.csum_type,
                 &buf[format::CSUM_SIZE..],
                 &buf[..format::CSUM_SIZE],
-            )?)
+            )?;
+        Ok(intact && btree::check_node(buf, self.sectorsize).is_ok())
     }
 
-    /// A tree block's own checks: the bytenr it records and its checksum.
+    /// A tree block's own checks: the bytenr it records, its checksum and its
+    /// structure.
     fn node_verifies(&self, logical: u64, buf: &[u8]) -> bool {
         format::le64(buf, 48).ok() == Some(logical)
             && crate::checksum::verify(
@@ -3396,6 +3444,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 &buf[..format::CSUM_SIZE],
             )
             .unwrap_or(false)
+            && btree::check_node(buf, self.sectorsize).is_ok()
     }
 
     /// [`Self::read_physical_on`] that a fatal signal does not end, for a
@@ -3999,6 +4048,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Once a member it lists proves to be at a newer commit, a duplicate at
     /// that commit takes the devid: the named device was replaced and has
     /// come back.
+    ///
+    /// An external disk ([`Self::is_external`]) has no say when the named one
+    /// is internal: it is a member at the commit of the member asked last or
+    /// behind it, and never brings a newer one. A mount that names the
+    /// external disk goes by it.
     async fn select_members(
         mut scanned: Vec<ScannedMember<B>>,
         verify_checksums: bool,
@@ -4025,6 +4079,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 .map(|member| (member.2.devid, member))
                 .collect());
         }
+        let external: Vec<bool> = scanned
+            .iter()
+            .map(|(member, _, _, _)| Self::is_external(&member.device))
+            .collect();
         let mut authority = 0usize;
         let picked = loop {
             let (listed, complete) =
@@ -4036,8 +4094,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                     index == authority,
                     same_common_superblock(asked, sb),
                     index == 0,
+                    !external[index],
                     sb.generation,
                 )
+            };
+            // Whether the mount may go by this superblock as well as by the
+            // one asked.
+            let vouched = |index: usize| {
+                let sb = &scanned[index].2;
+                index == authority
+                    || external[0]
+                    || !external[index]
+                    || sb.generation < asked.generation
+                    || (same_common_superblock(asked, sb) && !superblock_preferred(sb, asked))
             };
             let mut picked: BTreeMap<u64, usize> = BTreeMap::new();
             for (index, (_, _, sb, _)) in scanned.iter().enumerate() {
@@ -4049,6 +4118,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                         None => !complete && (index == 0 || same_common_superblock(asked, sb)),
                     };
                 if member
+                    && vouched(index)
                     && picked
                         .get(&sb.devid)
                         .is_none_or(|&current| rank(index) > rank(current))
@@ -4076,6 +4146,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
         }
         Ok(members)
+    }
+
+    /// Whether `device` is plugged in from outside the machine, or its
+    /// medium can be changed.
+    fn is_external(device: &B) -> bool {
+        device.sync_device().is_some_and(|disk| {
+            let topology = disk.topology();
+            topology.external || topology.removable
+        })
     }
 
     /// The devices, devid to device UUID, that make up the filesystem as of
@@ -4228,6 +4307,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 if intact
                     && format::le64(&node, format::SUPERBLOCK_BYTENR_OFFSET) == Ok(logical)
                     && format::le64(&node, 80) == Ok(generation)
+                    && btree::check_node(&node, superblock.sectorsize).is_ok()
                 {
                     return Ok(node);
                 }
@@ -4387,6 +4467,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             orphans_evicted: core::sync::atomic::AtomicU64::new(0),
             orphan_evict_failures: core::sync::atomic::AtomicU64::new(0),
             dir_index_cnt: IrqSafeSpinLock::new(BTreeMap::new()),
+            inode_numbers: IrqSafeSpinLock::new(BTreeMap::new()),
             subvol_id_max: core::sync::atomic::AtomicU64::new(0),
             device: source_device,
             magic: superblock.magic,
@@ -6824,7 +6905,8 @@ fn report_left_out(superblock: &Superblock) {
     let _ = writeln!(
         narf_console::Writer,
         "btrfs: left out a device of fsid {} with devid {} generation {}: \
-         not listed by the filesystem, of another geometry, or a duplicate",
+         not listed by the filesystem, of another geometry, a duplicate, or \
+         an external disk with a newer superblock than the named one's",
         narf_block::registry::format_uuid_bytes(&superblock.fsid),
         superblock.devid,
         superblock.generation

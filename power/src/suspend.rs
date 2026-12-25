@@ -188,6 +188,34 @@ async fn suspend_async_entry(
     .await
 }
 
+/// The kernel threads a system sleep stops before the tasks are frozen and
+/// starts again after they are thawed: Linux's PM notifiers on
+/// `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` / `PM_RESTORE_PREPARE` and,
+/// when this drops, on the matching `PM_POST_*`. The one subscriber is the hwrng
+/// feeder (`hwrng_pm_notifier`, drivers/char/hw_random/core.c).
+pub(crate) struct SleepNotifiers;
+
+impl SleepNotifiers {
+    pub(crate) async fn prepare() -> Self {
+        // Before the first await: a caller dropped in it gets the undo.
+        let notified = Self;
+        narf_crypto::hwrng::pm_suspend_prepare().await;
+        notified
+    }
+
+    /// [`Self::prepare`] for `software_resume`, an initcall.
+    pub(crate) fn prepare_sync() -> Self {
+        narf_crypto::hwrng::pm_suspend_prepare_sync();
+        Self
+    }
+}
+
+impl Drop for SleepNotifiers {
+    fn drop(&mut self) {
+        narf_crypto::hwrng::pm_post_suspend();
+    }
+}
+
 /// `suspend_prepare` to `suspend_finish` around `enter`, the part that takes the
 /// devices and the platform down: freeze the tasks, prepare the firmware that
 /// needs interrupts, and undo both. The caller has claimed the transition, and
@@ -200,6 +228,9 @@ pub(crate) async fn suspend_frozen(
     enter: impl FnOnce() -> Result<(), SuspendError>,
 ) -> Result<(), SuspendError> {
     use crate::suspend_stats::{self, SuspendStep};
+    // `pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND)`;
+    // the end follows the thaw on every way out, as in `suspend_finish`.
+    let _notified = SleepNotifiers::prepare().await;
     // A failed freeze has thawed what it froze.
     if crate::freezer::freeze_processes().await.is_err() {
         suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
@@ -308,7 +339,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     }
     // Nonboot-CPU phase (#4086): Linux disable_nonboot_cpus()
     // before syscore; pm_test processors aborts after it.
-    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+    if crate::nonboot_cpu::disable_nonboot_cpus(true).is_err() {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();

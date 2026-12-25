@@ -19,6 +19,8 @@ const TABLE: u64 = PAGES * 8; // linux: n/a (gart.table_size = num_gpu_pages * 8
 /// Shared all-invalid PDB2 for unbound user VMIDs, after the GART table.
 const EMPTY_ROOT: u64 = TABLE;
 const BOOT_PAGES: u64 = APERTURE_SIZE / 4096; // linux: n/a (NARF boot aperture)
+/// The table's last pages are `amdgpu_gart`'s; `find` never sees them free.
+const WINDOW: u64 = PAGES - crate::amdgpu_gart::PAGES; // linux: n/a (NARF split of the GART)
 /// gmc_v10_0_sw_init: dma_set_mask_and_coherent(DMA_BIT_MASK(44)).
 // linux: n/a (DMA_BIT_MASK(44) literal in gmc_v10_0_sw_init)
 pub(super) const DMA_LIMIT: u64 = 1 << 44;
@@ -56,11 +58,11 @@ pub(super) struct Gart {
 impl Gart {
     /// Whether only the boot pages are in use: no GTT binding is live or
     /// quarantined, so nothing would lose its entries when `enable_gart`
-    /// zeroes the table again.
+    /// zeroes the table again. The window makes its own again.
     pub(super) fn only_boot_pages(&self) -> bool {
         (0..self.used.len() as u64 * 64)
             .filter(|&page| self.used[(page / 64) as usize] & (1 << (page % 64)) != 0)
-            .all(|page| page < BOOT_PAGES)
+            .all(|page| !(BOOT_PAGES..WINDOW).contains(&page))
     }
     /// Disabled on the same table; `enable_gart` zeroes it and maps the boot
     /// pages again.
@@ -69,6 +71,25 @@ impl Gart {
     }
     pub(super) fn info(&self) -> Option<GartInfo> {
         self.enabled.then_some(self.info)
+    }
+    /// `Gmc::gart_window`.
+    pub(super) fn window(
+        &self,
+        hdp: alloc::sync::Arc<dyn crate::amdgpu_vm::HdpFlush>,
+    ) -> Option<crate::amdgpu_gart::Table> {
+        let info = self.info()?;
+        // SAFETY: the table lives in published VRAM, which stays until the
+        // queues are withdrawn (`amdgpu_gart::detach`). `prepare_gart` took
+        // these pages out of `find`'s reach.
+        unsafe {
+            crate::amdgpu_gart::Table::new(
+                self.memory.mapping(),
+                WINDOW,
+                info.start + WINDOW * 4096,
+                crate::amdgpu_vm::PteFormat::Nv10,
+                hdp,
+            )
+        }
     }
     pub(super) fn empty_root(&self) -> u64 {
         self.memory.address() + EMPTY_ROOT
@@ -170,7 +191,7 @@ impl<I: Io> Engine<I> {
             .pool
             .reserve(TABLE + 4096)
             .map_err(|_| Error::Allocation)?;
-        self.gart = Some(Gart {
+        let mut gart = Gart {
             info: GartInfo {
                 start: 0,
                 size: GART_SIZE,
@@ -179,7 +200,9 @@ impl<I: Io> Engine<I> {
             memory,
             used,
             enabled: false,
-        });
+        };
+        gart.mark(WINDOW, PAGES - WINDOW, true);
+        self.gart = Some(gart);
         Ok(())
     }
     pub(super) async fn enable_gart(&mut self) -> Result<GartInfo, Error> {

@@ -233,6 +233,9 @@ pub(super) struct FwCfg {
     pub(super) nullfunc_ack: bool,
     /// `None` → the AP never answers.
     pub(super) auth_status: Option<u16>,
+    /// Events delivered during the Authentication exchange, ahead of the
+    /// AP's answer.
+    pub(super) login_strays: Vec<Vec<u8>>,
     pub(super) assoc_status: Option<u16>,
     /// A Reassociation Response status, or the regular association status.
     pub(super) reassoc_status: Option<u16>,
@@ -291,6 +294,7 @@ impl Default for FwCfg {
             mgmt_ack: true,
             nullfunc_ack: true,
             auth_status: Some(0),
+            login_strays: Vec::new(),
             assoc_status: Some(0),
             reassoc_status: None,
             beacons: Vec::new(),
@@ -610,6 +614,7 @@ impl World {
                 self.on_sae(f, cfg.sae.clone().unwrap());
             }
             frame::stype::AUTH => {
+                self.events.extend(cfg.login_strays.iter().cloned());
                 if let Some(st) = cfg.auth_status {
                     let mut r = frame::mgmt_hdr(frame::stype::AUTH, &OWN, &bssid, &bssid);
                     r.extend_from_slice(&[0, 0, 2, 0]);
@@ -2742,6 +2747,185 @@ kernel_test_in!(
     smoke_ath11k_mac_scan_rx_filtering
 );
 
+/// cfg80211's table rules: at `bss_entries_limit` a new BSS takes the place
+/// of the one seen longest ago (`cfg80211_bss_expire_oldest`), one not seen
+/// for 30 s goes (`cfg80211_bss_expire`), and the BSS of the association is
+/// held through both.
+fn smoke_ath11k_mac_scan_table_limit_and_expiry() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let bssid = |i: usize| [0x02, 0x77, 0, 0, (i >> 8) as u8, i as u8];
+        let round = |m: &mut TestMac, range: core::ops::Range<usize>| {
+            {
+                let mut world = w.lock();
+                world.now += 1000;
+                world.scan_events = range
+                    .map(|i| mgmt_rx_event(6, 40, 2437, 0, &beacon(&bssid(i), b"many", 6, false)))
+                    .collect();
+            }
+            set_cfg(&w, |c| c.beacons.clear());
+            block(m.hw_scan(&[], &[2437], None, false))
+        };
+        let has = |m: &TestMac, want: [u8; 6]| m.bss_table().iter().any(|b| b.bssid == want);
+        let first = round(&mut m, 0..BSS_ENTRIES_LIMIT - 1);
+        ensure!(
+            first.is_ok_and(|found| found.len() == BSS_ENTRIES_LIMIT),
+            "the limit itself fits"
+        );
+        ensure!(
+            round(&mut m, 2000..2050).is_ok_and(|found| found.len() == BSS_ENTRIES_LIMIT),
+            "the table stays at bss_entries_limit"
+        );
+        ensure!(
+            (2000..2050).all(|i| has(&m, bssid(i))),
+            "entries of the newest scan are kept"
+        );
+        ensure!(has(&m, BSSID), "the current BSS is held at the limit");
+        // The same BSS again updates its entry.
+        ensure!(
+            round(&mut m, 2049..2050).is_ok() && m.bss_table().len() == BSS_ENTRIES_LIMIT,
+            "a known BSS adds no entry"
+        );
+        w.lock().now += 31_000;
+        let found = round(&mut m, 3000..3001);
+        ensure!(
+            found.is_ok_and(|found| found.len() == 2) && m.bss_table().len() == 2,
+            "entries not seen for 30 s are gone"
+        );
+        ensure!(
+            has(&m, BSSID) && has(&m, bssid(3000)),
+            "the current BSS is held past the expiry"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_scan_table_limit_and_expiry
+);
+
+/// The beacon of a hidden network has an entry of its own; the one that the
+/// connection was made with stays held.
+fn smoke_ath11k_mac_hidden_network_entry_is_held() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let mut pr = beacon(&BSSID, SSID, 6, false);
+        pr[0] = 0x50; // Probe Response
+        pr[4..10].copy_from_slice(&OWN);
+        let c = FwCfg {
+            beacons: vec![(6, 50, pr)],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        block(m.connect(&open_req())).unwrap();
+        set_cfg(&w, |c| c.beacons.clear());
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID, b"", 6, false),
+        ));
+        w.lock().now += 31_000;
+        let found = block(m.hw_scan(&[], &[2437], None, false));
+        ensure!(
+            found.is_ok_and(|found| found.iter().any(|b| b.ssid() == SSID)),
+            "the entry of the connection is held"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_hidden_network_entry_is_held
+);
+
+/// `ieee80211_rx_bss_info`: a beacon of the current AP refreshes its entry
+/// while no scan runs, one of another AP adds none.
+fn smoke_ath11k_mac_own_beacon_refreshes_the_entry() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let entries = m.bss_table().len();
+        w.lock().now += 20_000;
+        let now = w.lock().now;
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID, SSID, 6, false),
+        ));
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID2, b"other", 6, false),
+        ));
+        ensure!(
+            m.bss_table()
+                .iter()
+                .any(|b| b.bssid == BSSID && b.last_seen_ms == now),
+            "the entry is as new as the beacon"
+        );
+        ensure!(
+            m.bss_table().len() == entries,
+            "another AP's beacon is for a scan only"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_own_beacon_refreshes_the_entry
+);
+
+/// `ieee80211_rx_mgmt_auth` / `ieee80211_rx_mgmt_assoc_resp`: a login frame
+/// is used only as the answer to the request in progress. Outside an
+/// exchange, from another BSSID or of another transaction it is dropped on
+/// arrival.
+fn smoke_ath11k_mac_login_frames_answer_an_exchange() -> TestResult {
+    run(|| {
+        let auth = |bssid: &[u8; 6], transaction: u8, status: u8| {
+            let mut f = frame::mgmt_hdr(frame::stype::AUTH, &OWN, bssid, bssid);
+            f.extend_from_slice(&[0, 0, transaction, 0, status, 0]);
+            mgmt_rx_event(6, 60, 2437, 0, &f)
+        };
+        let (mut m, w) = open_ap_mac();
+        // Refusals that do not answer our request, ahead of the AP's answer.
+        set_cfg(&w, |c| {
+            c.login_strays = vec![
+                auth(&BSSID2, 2, 1),
+                auth(&BSSID, 1, 1),
+                auth(&BSSID, 3, 1),
+                mgmt_rx_event(6, 60, 2437, 0, &assoc_resp(17)),
+            ];
+        });
+        ensure!(block(m.connect(&open_req())).is_ok(), "the join goes on");
+        ensure!(m.kept_login_response().is_none(), "the answer was used");
+        for _ in 0..100 {
+            m.handle_event(&auth(&BSSID, 2, 0));
+            m.handle_event(&mgmt_rx_event(6, 60, 2437, 0, &assoc_resp(0)));
+        }
+        ensure!(
+            m.kept_login_response().is_none(),
+            "nothing is kept for an established link"
+        );
+        ensure!(
+            block(m.poll()).is_none() && m.link().is_some_and(|l| l.assoc),
+            "the link is unchanged"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_login_frames_answer_an_exchange
+);
+
 fn smoke_ath11k_mac_scan_negatives() -> TestResult {
     run(|| {
         let reg = us_reg(false);
@@ -4772,7 +4956,7 @@ fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
                 && m.remain_on_channel_active(2437),
             "ready on channel, ROC active"
         );
-        block(m.cancel_remain_on_channel(7)).map_err(|_| "cancel")?;
+        block(m.cancel_remain_on_channel(7, false)).map_err(|_| "cancel")?;
         let _ = m.take_remain_on_channel_events();
         take_sent(&w);
 
@@ -4815,6 +4999,101 @@ fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_roc_waits_for_foreign_chan
+);
+
+/// `IEEE80211_ROC_TYPE_MGMT_TX`: the stay for a userspace frame reports no
+/// remain-on-channel transitions, lasts at least 10 ms and ends with
+/// `cfg80211_tx_mgmt_expired` for each frame's cookie and channel.
+fn smoke_ath11k_mac_roc_for_a_userspace_frame() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        set_cfg(&w, |c| c.scan_completed = false);
+        w.lock().scan_events = vec![foreign_chan_ev(2412)];
+        ensure!(
+            block(m.remain_for_frame(5, 2412, 0)).is_ok(),
+            "on the frame's channel"
+        );
+        ensure!(
+            m.has_remain_on_channel(5, true) && !m.has_remain_on_channel(5, false),
+            "cancelled by its own command only"
+        );
+        let mut gas = frame::mgmt_hdr(frame::stype::ACTION, &BSSID2, &OWN, &BSSID2);
+        gas.extend_from_slice(&[4, 10, 1, 0]);
+        ensure!(
+            block(m.registered_mgmt_tx(&gas, Some(2412))).is_ok_and(|acked| acked)
+                && w.lock().mgmt.last() == Some(&gas),
+            "sent and acknowledged"
+        );
+        ensure!(m.take_expired_frame_waits().is_empty(), "still waiting");
+        // A second frame on the channel shares the stay, which then lasts for
+        // its wait.
+        m.join_remain_on_channel(6, 50);
+        ensure!(
+            m.has_remain_on_channel(6, true) && !m.has_remain_on_channel(6, false),
+            "the second frame waits too"
+        );
+        w.lock().now += 10;
+        block(m.poll());
+        ensure!(
+            m.take_expired_frame_waits().is_empty(),
+            "the second still waits"
+        );
+        w.lock().now += 40;
+        block(m.poll());
+        ensure!(
+            m.take_expired_frame_waits() == [(5, 2412), (6, 2412)]
+                && m.scan_state() == ScanState::Idle,
+            "both waits expired"
+        );
+        ensure!(
+            !m.has_remain_on_channel(6, true),
+            "nothing waits after the stay"
+        );
+        ensure!(
+            m.take_remain_on_channel_events().is_empty(),
+            "no remain-on-channel events for a frame"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_roc_for_a_userspace_frame
+);
+
+/// `ieee80211_rx_h_action_post_userspace`: an SA Query Request goes to
+/// userspace first and is answered here once it comes back.
+fn smoke_ath11k_mac_sa_query_after_userspace() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        m.offer_sa_query_to_userspace();
+        let _ = m.take_registered_mgmt_rx();
+        let mut request = frame::mgmt_hdr(frame::stype::ACTION, &OWN, &BSSID, &BSSID);
+        request.extend_from_slice(&[8, 0, 1, 2]);
+        let sent = w.lock().mgmt.len();
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 60, 2437, 0, &request));
+        block(m.poll());
+        block(m.poll());
+        let offered = m.take_registered_mgmt_rx();
+        ensure!(
+            offered.len() == 1 && offered[0].frame == request && w.lock().mgmt.len() == sent,
+            "offered, not answered"
+        );
+        m.sa_query_rx(&request);
+        block(m.poll());
+        ensure!(
+            w.lock().mgmt.last() == Some(&mac::sec::build_sa_query(&OWN, &BSSID, 1, [1, 2])),
+            "answered when no program took it"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_sa_query_after_userspace
 );
 
 /// The ROC scan goes through `ath11k_wmi_start_scan_init` like any other:
@@ -4893,6 +5172,69 @@ fn smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust
+);
+
+/// `ieee80211_rx_h_userspace_mgmt`: a station hands userspace the frames it
+/// can register for (`ieee80211_default_mgmt_stypes`) that mac80211's own
+/// action handlers do not take. Beacons and Block Ack actions stay in the
+/// kernel, and of a station without an entry only Public actions count.
+fn smoke_ath11k_mac_mgmt_rx_for_userspace() -> TestResult {
+    run(|| {
+        let bit = |stype: u16| 1u16 << (stype >> 4);
+        ensure!(
+            VifKind::Station.mgmt_rx_stypes()
+                == bit(frame::stype::ACTION)
+                    | bit(frame::stype::AUTH)
+                    | bit(frame::stype::PROBE_REQ),
+            "station RX types"
+        );
+        ensure!(
+            VifKind::Ap.mgmt_rx_stypes()
+                == VifKind::Station.mgmt_rx_stypes()
+                    | bit(frame::stype::ASSOC_REQ)
+                    | bit(frame::stype::REASSOC_REQ)
+                    | bit(frame::stype::DISASSOC)
+                    | bit(frame::stype::DEAUTH)
+                && VifKind::P2pGo.mgmt_rx_stypes() == VifKind::Ap.mgmt_rx_stypes(),
+            "AP / GO RX types"
+        );
+        let (mut m, _w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let _ = m.take_registered_mgmt_rx();
+        let action = |sa: &[u8; 6], body: &[u8]| {
+            let mut f = frame::mgmt_hdr(frame::stype::ACTION, &OWN, sa, &BSSID);
+            f.extend_from_slice(body);
+            f
+        };
+        // WNM BSS Transition Management Request from the AP, a Public
+        // Action (GAS) from another station.
+        let btm = action(&BSSID, &[10, 7, 1, 0, 0, 0, 1]);
+        let gas = action(&BSSID2, &[4, 10, 1, 0]);
+        // The same request from a station that is not our AP.
+        let foreign = action(&BSSID2, &[10, 7, 1, 0, 0, 0, 1]);
+        let delba = action(&BSSID, &[3, 2, 0, 0, 1, 0]);
+        for f in [
+            &beacon(&BSSID, SSID, 6, false),
+            &btm,
+            &delba,
+            &assoc_resp(0),
+            &foreign,
+            &gas,
+        ] {
+            m.handle_event(&mgmt_rx_event(6, 40, 2437, 0, f));
+        }
+        let got: Vec<Vec<u8>> = m
+            .take_registered_mgmt_rx()
+            .into_iter()
+            .map(|r| r.frame)
+            .collect();
+        ensure!(got == [btm, gas], "only the declined action frames");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_mgmt_rx_for_userspace
 );
 
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
@@ -5740,6 +6082,56 @@ kernel_test_in!(
     smoke_ath11k_mac_beacon_erp_tracking
 );
 
+/// `ieee80211_sta_wmm_params` runs `drv_conf_tx` from the interface work: a
+/// beacon with a new parameter-set count sends nothing while its event is
+/// handled, and only the newest parameters are programmed afterwards.
+fn smoke_ath11k_mac_beacon_wmm_update_is_deferred() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let _ = block(m.poll());
+        take_sent(&w);
+        // AP_WMM with another parameter-set count and AIFSN of AC_BE.
+        let update = |count: u8, be_aifsn: u8| {
+            let mut b = beacon(&BSSID, SSID, 6, false);
+            let at = b.windows(8).position(|x| *x == AP_WMM[..8]).unwrap();
+            b[at + 8] = count;
+            b[at + 10] = be_aifsn;
+            mgmt_rx_event(6, 50, 2437, 0, &b)
+        };
+        let mut wmm = m.vif().unwrap().wmm;
+        for count in 1..=6 {
+            m.handle_event(&update(count, 3 + count));
+        }
+        ensure!(
+            take_sent(&w).is_empty(),
+            "no command while events are handled"
+        );
+        // AC order VO, VI, BE, BK over the WME order BE, BK, VI, VO.
+        let mut q = [3usize, 2, 0, 1].map(|wme| TxQueueParams {
+            txop: wmm[wme].txop,
+            cw_min: wmm[wme].cwmin,
+            cw_max: wmm[wme].cwmax,
+            aifs: wmm[wme].aifs,
+            uapsd: false,
+        });
+        q[2].aifs = 9;
+        let _ = block(m.poll());
+        ensure!(
+            same_cmds(&take_sent(&w), &exp_conf_tx(&q, &mut wmm)),
+            "one conf_tx per AC with the newest parameters"
+        );
+        m.handle_event(&update(6, 9));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "an unchanged count sends nothing");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_beacon_wmm_update_is_deferred
+);
+
 /// `ath11k_mac_op_sta_rc_update` → `ath11k_sta_rc_update_wk` (ath11k
 /// mac.c:4992-5100, 5314-5352) driven by the AP's HT Notify Channel Width
 /// (net/mac80211/rx.c:3681-3694 → ht.c:607-643), VHT Operating Mode
@@ -5937,6 +6329,13 @@ fn smoke_ath11k_mac_channel_switch() -> TestResult {
         ensure!(
             m.link().is_some_and(|l| l.def.freq == 2462),
             "new channel recorded"
+        );
+        ensure!(
+            m.bss_table()
+                .iter()
+                .filter(|b| b.bssid == BSSID)
+                .all(|b| b.freq == 2462),
+            "the table's entry moved with the AP"
         );
         ensure!(
             w.lock().authorized == Some(false),

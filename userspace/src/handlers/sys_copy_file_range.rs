@@ -305,6 +305,9 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
     if optimized {
         cur_in = start_in.saturating_add(copied as u64);
         cur_out = start_out.saturating_add(copied as u64);
+    } else {
+        // `filemap_splice_read`. A clone reads nothing.
+        input.description.accessed(&*input.ops);
     }
 
     if copied != 0 {
@@ -317,7 +320,8 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         let sync = crate::killable_wait::WriteSync::of_description(
             output.description.status_flags(),
         )
-        .with_sb_flags(output.description.sb_flags());
+        .with_sb_flags(output.description.sb_flags())
+        .with_inode_flags(output.ops.inode_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = start_out.saturating_add(copied as u64 - 1);
             match poll_blocking(output.ops.fsync_range(

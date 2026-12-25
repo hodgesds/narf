@@ -226,6 +226,60 @@ kernel_test_in!(
     smoke_proc_task_thread_directory_has_linux_files
 );
 
+/// What the link `path` says, or the errno.
+fn readlink(path: &str) -> Result<String, i64> {
+    let path = alloc::format!("{path}\0");
+    let mut text = [0u8; 256];
+    match call_readlink(
+        path.as_ptr() as u64,
+        text.as_mut_ptr() as u64,
+        text.len() as u64,
+    ) {
+        Some(n) if n >= 0 => Ok(String::from_utf8_lossy(&text[..n as usize]).into_owned()),
+        error => Err(error.unwrap_or(i64::MIN)),
+    }
+}
+
+/// `mounts_open_common`, `proc_root_link` and `proc_cwd_link`: a task that has
+/// exited and is not reaped yet has no mount namespace and no `fs`. It is not
+/// shown those of the initial namespace.
+fn smoke_proc_task_exited_task_has_no_mounts() -> TestResult {
+    use core::sync::atomic::Ordering;
+    with_threads(false, |view| {
+        narf_filesystem::procfs::install_proc_path_hooks(
+            crate::handlers::proc_exe_path,
+            crate::handlers::proc_cwd_path,
+            crate::handlers::proc_root_path,
+        );
+        set_task(TG_LEADER_TASK);
+        let process = alloc::format!("{}/{TG_OTHER_PID}", view.base);
+        const LISTS: [&str; 3] = ["mountinfo", "mounts", "mountstats"];
+        for name in LISTS {
+            if !cat(&alloc::format!("{process}/{name}")).is_ok_and(|text| !text.is_empty()) {
+                return Err("a live process shows no mounts");
+            }
+        }
+        if readlink(&alloc::format!("{process}/root")).as_deref() != Ok("/") {
+            return Err("a live process shows no root");
+        }
+        let task = crate::task::task_get(TG_OTHER_TASK).ok_or("fixture task")?;
+        task.state
+            .store(crate::task::TASK_ZOMBIE, Ordering::Release);
+        for name in LISTS {
+            if cat(&alloc::format!("{process}/{name}")) != Err(EINVAL) {
+                return Err(name);
+            }
+        }
+        for name in ["root", "cwd"] {
+            if readlink(&alloc::format!("{process}/{name}")) != Err(ENOENT) {
+                return Err(name);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_proc_task_exited_task_has_no_mounts);
+
 /// The same through the reader's PID namespace.
 #[cfg(feature = "container")]
 fn smoke_proc_task_files_use_the_readers_numbers() -> TestResult {

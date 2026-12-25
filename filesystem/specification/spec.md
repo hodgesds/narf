@@ -105,11 +105,25 @@ registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
 tree lock held, before the VFS looks up or lists that directory, and only
 make idempotent builder calls. `debugfs::register_dir(name: &'static str,
 dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
-or `sched` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
+or `sched` or `tracing` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
 working for hand-written top-level directories. Every entry carries
 `debugfs::attrs()` (the superblock identity) and an inode number from
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
+`tracing/` shows `tracefs` (`tracefs::TraceFs`), which has one superblock and is
+mounted at `/sys/kernel/tracing`, an empty directory of sysfs for that.
+It describes the tracepoints of `narf_lib::tracepoint`: `available_events`,
+`events/<system>/<event>/id` (`attr.config` of a `PERF_TYPE_TRACEPOINT` event)
+and `format` (the text of its records' layout), and what `perf record` copies
+into its file: `events/header_page`, `events/header_event`, an empty
+`events/ftrace/`, `printk_formats` and `saved_cmdlines`. Directories are 0750,
+files 0440 and the root 0700, as in Linux. `available_tracers` and
+`current_tracer` say `nop`. There is no trace buffer, so no file that reads,
+fills or filters one (`trace`, `trace_pipe`, `tracing_on`, `enable`, `filter`,
+`trigger`, `set_event`), and there are no kprobes and uprobes, so neither
+`kprobe_events` and `uprobe_events` nor their PMUs under
+`/sys/bus/event_source/devices`. `tracefs::kernel_function(symbol)` is
+`kallsyms_lookup_name` and `kallsyms_lookup_size_offset`, for event filters.
 The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 `wakeup_sources` (0444) prints `narf_bus::wakeup::wakeup_sources_stats_text()`
 (`wakeup_sources_stats_seq_show`'s table).
@@ -481,15 +495,37 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   exists: there is no cycle-counter or timer fallback, and a
   present-but-refusing higher rung (starvation or health latch) is
   never routed around via a weaker draw.
-- Reseeds (every 1 MiB of output) draw from the pool's own class only and
+- Every processor answers from a key of its own, drawn from the pool's after
+  each seed (`crng_make_state`; processors beyond 64 share). Every request
+  replaces that key (`crng_fast_key_erasure`), and its lock is held for one block
+  of the cipher whatever the request's length. A work item reseeds the pool when
+  the seed is a minute old (`crng_reseed_interval`: sooner in the first two
+  minutes); a request that comes first does, and one after 1 MiB of output, of
+  which every processor reports 128 KiB at a time. Reseeds draw from the pool's own class only and
   never downgrade it; a failed reseed leaves the pool serving from its
   existing key, counted in `PoolState::reseed_failures`.
+- `csprng::add_vmfork_randomness(id)` is for a virtual machine that is a copy:
+  it takes `id` in, seeds the pool again and calls whoever used
+  `register_vmfork_notifier`. The VM Generation ID driver calls it.
+- `csprng::pm_notification(resumed)` (`random_pm_notification`) runs before and
+  after every suspend and hibernation: it mixes the moment in, and seeds the pool
+  again after the sleep. `narf-power` registers it.
+- `csprng::reseed()` (`crng_reseed`) does it at once: for `RNDRESEEDCRNG`, and
+  for a machine that may be running from a copy of its memory. What is written
+  to the devices or passed to `RNDADDENTROPY` is mixed into the input of the
+  next seed (`csprng::add_uncredited`); it is never credited, so userspace
+  cannot make an unseeded pool ready. The ioctls that change the pool need
+  `CAP_SYS_ADMIN`, and an unknown one is EINVAL (`random_ioctl`).
 - While unseeded, cryptographic fills fail: `csprng::try_fill` returns
   `CsprngError::EntropyUnavailable`, device reads fail with
-  `FsError::WouldBlock`, `getrandom(2)` returns `-EAGAIN`, and `AT_RANDOM`
-  is omitted from new processes. The infallible in-kernel `csprng::fill`
-  (net IP-ID hook) leaves its buffer unchanged on refusal; it is not a
-  cryptographic interface.
+  `FsError::WouldBlock`, `getrandom(2)` without `GRND_INSECURE` returns
+  `-EAGAIN`, and `AT_RANDOM`
+  is omitted from new processes. The in-kernel `csprng::fill`
+  (`get_random_bytes`, the net stack's hook) always answers and returns
+  whether the bytes are the pool's. While the pool is unseeded it answers
+  from a hash chain over the clocks, the device timings and the CPU's
+  random instruction, which is not credited and never reaches the pool:
+  such bytes do for identifiers, hash seeds and backoffs, never for keys.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
   HwRng seed or an unseeded pool; `RNDGETENTCNT` and
@@ -499,10 +535,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   independently of readiness, so seedrng can size its saved seed.
 - `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
   `boot_id` (one per boot, drawn at the first read) are pool output, as in
-  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
-  for identifiers only. While the pool is unseeded it answers from a hash
-  chain over the clocks, the device timings and the CPU's random
-  instruction, which is not credited and never reaches the pool.
+  Linux's `proc_do_uuid`, and always answer, by way of `csprng::fill`.
 
 ### 3.0b Inode timestamps
 
@@ -515,6 +548,14 @@ for files and directories, at the format's precision (ext4's `*_extra`
 nanoseconds, btrfs nanoseconds, FAT 2 s, exFAT 10 ms with UTC offset, udf
 microseconds with timezone, iso9660 recording date with GMT offset, whole
 seconds for minix/squashfs/jffs2/9P2000, nanoseconds for ubifs). Times before the epoch clamp to 0.
+
+`atime::touch_atime` moves the access time. The VFS calls it where Linux does
+(read, splice, mmap, getdents, readlink, a followed link, exec), with the flags
+of the mount: `noatime`, `nodiratime`, `relatime` (the default of every mount)
+or `strictatime`. `O_NOATIME`, `chattr +A` and a read-only mount or superblock
+keep it. A filesystem answers `FileOps::atime_needs_update` and
+`update_atime`, and their `DirOps` twins, or has no access times. ext2/3/4 and
+tmpfs do; `FileOps::read` alone never moves one.
 
 `devfs::register_provider(DeviceProvider)` registers a named device family with
 file lookup, directory lookup and enumeration callbacks. Replacement is
@@ -940,6 +981,11 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::Restart: a signal or the freezer ended an interruptible wait
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read
+// (narf_filesystem::killable::interruptible). The read(2) family and
+// ioctl(2) run the call again, or return EINTR after a handler
+// without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
 
@@ -1198,6 +1244,9 @@ pub trait FileOps {
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    /// Linux `mapping_map_writable`: a writable shared mapping is counted
+    /// while what this returns is held, or refused.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError>; // default Ok(None)
     fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
@@ -1247,7 +1296,10 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
+                                 // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
+fn uid(&self) -> Option<u32>;    // current_uid(): whose limits apply
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
 fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
@@ -1346,11 +1398,18 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 ```
 
 `DirOps::create_with_attrs` publishes a new inode with the requested owner and
-mode as one create operation when the backend supports it. The default adapts
-legacy backends by creating first and applying both metadata updates; tmpfs /
-`MemFs` initialises the inode and its quota charge atomically before insertion.
+mode, both there before the name is (`inode_init_owner` before `d_instantiate`):
+no other task sees the file with another owner or mode. Every filesystem that
+keeps either for each file implements it; tmpfs / `MemFs` also charge the quota
+of the owner, and a FUSE server gets the mode in `FUSE_CREATE` and gives the
+owner itself. The default is for a filesystem that keeps neither: it creates
+first, and if the owner or the mode is then refused, it removes the file and
+reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
+
+`DirOps::tmpfile(mode, uid, gid)` makes the inode of an `O_TMPFILE` in the same
+way: with its mode and owner and charged to that owner's quota, or not at all.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
@@ -1790,9 +1849,16 @@ A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
 buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
 not: `FileOps::write` on the master returns the count it had room for, then
 `FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
-room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
-`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
-written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and for a console
+tty, and tells `write(2)`, `writev(2)`, `sendfile`, `splice` and `io_submit` to go
+on, waiting for room, until all of the buffer is written, and to hold the tty's
+lock (`PtyWriter`) for that long, during which `poll` does not report `POLL_OUT`.
+`FileOps::tty_redirect` is the tty that a write to `/dev/console` goes to instead
+(`TIOCCONS`), chosen once for a write. Wrappers forward both. A signal character, a
+hangup and `TCOFLUSH` drop the slave's output but for the oldest 4095 bytes. While the slave's output is
+stopped (VSTOP under IXON until VSTART, `TCOOFF` until `TCOON`), a write to the slave
+is `FsError::WouldBlock`, it has no `POLL_OUT`, and echo waits; what the master has
+not read yet stays readable. `TCOOFF` on the master does that to the master's writes.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1834,22 +1900,71 @@ Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
 its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
-that nobody has open and `VT_GETSTATE` the VTs in use.
+that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
+(`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
+the first two can be written. `poll` reports `POLLPRI` when that text changed since
+the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
+write and lseek are `ENXIO`.
+`TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
+leader) hangs up every file open on a console tty but those of `/dev/console`:
+they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
+which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
+default termios, and the tty can be opened again. The close of the last file does
+the same to the input and a VT's termios. Ending the session is the
+syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
 before a VT tty is read or polled, and before the foreground VT or its keyboard
-mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+mode changes. What a key does is in the key maps, function strings and accents
+(`vt::set_kbent`, `set_func`, `set_accents`: `KDSKBENT`, `KDSKBSENT`,
+`KDSKBDIACR[UC]`), which every VT shares and which are those of Linux's
+`defkeymap.map` at boot: Shift, Ctrl, Alt and AltGr choose the map, and the entry
+types a character in the VT's mode (`K_UNICODE`: UTF-8, `K_XLATE`: one byte), a
+string or a cursor sequence, combines with the next character, or asks for one of
+the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
+released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
+and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
+(`KDGKBLED`, `KDSKBLED`), and the lamps of every keyboard show those of the VT in
+the foreground, or what `KDSETLED` said (`vt::show_lamps`), all of them again after a
+switch. A key that is held
+types again and again, as fast as `KDKBDREP` says; `KDGETKEYCODE` and
+`KDSETKEYCODE` (which takes `CAP_SYS_TTY_CONFIG`) are about the scancodes of the
+keyboards. A `/dev/uinput` keyboard
+types on the VT too, and one that a client has grabbed does not.
+`console_tty::keyboard_work`,
+which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
+must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
+the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
+a START or STOP character there (IXON) and Scroll Lock (`KDGKBLED` shows it) stop and
+restart the tty's output, for which a write and `POLL_OUT` wait
+(`TtyPort::output_stopped`, `TtyPort::flow_control`: `TCXONC`),
+and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
+switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
+the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
+`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
 `console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
 `tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
+`VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
+the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
+for the state of the console.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
+the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
+`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+(`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
+as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
-unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
+unregisters on cancellation, and a signal ends it with `EINTR`; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
-(`VT_ACTIVATE`, `VT_GETMODE`, `VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
+(`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
+`VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
 `VT_SETMODE`, `VT_WAITACTIVE`) to the VT layer whichever port backs the
 console: the switch is a logical VT-layer operation, so a serial-backed
 console can switch VTs (#2137). The KD ioctls stay rejected on a
@@ -1873,8 +1988,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 `console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
@@ -1899,10 +2014,15 @@ surface is `MqueueFs`, `MqueueOpenOptions`, `MqueueAttr`,
 effective CPUs are the live online set (`narf_scheduler::online_cpu_set`,
 from AP bring-up), resolved when read, not the scheduler's hot-plug
 counter; a child inherits the root's set at creation.
-`cpuset.mems.effective` is the parent-effective/requested intersection
-and is pushed into the scheduler's per-task allowed-node table on attach
-and every local policy update. Empty requests inherit the parent; an
-explicit request with an empty intersection is rejected.
+`cpuset.mems.effective` is the parent-effective/requested intersection,
+worked out from the live ancestor chain; a request that is empty or has none
+of the parent's nodes inherits the parent, and one that names a node the
+machine does not have is refused. It is pushed into the scheduler's per-task
+allowed-node table on attach and on a write at the task's level or above it.
+Both masks reach the leader and the other threads of a process alike, by their
+Linux ids (`install_process_task_resolver`). A new thread or process is placed
+before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`).
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -1915,10 +2035,13 @@ normalised product `100 * Π (w_level / 100)` down its ancestor chain
 subtree-wide on any level's write, so neither the root's default nor a
 later ancestor write overwrites the leaf. Sibling-sum group-entity
 normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
-shared scheduler quota group per level; members charge it collectively
-and throttle for the rest of the period when quota (+burst carry) is
-spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+shared scheduler quota group per level; members take their time from the
+groups of all levels above them, on however many CPUs they run,
+and throttle on their way to user mode for the rest of the period when quota
+(+burst carry) is
+spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` and
+`nr_bursts`/`burst_usec` in `cpu.stat` and `cpu.stat.local`. Limits on a
+write are those of `tg_set_cfs_bandwidth`. Every `cpu.stat` has Linux's
 `core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
 idle while the members ran, with the same best effort as `usage_usec`.
 `cpu.idle` on any ancestor demotes
@@ -1956,7 +2079,8 @@ transition rejects populated groups and domain-controller conflicts.
 thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
 thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 `CLONE_THREAD` the destination must share the source's threaded domain or the
-call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
+`EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
@@ -1969,12 +2093,16 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+perms)` and `fsids()`, whom the files belong to that it makes. A kernel task
+whose CPUs are the kernel's decision, one bound to a CPU
 or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
-refused move leaves the task charged where it was, whatever the limits there;
-moving a task that exits meanwhile is `ESRCH`.
+`mkdir` over `cgroup.max.depth` or `cgroup.max.descendants` of a cgroup above is
+`EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
+fails leaves the task charged where it was. No controller refuses a move, as in
+Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
+meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -1996,15 +2124,29 @@ source or destination cgroup is outside its namespace. `favordynmods` and
 `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
-`can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
-and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and
-before creating anything, and fail with `EAGAIN` when it is false. It asks
+A new cgroup's directory and interface files belong to who made it
+(`cgroup_kn_set_ugid`), the directory with the mode `mkdir` gave. A chown moves
+only the inode it names: a cgroup is delegated with a chown of its directory and
+of `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`, and its limit
+files stay with its maker. The files of a controller that is enabled later are
+new ones, and belong to who enabled it (`css_populate_dir`). The files' inode
+numbers go with the cgroup.
+
+`can_fork(parent_pid, parent_tid) -> Option<Fork>` is Linux `cgroup_can_fork`:
+fork and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks
+and before creating anything, and fail with `EAGAIN` when it is `None`. It asks
 `ControllerState::can_fork()` of every active controller on every level of the
-creating thread's cgroup up to the root; the pids controller refuses when one
-more task would exceed `pids.max` and counts a `max` event there. The child is
-charged when it joins its cgroup, so concurrent forks may overshoot by at most
-their number. A `CLONE_INTO_CGROUP` child is decided by its target's
-controllers at placement instead.
+creating thread's cgroup up to the root. The pids controller counts the child
+there and then, and refuses when that exceeds `pids.max`; `fork_refused` counts
+the `max` event in `pids.events.local` of that level and in `pids.events` of it
+and those above. `Fork::join_process` and `Fork::join_thread` put the child into
+its creator's cgroup without counting it again, wherever that is by then.
+Dropping the `Fork` takes back what no child used (`cgroup_cancel_fork`).
+
+A write to `cgroup.kill` also reaches the children that are being made:
+`Fork::is_killed()`, asked once the child is in its cgroup, says whether one
+was made there or above since the fork began, and the child then gets the
+SIGKILL before it runs (`cgroup_post_fork`).
 
 Pressure Stall Information is optional. The `cgroup-psi` feature exposes
 `cgroup.pressure` plus `cpu.pressure`, `memory.pressure`, and `io.pressure`;
@@ -2027,9 +2169,11 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`, today a perf event); that is
-`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
-1..=65535); the allocator records it on each charged frame, and the frame's
+make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
+socket); that is `kernel` in `memory.stat`. Every memory cgroup has a
+`MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
+charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
 charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
@@ -2779,8 +2923,10 @@ work (refcount-style) until they too are released.
 `TmpFs` is a distinct Linux-compatible in-memory filesystem instance, rather
 than an alias for unlimited `MemFs`. `TmpFsOptions` parses `size=`,
 `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`, `noswap`, `inode32`,
-`inode64`, `huge=never`, and the allocation policies NARF can truthfully
-honour (`mpol=default|local`). Default block and inode limits are half of
+`inode64`, `huge=never`, and `mpol=`: every policy that Linux `mpol_parse_str`
+takes, over nodes with memory. A new file starts with the mount's policy for all
+its pages, as if `mbind` had set it; a remount changes it for later files, and
+`mpol=default` there changes nothing (`shmem_reconfigure`). Default block and inode limits are half of
 managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
@@ -2920,7 +3066,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -3838,6 +3986,9 @@ matching Linux's connection-level timeout behavior.
   `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
+- `FUSE_CREATE` carries the mode of the new file, less the umask, and the
+  flags `O_RDWR | O_CREAT | O_EXCL`; no `FUSE_SETATTR` follows it. A server
+  that answers it with `ENOSYS` gets `FUSE_MKNOD` from then on.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
   unlink, rmdir, same- and cross-directory rename/link, symlink, open, read,
   write, flush, fsync/fdatasync, extended attributes, access checks,
@@ -4420,6 +4571,13 @@ are installed. That completed projection begins or extends the bounded udev
 replay window and queues one canonical `add` uevent per interface before PID 1,
 so a later systemd-udevd initializes every link before NetworkManager evaluates
 it.
+An event takes its variables from the lines of the device's `uevent` attribute.
+`uevent::uevent_value(text)` makes a string that a device, its firmware or user
+space supplied (an input or HID device's name, an ACPI ID) a value of one line.
+`uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
+the network namespace of its socket: `Initial` all of them; `Untagged`, for another
+namespace that the initial user namespace owns, all but those of the classes `net`
+and `ieee80211`; `Nothing` for the rest.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4461,9 +4619,14 @@ devices share one coldplug window without replaying incomplete early-boot
 kobjects or dropping the graphical master before systemd-udevd starts.
 The perf discovery projection is
 `/sys/bus/event_source/devices/{<core PMUs>,software,narf_trace}`
-(`populate_perf_event_sources`). No core PMU has a `cpumask` file: perf's
-`pmu_is_uncore` treats any PMU with one as uncore and forces system-wide
-counting on it.
+(`populate_perf_event_sources`) and a directory for each PMU in the registry
+(`narf_lib::perf_pmu`), which appears when the PMU registers
+(`publish_perf_pmu`): `type`, `perf_event_mux_interval_ms`, the `format`,
+`events` and `caps` attributes it registered with, and `cpumask` for a PMU that
+several CPUs share, read anew each time. Every PMU has
+`perf_event_mux_interval_ms`; a write takes what `kstrtoint` does and answers
+EINVAL below 1. No core PMU has a `cpumask` file: perf's `pmu_is_uncore` treats
+any PMU with one as uncore and forces system-wide counting on it.
 
 On x86_64 the core PMUs are generated by `sysfs::perf_x86` from the boot
 CPU's identification (`X86PmuIdent`: vendor, family/model, CPUID 0xA,
@@ -4491,17 +4654,28 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
   NUL-padded as Linux's `snprintf` return value leaves it).
 - `caps/`: `pmu_name` from the `intel_pmu_init` model switch (or its
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
-  Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
+  A non-hybrid Ice Lake, Sapphire Rapids or Granite Rapids with
+  `PERF_CAP_METRICS` has `slots` and its `topdown-*` events (`group_events_td`).
+  Other non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
   and the PMU-root `freeze_on_smi` control are not published.
-- Non-Intel: `cpu` (`type` 4) with the architectural raw-event fields.
+- Non-Intel: `cpu` (`type` 4) as `amd_pmu_init` has it: `amd_format_attr`
+  (`event` in `config:0-7,32-35`), the aliases of the family's
+  `amd_event_map` with the 12-bit event number, `caps/max_precise` (0), and
+  `caps/branches`, the depth of the branch records, where the CPU has version 2
+  of them.
 - Every core PMU above, hybrid or not, Intel or not, has the PMU-root
   `rdpmc` control of `x86_pmu_attr_group`, mode 0600.
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `perf_event_mux_interval_ms`, `cpus` (the CPUs it
+counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4571,6 +4745,16 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
+`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+the network namespace was made in, or to the host's root when that one had no
+ids at the time (`nf_conntrack_standalone_init_proc`).
+`/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
+the reader's network namespace (`procfs::net::install_conntrack_count`);
+`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
+`nf_conntrack_tcp_loose` and the timeouts beside it are
+`narf_lib::sysctl::conntrack`, one value for all namespaces.
+`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
+to size. There is nothing for features that connection tracking does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
@@ -4608,7 +4792,8 @@ table. IPv6 socket table headers use Linux's `remote_address` label, including
 derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables.
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
-`MPTcpExt` header/value rows. `/proc/net/snmp6` uses Linux's one-counter-per-line
+`MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
+does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line
 format. Both consume the namespace-scoped SNMP snapshot and leave unavailable
 extended statistics at zero.
 The supported surface and known partial projections are tracked in
@@ -4681,7 +4866,10 @@ firmware backend. Directory enumeration, create, unlink, `uid=`/`gid=`,
 `QueryVariableInfo`-backed `statfs`, stable inode identities, GUID
 case-insensitive lookup, and Linux's default-immutable protection for unknown
 variables are supported. `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` expose and change
-`FS_IMMUTABLE_FL`.
+`FS_IMMUTABLE_FL` through `inode_flags`/`set_inode_flags`, so the VFS asks for
+the owner and `CAP_LINUX_IMMUTABLE`; any other flag is `EOPNOTSUPP`. As a read
+calls the firmware, each user but root gets 100 reads a second, by the real uid
+of whoever opened the file, and waits for more (`efivarfs_file_read`).
 
 An efivarfs mount is rejected when EFI Runtime Services and their persistent
 memory mappings were not installed by the boot path. NARF never substitutes a
@@ -4894,6 +5082,20 @@ decoders are available. The complete compatibility matrix and fixture
 coverage are recorded in
 `drivers/fs/squashfs/SQUASHFS_LINUX_COMPAT_AUDIT.md`.
 
+### 3.12a Network sysctls
+
+`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
+device's, and those that the socket layer registers for itself
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+namespace's; the others hold for the machine, where Linux has them once for each
+network namespace. The initial namespace may write everything, another one the keys
+of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+device that is gone is `ENOENT`; reads are not restricted. `conf` has the
+directories of the devices of the reader's namespace, `all`, `default` and `lo`
+only: `install_device_net(fn(&str) -> Option<u64>)` tells where a device is. A
+device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+namespace only (`ProcFile::net_ns_id`).
+
 ### 3.13 Pid sysctls
 
 `procfs::sys_kernel` owns `kernel.pid_max` and serves `kernel.ns_last_pid`
@@ -4949,8 +5151,12 @@ pub fn register_all();
 pub trait KeyTables: Sync {
     fn keys(&self) -> Arc<dyn ProcFile>;
     fn key_users(&self) -> Arc<dyn ProcFile>;
+    fn charge(&self, uid: u32, bytes: usize) -> bool; // one more key; false: over quota
+    fn uncharge(&self, uid: u32, bytes: usize);
 }
 pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub struct HeldKey;                            // a key held outside the service, in quota
+impl HeldKey { pub fn new(uid: u32, bytes: usize) -> Result<Self, FsError>; } // QuotaExceeded
 pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
 pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
 pub fn persistent_expiry() -> u32;             // boots 259200
@@ -4977,12 +5183,23 @@ impl PerfCallchainUser {
 `callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
 is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
+
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata
 page). Any int is accepted, a negative one included (Linux shifts and widens
 it to an unsigned long, an effectively unlimited allowance); text that is not
 an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
 per online CPU before charging the mapping address space (`userspace/` §3.1).
+
+`kernel.perf_event_max_sample_rate` and `kernel.perf_cpu_time_max_percent` are
+0644 `proc_dointvec_minmax` ints over `narf_lib::perf_limits::LIMITS`, which boot
+at 100000 and 25. The rate is at least 1 and refuses a write (`EINVAL`) while the
+percentage is 0 or 100, which switch the time throttle off with Linux's warning;
+the percentage is 0 to 100, and a write of either recomputes the allowed length
+of a sample. Both can be given on the command line as `sysctl.kernel.*`.
 
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them
@@ -5002,7 +5219,7 @@ file mode allowed) and anything else is `EINVAL`. It boots at **0** and
 user profiles its own tasks in user mode and reads zeros from
 `/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
 `sysctl.kernel.perf_event_paranoid=1` on the kernel command line
-(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+(`do_sysctl_args`; `apply_boot_args` reads this name and the two above) or a write of 1
 lets every user profile the kernel for its own tasks and, at
 `kptr_restrict` 0, read the addresses that takes.
 `kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with
@@ -5192,7 +5409,11 @@ Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
 unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
 `ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
 ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
-on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+on its master key. Every claim on a v2 key is a key in the claiming user's
+quota (`procfs::keys::HeldKey`, `EDQUOT` when it is full; shared with the
+user's `add_key` keys and counted in `/proc/key-users`) until the claim goes.
+Lookups cost the logarithm of the number of keys.
+Key removal wipes the secret; the filesystem's `lock_files`
 then writes back, drops the dentries pinning the key's inodes and evicts every
 one nothing else uses (its key and plaintext page cache go). Inodes still in
 use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,

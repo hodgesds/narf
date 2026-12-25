@@ -127,6 +127,7 @@ impl Jffs2Node {
             mtime_ns: secs_ns(st.mtime).into(),
             has_times: true,
             tracked: true,
+            ..Default::default()
         }
     }
 

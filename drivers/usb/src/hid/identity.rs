@@ -166,6 +166,43 @@ pub(crate) async fn fetch_product_string(xhci: &Xhci, slot_id: u8, index: u8) ->
     decode_usb_string_descriptor(&buf[..n])
 }
 
+/// [`fetch_product_string`] of a device behind any host controller, by the
+/// length first (`usb_string_sub` with `USB_QUIRK_STRING_FETCH_255`).
+pub(crate) async fn device_string(usb: &crate::device::USBDevice, index: u8) -> Option<String> {
+    if index == 0 {
+        return None;
+    }
+    let mut lang = [0u8; 4];
+    let langid = match usb
+        .control_in(0x80, USB_REQ_GET_DESCRIPTOR, 0x0300, 0, &mut lang)
+        .await
+    {
+        Ok(n) if n >= 4 => u16::from_le_bytes([lang[2], lang[3]]),
+        _ => 0x0409,
+    };
+    let value = 0x0300 | u16::from(index);
+    let mut head = [0u8; 2];
+    let n = usb
+        .control_in(0x80, USB_REQ_GET_DESCRIPTOR, value, langid, &mut head)
+        .await
+        .ok()?;
+    let len = usize::from(head[0] & !1);
+    if n < 2 || len < 2 {
+        return None;
+    }
+    let mut buf = [0u8; 255];
+    let n = usb
+        .control_in(0x80, USB_REQ_GET_DESCRIPTOR, value, langid, &mut buf[..len])
+        .await
+        .ok()?;
+    let n = n.min(len) & !1;
+    if n < 2 {
+        return None;
+    }
+    buf[0] = n as u8;
+    decode_usb_string_descriptor(&buf[..n])
+}
+
 /// `usb_get_string`: `GET_DESCRIPTOR(STRING index, langid)` of
 /// `buf.len()` bytes.
 async fn get_string(

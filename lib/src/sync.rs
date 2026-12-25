@@ -17,7 +17,11 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+use crate::tracepoint;
 
 // ──────────────────────────────────────────────────────────────────
 // Spin-wait hook — drain work that a masked spinner would otherwise
@@ -176,21 +180,60 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// The wait for a taken spinlock as `lock:contention_begin` and
+/// `lock:contention_end` report it (Linux `queued_spin_lock_slowpath`). An
+/// acquire that does not wait has no part in it but for one test of a local.
+struct Contention {
+    /// The lock waited for, once its wait was reported.
+    lock: usize,
+    waited: bool,
+}
+
+impl Contention {
+    const NONE: Self = Self {
+        lock: 0,
+        waited: false,
+    };
+
+    /// `lock` is taken: this CPU waits. Only the first call does anything.
+    #[inline(always)]
+    fn begin(&mut self, lock: *const ()) {
+        if !self.waited {
+            self.waited = true;
+            if tracepoint::contention_enabled() {
+                self.lock = lock as usize;
+                tracepoint::contention_begin(self.lock, tracepoint::LCB_F_SPIN);
+            }
+        }
+    }
+
+    /// The lock is this CPU's.
+    #[inline(always)]
+    fn end(self) {
+        if self.lock != 0 {
+            tracepoint::contention_end(self.lock, 0);
+        }
+    }
+}
+
 impl<T: ?Sized> SpinLock<T> {
     /// Acquire the lock. Caller asserts IRQs are enabled via the zero-sized
     /// witness `IrqsEnabled` — a future `frame/` will mint this from the
     /// per-CPU IRQ-state register as proof.
     #[inline]
     pub fn lock(&self, _: IrqsEnabled) -> SpinLockGuard<'_, T, IrqsEnabled> {
+        let mut wait = Contention::NONE;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while self.locked.load(Ordering::Relaxed) {
+                wait.begin(self as *const Self as *const ());
                 spin_loop();
             }
         }
+        wait.end();
         SpinLockGuard {
             lock: self,
             _irq: IrqsEnabled,
@@ -342,6 +385,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         // (see below). Uncontended acquires never do, so they can skip the
         // marker clear — and, crucially, the `current_cpu()` read it needs.
         let mut marked = false;
+        let mut wait = Contention::NONE;
         while self
             .inner
             .locked
@@ -349,6 +393,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             .is_err()
         {
             while self.inner.locked.load(Ordering::Relaxed) {
+                wait.begin(self as *const Self as *const ());
                 spin_loop();
                 spins = spins.wrapping_add(1);
                 if spins & 0xFF == 0 {
@@ -375,9 +420,11 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
                 slot.store(0, Ordering::Release);
             }
         }
+        wait.end();
         IrqSafeSpinLockGuard {
             lock: &self.inner,
             saved,
+            held: HeldLock::take(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -407,6 +454,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             Some(IrqSafeSpinLockGuard {
                 lock: &self.inner,
                 saved,
+                held: HeldLock::take(),
                 _not_send: core::marker::PhantomData,
             })
         } else {
@@ -434,6 +482,7 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
 pub struct IrqSafeSpinLockGuard<'a, T: ?Sized> {
     lock: &'a SpinLock<T>,
     saved: IrqSavedState,
+    held: HeldLock,
     /// `*const ()` is `!Send`; the marker propagates that to the
     /// guard so any future capturing the guard becomes `!Send`.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -467,6 +516,7 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        self.held.release();
         // SAFETY: pairs with `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment
@@ -474,6 +524,61 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
             irq_restore(self.saved);
         }
     }
+}
+
+/// How many locks that disable IRQs each CPU holds. Counted on aarch64 alone: a
+/// system call runs there with IRQs off from its entry on, so that the flag does
+/// not tell a caller that holds a lock from one that may sleep.
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+static IRQ_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
+    [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// A cache line of its own, since every lock of its CPU writes it.
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+#[repr(align(64))]
+struct HeldCount(AtomicU32);
+
+/// A guard's part in the count of its CPU. It keeps the CPU's id, so that taking
+/// the lock and letting it go count on the same one.
+struct HeldLock {
+    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    cpu: usize,
+}
+
+impl HeldLock {
+    /// Call it with IRQs off and the lock taken.
+    #[inline(always)]
+    fn take() -> Self {
+        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        {
+            let cpu = crate::percpu::current_cpu();
+            IRQ_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
+            Self { cpu }
+        }
+        #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+        Self {}
+    }
+
+    /// Call it with IRQs still off.
+    #[inline(always)]
+    fn release(&self) {
+        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        IRQ_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU holds,
+/// or `None` where that is not counted, because there IRQs are off whenever one
+/// is held and on in a system call. Ask with IRQs off.
+#[inline]
+pub fn irq_safe_locks_held() -> Option<u32> {
+    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    {
+        let cpu = crate::percpu::current_cpu();
+        Some(IRQ_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
+    }
+    #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+    None
 }
 
 /// Opaque saved IRQ state — the value stashed by `irq_save_disable`
@@ -676,9 +781,12 @@ impl<T: ?Sized> TicketSpinLock<T> {
     /// needed — an IPI can be taken while spinning.
     #[inline]
     fn wait_for_ticket(&self, ticket: usize) {
+        let mut wait = Contention::NONE;
         while self.now_serving.load(Ordering::Acquire) != ticket {
+            wait.begin(self as *const Self as *const ());
             spin_loop();
         }
+        wait.end();
     }
 
     /// Hand the lock to the next ticket holder.
@@ -846,7 +954,9 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
         // (see below). Uncontended acquires never do, so they can skip the
         // marker clear — and, crucially, the `current_cpu()` read it needs.
         let mut marked = false;
+        let mut wait = Contention::NONE;
         while self.inner.now_serving.load(Ordering::Acquire) != ticket {
+            wait.begin(self as *const Self as *const ());
             spin_loop();
             spins = spins.wrapping_add(1);
             if spins & 0xFF == 0 {
@@ -871,9 +981,11 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
                 slot.store(0, Ordering::Release);
             }
         }
+        wait.end();
         IrqSafeTicketSpinLockGuard {
             lock: &self.inner,
             saved,
+            held: HeldLock::take(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -893,6 +1005,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
             Some(IrqSafeTicketSpinLockGuard {
                 lock: &self.inner,
                 saved,
+                held: HeldLock::take(),
                 _not_send: core::marker::PhantomData,
             })
         } else {
@@ -912,6 +1025,7 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
 pub struct IrqSafeTicketSpinLockGuard<'a, T: ?Sized> {
     lock: &'a TicketSpinLock<T>,
     saved: IrqSavedState,
+    held: HeldLock,
     /// `*const ()` is `!Send`; the marker propagates that to the
     /// guard so any future capturing the guard becomes `!Send`.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -945,6 +1059,7 @@ impl<T: ?Sized> Drop for IrqSafeTicketSpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.release_ticket();
+        self.held.release();
         // SAFETY: pairs with the `irq_save_disable` from the matching lock
         // call; restoring the saved state is always sound.
         // SAFETY: Valid memory or trusted environment

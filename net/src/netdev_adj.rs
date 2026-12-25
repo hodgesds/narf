@@ -25,11 +25,17 @@
 //! sit behind their own short lock, and notifiers run with only rtnl held.
 //! Readers take a copy of the lists (Linux walks them under RCU).
 //!
-//! Not modelled: the `upper_<name>` / `lower_<name>` / `master` sysfs
-//! links (`netdev_adjacent_sysfs_add`), the adjacency `private` pointer
-//! and lockdep's `nested_level`.
+//! The `upper_<name>` / `lower_<name>` / `master` sysfs links
+//! (`netdev_adjacent_sysfs_add`) are made by the filesystem crate, which
+//! [`install_sysfs_links_hook`] tells of a change and which asks
+//! [`sysfs_links`] what a device has.
+//!
+//! Not modelled: the adjacency `private` pointer and lockdep's
+//! `nested_level`.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -289,6 +295,64 @@ fn unlink_neighbour(g: &mut Graph, dev: u32, upper: u32) {
     remove(g, upper, dev, 1, false);
 }
 
+static SYSFS_HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
+
+/// Install what brings the sysfs links of the device named to it up to date.
+pub fn install_sysfs_links_hook(sync: fn(&str)) {
+    *SYSFS_HOOK.lock() = Some(sync);
+}
+
+/// `netdev_adjacent_sysfs_add` / `netdev_adjacent_sysfs_del` on both ends of
+/// a link.
+fn sysfs_sync(names: &[&str]) {
+    let hook = *SYSFS_HOOK.lock();
+    if let Some(sync) = hook {
+        for name in names {
+            sync(name);
+        }
+    }
+}
+
+/// `netdev_adjacent_del_links` / `netdev_adjacent_add_links`: device `dev`
+/// changed its network namespace.
+pub(crate) fn sysfs_resync(dev: &NetIfaceSnapshot) {
+    let mut near = netdev_upper_devs(dev.ifindex);
+    near.extend(netdev_lower_devs(dev.ifindex));
+    for other in near.into_iter().filter_map(crate::iface::lookup_ifindex) {
+        sysfs_sync(&[&dev.name, &other.name]);
+    }
+}
+
+/// The adjacency links in the sysfs directory of device `name`, each with the
+/// device it leads to: `upper_<name>` and `lower_<name>` for its neighbours
+/// in the same network namespace (`netdev_adjacent_is_neigh_list`), and
+/// `master`.
+pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    let Some(dev) = crate::iface::lookup(name) else {
+        return links;
+    };
+    let (upper, lower) = {
+        let g = GRAPH.lock();
+        let upper = list(&g, dev.ifindex, true).to_vec();
+        (upper, list(&g, dev.ifindex, false).to_vec())
+    };
+    for (prefix, adjacent) in [("upper", upper), ("lower", lower)] {
+        for a in adjacent {
+            let Some(other) = crate::iface::lookup_ifindex(a.ifindex) else {
+                continue;
+            };
+            if a.master && prefix == "upper" {
+                links.push((String::from("master"), other.name.clone()));
+            }
+            if other.net_ns_id == dev.net_ns_id {
+                links.push((alloc::format!("{prefix}_{}", other.name), other.name));
+            }
+        }
+    }
+    links
+}
+
 fn changeupper(event: u32, dev: &NetIfaceSnapshot, info: &ChangeUpperInfo) -> i32 {
     nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
         event,
@@ -344,6 +408,7 @@ fn upper_dev_link(
         return Err(-err);
     }
     update_levels(&mut GRAPH.lock(), d, u);
+    sysfs_sync(&[&dev.name, &upper_dev.name]);
     Ok(())
 }
 
@@ -370,6 +435,17 @@ pub fn netdev_master_upper_dev_link(
     upper_dev_link(dev, upper_dev, true)
 }
 
+/// What the notifiers of an unlink hear. On the heap and out of line: the
+/// caller is on the kernel's deepest call path.
+#[inline(never)]
+fn unlink_info(upper_dev: &NetIfaceSnapshot, master: bool) -> Box<ChangeUpperInfo> {
+    Box::new(ChangeUpperInfo {
+        upper_dev: upper_dev.clone(),
+        master,
+        linking: false,
+    })
+}
+
 /// Linux `netdev_upper_dev_unlink`: `NETDEV_PRECHANGEUPPER`, the link goes,
 /// `NETDEV_CHANGEUPPER` (`linking` false; neither can refuse), levels
 /// recomputed.
@@ -377,13 +453,10 @@ pub fn netdev_upper_dev_unlink(dev: &NetIfaceSnapshot, upper_dev: &NetIfaceSnaps
     let _rtnl = crate::rtnl::rtnl_lock();
     let (d, u) = (dev.ifindex, upper_dev.ifindex);
     let master = netdev_master_upper_dev_get(d) == Some(u);
-    let info = ChangeUpperInfo {
-        upper_dev: upper_dev.clone(),
-        master,
-        linking: false,
-    };
+    let info = unlink_info(upper_dev, master);
     changeupper(nn::NETDEV_PRECHANGEUPPER, dev, &info);
     unlink_neighbour(&mut GRAPH.lock(), d, u);
+    sysfs_sync(&[&dev.name, &upper_dev.name]);
     changeupper(nn::NETDEV_CHANGEUPPER, dev, &info);
     update_levels(&mut GRAPH.lock(), d, u);
 }
@@ -478,13 +551,18 @@ pub(crate) fn netdev_unregistered(dev: u32) -> bool {
     for a in node.upper.iter().chain(node.lower.iter()) {
         update_levels(&mut g, a.ifindex, a.ifindex);
     }
+    drop(g);
+    for a in node.upper.iter().chain(node.lower.iter()) {
+        if let Some(other) = crate::iface::lookup_ifindex(a.ifindex) {
+            sysfs_sync(&[&other.name]);
+        }
+    }
     had
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
-    use alloc::string::String;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     const PREFIX: &str = "adjtest";
@@ -606,6 +684,16 @@ mod tests {
             }
             // Master links: first on the list, one per device.
             netdev_master_upper_dev_link(&a, &d).map_err(|_| "master link")?;
+            // The sysfs links of a and of b.
+            let link = |kind: &str, to: &NetIfaceSnapshot| {
+                (alloc::format!("{kind}_{}", to.name), to.name.clone())
+            };
+            let master = (String::from("master"), d.name.clone());
+            if sysfs_links(&a.name) != [master, link("upper", &d), link("upper", &b)]
+                || sysfs_links(&b.name) != [link("upper", &c), link("lower", &a)]
+            {
+                return Err("the sysfs links do not follow the adjacency");
+            }
             if netdev_master_upper_dev_get(a.ifindex) != Some(d.ifindex)
                 || netdev_upper_devs(a.ifindex) != [d.ifindex, b.ifindex]
                 || netdev_master_upper_dev_link(&a, &d) != Err(EEXIST)

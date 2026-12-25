@@ -23,6 +23,8 @@
 //!     `nr_events` (`io_setup`).
 //!   - `mount-max`      — the mounts one mount namespace may hold
 //!     (`propagation::VfsRegistry::survey`).
+//!   - `protected_hardlinks` — whose files `link` may give another name
+//!     (`may_linkat`).
 //!   - `inotify/max_queued_events` — bounds each inotify instance's event
 //!     queue, queueing one `IN_Q_OVERFLOW` record when it is reached.
 //!   - `inotify/max_user_instances`, `inotify/max_user_watches` — what one
@@ -31,6 +33,8 @@
 //!     `fanotify/max_user_marks` — the same for fanotify, but for a group
 //!     that a privileged caller made with `FAN_UNLIMITED_QUEUE` or
 //!     `FAN_UNLIMITED_MARKS`.
+//!   - `epoll/max_user_watches` — how many files the epolls of one user may
+//!     watch in all.
 //!
 //! Accept-and-store, and why — the subsystem exists in every case below
 //! except leases, so these are missing counters rather than missing
@@ -38,8 +42,6 @@
 //!   - `file-max` — needs a global count of open file descriptions.
 //!   - `dentry-state` — read-only computed and stubbed at 0: there is no
 //!     dcache to count.
-//!   - `epoll/max_user_watches` — needs a per-user counter, and the hard part
-//!     is decrementing on every teardown path (`aio-max-nr` needed three).
 //!   - `pipe-user-pages-hard` — needs per-user pipe page accounting. Linux's
 //!     default of 0 means unlimited, so the visible gap is small.
 //!   - `lease-break-time` — `F_SETLEASE` is a stub returning EINVAL; there
@@ -106,14 +108,19 @@ pub static FANOTIFY_MAX_QUEUED_EVENTS: AtomicU64 = AtomicU64::new(16384);
 pub static FANOTIFY_MAX_USER_GROUPS: AtomicU64 = AtomicU64::new(128);
 /// `fs.fanotify.max_user_marks`, [`FROM_RAM`] until it is written.
 pub static FANOTIFY_MAX_USER_MARKS: AtomicU64 = AtomicU64::new(FROM_RAM);
-/// A limit that is still what [`marks_for_ram`] makes of the memory.
+/// A limit that is still what [`marks_for_ram`] or [`epoll_watches_for_ram`]
+/// makes of the memory.
 const FROM_RAM: u64 = u64::MAX;
 /// `fs.mount-max` (`sysctl_mount_max`). Read when a mount tree is attached.
 static MOUNT_MAX: AtomicU64 = AtomicU64::new(100_000);
 /// `fs.aio-max-nr`. Read by `io_setup` in `narf-userspace`.
 pub static AIO_MAX_NR: AtomicU64 = AtomicU64::new(65536);
-static EPOLL_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(1 << 20); // 1 M, Linux default
+/// `fs.epoll.max_user_watches`, [`FROM_RAM`] until it is written.
+pub static EPOLL_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(FROM_RAM);
 static LEASE_BREAK_TIME: AtomicU64 = AtomicU64::new(45);
+/// `fs.protected_hardlinks` (`sysctl_protected_hardlinks`). Off until a boot
+/// script turns it on, as systemd's `50-default.conf` does.
+static PROTECTED_HARDLINKS: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
 
@@ -175,15 +182,37 @@ fn marks_for_ram(ram_pages: u64) -> u64 {
     (ram_pages / 100 * narf_memory::PAGE_SIZE / MARK_COST).clamp(8192, 1_048_576)
 }
 
+/// `eventpoll_init`: one user's epoll watches may take 4% of the memory, each of
+/// them what it does in Linux.
+fn epoll_watches_for_ram(ram_pages: u64) -> u64 {
+    // `EP_ITEM_COST`: `sizeof(struct epitem) + sizeof(struct eppoll_entry)`.
+    const ITEM_COST: u64 = 120 + 64;
+    ram_pages / 25 * narf_memory::PAGE_SIZE / ITEM_COST
+}
+
+/// The pages of memory that the frame allocator has or gave out.
+fn ram_pages() -> u64 {
+    let ram = narf_memory::frame::stats();
+    ram.total.saturating_sub(ram.reserved) as u64
+}
+
 fn marks_limit(cell: &AtomicU64) -> u64 {
     match cell.load(Ordering::Relaxed) {
         FROM_RAM => {
             // Worked out once, as at boot there.
             static MARKS: OnceLock<u64> = OnceLock::new();
-            *MARKS.get_or_init(|| {
-                let ram = narf_memory::frame::stats();
-                marks_for_ram(ram.total.saturating_sub(ram.reserved) as u64)
-            })
+            *MARKS.get_or_init(|| marks_for_ram(ram_pages()))
+        }
+        written => written,
+    }
+}
+
+/// How many files the epolls of one user may watch in all; one more is ENOSPC.
+pub fn epoll_max_user_watches() -> u64 {
+    match EPOLL_MAX_USER_WATCHES.load(Ordering::Relaxed) {
+        FROM_RAM => {
+            static WATCHES: OnceLock<u64> = OnceLock::new();
+            *WATCHES.get_or_init(|| epoll_watches_for_ram(ram_pages()))
         }
         written => written,
     }
@@ -221,6 +250,11 @@ fn write_int(cell: &AtomicU64, value: &str) -> Result<(), FsError> {
     let value = parse_u64_range(value, 0, i32::MAX as u64)?;
     cell.store(value, Ordering::Relaxed);
     Ok(())
+}
+
+/// Whether a hard link to another user's file is restricted (`may_linkat`).
+pub fn protected_hardlinks() -> bool {
+    PROTECTED_HARDLINKS.load(Ordering::Relaxed) != 0
 }
 
 /// System-wide ceiling on the sum of every AIO context's `nr_events`.
@@ -333,6 +367,19 @@ pub fn register_all() {
         perms: 0o644,
     });
 
+    // `namei_sysctls`. LINUX-GAP: `protected_symlinks`, `protected_fifos` and
+    // `protected_regular` are not there.
+    register_sysctl(SysctlEntry {
+        path: "fs/protected_hardlinks",
+        read: || read_u64(&PROTECTED_HARDLINKS),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 0, 1)?;
+            PROTECTED_HARDLINKS.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
     // pipe-max-size: single-pipe buffer ceiling; default 1 MiB.
     // Linux ref: `fs/pipe.c` do_fcntl_setpipe_sz.
     register_sysctl(SysctlEntry {
@@ -423,12 +470,13 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // epoll/max_user_watches: per-uid epoll watch ceiling. Stub.
+    // epoll/max_user_watches: per-uid epoll watch ceiling; default from RAM.
     register_sysctl(SysctlEntry {
         path: "fs/epoll/max_user_watches",
-        read: || read_u64(&EPOLL_MAX_USER_WATCHES),
+        read: || alloc::format!("{}\n", epoll_max_user_watches()),
         write: Some(|s| {
-            let v = parse_u64(s)?;
+            // A `long` that is not negative.
+            let v = parse_u64_range(s, 0, i64::MAX as u64)?;
             EPOLL_MAX_USER_WATCHES.store(v, Ordering::Relaxed);
             Ok(())
         }),
@@ -759,13 +807,49 @@ fn smoke_fs_aio_max_nr_default() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/sys_fs", smoke_fs_aio_max_nr_default);
 
+fn smoke_fs_protected_hardlinks_is_a_switch() -> TestResult {
+    ensure_registered();
+    const PATH: &[&str] = &["sys", "fs", "protected_hardlinks"];
+    let found = PROTECTED_HARDLINKS.load(Ordering::Relaxed);
+    let on = sysctl_write(PATH, b"1\n");
+    let read = sysctl_read(PATH);
+    let past = sysctl_write(PATH, b"2\n");
+    let kept = protected_hardlinks();
+    PROTECTED_HARDLINKS.store(found, Ordering::Relaxed);
+    if !matches!(on, Some(Ok(_))) || read.as_deref() != Some("1\n") {
+        return TestResult::Fail("fs/protected_hardlinks did not take a 1");
+    }
+    if matches!(past, Some(Ok(_))) || !kept {
+        return TestResult::Fail("fs/protected_hardlinks took a 2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_fs",
+    smoke_fs_protected_hardlinks_is_a_switch
+);
+
 fn smoke_fs_epoll_max_user_watches_default() -> TestResult {
     ensure_registered();
-    EPOLL_MAX_USER_WATCHES.store(1048576, Ordering::Relaxed);
-    match sysctl_read(&["sys", "fs", "epoll", "max_user_watches"]) {
-        Some(s) if s == "1048576\n" => TestResult::Pass,
-        _ => TestResult::Fail("fs/epoll/max_user_watches default should be '1048576\\n'"),
+    let watches = ["sys", "fs", "epoll", "max_user_watches"];
+    // 4% of the memory, without bounds.
+    let pages = |bytes: u64| bytes / narf_memory::PAGE_SIZE;
+    if epoll_watches_for_ram(pages(16 << 30)) != 3_734_750 {
+        return TestResult::Fail("the limit does not follow the memory as in Linux");
     }
+    EPOLL_MAX_USER_WATCHES.store(FROM_RAM, Ordering::Relaxed);
+    let limit = sysctl_read(&watches).and_then(|s| s.trim().parse::<u64>().ok());
+    if limit != Some(epoll_watches_for_ram(ram_pages())) || limit == Some(0) {
+        return TestResult::Fail("fs/epoll/max_user_watches has no default from the memory");
+    }
+    let written = sysctl_write(&watches, b"9000");
+    let refused = sysctl_write(&watches, b"9223372036854775808");
+    let now = epoll_max_user_watches();
+    EPOLL_MAX_USER_WATCHES.store(FROM_RAM, Ordering::Relaxed);
+    if !matches!(written, Some(Ok(_))) || !matches!(refused, Some(Err(_))) || now != 9000 {
+        return TestResult::Fail("fs/epoll/max_user_watches does not take a long");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs/sys_fs",

@@ -39,7 +39,8 @@
 //!
 //! LINUX-GAP: `AMDGPU_VM_DELAY_UPDATE` is accepted and ignored. It asks the
 //! kernel to batch the page-table write until the next submission; this
-//! implementation performs CPU updates synchronously with the VA ioctl.
+//! implementation performs CPU updates synchronously with the VA ioctl, so a
+//! delayed UNMAP, CLEAR or REPLACE waits for the space's jobs as well.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -521,6 +522,11 @@ pub struct Mapping {
     pub vm_flags: u32,
 }
 
+/// Mapping records one hold of the records' lock removes. The lock is IRQ-safe,
+/// so a range with many mappings is cleared in such steps; the card gate keeps
+/// other edits of the space out between them.
+const RECORDS_PER_HOLD: usize = 512;
+
 /// Rings an address space tracks jobs on (`amdgpu_cs` ticket ring indices).
 const RINGS: usize = 16;
 
@@ -600,6 +606,20 @@ pub struct VmInner {
     /// every job in this space waits for: Linux's VM update syncs to its
     /// BOs' KERNEL fences, and each job to the VM update.
     kernel_fences: IrqSafeSpinLock<KernelFences>,
+    /// GEM_VA edits that wait for this space's jobs ([`EditHold`]).
+    edits: core::sync::atomic::AtomicU32,
+}
+
+/// Keeps new submissions of one address space out while an edit waits for the
+/// earlier ones, as Linux's edit does with the VM root's reservation. Take it
+/// before the card's gate: a submission looks for it under the gate.
+struct EditHold<'a>(&'a VmInner);
+impl Drop for EditHold<'_> {
+    fn drop(&mut self) {
+        self.0
+            .edits
+            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl core::ops::Deref for VmState {
@@ -637,6 +657,27 @@ impl Drop for Rebind {
 /// How long [`relocate`] waits for the buffer's jobs and fences before it
 /// refuses the move `Busy`.
 pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
+
+/// Wait for `fences` under the placement gate: `Busy` once `deadline` passed,
+/// `Canceled` once a reset waits for that gate.
+async fn settle(
+    card: u32,
+    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    deadline: u64,
+) -> Result<(), FsError> {
+    for fence in fences {
+        while !fence.is_signalled() {
+            if crate::amdgpu_cs::resetting(card) {
+                return Err(FsError::Canceled);
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(FsError::Busy);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+        }
+    }
+    Ok(())
+}
 
 /// Move a BO and rebind every registered VM which maps it. Waiting occurs
 /// before releasing any address lease; cancellation leaves mappings
@@ -733,18 +774,15 @@ pub(crate) async fn relocate(
     if engine_move {
         // Async move: wait only for KERNEL fences — a clear still landing,
         // a prior move — never for the jobs still reading the source.
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
+            deadline,
+        )
+        .await?;
     } else {
         if let Some(engine) = crate::amdgpu_cs::submitter(card) {
             for &ticket in &jobs {
@@ -762,18 +800,15 @@ pub(crate) async fn relocate(
         } else if !jobs.is_empty() {
             return Err(FsError::NoDevice);
         }
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep),
+            deadline,
+        )
+        .await?;
     }
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
@@ -1032,8 +1067,11 @@ impl VmInner {
                 .collect()
         };
         let mut closed = closed;
+        // After a reset the engine that ran the job is gone, and the one that
+        // replaced it knows that the job was stopped.
         closed.retain(|(_, r)| {
             r.ticket() == 0
+                || engine.gone(r.ticket())
                 || r.engine
                     .upgrade()
                     .is_some_and(|engine| engine.gone(r.ticket()))
@@ -1157,6 +1195,34 @@ impl VmInner {
         state.clear_at == Some(narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch())
     }
 
+    fn hold_submissions(&self) -> EditHold<'_> {
+        self.edits
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        EditHold(self)
+    }
+
+    /// Whether an edit keeps new submissions of this space out.
+    pub(crate) fn editing(&self) -> bool {
+        self.edits.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    /// Wait until no edit keeps new submissions out. Says whether one did.
+    /// `Restart` if the calling task has a signal to take or must freeze.
+    pub(crate) async fn edits_done(&self) -> Result<bool, FsError> {
+        let mut waited = false;
+        while self.editing() {
+            waited = true;
+            let sleep = crate::amdgpu_fence_navi22::wait_change(
+                crate::amdgpu_fence_navi22::change_sequence(),
+                narf_time::monotonic_ns().saturating_add(100_000),
+            );
+            narf_filesystem::killable::interruptible(sleep)
+                .await
+                .ok_or(FsError::Restart)?;
+        }
+        Ok(waited)
+    }
+
     /// All independent execution timelines which may still use this VM.
     pub fn last_jobs(&self) -> Vec<u64> {
         self.last_job
@@ -1191,6 +1257,7 @@ impl VmInner {
             last_job: [const { core::sync::atomic::AtomicU64::new(0) }; RINGS],
             pasid: IrqSafeSpinLock::new(None),
             tlb_seq: core::sync::atomic::AtomicU64::new(0),
+            edits: core::sync::atomic::AtomicU32::new(0),
             owner: core::sync::atomic::AtomicU64::new(0),
             kernel_fences: IrqSafeSpinLock::new(KernelFences::default()),
         }
@@ -1295,28 +1362,25 @@ impl VmInner {
                 object,
             })
         });
-        let removed = {
-            let mut g = self.mappings.lock();
-            let map = g.get_or_insert_with(BTreeMap::new);
-            let removed = if replace {
-                Self::clear_range(map, mapping.va, mapping.size)
-            } else if Self::overlaps(map, mapping.va, mapping.size) {
-                // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is
-                // the op that asks for one to be dropped.
-                return Err(FsError::InvalidData);
-            } else {
-                Vec::new()
-            };
-            // An already-fenced BO may become visible without any new fence
-            // publication. CLEAR and UNMAP only remove objects or split aliases.
-            if object.is_some() {
-                self.kernel_fences.lock().invalidate();
-            }
-            map.insert(mapping.va, Entry { mapping, object });
-            removed
-        };
-        let any = !removed.is_empty();
-        self.release_removed(removed, any);
+        if replace {
+            // Their entries are gone already (`dematerialise`).
+            let removed = self.clear(mapping.va, mapping.size);
+            let any = !removed.is_empty();
+            self.release_removed(removed, any);
+        }
+        let mut g = self.mappings.lock();
+        let map = g.get_or_insert_with(BTreeMap::new);
+        // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is the op
+        // that asks for one to be dropped.
+        if Self::overlaps(map, mapping.va, mapping.size) {
+            return Err(FsError::InvalidData);
+        }
+        // An already-fenced BO may become visible without any new fence
+        // publication. CLEAR and UNMAP only remove objects or split aliases.
+        if object.is_some() {
+            self.kernel_fences.lock().invalidate();
+        }
+        map.insert(mapping.va, Entry { mapping, object });
         Ok(())
     }
 
@@ -1325,7 +1389,11 @@ impl VmInner {
     /// the remainder, its offset advanced for the right-hand piece, so the
     /// record still covers every entry left in the tables (the caller
     /// clears exactly the requested range's entries) and keeps its buffer.
-    /// Returns the removed records' buffers, for the caller to release.
+    ///
+    /// Looks at the mappings of the range only, as `amdgpu_vm_it_iter_first`
+    /// does, and takes the first [`RECORDS_PER_HOLD`] of them: [`Self::clear`]
+    /// takes them all. Returns the removed records' buffers, for the caller to
+    /// release.
     fn clear_range(
         map: &mut BTreeMap<u64, Entry>,
         va: u64,
@@ -1333,9 +1401,15 @@ impl VmInner {
     ) -> Vec<alloc::sync::Arc<MappedObject>> {
         let end = va.saturating_add(size);
         let mut removed = Vec::new();
+        // Records do not overlap: besides those that start inside the range,
+        // only the last one before it can reach in.
         let doomed: Vec<u64> = map
-            .iter()
-            .filter(|(_, e)| e.mapping.va < end && va < e.mapping.va.saturating_add(e.mapping.size))
+            .range(..va)
+            .next_back()
+            .filter(|(_, e)| va < e.mapping.va.saturating_add(e.mapping.size))
+            .into_iter()
+            .chain(map.range(va..end))
+            .take(RECORDS_PER_HOLD)
             .map(|(k, _)| *k)
             .collect();
         for k in doomed {
@@ -1382,22 +1456,37 @@ impl VmInner {
     fn unmap(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
         let mut g = self.mappings.lock();
         let map = g.get_or_insert_with(BTreeMap::new);
-        // UNMAP names an existing mapping exactly; Linux answers -ENOENT when
-        // no mapping starts there.
-        let removed = match map.get(&va).map(|e| e.mapping) {
-            Some(m) if m.size == size => map.remove(&va),
-            Some(_) => return Err(FsError::InvalidData),
-            None => return Err(FsError::NotFound),
-        };
+        Self::check_unmap(map, va, size)?;
+        let removed = map.remove(&va);
         Ok(removed.and_then(|e| e.object).into_iter().collect())
+    }
+
+    /// UNMAP names an existing mapping exactly; Linux answers -ENOENT when
+    /// no mapping starts there.
+    fn check_unmap(map: &BTreeMap<u64, Entry>, va: u64, size: u64) -> Result<(), FsError> {
+        match map.get(&va) {
+            Some(e) if e.mapping.size == size => Ok(()),
+            Some(_) => Err(FsError::InvalidData),
+            None => Err(FsError::NotFound),
+        }
     }
 
     /// `amdgpu_vm_bo_clear_mappings` for `AMDGPU_VA_OP_CLEAR`: as `unmap`,
     /// the removed buffers are the caller's to release after `retire_range`.
-    fn clear(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
-        let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
-        Ok(Self::clear_range(map, va, size))
+    /// The lock is dropped after every [`RECORDS_PER_HOLD`] records; what a
+    /// step puts back lies outside the range, so the steps end.
+    fn clear(&self, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
+        let mut removed = Vec::new();
+        loop {
+            let mut g = self.mappings.lock();
+            let map = g.get_or_insert_with(BTreeMap::new);
+            if size == 0 || !Self::overlaps(map, va, size) {
+                return removed;
+            }
+            let step = Self::clear_range(map, va, size);
+            drop(g);
+            removed.extend(step);
+        }
     }
 
     /// `amdgpu_vm_clear_freed` and then the BO references: count the removal
@@ -1408,10 +1497,7 @@ impl VmInner {
     /// keep a running shader's translation valid. MAP rollback only removes
     /// a fresh range that was never admitted for submission.
     fn retire_range(&self, va: u64, size: u64, removed: Vec<alloc::sync::Arc<MappedObject>>) {
-        if !removed.is_empty() {
-            self.tlb_seq
-                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        }
+        // Counts what it clears.
         self.dematerialise(va, size);
         self.release(removed);
     }
@@ -1562,21 +1648,26 @@ pub fn dispatch(
         Some(card) => Some(crate::amdgpu_gem::try_placement_live(card)?.ok_or(FsError::Busy)?),
         None => None,
     };
-    if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
-        for ticket in jobs {
-            if !engine.gone(ticket) {
-                return Err(engine.error(ticket).unwrap_or(FsError::Busy));
-            }
+    if let Some((card, _)) = unfinished_jobs(vm, &bytes) {
+        if crate::amdgpu_cs::submitter(card).is_none() {
+            return Err(FsError::NoDevice);
         }
+        return Err(FsError::Busy);
     }
     dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
 }
 
 /// User ioctl path parks for relocation admission and, for destructive
 /// updates, the VM's outstanding jobs before editing live page tables.
-/// Input-fence syncobjs park before placement admission, allowing their
-/// producers to submit. The admitted destructive edit then samples all VM
-/// jobs, including any published while those input fences were pending.
+/// Input-fence syncobjs park before the edit keeps submissions out, allowing
+/// their producers to submit. A destructive edit then samples all VM jobs,
+/// including any published while those input fences were pending.
+///
+/// How the jobs end does not matter, as in Linux (`amdgpu_sync_wait`): the
+/// edit is made once the hardware is done with them, by itself or by a reset.
+/// Card loss, or a signal that the task takes first, ends the wait without it.
+/// While it waits, this address space gets no new jobs and the rest of the
+/// card goes on.
 pub async fn dispatch_async(
     cmd: u32,
     arg: usize,
@@ -1604,38 +1695,40 @@ pub async fn dispatch_async(
     if let Err(error) = wait_input_fences(&fences, vm.card()).await {
         return Some(Err(error));
     }
-    let _placement = match vm.card() {
-        Some(card) => match crate::amdgpu_gem::lock_placement_live(card).await {
-            Ok(guard) => Some(guard),
-            Err(error) => return Some(Err(error)),
-        },
-        None => None,
-    };
-    Some(
-        async {
-            // Producers could publish jobs during the input-fence wait.
-            // Sample only after admission, retained through the actual edit.
-            if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
-                let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
-                for ticket in jobs {
-                    if engine.gone(ticket) {
-                        continue;
-                    }
-                    let result = engine.wait(ticket, deadline).await;
-                    // A failed fence can wake its clients before hardware has
-                    // stopped using the mapping. Only retirement permits edits.
-                    // Conversely, a completed queue reset may retire an errored
-                    // job: allow cleanup in that case.
-                    if !engine.gone(ticket) {
-                        result?;
-                        return Err(engine.error(ticket).unwrap_or(FsError::Busy));
-                    }
-                }
-            }
-            dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
+    // Refuse a bad request before it waits for any job.
+    if let Err(error) = check_request(&bytes, vm, gem) {
+        return Some(Err(error));
+    }
+    let _hold = vm.hold_submissions();
+    loop {
+        let placement = match vm.card() {
+            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+                Ok(guard) => Some(guard),
+                Err(error) => return Some(Err(error)),
+            },
+            None => None,
+        };
+        // Sample only after admission, retained through the actual edit: a
+        // submission that had the gate before the hold has published its job.
+        let Some((card, jobs)) = unfinished_jobs(vm, &bytes) else {
+            return Some(dispatch_inner(&bytes, vm, gem, syncobjs, &fences));
+        };
+        // Others submit meanwhile, and a reset may need the gate.
+        drop(placement);
+        if let Err(error) = crate::amdgpu_cs::wait_gone(card, &jobs).await {
+            return Some(Err(error));
         }
-        .await,
-    )
+    }
+}
+
+/// The jobs that [`mapping_dependencies`] names, unless all of them are gone.
+/// A failed fence wakes its clients before the hardware has stopped using the
+/// mapping, so only that permits the edit.
+fn unfinished_jobs(vm: &VmState, bytes: &[u8]) -> Option<(u32, Vec<u64>)> {
+    mapping_dependencies(vm, bytes).filter(|(card, jobs)| {
+        crate::amdgpu_cs::submitter(*card)
+            .is_none_or(|engine| !jobs.iter().all(|&ticket| engine.gone(ticket)))
+    })
 }
 
 /// Linux `amdgpu_vm_clear_freed` collects same-VM submissions, and
@@ -1643,31 +1736,17 @@ pub async fn dispatch_async(
 /// Placement admission covers sampling through mutation, excluding new CS
 /// publication (including `note_job`), VA edits and relocation. MAP adds a
 /// disjoint range and does not need to drain work already using other ranges.
-struct MappingDependencies {
-    engine: Arc<dyn crate::amdgpu_cs::Submitter>,
-    jobs: Vec<u64>,
-}
-
-fn mapping_dependencies(
-    vm: &VmState,
-    bytes: &[u8],
-) -> Result<Option<MappingDependencies>, FsError> {
+/// `None` if the request waits for no job.
+fn mapping_dependencies(vm: &VmState, bytes: &[u8]) -> Option<(u32, Vec<u64>)> {
     let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if !matches!(
         operation,
         uapi::AMDGPU_VA_OP_UNMAP | uapi::AMDGPU_VA_OP_CLEAR | uapi::AMDGPU_VA_OP_REPLACE
     ) {
-        return Ok(None);
+        return None;
     }
-    let Some(card) = vm.card() else {
-        return Ok(None);
-    };
     let jobs = vm.last_jobs();
-    if jobs.is_empty() {
-        return Ok(None);
-    }
-    let engine = crate::amdgpu_cs::submitter(card).ok_or(FsError::NoDevice)?;
-    Ok(Some(MappingDependencies { engine, jobs }))
+    (!jobs.is_empty()).then_some((vm.card()?, jobs))
 }
 
 fn copy_va_request(cmd: u32, arg: usize) -> Result<Vec<u8>, FsError> {
@@ -1760,6 +1839,43 @@ async fn wait_input_fences(
     }
 }
 
+/// The checks of a request that need no job to end. Returns its address
+/// without the hole.
+fn check_request(
+    bytes: &[u8],
+    vm: &VmState,
+    gem: &crate::amdgpu_gem::GemState,
+) -> Result<u64, FsError> {
+    let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let va_raw = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let va = validate_va(&vm.geometry, va_raw, size, flags)?;
+    // The operation is checked after the address, as Linux checks it.
+    match operation {
+        uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE => {
+            // A mapping must name a live buffer in THIS open's table, and must
+            // fit inside it: `offset + size` past the end would map pages the
+            // buffer does not own. A PRT range names no buffer.
+            let len = if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 {
+                None
+            } else {
+                Some(gem.object(handle).ok_or(FsError::InvalidData)?.byte_len)
+            };
+            verify_parameters(len, va, offset, size)?;
+        }
+        uapi::AMDGPU_VA_OP_UNMAP => {
+            let mut mappings = vm.mappings.lock();
+            VmInner::check_unmap(mappings.get_or_insert_with(BTreeMap::new), va, size)?;
+        }
+        uapi::AMDGPU_VA_OP_CLEAR => verify_parameters(None, va, 0, size)?,
+        _ => return Err(FsError::InvalidData),
+    }
+    Ok(va)
+}
+
 fn dispatch_inner(
     bytes: &[u8],
     vm: &VmState,
@@ -1770,7 +1886,6 @@ fn dispatch_inner(
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let va_raw = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
     let offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
     let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
     let (
@@ -1794,16 +1909,8 @@ fn dispatch_inner(
         return Err(FsError::Busy);
     }
 
-    let va = validate_va(&vm.geometry, va_raw, size, flags)?;
-
-    // The operation is checked after the address, as Linux checks it.
-    match operation {
-        uapi::AMDGPU_VA_OP_MAP
-        | uapi::AMDGPU_VA_OP_UNMAP
-        | uapi::AMDGPU_VA_OP_CLEAR
-        | uapi::AMDGPU_VA_OP_REPLACE => {}
-        _ => return Err(FsError::InvalidData),
-    }
+    // Again after a wait: another edit or a closed handle may have come first.
+    let va = check_request(bytes, vm, gem)?;
 
     match operation {
         // amdgpu_gem_va_ioctl: a PRT range names no buffer (the handle is
@@ -1813,9 +1920,9 @@ fn dispatch_inner(
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE
             if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 =>
         {
-            verify_parameters(None, va, offset, size)?;
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
             if replace {
+                vm.check_span(va, size)?;
                 vm.dematerialise(va, size);
             }
             let mapping = Mapping {
@@ -1833,11 +1940,7 @@ fn dispatch_inner(
             }
         }
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE => {
-            // A mapping must name a live buffer in THIS open's table, and must
-            // fit inside it: `offset + size` past the end would map pages the
-            // buffer does not own.
             let object = gem.object(handle).ok_or(FsError::InvalidData)?;
-            verify_parameters(Some(object.byte_len), va, offset, size)?;
             // The buffer's bytes are not known to be its own. A clear given
             // up later stops the space's jobs (`VmInner::clear_abandoned`).
             if object.clear_abandoned() {
@@ -1848,6 +1951,7 @@ fn dispatch_inner(
                 // REPLACE drops whatever it covers, so the old translations
                 // must go before the new ones are written — otherwise a page
                 // the old mapping owned stays reachable under the new one.
+                vm.check_span(va, size)?;
                 vm.dematerialise(va, size);
             }
             let mapping = Mapping {
@@ -1891,8 +1995,7 @@ fn dispatch_inner(
             vm.retire_range(va, size, removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
-            verify_parameters(None, va, 0, size)?;
-            let removed = vm.clear(va, size)?;
+            let removed = vm.clear(va, size);
             vm.retire_range(va, size, removed);
         }
         _ => unreachable!("operation validated above"),
@@ -2049,7 +2152,8 @@ impl PageTable {
         while (1u64 << order) < pages {
             order += 1;
         }
-        let frame = narf_memory::frame::alloc_pages_on(0, order).map_err(|_| FsError::NoSpace)?;
+        let frame =
+            narf_memory::frame::alloc_pages_on(0, order).map_err(|_| FsError::OutOfMemory)?;
         let mut table = PageTable {
             phys: frame.start_address().raw(),
             order,
@@ -2080,7 +2184,7 @@ impl PageTable {
         let memory = heap
             .pool
             .reserve_aligned(bytes, GPU_PAGE_SIZE)
-            .map_err(|_| FsError::NoSpace)?;
+            .map_err(|_| FsError::OutOfMemory)?;
         let device = memory
             .address()
             .checked_sub(heap.fb_base)
@@ -2236,6 +2340,11 @@ fn make_pde(table_phys: u64) -> Result<u64, FsError> {
 /// of tables, enough for 8 GiB of mappings at 4 KiB granularity.
 const MAX_TABLES: u64 = 4096;
 
+/// Pages one hold of the table locks writes: a leaf table's worth. The locks
+/// are IRQ-safe, so a long range is written and cleared in such steps; the
+/// card gate keeps other edits of the space out between them.
+const PAGES_PER_HOLD: usize = 512;
+
 /// Leaf PTE fragments as in Linux amdgpu_vm_pt.c (amdgpu_vm_fragment,
 /// ecd997b0189a). Bound each fragment to a single NARF leaf table, mapping,
 /// and retained physical run. Use base pages for scatter/gather and sparse VA.
@@ -2302,35 +2411,56 @@ impl VmInner {
         system: bool,
         bo_flags: u64,
     ) -> Result<(), FsError> {
+        self.check_span(mapping.va, mapping.size)?;
         let geometry = self.geometry;
         let flags = geometry
             .format
             .pte_flags(base_flags(system), mapping.vm_flags, bo_flags);
-        let mut root_guard = self.root.lock();
-        let mut tables = self.tables.lock();
-        let heap = self.heap_for(root_guard.as_ref())?;
-        let result = (|| {
-            if root_guard.is_none() {
-                *root_guard = Some(Node {
-                    table: PageTable::new(&geometry, geometry.root_level, heap.as_ref())?,
-                    children: BTreeMap::new(),
-                    live: 0,
-                });
-                *tables += 1;
+        let mut entries = mapping_ptes(geometry, mapping, address, flags);
+        loop {
+            let mut root_guard = self.root.lock();
+            let mut tables = self.tables.lock();
+            let heap = self.heap_for(root_guard.as_ref())?;
+            let more = (|| {
+                if root_guard.is_none() {
+                    *root_guard = Some(Node {
+                        table: PageTable::new(&geometry, geometry.root_level, heap.as_ref())?,
+                        children: BTreeMap::new(),
+                        live: 0,
+                    });
+                    *tables += 1;
+                }
+                self.materialise_pages(&mut root_guard, &mut tables, heap.as_ref(), &mut entries)
+            })();
+            if let Some(heap) = &heap {
+                commit(heap);
             }
-            self.materialise_pages(
-                &mut root_guard,
-                &mut tables,
-                heap.as_ref(),
-                mapping,
-                address,
-                flags,
-            )
-        })();
-        if let Some(heap) = &heap {
-            commit(heap);
+            if !more? {
+                return Ok(());
+            }
         }
-        result
+    }
+
+    /// Refuse a range that needs more than [`MAX_TABLES`] tables by itself,
+    /// before anything is changed for it. A PRT range has no buffer to bound
+    /// it.
+    fn check_span(&self, va: u64, size: u64) -> Result<(), FsError> {
+        let last = va.saturating_add(size.saturating_sub(1));
+        // Below the root, one table for every directory entry the range is
+        // under.
+        let below: u64 = self
+            .geometry
+            .levels()
+            .filter(|&level| level != Level::Ptb)
+            .map(|level| {
+                let shift = GPU_PAGE_SHIFT + self.geometry.level_shift(level);
+                (last >> shift) - (va >> shift) + 1
+            })
+            .sum();
+        if below >= MAX_TABLES {
+            return Err(FsError::OutOfMemory);
+        }
+        Ok(())
     }
 
     /// The heap new tables of this space go to: the root's placement once a
@@ -2385,18 +2515,20 @@ impl VmInner {
         }
     }
 
+    /// Write the next [`PAGES_PER_HOLD`] of `entries`; false once none is left.
     fn materialise_pages(
         &self,
         root_guard: &mut Option<Node>,
         tables: &mut u64,
         heap: Option<&TableHeap>,
-        mapping: &Mapping,
-        address: &dyn Fn(u64) -> Option<(u64, u64)>,
-        flags: u64,
-    ) -> Result<(), FsError> {
+        entries: &mut dyn Iterator<Item = Result<(u64, u64), FsError>>,
+    ) -> Result<bool, FsError> {
         let geometry = self.geometry;
         let levels: Vec<Level> = geometry.levels().collect();
-        for entry in mapping_ptes(geometry, mapping, address, flags) {
+        for _ in 0..PAGES_PER_HOLD {
+            let Some(entry) = entries.next() else {
+                return Ok(false);
+            };
             let (va, pte) = entry?;
 
             // Descend, creating each missing directory and linking it into its
@@ -2407,7 +2539,7 @@ impl VmInner {
                 let index = geometry.index_at(va, level);
                 if !node.children.contains_key(&index) {
                     if *tables >= MAX_TABLES {
-                        return Err(FsError::NoSpace);
+                        return Err(FsError::OutOfMemory);
                     }
                     let child = PageTable::new(&geometry, child_level, heap)?;
                     let pde = child.pde()?;
@@ -2433,7 +2565,7 @@ impl VmInner {
             unsafe { node.table.write(leaf, pte) };
             node.live += 1;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Rewrite an existing mapping after a coordinated move. Its directories
@@ -2450,26 +2582,30 @@ impl VmInner {
             geometry
                 .format
                 .pte_flags(base_flags(placement.system), mapping.vm_flags, bo_flags);
-        let root = self.root.lock();
         let levels: Vec<Level> = geometry.levels().collect();
         let address = |offset| placement.locate(offset);
-        for entry in mapping_ptes(geometry, mapping, &address, flags) {
-            let (va, pte) = entry.expect("relocation validates destination addresses");
-            let mut node = root
-                .as_ref()
-                .expect("mapped VM retains root during relocation");
-            for window in levels.windows(2) {
-                node = node
-                    .children
-                    .get(&geometry.index_at(va, window[0]))
-                    .expect("relocation retains existing page tables");
+        let mut entries = mapping_ptes(geometry, mapping, &address, flags).peekable();
+        while entries.peek().is_some() {
+            let root = self.root.lock();
+            for entry in entries.by_ref().take(PAGES_PER_HOLD) {
+                let (va, pte) = entry.expect("relocation validates destination addresses");
+                let mut node = root
+                    .as_ref()
+                    .expect("mapped VM retains root during relocation");
+                for window in levels.windows(2) {
+                    node = node
+                        .children
+                        .get(&geometry.index_at(va, window[0]))
+                        .expect("relocation retains existing page tables");
+                }
+                // SAFETY: existing page table and geometry-bounded leaf index;
+                // the card gate excludes other edits and the placement lease
+                // owns the page.
+                unsafe { node.table.write(geometry.index_at(va, Level::Ptb), pte) };
             }
-            // SAFETY: existing page table and geometry-bounded leaf index;
-            // all GPU users are idle and the placement lease owns the page.
-            unsafe { node.table.write(geometry.index_at(va, Level::Ptb), pte) };
-        }
-        if let Some(heap) = self.committed_heap(root.as_ref()) {
-            commit(&heap);
+            if let Some(heap) = self.committed_heap(root.as_ref()) {
+                commit(&heap);
+            }
         }
     }
 
@@ -2502,87 +2638,175 @@ impl VmInner {
     }
 
     /// Restore the invalid pattern over `[va, va+size)` and free directories
-    /// that no longer hold anything.
+    /// that no longer hold anything. The work follows the tables that exist,
+    /// not the size of the range, and one hold of the locks covers one leaf
+    /// table. Entries that were live, a PRT range's too, count in the TLB
+    /// sequence, as Linux flushes for every mapping `amdgpu_vm_clear_freed`
+    /// clears.
     fn dematerialise(&self, va: u64, size: u64) {
-        let geometry = self.geometry;
         let pages = size / GPU_PAGE_SIZE;
         if pages == 0 {
             return;
         }
-        let mut freed = Vec::new();
+        let geometry = self.geometry;
+        let levels: Vec<Level> = geometry.levels().collect();
+        let first = va / GPU_PAGE_SIZE;
+        let last = first + (pages - 1);
         {
+            let root_guard = self.root.lock();
+            let Some(root) = root_guard.as_ref() else {
+                return;
+            };
+            Self::split_fragment(&geometry, root, va);
+            Self::split_fragment(&geometry, root, va + size);
+            if let Some(heap) = self.committed_heap(Some(root)) {
+                commit(&heap);
+            }
+        }
+        let mut freed = Vec::new();
+        let mut cleared = false;
+        let mut next = Some(first);
+        while let Some(page) = next {
             let mut root_guard = self.root.lock();
             let mut tables = self.tables.lock();
             let heap = self.committed_heap(root_guard.as_ref());
             let Some(root) = root_guard.as_mut() else {
-                return;
+                break;
             };
-            let levels: Vec<Level> = geometry.levels().collect();
-
-            Self::split_fragment(&geometry, root, va);
-            Self::split_fragment(&geometry, root, va + size);
-            for page in 0..pages {
-                let va = va + page * GPU_PAGE_SIZE;
-                Self::clear_one(&geometry, root, &levels, 0, va, &mut tables, &mut freed);
-            }
+            next = match Self::next_leaf(&geometry, root, &levels, page, last) {
+                Some(from) => {
+                    let to = last.min(from | ((1 << geometry.block_size) - 1));
+                    cleared |= Self::clear_leaf(
+                        &geometry,
+                        root,
+                        &levels,
+                        from,
+                        to,
+                        &mut tables,
+                        &mut freed,
+                    );
+                    (to < last).then_some(to + 1)
+                }
+                None => None,
+            };
             if root.live == 0 {
                 *tables -= 1;
                 freed.extend(root_guard.take());
+                next = None;
             }
             if let Some(heap) = heap {
                 commit(&heap);
             }
         }
+        if cleared {
+            self.tlb_seq
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
         // The tables a running job may still walk outlive it.
         self.release(freed);
     }
 
-    /// Clear one leaf and unwind, freeing any directory left empty. Recursive
-    /// so the unwind happens on the way back up, which is the only point at
-    /// which a parent knows whether its child became empty.
-    fn clear_one(
+    /// The first page from `page` to `last` whose leaf table exists. A
+    /// directory with nothing further below it is stepped over as a whole,
+    /// as `amdgpu_vm_pt_next_dfs` visits existing tables only.
+    fn next_leaf(
         geometry: &Geometry,
-        node: &mut Node,
+        root: &Node,
         levels: &[Level],
-        depth: usize,
-        va: u64,
+        mut page: u64,
+        last: u64,
+    ) -> Option<u64> {
+        'walk: while page <= last {
+            let mut node = root;
+            // log2 of the pages `node` covers; the root covers all of them.
+            let mut span = None;
+            for &level in levels.iter().take_while(|&&level| level != Level::Ptb) {
+                let shift = geometry.level_shift(level);
+                let index = geometry.index_at(page * GPU_PAGE_SIZE, level);
+                match node.children.range(index..).next() {
+                    Some((&found, child)) => {
+                        if found > index {
+                            page = ((page >> shift) - index + found) << shift;
+                        }
+                        node = child;
+                        span = Some(shift);
+                    }
+                    None => {
+                        let span = span?;
+                        page = ((page >> span) + 1) << span;
+                        continue 'walk;
+                    }
+                }
+            }
+            return (page <= last).then_some(page);
+        }
+        None
+    }
+
+    /// Clear pages `first..=last` of the one leaf table that holds them, then
+    /// unwind towards the root: only once a child is done does its parent
+    /// know whether it became empty. Returns whether an entry was live.
+    fn clear_leaf(
+        geometry: &Geometry,
+        root: &mut Node,
+        levels: &[Level],
+        first: u64,
+        last: u64,
         tables: &mut u64,
         freed: &mut Vec<Node>,
-    ) {
-        let level = levels[depth];
-        let index = geometry.index_at(va, level);
-        if level == Level::Ptb {
-            // SAFETY: `index` is masked to the table's entry count.
-            let current = unsafe { node.table.read(index) };
-            // A PRT entry is live without VALID (`materialise` counted it).
-            let prt = match geometry.format {
-                PteFormat::Nv10 => PTE_PRT,
-                PteFormat::Gfx12 => PTE_PRT_GFX12,
+    ) -> bool {
+        let va = first * GPU_PAGE_SIZE;
+        let Some((_, directories)) = levels.split_last() else {
+            return false;
+        };
+        let mut leaf = &mut *root;
+        for &level in directories {
+            let Some(child) = leaf.children.get_mut(&geometry.index_at(va, level)) else {
+                return false;
             };
+            leaf = child;
+        }
+        // A PRT entry is live without VALID (`materialise` counted it).
+        let prt = match geometry.format {
+            PteFormat::Nv10 => PTE_PRT,
+            PteFormat::Gfx12 => PTE_PRT_GFX12,
+        };
+        let start = geometry.index_at(va, Level::Ptb);
+        let end = geometry.index_at(last * GPU_PAGE_SIZE, Level::Ptb);
+        let mut cleared = 0;
+        for index in start..=end {
+            // SAFETY: `index_at` masks both ends to the table's entry count.
+            let current = unsafe { leaf.table.read(index) };
             if current & (PTE_VALID | prt) == 0 {
-                return;
+                continue;
             }
             // SAFETY: as above.
-            unsafe { node.table.write(index, PTE_EXECUTABLE) };
-            node.live = node.live.saturating_sub(1);
-            return;
+            unsafe { leaf.table.write(index, PTE_EXECUTABLE) };
+            cleared += 1;
         }
-        let Some(child) = node.children.get_mut(&index) else {
-            return;
-        };
-        let before = child.live;
-        Self::clear_one(geometry, child, levels, depth + 1, va, tables, freed);
-        if child.live == before {
-            // Nothing changed below, so nothing to unwind.
-            return;
+        leaf.live = leaf.live.saturating_sub(cleared);
+        for depth in (0..directories.len()).rev() {
+            let mut node = &mut *root;
+            for &level in &directories[..depth] {
+                let Some(child) = node.children.get_mut(&geometry.index_at(va, level)) else {
+                    return cleared != 0;
+                };
+                node = child;
+            }
+            node.live = node.live.saturating_sub(cleared);
+            let index = geometry.index_at(va, directories[depth]);
+            if node
+                .children
+                .get(&index)
+                .is_some_and(|child| child.live == 0)
+            {
+                // SAFETY: `index` is masked to the table's entry count.
+                unsafe { node.table.write(index, geometry.format.pde_pte()) };
+                freed.extend(node.children.remove(&index));
+                *tables -= 1;
+            }
         }
-        node.live = node.live.saturating_sub(1);
-        if child.live == 0 {
-            // SAFETY: `index` is masked to the table's entry count.
-            unsafe { node.table.write(index, geometry.format.pde_pte()) };
-            freed.extend(node.children.remove(&index));
-            *tables -= 1;
-        }
+        cleared != 0
     }
 
     /// What this space holds at `va` (hole-stripped) for a fault report:

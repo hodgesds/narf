@@ -189,6 +189,104 @@ fn smoke_console_each_vt_has_its_own_text() -> TestResult {
 }
 kernel_test_in!("graphics/console", smoke_console_each_vt_has_its_own_text);
 
+/// A console that replaces one of another size has the newest text of every VT
+/// (`vc_do_resize`). `/dev/vcs*` writes change a VT's cells, and those of the VT
+/// shown on the screen too.
+fn smoke_console_of_another_size_keeps_the_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut old = console(&mut pixels, Pixel32::WHITE);
+    old.write_bytes(b"AB\nCD\nEF");
+    let cells = old.chars.len();
+    old.add_screen(2, vec![0u8; cells]);
+    old.write_vt(2, b"GH\nI");
+
+    // One column wider, one row shorter.
+    let (width, height, stride) = (WIDTH + GLYPH_W, HEIGHT - GLYPH_H, STRIDE + GLYPH_W);
+    let blank = vec![SENTINEL; (stride * height) as usize];
+    let (mut wide, mut expected) = (blank.clone(), blank);
+    let new = |pixels: &mut [u32]| {
+        // SAFETY: the backing pixels outlive both consoles.
+        let fb = unsafe { Framebuffer::new(pixels.as_mut_ptr(), width, height, stride) };
+        FbConsole::new(fb, Pixel32::WHITE, Pixel32::BLACK)
+    };
+    let mut actual = new(&mut wide);
+    actual.adopt(&old);
+    actual.repaint_all();
+    let mut reference = new(&mut expected);
+    reference.write_bytes(b"CD\nEF");
+    if wide != expected || actual.cursor() != (2, 1) {
+        return TestResult::Fail("the shown text did not come along");
+    }
+    actual.write_cells(2, 2, b"X", true);
+    if wide != expected {
+        return TestResult::Fail("a write to a VT in the background was drawn");
+    }
+    actual.write_cells(1, 5, b"YZ", true);
+    reference.write_bytes(b"Y");
+    if wide != expected {
+        return TestResult::Fail("a write to the cells of the shown VT was not drawn");
+    }
+    actual.show(2);
+    if actual.chars != b"GHXI\0\0" || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the text of a hidden VT did not come along");
+    }
+
+    // The cursor above the text: what is below it stays as far as it fits.
+    old.cur_row = 0;
+    let mut below = new(&mut wide);
+    below.adopt(&old);
+    if below.chars != b"AB\0CD\0" || below.cursor() != (2, 0) {
+        return TestResult::Fail("the text below the cursor did not come along");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "graphics/console",
+    smoke_console_of_another_size_keeps_the_text
+);
+
+/// `VT_RESIZE`: the text of every VT gets the size, in the top left corner, as far
+/// as the screen has room, and the rest of the text region is background.
+fn smoke_console_resize_keeps_the_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut expected = pixels.clone();
+    let mut actual = console(&mut pixels, Pixel32::WHITE);
+    actual.write_bytes(b"AB\nCD\nEF");
+    actual.add_screen(2, vec![0u8; 6]);
+    actual.write_vt(2, b"GH\nI");
+    if actual.resize(3, 0).is_some() || actual.resize(0, 4).is_some() {
+        return TestResult::Fail("the console took a size that the screen has no room for");
+    }
+    if actual.resize(1, 2) != Some((1, 2)) || actual.chars != b"CE" || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the shown text did not get the size");
+    }
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.write_cells(1, 0, b"C", true);
+    reference.write_cells(1, 2, b"E", true);
+    if pixels != expected {
+        return TestResult::Fail("the screen does not show the text of the new size");
+    }
+    // As after a program that drew over all of it.
+    actual
+        .fb_mut()
+        .fill_rect(0, TOP_PX_OFFSET, WIDTH, HEIGHT, Pixel32::RED);
+    actual.clear_margins();
+    actual.repaint_all();
+    if pixels != expected {
+        return TestResult::Fail("what was drawn beside the text is still there");
+    }
+    actual.show(2);
+    if actual.chars != b"GI" || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the text of a hidden VT did not get the size");
+    }
+    actual.show(1);
+    if actual.resize(2, 3) != Some((2, 3)) || actual.chars != b"C\0E\0\0\0" {
+        return TestResult::Fail("the console did not get its size back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_resize_keeps_the_text);
+
 /// While a display driver has the pixels, the console changes none of them,
 /// neither for output nor for a switch or a new text region, and then paints the
 /// text that was written meanwhile.
