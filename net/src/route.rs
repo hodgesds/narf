@@ -856,7 +856,7 @@ pub(crate) fn route_lookup_raw_oif_in(
 
 /// Why there is no route: the errno of the rule that refuses the packets, or
 /// `None` when no table that they are looked up in has one.
-pub(crate) type NoRoute = Option<i32>;
+pub type NoRoute = Option<i32>;
 
 /// The errno for a sender (`fib_lookup`).
 pub(crate) fn no_route_errno(why: NoRoute) -> i32 {

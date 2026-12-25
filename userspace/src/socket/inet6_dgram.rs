@@ -9,6 +9,7 @@
 //! dual-stack wildcard arbitration are policy layered over this table.
 
 use super::*;
+use narf_net::ipv6::route::{Flow6, NextHop};
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -297,16 +298,19 @@ fn v4_mapped(v4: u32) -> [u8; 16] {
     ]
 }
 
-/// The route of a socket that is bound to no address: the one its sends take
-/// too (`Udp6TxOpts::route_src`), so that they leave by the device whose address
-/// they carry.
-fn route_unbound(
+/// The device of the route of the datagrams `sent` to `dst`: the one its sends
+/// take too, so that they leave by the device whose address they carry.
+fn egress_of(
     ns: u64,
     dst: &[u8; 16],
     scope_iface: Option<&str>,
-) -> narf_net::ipv6::route::NextHop {
-    const IPPROTO_UDP: u8 = 17;
-    narf_net::ipv6::route::lookup_from_in(ns, dst, scope_iface, UNSPEC, IPPROTO_UDP)
+    sent: &Flow6<'_>,
+) -> Result<alloc::string::String, SockError> {
+    match narf_net::ipv6::route::find_in(ns, dst, scope_iface, sent) {
+        Ok(NextHop::Direct(iface) | NextHop::Gateway { iface, .. }) => Ok(iface),
+        Ok(NextHop::Unreachable) | Err(None) => Err(SockError::NetUnreach),
+        Err(Some(errno)) => Err(SockError::from_stack(errno)),
+    }
 }
 
 fn select_source_v6(
@@ -314,6 +318,7 @@ fn select_source_v6(
     dst: [u8; 16],
     scope_id: u32,
     bound_dev: u32,
+    sent: &Flow6<'_>,
 ) -> Result<([u8; 16], u32), SockError> {
     let effective_scope = if scope_id != 0 { scope_id } else { bound_dev };
     let link_local =
@@ -332,25 +337,14 @@ fn select_source_v6(
     let iface = if link_local || super::sockopt::is_multicast_v6(&dst) {
         match scope_iface {
             Some(i) => i,
-            None => match route_unbound(ns, &dst, None) {
-                narf_net::ipv6::route::NextHop::Direct(i)
-                | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
-                narf_net::ipv6::route::NextHop::Unreachable => return Err(SockError::NetUnreach),
-            },
+            None => egress_of(ns, &dst, None, sent)?,
         }
     } else {
-        match route_unbound(ns, &dst, scope_iface.as_deref()) {
-            narf_net::ipv6::route::NextHop::Direct(i)
-            | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => {
-                if let Some(ref pinned) = scope_iface {
-                    if &i != pinned {
-                        return Err(SockError::NetUnreach);
-                    }
-                }
-                i
-            }
-            narf_net::ipv6::route::NextHop::Unreachable => return Err(SockError::NetUnreach),
+        let iface = egress_of(ns, &dst, scope_iface.as_deref(), sent)?;
+        if scope_iface.is_some_and(|pinned| pinned != iface) {
+            return Err(SockError::NetUnreach);
         }
+        iface
     };
     let src =
         narf_net::ipv6::addrs::pick_source_in(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
@@ -364,6 +358,25 @@ fn select_source_v6(
 }
 
 impl SocketFile {
+    /// The datagrams of this socket, whose options are `options`, from `src` and
+    /// `sport` to port `dport` (`udpv6_sendmsg`, `ip6_datagram_flow_key_init`).
+    fn udp_flow6(
+        &self,
+        options: &SockOptions,
+        src: [u8; 16],
+        sport: u16,
+        dport: u16,
+    ) -> Flow6<'static> {
+        Flow6 {
+            by: self.route_by6(options),
+            src,
+            proto: narf_net::pkt::IP_PROTO_UDP,
+            sport,
+            dport,
+            ..Flow6::default()
+        }
+    }
+
     pub(super) fn dispatch_inet6_dgram(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.inet6_dgram_bind(&addr),
@@ -589,7 +602,17 @@ impl SocketFile {
             } else {
                 None
             };
-            let (s, s_scope) = match select_source_v6(ns, peer.0, peer.2, bound_dev) {
+            let (src, sport) = match &*self.state.lock() {
+                SocketState::Inet6Dgram {
+                    local_addr,
+                    local_port,
+                    addr_locked,
+                    ..
+                } => (if *addr_locked { *local_addr } else { UNSPEC }, *local_port),
+                _ => (UNSPEC, 0),
+            };
+            let sent = self.udp_flow6(&self.options.lock(), src, sport, peer.1);
+            let (s, s_scope) = match select_source_v6(ns, peer.0, peer.2, bound_dev, &sent) {
                 Ok(v) => v,
                 Err(e) => return SocketOpResult::Err(e),
             };
@@ -878,6 +901,8 @@ impl SocketFile {
                     priority: self.send_priority(),
                     edt_ns,
                     route_src,
+                    mark: options.ext.mark,
+                    uid: self.sk_uid,
                 },
                 tstamp.clone(),
             );
@@ -903,6 +928,9 @@ impl SocketFile {
                 }
                 Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                     SocketOpResult::Err(SockError::AddrNotAvail)
+                }
+                Err(narf_net::ipv6_stack::Udp6SendError::Refused(errno)) => {
+                    SocketOpResult::Err(SockError::from_stack(errno))
                 }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
@@ -1088,6 +1116,8 @@ impl SocketFile {
                 priority: self.send_priority(),
                 edt_ns,
                 route_src,
+                mark: options.ext.mark,
+                uid: self.sk_uid,
             },
             tstamp,
         ) {
@@ -1103,6 +1133,9 @@ impl SocketFile {
             }
             Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                 SocketOpResult::Err(SockError::AddrNotAvail)
+            }
+            Err(narf_net::ipv6_stack::Udp6SendError::Refused(errno)) => {
+                SocketOpResult::Err(SockError::from_stack(errno))
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }

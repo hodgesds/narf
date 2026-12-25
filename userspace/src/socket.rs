@@ -2478,6 +2478,15 @@ impl SocketFile {
         }
     }
 
+    /// [`Self::route_by`] for the IPv6 packets of this socket: the traffic class
+    /// is that of IPV6_TCLASS.
+    fn route_by6(&self, options: &SockOptions) -> narf_net::route::RouteBy {
+        narf_net::route::RouteBy {
+            tos: options.ext.ipv6_tclass as u8,
+            ..self.route_by(options)
+        }
+    }
+
     /// Called at every point a socket is wired to a kernel TCB (listen,
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
@@ -11516,25 +11525,36 @@ impl SocketFile {
                     } else {
                         None
                     };
-                    let iface_name = match iface_name {
-                        Some(name) => name,
-                        None => match narf_net::ipv6::route::lookup_from_in(
-                            net_ns_id,
-                            &dest.0,
-                            None,
-                            local_addr,
-                            IPPROTO_ICMPV6 as u8,
-                        ) {
-                            narf_net::ipv6::route::NextHop::Direct(iface)
-                            | narf_net::ipv6::route::NextHop::Gateway { iface, .. } => iface,
-                            narf_net::ipv6::route::NextHop::Unreachable => {
-                                narf_net::iface::snapshot_all_in(net_ns_id)
-                                    .into_iter()
-                                    .find(|e| e.name != "lo")
-                                    .map(|e| e.name)
-                                    .unwrap_or_else(|| alloc::string::String::from("eth0"))
+                    // `rawv6_sendmsg`.
+                    let flow = narf_net::ipv6::route::Flow6 {
+                        by: self.route_by6(&options),
+                        src: local_addr,
+                        proto: IPPROTO_ICMPV6 as u8,
+                        ..Default::default()
+                    };
+                    let (iface_name, nexthop) = match iface_name {
+                        Some(name) => (name, None),
+                        None => {
+                            match narf_net::ipv6::route::find_in(net_ns_id, &dest.0, None, &flow) {
+                                Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
+                                    (iface, Some(dest.0))
+                                }
+                                Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
+                                    (iface, Some(gateway))
+                                }
+                                Err(Some(errno)) => {
+                                    return SocketOpResult::Err(SockError::from_stack(errno));
+                                }
+                                Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
+                                    let first = narf_net::iface::snapshot_all_in(net_ns_id)
+                                        .into_iter()
+                                        .find(|e| e.name != "lo")
+                                        .map(|e| e.name)
+                                        .unwrap_or_else(|| alloc::string::String::from("eth0"));
+                                    (first, None)
+                                }
                             }
-                        },
+                        }
                     };
                     let source = if local_addr != [0u8; 16] {
                         local_addr
@@ -11563,13 +11583,15 @@ impl SocketFile {
                         buf,
                         hop_limit,
                         self.send_priority(),
-                        narf_net::ipv6_stack::Icmp6Mtu {
+                        narf_net::ipv6_stack::Icmp6TxOpts {
                             // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and
                             // INTERFACE keep a message whole.
                             dontfrag: options.ipv6_dontfrag
                                 || matches!(options.ipv6_mtu_discover, 2..=4),
                             // PROBE, INTERFACE and OMIT.
-                            device: options.ipv6_mtu_discover >= 3,
+                            device_mtu: options.ipv6_mtu_discover >= 3,
+                            by: flow.by,
+                            nexthop,
                         },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
@@ -14228,15 +14250,21 @@ impl SocketFile {
                 let listener = match listener {
                     Some(l) => l,
                     None => {
-                        let syn_retries = self.options.lock().tcp_syncnt as u8;
+                        let options = {
+                            let o = self.options.lock();
+                            narf_net::tcp_stack::ConnectOptions {
+                                syn_retries: o.tcp_syncnt as u8,
+                                oif: o.bindtodevice_index,
+                                priority: o.ext.priority,
+                                route_by: self.route_by6(&o),
+                                ..Default::default()
+                            }
+                        };
                         match narf_net::tcp_stack::connect6_start_in(
                             self.net_ns_id(),
                             ip,
                             port,
-                            narf_net::tcp_stack::ConnectOptions {
-                                syn_retries,
-                                ..Default::default()
-                            },
+                            options,
                         ) {
                             Ok(tcb_id) => {
                                 let r = self.inet_connect_begun(

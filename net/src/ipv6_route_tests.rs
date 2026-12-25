@@ -10,8 +10,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::ipv6::route::{
     add_in, delete_in, held_in, insert_in, learn_in, list_all_in, list_groups_in, lookup_flow_in,
-    lookup_from_in, lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey,
-    PREF_HIGH, PREF_LOW, PREF_MEDIUM, RTPROT_BOOT,
+    lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey, PREF_HIGH, PREF_LOW,
+    PREF_MEDIUM, RTPROT_BOOT,
 };
 use crate::prefix_trie::PrefixTrie;
 use crate::route::TABLE_MAIN;
@@ -241,10 +241,10 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
                 return Err("the packets of one flow went different ways");
             }
             // An error about a packet of the flow, which is for its sender.
+            let back = Flow6 { src: dst, ..flow };
             let error = Flow6 {
-                src: dst,
-                dst: Some(flow.src),
-                ..flow
+                hash: Some(back.multipath_hash(&flow.src)),
+                ..Flow6::default()
             };
             if way(&error) != Some(at) {
                 return Err("an error did not go the way of the flow it is about");
@@ -296,9 +296,16 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
     const PREFIX: u128 = 0x2001_0db8 << 96;
     const UDP: u8 = 17;
     let dst = (PREFIX | 9).to_be_bytes();
-    let way = |src: [u8; 16], dev: Option<&str>| match lookup_from_in(NS, &dst, dev, src, UDP) {
-        NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
-        _ => None,
+    let way = |src: [u8; 16], dev: Option<&str>| {
+        let flow = Flow6 {
+            src,
+            proto: UDP,
+            ..Flow6::default()
+        };
+        match lookup_flow_in(NS, &dst, dev, &flow) {
+            NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
+            _ => None,
+        }
     };
     let run = || {
         for dev in DEVS {

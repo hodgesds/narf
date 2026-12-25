@@ -53,7 +53,7 @@ use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet};
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
-use crate::route::{TABLE_LOCAL, TABLE_MAIN};
+use crate::route::{NoRoute, TABLE_LOCAL, TABLE_MAIN};
 
 mod change;
 
@@ -653,6 +653,12 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
     f(&mut tables.rules)
 }
 
+/// Whether namespace `net_ns_id` has other rules than the default ones, so that
+/// more than the destination may count.
+pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
+    ROUTES.of(net_ns_id).lock().rules.is_changed()
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTES.of(net_ns_id).lock().rules.list()
@@ -766,25 +772,9 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
     lookup_flow_in(net_ns_id, dst, scope_iface, &Flow6::default())
 }
 
-/// [`lookup_in`], for the packets of protocol `proto` that a socket bound to
-/// `src` sends. One bound to none has 0 there (`fl6->saddr`): the address its
-/// packets then carry is one of the device found here.
-pub fn lookup_from_in(
-    net_ns_id: u64,
-    dst: &[u8; 16],
-    scope_iface: Option<&str>,
-    src: [u8; 16],
-    proto: u8,
-) -> NextHop {
-    let flow = Flow6 {
-        src,
-        proto,
-        ..Flow6::default()
-    };
-    lookup_flow_in(net_ns_id, dst, scope_iface, &flow)
-}
-
-/// [`lookup_in`], for the packets of `flow`.
+/// [`lookup_in`], for the packets of `flow`. One that a socket bound to no
+/// address sends has 0 as its source there (`fl6->saddr`): the address it then
+/// carries is one of the device found here.
 pub(crate) fn lookup_flow_in(
     net_ns_id: u64,
     dst: &[u8; 16],
@@ -794,18 +784,19 @@ pub(crate) fn lookup_flow_in(
     find_in(net_ns_id, dst, scope_iface, flow).unwrap_or(NextHop::Unreachable)
 }
 
-/// [`lookup_flow_in`] with the errno for a sender where there is no way.
-pub(crate) fn find_in(
+/// [`lookup_flow_in`], and why there is no way: the errno of the rule that
+/// refuses the packets, or `None` when no table has a route
+/// (`fib6_rule_lookup`).
+pub fn find_in(
     net_ns_id: u64,
     dst: &[u8; 16],
     scope_iface: Option<&str>,
     flow: &Flow6<'_>,
-) -> Result<NextHop, i32> {
-    const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
+) -> Result<NextHop, NoRoute> {
     // Link-local — always direct, scope required.
     if super::addrs::scope_of(dst) == AddrScope::LinkLocal {
         let direct = scope_iface.map(|iface| NextHop::Direct(String::from(iface)));
-        return direct.ok_or(ENETUNREACH);
+        return direct.ok_or(None);
     }
     // Multicast — always direct on whatever iface the caller named.
     if dst[0] == 0xFF {
@@ -814,19 +805,19 @@ pub(crate) fn find_in(
         }
         // That of the route to the group, else of some route.
         return match table_lookup(net_ns_id, dst, None, flow) {
-            Some(found) => found.map(|(iface, _)| NextHop::Direct(iface)),
-            None => {
+            Ok((iface, _)) => Ok(NextHop::Direct(iface)),
+            Err(None) => {
                 let routes = ROUTES.of(net_ns_id);
                 let g = routes.lock();
                 let first = g.main.inner_first().next();
                 first
                     .map(|r| NextHop::Direct(r.route.iface.clone()))
-                    .ok_or(ENETUNREACH)
+                    .ok_or(None)
             }
+            Err(refused) => Err(refused),
         };
     }
-    let (iface, gateway) =
-        table_lookup(net_ns_id, dst, scope_iface, flow).unwrap_or(Err(ENETUNREACH))?;
+    let (iface, gateway) = table_lookup(net_ns_id, dst, scope_iface, flow)?;
     let Some(router) = gateway else {
         return Ok(NextHop::Direct(iface));
     };
@@ -843,27 +834,27 @@ pub(crate) fn find_in(
     })
 }
 
-/// The interface and the gateway of a route.
-type Way = (String, Option<[u8; 16]>);
-
 /// The interface and gateway of the route to `dst` ([`Tables::lookup`]).
+#[inline(never)]
 fn table_lookup(
     net_ns_id: u64,
     dst: &[u8; 16],
     oif: Option<&str>,
     flow: &Flow6<'_>,
-) -> Option<Result<Way, i32>> {
+) -> Result<(String, Option<[u8; 16]>), NoRoute> {
     let mut ask = false;
     let found = {
         let routes = ROUTES.of(net_ns_id);
         let mut g = routes.lock();
         match g.lookup(dst, oif, flow, &mut ask) {
-            Some(Ok((id, node, at))) => g.table(id).map(|table| {
-                let route = &table.items(node)[at].route;
-                Ok((route.iface.clone(), route.gateway))
-            }),
-            Some(Err(errno)) => Some(Err(errno)),
-            None => None,
+            Some(Ok((id, node, at))) => {
+                let route = g.table(id).map(|table| &table.items(node)[at].route);
+                route
+                    .map(|route| (route.iface.clone(), route.gateway))
+                    .ok_or(None)
+            }
+            Some(Err(errno)) => Err(Some(errno)),
+            None => Err(None),
         }
     };
     if ask {
@@ -889,7 +880,7 @@ fn pol_route(
     let (node, at) = choose(g, dst, None, ask)?;
     let held = g.items(node);
     let at = if held.len() > 1 {
-        let hash = change::multipath_hash(dst, flow);
+        let hash = flow.multipath_hash(dst);
         let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
         change::select_path(held, at, hash, answering)
     } else {

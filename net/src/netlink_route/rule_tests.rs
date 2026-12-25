@@ -444,7 +444,7 @@ fn a_rule_is_for_the_ipv6_packets_it_names() -> TestResult {
     let device = |flow: &Flow6<'_>| match find_in(NET, &DST, None, flow) {
         Ok(NextHop::Direct(dev)) => Ok(dev),
         Ok(_) => Err(0),
-        Err(errno) => Err(errno),
+        Err(why) => Err(why.unwrap_or(0)),
     };
     let leads = |flow: &Flow6<'_>, dev: &str| device(flow).is_ok_and(|found| found == dev);
     let mark = 7u32.to_ne_bytes();
@@ -611,3 +611,118 @@ fn a_rule_finds_the_source_of_ipv6_packets() -> TestResult {
     })
 }
 kernel_test_in!("net/netlink_route", a_rule_finds_the_source_of_ipv6_packets);
+
+/// IPv6 connections and datagrams are refused with the errno of the rule for
+/// their user, port or traffic class (`tcp_v6_connect`, `udpv6_sendmsg`).
+fn a_rule_refuses_the_ipv6_sockets_it_names() -> TestResult {
+    use crate::ipv6_stack::{send_udp, Udp6SendError, Udp6TxOpts};
+    use crate::route::RouteBy;
+    use crate::tcp::core::{connect6_start_in, ConnectOptions};
+    const NET: u64 = 0x6e73_7282;
+    const DST: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let connect_as = |route_by: RouteBy, port: u16| {
+        let options = ConnectOptions {
+            route_by,
+            ..ConnectOptions::default()
+        };
+        connect6_start_in(NET, DST, port, options).err()
+    };
+    let connect = |uid: u32, port: u16| {
+        let by = RouteBy {
+            uid,
+            ..RouteBy::default()
+        };
+        connect_as(by, port)
+    };
+    let send = |uid: u32| {
+        let tx = Udp6TxOpts {
+            uid,
+            ..Udp6TxOpts::default()
+        };
+        send_udp(NET, None, 1, DST, 2, b"x", 0, 64, 0, None, 0, false, tx).err()
+    };
+    in_namespace6(NET, || {
+        let users = [1000u32.to_ne_bytes(), 1000u32.to_ne_bytes()].concat();
+        let port = [443u16.to_ne_bytes(), 443u16.to_ne_bytes()].concat();
+        let mut of_class = body(AF_INET6, ACT_PROHIBIT, 0, 0, &[]);
+        of_class[3] = 0x10;
+        for rule in [
+            body(AF_INET6, ACT_PROHIBIT, 0, 0, &[(20, &users)]),
+            body(AF_INET6, ACT_BLACKHOLE, 0, 0, &[(22, &[6]), (24, &port)]),
+            of_class,
+        ] {
+            if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                return Err("a rule was refused");
+            }
+        }
+        // The routes here lead out of a device that is not there.
+        let answers = [connect(0, 443), connect(1000, 80), connect(0, 80)];
+        if answers != [Some(EINVAL), Some(13), Some(ENETUNREACH)] {
+            return Err("a connection does not go by the rule for its user or port");
+        }
+        let class = RouteBy {
+            tos: 0x10,
+            ..RouteBy::default()
+        };
+        if connect_as(class, 80) != Some(13) {
+            return Err("a connection does not go by the rule for its traffic class");
+        }
+        let refused = [send(1000), send(0)];
+        if refused
+            != [
+                Some(Udp6SendError::Refused(13)),
+                Some(Udp6SendError::NetworkUnreachable),
+            ]
+        {
+            return Err("a datagram does not go by the rule for its user");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/netlink_route",
+    a_rule_refuses_the_ipv6_sockets_it_names
+);
+
+/// An IPv6 packet that comes in is looked up by its device, its addresses, flow
+/// label and traffic class, and by the protocol and ports behind its extension
+/// headers. A fragment has no ports, and an ICMPv6 error goes the way of the
+/// packet it is about.
+fn a_received_ipv6_packet_is_looked_up_by_its_headers() -> TestResult {
+    use crate::ipv6::route::Flow6;
+    let mut packet = [0u8; 40 + 8 + 40 + 8];
+    packet[..4].copy_from_slice(&[0x6b, 0x81, 0x23, 0x45]);
+    packet[8] = 0x20;
+    packet[24] = 0x30;
+    // Eight bytes of destination options, then UDP.
+    packet[6] = 60;
+    packet[40] = 17;
+    packet[48..52].copy_from_slice(&[0, 53, 0x10, 0]);
+    let flow = Flow6::received("rulein0", &packet);
+    let seen = |f: &Flow6<'_>| (f.src[0], f.label, f.by.tos, f.proto, f.sport, f.dport);
+    if seen(&flow) != (0x20, 0x0001_2345, 0xb8, 17, 53, 4096) || flow.iif != "rulein0" {
+        return TestResult::Fail("a packet is looked up by something else than its headers");
+    }
+    packet[6] = 44;
+    if seen(&Flow6::received("rulein0", &packet)) != (0x20, 0x0001_2345, 0xb8, 17, 0, 0) {
+        return TestResult::Fail("a fragment has ports");
+    }
+    // An error that quotes a packet from 0x40.. to 0x50..
+    packet[6] = 58;
+    packet[40] = 1;
+    packet[48..].fill(0);
+    packet[48] = 0x60;
+    packet[54] = 17;
+    packet[56] = 0x40;
+    packet[72] = 0x50;
+    let about = Flow6::hash_of(&packet[48..]);
+    let error = Flow6::received("rulein0", &packet);
+    if error.hash != Some(about) || error.src[0] != 0x20 || error.proto != 58 {
+        return TestResult::Fail("an error does not go the way of the packet it is about");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netlink_route",
+    a_received_ipv6_packet_is_looked_up_by_its_headers
+);

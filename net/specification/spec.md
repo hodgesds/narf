@@ -1509,10 +1509,18 @@ RTA_MULTIPATH, NLM_F_REPLACE replaces them all, and RTM_DELROUTE without a
 gateway removes them all. Under `NLM_F_EXCL` a route of the same prefix and
 metric is `EEXIST`, and one to the same next hop always (`fib6_add_rt2node`). A
 delegated `AdminHandle` changes no route out of another interface (`EPERM`).
-The flow of a packet sent from here has the source that its socket is bound to
-(`route::lookup_from_in`), or none, so that the device, its address as the source
-and the next hop come from one route. A lookup for a device takes a route out of
-that device if there is one.
+The flow of a packet sent from here (`route::Flow6`) has the source that its
+socket is bound to, or none, so that the device, its address as the source and
+the next hop come from one route. It has the mark and the user of the socket,
+its protocol and ports, and the traffic class of IPV6_TCLASS, which for TCP is
+that at connect(2) and none for a passive connection.
+That of a packet that came in has the device, addresses, flow label,
+traffic class, and the protocol and ports behind the extension headers (no ports
+for a fragment). A socket gets the errno of a rule that refuses its packets; a
+forwarded packet is answered with no route, with communication prohibited for
+`EACCES`, and for a blackhole not at all (`ip6_rt_init_dst_reject`). A lookup for
+a device takes a route out of that device if there is one, and a TCP socket bound
+to a device takes no other.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
@@ -2604,6 +2612,11 @@ encapsulations).
   takes SAs from the flow's or template's source, and only when there is none
   of these an SA for any source (`::`, `0.0.0.0`). A tunnel template without a
   source stands for the source of the route to its peer (`xfrm_get_saddr`).
+- **Routing** (`output::Way`, `xfrm_dst_lookup`). The packets of an SA are routed
+  by its addresses, the mark of `XFRMA_SET_MARK` (none without it), the type of
+  service of the packet inside, the SA's protocol, or UDP or TCP with the ports
+  of `XFRMA_ENCAP`, and out of the `link` of an xfrm interface. Those of a
+  transport mode SA are routed by their own addresses, protocol and ports.
   `states`, GETSA and `SADB_DUMP` list the newest first.
 - **Finding a policy** (`spd.rs`). A policy whose selector has at least as many
   bits of the local and of the remote address as `XFRMA_SPD_IPV4_HTHRESH` /

@@ -977,7 +977,15 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
                 _ => None,
             };
             let route_src = src.unwrap_or([0; 16]);
-            let out = match crate::ipv6::route::lookup_from_in(ns, &ip, None, route_src, 17) {
+            let flow = crate::ipv6::route::Flow6 {
+                by,
+                src: route_src,
+                proto: crate::pkt::IP_PROTO_UDP,
+                sport: port,
+                dport: ep.port,
+                ..Default::default()
+            };
+            let out = match crate::ipv6::route::lookup_flow_in(ns, &ip, None, &flow) {
                 crate::ipv6::route::NextHop::Direct(i)
                 | crate::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
                 crate::ipv6::route::NextHop::Unreachable => return Err(ENODEV),
@@ -1000,6 +1008,7 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
                 false,
                 crate::ipv6_stack::Udp6TxOpts {
                     route_src,
+                    mark,
                     ..Default::default()
                 },
             )

@@ -782,15 +782,18 @@ fn ip6_forward_error(
     let _ = crate::ipv6_stack::send_icmp6_error_in(net_ns_id, iface_in, src, kind, packet);
 }
 
-/// `ip6_multipath_l3_keys`: what tells the flow of `packet`, a whole IPv6
-/// header or more, from others. An ICMPv6 error is of the flow of the packet it
-/// is about, so that it comes to the router that has to hear of it.
-fn multipath_flow6(packet: &[u8]) -> crate::ipv6::route::Flow6 {
-    // `icmpv6_is_err`: types 1 to 4, with the packet after eight bytes.
-    let inner = packet
-        .get(48..88)
-        .filter(|_| packet[6] == 58 && matches!(packet[40], 1..=4));
-    crate::ipv6::route::Flow6::of_header(inner.unwrap_or(packet), inner.is_some())
+/// `icmpv6_send` for a packet that has no route: the code for `why`, or `None`
+/// where the sender is told nothing (`ip6_rt_init_dst_reject`).
+fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
+    use narf_lib::errno::{EACCES, EINVAL};
+    match why {
+        // `ip6_pkt_prohibit`: ICMPV6_ADM_PROHIBITED.
+        Some(errno) if errno == EACCES as i32 => Some(1),
+        // `dst_discard`.
+        Some(errno) if errno == EINVAL as i32 => None,
+        // `ip6_pkt_discard`: ICMPV6_NOROUTE.
+        _ => Some(0),
+    }
 }
 
 /// Try to forward `packet` (an IPv6 packet, no Ethernet header)
@@ -806,7 +809,8 @@ fn multipath_flow6(packet: &[u8]) -> crate::ipv6::route::Flow6 {
 ///
 /// Order, as in Linux: forwarding gate, route lookup (no route is
 /// Destination Unreachable / no route, code 0 — the sender learns
-/// immediately rather than timing out), then the pure decision
+/// immediately rather than timing out; one that a rule refuses is
+/// answered as [`unreachable_code6`] says), then the pure decision
 /// against the egress MTU: hop limit before MTU, Packet Too Big
 /// carrying the egress MTU, never fragment. A link-local
 /// destination is never forwarded past its link (RFC 4291
@@ -838,30 +842,34 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     {
         return false;
     }
-    let flow = multipath_flow6(packet);
-    let (egress_name, next_hop) =
-        match crate::ipv6::route::lookup_flow_in(net_ns_id, &dst, None, &flow) {
-            NextHop::Direct(iface) => (iface, dst),
-            NextHop::Gateway { iface, gateway } => (iface, gateway),
-            NextHop::Unreachable => {
-                // Hop limit still wins over no-route reporting only
-                // when the packet is otherwise reportable; the pure
-                // decision with an unbounded MTU isolates that arm.
-                if ip6_forward_decision(true, packet, u32::MAX) == Ip6ForwardDecision::TimeExceeded
-                {
-                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    ip6_forward_error(net_ns_id, iface_in, packet, Icmp6ErrorKind::TimeExceeded(0));
-                } else if ip6_forward_decision(true, packet, u32::MAX) != Ip6ForwardDecision::Drop {
-                    ip6_forward_error(
-                        net_ns_id,
-                        iface_in,
-                        packet,
-                        Icmp6ErrorKind::DestinationUnreachable(0),
-                    );
-                }
+    let flow = crate::ipv6::route::Flow6::received(iface_in, packet);
+    let found = match crate::ipv6::route::find_in(net_ns_id, &dst, None, &flow) {
+        Ok(NextHop::Direct(iface)) => Ok((iface, dst)),
+        Ok(NextHop::Gateway { iface, gateway }) => Ok((iface, gateway)),
+        Ok(NextHop::Unreachable) => Err(None),
+        Err(why) => Err(why),
+    };
+    let (egress_name, next_hop) = match found {
+        Ok(found) => found,
+        Err(why) => {
+            let Some(code) = unreachable_code6(why) else {
                 return true;
-            }
-        };
+            };
+            // Hop limit still wins over no-route reporting only
+            // when the packet is otherwise reportable; the pure
+            // decision with an unbounded MTU isolates that arm.
+            let kind = match ip6_forward_decision(true, packet, u32::MAX) {
+                Ip6ForwardDecision::Drop => return true,
+                Ip6ForwardDecision::TimeExceeded => {
+                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
+                    Icmp6ErrorKind::TimeExceeded(0)
+                }
+                _ => Icmp6ErrorKind::DestinationUnreachable(code),
+            };
+            ip6_forward_error(net_ns_id, iface_in, packet, kind);
+            return true;
+        }
+    };
     let Some(egress) = iface::lookup_in(net_ns_id, &egress_name) else {
         return false;
     };
