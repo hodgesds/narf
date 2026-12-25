@@ -8,10 +8,11 @@
 //!
 //! Linux has one reader, the completion handler of the interrupt-IN URB,
 //! which hands a register read its answer. Here the supervisor's pump polls
-//! the endpoint, and a register read of an RMI4 pad polls it for its own
-//! answer. Whoever talks to the pad outside the pump holds the gate, so that
-//! the pump neither takes that answer nor delivers reports of a pad that is
-//! going to sleep.
+//! the endpoint, and so does a register read for the reset or system sleep of
+//! an RMI4 pad, for its own answer. Whoever talks to the pad like that holds
+//! the gate, so that the pump neither takes that answer nor delivers reports
+//! of a pad that is going to sleep. The register reads for a report get their
+//! answers from the pump ([`super::rmi_work`]).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

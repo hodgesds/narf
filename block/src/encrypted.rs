@@ -918,6 +918,9 @@ impl BlockDeviceSync for EncryptedBlockDevice {
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }
+    fn open(&self) -> Option<crate::Opener> {
+        self.inner.open()
+    }
     // `write_fua` keeps the default (encrypted write, then this flush).
     fn flush(&self) -> Result<(), BlockIoError> {
         self.inner.flush()

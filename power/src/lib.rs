@@ -114,6 +114,8 @@ pub mod pstate;
 #[cfg(target_arch = "x86_64")]
 pub mod rapl;
 
+#[cfg(feature = "ctap-e2e")]
+mod ctap_e2e;
 mod passphrase_tests;
 mod resume_env_tests;
 mod runtime_pm_tests;
@@ -121,9 +123,9 @@ mod suspend_service_hooks_tests;
 mod suspend_service_policy_tests;
 mod suspend_service_tests;
 mod tests;
-#[cfg(feature = "kernel-test")]
+#[cfg(any(feature = "kernel-test", feature = "ctap-e2e"))]
 mod token_resume_tests;
-#[cfg(feature = "kernel-test")]
+#[cfg(any(feature = "kernel-test", feature = "ctap-e2e"))]
 mod tpm_anchor_tests;
 #[cfg(feature = "kernel-test")]
 mod tpm_lifecycle_tests;
@@ -361,6 +363,8 @@ pub fn register_initcalls() {
     // `narf.hibernate_e2e=`. After the resume, so a restored image never
     // reaches it.
     narf_init::register(Stage::Late, "hibernate-e2e", hibernate::e2e::initcall);
+    #[cfg(feature = "ctap-e2e")]
+    narf_init::register(Stage::Late, "ctap-e2e", ctap_e2e::initcall);
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "s3-resume-hook", || {
         narf_arch::x86_64::s3_resume::set_resume_hook(s3_resume_hook_entry);

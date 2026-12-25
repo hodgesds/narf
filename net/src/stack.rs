@@ -146,6 +146,15 @@ pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {
     )
 }
 
+/// Give up the kernel-held handle of a device that is gone. A later device of
+/// its name gets a handle of its own.
+pub(crate) fn forget_kernel_admin(iface: &str) {
+    let gone = KERNEL_ADMIN.lock().remove(iface);
+    if let Some(handle) = gone {
+        let _ = narf_capabilities::object_table::release(handle.cap.slot().index);
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AdminIpv4Route {
     pub dst: [u8; 4],

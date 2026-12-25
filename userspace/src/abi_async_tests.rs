@@ -42,6 +42,50 @@ fn smoke_abi_async_poll_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi/async", smoke_abi_async_poll_neg);
 
+/// `do_sys_poll`: a set may be as big as RLIMIT_NOFILE, and `nfds` is an
+/// `unsigned int`; every entry of a big one is polled.
+fn smoke_abi_async_poll_set_size() -> TestResult {
+    const LIMIT: usize = 200;
+    const NOT_OPEN: i32 = 190;
+    const AT: [usize; 5] = [0, 63, 64, 130, LIMIT - 1];
+    with_setup(|| {
+        let limits = [LIMIT as u64, 4096];
+        // RLIMIT_NOFILE is 7.
+        if call(Syscall::Setrlimit.raw(), a1(7, limits.as_ptr() as u64)) != Some(0) {
+            return Err("setrlimit failed");
+        }
+        // struct pollfd { int fd; short events; short revents; }
+        let mut set = alloc::vec![[-1i32, 0x7FFF_0000u32 as i32]; LIMIT + 1];
+        for at in AT {
+            set[at] = [NOT_OPEN, 1];
+        }
+        let poll = |set: &mut [[i32; 2]], nfds: u64| {
+            call(Syscall::Poll.raw(), a2(set.as_mut_ptr() as u64, nfds, 0))
+        };
+        if poll(&mut set, LIMIT as u64 + 1) != Some(EINVAL) {
+            return Err("poll of more than RLIMIT_NOFILE entries was not EINVAL");
+        }
+        for nfds in [LIMIT as u64, (1 << 32) | LIMIT as u64] {
+            if poll(&mut set, nfds) != Some(AT.len() as i64) {
+                return Err("poll of RLIMIT_NOFILE entries has a wrong count");
+            }
+            for (at, [_, events]) in set[..LIMIT].iter_mut().enumerate() {
+                let revents = (*events as u32) >> 16;
+                *events = i32::from(AT.contains(&at));
+                let want = if AT.contains(&at) { 0x20 } else { 0 }; // POLLNVAL
+                if revents != want {
+                    return Err("an entry of a big set has wrong revents");
+                }
+            }
+        }
+        if set[LIMIT][1] as u32 != 0x7FFF_0000 {
+            return Err("poll wrote past its set");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/async", smoke_abi_async_poll_set_size);
+
 /// `poll(2)` must refuse a kernel-half `pollfd*` — it was an unprivileged
 /// arbitrary kernel write.
 ///

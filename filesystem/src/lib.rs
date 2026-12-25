@@ -84,6 +84,7 @@ pub mod killable;
 pub mod sync_wait;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
+pub mod atime;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;
@@ -157,6 +158,7 @@ pub mod vt;
 pub mod write_count;
 pub mod writeback;
 
+mod atime_tests;
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
@@ -1155,6 +1157,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// An address the device cannot take: a slave that refuses the bond's
+    /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
+    /// `EADDRNOTAVAIL`.
+    AddressNotAvailable,
 }
 
 impl FsError {
@@ -1393,6 +1399,13 @@ pub trait IoctlContext: Sync {
     fn writable(&self) -> bool {
         false
     }
+    /// Linux `mnt_want_write_file`: whether the mount that the descriptor was
+    /// opened on takes changes (`ReadOnly`). It is known for the ioctls that
+    /// filesystems share (type `'f'`) and those of Btrfs; a context without a
+    /// mount refuses nothing.
+    fn want_write(&self) -> Result<(), FsError> {
+        Ok(())
+    }
     /// Linux `capable(cap)` for the calling task. Fail-closed default.
     fn capable(&self, _cap: u32) -> bool {
         false
@@ -1406,6 +1419,12 @@ pub trait IoctlContext: Sync {
     /// Linux `current_euid()`, as an id of the initial user namespace. `None`
     /// when the context has no task credentials.
     fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_uid()`, as an id of the initial user namespace: the user
+    /// that `current_user()` counts for. `None` when the context has no task
+    /// credentials.
+    fn uid(&self) -> Option<u32> {
         None
     }
     /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
@@ -1483,11 +1502,15 @@ pub trait IoctlContext: Sync {
     fn file(&self, _fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
         Err(FsError::BadFd)
     }
-    /// [`Self::file`], with whether that description is open for writing
-    /// (Linux `file->f_mode & FMODE_WRITE`). Both come from one look at the
-    /// table. Fail-closed default: not for writing.
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
-        Ok((self.file(fd)?, false))
+    /// [`Self::file`], with what a driver needs that keeps the file for
+    /// longer than the call. All of it comes from one look at the table.
+    /// Fail-closed default: not for writing.
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
+        Ok(OpenedFile {
+            file: self.file(fd)?,
+            writable: false,
+            description: None,
+        })
     }
     fn process_id(&self) -> u32 {
         0
@@ -1592,6 +1615,26 @@ pub trait IoctlContext: Sync {
         _make_hint: &mut dyn FnMut() -> Option<FsFuture<'static, bool>>,
     ) -> bool {
         self.restart_after(repoll_ns)
+    }
+}
+
+/// An open file of the calling process, as `fget` gives one to a driver
+/// ([`IoctlContext::file_opened`]).
+pub struct OpenedFile {
+    pub file: Arc<dyn FileOps>,
+    /// It is open for writing (Linux `file->f_mode & FMODE_WRITE`).
+    pub writable: bool,
+    /// The open file description (`struct file`). Whoever keeps `file` keeps
+    /// this too, for it holds the mount that the file is on, and lets go of
+    /// it after `file`.
+    pub description: Option<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+impl fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedFile")
+            .field("writable", &self.writable)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2405,6 +2448,17 @@ pub trait FileOps: Send + Sync {
         Err(FsError::Unsupported)
     }
 
+    /// `atime_needs_update`: whether a read changes the access time
+    /// ([`atime::needs_update`]). Never on a filesystem that keeps none
+    /// (`SB_NOATIME`), nor with [`FS_NOATIME_FL`].
+    fn atime_needs_update(&self, _relatime: bool) -> bool {
+        false
+    }
+
+    /// `inode_update_time(inode, S_ATIME)`: the file was read now. ctime stays
+    /// as it is. This does not wait: what is stored on a disk goes there later.
+    fn update_atime(&self) {}
+
     /// Link count, device number and the two timestamps [`Stat`] omits.
     /// Default is "not tracked", which leaves the stat path reporting what
     /// it did before: `st_nlink = 1`, `st_dev = 0`, and mtime standing in
@@ -2944,6 +2998,15 @@ pub trait FileOps: Send + Sync {
     /// does nothing. A wrapper of another file asks that file.
     fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
         None
+    }
+
+    /// `mapping_map_writable`: the counterpart for a file that can refuse
+    /// writable shared mappings for good, as a sealed memfd does. Asked for a
+    /// `MAP_SHARED` mapping of demand-faulted pages that a store may reach now
+    /// or after an `mprotect`. An error refuses the `mmap`; what `Ok` returns is
+    /// held for as long as the mapping, a part of it or a forked copy exists.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError> {
+        Ok(None)
     }
 
     /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
@@ -4225,12 +4288,15 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
-    /// Create an unnamed regular inode owned by this filesystem.
+    /// Create an unnamed regular inode owned by this filesystem, born with the
+    /// permission and special bits `mode` and the owner `uid:gid`, whose quota
+    /// is charged. If that cannot be, there is no inode and the refusal is the
+    /// answer.
     ///
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4293,6 +4359,14 @@ pub trait DirOps: Send + Sync {
     fn dir_mtime_ns(&self) -> WallNs {
         0
     }
+
+    /// [`FileOps::atime_needs_update`] of a directory.
+    fn dir_atime_needs_update(&self, _relatime: bool) -> bool {
+        false
+    }
+
+    /// [`FileOps::update_atime`] of a directory.
+    fn update_dir_atime(&self) {}
 
     /// Link count, device number and timestamps for the DIRECTORY inode —
     /// see [`FileOps::inode_attrs`]. A directory's `st_nlink` is Linux's
@@ -4453,6 +4527,13 @@ pub trait FsInstance: Send + Sync + 'static {
     /// does in `fuse_sb_destroy`, so that sync fails at once instead of
     /// waiting on a daemon that may never answer. The default does nothing.
     fn kill_sb(&self) {}
+
+    /// `s_op->put_super`, after the last sync: gives up the superblocks that
+    /// this one was made on top of. Whoever shuts it down shuts those down
+    /// too, if nothing else uses them.
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        Vec::new()
+    }
 
     /// The mount source this filesystem names itself by, as Linux's
     /// `super_operations::show_devname` prints it in the first field of
@@ -7417,6 +7498,8 @@ pub fn resolve_pinned_async<'a>(
                         return outcome(current, current_mount, remaining, Some(e), None);
                     }
                 };
+                // `pick_link`.
+                atime::touch_atime(&*f, current_mount.flags, || current_mount.is_writable());
                 let target = match core::str::from_utf8(&buf[..n]) {
                     Ok(target) => target,
                     Err(_) => {
@@ -7746,6 +7829,20 @@ fn mount_module_pins(
     }
 }
 
+/// The active reference that a filesystem context holds on the superblock it
+/// made from `source` (`fc->root`), before anything is mounted.
+pub fn activate_created(
+    fs: &Arc<dyn FsInstance>,
+    source: Option<&str>,
+) -> Result<Arc<SuperActive>, FsError> {
+    let module_pins = mount_module_pins(fs, source)?;
+    let active = super_active::activate(fs, module_pins);
+    if let Some(source) = fs.show_devname().as_deref().or(source) {
+        active.note_device(source);
+    }
+    Ok(active)
+}
+
 pub struct Mount {
     pub path: alloc::string::String,
     pub fs: Arc<dyn FsInstance>,
@@ -7820,9 +7917,9 @@ pub fn any_restricted_mounts() -> bool {
 }
 
 fn note_mnt_flags(flags: u64) {
-    // The atime bits are recorded policy, never checked on a syscall path;
-    // every ordinary `mount(2)` carries `relatime`, so letting them through
-    // would put the mount-table walk back on every write.
+    // The atime bits refuse nothing: a read asks the mount of its open file for
+    // them. Every ordinary `mount(2)` carries `relatime`, so letting them
+    // through would put the mount-table walk back on every write.
     let flags = flags & mnt_flags::ENFORCED_MASK;
     if flags != 0 {
         SEEN_MNT_FLAGS.fetch_or(flags, core::sync::atomic::Ordering::Relaxed);
@@ -8270,6 +8367,12 @@ impl fmt::Debug for MountLink {
 }
 
 impl MountLink {
+    /// Whether the superblock can be written to; the mount has
+    /// [`mnt_flags::READONLY`].
+    fn is_writable(&self) -> bool {
+        self.active.sb_flags() & sb_flags::RDONLY == 0
+    }
+
     fn from_mount(mount: &Mount) -> Self {
         Self {
             id: mount.id,
@@ -8570,6 +8673,11 @@ impl core::fmt::Debug for MountView {
 }
 
 impl MountView {
+    /// The flags of the mount alone. [`Self::flags`] looks at its superblock too.
+    pub fn own_flags(&self) -> u64 {
+        self.flags.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     /// `None` for a mount that is just going away.
     fn of(mount: &MountLookup) -> Option<Self> {
         Some(Self {
@@ -8583,7 +8691,7 @@ impl MountView {
     /// The flags of the mount ([`Mount::effective_flags`]), also once it is
     /// mounted nowhere: then they are what they were last.
     pub fn flags(&self) -> u64 {
-        let flags = self.flags.load(core::sync::atomic::Ordering::Acquire);
+        let flags = self.own_flags();
         let superblock = self.superblock.upgrade();
         if superblock.is_some_and(|active| active.sb_flags() & sb_flags::RDONLY != 0) {
             flags | mnt_flags::READONLY
@@ -9791,7 +9899,7 @@ impl MountNamespace {
         path: &str,
         fs: Arc<dyn FsInstance>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.mount_arc_with_flags(authority, path, fs, 0)
+        self.mount_arc_with_flags(authority, path, fs, mnt_flags::RELATIME)
     }
 
     /// [`Self::mount_arc`] with the mount's `MNT_*` flags — see
@@ -9921,6 +10029,35 @@ impl MountNamespace {
     pub fn move_mount(&self, source: &str, target: &str) -> Result<(), FsError> {
         self.store().move_tree(source, target)
     }
+}
+
+/// Test support: mount `fs`, whose only reference this is, look `name` up in its
+/// root, and unmount it: the cached name must not keep the filesystem.
+#[doc(hidden)]
+pub fn __test_unmount_lets_go(fs: Arc<dyn FsInstance>, name: &str) -> Result<(), &'static str> {
+    const AT: &str = "/__narf_lets_go";
+    let held = Arc::downgrade(&fs);
+    let handle = registry()
+        .mount_arc(&bootstrap_mount_authority(), AT, fs)
+        .map_err(|_| "mount failed")?;
+    let before = held.strong_count();
+    let found = registry().resolve_absolute_with_root(AT, |_fs, root, _| {
+        wait_sync(resolve_async_dentry(root, name)).is_ok()
+    });
+    let cached = held.strong_count() > before;
+    registry()
+        .unmount(&handle, AT)
+        .map_err(|_| "unmount failed")?;
+    if found != Some(true) {
+        return Err("lookup failed");
+    }
+    if !cached {
+        return Err("the name was not cached");
+    }
+    if held.strong_count() != 0 {
+        return Err("a cached name kept a filesystem that is unmounted");
+    }
+    Ok(())
 }
 
 /// Bootstrap the mount-authority cap. TCB-only path — the kernel
@@ -10167,6 +10304,12 @@ impl FsInstance for BindMount {
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        self.source.put_super()
+    }
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        self.source.bdi()
+    }
     fn name(&self) -> &str {
         // POSIX `mount(2)` / `proc(5)` both report bind mounts with
         // their source FS name; matches Linux's /proc/mounts shape
@@ -10221,6 +10364,14 @@ impl FsInstance for BindMount {
     }
     fn reconfigure_sb(&self, sb_flags: u64, sb_mask: u64, options: &str) -> Result<(), FsError> {
         self.source.reconfigure_sb(sb_flags, sb_mask, options)
+    }
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.source.reconfigure_sb_async(sb_flags, sb_mask, options)
     }
     fn show_options(&self) -> String {
         self.source.show_options()
@@ -10288,6 +10439,12 @@ impl FsInstance for FileMount {
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
+    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+        self.source.put_super()
+    }
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        self.source.bdi()
+    }
     fn name(&self) -> &str {
         &self.fs_name
     }
@@ -10311,6 +10468,20 @@ impl FsInstance for FileMount {
     }
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         self.source.statfs()
+    }
+    fn reconfigure(&self, options: &str) -> Result<(), FsError> {
+        self.source.reconfigure(options)
+    }
+    fn reconfigure_sb(&self, sb_flags: u64, sb_mask: u64, options: &str) -> Result<(), FsError> {
+        self.source.reconfigure_sb(sb_flags, sb_mask, options)
+    }
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        options: &'a str,
+    ) -> FsFuture<'a, ()> {
+        self.source.reconfigure_sb_async(sb_flags, sb_mask, options)
     }
     fn show_devname(&self) -> Option<String> {
         self.devname.clone()
@@ -10757,7 +10928,7 @@ impl VfsRegistry {
         path: &str,
         fs: F,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.mount_with_flags(authority, path, fs, 0)
+        self.mount_with_flags(authority, path, fs, mnt_flags::RELATIME)
     }
 
     /// [`Self::mount`] with the mount's `MNT_*` flags — see [`mnt_flags`].
@@ -10787,7 +10958,7 @@ impl VfsRegistry {
         path: &str,
         fs: Arc<dyn FsInstance>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.mount_arc_with_flags(authority, path, fs, 0)
+        self.mount_arc_with_flags(authority, path, fs, mnt_flags::RELATIME)
     }
 
     /// [`Self::mount_arc`] with the mount's `MNT_*` flags — see
@@ -10857,6 +11028,7 @@ impl VfsRegistry {
             flags,
             devname: devname.map(Arc::from),
             propagation: propagation::MountPropagation::default(),
+            active: None,
         };
         self.attach_new_tree(path, alloc::vec![mount], placement)
     }
@@ -10923,7 +11095,7 @@ impl VfsRegistry {
         // master's slaves (`clone_mnt`).
         let mut tree = self.clone_mount_tree(source, false, propagation::CloneFor::Bind)?;
         for mount in &mut tree {
-            mount.flags = 0;
+            mount.flags &= mnt_flags::ATIME_MASK;
         }
         self.attach_new_tree(target, tree, placement)
     }

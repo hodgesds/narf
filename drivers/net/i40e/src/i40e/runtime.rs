@@ -71,6 +71,12 @@ pub struct I40eNic {
     runtime: IrqSafeSpinLock<Runtime>,
     tx_rejected: AtomicU64,
     rx_dropped: AtomicU64,
+    /// What the stack wants to receive, across hardware rebuilds.
+    rx_mode: IrqSafeSpinLock<RxMode>,
+    /// `__I40E_MACVLAN_SYNC_PENDING`: the firmware does not know it yet.
+    rx_mode_changed: AtomicBool,
+    /// `__I40E_VSI_SYNCING_FILTERS`: somebody is telling it.
+    rx_mode_syncing: AtomicBool,
     /// WoL state (issue #792): the stored enable plus the
     /// platform-supplied board record.
     wol: IrqSafeSpinLock<wol::WolState>,
@@ -116,6 +122,12 @@ impl I40eNic {
             }),
             tx_rejected: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
+            rx_mode: IrqSafeSpinLock::new(RxMode {
+                all_multicast: ALWAYS_ALL_MULTICAST,
+                ..RxMode::default()
+            }),
+            rx_mode_changed: AtomicBool::new(true),
+            rx_mode_syncing: AtomicBool::new(false),
             wol: IrqSafeSpinLock::new(wol::WolState::default()),
             ptp: IrqSafeSpinLock::new(PtpState::new()),
             phc_index: core::sync::atomic::AtomicI32::new(-1),
@@ -178,6 +190,35 @@ impl I40eNic {
     pub fn set_mtu(&self, mtu: u32) -> Result<(), i32> {
         let (hw, _) = self.lease().ok_or(5i32)?; // EIO
         hw.set_mtu(mtu)
+    }
+    /// `i40e_set_rx_mode`: receive what `mode` says. This cannot fail; what the
+    /// firmware does not take now, it is told later.
+    pub fn set_rx_mode(&self, mode: RxMode) {
+        *self.rx_mode.lock() = mode;
+        self.rx_mode_changed.store(true, Ordering::Release);
+        self.sync_rx_mode();
+    }
+    /// `i40e_sync_filters_subtask`: tell the firmware what changed. Whoever is
+    /// at it already looks again when it is done.
+    fn sync_rx_mode(&self) {
+        while self.rx_mode_changed.load(Ordering::Acquire) {
+            if self.rx_mode_syncing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let synced = self.lease().is_some_and(|(hw, _)| {
+                self.rx_mode_changed.store(false, Ordering::Release);
+                let mode = self.rx_mode.lock().clone();
+                hw.sync_filters(&mode).is_ok()
+            });
+            if !synced {
+                // "come back and try again later": the admin pump does.
+                self.rx_mode_changed.store(true, Ordering::Release);
+            }
+            self.rx_mode_syncing.store(false, Ordering::Release);
+            if !synced {
+                return;
+            }
+        }
     }
     /// Firmware PHY abilities via the leased hardware generation.
     pub fn aq_get_phy_abilities(
@@ -662,6 +703,9 @@ async fn recovery_pump(device: Arc<I40eNic>) {
                         runtime.hardware = Some(retired);
                         runtime.status.generation
                     };
+                    // `i40e_rebuild`: the reset cleared the filters.
+                    device.rx_mode_changed.store(true, Ordering::Release);
+                    device.sync_rx_mode();
                     let _ = writeln!(
                         narf_console::Writer,
                         "  i40e: port {} recovered (generation {})",
@@ -711,6 +755,7 @@ async fn admin_pump(device: Arc<I40eNic>) {
             refresh = false;
             generation = current;
         }
+        device.sync_rx_mode();
         let activity = narf_interrupts::wait::wait_for_irq_until(
             hw.irq().admin_vector(),
             narf_time::Deadline::after_ms(100),
