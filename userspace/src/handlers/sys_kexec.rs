@@ -27,10 +27,11 @@
 //! readback on every enumerated function, IOMMU translation
 //! teardown, INIT to every AP except the running CPU (which
 //! need not be MADT 0), then one asm sequence that masks
-//! interrupts, loads purgatory's identity page tables, and
-//! jumps to purgatory — which copies staging to destinations
-//! and enters the new kernel at `entry` with `%rsi` = zero
-//! page (`code32_start + 0x200` for a bzImage payload).
+//! interrupts, loads purgatory's page tables (the identity map
+//! and the page of that sequence), and jumps to purgatory —
+//! which copies staging to destinations and enters the new
+//! kernel at `entry` with `%rsi` = zero page
+//! (`code32_start + 0x200` for a bzImage payload).
 //! Failure before AP parking aborts with the image still
 //! staged; after INIT there is no way back and the only
 //! continuation is the jump.
@@ -43,13 +44,16 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_boot::kexec::{KexecError, Refusal, Segment};
 use narf_boot::kexec_purgatory::{build_identity_tables, build_purgatory, CopyEntry};
+#[cfg(target_arch = "x86_64")]
+use narf_boot::kexec_purgatory::{map_switch_page, SwitchPage};
 
 const PAGE: u64 = 4096;
 /// Largest staging chunk order (32 MiB contiguous).
 const MAX_CHUNK_ORDER: u8 = 13;
 /// Control block: purgatory, zero page, cmdline, PML4, PDPT,
-/// setup_data node, config-tables array, spare.
-const CONTROL_ORDER: u8 = 3;
+/// setup_data node, config-tables array, the stack, and the
+/// three tables that map `kexec_switch`'s page.
+const CONTROL_ORDER: u8 = 4;
 /// Total staged cap: a load larger than this is `-ENOMEM`,
 /// never a partial staging.
 const MAX_STAGED_BYTES: u64 = 512 << 20;
@@ -192,6 +196,62 @@ fn chunk_orders(mut pages: u64) -> Vec<u8> {
     orders
 }
 
+// The last code of this kernel that runs: `rdi` purgatory's
+// PML4, `rsi` the top of the control stack, `rdx` purgatory,
+// `rcx` CR4 without PGE.
+//
+// Purgatory's tables map this one page of the kernel, so it may
+// not reach into the next: it is shorter than its alignment.
+// Without PGE no global translation of this kernel outlives the
+// CR3 load, where the next kernel would hit it.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".pushsection .text.kexec_switch, \"ax\"",
+    ".balign 64",
+    ".globl narf_kexec_switch",
+    ".type narf_kexec_switch, @function",
+    "narf_kexec_switch:",
+    "cli",
+    "mov cr4, rcx",
+    "mov cr3, rdi",
+    "mov rsp, rsi",
+    "xor ebp, ebp",
+    "jmp rdx",
+    "int3",
+    ".size narf_kexec_switch, . - narf_kexec_switch",
+    ".popsection",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    #[link_name = "narf_kexec_switch"]
+    fn kexec_switch(pml4: u64, stack_top: u64, purgatory: u64, cr4: u64) -> !;
+}
+
+/// Map the page of [`kexec_switch`] in purgatory's tables, at the
+/// address where this kernel runs it.
+#[cfg(target_arch = "x86_64")]
+fn map_kexec_switch(
+    staging: &Staging,
+    pml4: u64,
+    write: &mut dyn FnMut(u64, &[u8]),
+) -> Result<(), i64> {
+    use narf_memory::x86_64::paging;
+    let virt = kexec_switch as *const () as u64 & !(PAGE - 1);
+    // SAFETY: the live tables of this CPU, which map the kernel's text for good.
+    let phys = unsafe { paging::translate(paging::read_cr3(), narf_memory::VirtAddr::new(virt)) }
+        .ok_or(EINVAL)?
+        .raw();
+    let page = SwitchPage {
+        virt,
+        phys,
+        pdpt: staging.control_page(8),
+        pd: staging.control_page(9),
+        pt: staging.control_page(10),
+    };
+    map_switch_page(pml4, &page, write).map_err(|_| EINVAL)
+}
+
 struct Staging {
     control: OwnedChunk,
     chunks: Vec<OwnedChunk>,
@@ -295,6 +355,11 @@ fn finish(mut staging: Staging, entry: u64, zero_page: u64) -> Result<(), i64> {
     if build_identity_tables(pml4, pdpt, write).is_err() {
         staging.abort();
         return Err(EINVAL);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(e) = map_kexec_switch(&staging, pml4, write) {
+        staging.abort();
+        return Err(e);
     }
     let mut page = [0u8; 4096];
     if build_purgatory(&mut page, purgatory, entry, zero_page, &staging.copies).is_err() {
@@ -890,33 +955,20 @@ pub(crate) fn kexec_execute() -> i64 {
         );
     }
     // 5. Point of no return: mask interrupts, load purgatory's
-    //    identity tables, switch to the control stack, jump.
-    //    No loader virtual address is touched after CR3 loads.
+    //    tables, switch to the control stack, jump. After the CR3
+    //    load only the page of `kexec_switch` is left of this
+    //    kernel's address space.
     let _ = writeln!(narf_console::Writer, "kexec: jumping to purgatory");
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: point of no return. Devices are parked, the
-    // IOMMU is torn down, and APs are INIT-parked above, so
-    // nothing else runs or DMAs. `cli` masks interrupts on
-    // this CPU; `pml4` names the staged identity page tables
-    // built by `finish`, under which the purgatory page and
-    // the control stack (`stack_top`, also staged control
-    // memory) keep their physical addresses, so the jump
-    // target stays valid across the CR3 load. No loader
-    // virtual address is touched after CR3 loads, and the
-    // asm is `noreturn` — control passes to purgatory and
-    // never returns to this kernel.
+    // SAFETY: the devices, the IOMMU and the other CPUs are stopped
+    // above, so nothing else runs or does DMA. `finish` built the
+    // tables at `pml4`: they map the page of `kexec_switch` at the
+    // address where it runs, and the purgatory page and the control
+    // stack at their physical addresses. CR4 keeps its live value
+    // but for PGE, which CR3's tables do not need.
     unsafe {
-        core::arch::asm!(
-            "cli",
-            "mov cr3, {pml4}",
-            "mov rsp, {stack}",
-            "xor rbp, rbp",
-            "jmp {purgatory}",
-            pml4 = in(reg) pml4,
-            stack = in(reg) stack_top,
-            purgatory = in(reg) purgatory,
-            options(noreturn),
-        );
+        use narf_arch::x86_64::cr::{read_cr4, CR4_PGE};
+        kexec_switch(pml4, stack_top, purgatory, read_cr4() & !CR4_PGE);
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

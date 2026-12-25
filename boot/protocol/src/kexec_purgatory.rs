@@ -175,9 +175,8 @@ pub fn build_purgatory(
 /// written through `write(phys, bytes)`. PML4[0] points at the
 /// PDPT; every PDPT entry is a 1-GiB leaf (present, writable,
 /// executable) identity-mapping `[0, IDENTITY_LIMIT)`. The
-/// execute path loads `pml4` into CR3 and jumps to purgatory
-/// in one asm sequence, so no loader virtual address is ever
-/// dereferenced under these tables.
+/// loader itself is not in them: [`map_switch_page`] adds the
+/// one page of its code that loads `pml4` into CR3.
 pub fn build_identity_tables(
     pml4: u64,
     pdpt: u64,
@@ -205,6 +204,60 @@ pub fn build_identity_tables(
         page[at..at + 8].copy_from_slice(&entry.to_le_bytes());
     }
     write(pdpt, &page);
+    Ok(())
+}
+
+/// The page of loader code that switches to purgatory's page
+/// tables, and three owned pages for the tables that map it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SwitchPage {
+    /// Where the loader runs it: a kernel address, page-aligned.
+    pub virt: u64,
+    /// Where it is in memory.
+    pub phys: u64,
+    pub pdpt: u64,
+    pub pd: u64,
+    pub pt: u64,
+}
+
+/// Map `page` in the tables that [`build_identity_tables`] built
+/// at `pml4`, at the address where the loader runs it (Linux
+/// `init_transition_pgtable`): the CPU fetches the instruction
+/// after the CR3 load from that address, under these tables. The
+/// mapping is read-only and executable, and nothing else of the
+/// loader is mapped.
+///
+/// The tables are owned pages, not the loader's own: purgatory
+/// may copy the new kernel over those.
+pub fn map_switch_page(
+    pml4: u64,
+    page: &SwitchPage,
+    write: &mut dyn FnMut(u64, &[u8]),
+) -> Result<(), Error> {
+    let tables = [pml4, page.pdpt, page.pd, page.pt];
+    // The kernel half: PML4[0] is the identity window.
+    if page.virt >> 47 != 0x1_FFFF
+        || page.virt % crate::PAGE_SIZE != 0
+        || page.phys % crate::PAGE_SIZE != 0
+        || tables
+            .iter()
+            .any(|&t| t % crate::PAGE_SIZE != 0 || t >= IDENTITY_LIMIT)
+        || (1..tables.len()).any(|i| tables[..i].contains(&tables[i]))
+    {
+        return Err(Error::InvalidSegment);
+    }
+    let index = |shift: u32| (page.virt >> shift) & 511;
+    for (table, shift, entry) in [
+        (page.pt, 12, page.phys | 0x1), // present
+        (page.pd, 21, page.pt | 0x3),   // present + writable
+        (page.pdpt, 30, page.pd | 0x3),
+    ] {
+        let mut bytes = [0u8; 4096];
+        let at = (index(shift) * 8) as usize;
+        bytes[at..at + 8].copy_from_slice(&entry.to_le_bytes());
+        write(table, &bytes);
+    }
+    write(pml4 + index(39) * 8, &(page.pdpt | 0x3).to_le_bytes());
     Ok(())
 }
 
@@ -300,5 +353,80 @@ mod tests {
             assert_eq!(entry & (1 << 63), 0, "NX must be clear");
         }
         assert!(build_identity_tables(0x1001, 0x2000, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn switch_page_is_mapped_where_the_loader_runs_it() {
+        use std::collections::BTreeMap;
+        let mut memory: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut write = |phys: u64, bytes: &[u8]| {
+            for (i, &byte) in bytes.iter().enumerate() {
+                memory.insert(phys + i as u64, byte);
+            }
+        };
+        let page = SwitchPage {
+            virt: 0xFFFF_FFFF_8123_4000,
+            phys: 0x0323_4000,
+            pdpt: 0x7000_8000,
+            pd: 0x7000_9000,
+            pt: 0x7000_A000,
+        };
+        build_identity_tables(0x7000_3000, 0x7000_4000, &mut write).unwrap();
+        map_switch_page(0x7000_3000, &page, &mut write).unwrap();
+        for wrong in [
+            SwitchPage {
+                virt: 0x1000,
+                ..page
+            },
+            SwitchPage {
+                virt: page.virt + 1,
+                ..page
+            },
+            SwitchPage {
+                phys: page.phys + 1,
+                ..page
+            },
+            SwitchPage {
+                pd: page.pdpt,
+                ..page
+            },
+            SwitchPage {
+                pt: 0x7000_3000,
+                ..page
+            },
+            SwitchPage {
+                pt: IDENTITY_LIMIT,
+                ..page
+            },
+        ] {
+            assert!(map_switch_page(0x7000_3000, &wrong, &mut |_, _| {}).is_err());
+        }
+        let entry = |table: u64, index: u64| {
+            u64::from_le_bytes(core::array::from_fn(|i| {
+                memory[&(table + index * 8 + i as u64)]
+            }))
+        };
+        // The CPU's walk. Every level must allow the fetch.
+        let walk = |virt: u64| {
+            let mut table = 0x7000_3000;
+            for shift in [39, 30, 21, 12] {
+                let e = entry(table, (virt >> shift) & 511);
+                if e & 1 == 0 {
+                    return None;
+                }
+                assert_eq!(e >> 63, 0, "NX must be clear");
+                let next = e & 0x000F_FFFF_FFFF_F000;
+                if shift == 12 || e & 0x80 != 0 {
+                    return Some(next + (virt & ((1 << shift) - 1)));
+                }
+                table = next;
+            }
+            None
+        };
+        assert_eq!(walk(page.virt + 0x40), Some(page.phys + 0x40));
+        assert_eq!(walk(page.virt - 1), None);
+        assert_eq!(walk(page.virt + 4096), None);
+        // Purgatory's own window is as before.
+        assert_eq!(walk(0x6000_0123), Some(0x6000_0123));
     }
 }
