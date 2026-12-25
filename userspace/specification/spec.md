@@ -2106,6 +2106,13 @@ the signal before the selected interruptible sleeper resumes. Mask changes
 retarget pending work or notify a thread that unblocks it; SIGKILL/SIGSTOP
 remain unblockable. Explicit sigwait and signalfd consumers still inspect and
 dequeue shared pending independently of handler selection.
+
+On x86_64, `signalfd` (282) takes three arguments and ignores the flags
+register. `signalfd4` (289 on x86_64, 74 on AArch64) also takes flags.
+Both check the eight-byte sigset size, read the mask, then validate flags
+and the descriptor. Only fd -1 allocates a new descriptor. Replacing a
+mask wakes waiters. Neither mask includes SIGKILL or SIGSTOP.
+
 Handlers, ptrace signal stops, sigwait and signalfd atomically select and dequeue each pending
 instance with its queued payload. A stale selection does not manufacture an
 SI_USER delivery. Queue locks are released before writing a user signal frame;

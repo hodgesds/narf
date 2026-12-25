@@ -21052,7 +21052,13 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
         "timerfd_gettime",
         RawFnHandler(sys_timerfd_gettime),
     );
-    table.install_raw(Syscall::Signalfd, "signalfd", RawFnHandler(sys_signalfd));
+    table.install_raw(Syscall::Signalfd, "signalfd4", RawFnHandler(sys_signalfd));
+    #[cfg(target_arch = "x86_64")]
+    table.install_raw(
+        Syscall::SignalfdLegacy,
+        "signalfd",
+        RawFnHandler(handler_sys_signalfd::sys_signalfd_legacy),
+    );
     table.install_raw(Syscall::Tcgetattr, "tcgetattr", RawFnHandler(sys_tcgetattr));
     table.install_raw(Syscall::Tcsetattr, "tcsetattr", RawFnHandler(sys_tcsetattr));
     table.install_raw(Syscall::Flock, "flock", RawFnHandler(sys_flock));

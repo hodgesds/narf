@@ -1224,22 +1224,46 @@ kernel_test_in!(
 );
 
 // ── Signalfd ────────────────────────────────────────────────────────
-// sys_signalfd(fd, mask, sizemask, flags): fd<0 → create a new
-// SignalFdFile, install into the fd table, return the new fd. fd>=0
-// referencing a non-signalfd fd → ok(-1).
-
 fn smoke_abi_signal_signalfd_pos() -> TestResult {
     with_setup(|| {
-        // fd_arg = -1 (create), mask_ptr = 0 → mask 0, flags 0.
-        // Returns a freshly installed non-negative fd.
-        let r = call(Syscall::Signalfd.raw(), a3((-1i64) as u64, 0, 8, 0));
-        match r {
-            Some(fd) if fd >= 0 => Ok(()),
-            _ => Err("signalfd(-1, NULL, 8, 0) should return a new fd >= 0"),
+        let mask = u64::MAX;
+        let nr = Syscall::Signalfd.raw();
+        let fd = call(nr, a3(u64::MAX, &mask as *const u64 as u64, 8, 0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("signalfd4 with a full mask failed")? as u64;
+        let file = crate::handlers::signalfd_arc_from_fd(FAKE_TASK, fd as u32)
+            .ok_or("missing signalfd")?;
+        let unblockable = (1 << (9 - 1)) | (1 << (19 - 1));
+        if file.mask() != mask & !unblockable {
+            return Err("signalfd accepted SIGKILL or SIGSTOP");
         }
+        let empty = 0u64;
+        if call(nr, a3(fd, &empty as *const u64 as u64, 8, 0)) != Some(fd as i64)
+            || file.mask() != 0
+        {
+            return Err("signalfd4 did not replace the mask in place");
+        }
+        Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_signal_signalfd_pos);
+kernel_test_in!("syscall_abi/signalfd", smoke_abi_signal_signalfd_pos);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_signal_signalfd_three_arguments() -> TestResult {
+    with_setup(|| {
+        let mask = 0u64;
+        let args = a3(u64::MAX, &mask as *const u64 as u64, 8, 0x8888);
+        if !matches!(call(282, args), Some(fd) if fd >= 0) || call(289, args) != Some(EINVAL) {
+            return Err("only signalfd4 may read the flags register");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/signalfd",
+    smoke_abi_signal_signalfd_three_arguments
+);
 
 // A signal sent by kill(2) must carry the SENDER's pid in the receiver's
 // namespace — Linux fills si_pid = task_tgid_nr_ns(current, receiver_ns) at
@@ -1434,14 +1458,18 @@ fn smoke_abi_signal_signalfd_neg() -> TestResult {
         // fd 0 is open (stdio) but is not a signalfd, so `do_signalfd4`'s
         // `if (fd_file(f)->f_op != &signalfd_fops) return -EINVAL;` applies.
         // A CLOSED descriptor takes the -EBADF arm above it instead.
-        let r = call(Syscall::Signalfd.raw(), a3(0, 0, 8, 0));
+        let mask = 0u64;
+        let r = call(
+            Syscall::Signalfd.raw(),
+            a3(0, &mask as *const u64 as u64, 8, 0),
+        );
         if r != Some(EINVAL) {
             return Err("signalfd on a non-signalfd fd should return -EINVAL");
         }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_signal_signalfd_neg);
+kernel_test_in!("syscall_abi/signalfd", smoke_abi_signal_signalfd_neg);
 
 fn smoke_abi_signal_signalfd_flags_and_sizemask_einval() -> TestResult {
     with_setup(|| {
@@ -1451,17 +1479,23 @@ fn smoke_abi_signal_signalfd_flags_and_sizemask_einval() -> TestResult {
             return Err("signalfd with invalid sizemask should return -EINVAL");
         }
 
-        // 2. Invalid flags -> -EINVAL (-22).
-        let r2 = call(Syscall::Signalfd.raw(), a3((-1i64) as u64, 0, 8, 0x8888));
-        if r2 != Some(EINVAL) {
-            return Err("signalfd with invalid flags should return -EINVAL");
+        let nr = Syscall::Signalfd.raw();
+        if call(nr, a3(u64::MAX, 0, 8, 0x8888)) != Some(EFAULT) {
+            return Err("copying the mask must precede checking flags");
         }
-
+        let mask = 0u64;
+        let ptr = &mask as *const u64 as u64;
+        if call(nr, a3(u64::MAX, ptr, 8, 0x8888)) != Some(EINVAL) {
+            return Err("signalfd4 with invalid flags should return -EINVAL");
+        }
+        if call(nr, a3(-2i64 as u64, ptr, 8, 0)) != Some(EBADF) {
+            return Err("only fd -1 may allocate a signalfd");
+        }
         Ok(())
     })
 }
 kernel_test_in!(
-    "syscall_abi",
+    "syscall_abi/signalfd",
     smoke_abi_signal_signalfd_flags_and_sizemask_einval
 );
 

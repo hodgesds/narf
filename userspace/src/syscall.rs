@@ -1352,6 +1352,10 @@ pub enum Syscall {
     /// ptr, arg2 = sizemask, arg3 = flags.
     Signalfd,
 
+    /// Linux x86_64 signalfd(2) takes only three arguments.
+    #[cfg(target_arch = "x86_64")]
+    SignalfdLegacy,
+
     /// `tcgetattr(fd, &termios)` — read terminal attributes.
     /// arg0 = fd, arg1 = termios out ptr (60 bytes per glibc
     /// shape). Returns 0 on success, !0u64 on error.
@@ -3145,8 +3149,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::IoGetevents, 208),
     (Syscall::IoSubmit, 209),
     (Syscall::IoCancel, 210),
-    // musl's signalfd() wrapper issues signalfd4 (289), like eventfd2;
-    // map it to the same handler so signalfd is reachable on x86_64.
+    // libc uses signalfd4, which accepts a fourth argument for flags.
     (Syscall::Signalfd, 289),
     (Syscall::SocketSetSockOpt, 54),
     (Syscall::SocketGetSockOpt, 55),
@@ -3255,7 +3258,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Unshare, 272),
     // Wave-67 — Linux x86_64 setns = 308.
     (Syscall::Setns, 308),
-    (Syscall::Signalfd, 282), // signalfd / signalfd4 share name
+    (Syscall::SignalfdLegacy, 282),
     (Syscall::TimerfdCreate, 283),
     (Syscall::EventfdLegacy, 284), // eventfd (legacy 1-arg form)
     // eventfd2(initval, flags) is a DIFFERENT x86_64 number (290) from
