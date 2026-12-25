@@ -78,6 +78,9 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     const LOOK: usize = 4096;
     /// Frames looked at by one call at least, unless it has its pages before.
     const LEAST: usize = 32 * 1024;
+    /// Workers divide the frames by such blocks, so that what is swapped out
+    /// together stays together.
+    const BLOCK: u64 = 1 << 21;
 
     let target = ctx.target_pages;
     let last_try = ctx.flags.contains(ReclaimFlags::LAST_TRY);
@@ -90,21 +93,36 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     let ranges = narf_memory::frame::node_ranges(node);
     let cursor = &NODE_CURSORS[node][worker.min(KSWAPD_THREADS_MAX - 1)];
     let from = cursor.load(Ordering::Relaxed);
-    // Once around, from where the last call stopped. Workers divide the frames by
-    // blocks of 2 MiB, so that what is swapped out together stays together.
+    // Once around, from where the last call stopped.
     let mut frames = (ranges.iter())
-        .map(|&(start, end)| start.max(from)..end)
-        .chain((ranges.iter()).map(|&(start, end)| start..end.min(from)))
-        .flat_map(|range| range.step_by(4096))
-        .filter(|phys| {
-            narf_memory::reclaim::kswapd_worker_owns_addr((phys >> 21) << 12, worker, workers)
-        });
+        .map(|&(start, end)| (start.max(from), end))
+        .chain((ranges.iter()).map(|&(start, end)| (start, end.min(from))))
+        .filter(|&(start, end)| start < end)
+        .flat_map(|(start, end)| {
+            (start / BLOCK..end.div_ceil(BLOCK)).map(move |block| {
+                (
+                    block,
+                    start.max(block * BLOCK),
+                    end.min((block + 1) * BLOCK),
+                )
+            })
+        })
+        .filter(|&(block, ..)| {
+            narf_memory::reclaim::kswapd_worker_owns_addr(block << 12, worker, workers)
+        })
+        .flat_map(|(_, start, end)| (start..end).step_by(4096));
     let budget = if last_try {
         usize::MAX
     } else {
         (narf_memory::node_total(node) / 16).max(LEAST)
     };
+    // While nothing was found that is not in use, the look goes on around the
+    // node: the caller takes a call that frees nothing for a sign that it has
+    // nothing to give.
+    let swap = !ctx.flags.contains(ReclaimFlags::NO_SWAP) && narf_memory::swap::has_free_slots();
     let init = init_address_space();
+    // Address spaces that had pages in this call, by root and in order.
+    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut found: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     if found.try_reserve_exact(LOOK).is_err() || pages.try_reserve_exact(LOOK).is_err() {
@@ -112,7 +130,7 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     }
     let mut freed = 0usize;
     let mut looked = 0usize;
-    while freed < target && looked < budget {
+    while freed < target && (looked < budget || (swap && freed == 0)) {
         found.clear();
         let mut last = None;
         for phys in frames.by_ref().take(LOOK) {
@@ -132,11 +150,19 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
                 break;
             }
             let root = space[0].0;
-            if Some(root) != init {
-                pages.clear();
-                pages.extend(space.iter().map(|&(_, va)| va));
-                freed += swap_out_pages(ctx, scan, root, &pages, target - freed);
+            if Some(root) == init {
+                continue;
             }
+            let first = match seen.binary_search(&root) {
+                Ok(_) => false,
+                Err(at) => {
+                    seen.insert(at, root);
+                    worker == 0
+                }
+            };
+            pages.clear();
+            pages.extend(space.iter().map(|&(_, va)| va));
+            freed += swap_out_pages(ctx, scan, root, &pages, target - freed, first);
         }
     }
     freed
@@ -152,6 +178,8 @@ fn init_address_space() -> Option<u64> {
 
 /// Take up to `wanted` pages back from the address space with the page tables at
 /// `root`: of those at `pages`, in ascending order, the ones that `scan` takes.
+/// `first`: nobody has asked yet for what it gave up with MADV_FREE, which means
+/// going through all of it.
 #[cfg(target_arch = "x86_64")]
 fn swap_out_pages(
     ctx: &ReclaimCtx,
@@ -159,6 +187,7 @@ fn swap_out_pages(
     root: u64,
     pages: &[u64],
     wanted: usize,
+    first: bool,
 ) -> usize {
     let Some(aspace) =
         narf_memory::migrate::resolve_address_space(narf_memory::PhysAddr::new(root))
@@ -167,8 +196,12 @@ fn swap_out_pages(
         return 0;
     };
     // As in `reclaim_anon_partitioned`: what costs no write goes first.
-    aspace.flush_deferred();
-    let freed = aspace.discard_lazyfree_pages_on(scan.node, wanted);
+    let freed = if first {
+        aspace.flush_deferred();
+        aspace.discard_lazyfree_pages_on(scan.node, wanted)
+    } else {
+        0
+    };
     if freed >= wanted || ctx.flags.contains(ReclaimFlags::NO_SWAP) {
         return freed;
     }

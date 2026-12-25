@@ -901,14 +901,15 @@ pub fn is_mapped_page(phys: u64) -> bool {
 /// Clean pages of the caches that are mapped, for reclaim to unmap (Linux
 /// `try_to_unmap`); the last unmap makes the page evictable. Looks at up to
 /// `pages.len()` mapped pages from frame `from` on, and goes on at the lowest one
-/// after the last. Of the pages that lie on none of `nodes` it takes one for each
-/// block of memory. Returns how many of them it put into `pages`, and where to go
-/// on. Call it with no lock held.
+/// after the last. Pages that lie on none of `nodes` do not count, and it passes
+/// over them a block of memory at a time. Returns how many it put into `pages`, and
+/// where to go on. Call it with no lock held.
 pub fn mapped_clean_pages(nodes: u64, from: u64, pages: &mut [MappedPage]) -> (usize, u64) {
     let mut found = 0;
     let mut next = from;
     let mut wrapped = false;
-    for _ in 0..pages.len() {
+    let mut looked = 0;
+    while looked < pages.len() {
         // One at a time: a cache's lock never nests in the registry's, and an
         // owner is not dropped under it.
         let (phys, owner) = {
@@ -926,6 +927,7 @@ pub fn mapped_clean_pages(nodes: u64, from: u64, pages: &mut [MappedPage]) -> (u
                 next = narf_memory::frame::next_memory_block(*phys);
                 continue;
             }
+            looked += 1;
             let owner = (entry.aliases != 0)
                 .then_some(entry.owner.as_ref())
                 .flatten()

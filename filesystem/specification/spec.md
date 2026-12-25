@@ -2082,9 +2082,28 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges. General migration of an
-existing process's complete thread group and automatic threaded-subtree type
-propagation are not yet provided.
+removes per-thread membership and controller charges, and
+`thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
+its new program (`de_thread`). Automatic threaded-subtree type propagation is not
+yet provided.
+
+A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
+`cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
+its last one or takes the leader's place under the shared side of one lock; a
+write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
+`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+being made is either moved with its process or starts where the process went, and
+an exit and a move never both give back what the controllers counted. The lock
+does not sleep and is not taken in an interrupt, a page fault or a signal's
+delivery. Permissions are asked before it is taken, and again if the task has
+been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
+the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
+processes and threads have exited and are not reaped: a write that names one
+succeeds and moves nothing.
+
+When a write to `cgroup.subtree_control` turns a controller on or off, the tasks
+that are below already are counted and governed by its nearest state from then on
+(`cgroup_update_dfl_csses`).
 
 Moving a task needs write permission on the `cgroup.procs` of the common
 ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
@@ -2120,8 +2139,8 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
-`memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it

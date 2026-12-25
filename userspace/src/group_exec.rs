@@ -65,6 +65,9 @@ pub(crate) struct GroupExec {
     /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
     /// namespace. It gets no signal that it has no handler for.
     pub(crate) unkillable: AtomicBool,
+    /// The last thread has exited and the process is in no cgroup any more.
+    #[cfg(feature = "cgroup")]
+    pub(crate) left_cgroup: AtomicBool,
     /// `self_exec_id`: how many programs the process has run in place of its
     /// first. Changed under `TASKLIST`.
     pub(crate) self_exec_id: AtomicU32,
@@ -87,6 +90,8 @@ impl Default for GroupExec {
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
+            #[cfg(feature = "cgroup")]
+            left_cgroup: AtomicBool::new(false),
             self_exec_id: AtomicU32::new(0),
             locks: Arc::default(),
             stop: IrqSafeSpinLock::new(crate::jobctl::GroupStop::default()),

@@ -2426,8 +2426,8 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
 /// The last look for up to `target` pages before the OOM killer is asked: on all
 /// nodes, in every cache as a whole, and among pages in active use too (Linux
 /// `do_try_to_free_pages` at priority 0). With a `constraint`, as many pages on
-/// each of its nodes. Returns the number freed, with a `constraint` on its nodes. For kswapd: it does I/O and may
-/// allocate.
+/// each of its nodes. Returns the number freed, with a `constraint` on its nodes.
+/// For kswapd: it does I/O and may allocate.
 pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
     let mut ctx = ReclaimCtx::global(target).last_try();
     if !crate::swap::has_free_slots() {

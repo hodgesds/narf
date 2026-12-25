@@ -10160,8 +10160,12 @@ fn smoke_memory_stack_growth_skipped_gap_is_demand_paged() -> TestResult {
     let new_guard = address_space
         .lookup(VirtAddr::new(fault - 0x1000))
         .is_some_and(|region| region.perms.contains(RegionPerms::STACK_GUARD));
+    let committed = address_space.committed_pages();
     core::mem::forget(address_space);
 
+    if committed != 16 {
+        return TestResult::Fail("the pages of a grown stack do not count as committed");
+    }
     if metadata_is_lazy && fault_present && skipped_absent && new_guard {
         TestResult::Pass
     } else {
@@ -10220,8 +10224,11 @@ fn smoke_memory_stack_growth_preserves_eager_and_onfault_lock_modes() -> TestRes
             return TestResult::Fail("locked skipped-gap growth failed");
         }
         let grown = address_space.lookup(VirtAddr::new(fault));
+        let above = address_space.lookup(VirtAddr::new(guard + 0x1000));
         let bits_preserved = grown.as_ref().is_some_and(|region| {
-            region.perms.contains(RegionPerms::LOCKED)
+            // One mapping on Linux, which `vm.max_map_count` counts as such.
+            above.is_some_and(|above| above.perms == region.perms)
+                && region.perms.contains(RegionPerms::LOCKED)
                 && region.perms.contains(RegionPerms::LOCK_ONFAULT)
                     == lock_bits.contains(RegionPerms::LOCK_ONFAULT)
         });

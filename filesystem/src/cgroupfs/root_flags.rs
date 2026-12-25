@@ -19,9 +19,10 @@
 //!   the delegatable ones (`cgroup_file_write`), and `cgroup.procs` /
 //!   `cgroup.threads` refuse to move a process from or to a cgroup outside
 //!   the writer's namespace with `ENOENT` (`cgroup_procs_write_permission`).
-//! - `favordynmods`: in Linux, trades fork/exit cost for cheaper dynamic
-//!   cgroup changes (`cgroup_threadgroup_rwsem`). NARF has no such lock to
-//!   switch, so it is recorded and shown with no other effect.
+//! - `favordynmods`: in Linux, trades fork/exit cost for moves that do not wait
+//!   for a grace period (`cgroup_threadgroup_rwsem`). A move never waits for one
+//!   here (see `threadgroup.rs`), so it is recorded and shown and there is
+//!   nothing to trade.
 //! - `memory_recursiveprot`: recursive `memory.min` / `memory.low`
 //!   protection. LINUX-GAP: NARF stores those protections but does not act
 //!   on them (no per-cgroup reclaim, see `memory.rs`), so the flag is

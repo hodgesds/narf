@@ -8796,6 +8796,7 @@ impl AddressSpace {
             let region = regions
                 .remove(lo)
                 .expect("exact VMA disappeared under region lock");
+            regions.settle_commit(Committed::new());
             // The punched range stops being mapped: its guard markers and
             // its swapped-out pages go too.
             regions.drop_guards(lo, hi);
@@ -12592,7 +12593,10 @@ impl AddressSpace {
         let above_base = guard_base
             .checked_add(0x1000)
             .ok_or(AddressSpaceError::OutOfRange)?;
-        let mut grown_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT;
+        let mut grown_perms = RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::STACK_SEGMENT
+            | RegionPerms::ACCOUNT;
         if let Some(above) = regions
             .containing(above_base)
             .filter(|above| above.base.as_u64() == above_base)
@@ -13956,16 +13960,24 @@ impl AddressSpace {
                 break;
             };
             if inside(region_base, region_end) {
-                let untouched = g.is_untouched(region_base);
+                let old = g
+                    .get(region_base)
+                    .expect("mprotect overlap disappeared under region lock")
+                    .perms;
+                let mut perms = new_perms.of(old);
+                // Only for these is it worth a look at every page.
+                if perms.contains(RegionPerms::ACCOUNT)
+                    && !perms.contains(RegionPerms::WRITE)
+                    && g.is_untouched(region_base)
+                {
+                    perms.0 &= !RegionPerms::ACCOUNT.0;
+                }
                 let region = g
                     .get_mut(region_base)
                     .expect("mprotect overlap disappeared under region lock");
-                acct_sub.add_flat(region.perms, region.len);
-                region.perms = new_perms.of(region.perms);
-                if untouched && !region.perms.contains(RegionPerms::WRITE) {
-                    region.perms.0 &= !RegionPerms::ACCOUNT.0;
-                }
-                acct_add.add_flat(region.perms, region.len);
+                acct_sub.add_flat(old, region.len);
+                region.perms = perms;
+                acct_add.add_flat(perms, region.len);
                 g.invalidate_mapping(region_base);
             }
             if region_end >= hi {

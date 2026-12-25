@@ -106,8 +106,12 @@ pub fn init() {
 /// `vm_committed_as_batch`: how many pages a CPU may keep to itself. Smaller where
 /// the count is compared with a limit.
 pub fn batch() -> i64 {
+    batch_in(overcommit_mode())
+}
+
+fn batch_in(mode: OvercommitMode) -> i64 {
     let cpus = u64::from(narf_lib::smp::cpu_count().max(1));
-    let share = if overcommit_mode() == OvercommitMode::Never {
+    let share = if mode == OvercommitMode::Never {
         256
     } else {
         4
@@ -388,7 +392,7 @@ pub(crate) mod tests {
     /// So many pages that mode 2 sees a quarter of them at once, on any CPU, and that
     /// it is more than what it keeps for administrators.
     pub(crate) fn room_for_test() -> u64 {
-        (batch() as u64 * 8).max(4096)
+        (batch_in(OvercommitMode::Never) as u64 * 8).max(4096)
     }
 
     /// What each mode of `vm.overcommit_memory` refuses, and that a refusal leaves
@@ -491,8 +495,18 @@ pub(crate) mod tests {
         if space.unmap_region(base).is_err() || space.committed_pages() != 0 {
             return TestResult::Fail("an unmapped region counts");
         }
-        if map(0, 4, lazy | RegionPerms::WRITE).is_err() {
+        // `munmap` of one whole mapping goes another way.
+        if map(0, 4, lazy | RegionPerms::WRITE).is_err() || space.committed_pages() != 4 {
             return TestResult::Fail("the range was not mapped again");
+        }
+        if space.punch_fixed(base, 4 * crate::PAGE_SIZE).is_err()
+            || space.committed_pages() != 0
+            || memory_committed() != before
+        {
+            return TestResult::Fail("a mapping that was taken out counts");
+        }
+        if map(0, 4, lazy | RegionPerms::WRITE).is_err() {
+            return TestResult::Fail("the range was not mapped a third time");
         }
         drop(space);
         if memory_committed() != before {

@@ -2813,8 +2813,8 @@ fn unmap_cache_pages(nodes: u64, target: usize) -> usize {
 }
 
 /// Unmap up to `target` clean mapped pages that lie on `nodes` from every mapper
-/// and free them (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A page that
-/// a store dirties meanwhile keeps its data: the store faulted on a
+/// and free them (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A
+/// page that a store dirties meanwhile keeps its data: the store faulted on a
 /// read-only PTE and recorded it, and an unmapped dirty page is kept for
 /// writeback. Returns the number freed.
 pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
@@ -2833,7 +2833,8 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
         let from = RECLAIM_CURSOR.load(Ordering::Relaxed);
         let mut last = from;
         let mut wrapped = false;
-        for _ in 0..budget {
+        let mut looked = 0;
+        while looked < budget {
             let mut next = pages.by_phys.range(last..).next();
             if next.is_none() && !wrapped {
                 wrapped = true;
@@ -2850,6 +2851,7 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
                 last = narf_memory::frame::next_memory_block(*phys);
                 continue;
             }
+            looked += 1;
             if page.dirty || page.wb_pins != 0 || page.pending != 0 || page.mappings == 0 {
                 continue;
             }

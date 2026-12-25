@@ -6191,7 +6191,7 @@ fn smoke_smaps_pss_is_sharer_weighted() -> TestResult {
     };
     let smap = || task_mmu::Smap {
         vma: &vma,
-        perms: RegionPerms::READ | RegionPerms::WRITE,
+        perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ACCOUNT,
         stats: MemSizeStats {
             resident: 4 * 4096,
             shared_dirty: 2 * 4096,

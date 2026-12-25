@@ -18222,6 +18222,7 @@ pub fn wait_init() {
         crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
+        narf_filesystem::cgroupfs::install_exiting_hook(cgroup_task_exiting);
         narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
         crate::perf_event::install_cgroup_hooks();
     }
@@ -18267,12 +18268,31 @@ pub fn wait_init() {
 /// thread exiting doesn't prematurely vacate the whole process's
 /// membership.
 #[cfg(feature = "cgroup")]
-fn cgroup_exit_observer(pid: u64, _tid: u64) {
+pub(crate) fn cgroup_exit_observer(pid: u64, _tid: u64) {
     // PROCESS-scoped: fires once, on `group_dead`. No leader-guard —
     // the group-dead gate already ensures a single call, and the last
     // thread of the group need not be the registered leader (a
     // `pid_to_task_raw(pid) == tid` check would then wrongly skip it).
+    if let Some(group) = pid_to_task_raw(pid).and_then(crate::group_exec::of) {
+        group.left_cgroup.store(true, Ordering::Release);
+    }
     narf_filesystem::cgroupfs::task_exited(pid);
+}
+
+/// Whether the process or thread `id` left its cgroup by exiting. A process is
+/// known by its leader until it is reaped, another thread by its tid until it
+/// is released, which it leaves the task registry shortly before.
+#[cfg(feature = "cgroup")]
+pub(crate) fn cgroup_task_exiting(id: u64) -> bool {
+    match linux_tid_to_task_raw(id) {
+        Some(task) => crate::task::with_task_ref(task, |t| {
+            t.state.load(Ordering::Acquire) == crate::task::TASK_ZOMBIE
+        })
+        .unwrap_or(true),
+        None => pid_to_task_raw(id)
+            .and_then(crate::group_exec::of)
+            .is_some_and(|group| group.left_cgroup.load(Ordering::Acquire)),
+    }
 }
 
 /// `cgroup.kill` hook — SIGKILL (9) the named process.
@@ -18294,7 +18314,7 @@ fn cgroup_kill_hook(pid: u64) {
 #[cfg(feature = "cgroup")]
 fn cgroup_freeze_hook(tid: u64, freeze: bool) {
     // A thread not yet published (clone places it before its tid is mapped)
-    // is caught by `cgroup_post_fork` before it first runs.
+    // is told by `post_fork` before it first runs.
     if let Some(task) = linux_id_to_task_raw(tid) {
         crate::jobctl::set_cgroup_freeze(task, freeze);
     }
@@ -18312,9 +18332,6 @@ pub(crate) fn cgroup_post_fork(
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
     narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
-    if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
-        crate::jobctl::set_cgroup_freeze(child_task, true);
-    }
     if fork.is_some_and(|fork| fork.is_killed()) {
         raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
     }
@@ -20151,6 +20168,10 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     else {
         return;
     };
+    #[cfg(feature = "cgroup")]
+    if let Some(tid) = task_to_linux_tid_raw(task) {
+        narf_filesystem::cgroupfs::thread_becomes_leader(tid, pid);
+    }
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
     // The thread keeps its core scheduling cookie across the exec.
@@ -26445,7 +26466,7 @@ mod shm_mremap_registry_tests {
                     nattch,
                     locked: false,
                     removed: false,
-                _commit: narf_memory::commit::Committed::new(),
+                    _commit: narf_memory::commit::Committed::new(),
                 },
             );
     }
