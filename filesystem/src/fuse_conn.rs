@@ -4131,6 +4131,15 @@ impl DirOps for FuseDir {
         Box::pin(async move { self.make_dir(name, 0o755, 0).await })
     }
 
+    /// `fuse_mkdir`: here too it is the server that gives the owner.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: crate::NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move { self.make_dir(name, attrs.perms, 0).await })
+    }
+
     fn mkdir_with_mode<'a>(
         &'a self,
         name: &'a str,
@@ -4148,6 +4157,19 @@ impl DirOps for FuseDir {
         file_type: FileType,
         rdev: u64,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
+    }
+
+    /// `fuse_mknod`. As with a file, the owner is the server's to give.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let type_bits = match file_type {
                 FileType::File => S_IFREG,
@@ -4158,7 +4180,8 @@ impl DirOps for FuseDir {
                 FileType::Fifo => S_IFIFO,
                 FileType::Dir => return Err(FsError::InvalidData),
             };
-            self.make_node(name, type_bits | 0o644, rdev as u32).await
+            let mode = type_bits | u32::from(perms & 0o7777);
+            self.make_node(name, mode, rdev as u32).await
         })
     }
 
