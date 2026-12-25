@@ -69,7 +69,9 @@ narf_fs_register2 0fd77f56
 narf_fs_unregister 6093be01
 narf_gpu_register 12e02281
 narf_gpu_scanout_publish da85be15
+narf_gpu_scanout_publish_fb f7cd6f08
 narf_gpu_scanout_unpublish d606c64e
+narf_gpu_submit b1bbaf00
 narf_gpu_unregister 88d547de
 narf_hci_control db7db930
 narf_hci_register 3af960a2

@@ -588,7 +588,7 @@ fn s2idle_after_claim(
         suspend::set_phase(SuspendPhase::Idle);
         return (Ok(()), ParkExit::NotParked);
     }
-    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+    if crate::nonboot_cpu::disable_nonboot_cpus(false).is_err() {
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();

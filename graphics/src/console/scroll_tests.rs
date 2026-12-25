@@ -245,6 +245,48 @@ kernel_test_in!(
     smoke_console_of_another_size_keeps_the_text
 );
 
+/// `VT_RESIZE`: the text of every VT gets the size, in the top left corner, as far
+/// as the screen has room, and the rest of the text region is background.
+fn smoke_console_resize_keeps_the_text() -> TestResult {
+    let mut pixels = vec![SENTINEL; (STRIDE * HEIGHT) as usize];
+    let mut expected = pixels.clone();
+    let mut actual = console(&mut pixels, Pixel32::WHITE);
+    actual.write_bytes(b"AB\nCD\nEF");
+    actual.add_screen(2, vec![0u8; 6]);
+    actual.write_vt(2, b"GH\nI");
+    if actual.resize(3, 0).is_some() || actual.resize(0, 4).is_some() {
+        return TestResult::Fail("the console took a size that the screen has no room for");
+    }
+    if actual.resize(1, 2) != Some((1, 2)) || actual.chars != b"CE" || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the shown text did not get the size");
+    }
+    let mut reference = console(&mut expected, Pixel32::WHITE);
+    reference.write_cells(1, 0, b"C", true);
+    reference.write_cells(1, 2, b"E", true);
+    if pixels != expected {
+        return TestResult::Fail("the screen does not show the text of the new size");
+    }
+    // As after a program that drew over all of it.
+    actual
+        .fb_mut()
+        .fill_rect(0, TOP_PX_OFFSET, WIDTH, HEIGHT, Pixel32::RED);
+    actual.clear_margins();
+    actual.repaint_all();
+    if pixels != expected {
+        return TestResult::Fail("what was drawn beside the text is still there");
+    }
+    actual.show(2);
+    if actual.chars != b"GI" || actual.cursor() != (1, 1) {
+        return TestResult::Fail("the text of a hidden VT did not get the size");
+    }
+    actual.show(1);
+    if actual.resize(2, 3) != Some((2, 3)) || actual.chars != b"C\0E\0\0\0" {
+        return TestResult::Fail("the console did not get its size back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics/console", smoke_console_resize_keeps_the_text);
+
 /// While a display driver has the pixels, the console changes none of them,
 /// neither for output nor for a switch or a new text region, and then paints the
 /// text that was written meanwhile.

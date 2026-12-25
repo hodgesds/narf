@@ -34,6 +34,9 @@ use crate::volume::{BtrfsVolume, Subvol, VolCore};
 /// disk up again replaces under the filesystem.
 type Place = (Arc<DiskIdentity>, Option<u32>);
 
+/// A member the instance was opened with, and its place.
+type MemberPlace = (Weak<SyncBlock>, Place);
+
 /// One registered instance.
 struct Entry {
     fsid: [u8; 16],
@@ -41,7 +44,7 @@ struct Entry {
     core: Weak<VolCore<SyncBlock>>,
     /// The places of the members the instance was opened with, for disks whose
     /// driver supplies an identity.
-    places: Vec<Place>,
+    places: Vec<MemberPlace>,
     named: Named,
 }
 
@@ -52,7 +55,7 @@ type Named = (Weak<dyn BlockDeviceSync>, Option<Place>);
 /// An [`Entry`] whose instance is alive.
 struct Live {
     core: Arc<VolCore<SyncBlock>>,
-    places: Vec<Place>,
+    places: Vec<MemberPlace>,
     named: Named,
 }
 
@@ -69,16 +72,22 @@ impl Live {
     /// Whether `dev` is one of the disks the instance runs on, and not
     /// another disk with the same contents (Linux compares `device->devt`).
     fn runs_on(&self, dev: &Arc<dyn BlockDeviceSync>) -> bool {
-        if self
-            .core
-            .member_devices()
-            .iter()
-            .any(|member| Arc::ptr_eq(&member.0, dev))
-        {
+        let members = self.core.member_devices();
+        if members.iter().any(|member| Arc::ptr_eq(&member.0, dev)) {
             return true;
         }
-        place_of(dev)
-            .is_some_and(|place| self.places.iter().any(|member| same_place(member, &place)))
+        // A disk that was removed or replaced since is no member any more
+        // (Linux `btrfs_rm_device`), and what comes to its place is none.
+        let still_member = |opened: &Weak<SyncBlock>| {
+            members
+                .iter()
+                .any(|m| Weak::as_ptr(opened) == Arc::as_ptr(m))
+        };
+        place_of(dev).is_some_and(|place| {
+            self.places
+                .iter()
+                .any(|(opened, member)| same_place(member, &place) && still_member(opened))
+        })
     }
 }
 
@@ -162,7 +171,7 @@ fn register(core: &Arc<VolCore<SyncBlock>>, source: &Arc<dyn BlockDeviceSync>) {
     let places = core
         .member_devices()
         .iter()
-        .filter_map(|member| place_of(&member.0))
+        .filter_map(|member| Some((Arc::downgrade(member), place_of(&member.0)?)))
         .collect();
     let named = (Arc::downgrade(source), place_of(source));
     let mut cores = CORES.lock();

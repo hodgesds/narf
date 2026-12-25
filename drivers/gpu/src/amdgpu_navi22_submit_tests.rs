@@ -25,6 +25,12 @@ const DST_MC: u64 = 0x9_2000_0000;
 
 const PASID: u16 = 0x0042;
 
+/// A VMID 0 flush with its report, and a user fence.
+const WRITES: RingWrites = RingWrites {
+    flush: Some((0x9_0000_1000, (4 << 32) | 6)),
+    user_fence: Some((0x9_0000_2010, (2 << 32) | 5)),
+};
+
 /// Raphael's client frames keep HDP's write flush (NBIO 7.2's request/done
 /// pair sits at NBIO 2.3's offsets) and drop the read-cache invalidate that
 /// HDP 5.2.1 does not have, on the CP and SDMA rings alike.
@@ -53,6 +59,7 @@ fn raphael_client_frames_drop_the_hdp_invalidate() -> TestResult {
         fence: 0x4000,
         seq: 2,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     let sdma = Frame {
         gfx: false,
@@ -102,6 +109,7 @@ fn navi22_client_frames_end_on_the_kernel_job_fence() -> TestResult {
         fence: 0x4000,
         seq: 5,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     let release = pm4::release_mem(frame.fence, frame.seq);
     let mut gfx_tail = release.to_vec();
@@ -135,6 +143,109 @@ kernel_test_in!(
     navi22_client_frames_end_on_the_kernel_job_fence
 );
 
+/// On every ring the 64-bit user fence is written after the IBs and right
+/// before the job's own fence, and a flush of VMID 0 on the ring's engine
+/// opens the frame, with its report behind the acknowledgement. The rest is
+/// the frame of a job without them.
+fn navi22_frames_write_the_user_fence_before_the_job_fence() -> TestResult {
+    let layout = crate::amdgpu_cp_navi22::tests::layout();
+    let ibs = [Ib {
+        va: IB_VA,
+        dwords: 8,
+        flags: 0,
+    }];
+    let base = layout.segment(0);
+    // DATA_SEL 2 (64 bits) and no interrupt.
+    let release = pm4::release_mem_64(0x9_0000_2010, (2 << 32) | 5);
+    if release[2..] != [0x4000_0000, 0x2010, 0x9, 5, 2, 0] {
+        return TestResult::Fail("wrong 64-bit RELEASE_MEM");
+    }
+    let halves = pm4::sdma_fence_64(0x9_0000_2010, (2 << 32) | 5);
+    if halves != [0x30005, 0x2010, 0x9, 5, 0x30005, 0x2014, 0x9, 2] {
+        return TestResult::Fail("wrong 64-bit SDMA fence");
+    }
+    for (gfx, engine, sdma) in [(true, 0, false), (false, 4, false), (false, 13, true)] {
+        let plain = Frame {
+            gfx,
+            engine,
+            sync: None,
+            flush: None,
+            pasid_map: None,
+            vm_fence: None,
+            vmid: VMID,
+            context_switch: false,
+            gds_max_wave_id: None,
+            ibs: &ibs,
+            fence: 0x4000,
+            seq: 5,
+            wptr: 0,
+            writes: RingWrites::default(),
+        };
+        let full = Frame {
+            writes: WRITES,
+            ..plain
+        };
+        // The report's packets end on the ring position of the plain frame's
+        // start, modulo the SDMA IB's alignment of 8 dwords.
+        let (plain, full, head, user, tail) = if sdma {
+            let mut head = alloc::vec![
+                8 | (4 << 8) | (13 << 16) | (0x1f << 24),
+                invalidate_request(0),
+                u32::MAX,
+                1 | (0x1f << 16),
+            ];
+            head.extend(pm4::sdma_fence_64(0x9_0000_1000, (4 << 32) | 6));
+            let plain = Frame {
+                wptr: head.len() as u64,
+                ..plain
+            };
+            let tail = pm4::sdma_fence(0x4000, 5).len();
+            (
+                encode_sdma(layout, &plain),
+                encode_sdma(layout, &full),
+                head,
+                halves,
+                tail,
+            )
+        } else {
+            let mut head = wait_reg_mem(
+                u32::from(gfx),
+                0,
+                1,
+                base + INV_REQ + engine,
+                base + INV_ACK + engine,
+                invalidate_request(0),
+                1,
+                0x20,
+            )
+            .to_vec();
+            head.extend(pm4::release_mem_64(0x9_0000_1000, (4 << 32) | 6));
+            let tail = 8 + if gfx { 2 } else { 0 };
+            (
+                encode_cp(layout, &plain),
+                encode_cp(layout, &full),
+                head,
+                release,
+                tail,
+            )
+        };
+        let end = head.len() + plain.len() - tail;
+        if full.len() != plain.len() + head.len() + 8
+            || full[..head.len()] != head[..]
+            || full[head.len()..end] != plain[..plain.len() - tail]
+            || full[end..end + 8] != user
+            || full[end + 8..] != plain[plain.len() - tail..]
+        {
+            return TestResult::Fail("the frame does not flush first and end on the job fence");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    navi22_frames_write_the_user_fence_before_the_job_fence
+);
+
 /// A max-size GFX frame fits in the ring half reserved by the submitter.
 fn navi22_max_gfx_frame_fits_one_ring_half() -> TestResult {
     use crate::amdgpu_cp_navi22::RING_DW;
@@ -162,6 +273,7 @@ fn navi22_max_gfx_frame_fits_one_ring_half() -> TestResult {
             fence: 0x2000,
             seq: 6,
             wptr: 0,
+            writes: WRITES,
         },
     );
     if gfx.len() as u64 > half || gfx.len().next_multiple_of(256) as u64 > half {
@@ -195,6 +307,7 @@ fn navi22_client_hdp_commands_bracket_ibs() -> TestResult {
         fence: 0x4000,
         seq: 2,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     // Literal Linux gfx_v10_0 / nbio_v2_3 / hdp_v5_0 ABI oracles.
     // No VM flush or optional cache-sync flag: maintenance is unconditional
@@ -305,6 +418,7 @@ fn navi22_client_flags_reach_compute_packets() -> TestResult {
             fence: 0x4000,
             seq: 2,
             wptr: 0,
+            writes: RingWrites::default(),
         },
     );
     // Linux: VM programming witness, whole-cache ACQUIRE_MEM, GDS reset,
@@ -351,6 +465,7 @@ fn navi22_first_ib_requests_sdma_cache_rinse() -> TestResult {
         fence: 0x4000,
         seq: 2,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     let words = encode_sdma(crate::amdgpu_cp_navi22::tests::layout(), &frame);
     if words.get(..5) != Some(&[17, 0, 0xc3a1_0000, 0, 0])
@@ -399,6 +514,7 @@ fn navi22_sync_is_job_wide_and_gds_reset_is_per_compute_ib() -> TestResult {
                 fence: 0x4000,
                 seq: 2,
                 wptr: 0,
+                writes: RingWrites::default(),
             };
             let words = encode_cp(crate::amdgpu_cp_navi22::tests::layout(), &frame);
             let syncs = words.iter().filter(|&&w| w == 0xc006_5800).count();
@@ -866,6 +982,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
             fence: 0x2000,
             seq: 6,
             wptr: 0,
+            writes: WRITES,
         },
     );
     // Compute at 125 IBs, every IB flagged for the GDS wave-id reset.
@@ -892,6 +1009,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
             fence: 0x2000,
             seq: 6,
             wptr: 0,
+            writes: WRITES,
         },
     );
     // CP frames commit-pad to the 256-dword align mask; the padded frame is
@@ -928,6 +1046,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
                 fence: 0x2000,
                 seq: 6,
                 wptr,
+                writes: WRITES,
             },
         );
         // SDMA commit pads to 16 dwords; the padded frame must fit the half.
@@ -1002,6 +1121,7 @@ fn navi22_submit_encodes_linux_vm_flush() -> TestResult {
             fence: 0x2000,
             seq: 6,
             wptr: 0,
+            writes: RingWrites::default(),
         },
     );
     let base = 0x1260;
@@ -1065,6 +1185,7 @@ fn navi22_submit_encodes_linux_vm_flush() -> TestResult {
             fence: 0x2000,
             seq: 1,
             wptr: 0,
+            writes: RingWrites::default(),
         },
     );
     if words[10..13] != [14 | (0xf << 28), 0x10a0 + u32::from(VMID), u32::from(PASID)] {
@@ -1527,6 +1648,7 @@ fn rdna2_vm_writeback_precedes_client_ib_and_job_fence() -> TestResult {
         fence: 0x4000,
         seq: 7,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     let cp = encode_cp(l, &frame);
     let releases: Vec<_> = cp
@@ -1886,6 +2008,7 @@ fn navi22_high_half_ib_is_emitted_sign_extended() -> TestResult {
         fence: 0x4000,
         seq: 2,
         wptr: 0,
+        writes: RingWrites::default(),
     };
     let cp = encode_cp(l, &frame);
     let Some(at) = cp

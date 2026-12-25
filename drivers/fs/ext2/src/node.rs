@@ -430,17 +430,15 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// map got in the way ([`Ext2Volume::map_read_done`]).
     async fn fill_page(&self, page: u64, bytes: &mut [u8]) -> Result<(), FsError> {
         let key = self.contents_key().await?;
+        let mut look = self.volume.map_read(self.inode_no);
         loop {
-            let stamp = self.volume.map_read_stamp(self.inode_no);
+            look.begin();
             let inode = self.load_inode().await?;
             let read = self
                 .volume
                 .read_file_page(&inode, page, bytes, key.as_deref())
                 .await;
-            let done = self
-                .volume
-                .map_read_done(self.inode_no, stamp, read)
-                .await?;
+            let done = self.volume.map_read_done(&mut look, read).await?;
             if done.is_some() {
                 return Ok(());
             }
@@ -450,14 +448,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// Where file block `logical` is on the disk, written or not; 0 for a
     /// hole. Goes again as [`Self::fill_page`] does.
     async fn locate_block(&self, logical: u64) -> Result<u64, FsError> {
+        let mut look = self.volume.map_read(self.inode_no);
         loop {
-            let stamp = self.volume.map_read_stamp(self.inode_no);
+            look.begin();
             let inode = self.load_inode().await?;
             let read = self.volume.map_block_unlocked(&inode, logical, true).await;
-            let done = self
-                .volume
-                .map_read_done(self.inode_no, stamp, read)
-                .await?;
+            let done = self.volume.map_read_done(&mut look, read).await?;
             if let Some(at) = done {
                 return Ok(at);
             }
@@ -1902,6 +1898,14 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         self.state.lock().inode_no as u64
     }
 
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        self.access_time_is_due(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.note_access()
+    }
+
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         self.attrs_from_cache()
     }
@@ -2299,6 +2303,14 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             return None;
         }
         Some(Box::pin(self.file_open_check(child)))
+    }
+
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        self.access_time_is_due(relatime)
+    }
+
+    fn update_dir_atime(&self) {
+        self.note_access()
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
@@ -2776,6 +2788,47 @@ const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
 impl<B: BlockDevice + 'static> Ext2Node<B> {
+    /// `atime_needs_update`. A read has loaded the inode; one that is not loaded
+    /// was not read.
+    fn access_time_is_due(&self, relatime: bool) -> bool {
+        if self.volume.is_read_only() || self.volume.is_frozen() {
+            return false;
+        }
+        let Some(inode) = self.cached_inode() else {
+            return false;
+        };
+        let now = self.volume.current_time();
+        inode.flags & narf_filesystem::FS_NOATIME_FL == 0
+            && narf_filesystem::atime::needs_update(
+                relatime,
+                inode.atime_ns(),
+                inode.mtime_ns(),
+                inode.ctime_ns(),
+                now.wall_ns(),
+            )
+    }
+
+    /// `generic_update_time` for `S_ATIME`. The time changes in the cached inode
+    /// alone, without a lock that a reader would wait for, and goes to the disk
+    /// with the next write of the inode, or by writeback
+    /// ([`Self::note_mapped_store`]).
+    ///
+    /// A change of the inode that is under way can put the time back. With
+    /// `relatime` the next read sets it again, as the change moves ctime.
+    fn note_access(&self) {
+        let now = self.volume.current_time();
+        self.volume.with_access_time_write(|| {
+            {
+                let mut state = self.state.lock();
+                let Some(inode) = state.inode.as_mut() else {
+                    return;
+                };
+                inode.set_atime(now);
+            }
+            self.wb.mark_dirty(I_DIRTY_SYNC);
+        });
+    }
+
     /// [`DirOps::enumerate_async`] of a directory that is not encrypted, once,
     /// whatever changes meanwhile.
     async fn enumerate_once(

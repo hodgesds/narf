@@ -326,6 +326,7 @@ fn errno_to_fs(errno: i32) -> FsError {
         1 => FsError::OperationNotPermitted,
         7 => FsError::ArgumentListTooLong,
         11 => FsError::WouldBlock,
+        12 => FsError::OutOfMemory,
         19 => FsError::NoDevice,
         17 => FsError::AlreadyExists,
         16 => FsError::Busy,

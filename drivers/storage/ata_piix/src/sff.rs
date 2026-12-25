@@ -291,6 +291,10 @@ const PRERESET_MS: u64 = 10_000;
 /// fallback, and the clock without a vector.
 const LOST_IRQ_US: u64 = 1_000;
 
+/// How much a packet device may move past the end of the buffer before the
+/// command fails (`ATAPI_MAX_DRAIN`).
+const ATAPI_MAX_DRAIN: usize = 16 << 10;
+
 impl Engine {
     pub fn new(io: Box<dyn Io>, ignore_dma_err: bool) -> Self {
         Self {
@@ -692,6 +696,8 @@ impl Engine {
         send_cdb(self)?;
         let mut data = data;
         let mut moved = 0;
+        // What the device has asked to move.
+        let mut asked = 0;
         loop {
             let s = self.not_busy(deadline)?;
             if s & st::DRQ == 0 {
@@ -711,8 +717,13 @@ impl Engine {
                     PacketData::Out(_) => !to_host,
                     _ => false,
                 };
-            if !ok {
+            asked += n;
+            if !ok || asked > len + ATAPI_MAX_DRAIN {
                 return Err(Fault::new(Cause::Protocol, s));
+            }
+            // A drive that is never busy has its time limit too.
+            if deadline.expired() {
+                return Err(Fault::new(Cause::Timeout, s));
             }
             self.packet_block(&mut data, &mut moved, n);
             self.settle();
