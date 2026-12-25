@@ -236,6 +236,7 @@ impl AdminIpv4RouteKey {
             tos: self.tos,
             scope: self.scope,
             preferred_src: self.preferred_src.map(crate::ipv4::Ipv4Addr),
+            ..Default::default()
         }
     }
 }
@@ -546,7 +547,11 @@ impl AdminHandle {
             iface.net_ns_id,
             key.prefix(),
             key.table,
-            key.of_device(Some(&self.iface_name)),
+            crate::route::RouteMatch {
+                // Others lead out of other interfaces too.
+                single: true,
+                ..key.of_device(Some(&self.iface_name))
+            },
         ))
     }
 
@@ -566,7 +571,7 @@ impl AdminHandle {
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let new = route.out_of(self.iface_name.clone());
         let (net_ns_id, table) = (iface.net_ns_id, route.table);
-        crate::ipv6::route::insert_in(net_ns_id, table, route.kind, new, nlflags, any_iface)
+        crate::ipv6::route::insert_in(net_ns_id, table, route.kind, 1, new, nlflags, any_iface)
             .map_err(AdminError::DeviceError)
     }
 

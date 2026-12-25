@@ -1027,10 +1027,11 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> 
         mark: if marked { mark } else { 0 },
         ..flow.reversed(out.as_ref().map(|alias| alias.route.iface.as_str()))
     };
-    match crate::route::lookup_raw(&back) {
+    match crate::route::find(&back) {
         // `last_resort`: no route back fails both modes.
-        None => false,
-        Some(alias) => mode != 1 || alias.route.iface == iface_in,
+        Err(_) => false,
+        // `fib_info_nh_uses_dev`: any of its next hops will do.
+        Ok(alias) => mode != 1 || alias.leaves_by(iface_in),
     }
 }
 

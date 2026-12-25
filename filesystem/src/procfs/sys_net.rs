@@ -44,7 +44,8 @@
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
 //! reaches every device's value, as `addrconf_disable_ipv6` does).
-//! | `ipv6/fib_multipath_hash_{policy,fields}` | `net::multipath`            |
+//! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
+//! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
@@ -1030,6 +1031,24 @@ pub fn register_all() {
         perms: 0o644,
     });
 
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_policy",
+        read: || read_atomic(&multipath::IPV4_HASH_POLICY),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_POLICY, s, 0, 3)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_fields",
+        read: || read_atomic(&multipath::IPV4_HASH_FIELDS),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_use_neigh",
+        read: || read_atomic(&multipath::IPV4_USE_NEIGH),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_USE_NEIGH, s, 0, 1)),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/fib_multipath_hash_seed",
         read: || read_atomic(&multipath::HASH_SEED),

@@ -666,7 +666,8 @@ fn build_newaddr_v6(
 /// Build one `RTM_NEWROUTE` message from the kernel FIB. Payload is
 /// `struct rtmsg` followed by the Linux route attributes relevant to IPv4
 /// consumers (`RTA_DST`, `RTA_OIF`, gateway, metric, and preferred source).
-/// `ifindex` is 0 for a route that refuses its packets.
+/// `ifindex` is 0 for a route that refuses its packets. Several next hops are in
+/// RTA_MULTIPATH.
 fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u32) -> Vec<u8> {
     let route = &alias.route;
     let mut body = Vec::new();
@@ -679,18 +680,19 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     body.push(route.scope as u8); // rtm_scope
     body.push(alias.kind); // rtm_type
 
-    // `fib_nexthop_info`: rtm_flags.
+    // `fib_nexthop_info`: rtm_flags. Those of several next hops are with them.
     const RTNH_F_DEAD: u32 = 1;
     const RTNH_F_ONLINK: u32 = 4;
     const RTNH_F_LINKDOWN: u32 = 16;
     let mut rtm_flags = 0;
-    if alias.unusable() {
+    let single = alias.hops.is_empty();
+    if single && alias.unusable() {
         rtm_flags |= RTNH_F_DEAD;
     }
-    if alias.linkdown {
+    if single && alias.linkdown {
         rtm_flags |= RTNH_F_LINKDOWN;
     }
-    if alias.onlink {
+    if single && alias.onlink {
         rtm_flags |= RTNH_F_ONLINK;
     }
     body.extend_from_slice(&rtm_flags.to_ne_bytes());
@@ -699,11 +701,15 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if route.dst.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.dst.addr.0);
     }
-    if ifindex != 0 {
-        push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
-    }
-    if let Some(gateway) = route.gateway {
-        push_rtattr(&mut body, RTA_GATEWAY, &gateway.0);
+    if !alias.hops.is_empty() {
+        multipath::push4(&mut body, &alias.hops);
+    } else {
+        if ifindex != 0 {
+            push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
+        }
+        if let Some(gateway) = route.gateway {
+            push_rtattr(&mut body, RTA_GATEWAY, &gateway.0);
+        }
     }
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_le_bytes());
@@ -724,8 +730,9 @@ struct Node6<'a> {
     rtm_flags: u32,
     /// The MTU of the route itself, if it has one.
     mtu: Option<u32>,
-    /// One route, or those that share its packets, each with its device.
-    hops: &'a [(&'a crate::ipv6::route::Route, u32)],
+    /// One route, or those that share its packets, each with its device and its
+    /// weight.
+    hops: &'a [(&'a crate::ipv6::route::Route, u32, u16)],
 }
 
 /// `rt6_fill_node`. Several next hops are in RTA_MULTIPATH.
@@ -737,9 +744,8 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         mtu,
         hops,
     } = node;
-    let (route, ifindex) = hops[0];
+    let (route, ifindex, _) = hops[0];
     const RTA_METRICS: u16 = 8;
-    const RTA_MULTIPATH: u16 = 9;
     const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
@@ -764,19 +770,15 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
         }
     } else {
-        let mut paths = Vec::new();
-        for (route, ifindex) in hops {
-            // `struct rtnexthop`: length, flags, weight - 1, device.
-            let mut hop = alloc::vec![0u8; 4];
-            hop.extend_from_slice(&ifindex.to_ne_bytes());
-            if let Some(gateway) = route.gateway {
-                push_rtattr(&mut hop, RTA_GATEWAY, &gateway);
-            }
-            let len = hop.len() as u16;
-            hop[..2].copy_from_slice(&len.to_ne_bytes());
-            paths.append(&mut hop);
-        }
-        push_rtattr(&mut body, RTA_MULTIPATH, &paths);
+        let shown = hops
+            .iter()
+            .map(|(route, ifindex, weight)| multipath::Shown {
+                flags: 0,
+                weight: *weight,
+                ifindex: *ifindex,
+                gateway: route.gateway.as_ref().map(|gateway| &gateway[..]),
+            });
+        multipath::push(&mut body, shown);
     }
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
@@ -1417,7 +1419,7 @@ fn build_get_for(
                     oif: bound.map(|link| link.name.as_str()),
                     ..crate::route::Flow4::sent(net_ns_id, dst.0, &ask.sent)
                 };
-                match crate::route::fib_lookup(&flow) {
+                match crate::route::find(&flow) {
                     Ok(alias) => {
                         if let Some(link) = links.iter().find(|link| link.name == alias.route.iface)
                         {
@@ -3495,6 +3497,20 @@ fn apply_mutation(
                     None => 0,
                 };
                 let protocol = request[NLMSG_HDRLEN + 5];
+                if let Some(raw) = multipath::attr(request) {
+                    if hdr.msg_type == RTM_DELROUTE {
+                        let key = crate::ipv6::route::RouteKey {
+                            table,
+                            prefix: dst,
+                            prefix_len,
+                            iface: oif,
+                            gateway,
+                            metric,
+                            protocol,
+                        };
+                        return multipath::delete6(authority, &key, raw, msg);
+                    }
+                }
                 if hdr.msg_type == RTM_DELROUTE {
                     let key = crate::AdminIpv6RouteKey {
                         table,
@@ -3554,14 +3570,21 @@ fn apply_mutation(
                     protocol,
                     pref,
                 };
-                if next_hop::check_type6(&mut route, msg)? {
+                let refuses = next_hop::check_type6(&mut route, msg)?;
+                if let Some(raw) = multipath::attr(request) {
+                    let nlflags = hdr.flags;
+                    return multipath::add6(authority, &route, raw, oif, onlink, nlflags, msg);
+                }
+                if refuses {
                     if !authority.net_admin {
                         return Err(EPERM);
                     }
                     let entry = route.out_of(alloc::string::String::from("lo"));
                     let net_ns_id = authority.net_ns_id;
                     let (table, kind) = (route.table, route.kind);
-                    crate::ipv6::route::insert_in(net_ns_id, table, kind, entry, hdr.flags, true)?;
+                    crate::ipv6::route::insert_in(
+                        net_ns_id, table, kind, 1, entry, hdr.flags, true,
+                    )?;
                     done("lo");
                     return Ok(());
                 }
@@ -3626,27 +3649,33 @@ fn apply_mutation(
                     scope: (scope != 255).then_some(scope),
                     preferred_src,
                 };
+                let net_ns_id = authority.net_ns_id;
+                if authority.net_admin {
+                    let hops = multipath::named4(net_ns_id, request, msg)?;
+                    let which = crate::route::RouteMatch {
+                        hops: &hops,
+                        ..key.of_device(oif)
+                    };
+                    let prefix = key.prefix();
+                    let gone = crate::route::take_matching_in(net_ns_id, prefix, table, which)
+                        .ok_or(ESRCH)?;
+                    if gone.hops.is_empty() {
+                        done(&gone.route.iface);
+                    } else {
+                        // `rtmsg_fib`: the route with all its next hops.
+                        let mut message = build_newroute(&gone, 0, 0, 0);
+                        clear_multipart(&mut message);
+                        message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+                        events.push((1 << (7 - 1), message));
+                    }
+                    return Ok(());
+                }
                 let admin = match &named {
                     Some(admin) => admin.clone(),
                     None => {
-                        let dev = crate::route::device_of_in(
-                            authority.net_ns_id,
-                            key.prefix(),
-                            table,
-                            key.of_device(None),
-                        )
-                        .ok_or(ESRCH)?;
-                        if authority.net_admin {
-                            let gone = crate::route::route_delete_matching_in(
-                                authority.net_ns_id,
-                                key.prefix(),
-                                table,
-                                key.of_device(None),
-                            );
-                            done(&dev);
-                            return if gone { Ok(()) } else { Err(ESRCH) };
-                        }
-                        authority.for_iface(&dev)?
+                        let which = key.of_device(None);
+                        let dev = crate::route::device_of_in(net_ns_id, key.prefix(), table, which);
+                        authority.for_iface(&dev.ok_or(ESRCH)?)?
                     }
                 };
                 return match admin.del_ipv4_route(key) {
@@ -3681,7 +3710,13 @@ fn apply_mutation(
                 tos,
                 onlink,
             };
-            if next_hop::check_type4(&mut route, oif.is_some(), msg)? {
+            let several = multipath::attr(request);
+            let has_hops = oif.is_some() || several.is_some();
+            let refuses = next_hop::check_type4(&mut route, has_hops, msg)?;
+            if let Some(raw) = several {
+                return multipath::add4(authority, &route, raw, oif, hdr.flags, msg);
+            }
+            if refuses {
                 if !authority.net_admin {
                     return Err(EPERM);
                 }
@@ -4321,6 +4356,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+mod multipath;
 mod next_hop;
 mod rule;
 #[path = "netlink_route/tc.rs"]
@@ -4330,5 +4366,7 @@ mod tc;
 #[path = "netlink_route/tests.rs"]
 mod tests;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod multipath_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;

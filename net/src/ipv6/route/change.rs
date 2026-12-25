@@ -64,8 +64,8 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
         ..held.partition_point(|r| r.route.metric <= metric)
 }
 
-/// `fib6_add_rt2node`: add `route` of type `kind` (`RTN_*`) to `table` as an
-/// RTM_NEWROUTE with `nlflags` asks.
+/// `fib6_add_rt2node`: add `route` of type `kind` (`RTN_*`), which has `weight`
+/// among its siblings, to `table` as an RTM_NEWROUTE with `nlflags` asks.
 ///
 /// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
 /// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
@@ -78,6 +78,7 @@ pub(crate) fn insert_in(
     net_ns_id: u64,
     table: u32,
     kind: u8,
+    weight: u16,
     route: Route,
     nlflags: u16,
     any_iface: bool,
@@ -87,6 +88,7 @@ pub(crate) fn insert_in(
     let g = tables.new_table(table);
     let entry = NamespacedRoute {
         kind,
+        weight,
         ..NamespacedRoute::new(net_ns_id, route, false)
     };
     let replace = nlflags & NLM_F_REPLACE != 0;
@@ -269,13 +271,15 @@ pub(super) fn select_path(
     }
     let equals = of_metric(held, held[at].route.metric);
     let siblings = || equals.clone().filter(move |i| held[*i].shares());
-    let total = siblings().count() as u64;
+    let total: u64 = siblings().map(|i| u64::from(held[i].weight)).sum();
     let hash = u64::from(hash & 0x7fff_ffff);
-    // `rt6_upper_bound_set`: each has the same share of the hashes.
-    let mut paths = siblings().zip(1u64..);
-    let path = paths.find(|(_, n)| hash < ((n << 31) + total / 2) / total);
-    path.map(|(i, _)| i)
-        .filter(|i| !answering || held[*i].silent_since.is_none())
+    // `rt6_upper_bound_set`: each has as many of the hashes as its weight says.
+    let mut upto = 0;
+    let path = siblings().find(|i| {
+        upto += u64::from(held[*i].weight);
+        hash < ((upto << 31) + total / 2) / total
+    });
+    path.filter(|i| !answering || held[*i].silent_since.is_none())
         .unwrap_or(at)
 }
 
@@ -366,8 +370,8 @@ pub(crate) struct Group {
     pub(crate) table: u32,
     /// `fib6_type`.
     pub(crate) kind: u8,
-    /// The siblings, or the one route.
-    pub(crate) routes: Vec<Route>,
+    /// The siblings, each with its weight, or the one route.
+    pub(crate) routes: Vec<(Route, u16)>,
 }
 
 /// Every route as rtnetlink shows them: siblings together, the others each for
@@ -389,19 +393,19 @@ fn groups_of(id: u32, table: &Fib6, groups: &mut Vec<(bool, Group)>) {
         let shares = r.shares();
         // Routes of one prefix are listed one after the other, by metric.
         let group = groups[start..].iter_mut().rev().take_while(|(_, group)| {
-            let first = &group.routes[0];
+            let first = &group.routes[0].0;
             first.prefix == r.route.prefix
                 && first.prefix_len == r.route.prefix_len
                 && first.metric == r.route.metric
         });
         match group.filter(|(other, _)| shares && *other).last() {
-            Some((_, group)) => group.routes.push(r.route.clone()),
+            Some((_, group)) => group.routes.push((r.route.clone(), r.weight)),
             None => groups.push((
                 shares,
                 Group {
                     table: id,
                     kind: r.kind,
-                    routes: alloc::vec![r.route.clone()],
+                    routes: alloc::vec![(r.route.clone(), r.weight)],
                 },
             )),
         }

@@ -1456,6 +1456,28 @@ those without a route that no rule names go when another is made. Table numbers
 have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
+**Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
+with a device or a gateway that is checked as that of a route with one, its own
+RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):
+a flow takes the next hop that its hash falls to by the weights
+(`fib_select_multipath`), but one for a device that one out of that device, and
+one that has a source address already one that would have given it that. The hash
+is that of `multipath`, by `net.ipv4.fib_multipath_hash_policy` 0 to 3 as below
+(0 is the addresses alone) and `fib_multipath_hash_fields`; a forwarded packet
+goes by what is in it, an ICMP error by the packet that it is about, and a TCP
+connection is looked up again once its port is chosen where ports count. With
+`fib_multipath_use_neigh` a next hop whose neighbour does not answer gets no flow.
+One whose device is down is dead until that is up again, and the route goes with
+the last of them, or when one of the devices is unregistered. Strict `rp_filter`
+takes any of the devices. RTM_DELROUTE compares the next hops in their order as
+far as the request names them; without RTA_MULTIPATH a device or a gateway is
+compared with the first. To IPv6 the request adds one sibling for each next hop,
+each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
+those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
+handle delegated for one interface neither adds, replaces nor deletes such a
+route. LINUX-GAP: next hop objects (RTM_NEWNEXTHOP, RTA_NH_ID) are `EOPNOTSUPP`,
+as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
 `EACCES` (`fib_props`), which a socket gets and a forwarded packet's sender hears

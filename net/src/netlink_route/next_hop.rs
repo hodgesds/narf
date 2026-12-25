@@ -25,26 +25,26 @@ pub(super) fn wants_onlink(request: &[u8]) -> bool {
     flags.is_some_and(|raw| u32::from_ne_bytes(raw) & RTNH_F_ONLINK != 0)
 }
 
-/// Whether a route request has a next hop that there is no support for: several
-/// (RTA_MULTIPATH), a next hop object (RTA_NH_ID), a tunnel (RTA_ENCAP_TYPE) or a
-/// gateway of the other family (RTA_VIA).
+/// Whether a route request has a next hop that there is no support for: a next
+/// hop object (RTA_NH_ID), a tunnel (RTA_ENCAP_TYPE) or a gateway of the other
+/// family (RTA_VIA).
 pub(super) fn unsupported(request: &[u8]) -> bool {
-    const RTA_MULTIPATH: u16 = 9;
     const RTA_VIA: u16 = 18;
     const RTA_ENCAP_TYPE: u16 = 21;
     const RTA_NH_ID: u16 = 30;
-    [RTA_MULTIPATH, RTA_VIA, RTA_ENCAP_TYPE, RTA_NH_ID]
+    [RTA_VIA, RTA_ENCAP_TYPE, RTA_NH_ID]
         .iter()
         .any(|kind| super::find_attr(request, 12, *kind).is_some())
 }
 
 /// `fib_create_info`: the type of a new IPv4 route, which is that of its table
 /// if the request names none. Returns whether it refuses its packets
-/// (`fib_props`): such a route has no next hop, and here none may be named.
+/// (`fib_props`): such a route has no next hop. `has_hops` says that the request
+/// names a device or several next hops.
 #[inline(never)]
 pub(super) fn check_type4(
     route: &mut crate::AdminIpv4Route,
-    has_device: bool,
+    has_hops: bool,
     msg: &mut Option<&'static str>,
 ) -> Result<bool, i32> {
     if route.kind == 0 {
@@ -63,7 +63,7 @@ pub(super) fn check_type4(
         return Err(EINVAL);
     }
     let refuses = refusal(route.kind).is_some();
-    if refuses && (route.gateway.is_some() || has_device) {
+    if refuses && (route.gateway.is_some() || has_hops) {
         *msg = Some("Gateway, device and multipath can not be specified for this route type");
         return Err(EINVAL);
     }

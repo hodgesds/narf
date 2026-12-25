@@ -171,7 +171,7 @@ fn ipv6_route_flags_do_as_in_linux() -> TestResult {
         if iface.starts_with(|c: char| c.is_ascii_uppercase()) {
             r.gateway = None;
         }
-        insert_in(NS, TABLE_MAIN, RTN_UNICAST, r, flags, any_iface)
+        insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, r, flags, any_iface)
             .err()
             .map_or(0, i64::from)
     };
@@ -226,7 +226,7 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, TABLE_MAIN, RTN_UNICAST, of(dev), flags, true)
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, of(dev), flags, true)
                 .map_err(|_| "a sibling is refused")?;
         }
         if !learn_in(NS, of("fib6m4")) {
@@ -316,7 +316,7 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
             let sibling = route(PREFIX, 32, dev, 7, PREF_MEDIUM);
-            insert_in(NS, TABLE_MAIN, RTN_UNICAST, sibling, flags, true)
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, sibling, flags, true)
                 .map_err(|_| "a sibling is refused")?;
         }
         let mut taken = [0u32; 2];

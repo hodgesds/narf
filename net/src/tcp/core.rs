@@ -2869,7 +2869,7 @@ pub fn connect_start_in(
                 .ok_or(errno::EADDRNOTAVAIL as i32)?
         };
         // `ip_route_newports`: another port than the route was looked up for.
-        if options.local_port == 0 && crate::route::has_rules_in(net_ns_id) {
+        if options.local_port == 0 && crate::route::ports_count_in(net_ns_id) {
             let again = ipv4_tcp_route(&way, (local_addr, local_port), peer)?;
             (iface, nexthop) = (again.dev, again.nexthop);
         }

@@ -445,7 +445,10 @@ fn send_icmp_error_with(
         proto: IP_PROTO_ICMP,
         ..Default::default()
     };
-    let flow = route::Flow4::sent(net_ns_id, dst.0, &sent);
+    let flow = route::Flow4 {
+        packet: icmp_body.get(8..),
+        ..route::Flow4::sent(net_ns_id, dst.0, &sent)
+    };
     let (egress, nexthop, src) = match route::route_output(&flow) {
         Ok(r) => match iface::lookup_in(net_ns_id, &r.iface) {
             Some(e) => {

@@ -127,6 +127,17 @@ pub mod conntrack {
 pub mod multipath {
     use core::sync::atomic::{AtomicU32, Ordering};
 
+    /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
+    /// flow label, and 0 is the addresses alone. Linux default 0.
+    pub static IPV4_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.fib_multipath_hash_fields`.
+    pub static IPV4_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
+
+    /// `net.ipv4.fib_multipath_use_neigh`: give no flow to a next hop whose
+    /// neighbour has not answered. Linux default 0.
+    pub static IPV4_USE_NEIGH: AtomicU32 = AtomicU32::new(0);
+
     /// `net.ipv4.fib_multipath_hash_seed`, for IPv6 too: what the hashes of flows
     /// start from, so that hosts with one seed hash alike. Linux default 0: a
     /// random number of this boot.
@@ -146,12 +157,22 @@ pub mod multipath {
     /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
     pub const ALL_FIELDS: u32 = 0xfff;
 
-    /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`.
-    pub fn ipv6_hash_policy() -> (u32, u32) {
+    /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of an address
+    /// family.
+    pub fn hash_policy(v6: bool) -> (u32, u32) {
+        let (policy, fields) = if v6 {
+            (&IPV6_HASH_POLICY, &IPV6_HASH_FIELDS)
+        } else {
+            (&IPV4_HASH_POLICY, &IPV4_HASH_FIELDS)
+        };
         (
-            IPV6_HASH_POLICY.load(Ordering::Relaxed),
-            IPV6_HASH_FIELDS.load(Ordering::Relaxed),
+            policy.load(Ordering::Relaxed),
+            fields.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn ipv4_uses_neigh() -> bool {
+        IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
     }
 }
 

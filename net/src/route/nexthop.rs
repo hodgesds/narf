@@ -105,15 +105,18 @@ fn for_defaults(fib: &mut Fib, mut f: impl FnMut(&mut FibAlias)) {
     }
 }
 
-/// `fib_netdev_event`, NETDEV_DOWN: every route out of `iface` goes
+/// `fib_netdev_event`, NETDEV_DOWN: every route that is only out of `iface` goes
 /// (`fib_disable_ip`: `fib_sync_down_dev`, `fib_flush`), but for those to
 /// addresses of this host. Those to the prefixes of its addresses come back when
 /// it is up ([`crate::ifaddr::device_up`]).
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
-    ROUTE_TABLE
-        .of(net_ns_id)
-        .lock()
-        .retain(|alias| !depends_on(alias, iface));
+    ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
+        if alias.hops.is_empty() {
+            !depends_on(alias, iface)
+        } else {
+            alias.device_gone(iface)
+        }
+    });
 }
 
 /// Whether the state of `iface` counts for `alias` (`fib_nh_scope` is not
@@ -128,6 +131,7 @@ fn depends_on(alias: &FibAlias, iface: &str) -> bool {
 /// is set for the device.
 pub(crate) fn carrier_changed(net_ns_id: u64, iface: &str, carrier: bool) {
     ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
+        alias.carrier_of(iface, carrier);
         if depends_on(alias, iface) {
             alias.linkdown = !carrier;
         }
@@ -191,11 +195,13 @@ pub(crate) fn gateway_route(
         let table = fib.table(table)?;
         let (node, at) = table_lookup(table, &flow)?;
         let found = &table.items(node)[at];
-        refusal(found.kind).is_none().then(|| found.route.clone())
+        refusal(found.kind).is_none().then(|| found.clone())
     };
     let found = if table == TABLE_MAIN { None } else { own() };
     found
-        .or_else(|| lookup_raw(&flow).map(|alias| alias.route))
+        .map(|alias| alias.for_flow(&flow))
+        .or_else(|| lookup_raw(&flow))
+        .map(|alias| alias.route)
         .filter(|route| scope == Scope::Universe || route.scope == Scope::Host)
 }
 

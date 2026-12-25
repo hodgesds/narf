@@ -417,7 +417,7 @@ fn in_namespace6(net_ns_id: u64, f: impl FnOnce() -> Result<(), &'static str>) -
                 protocol: 4,
                 pref: crate::ipv6::route::PREF_MEDIUM,
             };
-            crate::ipv6::route::insert_in(net_ns_id, table, RTN_UNICAST, route, CREATE, true)
+            crate::ipv6::route::insert_in(net_ns_id, table, RTN_UNICAST, 1, route, CREATE, true)
                 .is_ok()
         });
     let result = if added {
@@ -720,7 +720,7 @@ kernel_test_in!(
 );
 
 /// The body of a route request of type `kind` for `table`, and its attributes.
-fn route_body(
+pub(super) fn route_body(
     family: u8,
     len: u8,
     table: u32,
@@ -807,7 +807,7 @@ fn a_route_refuses_its_packets_by_type() -> TestResult {
             }
             let shown = crate::ipv6::route::list_groups_in(NET);
             let of_lo = shown.iter().any(|group| {
-                let route = &group.routes[0];
+                let route = &group.routes[0].0;
                 (group.kind, route.iface.as_str(), route.metric) == (kind, "lo", 1024)
             });
             if !of_lo {

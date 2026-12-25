@@ -1343,7 +1343,14 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
             None if route.iface.is_empty() => 0,
             None => continue,
         };
-        if !filter.matches(route.protocol, alias.kind, ifindex) {
+        // `fib_info_nh_uses_dev`: any of its next hops will do.
+        let mut oifs = alias.hops.iter().map(|hop| {
+            let link = links.iter().find(|link| link.name == hop.iface);
+            link.map_or(0, |link| link.ifindex)
+        });
+        if !filter.matches(route.protocol, alias.kind, ifindex)
+            && !oifs.any(|oif| filter.matches(route.protocol, alias.kind, oif))
+        {
             continue;
         }
         d.push(build_newroute(alias, ifindex, d.seq, 0), flags);
@@ -1396,11 +1403,11 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
             let passes = group
                 .routes
                 .iter()
-                .any(|route| link_of(route, group.kind).is_some());
+                .any(|(route, _)| link_of(route, group.kind).is_some());
             let hops: Vec<_> = group
                 .routes
                 .iter()
-                .filter_map(|route| Some((route, ifindex_of(route)?)))
+                .filter_map(|(route, weight)| Some((route, ifindex_of(route)?, *weight)))
                 .collect();
             if passes {
                 // An attribute holds 64 KiB, and programs read 32 KiB at once:
@@ -1426,7 +1433,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     kind: RTN_UNICAST,
                     rtm_flags: RTM_F_CLONED,
                     mtu,
-                    hops: &[(&route, ifindex)],
+                    hops: &[(&route, ifindex, 1)],
                 };
                 d.push(build_route_v6(&exception, d.seq, 0), flags);
             }
