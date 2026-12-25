@@ -163,18 +163,28 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // A blocking write() to a TCP or AF_UNIX stream is its family's
+    // A blocking write() to a TCP, AF_UNIX, MPTCP or AF_VSOCK stream is its family's
     // `*_sendmsg` without flags: it returns only once the whole buffer is
-    // queued. A non-blocking write() to an AF_UNIX stream is the same call
+    // queued. A non-blocking write() to one of the last three is the same call
     // with MSG_DONTWAIT (Linux `sock_write_iter` → `unix_stream_sendmsg`):
     // it queues what fits and returns that, or EAGAIN. `SocketFile::write`
     // would box a future around the same send.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        let unix_stream =
-            sock.domain == crate::socket::AF_UNIX && sock.kind == crate::socket::SOCK_STREAM;
+        if sock.writes_are_messages() {
+            // SAFETY: the complete source range was validated above; the
+            // guarded copy reports a racing unmap.
+            match unsafe { copy_from_user_vec(user_ptr, count.min(MAX_USER_COPY)) } {
+                Ok(payload) => {
+                    handler_sys_socket_send::message_write(ctx, fd_num, &sock, &payload);
+                }
+                Err(errno) => ctx.set_return(errno_ret(errno as i64)),
+            }
+            return;
+        }
+        let sends_in_units = sock.sends_in_units();
         if !endpoint.nonblocking() && !sock.is_nonblock() {
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-            if unix_stream {
+            if sends_in_units {
                 handler_sys_socket_send::unix_blocking_send(
                     ctx, 0, &sock, user_ptr, count, resumed, false,
                 );
@@ -186,8 +196,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 );
                 return;
             }
-        } else if unix_stream {
-            handler_sys_socket_send::unix_blocking_send(ctx, 0, &sock, user_ptr, count, None, true);
+        } else if sends_in_units {
+            handler_sys_socket_send::unix_blocking_send(
+                ctx, 0, &sock, user_ptr, count, None, true,
+            );
             return;
         }
     }
@@ -276,13 +288,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     }
 
-    // `inode_permission`'s "Nobody gets write access to an immutable
-    // file", and the append-only half: the data may grow but never be
-    // rewritten, so only an O_APPEND write is allowed through.
-    if immutable_check(endpoint.ops.inode_flags(), true, endpoint.append()).is_err() {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
+    // An immutable file is not opened for writing. Whether a descriptor from
+    // before still writes is up to the filesystem (`ext4_write_checks`).
     // `vfs_write` -> `file_remove_privs`: a write strips the set-user-ID
     // bit (and set-group-ID, when it is a privilege rather than the
     // mandatory-locking marker). Without this, anyone who can write a
@@ -404,7 +411,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             let sync = crate::killable_wait::WriteSync::of_description(
                 endpoint.description.status_flags(),
             )
-            .with_sb_flags(endpoint.description.sb_flags());
+            .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags());
             match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {

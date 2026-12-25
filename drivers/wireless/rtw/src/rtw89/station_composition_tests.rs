@@ -133,6 +133,8 @@ pub(super) struct Peer {
     pub(super) actions: Vec<Vec<u8>>,
     /// Probe requests sent by the station.
     pub(super) probes: Vec<Vec<u8>>,
+    /// Null frames of connection polls.
+    pub(super) nulls: Vec<Vec<u8>>,
     /// Answer an ADDBA Request with (status, buffer size); `None` ignores it.
     pub(super) addba: Option<(u16, u16)>,
     /// Independent AP receive opt-in; old peer bytes remain unchanged.
@@ -186,6 +188,7 @@ impl Peer {
             station_he: false,
             actions: Vec::new(),
             probes: Vec::new(),
+            nulls: Vec::new(),
             addba: None,
             allow_amsdu: false,
             aggregates: Vec::new(),
@@ -232,6 +235,16 @@ impl Peer {
         }
         if frame.len() < 24 || frame[4..10] != AP || frame[10..16] != self.plan.station {
             return Err("native AP peer identity");
+        }
+        if matches!(frame[0], 0x48 | 0xc8) {
+            if narf_wireless::conn_monitor::null_frame_qos(frame) != Some(self.qos)
+                || self.ap.phase() != ApPhase::Authorized
+                || self.qos && frame[22..24] != [0, 0]
+            {
+                return Err("native connection poll form/phase");
+            }
+            self.nulls.push(frame.to_vec());
+            return Ok((Vec::new(), false));
         }
         if self.ap.phase() == ApPhase::Authorized && frame[0] == 0xd0 {
             self.actions.push(frame.to_vec());
@@ -429,6 +442,8 @@ struct DriverModel {
     wide_retunes: Vec<crate::rtw89::operating_channel::Profile>,
     /// Associated (CSA) channel switches requested of the native owner.
     switches: Vec<u8>,
+    /// Milliseconds that an associated channel switch takes.
+    switch_ms: u64,
     /// Associated wide (CSA) channel switches requested of the native owner.
     wide_switches: Vec<crate::rtw89::operating_channel::Profile>,
     /// Host policy snapshot reported to the station (passive-only channels).
@@ -498,6 +513,7 @@ impl DriverModel {
             wide: core::mem::take(&mut *NEXT_WIDE.lock()),
             wide_retunes: Vec::new(),
             switches: Vec::new(),
+            switch_ms: 0,
             wide_switches: Vec::new(),
             regulatory: NEXT_REGULATORY.lock().take(),
             passive_grants: Vec::new(),
@@ -611,6 +627,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
             return Err(crate::rtw89::power::Error::Busy);
         }
         self.switches.push(primary);
+        self.clock.fetch_add(self.switch_ms, Ordering::AcqRel);
         self.tuned_5ghz = primary > 14;
         Ok(self.retunes.len() as u32 + self.switches.len() as u32 + 1)
     }
@@ -635,6 +652,10 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
     fn station_sleep_capable(&mut self) -> Result<bool, crate::rtw89::power::Error> {
         Ok(self.sleep.is_some())
     }
+    /// Up to the driver suspend itself, which this model refuses.
+    fn station_wow_capable(&mut self) -> bool {
+        true
+    }
     fn station_sleep_blocked(&self) -> bool {
         self.sleep.as_ref().is_some_and(|(_, fw)| fw.blocked)
     }
@@ -645,9 +666,9 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
         idle: bool,
         force: bool,
         admission: &crate::rtw89::station_control::Admission,
-    ) -> Result<(bool, bool), crate::rtw89::power::Error> {
+    ) -> Result<(bool, Option<crate::rtw89::lps::Wake>), crate::rtw89::power::Error> {
         let Some((manager, firmware)) = self.sleep.as_mut() else {
-            return Ok((false, false));
+            return Ok((false, None));
         };
         firmware.clock = self.clock.load(Ordering::Acquire) * 1000;
         firmware.pending_native = self.packets.pending_receive();
@@ -1443,6 +1464,144 @@ fn smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip() -> TestResul
 kernel_test_in!(
     "drivers/wireless/rtw89/wmm",
     smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip
+);
+/// `__ieee80211_suspend` stops the queues before it flushes them, so an upload
+/// cannot keep a WoW suspend waiting with one frame after the other.
+fn smoke_rtw8852b_wow_suspend_stops_the_queue_before_it_waits() -> TestResult {
+    let h = Harness::profile(false, false);
+    if h.join().is_err() {
+        return TestResult::Fail("WoW wait fixture association");
+    }
+    h.pump();
+    complete(h.device.apply_edca());
+    h.pump();
+    let config = narf_wireless::WowlanConfig {
+        disconnect: true,
+        magic_packet: true,
+        gtk_rekey_failure: false,
+        patterns: Vec::new(),
+        net_detect: None,
+    };
+    if h.device.set_wowlan(Some(config)).is_err() {
+        return TestResult::Fail("WoW configuration");
+    }
+    let settled = || {
+        let retained = h.lifecycle.retained.try_lock().unwrap();
+        retained.as_ref().unwrap().station_wow_settled()
+    };
+    let upload = |port| {
+        udp_ipv4(
+            AP,
+            OWN,
+            h.plan.lease_ip,
+            h.plan.server_ip,
+            port,
+            9,
+            b"upload",
+        )
+    };
+    let (first, second) = (upload(45020), upload(45021));
+    h.peer.lock().hold_data = true;
+    for frame in [&first, &second] {
+        if narf_net::iface::send_on(h.device.name(), frame).is_err() {
+            return TestResult::Fail("upload before the suspend");
+        }
+    }
+    h.pump();
+    if settled() || h.peer.lock().uplink.last() != Some(&first) {
+        return TestResult::Fail("first frame of the upload not in flight");
+    }
+    let mut suspend = Box::pin(h.device.wow_suspend());
+    if suspend
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+    {
+        return TestResult::Fail("suspend did not wait for the frame in flight");
+    }
+    h.peer.lock().hold_data = false;
+    h.model(|io| io.packets.controls.release.store(true, Ordering::Release));
+    h.pump();
+    if !settled() || h.peer.lock().uplink.last() != Some(&first) {
+        return TestResult::Fail("queue ran on during the suspend");
+    }
+    // A suspend that ends without WoW starts the queue again.
+    drop(suspend);
+    h.pump();
+    if h.peer.lock().uplink.last() != Some(&second) || !h.device.link_up() {
+        return TestResult::Fail("queue stayed stopped after the suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/station",
+    smoke_rtw8852b_wow_suspend_stops_the_queue_before_it_waits
+);
+/// `ieee80211_mgd_probe_ap`: missed beacons only make the station ask. An ACK
+/// for the Null frame keeps the link; two Null frames without one end it.
+fn smoke_rtw8852b_missed_beacons_poll_the_access_point() -> TestResult {
+    for (protected, wmm) in [(false, false), (true, true)] {
+        let h = Harness::profile(protected, wmm);
+        if h.join().is_err() {
+            return TestResult::Fail("connection poll fixture association");
+        }
+        h.pump();
+        complete(h.device.apply_edca());
+        h.pump();
+        // Seven beacons of 100 TU, rounded up to a whole second.
+        for polls in 1..=3 {
+            h.env.clock.fetch_add(2000, Ordering::AcqRel);
+            let settled = || {
+                let retained = h.lifecycle.retained.try_lock().unwrap();
+                retained.as_ref().unwrap().station_wow_settled()
+            };
+            h.device.drain();
+            let in_flight = !settled();
+            h.pump();
+            if h.closed() || !h.device.link_up() {
+                return TestResult::Fail("missed beacons ended a link whose AP still answers");
+            }
+            // A WoW suspend waits for the Null frame, not for more.
+            if !in_flight || !settled() {
+                return TestResult::Fail("a Null frame in flight and a settled station");
+            }
+            if h.peer.lock().nulls.len() != polls {
+                return TestResult::Fail("missed beacons did not send exactly one Null frame");
+            }
+        }
+        // A beacon in time: nothing to ask.
+        for _ in 0..4 {
+            h.env.clock.fetch_add(500, Ordering::AcqRel);
+            let mut beacon = h.peer.lock().ap.beacon();
+            if wmm {
+                beacon.extend_from_slice(&WMM);
+            }
+            if h.model(|io| io.packets.inject(&beacon)).is_err() {
+                return TestResult::Fail("connection poll fixture beacon");
+            }
+            h.pump();
+        }
+        if h.closed() || h.peer.lock().nulls.len() != 3 {
+            return TestResult::Fail("the station polled an AP that beacons");
+        }
+        h.env.clock.fetch_add(2000, Ordering::AcqRel);
+        let before = h.model(|io| {
+            io.packets.controls.silent.store(true, Ordering::Release);
+            io.packets.publications
+        });
+        h.pump();
+        if h.model(|io| io.packets.publications) != before + 2 {
+            return TestResult::Fail("the silent AP was not asked exactly twice");
+        }
+        if !h.closed() || !h.device.closed() {
+            return TestResult::Fail("a silent AP kept the link");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/station",
+    smoke_rtw8852b_missed_beacons_poll_the_access_point
 );
 fn smoke_rtw8852b_wmm_response_rejection_and_pending_m4_cancellation_close_owner() -> TestResult {
     for cancel in [false, true] {
@@ -3448,6 +3607,9 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
     {
         return TestResult::Fail("count1 quiet CSA not accepted before the switch work");
     }
+    // Longer than seven beacons rounded up to a whole second (at most 1717 ms),
+    // so a monitor that counts from the start of the switch is overdue now.
+    h.model(|io| io.switch_ms = 1800);
     complete(h.device.apply_edca());
     if h.model(|io| io.switches.clone()) != vec![1]
         || !matches!(switch(), Some((1, Some(s))) if s.switched)
@@ -3455,6 +3617,15 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
         || h.model(|io| io.retunes.clone()) != vec![6]
     {
         return TestResult::Fail("CSA did not retune the associated owner keeping the peer");
+    }
+    // Seven beacons of 100 TU are missed 717 ms after the end of the switch at
+    // the earliest. Until a beacon comes nothing may be sent, so a poll that
+    // starts in the first step is lost 500 ms later.
+    h.pump();
+    h.env.clock.fetch_add(600, Ordering::AcqRel);
+    h.pump();
+    if h.closed() || h.device.connected_bssid() != Some(AP) {
+        return TestResult::Fail("the time of the switch itself counted as missed beacons");
     }
     // First beacon on the target ends the switch (TX unblocked).
     inject(beacon(1, &[]));

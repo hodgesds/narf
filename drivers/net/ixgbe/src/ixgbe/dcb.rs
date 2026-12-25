@@ -13,16 +13,27 @@
 //! packet-buffer setup (EQUAL strategy), and the per-device
 //! `get_invariants` functions (RX packet-buffer sizes).
 //!
-//! ⚠️ NOT datasheet-grounded. Issue #1263 asks for datasheet grounding
-//! for the DCB/TC registers + MTQC DCB rows, and no 82599/X540/X550
-//! datasheet copy exists in this workspace (searched; the original
-//! #1259 lane's datasheet is not on disk here). Every address, bit,
-//! and sequence below is therefore Linux-transcribed, marked as such
-//! in the PR body, with ONE exception: MTQC's address 0x08120, which
-//! the in-tree spec §3 table already carries. Re-grounding this module
-//! against the datasheet is a named follow-up; until then the
-//! Linux-only status must stay in the PR body, not be laundered into
-//! a datasheet claim.
+//! Datasheet re-grounding (#4303, consolidating #1263): every
+//! register address below was checked against the Intel 82599
+//! datasheet rev. 3.4 (331520-005, Nov 2019) Table 8-2 and the
+//! §8.2.3 register descriptions, and the MTQC address/rows against
+//! the X550 datasheet rev. 2.7 (333369-009) §8.2.2.10.14
+//! (MTQC at 0x00008120). Addresses confirmed: MTQC 0x08120,
+//! RTTDCS 0x04900, SECTXMINIFG 0x08810, RXPBSIZE 0x03C00+4n,
+//! TXPBSIZE 0x0CC00+4n, TXPBTHRESH 0x04950+4n, RTRPCS 0x02430,
+//! RTRUP2TC 0x03020, RTRPT4C 0x02140+4n, RTTDQSEL 0x04904,
+//! RTTDT1C 0x04908, RTTDT2C 0x04910+4n, RTTPCS 0x0CD00,
+//! RTTUP2TC 0x0C800, RTTPT2C 0x0CD20+4n, FCCFG 0x03D00,
+//! MFLCN 0x04294, FCRTL 0x03220+4n, RQSMR 0x02300+4n. No address
+//! or bit disagreed with the datasheet; the arbiter bit values
+//! (RTTDCS TDPAC/TDRM/ARBDIS, RTRPCS RRM/RAC/ARBDIS, RTTPCS
+//! TPPAC/ARBDIS/TPRM, SECTX_DCB) match both the datasheet field
+//! tables and Linux `ixgbe_dcb_82599.h`. Sequences and credit
+//! arithmetic remain Linux-transcribed (the datasheet describes
+//! fields, not the DCB programming sequence); that distinction
+//! stays stated here rather than laundered into a datasheet
+//! claim. The address/bit table is pinned by
+//! `reground_tests` so a future edit cannot drift silently.
 //!
 //! Scope notes (all documented, not silently decided):
 //! - MTQC VT rows are NOT programmed here: SR-IOV is #1398's

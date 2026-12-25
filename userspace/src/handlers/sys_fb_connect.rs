@@ -35,12 +35,15 @@ fn may_draw(ctx: &mut dyn TrapContext) -> Option<bool> {
     if capable(CAP_SYS_ADMIN) {
         return Some(true);
     }
-    let flags = crate::fd::O_RDWR | crate::fd::O_NONBLOCK | crate::fd::O_CLOEXEC;
+    let flags = crate::fd::O_RDWR | crate::fd::O_NONBLOCK;
+    let Some((reservation, opened)) = fd::reserve_kept(current_task_id()) else {
+        return Some(false);
+    };
     let mut open = InnerCall {
         outer: ctx,
         ret: None,
     };
-    open_impl(
+    open_impl_reserved(
         &mut open,
         alloc::string::String::from("/dev/fb0"),
         WalkStart::default(),
@@ -48,19 +51,19 @@ fn may_draw(ctx: &mut dyn TrapContext) -> Option<bool> {
         0,
         0,
         0,
+        reservation,
+        0,
+        0,
     );
-    let Ok(fd) = u32::try_from(open.ret?.value) else {
-        return Some(false);
-    };
-    let task = current_task_id();
-    let Some(file) = fd::with_table(task, |table| table.take(fd)).flatten() else {
-        return Some(false);
-    };
+    open.ret?;
+    // Not by a descriptor number, which another thread may give to another
+    // file: what is looked at is the file that was opened.
+    let file = opened.lock().take();
     // Whatever else somebody may have put there: this is `FB_MAJOR`, 0.
-    let is_fb = file.ops.stat().mode.file_type == narf_filesystem::FileType::Special
-        && file.ops.rdev() == narf_filesystem::devfs::linux_makedev(29, 0);
-    let _ = fd::filp_close(task, file);
-    Some(is_fb)
+    Some(file.is_some_and(|file| {
+        file.ops.stat().mode.file_type == narf_filesystem::FileType::Special
+            && file.ops.rdev() == narf_filesystem::devfs::linux_makedev(29, 0)
+    }))
 }
 
 pub(crate) fn sys_fb_connect(ctx: &mut dyn TrapContext) {

@@ -692,6 +692,61 @@ fn smoke_keyring_quota() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_keyring_quota);
 
+/// A claim on a file system's encryption key is a key of the user who makes
+/// it (`add_master_key_user`).
+fn smoke_keyring_quota_of_encryption_keys() -> TestResult {
+    use narf_filesystem::fscrypt::{KeySpec, Keyring};
+    use narf_filesystem::FsError;
+    with_keys(|| {
+        const UID: u32 = 1002;
+        run_as(FAKE_TASK, 1000);
+        let ring = Keyring::new();
+        let add = |n: u16, uid| {
+            let mut raw = [0x5a; 32];
+            raw[..2].copy_from_slice(&n.to_le_bytes());
+            ring.add(KeySpec::Identifier([0; 16]), &raw, uid)
+        };
+        // `<identifier>.uid.1002`, its terminator and 64 bytes of contents.
+        let each = 32 + 5 + 4 + 1 + 64;
+        let room = 20_000 / each;
+        let mut first = None;
+        for n in 0..room as u16 {
+            let spec = add(n, UID).map_err(|_| "a key within the quota")?;
+            first.get_or_insert(spec);
+        }
+        check(
+            add(1000, UID) == Err(FsError::QuotaExceeded),
+            "more keys than the quota",
+        )?;
+        let bytes = room * each;
+        let line = format!(" {UID}:   {room} {room}/{room} {room}/200 {bytes}/20000\n");
+        check(table(true).contains(&line), "/proc/key-users")?;
+
+        // The same key again is the same claim. Another user's is theirs.
+        let first = first.ok_or("no key")?;
+        check(add(0, UID) == Ok(first), "a key added again")?;
+        check(add(0, UID + 1) == Ok(first), "another user's claim")?;
+
+        // A claim that goes makes room for one.
+        check(
+            ring.begin_remove(&first, Some(UID), false).is_ok(),
+            "a claim given up",
+        )?;
+        check(add(1000, UID).is_ok(), "room after a removal")?;
+        check(
+            add(1001, UID) == Err(FsError::QuotaExceeded),
+            "room for one",
+        )?;
+        ring.clear();
+        let users = table(true);
+        check(
+            !users.contains(" 1002: ") && !users.contains(" 1003: "),
+            "a claim left behind",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_keyring_quota_of_encryption_keys);
+
 fn smoke_keyring_proc_keys() -> TestResult {
     with_keys(|| {
         run_as(FAKE_TASK, 1000);

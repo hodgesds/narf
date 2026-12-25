@@ -83,7 +83,6 @@ narf_modules::kabi_platform::decode_aml_node # AML term/object nesting from firm
 narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
-narf_net::skmsg::drain # sockmap redirect drain, hard-capped by MAX_REDIRECT_DEPTH
 narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU

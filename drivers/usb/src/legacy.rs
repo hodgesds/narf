@@ -357,6 +357,17 @@ struct Endpoint {
     toggle: bool,
     halted: bool,
     pending: Option<Pending>,
+    /// Out of the schedule after a cancel, until [`LegacyController::reap`]
+    /// links it again.
+    stopping: bool,
+}
+
+impl Endpoint {
+    /// A transfer is posted, or the controller may still be using a
+    /// cancelled one.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.stopping
+    }
 }
 
 #[derive(Debug)]
@@ -390,7 +401,79 @@ struct Inner {
     /// Isochronous TDs currently linked (EHCI frame entries /
     /// UHCI frame-list head chain), by arena slot.
     iso_linked: Vec<(u32, usize, u32)>,
+    /// Unlinked memory that the controller may still be using.
+    retired: Vec<Retired>,
+    next_retired: u64,
+    /// EHCI async-advance cycles started and ended.
+    advance_rung: u64,
+    advance_done: u64,
+    /// When the running cycle was started.
+    advance_at: u64,
 }
+
+/// Descriptors and transfer buffers taken out of the schedules, which the
+/// controller may still be using (Linux `QH_STATE_UNLINK`, `ED_UNLINK`,
+/// `QH_STATE_UNLINKING`). [`LegacyController::reap`] releases them.
+#[derive(Debug, Default)]
+struct Retired {
+    id: u64,
+    /// Arena slots to free: descriptors, and queue heads that go away.
+    slots: Vec<u32>,
+    bufs: Vec<DmaBuffer>,
+    /// Every queue head that was unlinked.
+    qhs: Vec<RetiredQh>,
+    /// EHCI: the async-advance cycle that must have ended.
+    advance: u64,
+    /// EHCI: the overlays were seen at rest, the last cycle is running.
+    rested: bool,
+    /// Frame number at the unlink.
+    frame: u32,
+    /// The endpoint to link again afterwards (a cancelled transfer).
+    restart: Option<(u8, u64, u8)>,
+}
+
+#[derive(Debug)]
+struct RetiredQh {
+    slot: u32,
+    /// EHCI: current qTD and token of the overlay, and when they were read.
+    seen: Option<(u32, u32, u64)>,
+}
+
+impl Retired {
+    fn transfer(&mut self, pending: Pending) {
+        self.slots.extend(pending.tds);
+        self.bufs.push(pending.buf);
+    }
+    /// A queue head (0 = none) that goes away with its dummy TD.
+    fn queue(&mut self, qh: u32, dummy: u32) {
+        if qh != 0 {
+            self.slots.push(qh);
+            self.qhs.push(RetiredQh {
+                slot: qh,
+                seen: None,
+            });
+        }
+        if dummy != 0 {
+            self.slots.push(dummy);
+        }
+    }
+}
+
+/// Frame boundaries that must pass after an unlink. The controller may
+/// have read the old links up to a frame ahead.
+const QUIET_FRAMES: u32 = 3;
+/// Frame counter bits that EHCI, OHCI and UHCI have in common.
+const FRAME_MASK: u32 = 0x7FF;
+/// OHCI ED dword 0: skip this endpoint.
+const OHCI_ED_SKIP: u32 = 1 << 14;
+/// How long an EHCI overlay must have stayed the same (Linux
+/// `EHCI_HRTIMER_ACTIVE_UNLINK`).
+const QUIET_OVERLAY_NS: u64 = 2_000_000;
+/// When a cycle counts as ended although the doorbell is still set (Linux
+/// `EHCI_HRTIMER_IAA_WATCHDOG`).
+const IAA_WATCHDOG_NS: u64 = 10_000_000;
+/// How long a caller waits for the controller to let go.
+const SETTLE_MS: u64 = 500;
 
 /// One bound legacy host controller.
 pub struct LegacyController {
@@ -519,6 +602,10 @@ pub fn probe(
     }
     if CONTROLLERS.lock().iter().any(|c| c.bus_addr == device.addr) {
         return Ok(());
+    }
+    // Refused before it runs: its schedules would go with it.
+    if CONTROLLERS.lock().len() >= MAX_LEGACY_CONTROLLERS {
+        return Err(narf_bus::ProbeError::BadDevice);
     }
     if kind == Kind::Uhci && cfg!(not(target_arch = "x86_64")) {
         // UHCI registers live in PCI I/O space, which aarch64
@@ -666,6 +753,11 @@ fn bring_up(
         uhci_intr_qh: 0,
         uhci_async_qh: 0,
         iso_linked: Vec::new(),
+        retired: Vec::new(),
+        next_retired: 1,
+        advance_rung: 0,
+        advance_done: 0,
+        advance_at: 0,
     };
     let controller = LegacyController {
         id: 0,
@@ -681,10 +773,16 @@ fn bring_up(
         irq_count: AtomicU64::new(0),
         running: AtomicBool::new(false),
     };
-    match kind {
-        Kind::Ehci => controller.ehci_start()?,
-        Kind::Ohci => controller.ohci_start()?,
-        Kind::Uhci => controller.uhci_start()?,
+    let started = match kind {
+        Kind::Ehci => controller.ehci_start(),
+        Kind::Ohci => controller.ohci_start(),
+        Kind::Uhci => controller.uhci_start(),
+    };
+    if let Err(why) = started {
+        controller.stop();
+        // OHCI ends its lists with the frame.
+        delay_ms(2);
+        return Err(why);
     }
     controller.running.store(true, Ordering::Release);
     Ok(controller)
@@ -1160,8 +1258,8 @@ impl LegacyController {
     /// Rebuild every schedule link from the endpoint map.
     /// Link dwords are single aligned writes; a queue head the
     /// controller is currently walking keeps a valid next
-    /// pointer throughout (removal frees slots only after a
-    /// frame-boundary delay at the call site).
+    /// pointer throughout (an unlinked one is freed by
+    /// [`Self::reap`] only).
     fn rebuild_schedules(&self, inner: &mut Inner) {
         match self.kind {
             Kind::Ehci => self.ehci_rebuild(inner),
@@ -1174,7 +1272,7 @@ impl LegacyController {
         let mut out = Vec::new();
         for dev in inner.devices.values() {
             for ep in dev.endpoints.values() {
-                if ep.sched == sched && ep.qh != 0 {
+                if ep.sched == sched && ep.qh != 0 && !ep.stopping {
                     out.push(inner.arena.slot_phys(ep.qh));
                 }
             }
@@ -1224,7 +1322,7 @@ impl LegacyController {
         let mut periodic = Vec::new();
         for dev in inner.devices.values() {
             for (dci, ep) in &dev.endpoints {
-                if ep.qh == 0 {
+                if ep.qh == 0 || ep.stopping {
                     continue;
                 }
                 let phys = inner.arena.slot_phys(ep.qh);
@@ -1277,6 +1375,14 @@ impl LegacyController {
         );
         // Frame list: isochronous TD chain (when posted) ->
         // interrupt skeleton -> async skeleton (via link).
+        for (i, (slot, _, _)) in inner.iso_linked.iter().enumerate() {
+            let next = inner
+                .iso_linked
+                .get(i + 1)
+                .map(|(n, _, _)| inner.arena.slot_phys(*n) | 0b100)
+                .unwrap_or(intr_head | 0b110);
+            inner.arena.write32(inner.arena.slot_phys(*slot), next);
+        }
         let iso_head = inner
             .iso_linked
             .first()
@@ -1420,6 +1526,7 @@ impl LegacyController {
             toggle: false,
             halted: false,
             pending: None,
+            stopping: false,
         };
         self.encode_qh(inner, addr, dev, dci, &ep);
         Some(ep)
@@ -1499,6 +1606,7 @@ impl LegacyController {
                     toggle: ep.toggle,
                     halted: ep.halted,
                     pending: None,
+                    stopping: false,
                 },
             )
         };
@@ -1514,9 +1622,10 @@ impl LegacyController {
         generation: u64,
         eps: &[EndpointConfig],
     ) -> Result<(), UsbError> {
-        let mut retired: Vec<(u32, u32)> = Vec::new();
-        {
+        let mut result = Ok(());
+        let id = {
             let mut inner = self.inner.lock();
+            let mut retired = Retired::default();
             let dev = inner
                 .devices
                 .get(&slot)
@@ -1535,11 +1644,13 @@ impl LegacyController {
             for cfg in eps {
                 let dci = cfg.dci();
                 if !(2..=31).contains(&dci) || cfg.max_packet == 0 {
-                    return Err(UsbError::NotConfigured);
+                    result = Err(UsbError::NotConfigured);
+                    break;
                 }
                 if let Some(old) = inner.devices.get(&slot).and_then(|d| d.endpoints.get(&dci)) {
-                    if old.pending.is_some() {
-                        return Err(UsbError::HardwareError(0xF0));
+                    if old.busy() {
+                        result = Err(UsbError::HardwareError(0xF0));
+                        break;
                     }
                     if old.cfg.ep_addr == cfg.ep_addr
                         && old.cfg.kind == cfg.kind
@@ -1548,34 +1659,23 @@ impl LegacyController {
                         continue;
                     }
                 }
-                let ep = self
-                    .make_endpoint(&mut inner, slot, &dev_snapshot, dci, *cfg)
-                    .ok_or(UsbError::HardwareError(0xFB))?;
+                let Some(ep) = self.make_endpoint(&mut inner, slot, &dev_snapshot, dci, *cfg)
+                else {
+                    result = Err(UsbError::HardwareError(0xFB));
+                    break;
+                };
                 if let Some(old) = inner
                     .devices
                     .get_mut(&slot)
                     .and_then(|d| d.endpoints.insert(dci, ep))
                 {
-                    retired.push((old.qh, old.dummy));
+                    retired.queue(old.qh, old.dummy);
                 }
             }
-            self.rebuild_schedules(&mut inner);
-        }
-        if !retired.is_empty() {
-            // Let any in-flight schedule walk pass the retired
-            // queue heads before their slots are reused.
-            narf_time::sleep_ms(2).await;
-            let mut inner = self.inner.lock();
-            for (qh, dummy) in retired {
-                if qh != 0 {
-                    inner.arena.free_slot(qh);
-                }
-                if dummy != 0 {
-                    inner.arena.free_slot(dummy);
-                }
-            }
-        }
-        Ok(())
+            self.retire(&mut inner, retired)
+        };
+        self.settle(id).await;
+        result
     }
 
     pub async fn drop_endpoints(
@@ -1584,9 +1684,9 @@ impl LegacyController {
         generation: u64,
         dcis: &[u8],
     ) -> Result<(), UsbError> {
-        let mut retired = Vec::new();
-        {
+        let id = {
             let mut inner = self.inner.lock();
+            let mut retired = Retired::default();
             let dev = inner
                 .devices
                 .get_mut(&slot)
@@ -1594,30 +1694,19 @@ impl LegacyController {
                 .ok_or(UsbError::StaleSlot)?;
             for dci in dcis {
                 if let Some(ep) = dev.endpoints.get(dci) {
-                    if ep.pending.is_some() {
+                    if ep.busy() {
                         return Err(UsbError::HardwareError(0xF0));
                     }
                 }
             }
             for dci in dcis {
                 if let Some(ep) = dev.endpoints.remove(dci) {
-                    retired.push((ep.qh, ep.dummy));
+                    retired.queue(ep.qh, ep.dummy);
                 }
             }
-            self.rebuild_schedules(&mut inner);
-        }
-        if !retired.is_empty() {
-            narf_time::sleep_ms(2).await;
-            let mut inner = self.inner.lock();
-            for (qh, dummy) in retired {
-                if qh != 0 {
-                    inner.arena.free_slot(qh);
-                }
-                if dummy != 0 {
-                    inner.arena.free_slot(dummy);
-                }
-            }
-        }
+            self.retire(&mut inner, retired)
+        };
+        self.settle(id).await;
         Ok(())
     }
 
@@ -1641,39 +1730,320 @@ impl LegacyController {
             .unwrap_or(false)
     }
 
-    /// Remove a device and every endpoint queue from the
-    /// schedules. Pending transfers are cancelled first (the
-    /// unlink + frame delay is the quiescence proof).
+    /// Remove a device and every endpoint queue from the schedules.
     async fn remove_device(&self, slot: u8) {
-        let retired = {
-            let mut inner = self.inner.lock();
-            let Some(dev) = inner.devices.remove(&slot) else {
-                return;
-            };
-            let mut retired = Vec::new();
-            for (_, ep) in dev.endpoints {
-                if let Some(p) = ep.pending {
-                    for td in p.tds {
-                        retired.push((td, 0));
-                    }
-                    if let Some(frame) = p.frame {
-                        inner.iso_linked.retain(|(_, f, _)| *f != frame);
+        if let Some(id) = self.unlink_device(slot) {
+            self.settle(id).await;
+        }
+    }
+
+    /// Take a device out of the schedules. Its queue heads, descriptors and
+    /// transfer buffers go to [`Inner::retired`]. Returns the entry's id.
+    fn unlink_device(&self, slot: u8) -> Option<u64> {
+        let mut inner = self.inner.lock();
+        let dev = inner.devices.remove(&slot)?;
+        let mut retired = Retired::default();
+        for (_, ep) in dev.endpoints {
+            if let Some(pending) = ep.pending {
+                inner
+                    .iso_linked
+                    .retain(|(td, _, _)| !pending.tds.contains(td));
+                retired.transfer(pending);
+            }
+            retired.queue(ep.qh, ep.dummy);
+        }
+        Some(self.retire(&mut inner, retired))
+    }
+
+    /// Rebuild the schedules without what `retired` holds, and keep it until
+    /// [`Self::reap`] finds that the controller has let go of it.
+    fn retire(&self, inner: &mut Inner, retired: Retired) -> u64 {
+        if self.kind == Kind::Ohci {
+            // The controller finishes the packet it is on and passes the
+            // ED from then on (Linux `ed_deschedule`).
+            for qh in &retired.qhs {
+                let phys = inner.arena.slot_phys(qh.slot);
+                let d0 = inner.arena.read32(phys);
+                inner.arena.write32(phys, d0 | OHCI_ED_SKIP);
+            }
+        }
+        self.rebuild_schedules(inner);
+        self.hold(inner, retired)
+    }
+
+    /// Keep what is out of the schedules already. Returns the entry's id.
+    fn hold(&self, inner: &mut Inner, mut retired: Retired) -> u64 {
+        let id = inner.next_retired;
+        inner.next_retired += 1;
+        if retired.slots.is_empty() && retired.qhs.is_empty() {
+            return id;
+        }
+        retired.id = id;
+        retired.frame = self.frame_number(inner);
+        if self.kind == Kind::Ehci && !retired.qhs.is_empty() {
+            // One whole cycle from here on; a cycle that is running already
+            // does not count. The second starts once the overlays are at
+            // rest ([`Self::quiet`]).
+            retired.advance = inner.advance_rung + 1;
+        }
+        inner.retired.push(retired);
+        self.advance_async(inner);
+        id
+    }
+
+    /// Start the next EHCI async-advance cycle if one is wanted and none is
+    /// running (Linux `start_iaa_cycle`, `ehci_iaa_watchdog`).
+    fn advance_async(&self, inner: &mut Inner) {
+        use crate::ehci::{op_regs, UsbCmd, UsbSts};
+        if self.kind != Kind::Ehci {
+            return;
+        }
+        let wanted = inner.retired.iter().map(|r| r.advance).max().unwrap_or(0);
+        if inner.advance_done >= wanted {
+            return;
+        }
+        let now = narf_time::monotonic_ns();
+        let command = self.regs.read32(self.op(op_regs::USBCMD));
+        if command & UsbCmd::INTERRUPT_ON_ASYNC_ADVANCE_DOORBELL != 0
+            && now.saturating_sub(inner.advance_at) < IAA_WATCHDOG_NS
+        {
+            return;
+        }
+        // The cycle has ended. Without an interrupt line nobody else clears
+        // its status bit, and a controller may hold the schedule until then.
+        let status = self.op(op_regs::USBSTS);
+        if self.regs.read32(status) & UsbSts::INTERRUPT_ON_ASYNC_ADVANCE != 0 {
+            self.regs
+                .write32(status, UsbSts::INTERRUPT_ON_ASYNC_ADVANCE);
+        }
+        inner.advance_done = inner.advance_rung;
+        if inner.advance_done < wanted {
+            inner.advance_rung += 1;
+            inner.advance_at = now;
+            self.regs.write32(
+                self.op(op_regs::USBCMD),
+                command | UsbCmd::INTERRUPT_ON_ASYNC_ADVANCE_DOORBELL,
+            );
+        }
+    }
+
+    /// The controller's frame counter, the 11 bits that all three have.
+    fn frame_number(&self, inner: &Inner) -> u32 {
+        let frame = match self.kind {
+            Kind::Ehci => self.regs.read32(self.op(crate::ehci::op_regs::FRINDEX)) >> 3,
+            Kind::Ohci => inner
+                .arena
+                .read32(inner.arena.base() + crate::ohci::hcca::FRAME_NUMBER_OFFSET as u32),
+            Kind::Uhci => u32::from(self.regs.read16(crate::uhci::regs::FRNUM as u64)),
+        };
+        frame & FRAME_MASK
+    }
+
+    /// The controller does not run (or is gone, and reads as all ones), so
+    /// it uses no memory.
+    fn halted(&self) -> bool {
+        match self.kind {
+            Kind::Ehci => {
+                self.regs.read32(self.op(crate::ehci::op_regs::USBSTS))
+                    & crate::ehci::UsbSts::HC_HALTED
+                    != 0
+            }
+            Kind::Ohci => {
+                crate::ohci::HcControl(self.regs.read32(crate::ohci::regs::HC_CONTROL as u64))
+                    .hcfs()
+                    != crate::ohci::Hcfs::Operational
+            }
+            Kind::Uhci => {
+                self.regs.read16(crate::uhci::regs::USBSTS as u64) & crate::uhci::UsbSts::HC_HALTED
+                    != 0
+            }
+        }
+    }
+
+    /// Whether a running controller has let go of `retired`.
+    fn quiet(&self, inner: &Inner, retired: &mut Retired, frame: u32) -> bool {
+        if (frame.wrapping_sub(retired.frame) & FRAME_MASK) < QUIET_FRAMES
+            || inner.advance_done < retired.advance
+        {
+            return false;
+        }
+        match self.kind {
+            Kind::Ehci => {
+                if retired.qhs.is_empty() || retired.rested {
+                    return true;
+                }
+                // A controller may go on with a queue head that was active
+                // past the async-advance cycle. Its overlay stops changing
+                // when that ends (Linux `end_unlink_async`).
+                let now = narf_time::monotonic_ns();
+                let mut same = true;
+                for qh in &mut retired.qhs {
+                    let phys = inner.arena.slot_phys(qh.slot);
+                    let current = inner.arena.read32(phys + 12);
+                    let token = inner.arena.read32(phys + 24);
+                    match qh.seen {
+                        Some((c, t, at)) if c == current && t == token => {
+                            same &= now.saturating_sub(at) >= QUIET_OVERLAY_NS;
+                        }
+                        _ => {
+                            qh.seen = Some((current, token, now));
+                            same = false;
+                        }
                     }
                 }
-                retired.push((ep.qh, ep.dummy));
+                if same {
+                    // It may still write an overlay back after the first
+                    // cycle, so a second one ends the wait.
+                    retired.rested = true;
+                    retired.advance = inner.advance_rung + 1;
+                }
+                false
             }
-            self.rebuild_schedules(&mut inner);
-            retired
-        };
-        narf_time::sleep_ms(3).await;
+            Kind::Ohci => {
+                use crate::ohci::regs;
+                // These two keep the place in their list between frames.
+                let places = [regs::HC_CONTROL_CURRENT_ED, regs::HC_BULK_CURRENT_ED]
+                    .map(|reg| self.regs.read32(reg as u64) & !0xF);
+                !retired
+                    .qhs
+                    .iter()
+                    .any(|qh| places.contains(&inner.arena.slot_phys(qh.slot)))
+            }
+            Kind::Uhci => true,
+        }
+    }
+
+    /// Release the unlinked memory that the controller has let go of, and
+    /// link the endpoints of cancelled transfers again.
+    fn reap(&self) {
+        // The buffers are dropped after the lock.
+        let mut done: Vec<Retired> = Vec::new();
         let mut inner = self.inner.lock();
-        for (qh, dummy) in retired {
-            if qh != 0 {
-                inner.arena.free_slot(qh);
+        if inner.retired.is_empty() {
+            return;
+        }
+        let halted = self.halted();
+        if !halted {
+            self.advance_async(&mut inner);
+        }
+        let frame = self.frame_number(&inner);
+        let mut waiting = core::mem::take(&mut inner.retired);
+        // In the order of the unlinks: a queue head that waits may still
+        // lead the controller to one that was unlinked after it.
+        let mut behind = false;
+        let mut i = 0;
+        while i < waiting.len() {
+            let ready = halted
+                || ((!behind || waiting[i].qhs.is_empty())
+                    && self.quiet(&inner, &mut waiting[i], frame));
+            if ready {
+                done.push(waiting.remove(i));
+            } else {
+                behind |= !waiting[i].qhs.is_empty();
+                i += 1;
             }
-            if dummy != 0 {
-                inner.arena.free_slot(dummy);
+        }
+        inner.retired = waiting;
+        // An overlay that was found at rest asks for its last cycle.
+        self.advance_async(&mut inner);
+        let mut relink = false;
+        for retired in &done {
+            if let Some(at) = retired.restart {
+                relink |= self.restart_endpoint(&mut inner, at, &retired.slots);
             }
+            for slot in &retired.slots {
+                inner.arena.free_slot(*slot);
+            }
+        }
+        if relink {
+            self.rebuild_schedules(&mut inner);
+        }
+    }
+
+    /// The data toggle that the next packet carries after a cancelled
+    /// transfer with descriptors `tds` (Linux `qh_completions`,
+    /// `finish_unlinks`, `uhci_fixup_toggles`).
+    fn next_toggle(&self, inner: &Inner, ep: &Endpoint, tds: &[u32]) -> bool {
+        if ep.qh == 0 {
+            return ep.toggle;
+        }
+        let arena = &inner.arena;
+        let qh = arena.slot_phys(ep.qh);
+        match self.kind {
+            // The overlay is what the controller works on. It names no qTD
+            // until one was read.
+            Kind::Ehci if arena.read32(qh + 12) == 0 => ep.toggle,
+            Kind::Ehci => arena.read32(qh + 24) & (1 << 31) != 0,
+            // A TD that was begun and not retired holds the toggle itself
+            // (bit 25), otherwise the ED does.
+            Kind::Ohci => tds
+                .iter()
+                .rev()
+                .map(|td| arena.read32(arena.slot_phys(*td)))
+                .find(|d0| *d0 >> 28 == 0xE && *d0 & (1 << 25) != 0)
+                .map_or(arena.read32(qh + 8) & 0b10 != 0, |d0| d0 & (1 << 24) != 0),
+            // Every descriptor carried out without an error.
+            Kind::Uhci => tds.iter().fold(ep.toggle, |toggle, td| {
+                let status = arena.read32(arena.slot_phys(*td) + 4);
+                if status & 0x00F6_0000 != 0 {
+                    return toggle;
+                }
+                let bytes = (status.wrapping_add(1) & 0x7FF) as usize;
+                let packets = bytes.div_ceil(usize::from(ep.cfg.max_packet.max(1))).max(1);
+                toggle ^ (packets % 2 == 1)
+            }),
+        }
+    }
+
+    /// Give a cancelled transfer's queue head its idle state back.
+    fn restart_endpoint(
+        &self,
+        inner: &mut Inner,
+        (slot, generation, dci): (u8, u64, u8),
+        tds: &[u32],
+    ) -> bool {
+        let Some(toggle) = inner
+            .devices
+            .get(&slot)
+            .filter(|dev| dev.generation == generation)
+            .and_then(|dev| dev.endpoints.get(&dci))
+            .filter(|ep| ep.stopping)
+            .map(|ep| self.next_toggle(inner, ep, tds))
+        else {
+            return false;
+        };
+        if let Some(ep) = inner
+            .devices
+            .get_mut(&slot)
+            .and_then(|dev| dev.endpoints.get_mut(&dci))
+        {
+            ep.toggle = toggle;
+            ep.stopping = false;
+            ep.halted = false;
+        }
+        let Some(dev) = inner.devices.get(&slot) else {
+            return false;
+        };
+        let Some(ep) = dev.endpoints.get(&dci) else {
+            return false;
+        };
+        self.encode_qh(inner, slot, dev, dci, ep);
+        true
+    }
+
+    /// Wait until [`Self::reap`] has released entry `id`. `false` if the
+    /// controller keeps it longer; it stays retired then.
+    async fn settle(&self, id: u64) -> bool {
+        let deadline = narf_time::Deadline::after_ms(SETTLE_MS);
+        loop {
+            self.reap();
+            if !self.inner.lock().retired.iter().any(|r| r.id == id) {
+                return true;
+            }
+            if deadline.expired() {
+                return false;
+            }
+            narf_time::sleep_ms(1).await;
         }
     }
 }
@@ -1829,6 +2199,7 @@ impl LegacyController {
         if len > MAX_TRANSFER || (!is_in && out_data.len() < len) {
             return Err(UsbError::BufferTooSmall);
         }
+        self.reap();
         // Snapshot endpoint/device facts, then allocate outside
         // the lock.
         let (cfg, toggle, speed, tt, ep0_mps) = {
@@ -1839,7 +2210,7 @@ impl LegacyController {
                 .filter(|d| d.generation == generation)
                 .ok_or(UsbError::StaleSlot)?;
             let ep = dev.endpoints.get(&dci).ok_or(UsbError::NotConfigured)?;
-            if ep.pending.is_some() {
+            if ep.busy() {
                 return Err(UsbError::HardwareError(0xF0));
             }
             if ep.halted && setup.is_none() {
@@ -1883,7 +2254,7 @@ impl LegacyController {
                 .filter(|d| d.generation == generation)
                 .ok_or(UsbError::StaleSlot)?;
             let ep = dev.endpoints.get(&dci).ok_or(UsbError::NotConfigured)?;
-            if ep.pending.is_some() {
+            if ep.busy() {
                 return Err(UsbError::HardwareError(0xF0));
             }
             (ep.qh, ep.dummy)
@@ -2044,9 +2415,12 @@ impl LegacyController {
                 let first = inner.arena.slot_phys(tds[0]);
                 inner.arena.write32(qh_phys + 20, 0x1);
                 let token = inner.arena.read32(qh_phys + 24);
-                inner.arena.write32(qh_phys + 24, token & !0x40);
-                compiler_fence(Ordering::SeqCst);
                 inner.arena.write32(qh_phys + 16, first);
+                if token & 0x40 != 0 {
+                    // A halted queue head follows no pointer, so it gets
+                    // the new chain before the halt is cleared.
+                    inner.arena.write32(qh_phys + 24, token & !0x40);
+                }
             }
             Kind::Ohci => {
                 let dummy_phys = inner.arena.slot_phys(dummy);
@@ -2533,13 +2907,20 @@ impl LegacyController {
                     _ => {}
                 }
             }
-            if let Some(frame) = pending.frame {
-                inner.iso_linked.retain(|(_, f, _)| *f != frame);
-            }
+            inner
+                .iso_linked
+                .retain(|(td, _, _)| !pending.tds.contains(td));
             if self.kind == Kind::Uhci {
-                inner
-                    .iso_linked
-                    .retain(|(slot, _, _)| !pending.tds.contains(slot));
+                // An error or a short packet leaves the queue head at a
+                // descriptor that is freed below.
+                let qh = inner
+                    .devices
+                    .get(&token.slot)
+                    .and_then(|d| d.endpoints.get(&token.dci))
+                    .map_or(0, |ep| ep.qh);
+                if qh != 0 {
+                    inner.arena.write32(inner.arena.slot_phys(qh) + 4, 0x1);
+                }
             }
             self.rebuild_schedules(&mut inner);
             pending
@@ -2565,17 +2946,18 @@ impl LegacyController {
     }
 
     fn free_pending(&self, pending: Pending) {
-        // Iso TD slots were unlinked by the rebuild in
-        // poll_token; a frame boundary may still be walking
-        // the old link on EHCI/UHCI, so retire slots through
-        // a short delay only when the transfer was isochronous.
         let is_isoch = pending.frame.is_some()
             || (self.kind == Kind::Uhci
                 && matches!(pending.kind, EndpointKind::IsochIn | EndpointKind::IsochOut));
-        if is_isoch {
-            delay_ms(2);
-        }
         let mut inner = self.inner.lock();
+        if is_isoch {
+            // The controller walks through the descriptor of an
+            // isochronous transfer, so it stays past the unlink.
+            let mut retired = Retired::default();
+            retired.transfer(pending);
+            self.hold(&mut inner, retired);
+            return;
+        }
         for td in pending.tds {
             inner.arena.free_slot(td);
         }
@@ -2583,108 +2965,72 @@ impl LegacyController {
 
     /// Cancel a posted transfer and quiesce its endpoint.
     pub async fn stop_token(&self, token: &LegacyToken) -> Result<(), UsbError> {
-        let pending = {
-            let mut inner = self.inner.lock();
-            let dev = inner
+        let id = self.unlink_transfer(token, false)?;
+        self.stopped(id).await
+    }
+
+    /// [`Self::stop_token`], but a transfer that has completed stays and is
+    /// an error: the caller polls its result.
+    pub async fn stop_unfinished(&self, token: &LegacyToken) -> Result<(), UsbError> {
+        let id = self.unlink_transfer(token, true)?;
+        self.stopped(id).await
+    }
+
+    async fn stopped(&self, id: u64) -> Result<(), UsbError> {
+        if self.settle(id).await {
+            Ok(())
+        } else {
+            Err(UsbError::Timeout)
+        }
+    }
+
+    /// Take a posted transfer out of the schedules, with its queue head:
+    /// writing to the overlay of a linked one is unsafe (Linux `qh_update`).
+    /// [`Self::reap`] links the endpoint again. With `unfinished` a transfer
+    /// that has completed is left alone.
+    fn unlink_transfer(&self, token: &LegacyToken, unfinished: bool) -> Result<u64, UsbError> {
+        let mut inner = self.inner.lock();
+        if unfinished {
+            let done = inner
                 .devices
                 .get(&token.slot)
                 .filter(|d| d.generation == token.generation)
-                .ok_or(UsbError::StaleSlot)?;
-            let ep = dev
-                .endpoints
-                .get(&token.dci)
-                .ok_or(UsbError::NotConfigured)?;
-            match &ep.pending {
-                Some(p) if p.serial == token.serial => {}
-                _ => return Err(UsbError::StaleSlot),
+                .and_then(|d| d.endpoints.get(&token.dci))
+                .and_then(|ep| {
+                    let pending = ep.pending.as_ref()?;
+                    self.check_pending(&inner, ep, pending)
+                });
+            if done.is_some() {
+                return Err(UsbError::HardwareError(0xF2));
             }
-            let qh = ep.qh;
-            let dummy = ep.dummy;
-            // Quiesce the queue head so the controller stops
-            // walking this chain.
-            if qh != 0 {
-                let qh_phys = inner.arena.slot_phys(qh);
-                match self.kind {
-                    Kind::Ehci => {
-                        inner.arena.write32(qh_phys + 16, 0x1);
-                        let token_word = inner.arena.read32(qh_phys + 24);
-                        inner
-                            .arena
-                            .write32(qh_phys + 24, (token_word & !0x80) | 0x40);
-                    }
-                    Kind::Ohci => {
-                        // Set ED skip, head back to dummy.
-                        let d0 = inner.arena.read32(qh_phys);
-                        inner.arena.write32(qh_phys, d0 | (1 << 14));
-                        let dummy_phys = inner.arena.slot_phys(dummy);
-                        inner.arena.write32(qh_phys + 8, dummy_phys);
-                    }
-                    Kind::Uhci => {
-                        inner.arena.write32(qh_phys + 4, 0x1);
-                    }
-                }
-            }
-            let pending = inner
-                .devices
-                .get_mut(&token.slot)
-                .and_then(|d| d.endpoints.get_mut(&token.dci))
-                .and_then(|ep| ep.pending.take())
-                .unwrap();
-            if let Some(frame) = pending.frame {
-                inner.iso_linked.retain(|(_, f, _)| *f != frame);
-            }
-            if self.kind == Kind::Uhci {
-                inner
-                    .iso_linked
-                    .retain(|(slot, _, _)| !pending.tds.contains(slot));
-            }
-            self.rebuild_schedules(&mut inner);
-            pending
-        };
-        // Frame-boundary quiescence before slot reuse, then
-        // restore the queue head to a clean idle state.
-        narf_time::sleep_ms(3).await;
-        {
-            let mut inner = self.inner.lock();
-            for td in &pending.tds {
-                inner.arena.free_slot(*td);
-            }
-            let dev_snapshot = inner.devices.get(&token.slot).map(|dev| {
-                (
-                    Device {
-                        generation: dev.generation,
-                        root_port: dev.root_port,
-                        parent: dev.parent,
-                        speed: dev.speed,
-                        ep0_mps: dev.ep0_mps,
-                        endpoints: BTreeMap::new(),
-                        hub_ports: dev.hub_ports,
-                        tt: dev.tt,
-                    },
-                    dev.endpoints.get(&token.dci).map(|ep| Endpoint {
-                        cfg: ep.cfg,
-                        sched: ep.sched,
-                        qh: ep.qh,
-                        dummy: ep.dummy,
-                        toggle: ep.toggle,
-                        halted: false,
-                        pending: None,
-                    }),
-                )
-            });
-            if let Some((dev, Some(ep))) = dev_snapshot {
-                self.encode_qh(&inner, token.slot, &dev, token.dci, &ep);
-                if let Some(ep) = inner
-                    .devices
-                    .get_mut(&token.slot)
-                    .and_then(|d| d.endpoints.get_mut(&token.dci))
-                {
-                    ep.halted = false;
-                }
-            }
-            self.rebuild_schedules(&mut inner);
         }
-        Ok(())
+        let ep = inner
+            .devices
+            .get_mut(&token.slot)
+            .filter(|d| d.generation == token.generation)
+            .ok_or(UsbError::StaleSlot)?
+            .endpoints
+            .get_mut(&token.dci)
+            .ok_or(UsbError::NotConfigured)?;
+        let Some(pending) = ep.pending.take_if(|p| p.serial == token.serial) else {
+            return Err(UsbError::StaleSlot);
+        };
+        ep.stopping = true;
+        let mut retired = Retired {
+            restart: Some((token.slot, token.generation, token.dci)),
+            ..Retired::default()
+        };
+        if ep.qh != 0 {
+            retired.qhs.push(RetiredQh {
+                slot: ep.qh,
+                seen: None,
+            });
+        }
+        inner
+            .iso_linked
+            .retain(|(td, _, _)| !pending.tds.contains(td));
+        retired.transfer(pending);
+        Ok(self.retire(&mut inner, retired))
     }
 
     /// Wait for a posted transfer, cancelling on timeout.
@@ -2816,6 +3162,14 @@ impl LegacyController {
             self.stop_token(&token).await?;
         }
         let mut inner = self.inner.lock();
+        if inner
+            .devices
+            .get(&slot)
+            .and_then(|d| d.endpoints.get(&dci))
+            .is_some_and(Endpoint::busy)
+        {
+            return Err(UsbError::HardwareError(0xF0));
+        }
         let (dev_snapshot, ep_snapshot) = {
             let dev = inner
                 .devices
@@ -2842,6 +3196,7 @@ impl LegacyController {
                     toggle: false,
                     halted: false,
                     pending: None,
+                    stopping: false,
                 },
             )
         };
@@ -3072,6 +3427,7 @@ impl LegacyController {
                         toggle: ep.toggle,
                         halted: ep.halted,
                         pending: None,
+                        stopping: false,
                     },
                 )
             })
@@ -3094,6 +3450,11 @@ impl LegacyController {
         true
     }
 
+    /// `udev->level` of the device in `slot`.
+    fn topo_level(&self, slot: u8) -> u32 {
+        level_in(&self.inner.lock().devices, slot)
+    }
+
     fn free_address(&self) -> Option<u8> {
         let inner = self.inner.lock();
         (1..=127u8).find(|addr| !inner.devices.contains_key(addr))
@@ -3101,6 +3462,22 @@ impl LegacyController {
 }
 
 // ── Enumeration + supervisor ────────────────────────────────────
+
+/// The level of `slot` among `devices`: 1 on a root port, one more for
+/// each hub above it.
+fn level_in(devices: &BTreeMap<u8, Device>, slot: u8) -> u32 {
+    let mut level = 1;
+    let mut at = slot;
+    while let Some((hub, _)) = devices.get(&at).and_then(|d| d.parent) {
+        level += 1;
+        // There are 127 addresses, so a longer path does not exist.
+        if level > 127 {
+            break;
+        }
+        at = hub;
+    }
+    level
+}
 
 enum HidBinding {
     Keyboard(crate::hid::BootKeyboard),
@@ -3344,6 +3721,24 @@ async fn hub_port_reset(hub: &Bound, port: u8) -> Option<PortSpeed> {
     None
 }
 
+/// `get_hub_descriptor`. From 16 ports up the bitmap at its end has more
+/// than one byte.
+async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<crate::hub::HubDescriptor> {
+    let mut buf = [0u8; 12];
+    let mut n = usb
+        .control_in(0xA0, 6, 0x2900, 0, &mut buf[..9])
+        .await
+        .ok()?;
+    if n == 9 && (16..=31).contains(&buf[2]) {
+        let len = 8 + usize::from(buf[2] / 8);
+        n = usb
+            .control_in(0xA0, 6, 0x2900, 0, &mut buf[..len])
+            .await
+            .ok()?;
+    }
+    crate::hub::HubDescriptor::decode(buf.get(..n)?)
+}
+
 /// Dispatch an enumerated device: hub walk, boot HID pump, or
 /// the class-driver registry.
 async fn dispatch(
@@ -3380,15 +3775,20 @@ async fn dispatch(
         hub_retry: BTreeMap::new(),
     };
     if descriptor[4] == 0x09 {
+        if controller.topo_level(slot) >= crate::attach::MAX_TOPO_LEVEL {
+            // `hub_probe` failed with -E2BIG: the device stays configured
+            // without a driver.
+            log_line(format_args!(
+                "  {}{}: slot {} Unsupported bus topology: hub nested too deep",
+                controller.kind.name(),
+                controller.id,
+                slot
+            ));
+            return bound;
+        }
         // Hub: fetch hub descriptor, power downstream ports.
-        let mut hub_desc = [0u8; 9];
-        let n = bound
-            .usb
-            .control_in(0xA0, 6, 0x2900, 0, &mut hub_desc)
-            .await
-            .unwrap_or(0);
-        if n >= 3 && hub_desc[2] > 0 {
-            let ports = hub_desc[2].min(15);
+        if let Some(desc) = hub_descriptor(&bound.usb).await {
+            let ports = desc.num_ports;
             bound.hub_ports = Some(ports);
             {
                 let mut inner = controller.inner.lock();
@@ -3494,6 +3894,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     let mut root_companion: Vec<u8> = Vec::new();
     let mut root_retry: BTreeMap<u8, u64> = BTreeMap::new();
     loop {
+        controller.reap();
         // HID pump.
         for b in bound.values_mut() {
             if let Some((hid, dci)) = &mut b.hid {
@@ -3728,6 +4129,38 @@ mod legacy_tests {
 
     use super::*;
 
+    fn device_level_counts_the_hubs_above() -> TestResult {
+        let mut devices = BTreeMap::new();
+        // Addresses 1 to 7, each behind the one before.
+        for addr in 1..=7u8 {
+            devices.insert(
+                addr,
+                Device {
+                    generation: u64::from(addr),
+                    root_port: 1,
+                    parent: (addr > 1).then(|| (addr - 1, 1)),
+                    speed: PortSpeed::High,
+                    ep0_mps: 64,
+                    endpoints: BTreeMap::new(),
+                    hub_ports: None,
+                    tt: None,
+                },
+            );
+        }
+        for addr in 1..=7u8 {
+            if level_in(&devices, addr) != u32::from(addr) {
+                return TestResult::Fail("wrong level");
+            }
+        }
+        // A parent link that leads nowhere ends the walk.
+        devices.remove(&1);
+        if level_in(&devices, 3) != 3 {
+            return TestResult::Fail("walk must end at a missing parent");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/legacy", device_level_counts_the_hubs_above);
+
     fn smoke_legacy_stages_and_config() -> TestResult {
         if Kind::Ehci.prog_if() != 0x20
             || Kind::Ohci.prog_if() != 0x10
@@ -3796,4 +4229,308 @@ mod legacy_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/legacy", smoke_legacy_stages_and_config);
+
+    /// EHCI operational registers of [`rig`]'s window.
+    const RIG_OP: u64 = 0x20;
+
+    /// A controller over ordinary memory in place of its registers. It
+    /// "runs" when the test moves the frame counter.
+    fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
+        let window = narf_io::alloc_coherent_masked(4096, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()?;
+        let mut arena = Arena::new()?;
+        let heads = [arena.alloc()?, arena.alloc()?, arena.alloc()?];
+        let regs = Regs::Mmio(MmioRegion {
+            phys: window.phys_addr(),
+            virt: window.as_mut_ptr() as u64,
+            len: 0x100,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        });
+        if kind == Kind::Ohci {
+            let control = crate::ohci::HcControl(0).with_hcfs(crate::ohci::Hcfs::Operational);
+            regs.write32(crate::ohci::regs::HC_CONTROL as u64, control.0);
+        }
+        let controller = LegacyController {
+            id: LEGACY_ID_BASE,
+            kind,
+            bus_addr: BusAddr::Mmio(window.phys_addr()),
+            regs,
+            op_off: RIG_OP,
+            n_ports: 1,
+            n_companions: 0,
+            inner: IrqSafeSpinLock::new(Inner {
+                arena,
+                devices: BTreeMap::new(),
+                next_generation: 1,
+                next_serial: 1,
+                async_head: heads[0],
+                uhci_intr_qh: heads[1],
+                uhci_async_qh: heads[2],
+                iso_linked: Vec::new(),
+                retired: Vec::new(),
+                next_retired: 1,
+                advance_rung: 0,
+                advance_done: 0,
+                advance_at: 0,
+            }),
+            waker: IrqSafeSpinLock::new(None),
+            irq_pending: AtomicBool::new(false),
+            irq_count: AtomicU64::new(0),
+            running: AtomicBool::new(true),
+        };
+        Some((controller, window))
+    }
+
+    fn rig_frames(c: &LegacyController, frames: u32) {
+        let inner = c.inner.lock();
+        let next = c.frame_number(&inner) + frames;
+        match c.kind {
+            Kind::Ehci => c
+                .regs
+                .write32(c.op(crate::ehci::op_regs::FRINDEX), next << 3),
+            Kind::Ohci => inner.arena.write32(
+                inner.arena.base() + crate::ohci::hcca::FRAME_NUMBER_OFFSET as u32,
+                next,
+            ),
+            Kind::Uhci => c.regs.write16(crate::uhci::regs::FRNUM as u64, next as u16),
+        }
+    }
+
+    /// End the async-advance cycle that is running. `false` if none is.
+    fn rig_advance(c: &LegacyController) -> bool {
+        let bit = crate::ehci::UsbCmd::INTERRUPT_ON_ASYNC_ADVANCE_DOORBELL;
+        let command = c.regs.read32(c.op(crate::ehci::op_regs::USBCMD));
+        c.regs
+            .write32(c.op(crate::ehci::op_regs::USBCMD), command & !bit);
+        // The end of the cycle, beside a bit that is not ours to clear.
+        c.regs.write32(
+            c.op(crate::ehci::op_regs::USBSTS),
+            crate::ehci::UsbSts::INTERRUPT_ON_ASYNC_ADVANCE
+                | crate::ehci::UsbSts::PORT_CHANGE_DETECT,
+        );
+        command & bit != 0
+    }
+
+    /// Transfer buffers that wait for the controller.
+    fn rig_waiting(c: &LegacyController) -> usize {
+        c.inner.lock().retired.iter().map(|r| r.bufs.len()).sum()
+    }
+
+    /// Let the controller pass everything that was unlinked, and check that
+    /// the memory stays until each step is done.
+    fn rig_pass(c: &LegacyController, bufs: usize) -> Result<(), &'static str> {
+        c.reap();
+        if rig_waiting(c) != bufs {
+            return Err("released before a frame has passed");
+        }
+        rig_frames(c, QUIET_FRAMES);
+        c.reap();
+        if c.kind == Kind::Ehci {
+            for last in [false, true] {
+                if rig_waiting(c) != bufs {
+                    return Err("released before the async advance");
+                }
+                // The watchdog may have ended the last one.
+                if !rig_advance(c) && !last {
+                    return Err("no async-advance cycle was started");
+                }
+                let running = {
+                    let inner = c.inner.lock();
+                    inner.advance_done < inner.advance_rung
+                };
+                c.reap();
+                // Plain memory keeps what was written: the acknowledgement.
+                if running
+                    && c.regs.read32(c.op(crate::ehci::op_regs::USBSTS))
+                        != crate::ehci::UsbSts::INTERRUPT_ON_ASYNC_ADVANCE
+                {
+                    return Err("the end of the cycle was not acknowledged");
+                }
+                if !last {
+                    if rig_waiting(c) != bufs {
+                        return Err("released before the overlay was seen at rest");
+                    }
+                    delay_ms(3);
+                    c.reap();
+                }
+            }
+        }
+        if rig_waiting(c) != 0 || !c.inner.lock().retired.is_empty() {
+            return Err("still held after the controller has passed");
+        }
+        Ok(())
+    }
+
+    /// A device at address 5 with an interrupt-IN endpoint at `0x81` and a
+    /// transfer posted on it.
+    fn rig_device(c: &LegacyController) -> Result<(u64, u8), &'static str> {
+        let speed = if c.kind == Kind::Ehci {
+            PortSpeed::High
+        } else {
+            PortSpeed::Full
+        };
+        let generation = c
+            .alloc_device(5, 1, None, speed, None)
+            .ok_or("device not allocated")?;
+        let cfg = EndpointConfig {
+            ep_addr: 0x81,
+            max_packet: 8,
+            kind: EndpointKind::InterruptIn,
+            interval: 10,
+            companion: None,
+        };
+        narf_scheduler::block_on_spin(c.configure_endpoints(5, generation, &[cfg]))
+            .map_err(|_| "endpoint not configured")?;
+        c.arm_interrupt_in(5, generation, cfg.dci(), 8)
+            .map_err(|_| "transfer not posted")?;
+        Ok((generation, cfg.dci()))
+    }
+
+    const KINDS: [Kind; 3] = [Kind::Ehci, Kind::Ohci, Kind::Uhci];
+
+    fn removed_device_memory_waits_for_the_controller() -> TestResult {
+        for kind in KINDS {
+            let Some((c, _window)) = rig(kind) else {
+                return TestResult::Skip("no DMA memory");
+            };
+            let free = c.inner.lock().arena.free.len();
+            if let Err(e) = rig_device(&c) {
+                return TestResult::Fail(e);
+            }
+            if c.unlink_device(5).is_none() || !c.inner.lock().devices.is_empty() {
+                return TestResult::Fail("device not removed");
+            }
+            if let Err(e) = rig_pass(&c, 1) {
+                return TestResult::Fail(e);
+            }
+            if c.inner.lock().arena.free.len() != free {
+                return TestResult::Fail("descriptor slots lost");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/legacy",
+        removed_device_memory_waits_for_the_controller
+    );
+
+    fn cancelled_transfer_memory_waits_for_the_controller() -> TestResult {
+        for kind in KINDS {
+            let Some((c, _window)) = rig(kind) else {
+                return TestResult::Skip("no DMA memory");
+            };
+            let (generation, dci) = match rig_device(&c) {
+                Ok(v) => v,
+                Err(e) => return TestResult::Fail(e),
+            };
+            let Some(token) = c.pending_token(5, generation, dci) else {
+                return TestResult::Fail("no transfer posted");
+            };
+            if c.unlink_transfer(&token, true).is_err() {
+                return TestResult::Fail("transfer not cancelled");
+            }
+            if !c.qhs(&c.inner.lock(), Sched::Periodic).is_empty() {
+                return TestResult::Fail("queue head still linked");
+            }
+            if c.arm_interrupt_in(5, generation, dci, 8).is_ok() {
+                return TestResult::Fail("endpoint reused too early");
+            }
+            if let Err(e) = rig_pass(&c, 1) {
+                return TestResult::Fail(e);
+            }
+            let linked = c.qhs(&c.inner.lock(), Sched::Periodic).len();
+            if linked != 1 || c.arm_interrupt_in(5, generation, dci, 8).is_err() {
+                return TestResult::Fail("endpoint not usable after a cancel");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/legacy",
+        cancelled_transfer_memory_waits_for_the_controller
+    );
+
+    /// The packets that went before a cancel count for the data toggle, and a
+    /// transfer that completed before it can still be polled.
+    fn cancelled_transfer_keeps_the_data_toggle() -> TestResult {
+        for kind in KINDS {
+            let Some((c, _window)) = rig(kind) else {
+                return TestResult::Skip("no DMA memory");
+            };
+            let (generation, dci) = match rig_device(&c) {
+                Ok(v) => v,
+                Err(e) => return TestResult::Fail(e),
+            };
+            let Some(token) = c.pending_token(5, generation, dci) else {
+                return TestResult::Fail("no transfer posted");
+            };
+            {
+                // One packet of eight bytes went over the bus.
+                let inner = c.inner.lock();
+                let Some(ep) = inner.devices.get(&5).and_then(|d| d.endpoints.get(&dci)) else {
+                    return TestResult::Fail("endpoint not found");
+                };
+                let Some(td) = ep.pending.as_ref().and_then(|p| p.tds.first()) else {
+                    return TestResult::Fail("no descriptor");
+                };
+                let (qh, td) = (inner.arena.slot_phys(ep.qh), inner.arena.slot_phys(*td));
+                match kind {
+                    Kind::Ehci => {
+                        inner.arena.write32(qh + 12, td);
+                        inner.arena.write32(qh + 24, 1 << 31);
+                    }
+                    Kind::Ohci => {
+                        let head = inner.arena.read32(qh + 8);
+                        inner.arena.write32(qh + 8, head | 0b10);
+                    }
+                    Kind::Uhci => inner.arena.write32(td + 4, 7),
+                }
+            }
+            if kind == Kind::Uhci && c.unlink_transfer(&token, true).is_ok() {
+                return TestResult::Fail("a completed transfer was cancelled");
+            }
+            if c.unlink_transfer(&token, false).is_err() {
+                return TestResult::Fail("transfer not cancelled");
+            }
+            if let Err(e) = rig_pass(&c, 1) {
+                return TestResult::Fail(e);
+            }
+            let inner = c.inner.lock();
+            let ep = inner.devices.get(&5).and_then(|d| d.endpoints.get(&dci));
+            if !ep.is_some_and(|ep| ep.toggle && !ep.stopping) {
+                return TestResult::Fail("the data toggle was lost");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/legacy",
+        cancelled_transfer_keeps_the_data_toggle
+    );
+
+    fn stopped_controller_releases_memory_at_once() -> TestResult {
+        let Some((c, _window)) = rig(Kind::Ehci) else {
+            return TestResult::Skip("no DMA memory");
+        };
+        if let Err(e) = rig_device(&c) {
+            return TestResult::Fail(e);
+        }
+        c.regs.write32(
+            c.op(crate::ehci::op_regs::USBSTS),
+            crate::ehci::UsbSts::HC_HALTED,
+        );
+        if c.unlink_device(5).is_none() {
+            return TestResult::Fail("device not removed");
+        }
+        c.reap();
+        if !c.inner.lock().retired.is_empty() {
+            return TestResult::Fail("held although nothing runs");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/legacy",
+        stopped_controller_releases_memory_at_once
+    );
 }

@@ -34,6 +34,37 @@ pub(super) fn gather_iovecs(
     Ok(payload)
 }
 
+/// Copy the `len` bytes of an imported vector from `offset` on to `dst`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes.
+unsafe fn copy_from_iovecs(
+    iovecs: &[ImportedRwIovec],
+    mut offset: usize,
+    mut dst: *mut u8,
+    mut len: usize,
+) -> Result<(), u64> {
+    for iov in iovecs {
+        if offset >= iov.len {
+            offset -= iov.len;
+            continue;
+        }
+        let n = len.min(iov.len - offset);
+        // SAFETY: imported iovecs passed access_ok; guarded copies catch
+        // mapping changes and faults before buffer publication. The caller
+        // gave room for `len` bytes, of which `n` go here.
+        unsafe { copy_raw_from_user(dst, iov.base + offset as u64, n) }?;
+        // SAFETY: `n <= len`, so this stays within the caller's buffer.
+        dst = unsafe { dst.add(n) };
+        len -= n;
+        offset = 0;
+        if len == 0 {
+            return Ok(());
+        }
+    }
+    Err(EFAULT as u64)
+}
+
 /// Linux writev(2), flattened into bounded kernel chunks. Import validates all
 /// iovecs before the first write; a small whole vector reaches a pipe as one
 /// FileOps call, preserving PIPE_BUF atomicity across iovec boundaries.
@@ -88,6 +119,31 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // translating it through FileOps. A blocking vector shares the scalar
     // TCP send loop, including progress across waits and SO_SNDTIMEO.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
+        if sock.writes_are_messages() {
+            match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
+                Ok(payload) => {
+                    handler_sys_socket_send::message_write(ctx, fd_num, &sock, &payload);
+                }
+                Err(errno) => ctx.set_return(errno_ret(errno as i64)),
+            }
+            return;
+        }
+        // One `unix_stream_sendmsg` (or MPTCP's, AF_VSOCK's) for the whole
+        // vector, as in `sys_write`.
+        if sock.sends_in_units() {
+            let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+            let resumed = if nonblock {
+                None
+            } else {
+                handler_sys_socket_recv::sock_timeo_take(ctx, &sock)
+            };
+            handler_sys_socket_send::unix_send_from(
+                ctx, 0, &sock, count, resumed, nonblock,
+                // SAFETY: the staging buffer has room for `len` bytes at `dst`.
+                |offset, dst, len| unsafe { copy_from_iovecs(&iovecs, offset, dst, len) },
+            );
+            return;
+        }
         if let Some(tcb) = sock.tcp_fast_path_id() {
             use handler_sys_socket_recv::SendAll;
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
@@ -135,33 +191,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         // SAFETY: each segment is guarded-copied without forming a reference
         // over uninitialized RAM. Ok is returned only after the entire supplied
         // range was initialized; a fault leaves that page unpublished.
-        unsafe {
-            write_pipe_user(
-                ctx,
-                &endpoint,
-                &pipe,
-                count,
-                |mut offset, mut dst, mut count| {
-                    for iov in &iovecs {
-                        if offset >= iov.len {
-                            offset -= iov.len;
-                            continue;
-                        }
-                        let n = count.min(iov.len - offset);
-                        // SAFETY: imported iovecs passed access_ok; guarded copies
-                        // catch mapping changes and faults before buffer publication.
-                        copy_raw_from_user(dst, iov.base + offset as u64, n)?;
-                        dst = dst.add(n);
-                        count -= n;
-                        offset = 0;
-                        if count == 0 {
-                            return Ok(());
-                        }
-                    }
-                    Err(EFAULT as u64)
-                },
-            );
-        }
+        unsafe { write_pipe_user(ctx, &endpoint, &pipe, count, |offset, dst, len| {
+            copy_from_iovecs(&iovecs, offset, dst, len)
+        }); }
         return;
     }
 
@@ -274,10 +306,13 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync =
-            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
-                .with_sb_flags(endpoint.description.sb_flags());
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
+        let sync = crate::killable_wait::WriteSync::of_description(
+            endpoint.description.status_flags(),
+        )
+        .with_sb_flags(endpoint.description.sb_flags())
+        .with_inode_flags(endpoint.ops.inode_flags());
+        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
+        {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));
