@@ -303,6 +303,13 @@ fn execute_snapshot(
                 deadline_ns,
             );
         }
+        KernelPollWait::OutOfMemory { deadline_ns } => {
+            clear_snapshot(snapshot.task_id);
+            return (
+                SelectCoreResult::Complete(Err(SelectError::NoMem)),
+                deadline_ns,
+            );
+        }
         KernelPollWait::TimedOut { deadline_ns } => deadline_ns,
         KernelPollWait::Ready { deadline_ns, .. } => deadline_ns,
     };

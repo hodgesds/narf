@@ -54,6 +54,15 @@
 //! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
+//! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
+//! | `tcp_early_retrans`            | ditto, tail loss probes                |
+//! | `tcp_frto`                     | ditto, spurious timeouts               |
+//! | `tcp_recovery`, `tcp_reordering`, `tcp_max_reordering` | ditto, RACK    |
+//! | `tcp_dsack`                    | `net::tcp::core` D-SACKs sent          |
+//! | `tcp_orphan_retries`           | `net::tcp::recovery` retransmit timer  |
+//! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
+//! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
+//! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`            |
@@ -92,7 +101,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -146,8 +155,13 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 // Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
 // bound), so it lives in `narf_lib::sysctl` like the knobs above.
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
-static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
-static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+// Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
+pub use narf_lib::sysctl::ipv4::{
+    TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
+    TCP_ORPHAN_RETRIES, TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS,
+    TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
+    TCP_THIN_LINEAR_TIMEOUTS,
+};
 // Consulted by the TCP option layer in `narf-net`, so these live in
 // `narf_lib::sysctl` for the same reason the ICMP and forwarding knobs do.
 pub use narf_lib::sysctl::ipv4::TCP_SACK;
@@ -156,7 +170,6 @@ pub use narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING as TCP_WSCALE;
 static TCP_ECN: AtomicU32 = AtomicU32::new(2);
 static TCP_NO_METRICS_SAVE: AtomicU32 = AtomicU32::new(0);
 static TCP_MAX_ORPHANS: AtomicU32 = AtomicU32::new(4096);
-static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
 // tcp_rmem: min / default / max (bytes)
 static TCP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 static TCP_RMEM_DEFAULT: AtomicU32 = AtomicU32::new(131072);
@@ -363,6 +376,60 @@ fn write_conntrack_buckets(s: &str) -> Result<(), FsError> {
 /// A key Linux bounds to 0..=1 (`extra1 = SYSCTL_ZERO, extra2 = SYSCTL_ONE`).
 fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     write_u8_minmax(a, s, 0, 1)
+}
+
+// ── What a network namespace has ─────────────────────────────────────────
+
+/// `fn(name)`: the network namespace that network device `name` is in.
+pub type DeviceNetFn = fn(&str) -> Option<u64>;
+
+static DEVICE_NET: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hook that tells where a network device is. Idempotent.
+pub fn install_device_net(hook: DeviceNetFn) {
+    DEVICE_NET.store(hook as usize, Ordering::Release);
+}
+
+fn device_net(name: &str) -> Option<u64> {
+    let raw = DEVICE_NET.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: only `install_device_net` stores here, a valid `DeviceNetFn`.
+    let hook: DeviceNetFn = unsafe { core::mem::transmute::<usize, DeviceNetFn>(raw) };
+    hook(name)
+}
+
+fn callers_net() -> u64 {
+    super::net::callers_net_ns_id().unwrap_or(0)
+}
+
+/// Whether the caller's network namespace has what is at `path`, below `/proc`:
+/// of the directories `conf/<device>` those of its own devices, `all`, `default`
+/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device).
+pub(super) fn is_here(path: &[&str]) -> bool {
+    let ["sys", "net", "ipv4" | "ipv6", "conf", device, ..] = path else {
+        return true;
+    };
+    match device_net(device) {
+        Some(net) if *device != "lo" => net == callers_net(),
+        _ => true,
+    }
+}
+
+/// Linux has these settings once for each network namespace. Here all but the
+/// ones of a device (`conf/<device>/`) hold for the machine, and `lo`'s for that
+/// of every namespace: only the initial namespace changes those, and a device's
+/// are changed from the namespace that the device is in as well. `EPERM`
+/// otherwise, as `proc_sys_call_handler` says.
+pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
+    let net = callers_net();
+    let own = |name: &str| name != "lo" && device_net(name) == Some(net);
+    if net == 0 || device.is_some_and(own) {
+        Ok(())
+    } else {
+        Err(FsError::OperationNotPermitted)
+    }
 }
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
@@ -670,13 +737,101 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_synack_retries",
         read: || read_atomic(&TCP_SYNACK_RETRIES),
-        write: Some(|s| write_atomic(&TCP_SYNACK_RETRIES, s)),
+        // `proc_dou8vec_minmax` with no extras — the full u8 range.
+        write: Some(|s| write_u8_minmax(&TCP_SYNACK_RETRIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_retries1",
+        read: || read_atomic(&TCP_RETRIES1),
+        write: Some(|s| write_u8_minmax(&TCP_RETRIES1, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_retries2",
+        read: || read_atomic(&TCP_RETRIES2),
+        write: Some(|s| write_u8_minmax(&TCP_RETRIES2, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_orphan_retries",
+        read: || read_atomic(&TCP_ORPHAN_RETRIES),
+        write: Some(|s| write_u8_minmax(&TCP_ORPHAN_RETRIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_syn_linear_timeouts",
+        read: || read_atomic(&TCP_SYN_LINEAR_TIMEOUTS),
+        // `extra2 = &tcp_syn_linear_timeouts_max` (`MAX_TCP_SYNCNT`).
+        write: Some(|s| write_u8_minmax(&TCP_SYN_LINEAR_TIMEOUTS, s, 0, 127)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_early_retrans",
+        read: || read_atomic(&TCP_EARLY_RETRANS),
+        // `extra2 = SYSCTL_FOUR`.
+        write: Some(|s| write_u8_minmax(&TCP_EARLY_RETRANS, s, 0, 4)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_recovery",
+        read: || read_atomic(&TCP_RECOVERY),
+        write: Some(|s| write_u8_minmax(&TCP_RECOVERY, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_dsack",
+        read: || read_atomic(&TCP_DSACK),
+        write: Some(|s| write_u8_minmax(&TCP_DSACK, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_reordering",
+        read: || read_atomic(&TCP_REORDERING),
+        // `extra2 = &sysctl_tcp_max_reordering`.
+        write: Some(|s| {
+            let max = TCP_MAX_REORDERING.load(Ordering::Relaxed);
+            write_u8_minmax(&TCP_REORDERING, s, 1, max)
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_max_reordering",
+        read: || read_atomic(&TCP_MAX_REORDERING),
+        write: Some(|s| write_u8_minmax(&TCP_MAX_REORDERING, s, 1, i32::MAX as u32)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_frto",
+        read: || read_atomic(&TCP_FRTO),
+        write: Some(|s| write_u8_minmax(&TCP_FRTO, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_thin_linear_timeouts",
+        read: || read_atomic(&TCP_THIN_LINEAR_TIMEOUTS),
+        write: Some(|s| write_u8_minmax(&TCP_THIN_LINEAR_TIMEOUTS, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_rto_min_us",
+        read: || read_atomic(&TCP_RTO_MIN_US),
+        // `proc_dointvec_minmax` from 1.
+        write: Some(|s| write_u8_minmax(&TCP_RTO_MIN_US, s, 1, i32::MAX as u32)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_rto_max_ms",
+        read: || read_atomic(&TCP_RTO_MAX_MS),
+        // `proc_dointvec_minmax`, one second to `TCP_RTO_MAX_SEC`.
+        write: Some(|s| write_u8_minmax(&TCP_RTO_MAX_MS, s, 1_000, 120_000)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_syn_retries",
         read: || read_atomic(&TCP_SYN_RETRIES),
-        write: Some(|s| write_atomic(&TCP_SYN_RETRIES, s)),
+        // `extra1`/`extra2`: 1..=`MAX_TCP_SYNCNT`.
+        write: Some(|s| write_u8_minmax(&TCP_SYN_RETRIES, s, 1, 127)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -721,7 +876,8 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_mtu_probing",
         read: || read_atomic(&TCP_MTU_PROBING),
-        write: Some(|s| write_atomic(&TCP_MTU_PROBING, s)),
+        // `proc_dou8vec_minmax` with no extras — the full u8 range.
+        write: Some(|s| write_u8_minmax(&TCP_MTU_PROBING, s, 0, 255)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -986,6 +1142,7 @@ pub fn register_all() {
     }
     conntrack_timeout!("generic_timeout", ct::GENERIC);
     conntrack_timeout!("icmp_timeout", ct::ICMP);
+    conntrack_timeout!("icmpv6_timeout", ct::ICMPV6);
     conntrack_timeout!("udp_timeout", ct::UDP);
     conntrack_timeout!("udp_timeout_stream", ct::UDP_STREAM);
     conntrack_timeout!("tcp_timeout_syn_sent", ct::TCP_SYN_SENT);
@@ -1471,6 +1628,15 @@ impl DevKey {
     }
 }
 
+/// `grab_header`: the device of an open file may be gone (-ENOENT).
+fn device_is_there(iface: &str) -> Result<(), FsError> {
+    if narf_lib::sysctl::ipv4::has_device_conf(iface) {
+        Ok(())
+    } else {
+        Err(FsError::NotFound)
+    }
+}
+
 #[derive(Debug)]
 struct DevConfFile {
     iface: alloc::string::String,
@@ -1488,6 +1654,8 @@ impl super::ProcFile for DevConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        may_write(Some(&self.iface))?;
+        device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_u32(s.trim())?;
         // `devinet_conf_proc` is `proc_dointvec`: no 0/1 bound here either.
@@ -1516,6 +1684,8 @@ impl super::ProcFile for Dev6ConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        may_write(Some(&self.iface))?;
+        device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_ipv6_conf(self.key, s)?;
         narf_lib::sysctl::ipv6::set_device(&self.iface, self.key, v);
@@ -1526,6 +1696,20 @@ impl super::ProcFile for Dev6ConfFile {
 fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
     let k = key.name();
     alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
+}
+
+/// The interface `iface` came (`present`) or went: `devinet_sysctl_register` and
+/// `addrconf_sysctl_register`, or their `unregister`.
+pub fn dev_conf_event(iface: &str, present: bool) {
+    if present {
+        register_dev_conf(iface);
+        return;
+    }
+    for family in ["ipv4", "ipv6"] {
+        super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
+    }
+    narf_lib::sysctl::ipv4::forget_device_conf(iface);
+    narf_lib::sysctl::ipv6::forget_device_conf(iface);
 }
 
 /// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
@@ -1629,6 +1813,37 @@ fn smoke_conf_dev_forwarding_roundtrip() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_net",
     smoke_conf_dev_forwarding_roundtrip
+);
+
+/// `unregister_net_sysctl_table`: a file that is still open when its device goes
+/// writes nothing, and the next device of the name starts at `conf.default`.
+fn smoke_conf_of_a_gone_device_is_not_written() -> TestResult {
+    const DEV: &str = "smoke-gone0";
+    register_dev_conf(DEV);
+    let open = |family| match lookup_registry(&["sys", "net", family, "conf", DEV, "forwarding"]) {
+        Some(ProcNodeSnapshot::File(f)) => Some(f),
+        _ => None,
+    };
+    let (Some(v4), Some(v6)) = (open("ipv4"), open("ipv6")) else {
+        dev_conf_event(DEV, false);
+        return TestResult::Fail("conf/<dev>/forwarding not registered");
+    };
+    dev_conf_event(DEV, false);
+    let refused = [v4, v6].map(|f| matches!(f.write(b"1\n"), Err(FsError::NotFound)));
+    let gone = open("ipv4").is_none() && open("ipv6").is_none();
+    let kept = narf_lib::sysctl::ipv4::has_device_conf(DEV);
+    dev_conf_event(DEV, false);
+    if refused != [true, true] || kept {
+        return TestResult::Fail("the conf of a device that is gone was written");
+    }
+    if !gone {
+        return TestResult::Fail("the conf files of a device outlived it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_conf_of_a_gone_device_is_not_written
 );
 
 // Write validation must match the `proc_handler` Linux gives each key: the
@@ -1840,6 +2055,7 @@ fn smoke_conntrack_keys() -> TestResult {
         ("nf_conntrack_tcp_loose", &ct::TCP_LOOSE),
         ("nf_conntrack_generic_timeout", &ct::GENERIC),
         ("nf_conntrack_icmp_timeout", &ct::ICMP),
+        ("nf_conntrack_icmpv6_timeout", &ct::ICMPV6),
         ("nf_conntrack_udp_timeout", &ct::UDP),
         ("nf_conntrack_udp_timeout_stream", &ct::UDP_STREAM),
         ("nf_conntrack_tcp_timeout_syn_sent", &ct::TCP_SYN_SENT),

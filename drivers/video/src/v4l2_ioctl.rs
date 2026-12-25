@@ -1279,6 +1279,15 @@ fn is_queue_request(nr: u32) -> bool {
     )
 }
 
+/// The requests that set the queue up, start or stop it, or change the format
+/// that it is made for. They go one at a time ([`VideoDevice::queue_lock`]).
+fn changes_queue(nr: u32) -> bool {
+    matches!(
+        nr,
+        VIDIOC_S_FMT | VIDIOC_REQBUFS | VIDIOC_STREAMON | VIDIOC_STREAMOFF
+    )
+}
+
 // ── dma-buf export (VIDIOC_EXPBUF) ───────────────────────────────────────────
 
 /// A dma-buf fd exported from an MMAP capture buffer. It aliases the same
@@ -1425,6 +1434,16 @@ pub fn dispatch<'a>(
 
         if is_control_request(nr) {
             wait_for_controls(&dev).await;
+        }
+        let queue_lock = dev.lock().queue_lock.clone();
+        let turn = if changes_queue(nr) {
+            Some(queue_lock.lock().await)
+        } else {
+            None
+        };
+        // `__video_do_ioctl` looks again once it has the lock.
+        if turn.is_some() && dev.lock().disconnected {
+            return Ok(errno(ENODEV));
         }
         if is_queue_request(nr) {
             wait_for_release(&dev).await;
@@ -1842,14 +1861,9 @@ fn reqbufs(
     }
     let count = buffers.len() as u32;
     {
+        // Nobody else set the queue or the format up meanwhile: the caller
+        // has the queue lock.
         let mut g = dev.lock();
-        // Somebody else took the queue or set another format meanwhile.
-        if !g.buffers.is_empty()
-            || is_busy(&g, events)
-            || image_size(&g.formats, &g.format) != sizeimage
-        {
-            return errno(EBUSY);
-        }
         if count > 0 {
             g.owner = Some(Arc::downgrade(events));
         }

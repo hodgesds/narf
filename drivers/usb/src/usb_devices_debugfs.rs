@@ -26,10 +26,11 @@
 //! is its bound hub's port count (`hdev->maxchild`).
 //!
 //! `B:` is `0/800 us ( 0%)` with no interrupt or isochronous reservations
-//! on every bus: NARF's buses are all xHCI, and xhci-hcd never calls
-//! `usb_claim_bandwidth`, so Linux prints the same.
+//! on every bus. xhci-hcd never calls `usb_claim_bandwidth`, so Linux prints
+//! the same there.
 //!
-//! LINUX-GAPs: `USB_QUIRK_ENDPOINT_IGNORE` drops no endpoint (NARF has no
+//! LINUX-GAPs: EHCI, OHCI and UHCI reserve bandwidth in Linux, and their
+//! `B:` lines are not filled here; `USB_QUIRK_ENDPOINT_IGNORE` drops no endpoint (NARF has no
 //! `usb_endpoint_ignore` table, see [`crate::usb_quirks`]); a configuration
 //! `usb_parse_configuration` rejects (bad type or length, which fails
 //! enumeration on Linux) is left out of the device's record.
@@ -625,7 +626,8 @@ pub(crate) fn record(r: &Record<'_>) -> String {
 /// one interface. `serial` is the HCD's bus name.
 pub(crate) fn root_hub_record(hub: &RootHub, serial: &str) -> String {
     let descriptors = crate::usbdev::root_hub_descriptors(hub);
-    let manufacturer = alloc::format!("Linux {} xhci-hcd", crate::usb_sysfs::KERNEL_RELEASE);
+    let hcd = crate::usb_sysfs::hcd_of(hub.controller);
+    let manufacturer = alloc::format!("Linux {} {}", crate::usb_sysfs::KERNEL_RELEASE, hcd.name);
     let interface = |n: u8| (0, if n == 0 { "hub" } else { "(none)" });
     record(&Record {
         busnum: hub.busnum,
@@ -634,16 +636,12 @@ pub(crate) fn root_hub_record(hub: &RootHub, serial: &str) -> String {
         port: 0,
         count: 0,
         devnum: 1,
-        speed: if hub.usb3 {
-            PortSpeed::Super
-        } else {
-            PortSpeed::High
-        },
+        speed: hcd.root_hub_speed(hub.usb3),
         maxchild: hub.ports,
         descriptor: &descriptors[..18],
         configs: alloc::vec![&descriptors[18..]],
         manufacturer: Some(&manufacturer),
-        product: Some("xHCI Host Controller"),
+        product: Some(hcd.product),
         serial: Some(serial),
         quirks: 0,
         active_config: 1,
@@ -726,18 +724,12 @@ fn dump_tree(
 /// The whole file (`usb_device_read`): every bus's root hub and its tree.
 pub fn devices_text() -> String {
     let devices = crate::usbdev::all();
-    let controllers = crate::xhci::controllers();
     let mut hubs = crate::usbdev::root_hubs();
     hubs.sort_by_key(|h| h.busnum);
     let mut out = String::new();
     for hub in &hubs {
-        let serial = controllers
-            .iter()
-            .find(|c| c.id() == hub.controller)
-            .map_or_else(
-                || String::from("narf"),
-                |c| crate::hid::raw::pci_slot_name(c),
-            );
+        let serial = crate::usb_sysfs::bus_addr_of(hub.controller)
+            .map_or_else(|| String::from("narf"), crate::hid::raw::slot_name);
         out.push_str(&root_hub_record(hub, &serial));
         // Children of the root hub: their devpath's first element is the
         // root-hub port.

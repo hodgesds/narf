@@ -15,17 +15,31 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use narf_filesystem::procfs::sys_kernel::{
-    perf_event_max_stack, PerfCallchainUser, PERF_EVENT_MAX_CONTEXTS_DEFAULT,
-};
+use narf_filesystem::procfs::sys_kernel::{PerfCallchainUser, PERF_EVENT_MAX_CONTEXTS_DEFAULT};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::perf_limits::LIMITS;
 use narf_lib::sync::IrqSafeSpinLock;
 #[cfg(feature = "cgroup")]
 pub(crate) use narf_memory::KernelCharge;
+#[path = "perf_attr.rs"]
+mod attr_rules;
+#[cfg(target_arch = "x86_64")]
+#[path = "perf_breakpoint.rs"]
+mod breakpoint;
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "perf_breakpoint_none.rs"]
+mod breakpoint;
 #[path = "perf_callchain.rs"]
 mod callchain;
+#[path = "perf_context.rs"]
+mod context;
+#[path = "perf_cross_cpu.rs"]
+mod cross_cpu;
+#[path = "perf_hotplug.rs"]
+pub(crate) mod hotplug;
+#[path = "perf_inherit.rs"]
+mod inherit;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
 #[path = "perf_sample_rate.rs"]
@@ -33,48 +47,52 @@ mod rate;
 #[cfg(target_arch = "x86_64")]
 #[path = "perf_rdpmc.rs"]
 mod rdpmc;
+#[path = "perf_records.rs"]
+mod records;
 #[path = "perf_event_sched.rs"]
 pub(crate) mod sched;
 #[path = "perf_software_clock.rs"]
 mod software_clock;
+#[path = "perf_swevent.rs"]
+mod swevent;
 use callchain::{Needs, PendingContext, SampledContext};
-#[cfg(target_arch = "aarch64")]
-use narf_linux_perf_uapi::PERF_ATTR_FLAG_EXCLUDE_HOST;
+use cross_cpu::EventOp;
+#[cfg(target_arch = "x86_64")]
+use narf_linux_perf_uapi::PERF_ATTR_FLAG_PRECISE_IP_MASK;
 use narf_linux_perf_uapi::{
-    PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID,
-    PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_COMM_EXEC, PERF_ATTR_FLAG_DEFER_CALLCHAIN,
-    PERF_ATTR_FLAG_DEFER_OUTPUT, PERF_ATTR_FLAG_DISABLED, PERF_ATTR_FLAG_ENABLE_ON_EXEC,
+    perf_raw_bytes, PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_CGROUP,
+    PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_COMM_EXEC, PERF_ATTR_FLAG_CONTEXT_SWITCH,
+    PERF_ATTR_FLAG_DISABLED, PERF_ATTR_FLAG_ENABLE_ON_EXEC,
     PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL, PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER,
-    PERF_ATTR_FLAG_EXCLUDE_GUEST, PERF_ATTR_FLAG_EXCLUDE_HV, PERF_ATTR_FLAG_EXCLUDE_IDLE,
-    PERF_ATTR_FLAG_EXCLUDE_KERNEL, PERF_ATTR_FLAG_EXCLUDE_USER, PERF_ATTR_FLAG_EXCLUSIVE,
-    PERF_ATTR_FLAG_FREQ, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,
-    PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED,
+    PERF_ATTR_FLAG_EXCLUDE_HOST, PERF_ATTR_FLAG_EXCLUDE_IDLE, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
+    PERF_ATTR_FLAG_EXCLUDE_USER, PERF_ATTR_FLAG_EXCLUSIVE, PERF_ATTR_FLAG_FREQ,
+    PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_INHERIT_STAT, PERF_ATTR_FLAG_INHERIT_THREAD,
+    PERF_ATTR_FLAG_MMAP, PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED,
     PERF_ATTR_FLAG_REMOVE_ON_EXEC, PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_SIGTRAP,
     PERF_ATTR_FLAG_TASK, PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK,
-    PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_ATTR_SIZE_VER0, PERF_AUX_ACTION_PAUSE,
-    PERF_AUX_ACTION_RESUME, PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_ALIGNMENT_FAULTS,
-    PERF_COUNT_SW_BPF_OUTPUT, PERF_COUNT_SW_CGROUP_SWITCHES, PERF_COUNT_SW_CONTEXT_SWITCHES,
-    PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_CPU_MIGRATIONS, PERF_COUNT_SW_DUMMY,
-    PERF_COUNT_SW_EMULATION_FAULTS, PERF_COUNT_SW_PAGE_FAULTS, PERF_COUNT_SW_PAGE_FAULTS_MAJ,
-    PERF_COUNT_SW_PAGE_FAULTS_MIN, PERF_COUNT_SW_TASK_CLOCK, PERF_FLAG_FD_CLOEXEC,
-    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_FLAG_PID_CGROUP, PERF_FORMAT_GROUP,
-    PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
-    PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK,
-    PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC, PERF_RECORD_MISC_KERNEL,
-    PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_USER, PERF_RECORD_MMAP, PERF_RECORD_MMAP2,
-    PERF_RECORD_SAMPLE, PERF_SAMPLE_ADDR, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CODE_PAGE_SIZE,
-    PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID,
-    PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR,
-    PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE,
-    PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID,
-    PERF_SAMPLE_TID, PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT,
-    PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE,
-    PERF_TYPE_RAW, PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
+    PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_AUX_ACTION_PAUSE, PERF_AUX_ACTION_RESUME,
+    PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_ALIGNMENT_FAULTS, PERF_COUNT_SW_CGROUP_SWITCHES,
+    PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_CPU_MIGRATIONS,
+    PERF_COUNT_SW_PAGE_FAULTS, PERF_COUNT_SW_PAGE_FAULTS_MAJ, PERF_COUNT_SW_PAGE_FAULTS_MIN,
+    PERF_COUNT_SW_TASK_CLOCK, PERF_FLAG_FD_CLOEXEC, PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT,
+    PERF_FLAG_PID_CGROUP, PERF_FORMAT_GROUP, PERF_FORMAT_ID, PERF_FORMAT_LOST,
+    PERF_FORMAT_TOTAL_TIME_ENABLED, PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_MEM_NA, PERF_RECORD_COMM,
+    PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC,
+    PERF_RECORD_MISC_KERNEL, PERF_RECORD_MISC_USER, PERF_RECORD_SAMPLE, PERF_RECORD_SWITCH,
+    PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CGROUP,
+    PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC,
+    PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD,
+    PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64,
+    PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_REGS_USER,
+    PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
+    PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_BREAKPOINT,
+    PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
+    PERF_TYPE_TRACEPOINT,
 };
-use narf_linux_perf_uapi::{
-    PERF_ATTR_FLAG_CGROUP, PERF_ATTR_FLAG_INHERIT_THREAD, PERF_ATTR_FLAG_PRECISE_IP_MASK,
-    PERF_SAMPLE_AUX, PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CGROUP, PERF_SAMPLE_MAX,
-};
+#[cfg(target_arch = "aarch64")]
+use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_HV, PERF_SAMPLE_BRANCH_STACK};
+pub(crate) use records::{on_bpf_load, on_bpf_unload, on_mmap, on_namespaces, ProtectionChange};
+use records::{BuildId, EventNs, PerfMapping};
 use sched::{FlexibleSchedIn, SchedState, Slot, NO_TASK};
 
 static ACTIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
@@ -169,12 +187,14 @@ enum EventList {
     Task(u64),
 }
 
-/// The published events, by context. A hook about a task and a CPU reaches the
+/// The published events, by context. What an open, a close, a fork, an exec, an
+/// exit, a record or the sample drain does about a task and a CPU reaches the
 /// events of that task and of that CPU and no others, as Linux does from
-/// `task->perf_event_ctxp` and the CPU's `cpuctx`. A hook walks no event of
-/// another task; it can still wait for the lock of the lists, which it does not
-/// take when no event can concern its task ([`perf_hook_idle`]). Walks allocate
-/// nothing and follow creation order.
+/// `task->perf_event_ctxp` and the CPU's `cpuctx`. None of them takes the lock
+/// when no event can concern its task ([`perf_hook_idle`]). A context switch, a
+/// software event and the multiplexing timer never take it: they walk the lists
+/// of [`context`], which this one keeps the same. Walks allocate nothing and
+/// follow creation order.
 struct EventRegistry {
     lists: BTreeMap<(EventList, u64), Weak<PerfEventFile>>,
 }
@@ -184,10 +204,6 @@ impl EventRegistry {
         Self {
             lists: BTreeMap::new(),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.lists.is_empty()
     }
 
     fn list(&self, list: EventList) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
@@ -241,10 +257,13 @@ impl EventRegistry {
     fn insert(&mut self, file: &Arc<PerfEventFile>) {
         let event = Arc::downgrade(file);
         let context = if file.is_cgroup_event() {
+            context::add_to_cgroups(file.target_cpu as usize, file);
             EventList::Cgroup(file.target_cpu as usize)
         } else if file.target_task() == u64::MAX {
+            context::add_to_cpu(file.target_cpu as usize, file);
             EventList::Cpu(file.target_cpu as usize)
         } else {
+            context::add_to_task(file.target_task(), file);
             self.lists.insert(
                 (EventList::Process(file.target_pid), file.id),
                 event.clone(),
@@ -258,15 +277,18 @@ impl EventRegistry {
     fn track(&mut self, task: u64, file: &Arc<PerfEventFile>) {
         self.lists
             .insert((EventList::Task(task), file.id), Arc::downgrade(file));
+        context::add_to_task(task, file);
     }
 
     /// `task` does not track the event `id` any more.
     fn untrack(&mut self, task: u64, id: u64) {
         self.lists.remove(&(EventList::Task(task), id));
+        context::take_from_task(task, id);
     }
 
     /// Take `file` out of every list.
     fn remove(&mut self, file: &PerfEventFile) {
+        context::forget(file);
         if file.is_cgroup_event() || file.target_task() == u64::MAX {
             let cpu = file.target_cpu as usize;
             self.lists.remove(&(EventList::Cgroup(cpu), file.id));
@@ -275,15 +297,17 @@ impl EventRegistry {
         }
         self.lists
             .remove(&(EventList::Process(file.target_pid), file.id));
-        self.untrack(file.target_task(), file.id);
+        self.lists
+            .remove(&(EventList::Task(file.target_task()), file.id));
         for &task in &file.inherited_tasks.lock().live {
-            self.untrack(task, file.id);
+            self.lists.remove(&(EventList::Task(task), file.id));
         }
     }
 }
 
-/// Take an event that is going away out of the registry. It may go while this
-/// CPU walks the registry, so it does not wait for the lock.
+/// Take an event that is going away, and that is in no list of [`context`] any
+/// more, out of the registry. It may go while this CPU walks the registry, so it
+/// does not wait for the lock.
 fn forget_perf_event(file: &PerfEventFile) {
     match PERF_EVENT_REGISTRY.try_lock() {
         Some(mut registry) => registry.remove(file),
@@ -291,9 +315,10 @@ fn forget_perf_event(file: &PerfEventFile) {
     }
 }
 /// Serializes the ACTIVE_PERF_EVENTS 0↔1 transition with the low-level fast
-/// gate. Registry users take the registry lock first; Drop takes only this
-/// lock and never waits for the registry's ([`forget_perf_event`]), because a
-/// temporary Arc of a registry walk may be the last.
+/// gate. Registry users take the registry lock first; Drop takes this lock and
+/// those of [`context`] and never waits for the registry's
+/// ([`forget_perf_event`]), because a temporary Arc of a registry walk may be the
+/// last.
 static PERF_EVENT_GATE_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static PERF_LAST_SELECTED_TASK: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
@@ -305,8 +330,6 @@ const PERF_MULTIPLEX_QUANTUM_NS: u64 = {
     let ms = 1_000 / narf_time::timer::HZ;
     (if ms < 1 { 1 } else { ms }) * 1_000_000
 };
-/// Retry delay of a mux timer expiry that found the registry contended.
-const PERF_MUX_RETRY_NS: u64 = 50_000;
 
 /// The architecture's counter handle as the scheduling state stores it.
 #[cfg(target_arch = "x86_64")]
@@ -356,23 +379,28 @@ static PERF_MUX_ROTATE: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
 /// mux timer then runs [`perf_cgroup_switch`].
 static PERF_CGROUP_RESCHED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+/// Set for a CPU whose running task may have got an event that is not switched
+/// in there. The mux timer then runs [`perf_task_install`].
+static PERF_TASK_INSTALL: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+/// How often a CPU's mux timer was asked to run at once, and how many of those
+/// a run of it that began later has served.
+static PERF_MUX_ASKED: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+static PERF_MUX_SERVED: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
 /// CPUs whose hrtimer base exists (`hrtimers_prepare_cpu` allocates, so it
 /// runs at open, never from a switch or an IRQ).
 static PERF_MUX_PREPARED: AtomicCpuMask = AtomicCpuMask::new();
 /// Counters whose event went away while they were live on another CPU.
 /// A counter can only be released on its own CPU; that CPU's mux timer
 /// releases these. At most one entry per hardware counter of the CPU.
+#[cfg(target_arch = "x86_64")]
 const ORPHAN_SLOTS: usize = 16;
+#[cfg(target_arch = "x86_64")]
 static ORPHANED_COUNTERS: [IrqSafeSpinLock<[Option<ArchCounter>; ORPHAN_SLOTS]>;
     narf_lib::percpu::MAX_CPUS] =
     [const { IrqSafeSpinLock::new([None; ORPHAN_SLOTS]) }; narf_lib::percpu::MAX_CPUS];
-/// Events whose last reference the mux timer would otherwise drop in hard
-/// IRQ context; dropped from the next context switch on that CPU instead.
-const DEFERRED_DROP_SLOTS: usize = 8;
-type DeferredDrops = [Option<Arc<dyn FileOps>>; DEFERRED_DROP_SLOTS];
-static DEFERRED_EVENT_DROPS: [IrqSafeSpinLock<DeferredDrops>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new([const { None }; DEFERRED_DROP_SLOTS]) };
-        narf_lib::percpu::MAX_CPUS];
 
 /// Prepare every possible CPU's hrtimer base for the mux timers. Runs at
 /// open, where allocation is permitted.
@@ -388,9 +416,15 @@ fn prepare_mux_timers() {
     PERF_MUX_PREPARED.fetch_or(&mask, Ordering::AcqRel);
 }
 
-/// Start the mux timer of `cpu`, whose base exists, to fire in `delay` ns.
+/// Start the mux timer of `cpu`, whose base exists, to fire in `delay` ns. Not
+/// on a CPU that is going down, which cancels it.
 fn perf_mux_start(cpu: usize, delay: u64) {
     let _starting = PERF_MUX_LOCK[cpu].lock();
+    if hotplug::is_down(cpu) {
+        // Nothing is queued, and whoever needs the timer next has to start it.
+        PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
+        return;
+    }
     // SAFETY: the timer is a static, never freed or moved.
     unsafe {
         narf_time::hrtimer::hrtimer_start_on(
@@ -421,6 +455,7 @@ fn perf_mux_forward(timer: &narf_time::hrtimer::HrTimer, cpu: usize, interval: u
 fn perf_mux_hrtimer_restart(cpu: usize) {
     PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
     if !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
+        || hotplug::is_down(cpu)
         || PERF_MUX_ACTIVE[cpu].swap(true, Ordering::AcqRel)
     {
         return;
@@ -433,11 +468,35 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
 /// on that CPU (scheduling an enabled event in, releasing a counter).
 /// Asynchronous, so it is safe under any lock.
 fn perf_mux_kick(cpu: usize) {
-    if cpu >= narf_lib::percpu::MAX_CPUS || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire) {
+    if cpu >= narf_lib::percpu::MAX_CPUS
+        || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
+        || hotplug::is_down(cpu)
+    {
         return;
     }
+    PERF_MUX_ASKED[cpu].fetch_add(1, Ordering::AcqRel);
     PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
     perf_mux_start(cpu, 0);
+}
+
+/// Wait until the passes that `cpus` were asked for ([`perf_mux_kick`]) are
+/// over, as `event_function_call` returns only then. Not for longer than a
+/// moment: a CPU that has interrupts masked runs its pass when it unmasks them.
+/// With no lock held.
+fn perf_mux_wait(cpus: &CpuMask) {
+    const WAIT_NS: u64 = 1_000_000;
+    let start = narf_time::local_clock();
+    for cpu in cpus.without(narf_lib::percpu::current_cpu()).iter() {
+        let asked = PERF_MUX_ASKED[cpu].load(Ordering::Acquire);
+        while PERF_MUX_SERVED[cpu].load(Ordering::Acquire) < asked {
+            if narf_time::local_clock().saturating_sub(start) >= WAIT_NS {
+                return;
+            }
+            // The caller may have interrupts masked.
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Have `cpu` run [`perf_cgroup_switch`] for its running task as soon as
@@ -452,24 +511,20 @@ fn perf_cgroup_kick(cpu: usize) {
 /// `perf_cgroup_switch` for the task that runs on this CPU, `cpu`: the cgroup
 /// events that task's context holds but that are not of its cgroup any more go
 /// out, and those of its cgroup come in. The scheduling pass that follows gives
-/// them their counters. Runs in the mux timer's interrupt with the registry
-/// locked, which keeps the task-switch hook out.
+/// them their counters. Runs in the mux timer's interrupt with the contexts of
+/// `cpu` and of `task`, its current task, locked.
 ///
 /// Between two tasks it does nothing: the switch hook has taken the events out,
 /// or is going to look at them. The switch in is over, and `CPU_CTX_TASK` names
 /// the task, shortly before the CPU executes it.
 #[cfg(feature = "cgroup")]
-fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
-    let task = current_task_id();
+fn perf_cgroup_switch(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) {
     if CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
         && crate::task::running_cgroup_id(task).is_none()
     {
         return;
     }
-    for weak in registry.list(EventList::Cgroup(cpu)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.of_cgroups() {
         let held_by = event.sched.lock().ctx_task[cpu];
         let member = event.tracks_task(task);
         if held_by != NO_TASK && !(member && held_by == task) {
@@ -492,53 +547,54 @@ fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
                 event.task_ctx_in(cpu, task, now);
             }
         }
-        irq_put(cpu, event);
     }
 }
 
 /// No cgroup event can be opened without cgroups.
 #[cfg(not(feature = "cgroup"))]
-fn perf_cgroup_switch(_cpu: usize, _registry: &EventRegistry, _now: u64) {}
+fn perf_cgroup_switch(_cpu: usize, _task: u64, _contexts: &context::Contexts, _now: u64) {}
 
-/// Drop an event reference taken in hard IRQ context. The last reference is
-/// parked for the next context switch on this CPU instead of running the
-/// event's destructor (which frees memory and cancels timers) in the IRQ.
-fn irq_put(cpu: usize, event: Arc<dyn FileOps>) {
-    if Arc::strong_count(&event) > 1 {
-        drop(event);
-        return;
+/// `__perf_install_in_context` for the task that runs on this CPU, `cpu`: what
+/// its context got while it ran is switched in, and the scheduling pass that
+/// follows gives it counters. Runs in the mux timer's interrupt with the
+/// contexts of `cpu` and of `task`, its current task, locked.
+///
+/// Between two tasks it does nothing, as [`perf_cgroup_switch`]. Returns whether
+/// it has to run again then: the switch in may have looked at the context before
+/// it had an event.
+fn perf_task_install(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) -> bool {
+    if task == 0 {
+        return false;
     }
-    let mut parked = DEFERRED_EVENT_DROPS[cpu].lock();
-    if let Some(slot) = parked.iter_mut().find(|slot| slot.is_none()) {
-        *slot = Some(event);
-        return;
+    if CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
+        && crate::task::current_cached_identity(task).is_none()
+    {
+        return contexts.of_task().next().is_some();
     }
-    drop(parked);
-    drop(event);
-}
-
-/// Drop the references [`irq_put`] parked on `cpu`. Executor context.
-fn drain_deferred_drops(cpu: usize) {
-    let parked: DeferredDrops = {
-        let mut parked = DEFERRED_EVENT_DROPS[cpu].lock();
-        if parked.iter().all(Option::is_none) {
-            return;
+    for event in contexts.of_task() {
+        if event.in_task_ctx(task, cpu, true) {
+            if event.enabled.load(Ordering::Acquire)
+                && (event.target_cpu < 0 || event.target_cpu as usize == cpu)
+            {
+                // Nothing to do for a clock that runs.
+                if let Some(clock) = &event.software_clock {
+                    clock.start(cpu, event.clock_key(task));
+                }
+            }
+            if event.sched.lock().ctx_task[cpu] != task {
+                CPU_CTX_TASK[cpu].store(task, Ordering::Release);
+                event.task_ctx_in(cpu, task, now);
+            }
         }
-        core::mem::replace(&mut *parked, [const { None }; DEFERRED_DROP_SLOTS])
-    };
-    drop(parked);
+    }
+    false
 }
 
-/// Release a counter owned by an event slot of `cpu`: directly when that is
-/// this CPU, otherwise by handing it to that CPU's mux timer. On arm64 it is
-/// released on its CPU before this returns, as `event_function_call` does: a
-/// CPU answers the call also while it waits for a lock with interrupts masked,
-/// so the caller may hold one.
-fn release_slot_counter(cpu: usize, counter: ArchCounter) {
-    if cfg!(target_arch = "aarch64") || cpu == narf_lib::percpu::current_cpu() {
-        release_local_counter(counter);
-        return;
-    }
+/// Leave a counter that `cpu` could not be made to give back to that CPU's mux
+/// timer. An arm64 counter can be given back without its CPU
+/// (`narf_arch::aarch64::pmu::release`).
+#[cfg(target_arch = "x86_64")]
+fn abandon_counter(cpu: usize, counter: ArchCounter) {
     {
         let mut orphans = ORPHANED_COUNTERS[cpu].lock();
         match orphans.iter_mut().find(|slot| slot.is_none()) {
@@ -549,14 +605,17 @@ fn release_slot_counter(cpu: usize, counter: ArchCounter) {
     perf_mux_kick(cpu);
 }
 
-fn release_local_counter(counter: ArchCounter) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: callers pass a live counter of the current CPU, released once.
-    unsafe {
-        narf_arch::x86_64::pmu::release(counter)
-    };
-    #[cfg(target_arch = "aarch64")]
-    narf_arch::aarch64::pmu::release(counter);
+/// Give back the counters of this CPU, `cpu`, that [`abandon_counter`] left.
+#[cfg(target_arch = "x86_64")]
+fn release_orphans(cpu: usize) {
+    let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
+    // The registers are written on top of what this interrupted.
+    cross_cpu::in_interrupt(|| {
+        for counter in orphans.into_iter().flatten() {
+            // SAFETY: a live counter of the current CPU, released once.
+            unsafe { narf_arch::x86_64::pmu::release(counter) };
+        }
+    });
 }
 
 /// Linux `perf_mux_hrtimer_handler`: release orphaned counters, run the
@@ -569,29 +628,37 @@ fn perf_mux_hrtimer_handler(
     use narf_time::hrtimer::HrtimerRestart;
     let cpu = narf_lib::percpu::current_cpu();
     let now = narf_time::local_clock();
-    let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
-    for counter in orphans.into_iter().flatten() {
-        release_local_counter(counter);
-    }
+    // What is asked for from here on is served by another run.
+    let asked = PERF_MUX_ASKED[cpu].load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    release_orphans(cpu);
     // Before the look at the live events: a kick is for one that is live, and
     // one that comes after this swap starts the timer again.
     let cgroup_resched = PERF_CGROUP_RESCHED[cpu].swap(false, Ordering::AcqRel);
+    let install = PERF_TASK_INSTALL[cpu].swap(false, Ordering::AcqRel);
     if ACTIVE_PERF_EVENTS.load(Ordering::Acquire) == 0 {
         PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
         PERF_MUX_ROTATE[cpu].store(false, Ordering::Release);
+        PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
         return HrtimerRestart::NoRestart;
     }
-    // Another CPU may hold the registry while it waits for this CPU to take
-    // a remote-PMU IPI; spinning here with interrupts masked would deadlock.
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    let mut install_again = false;
+    if cgroup_resched || install {
+        let task = current_task_id();
+        let contexts = context::lock(cpu, task);
         if cgroup_resched {
-            PERF_CGROUP_RESCHED[cpu].store(true, Ordering::Release);
+            cross_cpu::in_interrupt(|| perf_cgroup_switch(cpu, task, &contexts, now));
         }
-        perf_mux_forward(timer, cpu, PERF_MUX_RETRY_NS);
-        return HrtimerRestart::Restart;
-    };
-    if cgroup_resched {
-        perf_cgroup_switch(cpu, &registry, now);
+        if install {
+            install_again = perf_task_install(cpu, task, &contexts, now);
+        }
+        drop(contexts);
+        if cgroup_resched {
+            breakpoint::on_cgroup_switch(task, cpu);
+        }
+    }
+    if install_again {
+        PERF_TASK_INSTALL[cpu].store(true, Ordering::Release);
     }
     // perf_rotate_context rotates only a context marked rotate_necessary, at
     // most once per interval (an early kick schedules but does not rotate).
@@ -601,15 +668,15 @@ fn perf_mux_hrtimer_handler(
     if rotate {
         PERF_LAST_MULTIPLEX_NS[cpu].store(now, Ordering::Relaxed);
     }
-    let rotations = perf_mux_pass(cpu, &registry, rotate, true);
-    drop(registry);
+    let rotations = cross_cpu::in_interrupt(|| perf_mux_pass(cpu, rotate));
+    PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
     // Clear ACTIVE before re-checking ROTATE: a restart that landed
     // during the pass set ROTATE and, seeing ACTIVE still true, did not
     // arm the timer itself, so this exit must not strand it with no
     // timer queued (see `sched::mux_handler_rearms`).
     PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
     let rotate_pending = PERF_MUX_ROTATE[cpu].swap(false, Ordering::AcqRel);
-    if sched::mux_handler_rearms(rotations, rotate_pending) {
+    if sched::mux_handler_rearms(rotations || install_again, rotate_pending) {
         PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
         PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
         perf_mux_forward(timer, cpu, PERF_MULTIPLEX_QUANTUM_NS);
@@ -623,35 +690,28 @@ fn perf_mux_hrtimer_handler(
 /// disabled from another CPU, then the CPU context (Linux schedules it
 /// first: cpu pinned, cpu flexible), then the task context switched in here.
 /// Returns whether a context still has a waiting flexible group.
-fn perf_mux_pass(cpu: usize, registry: &EventRegistry, rotate: bool, in_irq: bool) -> bool {
-    let put = |event: Arc<PerfEventFile>| {
-        if in_irq {
-            irq_put(cpu, event);
-        }
-    };
+fn perf_mux_pass(cpu: usize, rotate: bool) -> bool {
     let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
+    let contexts = context::lock(cpu, task);
     // What an interrupt could not do ([`refresh_user_pages`]).
     #[cfg(target_arch = "aarch64")]
     let user_pages = narf_arch::aarch64::pmu::take_user_pages(cpu);
-    for weak in registry.visible_to(task, cpu) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.all() {
         if event.is_slot_event() && !event.enabled.load(Ordering::Acquire) {
-            event.sched_out_on(cpu);
+            cross_cpu::until(|| event.try_group_sched_out(cpu));
         }
         #[cfg(target_arch = "aarch64")]
-        if user_pages && event.user_read_cnt() && event_active_on_cpu(&event, cpu) {
+        if user_pages && event.user_read_cnt() && event_active_on_cpu(event, cpu) {
             event.publish_mmap_state();
         }
-        put(event);
     }
-    let mut rotations = ctx_sched_pass(cpu, None, registry, rotate, in_irq);
+    let mut rotations = ctx_sched_pass(cpu, PassCtx::Cpu, &contexts, rotate);
     if task != NO_TASK {
-        rotations |= ctx_sched_pass(cpu, Some(task), registry, rotate, in_irq);
+        rotations |= ctx_sched_pass(cpu, PassCtx::Task(task), &contexts, rotate);
     }
     rotations
 }
+
 #[cfg(target_arch = "x86_64")]
 static PMI_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 /// [`PMI_VECTOR`] for NMI context, which cannot take its lock; 0 until set.
@@ -665,11 +725,6 @@ static PMI_VECTOR_NMI: AtomicU8 = AtomicU8::new(0);
 static PMI_NMI: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static PMI_ROUTED_CPUS: AtomicCpuMask = AtomicCpuMask::new();
-#[cfg(target_arch = "x86_64")]
-static REMOTE_PMU_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
-#[cfg(target_arch = "x86_64")]
-static REMOTE_PMU_MAILBOXES: [RemotePmuMailbox; narf_lib::percpu::MAX_CPUS] =
-    [const { RemotePmuMailbox::new() }; narf_lib::percpu::MAX_CPUS];
 const SAMPLE_CPU_SLOTS: usize = narf_lib::percpu::MAX_CPUS;
 /// Sampling slots per CPU: x86 GP counters then fixed counters
 /// (`PmuCounter::sample_slot`); aarch64 PMEVCNTRn, then the cycle counter.
@@ -684,14 +739,16 @@ const PENDING_LOSS_BUCKETS: usize = 256;
 const PENDING_TRACE_DEPTH: usize = 64;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn pmu_open_errno(error: narf_arch::x86_64::pmu::PmuError) -> i64 {
-    use narf_arch::x86_64::pmu::PmuError;
+type ArchPmuError = narf_arch::x86_64::pmu::PmuError;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn pmu_open_errno(error: ArchPmuError) -> i64 {
     match error {
-        // Upstream evsel__fallback retries legacy cycles as cpu/task-clock
-        // only for an absent device, not for unsupported sampling features.
-        PmuError::NoPmu => ENODEV,
-        PmuError::NoFreeCounter => EBUSY,
-        PmuError::UnsupportedEvent => EOPNOTSUPP,
+        // No PMU takes the event (`perf_init_event`). perf then retries cycles
+        // as a clock, which it does not for a feature that is not supported.
+        ArchPmuError::NoPmu => ENOENT,
+        ArchPmuError::NoFreeCounter => EBUSY,
+        ArchPmuError::UnsupportedEvent => EOPNOTSUPP,
     }
 }
 
@@ -728,9 +785,8 @@ fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
         }
     } else {
         CPU_CTX_EVENTS.fetch_add(1, Ordering::Release);
-        if file.attr.type_ == PERF_TYPE_SOFTWARE && file.attr.config == PERF_COUNT_SW_CPU_MIGRATIONS
-        {
-            CPU_MIGRATION_EVENTS.fetch_add(1, Ordering::Release);
+        if let Some(slot) = sampled_sw_event_slot(file) {
+            slot.fetch_add(1, Ordering::Release);
         }
         if file.attr.type_ == PERF_TYPE_SOFTWARE
             && file.attr.config == PERF_COUNT_SW_CGROUP_SWITCHES
@@ -738,10 +794,8 @@ fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
             CPU_CGROUP_SWITCH_EVENTS.fetch_add(1, Ordering::Release);
         }
     }
-    if file.reads_cpu_user_time() && CPU_USER_CLOCK_EVENTS.fetch_add(1, Ordering::AcqRel) == 0 {
-        // A new accounting epoch: per-CPU depths recorded while the hook was
-        // gated off are stale and must not leak into this event's deltas.
-        CPU_USER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
+        records::SWITCH_EVENTS.fetch_add(1, Ordering::Release);
     }
     if ACTIVE_PERF_EVENTS.fetch_add(1, Ordering::Release) == 0 {
         narf_lib::perf::set_enabled(true);
@@ -802,9 +856,8 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
         }
     } else {
         CPU_CTX_EVENTS.fetch_sub(1, Ordering::AcqRel);
-        if file.attr.type_ == PERF_TYPE_SOFTWARE && file.attr.config == PERF_COUNT_SW_CPU_MIGRATIONS
-        {
-            CPU_MIGRATION_EVENTS.fetch_sub(1, Ordering::AcqRel);
+        if let Some(slot) = sampled_sw_event_slot(file) {
+            slot.fetch_sub(1, Ordering::AcqRel);
         }
         if file.attr.type_ == PERF_TYPE_SOFTWARE
             && file.attr.config == PERF_COUNT_SW_CGROUP_SWITCHES
@@ -813,8 +866,8 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
         }
     }
     drop(inherited);
-    if file.reads_cpu_user_time() {
-        CPU_USER_CLOCK_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
+        records::SWITCH_EVENTS.fetch_sub(1, Ordering::AcqRel);
     }
     if ACTIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel) == 1
         && !RDPMC_SWITCH_HOLD.load(Ordering::Acquire)
@@ -824,9 +877,10 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
     true
 }
 
-/// Published group leaders that requested exclusive use of the PMU. The
-/// registry lock serializes publication with placement. An event that is
-/// closing can keep the count positive until Drop, which only costs a scan.
+/// Published group leaders that requested exclusive use of the PMU. One is
+/// counted before it is enabled, and so before it can be on a counter. An event
+/// that is closing can keep the count positive until Drop, which only costs a
+/// scan.
 static EXCLUSIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Registered `PERF_FLAG_PID_CGROUP` events.
@@ -856,7 +910,7 @@ static TASK_BOUND_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 const CGROUP_TARGET: u64 = u64::MAX - 1;
 /// Registered `PERF_FLAG_PID_CGROUP` events (Linux `perf_cgroup_events`).
 /// While any exists, a context switch of a task no task event tracks still
-/// does the exact registry walk, because the task may be in a counted cgroup.
+/// does the exact walk, because the task may be in a counted cgroup.
 static CGROUP_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Registered events of a CPU (`pid == -1`, `target_task` `u64::MAX`). While
 /// any exists, what any task does may be for its records.
@@ -866,16 +920,6 @@ static CPU_CTX_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_CGROUP_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Registered events with `attr.cgroup` (Linux `nr_cgroup_events`).
 static CGROUP_RECORD_EVENTS: AtomicUsize = AtomicUsize::new(0);
-/// Registered system-wide `cpu-clock` events that exclude user or kernel time
-/// and therefore read [`cpu_user_time_ns`], the only consumer of the
-/// per-switch user-slice accounting.
-static CPU_USER_CLOCK_EVENTS: AtomicUsize = AtomicUsize::new(0);
-/// Bumped when [`CPU_USER_CLOCK_EVENTS`] leaves zero. A CPU whose slice state
-/// was written in an older epoch restarts it, because the switch that would
-/// have closed it ran while the hook was gated off.
-static CPU_USER_EPOCH: AtomicU64 = AtomicU64::new(1);
-static CPU_USER_SEEN_EPOCH: [AtomicU64; SAMPLE_CPU_SLOTS] =
-    [const { AtomicU64::new(0) }; SAMPLE_CPU_SLOTS];
 /// Bumped on every publish and whenever a task comes to track an event; lets
 /// the sample drain reuse a registry snapshot for samples of the same task.
 static PERF_REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -922,11 +966,12 @@ fn perf_hook_idle(task: u64) -> bool {
             && CGROUP_PERF_EVENTS.load(Ordering::Relaxed) == 0)
 }
 
-/// Live task-bound events per software-counter config (indexed by the
+/// Live events per software-counter config that count at the site of what they
+/// count, task-bound, sampling or of one mode (indexed by the
 /// `PERF_COUNT_SW_*` config value; only the seven real counters use slots).
-/// Lets a phenomenon's hook skip the registry walk entirely when no
-/// task-bound event of its config exists — the same fast-gate shape as
-/// `TASK_BOUND_PERF_EVENTS` / `CPU_USER_CLOCK_EVENTS`.
+/// Lets a phenomenon's hook skip the walk entirely when no
+/// such event of its config exists — the same fast-gate shape as
+/// `TASK_BOUND_PERF_EVENTS`.
 static TASK_SW_EVENT_LIVE: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 
 /// The live-count slot for a software-counter config, or `None` when the
@@ -945,20 +990,35 @@ fn sw_event_live_slot(config: u64) -> Option<&'static AtomicUsize> {
     }
 }
 
+/// Whether `attr` leaves out what happens in user mode or in the kernel. The
+/// counters of a CPU have both.
+const fn excludes_a_mode(attr: &PerfEventAttr) -> bool {
+    attr.flags & (PERF_ATTR_FLAG_EXCLUDE_USER | PERF_ATTR_FLAG_EXCLUDE_KERNEL) != 0
+}
+
+/// [`sw_event_live_slot`] of a software event of a CPU that samples, or that
+/// counts one mode.
+fn sampled_sw_event_slot(file: &PerfEventFile) -> Option<&'static AtomicUsize> {
+    if file.attr.type_ != PERF_TYPE_SOFTWARE
+        || (file.attr.sample_period_or_freq == 0 && !excludes_a_mode(&file.attr))
+    {
+        return None;
+    }
+    sw_event_live_slot(file.attr.config)
+}
+
 /// Attribute one occurrence of software event `config` for `task` (which
 /// just produced the phenomenon on `cpu`) to every enabled task-bound event
 /// tracking `task` with that config. Called through the `narf_lib::perf`
 /// hook cell (`note_sw_event`), which already moved the per-CPU counter —
-/// this is the task-bound half. A CPU-pinned task event counts only
-/// occurrences on its CPU; a CPU-wide event never reaches this walk.
+/// this is the task-bound half, and that of every event that samples or counts
+/// one mode. A CPU-pinned task event counts only occurrences on its CPU.
 ///
-/// Runs at the phenomenon's site (trap handler, switch hook, cgroup move),
-/// so it must stay cheap when nothing is listening: the per-config live
-/// count gates the registry lock. The walk itself is best-effort
-/// (`try_lock`): a trap firing while the registry lock is held on this CPU
-/// (an `open`/`close` in progress) skips the attribution rather than
-/// spinning on a lock its own CPU holds — the per-CPU total already moved,
-/// so only a task-bound attribution can be dropped, never the count.
+/// Runs at the phenomenon's site (trap handler, switch hook), so it must stay
+/// cheap when nothing is listening: the per-config live count and the filter of
+/// the tasks come before any lock. The walk waits for no lock but that of the
+/// task's and the CPU's own context, and loses no occurrence
+/// (`___perf_sw_event`: the task's context and the CPU's hash are always there).
 pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
     let Some(slot) = sw_event_live_slot(config) else {
         return;
@@ -966,81 +1026,57 @@ pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
     if slot.load(Ordering::Acquire) == 0 {
         return;
     }
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    // An event of the CPU is for what any task does.
+    if !perf_task_maybe_tracked(task)
+        && CGROUP_PERF_EVENTS.load(Ordering::Acquire) == 0
+        && CPU_CTX_EVENTS.load(Ordering::Acquire) == 0
+    {
         return;
-    };
-    for weak in registry.context(cpu, Some(task)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    }
+    // Nothing an NMI does is one of these events, and it may have interrupted a
+    // walk of the lists.
+    if narf_interrupts::in_nmi() {
+        return;
+    }
+    let mode = swevent::mode_of(config);
+    let contexts = context::lock(cpu, task);
+    for event in contexts.all() {
         if event.attr.type_ != PERF_TYPE_SOFTWARE || event.attr.config != config {
             continue;
         }
-        if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
+        let of_cpu = event.target_task() == u64::MAX;
+        let has_it = if of_cpu {
+            !event.is_detached()
+        } else {
+            event.is_on_task(task)
+        };
+        if !event.enabled.load(Ordering::Acquire) || !has_it {
             continue;
         }
         if event.target_cpu >= 0 && event.target_cpu as usize != cpu {
             continue;
         }
         // "if (event->hw.state & PERF_HES_STOPPED) return 1;"
-        if rate::group_throttled(cpu, event_group_id(&event)) {
+        if rate::group_throttled(cpu, event_group_id(event)) || swevent::excluded(&event.attr, mode)
+        {
             continue;
         }
-        event.count_accumulated.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-/// Last CPU each task switched out on, for `PERF_COUNT_SW_CPU_MIGRATIONS`:
-/// a switch-in on a different CPU than the recorded switch-out is one
-/// migration. Exact-match slots (`task` stored beside `cpu`): a hash
-/// collision loses a migration (the displaced task finds no slot for
-/// itself), it never invents one. Slots are cleared on thread exit, so a
-/// recycled task id cannot inherit a stale CPU.
-const MIGRATION_SLOTS: usize = 256;
-static MIGRATION_LAST_CPU: [(AtomicU64, AtomicU32); MIGRATION_SLOTS] =
-    [const { (AtomicU64::new(u64::MAX), AtomicU32::new(0)) }; MIGRATION_SLOTS];
-
-fn migration_slot(task: u64) -> usize {
-    (task.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - MIGRATION_SLOTS.trailing_zeros())) as usize
-}
-
-/// Live CPU-wide `PERF_COUNT_SW_CPU_MIGRATIONS` events. The switch-out
-/// recording must run for CPU-wide events too (their reads come from the
-/// per-CPU counter alone), so the migration gate is the OR of this and the
-/// task-bound live count — never a registry scan per switch.
-static CPU_MIGRATION_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-fn migration_event_live() -> bool {
-    TASK_SW_EVENT_LIVE[PERF_COUNT_SW_CPU_MIGRATIONS as usize].load(Ordering::Acquire) != 0
-        || CPU_MIGRATION_EVENTS.load(Ordering::Acquire) != 0
-}
-
-/// Record a switch-out for migration detection. No-op unless a migration
-/// event is live.
-pub(crate) fn note_migration_switch_out(task: u64, cpu: usize) {
-    if !migration_event_live() {
-        return;
-    }
-    let (slot_task, slot_cpu) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    slot_cpu.store(cpu as u32, Ordering::Relaxed);
-    slot_task.store(task, Ordering::Release);
-}
-
-/// Check a switch-in for a migration: the task's last switch-out was on a
-/// different CPU. No-op unless a migration event is live.
-pub(crate) fn note_migration_switch_in(task: u64, cpu: usize) {
-    if !migration_event_live() {
-        return;
-    }
-    let (slot_task, slot_cpu) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    if slot_task.load(Ordering::Acquire) == task && slot_cpu.load(Ordering::Acquire) as usize != cpu
-    {
-        narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CPU_MIGRATIONS);
+        // An event of the CPU reads the CPU's own counter, unless it is to
+        // leave out a mode.
+        if !of_cpu || excludes_a_mode(&event.attr) {
+            event.count_accumulated.fetch_add(1, Ordering::AcqRel);
+        }
+        if !of_cpu {
+            event.credit(task, 1);
+        }
+        if event.sample_period.load(Ordering::Acquire) != 0 {
+            swevent::sample(event, task, cpu, narf_lib::perf::event_address());
+        }
     }
 }
 
 /// Live CPU-wide `PERF_COUNT_SW_CGROUP_SWITCHES` events, which read the CPU's
-/// counter alone, as [`CPU_MIGRATION_EVENTS`].
+/// counter alone, unlike those of a task or a cgroup.
 static CPU_CGROUP_SWITCH_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// The last task that left each CPU, for `PERF_COUNT_SW_CGROUP_SWITCHES`. Only
@@ -1108,23 +1144,13 @@ fn note_cgroup_switch(task: u64, running: bool, cpu: usize) {
     }
 }
 
-/// Clear a dead task's migration slot so a recycled task id cannot inherit
-/// its CPU and count a spurious migration on its first switch-in.
-pub(crate) fn clear_migration_slot(task: u64) {
-    let (slot_task, _) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    if slot_task.load(Ordering::Acquire) == task {
-        slot_task.store(u64::MAX, Ordering::Release);
-    }
-}
-
-/// `(task-bound events, user-time cpu-clock events, filter count of task's
-/// slot, task's slot)` for the switch-gate smokes.
+/// `(task-bound events, filter count of task's slot, task's slot)` for the
+/// switch-gate smokes.
 #[cfg(feature = "kernel-test")]
-pub(crate) fn __test_perf_switch_gates(task: u64) -> (usize, usize, u32, usize) {
+pub(crate) fn __test_perf_switch_gates(task: u64) -> (usize, u32, usize) {
     let slot = perf_task_filter_slot(task);
     (
         TASK_BOUND_PERF_EVENTS.load(Ordering::Acquire),
-        CPU_USER_CLOCK_EVENTS.load(Ordering::Acquire),
         PERF_TASK_FILTER[slot].load(Ordering::Acquire),
         slot,
     )
@@ -1207,11 +1233,6 @@ static ACTIVE_SAMPLE_MONOTONIC: [AtomicU32; SAMPLE_CPU_SLOTS] =
     [const { AtomicU32::new(0) }; SAMPLE_CPU_SLOTS];
 /// Open tracepoint events that use CLOCK_MONOTONIC.
 static MONOTONIC_TRACE_EVENTS: AtomicUsize = AtomicUsize::new(0);
-static CPU_USER_NS: [AtomicU64; SAMPLE_CPU_SLOTS] = [const { AtomicU64::new(0) }; SAMPLE_CPU_SLOTS];
-static CPU_USER_SLICE_START_NS: [AtomicU64; SAMPLE_CPU_SLOTS] =
-    [const { AtomicU64::new(0) }; SAMPLE_CPU_SLOTS];
-static CPU_USER_DEPTH: [AtomicU32; SAMPLE_CPU_SLOTS] =
-    [const { AtomicU32::new(0) }; SAMPLE_CPU_SLOTS];
 
 #[inline]
 fn rotation_index(start: usize, offset: usize, len: usize) -> usize {
@@ -1366,722 +1387,6 @@ fn counter_user_rdpmc(task_context: bool) -> bool {
     }
 }
 
-/// Work a remote CPU runs on one of an event's counters there (Linux
-/// `event_function_call` IPIs: `__perf_event_read`, `__perf_event_disable`).
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-enum EventOp {
-    /// Fold the counter's delta into the event count.
-    Fold,
-    /// Fold and release the counter (the event was disabled).
-    SchedOut,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-enum RemotePmuCommand {
-    AllocateCore(CoreEvent, bool, bool),
-    /// `&PerfEventFile` as an address: the caller blocks until the command
-    /// completes and keeps the event alive across it.
-    Event(usize, EventOp),
-    Read(narf_arch::x86_64::pmu::PmuCounter),
-    Arm(
-        narf_arch::x86_64::pmu::PmuCounter,
-        narf_arch::x86_64::pmu::SamplePeriod,
-    ),
-    Pause(narf_arch::x86_64::pmu::PmuCounter),
-    Count(narf_arch::x86_64::pmu::PmuCounter),
-    RoutePmi(u8),
-    Release(narf_arch::x86_64::pmu::PmuCounter),
-}
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-enum RemotePmuReply {
-    Counter(Result<narf_arch::x86_64::pmu::PmuCounter, narf_arch::x86_64::pmu::PmuError>),
-    Value(u64),
-    Result(Result<(), narf_arch::x86_64::pmu::PmuError>),
-    Paused(Result<narf_arch::x86_64::pmu::SamplePeriod, narf_arch::x86_64::pmu::PmuError>),
-    Count(Result<u64, narf_arch::x86_64::pmu::PmuError>),
-    Released,
-}
-
-#[cfg(target_arch = "x86_64")]
-struct RemotePmuMailbox {
-    state: AtomicU8,
-    command: IrqSafeSpinLock<Option<RemotePmuCommand>>,
-    reply: IrqSafeSpinLock<Option<RemotePmuReply>>,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl RemotePmuMailbox {
-    const IDLE: u8 = 0;
-    const RESERVED: u8 = 1;
-    const READY: u8 = 2;
-    const DONE: u8 = 3;
-
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(Self::IDLE),
-            command: IrqSafeSpinLock::new(None),
-            reply: IrqSafeSpinLock::new(None),
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn execute_pmu_command(command: RemotePmuCommand) -> RemotePmuReply {
-    match command {
-        RemotePmuCommand::AllocateCore(event, kernel, user) => {
-            // Only CPU-wide events (no task context) allocate this way.
-            let user_rdpmc = counter_user_rdpmc(false);
-            // SAFETY: executes at CPL0 on the CPU whose PMU is allocated.
-            RemotePmuReply::Counter(unsafe { alloc_core_counter(&event, kernel, user, user_rdpmc) })
-        }
-        RemotePmuCommand::Event(event, op) => {
-            // SAFETY: `remote_pmu_call` is synchronous and its caller holds
-            // the event alive until the reply (see `PerfEventFile::on_cpus`).
-            let event = unsafe { &*(event as *const PerfEventFile) };
-            let cpu = narf_lib::percpu::current_cpu();
-            match op {
-                EventOp::Fold => event.fold_on(cpu),
-                EventOp::SchedOut => event.sched_out_on(cpu),
-            }
-            RemotePmuReply::Released
-        }
-        RemotePmuCommand::Read(counter) => {
-            // SAFETY: the synchronous mailbox preserves the live allocation
-            // and executes this command on `counter.cpu`.
-            RemotePmuReply::Value(unsafe { narf_arch::x86_64::pmu::read(&counter) })
-        }
-        RemotePmuCommand::Arm(counter, period) => {
-            // SAFETY: command executes on the allocation's owning CPU.
-            RemotePmuReply::Result(unsafe {
-                narf_arch::x86_64::pmu::arm_sampling_with_reload(&counter, period)
-            })
-        }
-        RemotePmuCommand::Pause(counter) => {
-            // SAFETY: command executes on the allocation's owning CPU.
-            RemotePmuReply::Paused(unsafe {
-                narf_arch::x86_64::pmu::pause_sampling(&counter)
-                    .and_then(|()| narf_arch::x86_64::pmu::sampling_state(&counter))
-            })
-        }
-        RemotePmuCommand::Count(counter) => {
-            // SAFETY: command executes on the allocation's owning CPU.
-            RemotePmuReply::Count(unsafe { narf_arch::x86_64::pmu::sampling_count(&counter) })
-        }
-        RemotePmuCommand::RoutePmi(vector) => {
-            let routed = if PMI_NMI.load(Ordering::Acquire) {
-                // SAFETY: APIC bring-up is complete and this writes only this
-                // CPU's LVT-PC entry.
-                unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc_nmi(false) }
-            } else {
-                // SAFETY: as above.
-                unsafe { narf_interrupts::x86_64::apic::program_current_lvt_pc(vector, false) }
-            };
-            RemotePmuReply::Result(if routed {
-                Ok(())
-            } else {
-                Err(narf_arch::x86_64::pmu::PmuError::NoPmu)
-            })
-        }
-        RemotePmuCommand::Release(counter) => {
-            // SAFETY: the synchronous mailbox executes on `counter.cpu` and
-            // consumes the still-live allocation exactly once.
-            unsafe { narf_arch::x86_64::pmu::release(counter) };
-            RemotePmuReply::Released
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn remote_pmu_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
-    let cpu = narf_lib::percpu::current_cpu();
-    let Some(mailbox) = REMOTE_PMU_MAILBOXES.get(cpu) else {
-        return narf_interrupts::IrqStatus::None;
-    };
-    if mailbox
-        .state
-        .compare_exchange(
-            RemotePmuMailbox::READY,
-            RemotePmuMailbox::RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return narf_interrupts::IrqStatus::None;
-    }
-    let command = mailbox
-        .command
-        .lock()
-        .take()
-        .expect("remote PMU mailbox READY without a command");
-    *mailbox.reply.lock() = Some(execute_pmu_command(command));
-    mailbox
-        .state
-        .store(RemotePmuMailbox::DONE, Ordering::Release);
-    narf_interrupts::IrqStatus::Handled
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ensure_remote_pmu_vector() -> Result<u8, narf_arch::x86_64::pmu::PmuError> {
-    // Fixed IPIs support both APIC modes. A native xAPIC host must not lose
-    // system-wide PMU events merely because the destination is another CPU.
-    if !narf_interrupts::x86_64::apic::x2apic_active()
-        && !narf_interrupts::x86_64::apic::mmio_remapped()
-    {
-        return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
-    }
-    let mut slot = REMOTE_PMU_VECTOR.lock();
-    if let Some(vector) = *slot {
-        return Ok(vector);
-    }
-    let vector = narf_interrupts::vector::alloc_for_cpus()
-        .map_err(|_| narf_arch::x86_64::pmu::PmuError::NoFreeCounter)?;
-    narf_interrupts::install_handler_named(vector, "perf-remote-pmu", 0, remote_pmu_handler);
-    *slot = Some(vector);
-    Ok(vector)
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Bound on one synchronous remote-PMU rendezvous, in TSC ticks
-/// (~10 ms at a 5 GHz TSC). The waits in [`remote_pmu_call`] spin with
-/// interrupts masked, and a target CPU in a PMI storm may never take the
-/// remote-PMU IPI — the PMI vector can outrank it, so a re-pending PMI
-/// wins at every IRET and the caller wedges forever. Detach issues these
-/// calls to every CPU with a live counter (ioctl DISABLE), so an
-/// unbounded wait there is a detach deadlock (#3131). On expiry the
-/// caller reports the target unreachable, and the callers fall back the
-/// way they already do for an offline CPU (mux kick). Measured in raw
-/// TSC ticks so the bound holds even with an uncalibrated TSC.
-const REMOTE_PMU_CALL_TIMEOUT_TICKS: u64 = 50_000_000;
-
-/// Reclaim a mailbox a timed-out [`remote_pmu_call`] left behind: the
-/// target may still answer a command whose caller gave up, so a stale
-/// READY (never answered) or DONE (answered late) must not wedge the
-/// next caller. The reply of a late answer is discarded — its caller is
-/// gone — and the command it executed already took effect. The reply is
-/// taken under its lock across the state transition so a concurrent
-/// caller cannot observe DONE with the reply already gone.
-#[cfg(target_arch = "x86_64")]
-fn reclaim_remote_mailbox(mailbox: &RemotePmuMailbox) {
-    {
-        let mut reply = mailbox.reply.lock();
-        if mailbox
-            .state
-            .compare_exchange(
-                RemotePmuMailbox::READY,
-                RemotePmuMailbox::IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            *reply = None;
-            return;
-        }
-        if mailbox
-            .state
-            .compare_exchange(
-                RemotePmuMailbox::DONE,
-                RemotePmuMailbox::IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            *reply = None;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn remote_pmu_call(
-    cpu: usize,
-    command: RemotePmuCommand,
-) -> Result<RemotePmuReply, narf_arch::x86_64::pmu::PmuError> {
-    // With interrupts masked, as it runs on another CPU: the tick changes the
-    // same counters, and this must not move to another CPU halfway.
-    let here = narf_lib::sync::without_interrupts(|| {
-        (cpu == narf_lib::percpu::current_cpu()).then(|| execute_pmu_command(command))
-    });
-    if let Some(reply) = here {
-        return Ok(reply);
-    }
-    if cpu >= narf_lib::percpu::MAX_CPUS || !narf_lib::smp::is_online(cpu as u32) {
-        return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
-    }
-    let vector = ensure_remote_pmu_vector()?;
-    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
-    // Both waits below spin with interrupts masked (callers hold the
-    // lifecycle lock, an IrqSafeSpinLock, across the remote call), so the
-    // target CPU's PMU IPI cannot be taken while this CPU waits — and the
-    // target may itself be spinning in a TLB-shootdown ack-wait for this
-    // CPU. Drain the rendezvous work a masked spinner would otherwise
-    // strand (pending shootdowns, membarrier) while waiting: answering the
-    // peer's shootdown lets it re-enable interrupts, take the PMU IPI and
-    // reply, which is what breaks the mutual spin. This is the same
-    // `service_masked_spin` every masked spin-wait in the tree must call.
-    // Both waits are bounded (REMOTE_PMU_CALL_TIMEOUT_TICKS): a target in
-    // a PMI storm may never answer, and an unbounded wait there wedges
-    // detach forever (#3131).
-    let start = narf_arch::x86_64::tsc::rdtsc();
-    while mailbox
-        .state
-        .compare_exchange_weak(
-            RemotePmuMailbox::IDLE,
-            RemotePmuMailbox::RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        // A stale DONE is a late answer to a previous call that timed out
-        // and reclaimed the mailbox; consume it so the next caller can
-        // reserve. The reply is taken under its lock across the state
-        // transition, so a concurrent caller cannot observe DONE with the
-        // reply already gone.
-        {
-            let mut reply = mailbox.reply.lock();
-            if mailbox
-                .state
-                .compare_exchange(
-                    RemotePmuMailbox::DONE,
-                    RemotePmuMailbox::IDLE,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                *reply = None;
-                continue;
-            }
-        }
-        if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
-            return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
-        }
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
-    *mailbox.command.lock() = Some(command);
-    *mailbox.reply.lock() = None;
-    mailbox
-        .state
-        .store(RemotePmuMailbox::READY, Ordering::Release);
-    narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, vector);
-    let start = narf_arch::x86_64::tsc::rdtsc();
-    while mailbox.state.load(Ordering::Acquire) != RemotePmuMailbox::DONE {
-        if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
-            reclaim_remote_mailbox(mailbox);
-            return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
-        }
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
-    let reply = {
-        let mut reply = mailbox.reply.lock();
-        reply.take()
-    };
-    let Some(reply) = reply else {
-        // A timed-out peer's reclaim may have consumed a late reply
-        // (#3131); the command already executed, so report the target
-        // unreachable and let the caller fall back.
-        reclaim_remote_mailbox(mailbox);
-        return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
-    };
-    mailbox
-        .state
-        .store(RemotePmuMailbox::IDLE, Ordering::Release);
-    Ok(reply)
-}
-
-/// A CPU of `cpus` on which to validate an event at open: this CPU when its
-/// PMU covers it, otherwise the first online CPU that it does.
-#[cfg(target_arch = "x86_64")]
-fn validation_cpu(cpus: &CpuMask) -> Option<usize> {
-    let here = narf_lib::percpu::current_cpu();
-    if cpus.contains(here) {
-        return Some(here);
-    }
-    cpus.iter()
-        .find(|&cpu| narf_lib::smp::is_online(cpu as u32))
-}
-
-#[cfg(target_arch = "x86_64")]
-fn allocate_core_on(
-    cpu: usize,
-    event: CoreEvent,
-    kernel: bool,
-    user: bool,
-) -> Result<narf_arch::x86_64::pmu::PmuCounter, narf_arch::x86_64::pmu::PmuError> {
-    match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(event, kernel, user))? {
-        RemotePmuReply::Counter(result) => result,
-        _ => unreachable!("allocate PMU command returned the wrong reply"),
-    }
-}
-
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-fn smoke_perf_remote_pmu_transport() -> narf_kernel_test::TestResult {
-    use narf_arch::x86_64::pmu::PmuError;
-    use narf_kernel_test::TestResult;
-    let current = narf_lib::percpu::current_cpu();
-    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
-        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
-    else {
-        return TestResult::Skip("requires a second online CPU");
-    };
-    // Even an emulator without a PMU must deliver the IPI and return the
-    // destination's NoPmu reply, rather than rejecting xAPIC in the caller.
-    let topo = narf_arch::x86_64::pmu_hybrid::topology();
-    let pmu = topo
-        .pmu_of_cpu(cpu)
-        .unwrap_or(narf_arch::x86_64::pmu_hybrid::CorePmu::Cpu);
-    let Ok(hw) = narf_arch::x86_64::pmu_events::resolve_hardware(pmu, 0) else {
-        return TestResult::Fail("cycles did not resolve on the destination's PMU");
-    };
-    let cycles = CoreEvent {
-        pmu,
-        cpus: topo.cpus_of(pmu),
-        class: hw.class,
-        hw,
-    };
-    match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
-        Ok(RemotePmuReply::Counter(Ok(counter))) => {
-            let correct_cpu = counter.cpu as usize == cpu;
-            release_pmu_on(counter);
-            if !correct_cpu {
-                return TestResult::Fail("remote counter allocated on the calling CPU");
-            }
-        }
-        Ok(RemotePmuReply::Counter(Err(PmuError::NoPmu))) => {}
-        _ => return TestResult::Fail("remote PMU command did not reach its destination"),
-    }
-    TestResult::Pass
-}
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-narf_kernel_test::kernel_test_in!("syscall_abi/perf", smoke_perf_remote_pmu_transport);
-
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-fn smoke_perf_remote_pmu_call_times_out() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-    let current = narf_lib::percpu::current_cpu();
-    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
-        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
-    else {
-        return TestResult::Skip("requires a second online CPU");
-    };
-    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
-    // Hold the target's mailbox in RESERVED, as a peer that never answers
-    // would: a remote call to it must time out instead of spinning
-    // forever (detach wedges on exactly this wait, #3131). The command is
-    // never sent — the call times out reserving — so its value is inert.
-    if mailbox
-        .state
-        .compare_exchange(
-            RemotePmuMailbox::IDLE,
-            RemotePmuMailbox::RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return TestResult::Skip("target mailbox busy");
-    }
-    let start = narf_time::local_clock();
-    let result = remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(0));
-    let elapsed = narf_time::local_clock().saturating_sub(start);
-    // Restore the mailbox whatever the call did; the call must not have
-    // sent anything (it times out reserving), so IDLE is the exact state.
-    mailbox
-        .state
-        .store(RemotePmuMailbox::IDLE, Ordering::Release);
-    if result.is_ok() {
-        return TestResult::Fail("remote call to a held mailbox returned Ok");
-    }
-    if elapsed > 1_000_000_000 {
-        return TestResult::Fail("remote call timeout took over a second");
-    }
-    TestResult::Pass
-}
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-narf_kernel_test::kernel_test_in!("syscall_abi/perf", smoke_perf_remote_pmu_call_times_out);
-
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-    let current = narf_lib::percpu::current_cpu();
-    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
-        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
-    else {
-        return TestResult::Skip("requires a second online CPU");
-    };
-    // A real sampled counter on the remote CPU, as `perf record -a` owns
-    // one per CPU: allocate first, while the mailbox is free.
-    let topo = narf_arch::x86_64::pmu_hybrid::topology();
-    let pmu = topo
-        .pmu_of_cpu(cpu)
-        .unwrap_or(narf_arch::x86_64::pmu_hybrid::CorePmu::Cpu);
-    let Ok(hw) = narf_arch::x86_64::pmu_events::resolve_hardware(pmu, 0) else {
-        return TestResult::Skip("cycles did not resolve on the destination's PMU");
-    };
-    let cycles = CoreEvent {
-        pmu,
-        cpus: topo.cpus_of(pmu),
-        class: hw.class,
-        hw,
-    };
-    let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
-        Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
-        Ok(RemotePmuReply::Counter(Err(_))) => {
-            return TestResult::Skip("destination CPU has no PMU");
-        }
-        _ => return TestResult::Fail("remote counter allocation did not reach its destination"),
-    };
-    // What a sampling counter has counted is in memory, and the fallback must
-    // return exactly that: neither the base of the last enable, which would
-    // take back what was counted since, nor a made-up value.
-    const BASE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
-    const PERIOD: u64 = 100_000;
-    let counted = narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&counter));
-    let mut event = PerfEventFile {
-        attr: PerfEventAttr::default(),
-        _charge: KernelCharge::default(),
-        callchain_user: None,
-        id: 0,
-        target_task: AtomicU64::new(u64::MAX),
-        target_pid: 0,
-        target_cpu: cpu as i32,
-        cgroup_id: 0,
-        cpu_time: false,
-        inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
-            live: Vec::new(),
-            retired_software_ns: 0,
-            target_software_retired: false,
-        }),
-        lifecycle: IrqSafeSpinLock::new(()),
-        enabled: AtomicBool::new(false),
-        scheduling_error: AtomicBool::new(false),
-        count_base: AtomicU64::new(BASE),
-        count_accumulated: AtomicU64::new(0),
-        sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
-        multiplex_cursor: AtomicUsize::new(0),
-        registered: AtomicBool::new(false),
-        lost_samples: AtomicU64::new(0),
-        clock: PerfClock::Local,
-        pending_kill: AtomicU8::new(0),
-        exited: AtomicBool::new(false),
-        pending_wakeup: AtomicBool::new(false),
-        refresh_limit: AtomicU32::new(0),
-        fasync_waiters: IrqSafeSpinLock::new(Vec::new()),
-        readiness: Arc::new(narf_lib::readiness::Readiness::new(
-            narf_filesystem::POLL_HUP,
-        )),
-        sample_period: AtomicU64::new(PERIOD),
-        sample_period_left: AtomicU64::new(PERIOD),
-        period_reset: AtomicBool::new(false),
-        running_period: AtomicU64::new(PERIOD),
-        last_sample_period: AtomicU64::new(PERIOD),
-        sample_frequency: AtomicU64::new(0),
-        rate: rate::EventRate::new(),
-        trace_meter: IrqSafeSpinLock::new(rate::TraceMeter::new(0, 0)),
-        enabled_at: AtomicU64::new(0),
-        disabled_at: AtomicU64::new(0),
-        software_clock: None,
-        core_event: None,
-        user_read: false,
-        topdown_group: AtomicBool::new(false),
-        topdown_saved: IrqSafeSpinLock::new((0, 0)),
-        mmap_seq: AtomicU32::new(0),
-        mmap: perf_mmap::new_slot(),
-        output_target: IrqSafeSpinLock::new(None),
-        bpf_prog: IrqSafeSpinLock::new(None),
-        group_members: IrqSafeSpinLock::new(Vec::new()),
-        _group_leader: None,
-        pmu_counter: Some(counter),
-    };
-    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
-    // Hold the target's mailbox in RESERVED, as a peer that never answers
-    // would: the read of the count inside `raw_count` must time out instead of
-    // spinning forever — and must not panic (#3132 turned the detach
-    // wedge into a panic via `expect`/`unreachable!`).
-    if mailbox
-        .state
-        .compare_exchange(
-            RemotePmuMailbox::IDLE,
-            RemotePmuMailbox::RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        // Take the counter out first: Drop would park it for the mux
-        // timer, and the explicit release below must be the only one.
-        let Some(counter) = event.pmu_counter.take() else {
-            return TestResult::Fail("test event lost its counter");
-        };
-        release_pmu_on(counter);
-        return TestResult::Skip("target mailbox busy");
-    }
-    let value = event.raw_count();
-    // Restore the mailbox whatever the call did; the call must not have
-    // sent anything (it times out reserving), so IDLE is the exact state.
-    mailbox
-        .state
-        .store(RemotePmuMailbox::IDLE, Ordering::Release);
-    // Take the counter out before Drop: Drop would park it for the mux
-    // timer, and the explicit release below must be the only one.
-    let Some(counter) = event.pmu_counter.take() else {
-        return TestResult::Fail("test event lost its counter");
-    };
-    release_pmu_on(counter);
-    if value != counted {
-        return TestResult::Fail(
-            "raw_count on a timed-out remote call did not return the count in memory",
-        );
-    }
-    TestResult::Pass
-}
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-narf_kernel_test::kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_perf_raw_count_falls_back_on_remote_timeout
-);
-
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-fn smoke_perf_release_pmu_on_ignores_remote_timeout() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-    let current = narf_lib::percpu::current_cpu();
-    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
-        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
-    else {
-        return TestResult::Skip("requires a second online CPU");
-    };
-    // A real sampled counter on the remote CPU, as `perf record -a` owns
-    // one per CPU: allocate first, while the mailbox is free.
-    let topo = narf_arch::x86_64::pmu_hybrid::topology();
-    let pmu = topo
-        .pmu_of_cpu(cpu)
-        .unwrap_or(narf_arch::x86_64::pmu_hybrid::CorePmu::Cpu);
-    let Ok(hw) = narf_arch::x86_64::pmu_events::resolve_hardware(pmu, 0) else {
-        return TestResult::Skip("cycles did not resolve on the destination's PMU");
-    };
-    let cycles = CoreEvent {
-        pmu,
-        cpus: topo.cpus_of(pmu),
-        class: hw.class,
-        hw,
-    };
-    let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
-        Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
-        Ok(RemotePmuReply::Counter(Err(_))) => {
-            return TestResult::Skip("destination CPU has no PMU");
-        }
-        _ => return TestResult::Fail("remote counter allocation did not reach its destination"),
-    };
-    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
-    // Hold the target's mailbox in RESERVED, as a peer that never answers
-    // would: the release inside `release_pmu_on` must time out instead of
-    // spinning forever — and must not panic (#3132 turned the detach
-    // wedge into a panic via `expect`/`unreachable!`).
-    if mailbox
-        .state
-        .compare_exchange(
-            RemotePmuMailbox::IDLE,
-            RemotePmuMailbox::RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        release_pmu_on(counter);
-        return TestResult::Skip("target mailbox busy");
-    }
-    // The call under test: it must return, not panic, on the timed-out
-    // remote call. `PmuCounter` is `Copy`, and the timed-out call never
-    // sent its command (it times out reserving), so the counter is still
-    // live afterwards and the second release below genuinely frees it.
-    release_pmu_on(counter);
-    // Restore the mailbox whatever the call did; the call must not have
-    // sent anything (it times out reserving), so IDLE is the exact state.
-    mailbox
-        .state
-        .store(RemotePmuMailbox::IDLE, Ordering::Release);
-    release_pmu_on(counter);
-    TestResult::Pass
-}
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-narf_kernel_test::kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_perf_release_pmu_on_ignores_remote_timeout
-);
-
-#[cfg(target_arch = "x86_64")]
-fn read_pmu_on(
-    counter: narf_arch::x86_64::pmu::PmuCounter,
-) -> Result<u64, narf_arch::x86_64::pmu::PmuError> {
-    match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Read(counter)) {
-        Ok(RemotePmuReply::Value(value)) => Ok(value),
-        Ok(_) => unreachable!("read PMU command returned the wrong reply"),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn arm_pmu_on(
-    counter: narf_arch::x86_64::pmu::PmuCounter,
-    period: narf_arch::x86_64::pmu::SamplePeriod,
-) -> Result<(), narf_arch::x86_64::pmu::PmuError> {
-    match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Arm(counter, period))? {
-        RemotePmuReply::Result(result) => result,
-        _ => unreachable!("arm PMU command returned the wrong reply"),
-    }
-}
-
-/// Stop a sampling counter; returns where it is in its period.
-#[cfg(target_arch = "x86_64")]
-fn pause_pmu_on(
-    counter: narf_arch::x86_64::pmu::PmuCounter,
-) -> Result<narf_arch::x86_64::pmu::SamplePeriod, narf_arch::x86_64::pmu::PmuError> {
-    match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Pause(counter))? {
-        RemotePmuReply::Paused(result) => result,
-        _ => unreachable!("pause PMU command returned the wrong reply"),
-    }
-}
-
-/// What a sampling counter has counted since it was allocated.
-#[cfg(target_arch = "x86_64")]
-fn sampling_count_on(
-    counter: narf_arch::x86_64::pmu::PmuCounter,
-) -> Result<u64, narf_arch::x86_64::pmu::PmuError> {
-    match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Count(counter))? {
-        RemotePmuReply::Count(result) => result,
-        _ => unreachable!("count PMU command returned the wrong reply"),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn release_pmu_on(counter: narf_arch::x86_64::pmu::PmuCounter) {
-    match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Release(counter)) {
-        Ok(RemotePmuReply::Released) => {}
-        Ok(_) => unreachable!("release PMU command returned the wrong reply"),
-        // A live counter on a CPU in a PMI storm may not answer in time
-        // (#3131): the remote call returns Err instead of wedging, and a
-        // failed release must not panic the caller — every caller is a
-        // discard/error path (open validation, failed fd install), and
-        // none depends on the release having
-        // completed synchronously. There is nothing to fall back to: the
-        // counter is being discarded. Do NOT retry or park it for the mux
-        // timer — the target may still have executed the release late
-        // (see `reclaim_remote_mailbox`), and `release` consumes the
-        // allocation exactly once, so a second release would free a slot
-        // that may already belong to another event. At worst one counter
-        // slot stays allocated on the storming CPU.
-        Err(_) => {}
-    }
-}
-
 /// The resolved event of an arm64 PMU (`event->pmu` and `event->hw`).
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
@@ -2100,13 +1405,16 @@ struct PendingSample {
     /// the capture could not tell ([`drained_cgroup_id`]).
     cgroup_id: AtomicU64,
     ip: AtomicU64,
+    /// `perf_sample_data::addr`
+    addr: AtomicU64,
     time: AtomicU64,
     /// The sample's time on the clock of an event that does not use the
     /// counter's ([`PerfClock::is_counter_clock`]): the software clock's own,
     /// or CLOCK_MONOTONIC for a counter slot whose event asked for it.
     clock_time: AtomicU64,
-    /// 0 for a sample; for a throttle record its type
-    /// ([`stage_throttle_record`]), with the event in `event_ids[0]`.
+    /// 0 for a sample; for a throttle or switch record its type
+    /// ([`stage_throttle_record`], [`records::on_switch`]), with the event in
+    /// `event_ids[0]`.
     record_type: AtomicU32,
     counters: AtomicU32,
     /// Those of `counters` whose overflow used the last of their event's
@@ -2258,68 +1566,14 @@ unsafe impl Sync for PendingTraceBytes {}
 
 const PERF_FORMAT_SUPPORTED: u64 = (1 << 5) - 1;
 
-const PERF_ATTR_IMPLEMENTED: u64 = PERF_ATTR_FLAG_DISABLED
-    | PERF_ATTR_FLAG_PINNED
-    | PERF_ATTR_FLAG_EXCLUSIVE
-    | PERF_ATTR_FLAG_ENABLE_ON_EXEC
-    | PERF_ATTR_FLAG_COMM
-    | PERF_ATTR_FLAG_TASK
-    | PERF_ATTR_FLAG_SAMPLE_ID_ALL
-    | PERF_ATTR_FLAG_COMM_EXEC
-    | PERF_ATTR_FLAG_MMAP
-    | PERF_ATTR_FLAG_MMAP_DATA
-    | PERF_ATTR_FLAG_MMAP2
-    | PERF_ATTR_FLAG_FREQ
-    | PERF_ATTR_FLAG_WATERMARK
-    | PERF_ATTR_FLAG_INHERIT
-    | PERF_ATTR_FLAG_WRITE_BACKWARD
-    | PERF_ATTR_FLAG_EXCLUDE_USER
-    | PERF_ATTR_FLAG_EXCLUDE_KERNEL
-    // exclude_idle: software/tracepoint events only (see the open
-    // validation); a hardware counter would keep counting the idle
-    // halt, so those PMUs refuse it rather than ignore it.
-    | PERF_ATTR_FLAG_EXCLUDE_IDLE
-    | PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL
-    | PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER
-    | PERF_ATTR_FLAG_REMOVE_ON_EXEC
-    | PERF_ATTR_FLAG_SIGTRAP
-    // As in Linux without CONFIG_UNWIND_USER (all of arm64): the sample itself
-    // holds the user's frames and no PERF_RECORD_CALLCHAIN_DEFERRED follows.
-    | PERF_ATTR_FLAG_DEFER_CALLCHAIN
-    | PERF_ATTR_FLAG_DEFER_OUTPUT
-    // NARF does not execute nested guests and currently has no BPF VM or
-    // runtime kernel-symbol loader. These selectors therefore describe empty
-    // event domains, rather than requests whose records are being suppressed.
-    | PERF_ATTR_FLAG_EXCLUDE_GUEST
-    | PERF_ATTR_FLAG_EXCLUDE_HV
-    | PERF_ATTR_FLAG_KSYMBOL
-    | PERF_ATTR_FLAG_BPF_EVENT
-    // A record for each new cgroup ([`perf_event_cgroup`]).
-    | PERF_ATTR_FLAG_CGROUP
-    // Linux permits an MMAP2_BUILD_ID request to fall back to the inode
-    // layout when no build ID is available for a mapping.
-    | PERF_ATTR_FLAG_BUILD_ID
-    // `perf_event_set_clock` ([`PerfClock`]).
-    | PERF_ATTR_FLAG_USE_CLOCKID
-    // Accepted here and refused where `perf_event_alloc` refuses it: no NARF
-    // PMU has `PERF_PMU_CAP_AUX_OUTPUT`.
-    | PERF_ATTR_FLAG_AUX_OUTPUT
-    // precise_ip levels 1-2 (level 3 refused at open, above).
-    | (2 << 15);
-
-/// What only one architecture's PMUs implement: on arm64 an `exclude_host`
-/// event counts guests, of which there are none.
-#[cfg(target_arch = "aarch64")]
-const PERF_ATTR_ARCH_IMPLEMENTED: u64 = PERF_ATTR_FLAG_EXCLUDE_HOST;
-#[cfg(not(target_arch = "aarch64"))]
-const PERF_ATTR_ARCH_IMPLEMENTED: u64 = 0;
-
 const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
 const PERF_EVENT_IOC_REFRESH: u32 = 0x2402;
 const PERF_EVENT_IOC_RESET: u32 = 0x2403;
 const PERF_EVENT_IOC_PERIOD: u32 = 0x4008_2404;
 const PERF_EVENT_IOC_SET_OUTPUT: u32 = 0x2405;
+/// `_IOW('$', 6, char *)`
+const PERF_EVENT_IOC_SET_FILTER: u32 = 0x4008_2406;
 const PERF_EVENT_IOC_ID: u32 = 0x8008_2407;
 /// `_IOW('$', 8, __u32)` — attach a BPF program to this event.
 ///
@@ -2331,6 +1585,10 @@ const PERF_EVENT_IOC_SET_BPF: u32 = 0x4004_2408;
 const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
 const BPF_PROG_TYPE_TRACING: u32 = 26;
 const PERF_EVENT_IOC_PAUSE_OUTPUT: u32 = 0x4004_2409;
+/// `_IOWR('$', 10, struct perf_event_query_bpf *)`
+const PERF_EVENT_IOC_QUERY_BPF: u32 = 0xc008_240a;
+/// `_IOW('$', 11, struct perf_event_attr *)`
+const PERF_EVENT_IOC_MODIFY_ATTRIBUTES: u32 = 0x4008_240b;
 const PERF_IOC_FLAG_GROUP: usize = 1;
 const PERF_MMAP_PAGE_BYTES: usize = 4096;
 const PERF_MMAP_LOCK_OFFSET: usize = 8;
@@ -2425,32 +1683,6 @@ const PROT_WRITE: u32 = 2;
 const SIGIO_POLL_IN: u8 = 1;
 const SIGIO_POLL_ERR: u8 = 4;
 const SIGIO_POLL_HUP: u8 = 6;
-const PERF_SAMPLE_SUPPORTED: u64 = PERF_SAMPLE_IP
-    | PERF_SAMPLE_TID
-    | PERF_SAMPLE_TIME
-    | PERF_SAMPLE_ADDR
-    | PERF_SAMPLE_READ
-    | PERF_SAMPLE_CALLCHAIN
-    | PERF_SAMPLE_RAW
-    | PERF_SAMPLE_REGS_USER
-    | PERF_SAMPLE_STACK_USER
-    | PERF_SAMPLE_ID
-    | PERF_SAMPLE_CPU
-    | PERF_SAMPLE_PERIOD
-    | PERF_SAMPLE_STREAM_ID
-    | PERF_SAMPLE_IDENTIFIER
-    | PERF_SAMPLE_WEIGHT
-    | PERF_SAMPLE_DATA_SRC
-    | PERF_SAMPLE_TRANSACTION
-    | PERF_SAMPLE_PHYS_ADDR
-    | PERF_SAMPLE_DATA_PAGE_SIZE
-    | PERF_SAMPLE_CODE_PAGE_SIZE
-    | PERF_SAMPLE_CGROUP
-    | PERF_SAMPLE_REGS_INTR
-    | PERF_SAMPLE_BRANCH_STACK
-    | PERF_SAMPLE_AUX
-    | PERF_SAMPLE_WEIGHT_STRUCT;
-
 /// [`PerfEventFile::target_task`] of an event whose task context is gone while a
 /// task has its id: the main thread of a process that another thread's exec
 /// replaced, or one that went on to a program that is not dumpable
@@ -2495,7 +1727,15 @@ struct PerfEventFile {
     cpu_time: bool,
     inherited_tasks: IrqSafeSpinLock<InheritedTaskState>,
     lifecycle: IrqSafeSpinLock<()>,
+    /// The event counts, or would if it had its turn: it is on, and so is its
+    /// group's leader.
     enabled: AtomicBool,
+    /// `event->state >= PERF_EVENT_STATE_INACTIVE`: the event itself is on.
+    wanted: AtomicBool,
+    /// The CPU of this event of a CPU or a cgroup went down: the event is in no
+    /// context and in no group any more (`PERF_ATTACH_CONTEXT` is clear), so an
+    /// enable makes it count nothing.
+    detached: AtomicBool,
     scheduling_error: AtomicBool,
     /// Software and held-counter events: the raw count at enable.
     count_base: AtomicU64,
@@ -2506,12 +1746,18 @@ struct PerfEventFile {
     sched: IrqSafeSpinLock<SchedState<ArchCounter>>,
     multiplex_cursor: AtomicUsize,
     registered: AtomicBool,
+    /// Its entries in the lists of [`context`].
+    entries: context::Entries,
     /// Linux `event->lost_samples`: every record this event could not put in
     /// its ring, for `PERF_FORMAT_LOST`. The ring's own count of those not yet
     /// reported by a `PERF_RECORD_LOST` is [`PerfRing::lost`].
     lost_samples: AtomicU64,
     /// `event->clock`.
     clock: PerfClock,
+    /// `event->ns`.
+    ns: EventNs,
+    /// The debug register that a `PERF_TYPE_BREAKPOINT` event has reserved.
+    breakpoint: Option<breakpoint::Breakpoint>,
     /// `event->pending_kill`: the `si_code` of the SIGIO an overflow or a
     /// wakeup owes this event's `O_ASYNC` owners (`POLL_IN`, `POLL_HUP` when
     /// a refresh budget ran out, `POLL_ERR` for a pinned event that could not
@@ -2589,14 +1835,42 @@ struct PerfEventFile {
     /// runs in the dedicated consumer, where a BPF program can execute
     /// without inheriting NMI-safety constraints (spec §6.1).
     bpf_prog: IrqSafeSpinLock<Option<Arc<narf_bpf::prog::BpfProg>>>,
-    group_members: IrqSafeSpinLock<Vec<Weak<dyn FileOps>>>,
+    /// `event->sibling_list`. A sibling is in it until it goes away or leaves the
+    /// group ([`Self::detach_group`]).
+    group_members: IrqSafeSpinLock<Vec<Sibling>>,
     // A member keeps its leader's open-file description alive. The leader
     // holds only weak member links, so this cannot form a reference cycle.
     _group_leader: Option<Arc<dyn FileOps>>,
-    #[cfg(target_arch = "x86_64")]
-    pmu_counter: Option<narf_arch::x86_64::pmu::PmuCounter>,
+    /// `perf_group_detach`: this sibling has left its leader and is a group of
+    /// its own.
+    group_detached: AtomicBool,
+    /// `attr.enable_on_exec`, which the first exec takes
+    /// (`event_enable_on_exec`).
+    enable_on_exec: AtomicBool,
     #[cfg(target_arch = "aarch64")]
     pmu_event: Option<ArmEvent>,
+}
+
+/// An entry of [`PerfEventFile::group_members`].
+struct Sibling {
+    file: Weak<dyn FileOps>,
+    event: core::ptr::NonNull<PerfEventFile>,
+}
+
+// SAFETY: the event behind the pointer is shared between CPUs like any
+// `Arc<PerfEventFile>`, and is used only as `event` allows.
+unsafe impl Send for Sibling {}
+
+impl Sibling {
+    /// The sibling, for as long as the list stays locked. No reference is taken,
+    /// so an interrupt never has the last one.
+    fn event(&self) -> &PerfEventFile {
+        // SAFETY: `PerfEventFile::drop` takes the entry out before any of the
+        // event goes, unless `PerfEventFile::detach_group` has taken it out
+        // already: with the list locked, which it is while this entry is
+        // borrowed.
+        unsafe { self.event.as_ref() }
+    }
 }
 
 /// A ring buffer: Linux `struct perf_buffer`, the metadata page and then the
@@ -2841,9 +2115,7 @@ impl PerfRing {
 
 impl Drop for PerfRing {
     fn drop(&mut self) {
-        for frame in self.frames.drain(..) {
-            narf_memory::free_frame(frame);
-        }
+        perf_mmap::free_ring_frames(core::mem::take(&mut self.frames));
     }
 }
 
@@ -2861,7 +2133,28 @@ impl core::fmt::Debug for PerfEventFile {
 
 impl PerfEventFile {
     fn is_group_leader(&self) -> bool {
-        self._group_leader.is_none()
+        self._group_leader.is_none() || self.group_detached.load(Ordering::Acquire)
+    }
+
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    /// `__perf_remove_from_context` with `DETACH_GROUP`, for an event whose CPU
+    /// goes down: it is off and leaves its context and its group for good. Its
+    /// siblings are events of the same CPU, which go the same way.
+    fn detach(&self) {
+        loop {
+            self.disable();
+            // The samples it took are in its ring before it takes none.
+            flush_irq_samples();
+            let _lifecycle = self.lifecycle.lock();
+            if !self.enabled.load(Ordering::Acquire) {
+                self.detached.store(true, Ordering::Release);
+                break;
+            }
+        }
+        self.detach_group();
     }
 
     fn is_pinned(&self) -> bool {
@@ -2872,41 +2165,21 @@ impl PerfEventFile {
         self.attr.flags & PERF_ATTR_FLAG_EXCLUSIVE != 0
     }
 
+    /// Whether a counter of the event counts in the kernel, and in user space.
+    #[cfg(target_arch = "x86_64")]
     fn counts_kernel(&self) -> bool {
-        self.attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL == 0
+        counted_levels(&self.attr).0
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn counts_user(&self) -> bool {
-        self.attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER == 0
-    }
-
-    /// A system-wide `cpu-clock` that splits user from kernel time: the one
-    /// reader of [`cpu_user_time_ns`] (see `raw_count`).
-    fn reads_cpu_user_time(&self) -> bool {
-        self.attr.type_ == PERF_TYPE_SOFTWARE
-            && self.attr.config == PERF_COUNT_SW_CPU_CLOCK
-            && self.target_task() == u64::MAX
-            && (!self.counts_kernel() || !self.counts_user())
+        counted_levels(&self.attr).1
     }
 
     /// A hardware event whose counters live in `sched.slots` and come and go
-    /// with scheduling: every task hardware event and every core-PMU event of
-    /// a CPU context, but on x86 a sampling CPU event, which owns
-    /// `pmu_counter` from open to close instead.
+    /// with scheduling.
     fn is_slot_event(&self) -> bool {
-        !matches!(self.attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
-            && (self.target_task() != u64::MAX || !self.owns_counter())
-    }
-
-    /// Whether the event has the one counter it opened with (`pmu_counter`).
-    #[cfg(target_arch = "x86_64")]
-    fn owns_counter(&self) -> bool {
-        self.pmu_counter.is_some()
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    fn owns_counter(&self) -> bool {
-        false
+        !is_software_type(self.attr.type_)
     }
 
     /// The CPUs this event's PMU counts on (`hybrid_pmu->supported_cpus`).
@@ -2923,6 +2196,9 @@ impl PerfEventFile {
     }
 
     fn leader_event(&self) -> Option<&PerfEventFile> {
+        if self.group_detached.load(Ordering::Acquire) {
+            return None;
+        }
         self._group_leader.as_ref().and_then(as_perf_event)
     }
 
@@ -2954,33 +2230,70 @@ impl PerfEventFile {
             state.times.start_enabled(cpu, now);
         }
         if let Some(slot) = slot {
-            self.retire_slot(cpu, slot);
+            let counted = self.retire_slot(cpu, slot);
+            state.tasks.credit(task, counted);
             self.userpage_after_switch(&state, now);
+        }
+        if let Some(breakpoint) = &self.breakpoint {
+            state.tasks.credit(task, breakpoint.take_hits_on(cpu));
         }
     }
 
     /// Linux `event_sched_out` on the current CPU `cpu`: fold and release the
-    /// counter, back to INACTIVE.
-    fn event_sched_out(&self, cpu: usize) {
+    /// counter, back to INACTIVE. False, with nothing changed, if a lock that
+    /// takes is not free.
+    fn try_event_sched_out(&self, cpu: usize) -> bool {
+        let Some(mut state) = self.sched.try_lock() else {
+            return false;
+        };
+        if cpu != narf_lib::percpu::current_cpu() || state.slots[cpu].is_none() {
+            return true;
+        }
+        let Some(mapping) = self.mmap.try_lock() else {
+            return false;
+        };
         let now = narf_time::local_clock();
-        let mut state = self.sched.lock();
-        if cpu != narf_lib::percpu::current_cpu() {
-            return;
-        }
         if let Some(slot) = state.uninstall(cpu, now) {
-            self.retire_slot(cpu, slot);
-            self.userpage_after_switch(&state, now);
+            let counted = self.retire_slot(cpu, slot);
+            let task = state.ctx_task[cpu];
+            state.tasks.credit(task, counted);
+            if let Some(mapping) = mapping.as_ref() {
+                let count = self.count_accumulated.load(Ordering::Acquire);
+                self.write_userpage(mapping, &state, count, now);
+            }
         }
+        true
     }
 
-    /// Schedule the event out of the current CPU `cpu` after folding a
-    /// topdown group's metrics while its slots counter is still live.
-    fn sched_out_on(&self, cpu: usize) {
+    fn event_sched_out(&self, cpu: usize) {
+        cross_cpu::until(|| self.try_event_sched_out(cpu));
+    }
+
+    /// Schedule a disabled event out of the current CPU `cpu`, after folding a
+    /// topdown group's metrics while its slots counter is still live. "When
+    /// disabling a group leader, the whole group becomes ineligible to run, so
+    /// schedule out the full group" (`__perf_event_disable`): the siblings stay
+    /// INACTIVE. False if a lock that takes is not free; what is done by then
+    /// need not be done again.
+    fn try_group_sched_out(&self, cpu: usize) -> bool {
         #[cfg(target_arch = "x86_64")]
         if let Some(leader) = self.topdown_leader() {
-            leader.topdown_fold(cpu, false);
+            if !leader.try_topdown_fold(cpu, false) {
+                return false;
+            }
         }
-        self.event_sched_out(cpu);
+        if self.is_group_leader() {
+            let Some(members) = self.group_members.try_lock() else {
+                return false;
+            };
+            if !members
+                .iter()
+                .all(|member| member.event().try_event_sched_out(cpu))
+            {
+                return false;
+            }
+        }
+        self.try_event_sched_out(cpu)
     }
 
     /// Schedule the event in on the current CPU right away, the way
@@ -2988,6 +2301,11 @@ impl PerfEventFile {
     /// in. A member that cannot join its scheduled leader takes the whole
     /// group out and leaves it to the mux timer (`group_error`).
     fn sched_in_now(&self, cpu: usize, now: u64) {
+        // With the list of siblings locked, no call from another CPU takes the
+        // group out before all of it is on.
+        let group = self
+            .leader_event()
+            .map(|leader| leader.group_members.lock());
         let leader_slot = self
             .leader_event()
             .and_then(|leader| leader.sched.lock().slots[cpu]);
@@ -2996,63 +2314,56 @@ impl PerfEventFile {
         if !self.is_group_leader() && leader_slot.is_none() {
             return;
         }
-        if self.event_sched_in(cpu, leader_slot, now) {
+        let on = self.event_sched_in(cpu, leader_slot, now);
+        drop(group);
+        if on {
             // A leader going ACTIVE takes its already-enabled members with
             // it (`group_sched_in`); scheduling the leader alone leaves a
             // member enabled before it waiting for a pass that only visits
             // inactive leaders.
             if self.is_group_leader() {
-                let slot = self.sched.lock().slots[cpu];
                 let members = self.group_members.lock();
-                let mut failed = false;
-                for weak in members.iter() {
-                    let Some(file) = weak.upgrade() else {
-                        continue;
-                    };
-                    if let Some(event) = as_perf_event(&file) {
-                        failed = !event.event_sched_in(cpu, slot, now);
-                    }
-                    if failed {
-                        break;
-                    }
-                }
+                let slot = self.sched.lock().slots[cpu];
+                let failed = slot.is_some()
+                    && members
+                        .iter()
+                        .any(|member| !member.event().event_sched_in(cpu, slot, now));
                 drop(members);
                 if !failed {
                     return;
                 }
-                group_sched_out(self, cpu, false);
+                group_sched_out(self, cpu);
                 perf_mux_hrtimer_restart(cpu);
                 return;
             }
             return;
         }
         if let Some(leader) = self.leader_event() {
-            group_sched_out(leader, cpu, false);
+            group_sched_out(leader, cpu);
         }
         perf_mux_hrtimer_restart(cpu);
     }
 
     /// Linux `__perf_event_enable`: OFF -> INACTIVE in every context the
-    /// event lives in (`ctx_resched` there). A CPU context, or a task context
-    /// switched in on another CPU, is rescheduled by that CPU's mux timer,
-    /// which opens the enabled and running intervals together.
-    fn enable_contexts(&self, now: u64) {
+    /// event lives in, and `ctx_resched` there: at once on this CPU, and by its
+    /// mux timer on every other CPU that has one of those contexts switched in.
+    /// Returns those CPUs. With the event's lifecycle locked.
+    fn enable_contexts(&self, now: u64) -> CpuMask {
         let cpu = narf_lib::percpu::current_cpu();
         if self.target_task() == u64::MAX {
             let target = self.target_cpu as usize;
             if !self.is_slot_event() {
                 self.sched.lock().times.start_running(target, now);
-                return;
+                return CpuMask::EMPTY;
             }
+            self.sched.lock().times.start_enabled(target, now);
             if target == cpu {
-                self.sched.lock().times.start_enabled(cpu, now);
                 self.sched_in_now(cpu, now);
             }
             // The CPU context's own pass (ctx_resched there) also places
-            // what could not go on right now, and covers an enabling task
-            // that migrated off `target` meanwhile.
+            // what could not go on right now.
             perf_mux_kick(target);
-            return;
+            return CpuMask::single(target);
         }
         let task = current_task_id();
         // The enabling task runs here, so its context is switched in now
@@ -3070,14 +2381,12 @@ impl PerfEventFile {
             }
             let cpus = state.ctx_cpus();
             for ctx_cpu in cpus.iter() {
+                state.times.start_enabled(ctx_cpu, now);
                 if !self.is_slot_event() {
-                    state.times.start_enabled(ctx_cpu, now);
                     if sched::event_filter_match(self.target_cpu, &CpuMask::FULL, ctx_cpu) {
                         state.times.start_running(ctx_cpu, now);
                     }
-                } else if ctx_cpu == cpu {
-                    state.times.start_enabled(cpu, now);
-                } else {
+                } else if ctx_cpu != cpu {
                     remote.set(ctx_cpu);
                 }
             }
@@ -3090,9 +2399,52 @@ impl PerfEventFile {
         }
         // perf_cgroup_event_enable: "cpuctx->cgrp =
         // perf_cgroup_from_task(current, ctx)", on the event's CPU.
-        if self.is_cgroup_event() && self.target_cpu as usize != cpu {
-            perf_cgroup_kick(self.target_cpu as usize);
+        if self.is_cgroup_event() {
+            if self.target_cpu as usize != cpu {
+                perf_cgroup_kick(self.target_cpu as usize);
+                remote.set(self.target_cpu as usize);
+            }
+            return remote;
         }
+        remote | self.install_on_running(cpu)
+    }
+
+    /// The part of `perf_install_in_context` that finds the task: every other
+    /// CPU that runs one of the event's tasks without the event in its context
+    /// takes it in now, and not when the task is switched in next. The event is
+    /// published. Interrupts are masked, and `here` is this CPU.
+    ///
+    /// "This smp_mb() orders the task->perf_event_ctxp[] store with the
+    /// task_cpu() load, such that if the IPI then does not find the task
+    /// running, a future context switch of that task must observe the store."
+    /// Here every CPU is made to pass a barrier, and then asked what it runs.
+    fn install_on_running(&self, here: usize) -> CpuMask {
+        let mut asked = CpuMask::EMPTY;
+        let tasks = 1 + self.inherited_tasks.lock().live.len();
+        let clock = self.software_clock.is_some();
+        if !clock && self.sched.lock().ctx_cpus().count() >= tasks {
+            return asked;
+        }
+        // Not a CPU that only a test claims to be there.
+        let running =
+            (narf_lib::smp::online_bitmap() & narf_lib::smp::ever_online_bitmap()).without(here);
+        if running.is_empty() {
+            return asked;
+        }
+        narf_lib::smp::remote_barrier(&running);
+        for cpu in running.iter() {
+            let task = narf_scheduler::dbg_cpu_current_task(cpu);
+            if task == 0
+                || !self.is_on_task(task)
+                || (!clock && self.sched.lock().ctx_task[cpu] == task)
+            {
+                continue;
+            }
+            PERF_TASK_INSTALL[cpu].store(true, Ordering::Release);
+            perf_mux_kick(cpu);
+            asked.set(cpu);
+        }
+        asked
     }
 
     /// Linux `perf_event_read`: bring the count of every counter the event
@@ -3100,71 +2452,25 @@ impl PerfEventFile {
     /// (`smp_call_function_single(event->oncpu, __perf_event_read)`). Takes
     /// no lock across the cross-CPU call; call with none held.
     fn sync_counts(&self) {
-        #[cfg(target_arch = "x86_64")]
         self.on_counter_cpus(EventOp::Fold);
-        #[cfg(target_arch = "aarch64")]
-        self.for_each_counter(|slot| {
-            // A counter that was given back meanwhile has its count folded.
-            let _ = narf_arch::aarch64::pmu::update(&slot.counter);
-        });
     }
 
-    /// `__perf_event_disable` on every CPU still owning one of the event's
-    /// counters after `disable`. Call with no lock held.
+    /// `__perf_event_disable` on every CPU that still has the disabled event, or
+    /// the group it leads, on a counter. Call with no lock held but the
+    /// registry's.
     fn sched_out_everywhere(&self) {
-        #[cfg(target_arch = "x86_64")]
         self.on_counter_cpus(EventOp::SchedOut);
-        #[cfg(target_arch = "aarch64")]
-        self.for_each_counter(|slot| {
-            let cpu = slot.counter.cpu as usize;
-            if narf_arch::aarch64::pmu::stop(&slot.counter).is_err() {
-                // Given back already, or the CPU did not answer: its mux timer
-                // schedules a disabled event out.
-                perf_mux_kick(cpu);
-                return;
-            }
-            let now = narf_time::local_clock();
-            {
-                let mut state = self.sched.lock();
-                if state.slots[cpu] != Some(slot) {
-                    return;
-                }
-                let _ = state.uninstall(cpu, now);
-                self.retire_slot(cpu, slot);
-                self.userpage_after_switch(&state, now);
-            }
-            if self.enabled.load(Ordering::Acquire) {
-                // Enabled again in between.
-                perf_mux_kick(cpu);
-            }
-        });
     }
 
-    /// Call `op` with the counter the event has on each CPU, with no lock
-    /// held, so that it may call that CPU. The counter may be given back at
-    /// any time; its serial number then makes `op` find nothing.
-    #[cfg(target_arch = "aarch64")]
-    fn for_each_counter(&self, op: impl Fn(Slot<ArchCounter>)) {
-        let cpus = self.sched.lock().active_cpus();
-        for cpu in cpus.iter() {
-            let slot = self.sched.lock().slots[cpu];
-            if let Some(slot) = slot {
-                op(slot);
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
     fn on_counter_cpus(&self, op: EventOp) {
         if !self.is_slot_event() {
             return;
         }
         let cpus = self.sched.lock().active_cpus();
         for cpu in cpus.iter() {
-            let command = RemotePmuCommand::Event(self as *const Self as usize, op);
-            if remote_pmu_call(cpu, command).is_err() {
-                // No cross-CPU call on this APIC: the owner's mux timer
-                // schedules a disabled event out; a read sees the last fold.
+            if cross_cpu::event_function_call(cpu, self, op).is_err() {
+                // The CPU is off or does not answer. Its mux timer schedules a
+                // disabled event out; a read sees the last fold.
                 perf_mux_kick(cpu);
             }
         }
@@ -3176,9 +2482,20 @@ impl PerfEventFile {
 
     fn tracks_task(&self, task: u64) -> bool {
         if self.is_cgroup_event() {
-            return cgroup_has_task(self.cgroup_id, task);
+            return !self.is_detached() && cgroup_has_task(self.cgroup_id, task);
         }
         self.target_task() == task || self.inherited_tasks.lock().live.contains(&task)
+    }
+
+    /// Whether `task`'s context holds this event: the event of the task it was
+    /// opened for, until that is in `PERF_EVENT_STATE_EXIT`, or one that `task`
+    /// inherited. [`Self::tracks_task`] also names the exited task, for the
+    /// samples it took before.
+    fn is_on_task(&self, task: u64) -> bool {
+        if self.is_cgroup_event() || !self.exited.load(Ordering::Acquire) {
+            return self.tracks_task(task);
+        }
+        self.inherited_tasks.lock().live.contains(&task)
     }
 
     /// A `PERF_FLAG_PID_CGROUP` event of a cgroup below the root (see
@@ -3195,7 +2512,7 @@ impl PerfEventFile {
     /// (`perf_cgroup_attach` -> `perf_cgroup_switch`).
     fn in_task_ctx(&self, task: u64, cpu: usize, running: bool) -> bool {
         if !self.is_cgroup_event() {
-            return self.target_task() != u64::MAX && self.tracks_task(task);
+            return self.target_task() != u64::MAX && self.is_on_task(task);
         }
         if self.target_cpu < 0 || self.target_cpu as usize != cpu {
             return false;
@@ -3211,7 +2528,7 @@ impl PerfEventFile {
     /// task context of its own). A cgroup event never does: it belongs to
     /// a CPU, and its tasks only borrow it.
     fn owns_task_ctx(&self, task: u64) -> bool {
-        !self.is_cgroup_event() && self.tracks_task(task)
+        !self.is_cgroup_event() && self.is_on_task(task)
     }
 
     /// The software clock's interval key for `task`: a cgroup event keeps
@@ -3233,7 +2550,7 @@ impl PerfEventFile {
     fn takes_sideband(&self, task: u64, cpu: usize) -> bool {
         self.state_at_least_inactive()
             && (self.target_cpu < 0 || self.target_cpu as usize == cpu)
-            && (self.target_task() == u64::MAX || self.tracks_task(task))
+            && (self.target_task() == u64::MAX || self.is_on_task(task))
     }
 
     /// `event->state >= PERF_EVENT_STATE_INACTIVE`: enabled (not OFF), and
@@ -3241,7 +2558,9 @@ impl PerfEventFile {
     /// exited (EXIT) makes no more records of that task; one its children
     /// inherited stands for their INACTIVE or ACTIVE copies.
     fn state_at_least_inactive(&self) -> bool {
-        self.enabled.load(Ordering::Acquire) && !self.scheduling_error.load(Ordering::Acquire)
+        self.wanted.load(Ordering::Acquire)
+            && !self.scheduling_error.load(Ordering::Acquire)
+            && !self.is_detached()
     }
 
     /// `perf_event_task_match`: which events a `PERF_RECORD_FORK` or
@@ -3270,7 +2589,9 @@ impl PerfEventFile {
                 && self.tracks_task(task);
         }
         if self.target_task() == u64::MAX {
-            return self.target_cpu >= 0 && self.target_cpu as usize == source_cpu;
+            return self.target_cpu >= 0
+                && self.target_cpu as usize == source_cpu
+                && !self.is_detached();
         }
         self.tracks_task(task)
     }
@@ -3279,6 +2600,7 @@ impl PerfEventFile {
     /// `cgroup_id`, in which a sample was taken there.
     fn is_of_cgroup(&self, source_cpu: usize, cgroup_id: u64) -> bool {
         self.is_cgroup_event()
+            && !self.is_detached()
             && self.cgroup_id == cgroup_id
             && self.target_cpu >= 0
             && self.target_cpu as usize == source_cpu
@@ -3313,35 +2635,36 @@ impl PerfEventFile {
     }
 
     fn raw_count(&self) -> u64 {
+        if let Some(breakpoint) = &self.breakpoint {
+            return breakpoint.count();
+        }
         if self.attr.type_ == PERF_TYPE_SOFTWARE {
             if self.is_cgroup_clock() {
                 return self.sched.lock().times.read(narf_time::local_clock()).1;
             }
+            if self.is_detached() {
+                return 0;
+            }
             return match self.attr.config {
-                PERF_COUNT_SW_CPU_CLOCK => {
+                // cpu_clock_event_update and task_clock_event_update: the time
+                // that passed while the event was on its CPU, whatever ran
+                // there and whatever `exclude_user`, `exclude_kernel` and
+                // `exclude_idle` say. The clock of a CPU's context goes on
+                // for as long as the event is enabled.
+                PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK => {
                     if self.target_task() != u64::MAX {
                         self.task_software_count()
                     } else {
-                        let cpu = self.target_cpu as usize;
-                        let user = cpu_user_time_ns(cpu);
-                        let total = narf_time::local_clock()
-                            .saturating_sub(narf_scheduler::cpu_idle_ns(cpu));
-                        if !self.counts_kernel() {
-                            user
-                        } else if !self.counts_user() {
-                            total.saturating_sub(user)
-                        } else {
-                            total
-                        }
+                        narf_time::local_clock()
                     }
                 }
-                PERF_COUNT_SW_TASK_CLOCK => self.task_software_count(),
                 // Real per-CPU counters (`narf_lib::perf`). A CPU-wide event
                 // reads its CPU's counter through the same base/accumulated
                 // machinery as the clocks; a task-bound event reads 0 here
                 // because its occurrences are counted straight into
                 // `count_accumulated` by the phenomenon's hook (see
-                // `note_task_sw_event`).
+                // `note_task_sw_event`), and so are those of a CPU-wide event
+                // that leaves out a mode.
                 PERF_COUNT_SW_PAGE_FAULTS
                 | PERF_COUNT_SW_CONTEXT_SWITCHES
                 | PERF_COUNT_SW_CPU_MIGRATIONS
@@ -3349,7 +2672,7 @@ impl PerfEventFile {
                 | PERF_COUNT_SW_PAGE_FAULTS_MAJ
                 | PERF_COUNT_SW_ALIGNMENT_FAULTS
                 | PERF_COUNT_SW_CGROUP_SWITCHES => {
-                    if self.target_task() != u64::MAX {
+                    if self.target_task() != u64::MAX || excludes_a_mode(&self.attr) {
                         0
                     } else {
                         narf_lib::perf::snapshot_cpu_config(
@@ -3361,40 +2684,6 @@ impl PerfEventFile {
                 _ => 0,
             };
         }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(counter) = self.pmu_counter {
-            let period = self.sample_period.load(Ordering::Acquire);
-            // A live counter on a CPU in a PMI storm may not answer in
-            // time (#3131): the remote call returns Err instead of
-            // wedging, and a failed read must not panic the caller
-            // (`disable`/`enable`/`reset`/`read` all flow through here).
-            // Report the last value there is, and kick the owner's mux timer
-            // so the work is retried when the storm passes. A sampling
-            // counter keeps its count in memory, up to date as of its last
-            // overflow or stop; for any other it is `count_base`, so every
-            // caller's `raw - base` delta is exactly zero.
-            let live = if period != 0 {
-                sampling_count_on(counter).ok()
-            } else {
-                // Counting CPU events never own `pmu_counter` (open
-                // allocates it only for sampled CPU events), so this
-                // arm is latent today; keep it with the same fallback
-                // for the day one does.
-                read_pmu_on(counter).ok()
-            };
-            return match live {
-                Some(value) => value,
-                None => {
-                    let cpu = counter.cpu as usize;
-                    perf_mux_kick(cpu);
-                    if period != 0 {
-                        narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&counter))
-                    } else {
-                        self.count_base.load(Ordering::Acquire)
-                    }
-                }
-            };
-        }
         // A slot event's count is `count_accumulated` plus the unfolded
         // delta of its live counters (`live_local_delta`), never a raw
         // value. PERF_COUNT_SW_DUMMY is the only software event whose
@@ -3403,12 +2692,22 @@ impl PerfEventFile {
     }
 
     /// The not yet folded part of the count of the counter this event owns on
-    /// the current CPU (Linux `x86_perf_event_update` without the store).
-    fn live_local_delta(&self) -> u64 {
+    /// the current CPU (Linux `x86_perf_event_update` without the store); with
+    /// `task`, only of a counter that counts that task.
+    fn live_local_delta(&self, task: Option<u64>) -> u64 {
+        if let (Some(breakpoint), Some(task)) = (&self.breakpoint, task) {
+            // The hits that no task has been credited with yet.
+            let state = self.sched.lock();
+            return (state.ctx_task.iter().enumerate())
+                .filter(|&(_, &held)| held == task)
+                .map(|(cpu, _)| breakpoint.hits_on(cpu))
+                .fold(0, u64::wrapping_add);
+        }
         if !self.is_slot_event() {
             return 0;
         }
         let state = self.sched.lock();
+        let counts_it = |cpu: usize| task.is_none_or(|task| state.ctx_task[cpu] == task);
         #[cfg(target_arch = "x86_64")]
         if self.sample_period.load(Ordering::Acquire) != 0 {
             // A sampling counter keeps its count in memory: on another CPU as
@@ -3418,6 +2717,7 @@ impl PerfEventFile {
                 .iter()
                 .enumerate()
                 .filter_map(|(cpu, slot)| slot.as_ref().map(|slot| (cpu, slot)))
+                .filter(|&(cpu, _)| counts_it(cpu))
                 .map(|(cpu, slot)| {
                     narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&slot.counter))
                         .wrapping_sub(slot.prev)
@@ -3430,16 +2730,21 @@ impl PerfEventFile {
             // The interrupt of a counter keeps its count, so those of other
             // CPUs are right as of their last overflow or `sync_counts`.
             use narf_arch::aarch64::pmu;
-            state.slots.iter().flatten().fold(0, |sum: u64, slot| {
-                if slot.counter.cpu as usize == cpu {
-                    let _ = pmu::update(&slot.counter);
-                }
-                sum.wrapping_add(pmu::count(&slot.counter).wrapping_sub(slot.prev))
-            })
+            state
+                .slots
+                .iter()
+                .flatten()
+                .filter(|slot| counts_it(slot.counter.cpu as usize))
+                .fold(0, |sum: u64, slot| {
+                    if slot.counter.cpu as usize == cpu {
+                        let _ = pmu::update(&slot.counter);
+                    }
+                    sum.wrapping_add(pmu::count(&slot.counter).wrapping_sub(slot.prev))
+                })
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let Some(slot) = state.slots[cpu] else {
+            let Some(slot) = state.slots[cpu].filter(|_| counts_it(cpu)) else {
                 return 0;
             };
             if let Some(leader) = self.topdown_leader() {
@@ -3505,6 +2810,17 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
+        // With the lock, which a disable takes to find the counters after it has
+        // turned the event off, and which no call from the CPU that takes this
+        // one down comes between.
+        if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
+            return true;
+        }
+        // "if (!ctx->is_active) return;": `CPU_CTX_TASK` still names a task that
+        // left when it had no event, and which has got this one since.
+        if self.target_task() != u64::MAX && !state.ctx_in(cpu) {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -3531,7 +2847,7 @@ impl PerfEventFile {
         let sample_slot = x86_sample_slot(&counter);
         let sample_period = self.sample_period.load(Ordering::Acquire);
         if sample_period != 0 {
-            if ensure_pmi_route().is_err() {
+            if cross_cpu::ensure_pmi_route().is_err() {
                 // SAFETY: same current-CPU allocation.
                 unsafe { narf_arch::x86_64::pmu::release(counter) };
                 return false;
@@ -3573,9 +2889,9 @@ impl PerfEventFile {
     /// Fold the final value of a counter that just left `cpu` (the current
     /// CPU) and release it (`x86_pmu_del` -> `x86_pmu_stop` ->
     /// `x86_perf_event_update`). A topdown event's value was folded with its
-    /// group by `topdown_fold` before the group left.
+    /// group by `topdown_fold` before the group left. Returns what was folded.
     #[cfg(target_arch = "x86_64")]
-    fn retire_slot(&self, cpu: usize, slot: Slot<ArchCounter>) {
+    fn retire_slot(&self, cpu: usize, slot: Slot<ArchCounter>) -> u64 {
         let counter = slot.counter;
         let sample_slot = x86_sample_slot(&counter);
         let value = if self.sample_period.load(Ordering::Acquire) != 0 {
@@ -3602,23 +2918,41 @@ impl PerfEventFile {
         self.count_accumulated.fetch_add(value, Ordering::AcqRel);
         // SAFETY: current-CPU live allocation, released exactly once.
         unsafe { narf_arch::x86_64::pmu::release(counter) };
+        value
+    }
+
+    /// `__perf_event_read` on the current CPU `cpu`: bring the count of the
+    /// counter the event has here up to date, which [`Self::live_local_delta`]
+    /// reads from any CPU. False, with nothing changed, if a lock that takes is
+    /// not free.
+    #[cfg(target_arch = "aarch64")]
+    fn try_fold_on(&self, cpu: usize) -> bool {
+        let Some(state) = self.sched.try_lock() else {
+            return false;
+        };
+        if let Some(slot) = state.slots[cpu] {
+            let _ = narf_arch::aarch64::pmu::update(&slot.counter);
+        }
+        true
     }
 
     /// `__perf_event_read` on the current CPU `cpu`: fold the live delta of
-    /// the counter the event owns here into its count.
+    /// the counter the event owns here into its count. False, with nothing
+    /// changed, if a lock that takes is not free.
     #[cfg(target_arch = "x86_64")]
-    fn fold_on(&self, cpu: usize) {
+    fn try_fold_on(&self, cpu: usize) -> bool {
         if let Some(leader) = self.topdown_leader() {
             // intel_update_topdown_event on a read: fold, then reset.
-            leader.topdown_fold(cpu, true);
-            return;
+            return leader.try_topdown_fold(cpu, true);
         }
-        let mut state = self.sched.lock();
+        let Some(mut state) = self.sched.try_lock() else {
+            return false;
+        };
         if cpu != narf_lib::percpu::current_cpu() {
-            return;
+            return true;
         }
         let Some(slot) = state.slot_mut(cpu) else {
-            return;
+            return true;
         };
         let (now, delta) = if self.sample_period.load(Ordering::Acquire) != 0 {
             let now = narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&slot.counter));
@@ -3632,6 +2966,14 @@ impl PerfEventFile {
         };
         slot.prev = now;
         self.count_accumulated.fetch_add(delta, Ordering::AcqRel);
+        let task = state.ctx_task[cpu];
+        state.tasks.credit(task, delta);
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn topdown_fold(&self, cpu: usize, reset: bool) {
+        cross_cpu::until(|| self.try_topdown_fold(cpu, reset));
     }
 
     /// Linux `icl_update_topdown_event` for a slots leader with metric
@@ -3641,62 +2983,77 @@ impl PerfEventFile {
     /// A read (`reset`) then zeroes both registers and the saved pair; a
     /// schedule-out saves the pair instead (`update_saved_topdown_regs`),
     /// which [`Self::topdown_restore`] reloads at the next schedule-in.
+    /// False, with nothing changed, if a lock that takes is not free.
     #[cfg(target_arch = "x86_64")]
-    fn topdown_fold(&self, cpu: usize, reset: bool) {
+    fn try_topdown_fold(&self, cpu: usize, reset: bool) -> bool {
         use narf_arch::x86_64::pmu::topdown_delta;
+        /// PERF_METRICS has that many fields, and a CPU gives each to one event.
+        const METRICS: usize = 8;
         if !self.topdown_group.load(Ordering::Acquire) {
-            return;
+            return true;
         }
-        let state = self.sched.lock();
+        let Some(mut state) = self.sched.try_lock() else {
+            return false;
+        };
         if cpu != narf_lib::percpu::current_cpu() {
-            return;
+            return true;
         }
         let Some(slot) = state.slots[cpu] else {
-            return;
+            return true;
         };
+        let task = state.ctx_task[cpu];
+        let Some(members) = self.group_members.try_lock() else {
+            return false;
+        };
+        // The metric siblings that are on, each locked until its part is added.
+        let mut metrics = core::array::from_fn::<_, METRICS, _>(|_| None);
+        let mut found = 0;
+        for member in members.iter().map(Sibling::event) {
+            let Some(member_state) = member.sched.try_lock() else {
+                return false;
+            };
+            let Some(member_slot) = member_state.slots[cpu] else {
+                continue;
+            };
+            if member_slot.metric.is_none() {
+                continue;
+            }
+            if let Some(entry) = metrics.get_mut(found) {
+                *entry = Some((member, member_slot, member_state));
+                found += 1;
+            }
+        }
         // SAFETY: the leader's live slots counter of this CPU.
-        let Ok((slots, metrics)) = (unsafe { narf_arch::x86_64::pmu::read_topdown(&slot.counter) })
+        let Ok((slots, metric_bits)) =
+            (unsafe { narf_arch::x86_64::pmu::read_topdown(&slot.counter) })
         else {
-            return;
+            return true;
         };
         // A leaf lock: never held while another event's lock is taken, since
         // a metric sibling's live read takes it under its own `sched`.
         let (last_slots, last_metrics) = *self.topdown_saved.lock();
-        self.count_accumulated.fetch_add(
-            topdown_delta(&slot.counter, slots, metrics, last_slots, last_metrics),
-            Ordering::AcqRel,
-        );
-        let members = self.group_members.lock();
-        for weak in members.iter() {
-            let Some(file) = weak.upgrade() else {
-                continue;
-            };
-            if let Some(member) = as_perf_event(&file) {
-                if let Some(member_slot) = member.sched.lock().slots[cpu] {
-                    if member_slot.metric.is_some() {
-                        member.count_accumulated.fetch_add(
-                            topdown_delta(
-                                &member_slot.counter,
-                                slots,
-                                metrics,
-                                last_slots,
-                                last_metrics,
-                            ),
-                            Ordering::AcqRel,
-                        );
-                    }
-                }
-            }
-            irq_put(cpu, file);
+        let delta = topdown_delta(&slot.counter, slots, metric_bits, last_slots, last_metrics);
+        self.count_accumulated.fetch_add(delta, Ordering::AcqRel);
+        state.tasks.credit(task, delta);
+        for (member, member_slot, member_state) in metrics.iter_mut().flatten() {
+            let delta = topdown_delta(
+                &member_slot.counter,
+                slots,
+                metric_bits,
+                last_slots,
+                last_metrics,
+            );
+            member.count_accumulated.fetch_add(delta, Ordering::AcqRel);
+            member_state.tasks.credit(task, delta);
         }
-        drop(members);
         if reset {
             // SAFETY: the leader's live slots counter of this CPU.
             let _ = unsafe { narf_arch::x86_64::pmu::reset_topdown(&slot.counter) };
             *self.topdown_saved.lock() = (0, 0);
         } else {
-            *self.topdown_saved.lock() = (slots, metrics);
+            *self.topdown_saved.lock() = (slots, metric_bits);
         }
+        true
     }
 
     /// `icl_set_topdown_event_period` at schedule-in: reload the pair a
@@ -3759,6 +3116,17 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
+        // With the lock, which a disable takes to find the counters after it has
+        // turned the event off, and which no call from the CPU that takes this
+        // one down comes between.
+        if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
+            return true;
+        }
+        // "if (!ctx->is_active) return;": `CPU_CTX_TASK` still names a task that
+        // left when it had no event, and which has got this one since.
+        if self.target_task() != u64::MAX && !state.ctx_in(cpu) {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -3792,9 +3160,9 @@ impl PerfEventFile {
     }
 
     /// Fold the final value of a counter that just left `cpu` and release it
-    /// (`armpmu_del`), also when `cpu` is another CPU.
+    /// (`armpmu_del`), also when `cpu` is another CPU. Returns what was folded.
     #[cfg(target_arch = "aarch64")]
-    fn retire_slot(&self, cpu: usize, slot: Slot<ArchCounter>) {
+    fn retire_slot(&self, cpu: usize, slot: Slot<ArchCounter>) -> u64 {
         use narf_arch::aarch64::pmu;
         let counter = slot.counter;
         let _ = pmu::stop(&counter);
@@ -3807,10 +3175,83 @@ impl PerfEventFile {
         let value = pmu::count(&counter).wrapping_sub(slot.prev);
         self.count_accumulated.fetch_add(value, Ordering::AcqRel);
         pmu::release(counter);
+        value
     }
 
-    fn enable(&self) {
+    /// Whether the event cannot count now because its group's leader is off. An
+    /// event that has its counter from its group's scheduling has the leader's
+    /// wait built in.
+    fn waits_for_leader(&self) -> bool {
+        !self.is_slot_event()
+            && self
+                .leader_event()
+                .is_some_and(|leader| !leader.enabled.load(Ordering::Acquire))
+    }
+
+    /// Start or stop the members of this leader's group that follow it
+    /// ([`Self::waits_for_leader`]) and are enabled themselves. Returns the CPUs
+    /// that have been asked to take one in.
+    fn lead(&self, on: bool) -> CpuMask {
+        let mut asked = CpuMask::EMPTY;
+        if !self.is_group_leader() {
+            return asked;
+        }
+        for file in self.member_files() {
+            let Some(member) = as_perf_event(&file).filter(|member| !member.is_slot_event()) else {
+                continue;
+            };
+            if !on {
+                member.stop_counting();
+            } else if member.wanted.load(Ordering::Acquire) {
+                asked |= member.start_counting();
+            }
+        }
+        asked
+    }
+
+    /// `_perf_event_enable`. A member of a group is on from then on, but counts
+    /// only while its leader is on too (`__perf_effective_state`). Returns the
+    /// CPUs that have been asked to take the event in, for [`perf_mux_wait`].
+    /// Waits for none itself.
+    fn enable(&self) -> CpuMask {
+        self.wanted.store(true, Ordering::Release);
+        if self.waits_for_leader() {
+            self.scheduling_error.store(false, Ordering::Release);
+            self.publish_mmap_state();
+            return CpuMask::EMPTY;
+        }
+        let asked = self.start_counting();
+        if self.waits_for_leader() {
+            // The leader went off meanwhile and may not have seen this one.
+            self.stop_counting();
+        }
+        asked | self.lead(true)
+    }
+
+    /// `_perf_event_disable`, with what the group's leader keeps on: OFF
+    /// everywhere, and off every counter by the time this returns. A leader takes
+    /// its group off its counters. Call with no lock held but the registry's.
+    fn disable(&self) {
+        self.wanted.store(false, Ordering::Release);
+        self.stop_counting();
+        if self.is_slot_event() {
+            self.sched_out_everywhere();
+        }
+        self.lead(false);
+    }
+
+    /// The event counts from now on. The return value is that of
+    /// [`Self::enable`].
+    fn start_counting(&self) -> CpuMask {
         let _lifecycle = self.lifecycle.lock();
+        // __perf_event_enable: "if (event->state >= PERF_EVENT_STATE_INACTIVE ||
+        // event->state <= PERF_EVENT_STATE_ERROR) return;" once the event's task
+        // is gone: the event is in no context, where nothing would switch it out
+        // again. What children inherited is still switched on and off.
+        if self.is_event_hup() {
+            return CpuMask::EMPTY;
+        }
+        let mut asked = CpuMask::EMPTY;
         self.scheduling_error.store(false, Ordering::Release);
         if !self.enabled.swap(true, Ordering::AcqRel) {
             self.enabled_at
@@ -3818,99 +3259,61 @@ impl PerfEventFile {
             let raw = self.raw_count();
             let now = narf_time::local_clock();
             self.count_base.store(raw, Ordering::Release);
+            if let Some(breakpoint) = &self.breakpoint {
+                breakpoint.start();
+            }
+            // __perf_event_enable of an event that is in no context: its time
+            // goes on, and nothing else.
+            if self.is_detached() {
+                if self.target_task() == u64::MAX {
+                    let mut state = self.sched.lock();
+                    state.times.start_enabled(self.target_cpu as usize, now);
+                }
+                self.publish_mmap_state();
+                return CpuMask::EMPTY;
+            }
             if let Some(clock) = &self.software_clock {
                 clock.enable();
                 if self.target_task() == u64::MAX {
                     clock.start(self.target_cpu as usize, u64::MAX);
                 } else {
                     let cpu = narf_lib::percpu::current_cpu();
-                    if self.tracks_task(current_task_id())
+                    if self.is_on_task(current_task_id())
                         && (self.target_cpu < 0 || self.target_cpu as usize == cpu)
                     {
                         clock.start(cpu, self.clock_key(current_task_id()));
                     }
                 }
             }
-            // Arm/start failure must not leave the event
-            // claiming ENABLED with a counter that never
-            // started (#3578): roll back below and report
-            // the Linux ERROR state (scheduling_error, read
-            // as EOF) instead of a fabricated zero count.
-            // Only x86 has a counter to arm here.
-            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-            let mut arm_ok = true;
-            #[cfg(target_arch = "x86_64")]
-            {
-                if self.sample_period.load(Ordering::Acquire) != 0 {
-                    if let Some(counter) = self.pmu_counter {
-                        let cpu = counter.cpu as usize;
-                        publish_active_sample(cpu, x86_sample_slot(&counter), self);
-                        if arm_pmu_on(counter, self.period_state()).is_err() {
-                            clear_active_sample(cpu, x86_sample_slot(&counter), self);
-                            arm_ok = false;
-                        }
-                    }
-                }
-            }
-            if !arm_ok {
-                if let Some(clock) = &self.software_clock {
-                    clock.disable();
-                }
-                self.enabled.store(false, Ordering::Release);
-                self.scheduling_error.store(true, Ordering::Release);
-                self.publish_mmap_state();
-                return;
-            }
-            self.enable_contexts(now);
+            asked = self.enable_contexts(now);
             // A topdown group starts from zero (icl_set_topdown_event_period).
             #[cfg(target_arch = "x86_64")]
             self.topdown_reset(narf_lib::percpu::current_cpu());
         }
         self.publish_mmap_state();
+        asked
     }
 
-    /// Linux `__perf_event_disable`: OFF everywhere. The counter on this
-    /// CPU is folded and released now; one on another CPU by
-    /// [`Self::sched_out_everywhere`] (ioctl) or that CPU's mux timer.
-    fn disable(&self) {
+    /// The event counts no more. What of [`Self::disable`] this CPU does.
+    fn stop_counting(&self) {
         let _lifecycle = self.lifecycle.lock();
         if self.enabled.swap(false, Ordering::AcqRel) {
             self.disabled_at
                 .store(narf_time::local_clock(), Ordering::Release);
+            if let Some(breakpoint) = &self.breakpoint {
+                breakpoint.stop();
+            }
             if let Some(clock) = &self.software_clock {
                 clock.disable();
-            }
-            // A failed pause leaves the counter possibly
-            // still running while the event claims OFF
-            // (#3578): surface the ERROR state rather than
-            // a clean stop with a fabricated final count.
-            #[cfg(target_arch = "x86_64")]
-            if self.sample_period.load(Ordering::Acquire) != 0 {
-                if let Some(counter) = self.pmu_counter {
-                    match pause_pmu_on(counter) {
-                        Ok(state) => self.keep_period(state),
-                        // The overflow interrupt stops a counter that no event
-                        // has.
-                        Err(_) => self.scheduling_error.store(true, Ordering::Release),
-                    }
-                    clear_active_sample(counter.cpu as usize, x86_sample_slot(&counter), self);
-                }
             }
             let raw = self.raw_count();
             self.count_accumulated
                 .fetch_add(self.since_base(raw), Ordering::AcqRel);
             let now = narf_time::local_clock();
             let cpu = narf_lib::percpu::current_cpu();
-            let remote = {
-                let mut state = self.sched.lock();
-                state.times.stop_all(now);
-                state.active_cpus().without(cpu)
-            };
+            self.sched.lock().stop_all(now);
             if self.is_slot_event() {
-                self.sched_out_on(cpu);
-                for remote_cpu in remote.iter() {
-                    perf_mux_kick(remote_cpu);
-                }
+                cross_cpu::until(|| self.try_group_sched_out(cpu));
             }
         }
         self.publish_mmap_state();
@@ -3951,10 +3354,6 @@ impl PerfEventFile {
     /// The CPU of a counter the event has, and its sampling slot there. The
     /// first one if children that inherited the event run too.
     fn counter_in_use(&self, state: &SchedState<ArchCounter>) -> Option<(usize, usize)> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(counter) = &self.pmu_counter {
-            return Some((self.target_cpu as usize, sample_slot_of(counter)));
-        }
         state.slots.iter().enumerate().find_map(|(cpu, slot)| {
             slot.as_ref()
                 .map(|slot| (cpu, sample_slot_of(&slot.counter)))
@@ -3965,6 +3364,9 @@ impl PerfEventFile {
     fn with_budget<T>(&self, f: impl FnOnce(&AtomicU32) -> T) -> T {
         if let Some(clock) = &self.software_clock {
             return clock.with_limit(f);
+        }
+        if let Some(breakpoint) = &self.breakpoint {
+            return f(breakpoint.limit());
         }
         let state = self.sched.lock();
         let on_counter = self
@@ -4005,6 +3407,9 @@ impl PerfEventFile {
             return Err(FsError::InvalidData);
         }
         self.trace_meter.lock().set(value);
+        if let Some(breakpoint) = &self.breakpoint {
+            breakpoint.set_period(value);
+        }
         let cpus = {
             let state = self.sched.lock();
             if has_frequency {
@@ -4016,11 +3421,7 @@ impl PerfEventFile {
             // nothing of the old period, so a switch-in starts a new one.
             self.period_reset.store(true, Ordering::Release);
             self.sample_period_left.store(0, Ordering::Release);
-            if self.owns_counter() {
-                CpuMask::single(self.target_cpu as usize)
-            } else {
-                state.active_cpus()
-            }
+            state.active_cpus()
         };
         let frequency = if has_frequency { value } else { 0 };
         for cpu in cpus.iter() {
@@ -4070,7 +3471,7 @@ impl PerfEventFile {
         let cpu = narf_lib::percpu::current_cpu();
         #[cfg(target_arch = "x86_64")]
         {
-            self.fold_on(cpu);
+            cross_cpu::until(|| self.try_fold_on(cpu));
             self.topdown_reset(cpu);
         }
         #[cfg(target_arch = "aarch64")]
@@ -4095,7 +3496,15 @@ impl PerfEventFile {
                 self.count_base.store(running, Ordering::Release);
             }
         } else {
-            self.count_accumulated.store(0, Ordering::Release);
+            // `child_count`, what exited children counted, stays.
+            let kept = {
+                let mut state = self.sched.lock();
+                if let Some(breakpoint) = &self.breakpoint {
+                    breakpoint.forget_hits();
+                }
+                state.reset_tasks(narf_time::local_clock())
+            };
+            self.count_accumulated.store(kept, Ordering::Release);
             if self.enabled.load(Ordering::Acquire) {
                 self.count_base.store(self.raw_count(), Ordering::Release);
             }
@@ -4124,7 +3533,7 @@ impl PerfEventFile {
         let mut value = self.count_accumulated.load(Ordering::Acquire);
         let now = narf_time::local_clock();
         if self.is_slot_event() {
-            value = value.wrapping_add(self.live_local_delta());
+            value = value.wrapping_add(self.live_local_delta(None));
         } else if self.enabled.load(Ordering::Acquire) {
             value = value.wrapping_add(self.since_base(self.raw_count()));
         }
@@ -4147,10 +3556,20 @@ impl PerfEventFile {
     /// and what it says. `value` is the count a page without an `index`
     /// shows.
     fn update_userpage(&self, state: &SchedState<ArchCounter>, value: u64, now: u64) {
-        let mapping = self.mmap.lock();
-        let Some(mapping) = mapping.as_ref() else {
-            return;
-        };
+        if let Some(mapping) = self.mmap.lock().as_ref() {
+            self.write_userpage(mapping, state, value, now);
+        }
+    }
+
+    /// [`Self::update_userpage`] of the event's page `mapping`, whose slot is
+    /// locked.
+    fn write_userpage(
+        &self,
+        mapping: &PerfRing,
+        state: &SchedState<ArchCounter>,
+        value: u64,
+        now: u64,
+    ) {
         let (time_enabled, time_running) = state.times.read(now);
         // perf_event_index: the counter `RDPMC` reads while the event is
         // ACTIVE, and `offset` is `event->count - hw.prev_count` with it.
@@ -4340,8 +3759,25 @@ impl PerfEventFile {
         true
     }
 
+    /// `perf_event_pid` and `perf_event_tid`: the ids `pid` and `tid` as the pid
+    /// namespace of whoever opened the event has them, 0 for a task that is not
+    /// in it.
+    fn ids_in_ns(&self, pid: u32, tid: u32) -> (u32, u32) {
+        (self.ns.number(pid), self.ns.number(tid))
+    }
+
+    /// The size of the page that `address` lies in for `task`
+    /// (`perf_get_page_size`), 0 if none is there.
+    fn page_size_at(task: u64, address: u64) -> u64 {
+        narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
+            .or_else(|| (task == current_task_id()).then(narf_scheduler::current_address_space)?)
+            .and_then(|space| space.mapped_page_size(narf_memory::VirtAddr::new(address)))
+            .unwrap_or(0)
+    }
+
     /// `perf_prepare_sample` and `perf_output_sample` for a sample of `task`
-    /// taken in `context` on `source_cpu` at `now`.
+    /// taken in `context` on `source_cpu` at `now`. `raw` is the record of a
+    /// tracepoint.
     fn sample_record(
         &self,
         context: &SampledContext<'_>,
@@ -4352,6 +3788,7 @@ impl PerfEventFile {
         cgroup_id: u64,
     ) -> bool {
         let (pid, tid) = perf_task_identity(task);
+        let (pid, tid) = self.ids_in_ns(pid, tid);
         let sample_type = self.attr.sample_type;
         let regs_intr = context.regs_intr(&self.attr);
         let callchain = if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
@@ -4400,8 +3837,7 @@ impl PerfEventFile {
             push_u64(&mut record, now);
         }
         if sample_type & PERF_SAMPLE_ADDR != 0 {
-            // Counting PMUs do not report a sampled data address.
-            push_u64(&mut record, 0);
+            push_u64(&mut record, context.addr());
         }
         if sample_type & PERF_SAMPLE_ID != 0 {
             push_u64(&mut record, self.id);
@@ -4420,7 +3856,7 @@ impl PerfEventFile {
         // PERIOD precede READ and CALLCHAIN. Otherwise perf interprets a
         // sample period as the callchain length and rejects the record.
         if sample_type & PERF_SAMPLE_READ != 0 {
-            self.append_sample_read(&mut record);
+            self.append_sample_read(&mut record, task);
         }
         if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
             push_u64(&mut record, callchain_len as u64);
@@ -4432,11 +3868,13 @@ impl PerfEventFile {
             }
         }
         if sample_type & PERF_SAMPLE_RAW != 0 {
-            push_u32(&mut record, raw.len() as u32);
+            // perf_sample_save_raw_data: the padding counts in the size. A
+            // sample without raw data has a size of 4 and as many zeros.
+            let bytes = perf_raw_bytes(raw.len().max(1));
+            let end = record.len() + bytes;
+            push_u32(&mut record, bytes as u32 - 4);
             record.extend_from_slice(raw);
-            while record.len() & 7 != 0 {
-                record.push(0);
-            }
+            record.resize(end, 0);
         }
         if sample_type & PERF_SAMPLE_REGS_USER != 0 {
             if let Some((abi, state)) = context.regs_user() {
@@ -4452,8 +3890,7 @@ impl PerfEventFile {
         if sample_type & PERF_SAMPLE_STACK_USER != 0 {
             // What follows the dump: words, and the interrupted registers.
             let words = (sample_type
-                & (PERF_SAMPLE_BRANCH_STACK
-                    | PERF_SAMPLE_WEIGHT
+                & (PERF_SAMPLE_WEIGHT
                     | PERF_SAMPLE_DATA_SRC
                     | PERF_SAMPLE_TRANSACTION
                     | PERF_SAMPLE_REGS_INTR
@@ -4482,17 +3919,12 @@ impl PerfEventFile {
                 push_u64(&mut record, stack.len() as u64);
             }
         }
-        if sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
-            // Branch stack: nr entries. Without LBR/BRBE capture
-            // the stack is empty (nr=0) rather than fabricated;
-            // caps/branches stays 0 in sysfs to match.
-            push_u64(&mut record, 0);
-        }
-        if sample_type & PERF_SAMPLE_WEIGHT != 0 {
+        // PERF_SAMPLE_WEIGHT_TYPE: no NARF PMU weighs its samples.
+        if sample_type & (PERF_SAMPLE_WEIGHT | PERF_SAMPLE_WEIGHT_STRUCT) != 0 {
             push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_DATA_SRC != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, PERF_MEM_NA);
         }
         if sample_type & PERF_SAMPLE_TRANSACTION != 0 {
             push_u64(&mut record, 0);
@@ -4516,26 +3948,15 @@ impl PerfEventFile {
             push_u64(&mut record, cgroup_id);
         }
         if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, Self::page_size_at(task, context.addr()));
         }
         if sample_type & PERF_SAMPLE_CODE_PAGE_SIZE != 0 {
-            let page_size = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
-                .or_else(|| {
-                    (task == current_task_id()).then(narf_scheduler::current_address_space)?
-                })
-                .and_then(|space| {
-                    let ip = context.reported_ip(&self.attr);
-                    space.mapped_page_size(narf_memory::VirtAddr::new(ip))
-                })
-                .unwrap_or(0);
-            push_u64(&mut record, page_size);
-        }
-        if sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0 {
-            push_u64(&mut record, 0);
+            let ip = context.reported_ip(&self.attr);
+            push_u64(&mut record, Self::page_size_at(task, ip));
         }
         if sample_type & PERF_SAMPLE_AUX != 0 {
-            // AUX fragment size; no AUX trace substrate, so the
-            // fragment is empty (size 0) in every sample.
+            // perf_prepare_sample_aux: "if (!sampler) goto out;" and the size
+            // stays 0.
             push_u64(&mut record, 0);
         }
         let Ok(size) = u16::try_from(record.len()) else {
@@ -4546,59 +3967,6 @@ impl PerfEventFile {
         record[4..6].copy_from_slice(&misc.to_ne_bytes());
         record[6..8].copy_from_slice(&size.to_ne_bytes());
         self.push_record(&record, RecordIdentity { pid, tid, now })
-    }
-
-    fn append_sample_read(&self, payload: &mut Vec<u8>) {
-        let push = |payload: &mut Vec<u8>, value: u64| {
-            payload.extend_from_slice(&value.to_ne_bytes());
-        };
-        let (value, time_enabled, time_running) = self.snapshot();
-        let format = self.attr.read_format;
-        if format & PERF_FORMAT_GROUP != 0 {
-            let members = self.member_files();
-            push(payload, 1 + members.len() as u64);
-            if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
-                push(payload, time_enabled);
-            }
-            if format & PERF_FORMAT_TOTAL_TIME_RUNNING != 0 {
-                push(payload, time_running);
-            }
-            push(payload, value);
-            if format & PERF_FORMAT_ID != 0 {
-                push(payload, self.id);
-            }
-            if format & PERF_FORMAT_LOST != 0 {
-                push(payload, self.lost_samples.load(Ordering::Acquire));
-            }
-            for file in members {
-                let event = file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PerfEventFile>())
-                    .expect("perf group contains a non-perf member");
-                let (member_value, _, _) = event.snapshot();
-                push(payload, member_value);
-                if format & PERF_FORMAT_ID != 0 {
-                    push(payload, event.id);
-                }
-                if format & PERF_FORMAT_LOST != 0 {
-                    push(payload, event.lost_samples.load(Ordering::Acquire));
-                }
-            }
-        } else {
-            push(payload, value);
-            if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
-                push(payload, time_enabled);
-            }
-            if format & PERF_FORMAT_TOTAL_TIME_RUNNING != 0 {
-                push(payload, time_running);
-            }
-            if format & PERF_FORMAT_ID != 0 {
-                push(payload, self.id);
-            }
-            if format & PERF_FORMAT_LOST != 0 {
-                push(payload, self.lost_samples.load(Ordering::Acquire));
-            }
-        }
     }
 
     fn selected_task_time(&self, task: u64) -> u64 {
@@ -4726,14 +4094,36 @@ impl PerfEventFile {
 
     /// Publish what `perf_poll` would report now to the readiness cell and,
     /// with `wake`, wake its waiters whether or not that changed
-    /// (`wake_up_all(&event->waitq)`).
-    fn sync_poll(&self, wake: bool) {
-        const MASK: u32 =
-            narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR;
-        let level = self.poll_mask();
-        self.readiness.set(level, MASK & !level);
+    /// (`wake_up_all(&event->waitq)`). Returns the level.
+    fn sync_poll(&self, wake: bool) -> u32 {
+        let level = loop {
+            let level = self.poll_mask();
+            self.publish_poll(level, false);
+            // A wakeup, or an exit of the event's task, since the look may have
+            // been published before this older level: an epoll that is given
+            // the event now goes by the cell alone.
+            if self.poll_mask() == level {
+                break level;
+            }
+        };
         if wake {
-            self.readiness.notify(MASK);
+            self.readiness.notify(Self::POLL_LEVELS);
+        }
+        level
+    }
+
+    /// The bits that [`Self::readiness`] can have.
+    const POLL_LEVELS: u32 = narf_filesystem::POLL_IN
+        | narf_filesystem::POLL_RDNORM
+        | narf_filesystem::POLL_HUP
+        | narf_filesystem::POLL_ERR;
+
+    /// [`Self::sync_poll`] where `perf_poll` reports `level`. Looks at no other
+    /// event, so it may run in an interrupt and with the contexts locked.
+    fn publish_poll(&self, level: u32, wake: bool) {
+        self.readiness.set(level, Self::POLL_LEVELS & !level);
+        if wake {
+            self.readiness.notify(Self::POLL_LEVELS);
         }
     }
 
@@ -4794,6 +4184,7 @@ impl PerfEventFile {
     }
 
     fn comm_record(&self, pid: u32, tid: u32, comm: &str, exec: bool) -> bool {
+        let (pid, tid) = self.ids_in_ns(pid, tid);
         let mut record = Vec::with_capacity(64);
         record.extend_from_slice(&PERF_RECORD_COMM.to_ne_bytes());
         record.extend_from_slice(&0u16.to_ne_bytes());
@@ -4820,6 +4211,7 @@ impl PerfEventFile {
     /// about this event, made at `now` on `cpu` while `task` ran there.
     fn throttle_record(&self, record_type: u32, task: u64, now: u64, cpu: usize) -> bool {
         let (pid, tid) = perf_task_identity(task);
+        let (pid, tid) = self.ids_in_ns(pid, tid);
         let mut record = Vec::with_capacity(32 + SampleIdTrailer::MAX);
         record.extend_from_slice(&record_type.to_ne_bytes());
         record.extend_from_slice(&0u16.to_ne_bytes());
@@ -4836,6 +4228,7 @@ impl PerfEventFile {
     /// and padded with zeros to 8 bytes.
     #[cfg(feature = "cgroup")]
     fn cgroup_record(&self, pid: u32, tid: u32, id: u64, path: &[u8]) -> bool {
+        let (pid, tid) = self.ids_in_ns(pid, tid);
         let now = self.clock.now();
         let mut record = Vec::with_capacity(96 + path.len());
         record.extend_from_slice(&narf_linux_perf_uapi::PERF_RECORD_CGROUP.to_ne_bytes());
@@ -4852,7 +4245,10 @@ impl PerfEventFile {
             && self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
+    /// `perf_event_task_output`
     fn task_record(&self, record_type: u32, pid: u32, ppid: u32, tid: u32, ptid: u32) -> bool {
+        let (pid, tid) = self.ids_in_ns(pid, tid);
+        let (ppid, ptid) = self.ids_in_ns(ppid, ptid);
         let now = self.clock.now();
         let mut record = Vec::with_capacity(64);
         record.extend_from_slice(&record_type.to_ne_bytes());
@@ -4868,72 +4264,20 @@ impl PerfEventFile {
             && self.push_record(&record, RecordIdentity { pid, tid, now })
     }
 
-    fn mmap_record(&self, mapping: &PerfMapping<'_>) -> bool {
-        let executable = mapping.prot & 4 != 0;
-        if (executable && self.attr.flags & (PERF_ATTR_FLAG_MMAP | PERF_ATTR_FLAG_MMAP2) == 0)
-            || (!executable && self.attr.flags & PERF_ATTR_FLAG_MMAP_DATA == 0)
-        {
-            return false;
-        }
-
-        let mmap2 = self.attr.flags & PERF_ATTR_FLAG_MMAP2 != 0;
-        let record_type = if mmap2 {
-            PERF_RECORD_MMAP2
-        } else {
-            PERF_RECORD_MMAP
-        };
-        let now = self.clock.now();
-        let mut record = Vec::with_capacity(96);
-        record.extend_from_slice(&record_type.to_ne_bytes());
-        record.extend_from_slice(&0u16.to_ne_bytes());
-        record.extend_from_slice(&0u16.to_ne_bytes());
-        record.extend_from_slice(&mapping.pid.to_ne_bytes());
-        record.extend_from_slice(&mapping.tid.to_ne_bytes());
-        record.extend_from_slice(&mapping.addr.to_ne_bytes());
-        record.extend_from_slice(&mapping.len.to_ne_bytes());
-        record.extend_from_slice(&mapping.pgoff.to_ne_bytes());
-        if mmap2 {
-            // NARF currently has one VFS device namespace (dev 0:0) and no
-            // inode-generation counter. `ino` is the backing FileOps' stable
-            // filesystem identity, or zero for an anonymous/synthetic map.
-            record.extend_from_slice(&0u32.to_ne_bytes());
-            record.extend_from_slice(&0u32.to_ne_bytes());
-            record.extend_from_slice(&mapping.ino.to_ne_bytes());
-            record.extend_from_slice(&0u64.to_ne_bytes());
-            record.extend_from_slice(&mapping.prot.to_ne_bytes());
-            record.extend_from_slice(&mapping.flags.to_ne_bytes());
-        }
-        record.extend_from_slice(mapping.filename.as_bytes());
-        record.push(0);
-        while record.len() & 7 != 0 {
-            record.push(0);
-        }
-        self.append_sample_id(&mut record, mapping.pid, mapping.tid, now);
-        let misc = if executable {
-            0
-        } else {
-            PERF_RECORD_MISC_MMAP_DATA
-        };
-        let identity = RecordIdentity {
-            pid: mapping.pid,
-            tid: mapping.tid,
-            now,
-        };
-        Self::finish_record(&mut record, misc) && self.push_record(&record, identity)
-    }
-
     fn member_files(&self) -> Vec<Arc<dyn FileOps>> {
         self.group_members
             .lock()
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|sibling| sibling.file.upgrade())
             .collect()
     }
 
-    fn add_group_member(&self, member: &Arc<dyn FileOps>) {
-        let mut members = self.group_members.lock();
-        members.retain(|member| member.strong_count() != 0);
-        members.push(Arc::downgrade(member));
+    /// `event`, which the open file `file` is, joins this leader's group.
+    fn add_group_member(&self, file: &Arc<dyn FileOps>, event: &Arc<PerfEventFile>) {
+        self.group_members.lock().push(Sibling {
+            file: Arc::downgrade(file),
+            event: core::ptr::NonNull::from(&**event),
+        });
     }
 
     /// `perf_event_validate_size`: whether a read of any event of this
@@ -4951,22 +4295,64 @@ impl PerfEventFile {
                 .all(|member| fits(member.attr.read_format))
     }
 
-    fn for_group(&self, flags: usize, mut op: impl FnMut(&PerfEventFile)) -> Result<(), FsError> {
-        if flags & !PERF_IOC_FLAG_GROUP != 0 {
-            return Err(FsError::InvalidData);
+    /// `op` for the event, or with `PERF_IOC_FLAG_GROUP` for its whole group
+    /// from the leader on, whichever member it is (`perf_event_for_each`). No
+    /// other flag means anything.
+    fn for_group(&self, flags: usize, mut op: impl FnMut(&PerfEventFile)) {
+        if flags & PERF_IOC_FLAG_GROUP == 0 {
+            op(self);
+            return;
         }
-        op(self);
-        if flags & PERF_IOC_FLAG_GROUP != 0 {
-            for file in self.member_files() {
-                if let Some(event) = file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PerfEventFile>())
-                {
-                    op(event);
-                }
+        let leader = self.leader_event().unwrap_or(self);
+        op(leader);
+        for file in leader.member_files() {
+            if let Some(event) = as_perf_event(&file) {
+                op(event);
             }
         }
-        Ok(())
+    }
+
+    /// `perf_event_query_prog_array`: the ids of the programs on the event's
+    /// tracepoint, into a `struct perf_event_query_bpf`.
+    fn query_bpf(&self, uquery: u64) -> Result<u64, FsError> {
+        /// `BPF_TRACE_MAX_PROGS`
+        const MAX_PROGS: usize = 64;
+        if !attr_rules::perfmon_capable() {
+            return Err(FsError::OperationNotPermitted);
+        }
+        if self.attr.type_ != PERF_TYPE_TRACEPOINT {
+            return Err(FsError::InvalidData);
+        }
+        let mut head = [0u8; 8];
+        // SAFETY: copy_from_user validates and brackets the user pointer.
+        unsafe { copy_from_user(&mut head, uquery) }.map_err(|_| FsError::BadAddress)?;
+        let room = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if room > MAX_PROGS {
+            return Err(FsError::ArgumentListTooLong);
+        }
+        let mut ids: Vec<u32> = PERF_EVENT_REGISTRY
+            .lock()
+            .all()
+            .filter_map(Weak::upgrade)
+            .filter(|event| {
+                event.attr.type_ == PERF_TYPE_TRACEPOINT && event.attr.config == self.attr.config
+            })
+            .filter_map(|event| event.bpf_prog.lock().as_ref().map(|prog| prog.id))
+            .collect();
+        let count = ids.len();
+        // The rest of the array stays zero, as it was allocated.
+        ids.resize(room, 0);
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
+        // SAFETY: copy_to_user validates and brackets both user ranges.
+        unsafe {
+            copy_to_user(uquery + 4, &(count as u32).to_ne_bytes())
+                .and_then(|()| copy_to_user(uquery + 8, &bytes))
+        }
+        .map_err(|_| FsError::BadAddress)?;
+        if room != 0 && count > room {
+            return Err(FsError::NoSpace);
+        }
+        Ok(0)
     }
 
     fn push_word(buf: &mut [u8], cursor: &mut usize, value: u64) -> Result<(), FsError> {
@@ -4976,18 +4362,6 @@ impl PerfEventFile {
         *cursor = end;
         Ok(())
     }
-}
-
-struct PerfMapping<'a> {
-    pid: u32,
-    tid: u32,
-    addr: u64,
-    len: u64,
-    pgoff: u64,
-    ino: u64,
-    prot: u32,
-    flags: u32,
-    filename: &'a str,
 }
 
 /// `enum { … } fd_type` for `BPF_TASK_FD_QUERY`. NARF's
@@ -5049,14 +4423,21 @@ pub(crate) fn address_space_dropped(mm: u64) {
     let _ = mm;
 }
 
-/// The inode number of the file behind each of `mappings`, for [`on_exec`]. It
-/// looks the files up, which may wait for a disk or a server, so an exec does
-/// it before it takes `exec_update_lock`.
-pub(crate) fn exec_image_inodes(
+/// What the records of a new image's mappings say of the file behind one.
+#[derive(Debug, Default)]
+pub(crate) struct ImageFile {
+    ino: u64,
+    build_id: Option<BuildId>,
+}
+
+/// The file behind each of `mappings`, for [`on_exec`]. It looks the files up,
+/// which may wait for a disk or a server, so an exec does it before it takes
+/// `exec_update_lock`.
+pub(crate) fn exec_image_files(
     task: u64,
     mappings: &[crate::process::LoadedMapping],
     program_path: &str,
-) -> Vec<u64> {
+) -> Vec<ImageFile> {
     // No event can request sideband records. Avoid resolving every image
     // mapping through VFS on the ordinary exec path.
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
@@ -5067,23 +4448,19 @@ pub(crate) fn exec_image_inodes(
         .map(|mapping| {
             let filename = mapping.filename.as_deref().unwrap_or(program_path);
             if filename.starts_with('[') {
-                return 0;
+                return ImageFile::default();
             }
-            let path = crate::handlers::resolve_from_pin(task, filename);
-            narf_filesystem::registry()
-                .resolve_absolute(&path, |fs, rel| {
-                    crate::handlers::poll_blocking(narf_filesystem::resolve_async(fs.root(), rel))
-                })
-                .and_then(|result| result)
-                .and_then(Result::ok)
-                .map_or(0, |ops| ops.ino())
+            records::file_at(task, filename).map_or_else(ImageFile::default, |file| ImageFile {
+                ino: file.ino(),
+                build_id: records::build_id_of(&*file),
+            })
         })
         .collect()
 }
 
 /// Apply Linux `enable_on_exec` at the point a task commits a new image.
-/// `inodes` is what [`exec_image_inodes`] found; a mapping that it does not
-/// cover, because the first event is newer, is reported with inode 0.
+/// `files` is what [`exec_image_files`] found; a mapping that it does not cover,
+/// because the first event is newer, is reported with what the loader knew.
 ///
 /// Events are owned by the monitoring process but keyed by the target task,
 /// matching the way the upstream perf CLI opens events for its stopped child.
@@ -5093,7 +4470,7 @@ pub(crate) fn exec_image_inodes(
 pub(crate) fn on_exec(
     task: u64,
     mappings: &[crate::process::LoadedMapping],
-    inodes: &[u64],
+    files: &[ImageFile],
     program_path: &str,
 ) {
     // No event can request enable-on-exec or sideband records.
@@ -5108,47 +4485,38 @@ pub(crate) fn on_exec(
     let dumpable = crate::proc_task::dumpable(task);
     let parent = crate::handlers::parent_of_get(u64::from(pid));
     let parent_pid = parent.map_or(0, |parent| perf_task_identity(parent).0);
-    let cpu = narf_lib::percpu::current_cpu();
     let mut registry = PERF_EVENT_REGISTRY.lock();
-    // perf_event_exec (perf_event_remove_on_exec, perf_event_enable_on_exec)
-    // runs for the whole context before the COMM and the new image's MMAP
-    // records are made, so a group member enabled with its leader takes them
-    // whatever its place in the registry.
+    let cpu = narf_lib::percpu::current_cpu();
+    // perf_event_exec: perf_event_enable_on_exec and then
+    // perf_event_remove_on_exec, for the whole context, before the COMM record
+    // of the exec is made.
     let own: Vec<_> = registry
         .list(EventList::Task(task))
         .filter_map(Weak::upgrade)
         .collect();
     for event in &own {
-        if event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0 {
-            event.disable();
-            if unpublish_perf_event(event) {
+        event.enable_for_exec();
+    }
+    let removed =
+        |event: &&Arc<PerfEventFile>| event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0;
+    if own.iter().any(|event| removed(&event)) {
+        on_task_switch_tracked(task, false, cpu);
+        for event in own.iter().filter(removed) {
+            // DETACH_GROUP: its siblings that stay are events of their own.
+            if event.target_task() == task {
+                event.detach_group();
+            }
+            event.leave_task(&mut registry, task);
+            // With no child left that inherited it, nothing concerns the event
+            // any more.
+            if event.is_event_hup() && unpublish_perf_event(event) {
                 registry.remove(event);
             }
-            continue;
         }
-        if event.attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0 && event._group_leader.is_none() {
-            let _ = event.for_group(PERF_IOC_FLAG_GROUP, PerfEventFile::enable);
-        }
+        on_task_switch_tracked(task, true, cpu);
     }
+    // perf_event_comm, from `__set_task_comm`.
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
-        // The new image is mapped after `begin_new_exec` has ended the task's
-        // context.
-        if event.takes_sideband(task, cpu) && (dumpable || !event.owns_task_ctx(task)) {
-            for (index, loaded) in mappings.iter().enumerate() {
-                let mapping = PerfMapping {
-                    pid,
-                    tid,
-                    addr: loaded.addr,
-                    len: loaded.len,
-                    pgoff: loaded.pgoff,
-                    ino: inodes.get(index).copied().unwrap_or(0),
-                    prot: loaded.prot,
-                    flags: 2, // loader VMAs are MAP_PRIVATE
-                    filename: loaded.filename.as_deref().unwrap_or(program_path),
-                };
-                let _ = event.mmap_record(&mapping);
-            }
-        }
         if event.takes_sideband(task, cpu) && event.attr.flags & PERF_ATTR_FLAG_COMM != 0 {
             if let Some(comm) = comm.as_deref() {
                 let _ = event.comm_record(pid, tid, comm, true);
@@ -5160,9 +4528,33 @@ pub(crate) fn on_exec(
     if !dumpable {
         end_task_ctx(&mut registry, task, parent_pid);
     }
+    // The new image is mapped after `begin_new_exec`.
+    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
+        if !event.takes_sideband(task, cpu) {
+            continue;
+        }
+        for (index, loaded) in mappings.iter().enumerate() {
+            let file = files.get(index);
+            let mapping = PerfMapping {
+                pid,
+                tid,
+                addr: loaded.addr,
+                len: loaded.len,
+                pgoff: loaded.pgoff,
+                dev: loaded.device,
+                ino: file.map_or(loaded.inode, |file| file.ino),
+                prot: loaded.prot,
+                flags: 2, // loader VMAs are MAP_PRIVATE
+                filename: loaded.filename.as_deref().unwrap_or(program_path),
+                build_id: file.and_then(|file| file.build_id),
+            };
+            let _ = event.mmap_record(&mapping);
+        }
+    }
     // An event that has been closed meanwhile goes with the last of these.
     drop(registry);
     drop(own);
+    breakpoint::settle();
 }
 
 /// `perf_event_exit_task` for the current task `task`, which goes on without
@@ -5172,7 +4564,7 @@ pub(crate) fn on_exec(
 fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
     let cpu = narf_lib::percpu::current_cpu();
     let (pid, tid) = perf_task_identity(task);
-    switch_task_events(registry, task, false, cpu);
+    on_task_switch_tracked(task, false, cpu);
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.takes_sideband(task, cpu) && event.takes_task_records() {
             let _ = event.task_record(PERF_RECORD_EXIT, pid, parent_pid, tid, parent_pid);
@@ -5183,48 +4575,12 @@ fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
         .filter_map(Weak::upgrade)
         .collect();
     for event in &own {
-        registry.untrack(task, event.id);
-        if let Some(clock) = &event.software_clock {
-            clock.retire(task);
-        }
-        // A reader of the software clocks sees all of this or nothing.
-        let mut inherited = event.inherited_tasks.lock();
-        let registered = event.registered.load(Ordering::Acquire);
-        if event.target_task() == task {
-            if event.is_task_software_clock() && !inherited.target_software_retired {
-                inherited.retired_software_ns = inherited
-                    .retired_software_ns
-                    .wrapping_add(event.selected_task_time(task));
-                inherited.target_software_retired = true;
-            }
-            if registered {
-                perf_task_filter_add(DEAD_TASK);
-                perf_task_filter_remove(task);
-            }
-            event.target_task.store(DEAD_TASK, Ordering::Release);
-            if event.attr.type_ == PERF_TYPE_BREAKPOINT {
-                breakpoint_slot_release(task);
-            }
-            event.exited.store(true, Ordering::Release);
-        }
-        if let Some(index) = inherited.live.iter().position(|&live| live == task) {
-            if event.is_task_software_clock() {
-                inherited.retired_software_ns = inherited
-                    .retired_software_ns
-                    .wrapping_add(event.selected_task_time(task));
-            }
-            inherited.live.swap_remove(index);
-            if registered {
-                perf_task_filter_remove(task);
-            }
-        }
-        drop(inherited);
-        event.wakeup();
+        event.leave_task(registry, task);
     }
     drop(own);
     // A cgroup event is not the task's and counts on.
     if CGROUP_PERF_EVENTS.load(Ordering::Acquire) != 0 {
-        switch_task_events(registry, task, true, cpu);
+        on_task_switch_tracked(task, true, cpu);
     }
 }
 
@@ -5385,8 +4741,8 @@ fn perf_event_cgroup(cgroup: &Arc<narf_filesystem::cgroupfs::Cgroup>) {
     let path = &path.as_bytes()[..path.len().min(CGROUP_RECORD_PATH_MAX)];
     let task = current_task_id();
     let (pid, tid) = perf_task_identity(task);
-    let cpu = narf_lib::percpu::current_cpu();
     let registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.attr.flags & PERF_ATTR_FLAG_CGROUP != 0 && event.takes_sideband(task, cpu) {
             let _ = event.cgroup_record(pid, tid, cgroup.cgroup_id(), path);
@@ -5410,9 +4766,10 @@ pub(crate) fn on_comm(task: u64, comm: &str) {
     if perf_hook_idle(task) {
         return;
     }
+    drain_irq_samples();
     let (pid, tid) = perf_task_identity(task);
-    let cpu = narf_lib::percpu::current_cpu();
     let registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.takes_sideband(task, cpu) && event.attr.flags & PERF_ATTR_FLAG_COMM != 0 {
             let _ = event.comm_record(pid, tid, comm, false);
@@ -5420,74 +4777,34 @@ pub(crate) fn on_comm(task: u64, comm: &str) {
     }
 }
 
-/// Publish a mapping only after its PTE materialization has committed.
-pub(crate) fn on_mmap(task: u64, fd: i32, addr: u64, len: u64, pgoff: u64, prot: u32, flags: u32) {
-    // This hook is called after every successful mmap. With no perf event that
-    // it can concern, skip before allocating the anonymous filename, consulting
-    // the fd table, or taking the global registry lock.
-    if perf_hook_idle(task) {
-        return;
-    }
-    const MAP_SHARED: u32 = 0x01;
-    const MAP_PRIVATE: u32 = 0x02;
-    let (pid, tid) = perf_task_identity(task);
-    let file = if fd >= 0 {
-        fd::with_table(task, |table| {
-            let path = table
-                .description(fd as u32)
-                .and_then(|description| description.name())
-                .map(|name| alloc::string::String::from(&*name.path));
-            table.get(fd as u32).map(|entry| (entry.ops.ino(), path))
-        })
-        .flatten()
-    } else {
-        None
-    };
-    let (ino, filename) = match file {
-        Some((ino, Some(path))) => (ino, path),
-        Some((ino, None)) => (ino, alloc::string::String::from("//unknown")),
-        None => (0, alloc::string::String::from("//anon")),
-    };
-    let mapping = PerfMapping {
-        pid,
-        tid,
-        addr,
-        len,
-        pgoff,
-        ino,
-        prot,
-        // Linux records VMA semantics, not transient mmap request controls
-        // such as MAP_FIXED or MAP_ANONYMOUS.
-        flags: if flags & MAP_SHARED != 0 {
-            MAP_SHARED
-        } else {
-            MAP_PRIVATE
-        },
-        filename: &filename,
-    };
-    let cpu = narf_lib::percpu::current_cpu();
-    let registry = PERF_EVENT_REGISTRY.lock();
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
-        if event.takes_sideband(task, cpu) {
-            let _ = event.mmap_record(&mapping);
-        }
-    }
+/// [`on_clone`] for a child process that keeps the signal handlers.
+pub(crate) fn on_fork(parent_pid: u64, child_pid: u64, parent_tid: u64, child_tid: u64) {
+    on_clone(parent_pid, child_pid, parent_tid, child_tid, 0);
 }
 
-pub(crate) fn on_fork(parent_pid: u64, child_pid: u64, parent_tid: u64, child_tid: u64) {
+/// `perf_event_init_task` and `perf_event_fork` for a child made with
+/// `clone_flags`.
+pub(crate) fn on_clone(
+    parent_pid: u64,
+    child_pid: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    clone_flags: u64,
+) {
     if perf_hook_idle(parent_tid) {
         return;
     }
-    let cpu = narf_lib::percpu::current_cpu();
+    // What was sampled before comes before the record.
+    drain_irq_samples();
     let mut registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     let inheriting: Vec<_> = registry
         .list(EventList::Task(parent_tid))
         .filter_map(Weak::upgrade)
-        .filter(|event| {
-            event.owns_task_ctx(parent_tid) && event.attr.flags & PERF_ATTR_FLAG_INHERIT != 0
-        })
+        .filter(|event| event.owns_task_ctx(parent_tid) && event.is_inherited_by(clone_flags))
         .collect();
     for event in &inheriting {
+        event.sched.lock().tasks.follow(child_tid);
         let mut inherited = event.inherited_tasks.lock();
         if !inherited.live.contains(&child_tid) {
             inherited.live.push(child_tid);
@@ -5523,6 +4840,8 @@ pub(crate) fn on_fork(parent_pid: u64, child_pid: u64, parent_tid: u64, child_ti
     }
     drop(registry);
     drop(inheriting);
+    // perf_event_fork: "perf_event_namespaces(task);"
+    on_namespaces(child_tid);
 }
 
 /// The `si_code` of the SIGIO that the `O_ASYNC` owners of `ops`, a perf
@@ -5535,22 +4854,6 @@ pub(crate) fn take_pending_kill(ops: &dyn FileOps) -> Option<Option<u8>> {
     Some((kill != 0).then_some(kill))
 }
 
-/// Stop task-targeted events when the target process becomes group-dead.
-pub(crate) fn on_process_exit(pid: u64, _tid: u64) {
-    if TASK_BOUND_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let registry = PERF_EVENT_REGISTRY.lock();
-    for event in registry
-        .list(EventList::Process(pid))
-        .filter_map(Weak::upgrade)
-    {
-        if event._group_leader.is_none() {
-            let _ = event.for_group(PERF_IOC_FLAG_GROUP, PerfEventFile::disable);
-        }
-    }
-}
-
 /// The current task `task` execs and goes on as the task `leader`, the main
 /// thread of its process, which has exited (`crate::group_exec`). In Linux the
 /// thread takes over the main thread's ids only and keeps its perf context, so
@@ -5558,12 +4861,13 @@ pub(crate) fn on_process_exit(pid: u64, _tid: u64) {
 /// and must not count the new one.
 pub(crate) fn exec_transfer(task: u64, leader: u64) {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
+        renew_task_ctx(leader);
         return;
     }
     let mut registry = PERF_EVENT_REGISTRY.lock();
     // `task` runs here, and what is left of its run is not counted: the
     // counters are folded now, and start again when `leader` is switched in.
-    switch_task_events(&registry, task, false, narf_lib::percpu::current_cpu());
+    on_task_switch_tracked(task, false, narf_lib::percpu::current_cpu());
     // One that both threads track is here once.
     let tracked: BTreeMap<u64, Arc<PerfEventFile>> = [task, leader]
         .into_iter()
@@ -5573,6 +4877,13 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
         .collect();
     for event in tracked.values() {
         let target = event.target_task();
+        {
+            let mut state = event.sched.lock();
+            if target == leader {
+                state.tasks.rename(leader, DEAD_TASK);
+            }
+            state.tasks.rename(task, leader);
+        }
         // A reader of the software clocks sees all of this or nothing.
         let mut inherited = event.inherited_tasks.lock();
         let registered = event.registered.load(Ordering::Acquire);
@@ -5627,15 +4938,50 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
         }
     }
     PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
+    // An event that is opened on `leader` from here on is the new program's, and
+    // not one of those above.
+    renew_task_ctx(leader);
     drop(registry);
     drop(tracked);
 }
 
+/// The perf context of `task` was the old main thread's and ended with it. Its
+/// new thread has one that events can be opened in.
+fn renew_task_ctx(task: u64) {
+    let _ = crate::task::with_task_ref(task, |task| {
+        task.perf_exited.store(false, Ordering::SeqCst);
+    });
+}
+
+/// `perf_event_exit_task`: `do_exit` runs it before `exit_mm`, `exit_files` and
+/// `exit_notify`. So the events of a task are done with, and say so, before its
+/// files close and before its parent can see it exit. A task that never got to
+/// its own exit has this done by the observer of the end of a thread.
+///
+/// From here on the task takes no event (`TASK_TOMBSTONE`): one that is being
+/// opened for it either is seen below or sees that the task has exited.
+pub(crate) fn exit_task(pid: u64, tid: u64) {
+    let again =
+        crate::task::with_task_ref(tid, |task| task.perf_exited.swap(true, Ordering::SeqCst));
+    if again == Some(true) {
+        return;
+    }
+    // Pairs with the fence in `sys_perf_event_open`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    on_thread_exit(pid, tid);
+    // A cgroup event is not the task's: it counts the rest of the exit, until
+    // the task is switched out for good.
+    if CGROUP_PERF_EVENTS.load(Ordering::Acquire) != 0 && current_task_id() == tid {
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            // The task may have been switched out and in meanwhile.
+            on_task_switch_tracked(tid, false, cpu);
+            on_task_switch_tracked(tid, true, cpu);
+        });
+    }
+}
+
 pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
-    // A dead task's migration slot must not survive it: a recycled task id
-    // would otherwise inherit its CPU and count a spurious migration on its
-    // first switch-in. Cleared even with no live events, for the same reason.
-    clear_migration_slot(tid);
     if perf_hook_idle(tid) {
         return;
     }
@@ -5645,20 +4991,35 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
     // thread took come before that record, and before its events poll HUP.
     // "Report the task dead after unscheduling the events so that we won't get
     // any samples after PERF_RECORD_EXIT."
-    {
-        let registry = PERF_EVENT_REGISTRY.lock();
-        let cpu = narf_lib::percpu::current_cpu();
-        if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
-            switch_task_events(&registry, tid, false, cpu);
-        }
-    }
-    drain_irq_samples();
     let parent_pid = crate::handlers::parent_of_get(pid).unwrap_or(0);
     let exit_tid = perf_task_identity(tid).1;
-    let cpu = narf_lib::percpu::current_cpu();
-    let mut registry = PERF_EVENT_REGISTRY.lock();
+    // An exec has given the program to the main thread's task: in Linux the
+    // thread goes on, with the main thread's ids, and does not exit.
+    let goes_on = crate::group_exec::handed_over(tid);
+    let mut tries = 0;
+    let (mut registry, cpu) = loop {
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
+                on_task_switch_tracked(tid, false, cpu);
+            }
+        });
+        if perf_task_maybe_tracked(tid) {
+            // A drain elsewhere may have some of its samples in hand.
+            flush_irq_samples();
+        } else {
+            drain_irq_samples();
+        }
+        let registry = PERF_EVENT_REGISTRY.lock();
+        let cpu = narf_lib::percpu::current_cpu();
+        // Switched out and in meanwhile, the thread has its events back.
+        tries += 1;
+        if tries == 4 || CPU_CTX_TASK[cpu].load(Ordering::Acquire) != tid {
+            break (registry, cpu);
+        }
+    };
     for event in registry.visible_to(tid, cpu).filter_map(Weak::upgrade) {
-        if event.takes_sideband(tid, cpu) && event.takes_task_records() {
+        if !goes_on && event.takes_sideband(tid, cpu) && event.takes_task_records() {
             let _ = event.task_record(
                 PERF_RECORD_EXIT,
                 pid as u32,
@@ -5701,29 +5062,25 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
                     state.times.start_enabled(cpu, now);
                 }
                 if let Some(slot) = slot {
-                    if cfg!(target_arch = "aarch64") || cpu == narf_lib::percpu::current_cpu() {
-                        event.retire_slot(cpu, slot);
-                    } else {
-                        // What a sampling counter counted up to its last
-                        // overflow is in memory.
-                        #[cfg(target_arch = "x86_64")]
-                        if event.sample_period.load(Ordering::Acquire) != 0 {
-                            let count = narf_arch::x86_64::pmu::slot_count(
-                                cpu,
-                                x86_sample_slot(&slot.counter),
-                            );
-                            event
-                                .count_accumulated
-                                .fetch_add(count.wrapping_sub(slot.prev), Ordering::AcqRel);
-                        }
-                        clear_active_sample(cpu, sample_slot_of(&slot.counter), &event);
-                        release_slot_counter(cpu, slot.counter);
-                    }
+                    let counted = cross_cpu::retire_on(cpu, &event, slot);
+                    state.tasks.credit(tid, counted);
                     event.userpage_after_switch(&state, now);
+                }
+                if let Some(breakpoint) = &event.breakpoint {
+                    state.tasks.credit(tid, breakpoint.take_hits_on(cpu));
                 }
             }
             drop(state);
             left = true;
+        }
+        // Before the event forgets the task: no list of the task's names it from
+        // here on.
+        context::take_from_task(tid, event.id);
+        // sync_child_event, for one that this thread inherited: its
+        // PERF_RECORD_READ comes after the PERF_RECORD_EXIT.
+        let child = event.inherited_tasks.lock().live.contains(&tid);
+        if child {
+            event.sync_child(tid, pid as u32, exit_tid);
         }
         // perf_event_exit_event: the event opened on this thread is in
         // PERF_EVENT_STATE_EXIT from now on.
@@ -5772,6 +5129,9 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
             let _ = task.compare_exchange(tid, NO_TASK, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
+    drop(registry);
+    // The rest of the exit hits no breakpoint of the task's events.
+    breakpoint::settle_here();
 }
 
 fn record_pending_loss(cpu: usize, counters: u32) {
@@ -5875,13 +5235,67 @@ fn ensure_trace_observers() {
     }
 }
 
-fn deliver_sigtrap(event: &PerfEventFile, task: u64) {
-    if event.attr.flags & PERF_ATTR_FLAG_SIGTRAP == 0 {
-        return;
+/// Run `change`, which makes ptrace breakpoints of the thread `task`, with how
+/// many it can have beside the perf events that there are (`reserve_bp_slot`).
+/// `change` runs with a spinlock held that comes before the ptrace code's.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn with_room_for_ptrace_breakpoints<R>(task: u64, change: impl FnOnce(usize) -> R) -> R {
+    breakpoint::with_room_for_ptrace(task, change)
+}
+
+/// `hw_breakpoint_handler` for the perf breakpoints `numbers` of this CPU, which
+/// the running task hit in user mode with the registers `state`; `step` if a
+/// single step came with it. In the #DB handler with interrupts masked. Returns
+/// whether the task has to resume with RF set.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn on_user_breakpoints(
+    numbers: u8,
+    step: bool,
+    state: &narf_scheduler::UserState,
+) -> bool {
+    breakpoint::on_user_hits(numbers, step, state)
+}
+
+/// `hw_breakpoint_handler` for the perf breakpoints `numbers` of this CPU, which
+/// the kernel hit. In the #DB handler, within `with_interrupted_state` of what
+/// it interrupted, with no breakpoint armed.
+#[cfg(target_arch = "x86_64")]
+pub fn on_kernel_breakpoints(numbers: u8) {
+    breakpoint::on_kernel_hits(numbers);
+}
+
+/// `perf_sigtrap` for a sample of `event` about `task` and the address `addr`.
+fn deliver_sigtrap(event: &PerfEventFile, task: u64, addr: u64) {
+    if event.attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 {
+        let sig_data = event
+            .breakpoint
+            .as_ref()
+            .map_or(event.attr.sig_data, breakpoint::Breakpoint::sig_data);
+        send_sigtrap(task, addr, event.attr.type_, sig_data);
     }
+}
+
+/// `send_sig_perf`: a SIGTRAP with `si_addr`, `si_perf_type`, `si_perf_data` and
+/// `si_perf_flags`, which say whether the task had the signal blocked.
+fn send_sigtrap(task: u64, addr: u64, event_type: u32, sig_data: u64) {
     const SIGTRAP: u32 = 5;
     const TRAP_PERF: i32 = 6;
-    let info = crate::handlers::QueuedSiginfo::generic(TRAP_PERF, event.attr.sig_data, 0);
+    const TRAP_PERF_FLAG_ASYNC: u32 = 1;
+    let blocked = crate::handlers::signal_mask_of(task) & (1 << (SIGTRAP - 1)) != 0;
+    let flags = if blocked { TRAP_PERF_FLAG_ASYNC } else { 0 };
+    // `struct kernel_siginfo`: si_signo, si_errno, si_code, then the members of
+    // `_sigfault` with `_perf`.
+    let mut raw = [0u8; 48];
+    raw[..4].copy_from_slice(&SIGTRAP.to_ne_bytes());
+    raw[8..12].copy_from_slice(&TRAP_PERF.to_ne_bytes());
+    raw[16..24].copy_from_slice(&addr.to_ne_bytes());
+    raw[24..32].copy_from_slice(&sig_data.to_ne_bytes());
+    raw[32..36].copy_from_slice(&event_type.to_ne_bytes());
+    raw[36..40].copy_from_slice(&flags.to_ne_bytes());
+    let info = crate::handlers::QueuedSiginfo {
+        extra: crate::handlers::SiginfoExtra::Raw(raw),
+        ..crate::handlers::QueuedSiginfo::generic(TRAP_PERF, sig_data, 0)
+    };
     let info = crate::handlers::GroupSigInfo::Queued(info);
     let _ = crate::handlers::raise_thread_signal(task, SIGTRAP, info);
 }
@@ -5894,6 +5308,10 @@ struct Overflows {
     spent: u32,
     /// The period of each that ended.
     periods: [u64; SAMPLE_COUNTER_SLOTS],
+    /// `perf_sample_data::addr`
+    addr: u64,
+    /// Whose sample it is, if not the running task's.
+    task: Option<u64>,
 }
 
 impl Overflows {
@@ -5901,6 +5319,8 @@ impl Overflows {
         Self {
             counters: 0,
             spent: 0,
+            addr: 0,
+            task: None,
             periods: [0; SAMPLE_COUNTER_SLOTS],
         }
     }
@@ -6014,7 +5434,7 @@ fn capture_sample(
         return false;
     };
 
-    let task = crate::handlers::current_task_id();
+    let task = (overflows.task).unwrap_or_else(crate::handlers::current_task_id);
     pending.task.store(task, Ordering::Relaxed);
     pending
         .cgroup_id
@@ -6022,6 +5442,7 @@ fn capture_sample(
     pending
         .ip
         .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
+    pending.addr.store(overflows.addr, Ordering::Relaxed);
     pending
         .time
         .store(narf_time::local_clock(), Ordering::Relaxed);
@@ -6242,30 +5663,26 @@ fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
 /// `armpmu_event_set_period` -> `perf_event_update_userpage`: bring the pages
 /// of the events that user space reads on this CPU, `cpu`, up to date, before
 /// the interrupt that programmed their counters anew returns to it. When
-/// another CPU has the registry, which an interrupt must not wait for, the mux
-/// timer does it ([`perf_mux_pass`]).
+/// another CPU has one of the contexts, the mux timer does it
+/// ([`perf_mux_pass`]).
 #[cfg(target_arch = "aarch64")]
 fn refresh_user_pages(cpu: usize) {
     use narf_arch::aarch64::pmu;
     if !pmu::user_pages_stale(cpu) {
         return;
     }
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
+    let Some(contexts) = context::try_lock(cpu, task) else {
         perf_mux_kick(cpu);
         return;
     };
     if !pmu::take_user_pages(cpu) {
         return;
     }
-    let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
-    for weak in registry.visible_to(task, cpu) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        if event.user_read_cnt() && event_active_on_cpu(&event, cpu) {
+    for event in contexts.all() {
+        if event.user_read_cnt() && event_active_on_cpu(event, cpu) {
             event.publish_mmap_state();
         }
-        irq_put(cpu, event);
     }
 }
 
@@ -6292,44 +5709,23 @@ fn pmi_budget_spent() -> bool {
         .is_err()
 }
 
+/// The vector of the overflow interrupt, with its handlers installed by the
+/// first caller. For `perf_event_open`: allocates.
 #[cfg(target_arch = "x86_64")]
-fn ensure_pmi_route() -> Result<(), ()> {
-    ensure_pmi_route_on(narf_lib::percpu::current_cpu())
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
+fn ensure_pmi_vector() -> Result<u8, ()> {
     let mut slot = PMI_VECTOR.lock();
-    let vector = if let Some(vector) = *slot {
-        vector
-    } else {
-        let vector = narf_interrupts::vector::alloc_for_cpus().map_err(|_| ())?;
-        narf_interrupts::install_handler_named(vector, "perf-pmi", 0, pmi_handler);
-        PMI_VECTOR_NMI.store(vector, Ordering::Release);
-        // Before any CPU is routed: every LVT-PC is then programmed the same.
-        if narf_interrupts::add_nmi_handler(pmi_nmi_handler, 0).is_some() {
-            PMI_NMI.store(true, Ordering::Release);
-        }
-        *slot = Some(vector);
-        vector
-    };
-    drop(slot);
-    if cpu >= narf_lib::percpu::MAX_CPUS {
-        return Err(());
+    if let Some(vector) = *slot {
+        return Ok(vector);
     }
-    if PMI_ROUTED_CPUS.contains(cpu, Ordering::Acquire) {
-        return Ok(());
+    let vector = narf_interrupts::vector::alloc_for_cpus().map_err(|_| ())?;
+    narf_interrupts::install_handler_named(vector, "perf-pmi", 0, pmi_handler);
+    // Before any CPU is routed: every LVT-PC is then programmed the same.
+    if narf_interrupts::add_nmi_handler(pmi_nmi_handler, 0).is_some() {
+        PMI_NMI.store(true, Ordering::Release);
     }
-    match remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(vector)).map_err(|_| ())? {
-        RemotePmuReply::Result(result) => {
-            result.map_err(|_| ())?;
-            // A missing MMIO mapping must remain retryable. Concurrent first
-            // callers program the same vector before publishing success.
-            PMI_ROUTED_CPUS.set(cpu, Ordering::Release);
-            Ok(())
-        }
-        _ => unreachable!("route-PMI command returned the wrong reply"),
-    }
+    PMI_VECTOR_NMI.store(vector, Ordering::Release);
+    *slot = Some(vector);
+    Ok(vector)
 }
 
 /// Install [`pmi_handler`] on the vector of every PMU interrupt that firmware
@@ -6489,6 +5885,7 @@ pub(crate) fn drain_irq_samples() {
     if SAMPLE_DRAIN_CPUS.is_empty(Ordering::Acquire) {
         return;
     }
+    records::flush_bpf_notes();
     SAMPLE_DRAINERS.fetch_add(1, Ordering::AcqRel);
     let cpus = SAMPLE_DRAIN_CPUS.take(Ordering::AcqRel);
     if !cpus.is_empty() {
@@ -6541,7 +5938,12 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                             .now()
                             .saturating_sub(narf_time::monotonic_ns().saturating_sub(clock_time)),
                     };
-                    notify |= event.throttle_record(record_type, task, now, source_cpu);
+                    notify |= if record_type == PERF_RECORD_SWITCH {
+                        let misc = pending.counters.load(Ordering::Relaxed) as u16;
+                        event.switch_record(task, ip, misc, now, source_cpu)
+                    } else {
+                        event.throttle_record(record_type, task, now, source_cpu)
+                    };
                 }
                 pending.state.store(0, Ordering::Release);
                 continue;
@@ -6550,7 +5952,8 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let counters = pending.counters.load(Ordering::Relaxed);
             let spent = pending.spent.load(Ordering::Relaxed);
             // SAFETY: this consumer owns the acquired state-1 slot.
-            let context = unsafe { pending.context.view(source_cpu, ip) };
+            let context = unsafe { pending.context.view(source_cpu, ip) }
+                .with_addr(pending.addr.load(Ordering::Relaxed));
             // An event that was disabled since, or whose task has exited, still
             // gets the samples it took before.
             for slot in 0..SAMPLE_COUNTER_SLOTS {
@@ -6570,9 +5973,16 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                 };
                 // The counters keep the event's count themselves.
                 notify |= event.sample_record(&context, task, now, source_cpu, &[], cgroup_id);
-                deliver_sigtrap(&event, task);
+                let sent =
+                    (event.breakpoint.as_ref()).is_some_and(breakpoint::Breakpoint::take_signalled);
+                if !sent {
+                    deliver_sigtrap(&event, task, pending.addr.load(Ordering::Relaxed));
+                }
                 let budget_ended = spent & (1 << slot) != 0;
                 event.finish_overflow(budget_ended);
+                if budget_ended {
+                    breakpoint::settle();
+                }
                 notify |= budget_ended;
             }
             // SAFETY: this consumer owns the slot, and `context` is done with.
@@ -6624,6 +6034,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                     continue;
                 }
                 event.count_accumulated.fetch_add(1, Ordering::AcqRel);
+                event.credit(task, 1);
                 // An attached BPF program filters the sample. A non-zero return
                 // means "keep it", matching Linux, where a zero return from a
                 // perf-attached program drops the record.
@@ -6715,7 +6126,7 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
                 &[],
                 task_cgroup_id(task),
             );
-            deliver_sigtrap(&event, task);
+            deliver_sigtrap(&event, task, 0);
             if event.overflow() {
                 narf_net::readiness::bump_generation();
             }
@@ -6742,7 +6153,7 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
                 &[],
                 task_cgroup_id(task),
             );
-            deliver_sigtrap(event, task);
+            deliver_sigtrap(event, task, 0);
             if event.overflow() {
                 narf_net::readiness::bump_generation();
             }
@@ -6754,17 +6165,31 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
 }
 
 /// How many events a hook about `task` on `cpu` looks at: those of the task's
-/// own context, and with them those of the CPU's contexts. An entry whose event
-/// went while the registry was locked names none and is not counted
-/// ([`PERF_REGISTRY_STALE`]).
+/// own context, and with them those of the CPU's contexts.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn events_walked_for_test(task: u64, cpu: usize) -> (usize, usize) {
+    let contexts = context::lock(cpu, task);
+    (contexts.of_task().count(), contexts.all().count())
+}
+
+/// Run `f` while no one can have the registry of all events, with interrupts
+/// masked: what a hook does meanwhile, it does without.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn with_registry_locked_for_test(f: impl FnOnce()) {
     let registry = PERF_EVENT_REGISTRY.lock();
-    let live = |event: &&Weak<PerfEventFile>| event.strong_count() != 0;
-    (
-        registry.list(EventList::Task(task)).filter(live).count(),
-        registry.visible_to(task, cpu).filter(live).count(),
-    )
+    f();
+    drop(registry);
+}
+
+/// Whether an install for `task` on this CPU has to wait until the CPU is done
+/// with a switch ([`perf_task_install`]).
+#[cfg(feature = "kernel-test")]
+pub(crate) fn install_waits_for_test(task: u64) -> bool {
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let contexts = context::lock(cpu, task);
+        perf_task_install(cpu, task, &contexts, narf_time::local_clock())
+    })
 }
 
 /// How many siblings the group leader `fd_num` keeps an entry for.
@@ -6776,6 +6201,16 @@ pub(crate) fn group_entries_for_test(fd_num: u32) -> Option<usize> {
     })??;
     let entries = as_perf_event(&file)?.group_members.lock().len();
     Some(entries)
+}
+
+/// [`cross_cpu::locked_event_is_left_alone`] for the event `fd_num`.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn locked_event_is_left_alone_for_test(fd_num: u32) -> Option<bool> {
+    let owner = crate::handlers::current_task_id();
+    let file = fd::with_table(owner, |table| {
+        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+    })??;
+    as_perf_event(&file).map(cross_cpu::locked_event_is_left_alone)
 }
 
 /// Whether what `task` does concerns no event, so that its hooks take no lock.
@@ -6926,12 +6361,7 @@ fn perf_event_read_size(read_format: u64, siblings: usize) -> usize {
 }
 
 fn event_group_id(event: &PerfEventFile) -> u64 {
-    event
-        ._group_leader
-        .as_ref()
-        .and_then(|leader| leader.as_any())
-        .and_then(|any| any.downcast_ref::<PerfEventFile>())
-        .map_or(event.id, |leader| leader.id)
+    event.leader_event().map_or(event.id, |leader| leader.id)
 }
 
 fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
@@ -6940,74 +6370,46 @@ fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
 }
 
 fn event_active_on_cpu(event: &PerfEventFile, cpu: usize) -> bool {
-    if event.owns_counter() {
-        return event.enabled.load(Ordering::Acquire);
-    }
     event.sched.lock().slots[cpu].is_some()
 }
 
 /// Whether `leader`'s group still needs scheduling in on `cpu`: the leader
 /// is not ACTIVE there, or an enabled slot member is not (see
 /// [`sched::group_needs_sched_in`]).
-fn group_needs_sched_in(leader: &PerfEventFile, cpu: usize, in_irq: bool) -> bool {
+fn group_needs_sched_in(leader: &PerfEventFile, cpu: usize) -> bool {
     if !event_active_on_cpu(leader, cpu) {
         return true;
     }
-    let members = leader.group_members.lock();
-    let mut needs = false;
-    for weak in members.iter() {
-        let Some(file) = weak.upgrade() else {
-            continue;
-        };
-        if let Some(event) = as_perf_event(&file) {
-            needs |= sched::group_needs_sched_in(
-                true,
-                [(
-                    event.enabled.load(Ordering::Acquire)
-                        && event.is_slot_event()
-                        && sched::event_filter_match(event.target_cpu, &event.pmu_cpus(), cpu),
-                    event_active_on_cpu(event, cpu),
-                )],
-            );
-        }
-        if in_irq {
-            irq_put(cpu, file);
-        }
-        if needs {
-            break;
-        }
-    }
-    needs
+    leader.group_members.lock().iter().any(|member| {
+        let event = member.event();
+        sched::group_needs_sched_in(
+            true,
+            [(
+                event.enabled.load(Ordering::Acquire)
+                    && event.is_slot_event()
+                    && sched::event_filter_match(event.target_cpu, &event.pmu_cpus(), cpu),
+                event_active_on_cpu(event, cpu),
+            )],
+        )
+    })
 }
 
 /// Linux `group_sched_in`: the leader and its enabled siblings go on the PMU
 /// together or not at all (`group_error` schedules out what went on). An
 /// exclusive group needs a PMU no other group uses (`group_can_go_on`).
-fn group_sched_in(
-    leader: &PerfEventFile,
-    cpu: usize,
-    registry: &EventRegistry,
-    in_irq: bool,
-) -> bool {
+fn group_sched_in(leader: &PerfEventFile, cpu: usize, contexts: &context::Contexts) -> bool {
     debug_assert!(leader.is_group_leader());
     if EXCLUSIVE_PERF_EVENTS.load(Ordering::Acquire) != 0 {
         let exclusive = leader.is_exclusive();
         // The contexts switched in on `cpu` hold every event with a counter
         // there.
-        let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
-        for weak in registry.visible_to(task, cpu) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            let conflict = (exclusive || event.is_exclusive())
-                && event_group_id(&event) != leader.id
-                && event_active_on_cpu(&event, cpu);
-            if in_irq {
-                irq_put(cpu, event);
-            }
-            if conflict {
-                return false;
-            }
+        let conflict = contexts.all().any(|event| {
+            (exclusive || event.is_exclusive())
+                && event_group_id(event) != leader.id
+                && event_active_on_cpu(event, cpu)
+        });
+        if conflict {
+            return false;
         }
     }
 
@@ -7016,23 +6418,18 @@ fn group_sched_in(
     if !leader.event_sched_in(cpu, None, now) {
         return false;
     }
-    let leader_slot = leader.sched.lock().slots[cpu];
+    // With the list locked, no call from another CPU takes the group out before
+    // all of it is on.
     let members = leader.group_members.lock();
-    let mut failed = false;
-    for weak in members.iter() {
-        let Some(file) = weak.upgrade() else {
-            continue;
-        };
-        if let Some(event) = as_perf_event(&file) {
-            failed = !event.event_sched_in(cpu, leader_slot, now);
-        }
-        if in_irq {
-            irq_put(cpu, file);
-        }
-        if failed {
-            break;
-        }
+    let leader_slot = leader.sched.lock().slots[cpu];
+    if leader_slot.is_none() {
+        // "if (group_event->state == PERF_EVENT_STATE_OFF) return 0;": it was
+        // turned off meanwhile, and its siblings are not to count without it.
+        return true;
     }
+    let failed = members
+        .iter()
+        .any(|member| !member.event().event_sched_in(cpu, leader_slot, now));
     drop(members);
     if failed {
         // A member that could not get a counter must not kick an
@@ -7041,9 +6438,9 @@ fn group_sched_in(
         // full of leaders, every scheduling pass would otherwise flap
         // the leader out and back in while the member waits.
         if leader_was_active {
-            group_sched_out_members(leader, cpu, in_irq);
+            group_sched_out_members(leader, cpu);
         } else {
-            group_sched_out(leader, cpu, in_irq);
+            group_sched_out(leader, cpu);
         }
         return false;
     }
@@ -7055,29 +6452,16 @@ fn group_sched_in(
 /// Linux `group_sched_out`: fold and release the group's counters on this
 /// CPU, back to INACTIVE. A topdown group folds PERF_METRICS into its metric
 /// events before the slots counter goes away.
-fn group_sched_out(leader: &PerfEventFile, cpu: usize, in_irq: bool) {
-    #[cfg(target_arch = "x86_64")]
-    leader.topdown_fold(cpu, false);
-    group_sched_out_members(leader, cpu, in_irq);
-    leader.event_sched_out(cpu);
+fn group_sched_out(leader: &PerfEventFile, cpu: usize) {
+    cross_cpu::until(|| leader.try_group_sched_out(cpu));
 }
 
 /// Schedule out only `leader`'s members on `cpu`, leaving the leader on
 /// its counter.
-fn group_sched_out_members(leader: &PerfEventFile, cpu: usize, in_irq: bool) {
-    let members = leader.group_members.lock();
-    for weak in members.iter() {
-        let Some(file) = weak.upgrade() else {
-            continue;
-        };
-        if let Some(event) = as_perf_event(&file) {
-            event.event_sched_out(cpu);
-        }
-        if in_irq {
-            irq_put(cpu, file);
-        }
+fn group_sched_out_members(leader: &PerfEventFile, cpu: usize) {
+    for member in leader.group_members.lock().iter() {
+        member.event().event_sched_out(cpu);
     }
-    drop(members);
 }
 
 /// Which context a scheduling pass covers.
@@ -7091,10 +6475,6 @@ enum PassCtx {
 }
 
 impl PassCtx {
-    fn of(task: Option<u64>) -> Self {
-        task.map_or(Self::Cpu, Self::Task)
-    }
-
     fn contains(self, event: &PerfEventFile, cpu: usize) -> bool {
         match self {
             Self::Cpu => {
@@ -7114,24 +6494,14 @@ impl PassCtx {
 /// groups out, move the first to the tail with `rotate_ctx`, schedule in
 /// again) for one context on the current CPU. Groups failing
 /// `event_filter_match` (another CPU, a hybrid PMU not covering this CPU)
-/// stay INACTIVE without blocking the rest. Allocation-free; IRQ-safe locks
-/// only. Returns `rotate_necessary`.
-fn ctx_sched_pass(
-    cpu: usize,
-    task: Option<u64>,
-    registry: &EventRegistry,
-    rotate: bool,
-    in_irq: bool,
-) -> bool {
-    let ctx = PassCtx::of(task);
+/// stay INACTIVE without blocking the rest. `contexts` are those switched in on
+/// `cpu`, locked. Allocation-free; IRQ-safe locks only. Returns
+/// `rotate_necessary`.
+fn ctx_sched_pass(cpu: usize, ctx: PassCtx, contexts: &context::Contexts, rotate: bool) -> bool {
     let now = narf_time::local_clock();
-    let put = |event: Arc<PerfEventFile>| {
-        if in_irq {
-            irq_put(cpu, event);
-        }
-    };
     let eligible = |event: &PerfEventFile| {
         event.enabled.load(Ordering::Acquire)
+            && !event.is_detached()
             && event.is_slot_event()
             && event.is_group_leader()
             && ctx.contains(event, cpu)
@@ -7141,30 +6511,23 @@ fn ctx_sched_pass(
     // A CPU context is always switched in on its CPU: its enabled events are
     // INACTIVE (time_enabled advancing) whether or not they get a counter.
     if matches!(ctx, PassCtx::Cpu) {
-        for weak in registry.context(cpu, task) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
+        for event in contexts.of_cpu() {
             if event.enabled.load(Ordering::Acquire)
                 && event.is_slot_event()
-                && ctx.contains(&event, cpu)
+                && ctx.contains(event, cpu)
             {
                 event.sched.lock().times.start_enabled(cpu, now);
             }
-            put(event);
         }
     }
 
     // Pinned groups first; one that cannot go on is in ERROR, which read
     // reports as EOF (merge_sched_in -> PERF_EVENT_STATE_ERROR).
-    for weak in registry.context(cpu, task) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        if eligible(&event)
+    for event in contexts.events(ctx) {
+        if eligible(event)
             && event.is_pinned()
-            && group_needs_sched_in(&event, cpu, in_irq)
-            && !group_sched_in(&event, cpu, registry, in_irq)
+            && group_needs_sched_in(event, cpu)
+            && !group_sched_in(event, cpu, contexts)
             && !event.scheduling_error.swap(true, Ordering::AcqRel)
         {
             // merge_sched_in: PERF_EVENT_STATE_ERROR, "if
@@ -7173,44 +6536,30 @@ fn ctx_sched_pass(
             if event.has_fasync() {
                 event.pending_kill.store(SIGIO_POLL_ERR, Ordering::Release);
             }
-            event.sync_poll(true);
+            event.publish_poll(narf_filesystem::POLL_ERR, true);
         }
-        put(event);
     }
 
     let mut flexible = 0usize;
     let mut waiting = false;
     let mut anchor = None;
-    for weak in registry.context(cpu, task) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        if eligible(&event) && !event.is_pinned() {
+    for event in contexts.events(ctx) {
+        if eligible(event) && !event.is_pinned() {
             flexible += 1;
-            waiting |= group_needs_sched_in(&event, cpu, in_irq);
+            waiting |= group_needs_sched_in(event, cpu);
             if anchor.is_none() {
                 anchor = Some(event);
-                continue;
             }
         }
-        put(event);
     }
-    let Some(anchor) = anchor else {
+    let Some(anchor) = anchor.filter(|_| waiting) else {
         return false;
     };
-    if !waiting {
-        put(anchor);
-        return false;
-    }
     if rotate {
-        for weak in registry.context(cpu, task) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            if eligible(&event) && !event.is_pinned() && event_active_on_cpu(&event, cpu) {
-                group_sched_out(&event, cpu, in_irq);
+        for event in contexts.events(ctx) {
+            if eligible(event) && !event.is_pinned() && event_active_on_cpu(event, cpu) {
+                group_sched_out(event, cpu);
             }
-            put(event);
         }
         let cursor = anchor.multiplex_cursor.load(Ordering::Relaxed);
         anchor
@@ -7221,33 +6570,28 @@ fn ctx_sched_pass(
     // progress follows a task across CPUs; every CPU sees the same anchor
     // because the context's list keeps creation order.
     let start = anchor.multiplex_cursor.load(Ordering::Relaxed) % flexible;
-    put(anchor);
 
     let mut merge = FlexibleSchedIn::new();
     for pass in 0..2 {
         let mut ordinal = 0;
-        for weak in registry.context(cpu, task) {
+        for event in contexts.events(ctx) {
             if pass == 1 && ordinal == start {
                 break;
             }
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            if eligible(&event) && !event.is_pinned() {
+            if eligible(event) && !event.is_pinned() {
                 let selected = sched::rotated_pass_selects(pass, ordinal, start);
                 ordinal += 1;
-                if selected && group_needs_sched_in(&event, cpu, in_irq) {
+                if selected && group_needs_sched_in(event, cpu) {
                     // A waiting leader clears can_add_hw for later
                     // leaders, but a group whose leader is already
                     // ACTIVE still gets its member addition tried: the
                     // member needs one counter, not a rotation slot.
-                    let leader_active = event_active_on_cpu(&event, cpu);
+                    let leader_active = event_active_on_cpu(event, cpu);
                     merge.visit_member_addition(leader_active, || {
-                        group_sched_in(&event, cpu, registry, in_irq)
+                        group_sched_in(event, cpu, contexts)
                     });
                 }
             }
-            put(event);
         }
     }
     merge.rotate_necessary
@@ -7271,22 +6615,19 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    if CPU_USER_CLOCK_EVENTS.load(Ordering::Relaxed) != 0 {
-        account_cpu_user_switch(running);
-    }
     // Software counting events run before the task-bound early return:
     // CPU-wide events count untracked switches too. A switch-out is one
-    // context switch for the outgoing task / this CPU; a switch-in on a
-    // different CPU than the task's last switch-out is one migration.
+    // context switch for the outgoing task / this CPU; the first switch-in of
+    // a task that the scheduler has moved here is one migration, counted here
+    // (`task->sched_migrated` in `__perf_event_task_sched_in`).
     let cpu = narf_lib::percpu::current_cpu();
     if !running {
         narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CONTEXT_SWITCHES);
-        note_migration_switch_out(task, cpu);
-    } else {
-        note_migration_switch_in(task, cpu);
+    } else if narf_lib::perf::take_migration() {
+        narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CPU_MIGRATIONS);
     }
     note_cgroup_switch(task, running, cpu);
-    drain_deferred_drops(cpu);
+    records::on_switch(task, running, cpu);
     // `perf_sched_events`: per-CPU events (perf top / perf record -a) need no
     // context-switch work at all.
     if TASK_BOUND_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
@@ -7294,13 +6635,12 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
     }
     // `perf_event_task_sched_in/out` touch only a task with a perf context,
     // and `perf_cgroup_switch` only matters while a cgroup event exists.
-    if !perf_task_maybe_tracked(task) && CGROUP_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
-        if running {
-            PERF_LAST_SELECTED_TASK[cpu].store(task, Ordering::Relaxed);
-        }
-        return;
+    if perf_task_maybe_tracked(task) || CGROUP_PERF_EVENTS.load(Ordering::Relaxed) != 0 {
+        on_task_switch_tracked(task, running, cpu);
+    } else if running {
+        PERF_LAST_SELECTED_TASK[cpu].store(task, Ordering::Relaxed);
     }
-    on_task_switch_tracked(task, running, cpu);
+    breakpoint::on_switch(task, running, cpu);
 }
 
 /// The switch hook for a task some task-bound event may track: the exact walk
@@ -7308,20 +6648,16 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
 /// few loads.
 #[inline(never)]
 fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
-    let registry = PERF_EVENT_REGISTRY.lock();
-    if !registry.is_empty() {
-        switch_task_events(&registry, task, running, cpu);
-    }
+    switch_task_events(&context::lock(cpu, task), task, running, cpu);
 }
 
-/// Switch the context of `task` in or out on the current CPU `cpu`.
-fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: usize) {
+/// Switch the context of `task` in or out on the current CPU `cpu`. `contexts`
+/// are theirs.
+fn switch_task_events(contexts: &context::Contexts, task: u64, running: bool, cpu: usize) {
     let now = narf_time::local_clock();
+    let ctx = PassCtx::Task(task);
 
-    for weak in registry.context(cpu, Some(task)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.events(ctx) {
         let Some(clock) = &event.software_clock else {
             continue;
         };
@@ -7348,18 +6684,14 @@ fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: u
         // perf_event_context_sched_out: a topdown group folds PERF_METRICS
         // into its metric events while the slots counter is still live.
         #[cfg(target_arch = "x86_64")]
-        for weak in registry.context(cpu, Some(task)) {
-            if let Some(event) = weak.upgrade() {
-                if event.in_task_ctx(task, cpu, false) {
-                    event.topdown_fold(cpu, false);
-                }
+        for event in contexts.events(ctx) {
+            if event.in_task_ctx(task, cpu, false) {
+                event.topdown_fold(cpu, false);
             }
         }
-        for weak in registry.context(cpu, Some(task)) {
-            if let Some(event) = weak.upgrade() {
-                if event.in_task_ctx(task, cpu, false) {
-                    event.task_ctx_out(cpu, task, now);
-                }
+        for event in contexts.events(ctx) {
+            if event.in_task_ctx(task, cpu, false) {
+                event.task_ctx_out(cpu, task, now);
             }
         }
         let _ =
@@ -7369,86 +6701,34 @@ fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: u
 
     PERF_LAST_SELECTED_TASK[cpu].store(task, Ordering::Relaxed);
     CPU_CTX_TASK[cpu].store(task, Ordering::Release);
-    for weak in registry.context(cpu, Some(task)) {
-        if let Some(event) = weak.upgrade() {
-            if event.in_task_ctx(task, cpu, true) {
-                event.task_ctx_in(cpu, task, now);
-            }
+    for event in contexts.events(ctx) {
+        if event.in_task_ctx(task, cpu, true) {
+            event.task_ctx_in(cpu, task, now);
         }
     }
     // perf_event_context_sched_in -> ctx_sched_in in the context's current
     // (rotated) order. Only the mux timer rotates (perf_rotate_context);
     // a context switch does not.
-    if ctx_sched_pass(cpu, Some(task), registry, false, false) {
+    if ctx_sched_pass(cpu, ctx, contexts, false) {
         perf_mux_hrtimer_restart(cpu);
     }
 }
 
-fn account_cpu_user_switch(running: bool) {
-    let cpu = narf_lib::percpu::current_cpu();
-    let Some(depth) = CPU_USER_DEPTH.get(cpu) else {
-        return;
-    };
-    // Only this CPU writes its slice state. A slice opened in an earlier epoch
-    // lost its closing switch while the hook was gated off: drop it.
-    let epoch = CPU_USER_EPOCH.load(Ordering::Acquire);
-    if CPU_USER_SEEN_EPOCH[cpu].load(Ordering::Relaxed) != epoch {
-        depth.store(0, Ordering::Relaxed);
-        CPU_USER_SLICE_START_NS[cpu].store(0, Ordering::Relaxed);
-        CPU_USER_SEEN_EPOCH[cpu].store(epoch, Ordering::Release);
-        if !running {
-            return;
-        }
-    }
-    if running {
-        if depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            CPU_USER_SLICE_START_NS[cpu].store(narf_time::local_clock(), Ordering::Release);
-        }
-        return;
-    }
-    let mut current = depth.load(Ordering::Acquire);
-    while current != 0 {
-        match depth.compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) if current == 1 => {
-                let start = CPU_USER_SLICE_START_NS[cpu].swap(0, Ordering::AcqRel);
-                if start != 0 {
-                    CPU_USER_NS[cpu].fetch_add(
-                        narf_time::local_clock().saturating_sub(start),
-                        Ordering::AcqRel,
-                    );
-                }
-                return;
-            }
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
-    }
-}
-
-fn cpu_user_time_ns(cpu: usize) -> u64 {
-    let Some(total) = CPU_USER_NS.get(cpu) else {
-        return 0;
-    };
-    let mut value = total.load(Ordering::Acquire);
-    // A CPU that has not switched since the epoch began has no slice open in
-    // it; whatever its depth says belongs to an abandoned epoch.
-    let current_epoch =
-        CPU_USER_SEEN_EPOCH[cpu].load(Ordering::Acquire) == CPU_USER_EPOCH.load(Ordering::Acquire);
-    if current_epoch && CPU_USER_DEPTH[cpu].load(Ordering::Acquire) != 0 {
-        let start = CPU_USER_SLICE_START_NS[cpu].load(Ordering::Acquire);
-        if start != 0 {
-            value = value.saturating_add(narf_time::local_clock().saturating_sub(start));
-        }
-    }
-    value
-}
-
 impl Drop for PerfEventFile {
     fn drop(&mut self) {
-        if self.attr.type_ == PERF_TYPE_BREAKPOINT {
-            breakpoint_slot_release(self.target_task.load(Ordering::Acquire));
+        // First, for whoever walks the group may use the event until its entry
+        // is out ([`Sibling::event`]).
+        if let Some(leader) = self.leader_event() {
+            let this = core::ptr::from_ref(self);
+            leader
+                .group_members
+                .lock()
+                .retain(|member| !core::ptr::eq(member.event.as_ptr(), this));
         }
+        // Then for the hooks and the timer. No CPU gives the event a counter or
+        // starts its clock after this, or has its breakpoint once that goes, with
+        // the rest of the event.
+        context::forget(self);
         if self.attr.type_ == PERF_TYPE_TRACEPOINT && self.clock == PerfClock::Monotonic {
             MONOTONIC_TRACE_EVENTS.fetch_sub(1, Ordering::Relaxed);
         }
@@ -7456,44 +6736,15 @@ impl Drop for PerfEventFile {
             drop(clock);
         }
         // Linux `perf_remove_from_context` schedules the event out on every
-        // CPU it is active on. A counter here is released now. One on another
-        // CPU is too on arm64; on x86 it goes to that CPU's mux timer, because
-        // Drop may run under the registry lock, where the synchronous
-        // cross-CPU call of the x86 PMU could deadlock. The file's own counter
-        // follows the same rule below.
+        // CPU it is active on, and waits for each.
         let slots = self.sched.lock().slots.take_all();
         for (cpu, slot) in slots.iter().enumerate() {
             if let Some(slot) = *slot {
-                narf_lib::sync::without_interrupts(|| {
-                    clear_active_sample(cpu, sample_slot_of(&slot.counter), self);
-                    release_slot_counter(cpu, slot.counter);
-                });
+                cross_cpu::retire_on(cpu, self, slot);
             }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(counter) = self.pmu_counter {
-            // Same deferred path as the sched slots above, not the
-            // synchronous `release_pmu_on`: a counter owned by another CPU
-            // is parked for that CPU's mux timer, which releases it there.
-            // `release_slot_counter` still releases directly when the
-            // counter is on this CPU.
-            let cpu = counter.cpu as usize;
-            narf_lib::sync::without_interrupts(|| {
-                clear_active_sample(cpu, x86_sample_slot(&counter), self);
-                release_slot_counter(cpu, counter);
-            });
         }
         if unpublish_perf_event(self) {
             forget_perf_event(self);
-        }
-        // The leader's entry for a sibling keeps the sibling's memory, which
-        // is charged only as long as the event exists. A group walk that holds
-        // the list may be what drops the last sibling, so this does not wait;
-        // the next sibling to join takes out what is left.
-        if let Some(leader) = self.leader_event() {
-            if let Some(mut members) = leader.group_members.try_lock() {
-                members.retain(|member| member.strong_count() != 0);
-            }
         }
     }
 }
@@ -7520,85 +6771,58 @@ impl FileOps for PerfEventFile {
             if self.scheduling_error.load(Ordering::Acquire) {
                 return Ok(0);
             }
+            // perf_read_group: "struct perf_event *leader = event->group_leader"
             let format = self.attr.read_format;
-            let members = (format & PERF_FORMAT_GROUP != 0).then(|| self.member_files());
+            let (first, members) = if format & PERF_FORMAT_GROUP != 0 {
+                let leader = self.leader_event().unwrap_or(self);
+                (leader, leader.member_files())
+            } else {
+                (self, Vec::new())
+            };
+            // Linux caches this as event->read_size and rejects a short
+            // userspace buffer with ENOSPC before copying any words
+            // (kernel/events/core.c::__perf_read).
+            if buf.len() < perf_event_read_size(format, members.len()) {
+                return Err(FsError::NoSpace);
+            }
             // perf_read_group / perf_read_one -> perf_event_read: counters on
             // other CPUs are read there before the values are taken. Group
             // reads report the leader's times.
-            self.sync_counts();
-            for file in members.iter().flatten() {
-                if let Some(member) = as_perf_event(file) {
-                    member.sync_counts();
-                }
+            first.sync_counts();
+            for member in members.iter().filter_map(as_perf_event) {
+                member.sync_counts();
             }
-            let (value, time_enabled, time_running) = self.snapshot();
+            let (value, time_enabled, time_running) = first.snapshot();
             let mut cursor = 0;
-
-            // Linux caches this as event->read_size and rejects a short
-            // userspace buffer with ENOSPC before copying any words
-            // (kernel/events/core.c::__perf_read). Work out the complete
-            // record size up front so group reads are transactional too.
-            let timed_words = usize::from(format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0)
-                + usize::from(format & PERF_FORMAT_TOTAL_TIME_RUNNING != 0);
-            let per_event_words = 1
-                + usize::from(format & PERF_FORMAT_ID != 0)
-                + usize::from(format & PERF_FORMAT_LOST != 0);
-            let required_words = match &members {
-                Some(group_members) => {
-                    1 + timed_words + (1 + group_members.len()) * per_event_words
-                }
-                None => timed_words + per_event_words,
-            };
-            if buf.len() < required_words.saturating_mul(core::mem::size_of::<u64>()) {
-                return Err(FsError::NoSpace);
-            }
-
-            if let Some(members) = members {
-                Self::push_word(buf, &mut cursor, 1 + members.len() as u64)?;
-                if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
-                    Self::push_word(buf, &mut cursor, time_enabled)?;
-                }
-                if format & PERF_FORMAT_TOTAL_TIME_RUNNING != 0 {
-                    Self::push_word(buf, &mut cursor, time_running)?;
-                }
-                Self::push_word(buf, &mut cursor, value)?;
-                if format & PERF_FORMAT_ID != 0 {
-                    Self::push_word(buf, &mut cursor, self.id)?;
-                }
-                if format & PERF_FORMAT_LOST != 0 {
-                    Self::push_word(buf, &mut cursor, self.lost_samples.load(Ordering::Acquire))?;
-                }
-                for file in members {
-                    let event = file
-                        .as_any()
-                        .and_then(|any| any.downcast_ref::<PerfEventFile>())
-                        .ok_or(FsError::InvalidData)?;
-                    let (member_value, _, _) = event.snapshot();
-                    Self::push_word(buf, &mut cursor, member_value)?;
-                    if format & PERF_FORMAT_ID != 0 {
-                        Self::push_word(buf, &mut cursor, event.id)?;
-                    }
-                    if format & PERF_FORMAT_LOST != 0 {
-                        Self::push_word(
-                            buf,
-                            &mut cursor,
-                            event.lost_samples.load(Ordering::Acquire),
-                        )?;
-                    }
-                }
+            let mut push = |value: u64| Self::push_word(buf, &mut cursor, value);
+            let times = [
+                (PERF_FORMAT_TOTAL_TIME_ENABLED, time_enabled),
+                (PERF_FORMAT_TOTAL_TIME_RUNNING, time_running),
+            ];
+            let grouped = format & PERF_FORMAT_GROUP != 0;
+            if grouped {
+                push(1 + members.len() as u64)?;
             } else {
-                Self::push_word(buf, &mut cursor, value)?;
-                if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
-                    Self::push_word(buf, &mut cursor, time_enabled)?;
+                push(value)?;
+            }
+            for (bit, time) in times {
+                if format & bit != 0 {
+                    push(time)?;
                 }
-                if format & PERF_FORMAT_TOTAL_TIME_RUNNING != 0 {
-                    Self::push_word(buf, &mut cursor, time_running)?;
+            }
+            if grouped {
+                push(value)?;
+            }
+            let others = members.iter().filter_map(as_perf_event);
+            for (index, event) in core::iter::once(first).chain(others).enumerate() {
+                if index != 0 {
+                    push(event.snapshot().0)?;
                 }
                 if format & PERF_FORMAT_ID != 0 {
-                    Self::push_word(buf, &mut cursor, self.id)?;
+                    push(event.id)?;
                 }
                 if format & PERF_FORMAT_LOST != 0 {
-                    Self::push_word(buf, &mut cursor, self.lost_samples.load(Ordering::Acquire))?;
+                    push(event.lost_samples.load(Ordering::Acquire))?;
                 }
             }
             Ok(cursor)
@@ -7624,25 +6848,24 @@ impl FileOps for PerfEventFile {
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             PERF_EVENT_IOC_ENABLE => {
+                let mut asked = CpuMask::EMPTY;
                 self.for_group(arg, |event| {
                     // An overflow that ended a `PERF_EVENT_IOC_REFRESH` budget
                     // has disabled its event by now, not only stopped it.
-                    if event.enabled.load(Ordering::Acquire)
+                    if event.wanted.load(Ordering::Acquire)
                         && event.sample_period.load(Ordering::Acquire) != 0
                     {
                         flush_irq_samples();
                     }
-                    event.enable();
-                })?;
+                    asked |= event.enable();
+                });
+                breakpoint::settle();
+                perf_mux_wait(&asked);
                 Ok(0)
             }
             PERF_EVENT_IOC_DISABLE => {
-                // __perf_event_disable runs on the CPU owning each counter:
-                // read there, disable, then schedule out there. No lock is
-                // held across the cross-CPU calls.
-                self.for_group(arg, PerfEventFile::sync_counts)?;
-                self.for_group(arg, PerfEventFile::disable)?;
-                self.for_group(arg, PerfEventFile::sched_out_everywhere)?;
+                self.for_group(arg, PerfEventFile::disable);
+                breakpoint::settle();
                 flush_irq_samples();
                 Ok(0)
             }
@@ -7659,12 +6882,14 @@ impl FileOps for PerfEventFile {
                     let _lifecycle = self.lifecycle.lock();
                     self.with_budget(|limit| limit.fetch_add(arg as u32, Ordering::AcqRel));
                 }
-                self.enable();
+                let asked = self.enable();
+                breakpoint::settle();
+                perf_mux_wait(&asked);
                 Ok(0)
             }
             PERF_EVENT_IOC_RESET => {
-                self.for_group(arg, PerfEventFile::sync_counts)?;
-                self.for_group(arg, PerfEventFile::reset)?;
+                self.for_group(arg, PerfEventFile::sync_counts);
+                self.for_group(arg, PerfEventFile::reset);
                 Ok(0)
             }
             PERF_EVENT_IOC_PERIOD => {
@@ -7693,9 +6918,9 @@ impl FileOps for PerfEventFile {
             }
             PERF_EVENT_IOC_ID => {
                 // SAFETY: ioctl's user pointer is validated and SMAP-bracketed by
-                // copy_to_user; a bad pointer is reported as InvalidData/EINVAL.
+                // copy_to_user.
                 unsafe { copy_to_user(arg as u64, &self.id.to_ne_bytes()) }
-                    .map_err(|_| FsError::InvalidData)?;
+                    .map_err(|_| FsError::BadAddress)?;
                 Ok(0)
             }
             PERF_EVENT_IOC_PAUSE_OUTPUT => {
@@ -7721,34 +6946,28 @@ impl FileOps for PerfEventFile {
                 // it to a tracepoint it opened (`perf_event_open` takes no
                 // credential) and then fire it at will: each drain runs up to
                 // `DEFAULT_FUEL` instructions with IRQs masked and two locks
-                // held. The clear arm below is gated too, or an unprivileged
-                // holder of the *event* fd could silently remove a filter a
-                // privileged task installed.
+                // held.
                 if !crate::handlers::task_may_use_bpf() {
                     return Err(FsError::PermissionDenied);
                 }
-                // `arg` is a BPF program fd. Same shape as SET_OUTPUT above:
-                // resolve it in the caller's table and downcast.
-                if arg == usize::MAX || arg == u32::MAX as usize {
-                    *self.bpf_prog.lock() = None;
-                    return Ok(0);
-                }
-                // Linux permits SET_BPF only on tracepoint, kprobe and uprobe
-                // events. NARF has only the tracepoint type wired to its trace
-                // events, so anything else would attach a program that could
-                // never run — reported rather than accepted silently.
-                if self.attr.type_ != PERF_TYPE_TRACEPOINT {
-                    return Err(FsError::InvalidData);
-                }
+                // `bpf_prog_get(arg)`: EBADF for a bad descriptor, EINVAL for one
+                // of something else. The program stays until the event is freed.
                 let ops = fd::with_table(current_task_id(), |table| {
                     table.get(arg as u32).map(|entry| Arc::clone(&entry.ops))
                 })
                 .flatten()
-                .ok_or(FsError::InvalidData)?;
+                .ok_or(FsError::BadFd)?;
                 let prog = ops
                     .as_any()
                     .and_then(narf_bpf::prog_from_file_ops)
                     .ok_or(FsError::InvalidData)?;
+                // perf_event_set_bpf_handler for an event that is no
+                // tracepoint: "if (event->prog) return -EEXIST;", which none
+                // has, and then only a BPF_PROG_TYPE_PERF_EVENT program, a type
+                // that NARF does not load.
+                if self.attr.type_ != PERF_TYPE_TRACEPOINT {
+                    return Err(FsError::InvalidData);
+                }
                 // An atomic-context program only: the drain holds
                 // PERF_EVENT_REGISTRY, so a sleepable program would be
                 // awaiting with a lock held (spec §4.4).
@@ -7764,7 +6983,43 @@ impl FileOps for PerfEventFile {
                 ) {
                     return Err(FsError::InvalidData);
                 }
-                *self.bpf_prog.lock() = Some(prog);
+                // perf_event_attach_bpf_prog
+                let mut attached = self.bpf_prog.lock();
+                if attached.is_some() {
+                    return Err(FsError::AlreadyExists);
+                }
+                *attached = Some(prog);
+                Ok(0)
+            }
+            PERF_EVENT_IOC_SET_FILTER => {
+                user_string(arg as u64, PERF_MMAP_PAGE_BYTES)?;
+                // `ftrace_profile_set_filter`: NARF's trace events have no
+                // fields that a filter could name. No PMU has address filters
+                // (`has_addr_filter`), and any other event is EINVAL.
+                if self.attr.type_ == PERF_TYPE_TRACEPOINT {
+                    return Err(FsError::OperationNotSupported);
+                }
+                Err(FsError::InvalidData)
+            }
+            PERF_EVENT_IOC_QUERY_BPF => self.query_bpf(arg as u64),
+            PERF_EVENT_IOC_MODIFY_ATTRIBUTES => {
+                let attr = attr_rules::copy_attr(arg as u64).map_err(ioctl_error)?;
+                if attr.type_ != self.attr.type_ {
+                    return Err(FsError::InvalidData);
+                }
+                let Some(breakpoint) = &self.breakpoint else {
+                    return Err(FsError::OperationNotSupported);
+                };
+                // perf_event_modify_breakpoint
+                self.disable();
+                // No CPU has it while it changes.
+                breakpoint::settle();
+                let changed = breakpoint.modify(&self.attr, &attr);
+                if breakpoint.starts_enabled() {
+                    self.enable();
+                }
+                breakpoint::settle();
+                changed.map_err(ioctl_error)?;
                 Ok(0)
             }
             _ => Err(FsError::Unsupported),
@@ -7826,31 +7081,35 @@ impl FileOps for PerfEventFile {
         }
     }
 
-    /// `perf_poll`: `EPOLLHUP` once the event's task has gone and nothing
-    /// inherits it, or while no ring is attached; `EPOLLERR` for a pinned
-    /// event that could not go on; otherwise what `rb->poll` holds, which
-    /// this takes (`atomic_xchg(&rb->poll, 0)`): one `EPOLLIN` per wakeup of
-    /// the ring, not a level.
+    /// What `perf_poll` answers: `EPOLLHUP` once the event's task has gone and
+    /// nothing inherits it, or while no ring is attached; `EPOLLERR` for a
+    /// pinned event that could not go on; otherwise what `rb->poll` holds.
     ///
-    /// The ring is read under `event->mmap_mutex`, as Linux does ("Pin the
-    /// event->rb by taking event->mmap_mutex; otherwise
-    /// perf_event_set_output() can swizzle our rb and make us miss
-    /// wakeups."). A last unmap that finds the mutex held leaves the close
-    /// to the holder: until then the ring is still `event->rb`, as it is in
-    /// Linux while that close waits for the mutex, and the poll's unlock
-    /// takes it off.
+    /// This takes nothing and does not sleep. A `poll` that waits on several
+    /// files looks at each of them more than once before it returns, and only
+    /// what it returns may be taken ([`Self::acknowledge_poll_readiness`]).
+    /// The cell follows: another event on the ring may have taken
+    /// `rb->poll` since the cell was woken.
     fn poll_readiness(&self) -> u32 {
-        let events = self.poll_state().unwrap_or_else(|| {
-            let _mmap_mutex = self.lock_mmap();
-            self.event_rb().map_or(narf_filesystem::POLL_HUP, |ring| {
-                ring.poll.swap(0, Ordering::AcqRel)
-            })
-        });
-        // The cell keeps what the next poll would see, which taking
-        // `rb->poll`, or a close finished as the mutex went, may just have
-        // changed.
+        self.sync_poll(false)
+    }
+
+    /// The `atomic_xchg(&rb->poll, 0)` of `perf_poll`, once a caller gets the
+    /// `EPOLLIN`: one for each wakeup of the ring, and not a level. The
+    /// records of a wakeup that comes in between are in the ring before the
+    /// caller reads it. `EPOLLHUP` and `EPOLLERR` stay.
+    fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
+        const TAKEN: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+        if readiness & TAKEN == 0 || self.poll_state().is_some() {
+            return 0;
+        }
+        let Some(ring) = self.poll_rb() else {
+            return 0;
+        };
+        let taken = ring.poll.swap(0, Ordering::AcqRel);
+        // The cell keeps what the next poll would see.
         self.sync_poll(false);
-        events
+        taken
     }
 
     fn readiness_notifies(&self) -> bool {
@@ -7892,45 +7151,52 @@ impl FileOps for PerfEventFile {
     }
 }
 
-/// `CAP_PERFMON` (`include/uapi/linux/capability.h`), split out of
-/// `CAP_SYS_ADMIN` in Linux 5.8 so perf tooling need not hold total
-/// authority; `perfmon_capable()` accepts either.
-const CAP_PERFMON: u32 = 38;
-const CAP_SYS_ADMIN: u32 = 21;
-
-/// The paranoid half of Linux's `perf_check_permission`
-/// (`kernel/events/core.c`), as a pure predicate so the level table is
-/// testable without credentials:
-///
-/// * `perf_allow_kernel`: paranoid > 1 refuses a kernel-inclusive event;
-/// * `perf_allow_cpu`: paranoid > 0 refuses a CPU-wide event (no task:
-///   `pid == -1`, or a cgroup event, which lives in its CPU's context);
-/// * `perf_allow_tracepoint`: paranoid > -1 refuses `PERF_SAMPLE_RAW`.
-///
-/// `perfmon_capable()` bypasses all three. The ptrace-access half for a
-/// named task is checked at the call site, where the target is known.
-fn perf_paranoid_denied(
-    paranoid: i32,
-    perfmon_capable: bool,
-    cpu_wide: bool,
-    exclude_kernel: bool,
-    sample_raw: bool,
-) -> bool {
-    if perfmon_capable {
-        return false;
+/// An errno of a step that `perf_event_open` and an ioctl share, as the ioctl's.
+fn ioctl_error(errno: i64) -> FsError {
+    match errno {
+        EFAULT => FsError::BadAddress,
+        E2BIG => FsError::ArgumentListTooLong,
+        EACCES => FsError::PermissionDenied,
+        EPERM => FsError::OperationNotPermitted,
+        EOPNOTSUPP => FsError::OperationNotSupported,
+        ENOSPC => FsError::NoSpace,
+        _ => FsError::InvalidData,
     }
-    (!exclude_kernel && paranoid > 1) || (cpu_wide && paranoid > 0) || (sample_raw && paranoid > -1)
 }
 
-/// Whether the samples of an event tell kernel addresses even if it excludes
-/// the kernel, so that `perf_event_open` asks for `perf_allow_kernel`: the
-/// kernel's part of a call chain, and physical addresses.
-fn samples_kernel_addresses(attr: &PerfEventAttr) -> bool {
-    (attr.sample_type & PERF_SAMPLE_CALLCHAIN != 0
-        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL == 0)
-        || attr.sample_type & PERF_SAMPLE_PHYS_ADDR != 0
+/// `strndup_user`: the bytes at `address` up to their NUL, which has to be among
+/// the first `limit`.
+fn user_string(address: u64, limit: usize) -> Result<Vec<u8>, FsError> {
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let mut byte = [0u8; 1];
+        // SAFETY: copy_from_user validates and brackets the user pointer.
+        unsafe { copy_from_user(&mut byte, address.wrapping_add(bytes.len() as u64)) }
+            .map_err(|_| FsError::BadAddress)?;
+        if byte[0] == 0 {
+            return Ok(bytes);
+        }
+        bytes.push(byte[0]);
+    }
+    Err(FsError::InvalidData)
 }
 
+/// The value of one step of `perf_event_open`, or its errno as the syscall's
+/// result.
+macro_rules! open_try {
+    ($ctx:ident, $step:expr) => {
+        match $step {
+            Ok(value) => value,
+            Err(errno) => {
+                $ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    };
+}
+
+/// `perf_event_open(2)`. The checks and lookups are made in Linux's order, so
+/// that of several things wrong with a call the same one is reported.
 pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let attr_ptr = ctx.args().arg0;
     let pid = ctx.args().arg1 as i32;
@@ -7951,172 +7217,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     }
     let cgroup = flags & PERF_FLAG_PID_CGROUP != 0;
 
-    if attr_ptr == 0 {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
-    }
-
-    let mut attr = PerfEventAttr::default();
-
-    // We need to read the size first (u32 at offset 4).
-    let mut size: u32 = 0;
-    // SAFETY: getting mutable slice of local size variable
-    let size_slice =
-        unsafe { core::slice::from_raw_parts_mut(&mut size as *mut u32 as *mut u8, 4) };
-
-    // SAFETY: `size_slice` is a 4-byte view of the local `size` u32 (live for this
-    // call); `attr_ptr` is the user-supplied pointer and was checked non-null above.
-    // `copy_from_user` validates the user range and SMAP-brackets the read, so a bad
-    // user address yields Err rather than faulting the kernel.
-    if unsafe { copy_from_user(size_slice, attr_ptr + 4) }.is_err() {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
-    }
-
-    if size == 0 {
-        size = PERF_ATTR_SIZE_VER0;
-    }
-
-    if !(PERF_ATTR_SIZE_VER0..=4096).contains(&size) {
-        ctx.set_return(errno_ret(E2BIG));
-        return;
-    }
-
-    // Read the attr structure
-    let to_read = core::cmp::min(size as usize, core::mem::size_of::<PerfEventAttr>());
-
-    // Since PerfEventAttr has padding/not perfectly transparent, we read bytes
-    // SAFETY: `attr` is a live local `PerfEventAttr`; we form a byte view spanning
-    // exactly its `size_of` so the slice stays within the object. It is only used as
-    // the destination of `copy_from_user` below, which writes at most `to_read` bytes.
-    let attr_bytes = unsafe {
-        core::slice::from_raw_parts_mut(
-            &mut attr as *mut _ as *mut u8,
-            core::mem::size_of::<PerfEventAttr>(),
-        )
-    };
-
-    // SAFETY: `attr_bytes[..to_read]` is a sub-slice of the live `attr` byte view
-    // (`to_read <= size_of::<PerfEventAttr>()`); `attr_ptr` is the non-null user
-    // pointer. `copy_from_user` validates the user range and SMAP-brackets the read.
-    if unsafe { copy_from_user(&mut attr_bytes[..to_read], attr_ptr) }.is_err() {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
-    }
-
-    // If user passed a larger struct, the extra bytes must be zero
-    if size as usize > core::mem::size_of::<PerfEventAttr>() {
-        let mut extra_byte: u8 = 0;
-        for i in core::mem::size_of::<PerfEventAttr>()..(size as usize) {
-            let extra_slice = core::slice::from_mut(&mut extra_byte);
-            // SAFETY: `extra_slice` is a 1-byte view of the live local `extra_byte`;
-            // `attr_ptr + i` stays within the user-declared `size` window (i < size).
-            // `copy_from_user` validates the user range and SMAP-brackets the read.
-            if unsafe { copy_from_user(extra_slice, attr_ptr + i as u64) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            if extra_byte != 0 {
-                ctx.set_return(errno_ret(E2BIG));
-                return;
-            }
-        }
-    }
-
-    // `__reserved_3` is the word Linux calls `aux_action`: its low three bits
-    // are `aux_start_paused`, `aux_pause` and `aux_resume`, and only the rest
-    // is reserved (perf_copy_attr).
-    let aux_action = attr.__reserved_3;
-    if attr.__reserved_2 != 0
-        || aux_action
-            & !(PERF_AUX_ACTION_START_PAUSED | PERF_AUX_ACTION_PAUSE | PERF_AUX_ACTION_RESUME)
-            != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // "if (attr->sample_type & ~(PERF_SAMPLE_MAX-1)) return -EINVAL;"
-    if attr.sample_type & !(PERF_SAMPLE_MAX - 1) != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // PERF_FORMAT_MAX.
-    if attr.read_format & !PERF_FORMAT_SUPPORTED != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    let supported_user_regs = 0x00ff_0fffu64;
-    #[cfg(target_arch = "aarch64")]
-    let supported_user_regs = (1u64 << 34) - 1;
-    if attr.sample_type & PERF_SAMPLE_REGS_USER != 0
-        && attr.sample_regs_user & !supported_user_regs != 0
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.sample_type & PERF_SAMPLE_REGS_INTR != 0
-        && attr.sample_regs_intr & !supported_user_regs != 0
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    // "We have __u32 type for the size, but so far we can only use __u16 as
-    // maximum due to the header::size type."
-    if attr.sample_type & PERF_SAMPLE_STACK_USER != 0
-        && (attr.sample_stack_user >= u32::from(u16::MAX) || attr.sample_stack_user & 7 != 0)
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.sample_max_stack == 0 {
-        // The field has 16 bits; so has Linux's, which takes the limit as
-        // this does.
-        attr.sample_max_stack = perf_event_max_stack() as u16;
-    }
-    // PERF_SAMPLE_CGROUP renders the sampled task's cgroup id captured
-    // at sample time; without cgroups it is refused as Linux without
-    // CONFIG_CGROUP_PERF refuses it.
-    #[cfg(not(feature = "cgroup"))]
-    if attr.sample_type & PERF_SAMPLE_CGROUP != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // Linux overlays these two fields in a union; requesting both is
-    // ambiguous and rejected by the kernel rather than serialized twice.
-    if attr.sample_type & PERF_SAMPLE_WEIGHT != 0
-        && attr.sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_INHERIT == 0 && attr.flags & PERF_ATTR_FLAG_INHERIT_THREAD != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0
-        && attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 && attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC == 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-
-    // perf_event_open, after perf_copy_attr: the sample rate, and a period
-    // with its top bit set.
-    if attr.flags & PERF_ATTR_FLAG_FREQ != 0 {
-        if attr.sample_period_or_freq > max_sample_rate() {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        }
-    } else if attr.sample_period_or_freq & (1 << 63) != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
+    let attr = open_try!(ctx, attr_rules::copy_attr(attr_ptr));
+    open_try!(ctx, attr_rules::caller_may_open(&attr));
     // "if ((flags & PERF_FLAG_PID_CGROUP) && (pid == -1 || cpu == -1))".
     if cgroup && (pid == -1 || cpu == -1) {
         ctx.set_return(errno_ret(EINVAL));
@@ -8133,9 +7235,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    let count_kernel = attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL == 0;
-    #[cfg(target_arch = "x86_64")]
-    let count_user = attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER == 0;
+    let (count_kernel, count_user) = counted_levels(&attr);
 
     // `pid != -1` names a task (kernel/events/core.c:13910): 0 is current,
     // anything else `find_task_by_vpid(pid)` in the CALLER's pid namespace
@@ -8152,9 +7252,18 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let group_file = if group_fd != -1 {
         let file =
             fd::with_table(task, |t| t.get(group_fd as u32).map(|e| Arc::clone(&e.ops))).flatten();
-        match file {
-            Some(file) if as_perf_event(&file).is_some() => Some(file),
-            _ => {
+        let left = file
+            .as_ref()
+            .and_then(as_perf_event)
+            .map(|event| event.exited.load(Ordering::Acquire));
+        match left {
+            Some(false) => file,
+            // "if (group_leader->state <= PERF_EVENT_STATE_EXIT)"
+            Some(true) => {
+                ctx.set_return(errno_ret(ENODEV));
+                return;
+            }
+            None => {
                 ctx.set_return(errno_ret(EBADF));
                 return;
             }
@@ -8186,6 +7295,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             crate::handlers::task_to_pid_raw(target).unwrap_or(target),
         )
     };
+    // `find_lively_task_by_vpid` takes a reference on the task.
+    let target = if has_task {
+        crate::task::task_get_local(target_task)
+    } else {
+        None
+    };
     let output_event = group_file
         .as_ref()
         .filter(|_| flags & PERF_FLAG_FD_OUTPUT != 0)
@@ -8201,16 +7316,132 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    // `perf_check_permission` (kernel/events/core.c): a named task needs
-    // `ptrace_may_access(PTRACE_MODE_READ_REALCRED)`, and the paranoid
-    // level gates kernel-inclusive, CPU-wide and raw-sample events for
-    // callers without CAP_PERFMON/CAP_SYS_ADMIN. Without this the sysctl
-    // was decorative: it was stored and read by kallsyms, but any task
-    // could open a system-wide kernel profile. Refusals are EACCES, as
-    // Linux's `perf_allow_*` return. This sits after the task/group
-    // lookups (a missing task is ESRCH first, as in Linux) and before
-    // `perf_event_alloc`'s own validation below.
-    //
+    // perf_event_alloc, up to the PMU.
+    let cpus = narf_lib::smp::cpu_id_bound();
+    open_try!(ctx, attr_rules::check_alloc(&attr, cpu, has_task, cpus));
+    // The event, with what it keeps for each CPU, is charged to the opener's
+    // memory cgroup for as long as it exists. That is NARF's own: Linux takes
+    // an event from `perf_event_cache` with plain GFP_KERNEL, charged to no
+    // cgroup. Without memory it is ENOMEM there too.
+    let sampling = attr.sample_period_or_freq != 0;
+    let has_clock = sampling && software_clock::is_clock(&attr);
+    let footprint = core::mem::size_of::<PerfEventFile>()
+        + SchedState::<ArchCounter>::footprint(cpus)
+        + if has_clock {
+            software_clock::SoftwareClock::footprint(cpus)
+        } else {
+            0
+        };
+    let (Some(charge), Some(mut sched_state)) = (
+        KernelCharge::current(footprint as u64),
+        SchedState::try_new(cpus),
+    ) else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+
+    // perf_init_event: the PMU of the event, and what that PMU refuses.
+    open_try!(ctx, check_event_init(&attr));
+    // Reserved until the event is freed.
+    #[cfg(target_arch = "x86_64")]
+    let mut breakpoint = if attr.type_ == PERF_TYPE_BREAKPOINT {
+        Some(open_try!(
+            ctx,
+            breakpoint::Breakpoint::open(&attr, has_task.then_some(target_task), cpu)
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let breakpoint = None;
+    #[cfg(target_arch = "x86_64")]
+    let core_event = {
+        let resolved = match resolve_core_event(&attr) {
+            Some(resolved) => Some(open_try!(ctx, resolved)),
+            None => None,
+        };
+        let leader = group_file.as_ref().and_then(as_perf_event);
+        open_try!(
+            ctx,
+            check_core_event_open(resolved.as_ref(), &attr, cpu, leader)
+        );
+        if let Some(event) = &resolved {
+            open_try!(ctx, attr_rules::check_sampled_state(&attr));
+            // An event that cannot be scheduled at all is refused here; one
+            // that finds its PMU busy waits for its turn.
+            open_try!(
+                ctx,
+                validate_core_event(event, &attr, cpu, count_kernel, count_user)
+            );
+        }
+        resolved
+    };
+    #[cfg(target_arch = "aarch64")]
+    let pmu_event = {
+        let resolved = match resolve_arm_event(&attr, cpu, has_task) {
+            Some(resolved) => Some(open_try!(ctx, resolved)),
+            None => None,
+        };
+        if let Some(event) = &resolved {
+            let leader = group_file.as_ref().and_then(as_perf_event);
+            open_try!(ctx, check_arm_event_open(event, &attr, leader));
+            ensure_pmi_handlers();
+        }
+        resolved
+    };
+    open_try!(ctx, check_aux(&attr));
+
+    // perf_cgroup_connect: `pid` is the fd of a cgroup2 directory, EBADF
+    // when it is not one and ENOENT when the cgroup is gone. Without cgroups
+    // it is EINVAL, as in Linux built without CONFIG_CGROUP_PERF.
+    let cgroup_id = if cgroup {
+        open_try!(ctx, perf_cgroup_connect(pid))
+    } else if pid == -1 {
+        // Linux takes an event of the CPU into the group of a cgroup event,
+        // since both are in the CPU's context. It is scheduled with its leader
+        // and so counts what the leader's cgroup does.
+        group_file
+            .as_ref()
+            .and_then(as_perf_event)
+            .map_or(0, |leader| leader.cgroup_id)
+    } else {
+        0
+    };
+    // "if (group_leader && group_leader->cgrp != cgrp) ... -EINVAL".
+    if cgroup
+        && group_file
+            .as_ref()
+            .and_then(as_perf_event)
+            .is_some_and(|leader| leader.cgroup_id != cgroup_id)
+    {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    let names_cgroup = cgroup;
+    // An event of the root cgroup is one of its CPU ([`CGROUP_TARGET`]).
+    let cgroup = cgroup_id != 0 && cgroup_id != root_cgroup_id();
+    let target_task = if has_task {
+        target_task
+    } else if cgroup {
+        CGROUP_TARGET
+    } else {
+        u64::MAX
+    };
+
+    // get_callchain_buffers. With it come the buffers that the event's samples
+    // are staged in.
+    let callchain_user = if attr.sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
+        let user = PerfCallchainUser::new(i32::from(attr.sample_max_stack));
+        Some(open_try!(ctx, user.ok_or(EOVERFLOW)))
+    } else {
+        None
+    };
+    if sampling && !callchain::ensure_buffers(Needs::of(&attr)) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    let clock = open_try!(ctx, PerfClock::for_event(&attr));
+
     // "We must hold exec_update_lock across this and any potential
     // perf_install_in_context() call for this new event to serialize against
     // exec() altering our credentials": until this function returns. EINTR if
@@ -8226,231 +7457,40 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         None
     };
-    if has_task && !crate::handlers::ptrace_may_access(task, target_task) {
+    if has_task && !attr_rules::may_profile(&attr, task, target_task) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }
-    if perf_paranoid_denied(
-        narf_filesystem::procfs::sys_kernel::perf_event_paranoid(),
-        crate::handlers::capable(CAP_PERFMON) || crate::handlers::capable(CAP_SYS_ADMIN),
-        !has_task,
-        attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0 && !samples_kernel_addresses(&attr),
-        attr.sample_type & PERF_SAMPLE_RAW != 0,
-    ) {
-        ctx.set_return(errno_ret(EACCES));
-        return;
-    }
-    // perf_event_alloc: the CPU, and a sigtrap event needs a task.
-    if cpu != -1 && (cpu < 0 || !narf_lib::smp::is_online(cpu as u32)) {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if !has_task && cpu == -1 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 && !has_task {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // The event, with what it keeps for each CPU, is charged to the opener's
-    // memory cgroup for as long as it exists. That is NARF's own: Linux takes
-    // an event from `perf_event_cache` with plain GFP_KERNEL, charged to no
-    // cgroup. Without memory it is ENOMEM there too.
-    let cpus = narf_lib::smp::cpu_id_bound();
-    let has_clock = attr.sample_period_or_freq != 0 && software_clock::is_clock(&attr);
-    let footprint = core::mem::size_of::<PerfEventFile>()
-        + SchedState::<ArchCounter>::footprint(cpus)
-        + if has_clock {
-            software_clock::SoftwareClock::footprint(cpus)
-        } else {
-            0
-        };
-    let (Some(charge), Some(sched_state)) = (
-        KernelCharge::current(footprint as u64),
-        SchedState::try_new(cpus),
-    ) else {
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    };
-    // What NARF's PMUs cannot do is refused where Linux's `perf_init_event`
-    // refuses it, after the lookups above.
-    //
-    // Every accepted attribute bit must have its Linux meaning. In particular,
-    // frequency mode needs a feedback controller and exclude/inherit/metadata
-    // bits need scheduler/process integration; ignoring them would fabricate
-    // compatibility.
-    // `precise_ip` levels 1-2 are admitted: samples render the IP
-    // captured at the sample point (constant skid). Level 3
-    // (zero skid, PEBS/SPE-only) is refused EOPNOTSUPP, as Linux
-    // refuses a precision above `x86_pmu_max_precise`.
-    if attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK == PERF_ATTR_FLAG_PRECISE_IP_MASK {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.config3 != 0 || attr.config4 != 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    let unsupported_attr_flags = attr.flags & !(PERF_ATTR_IMPLEMENTED | PERF_ATTR_ARCH_IMPLEMENTED);
-    if unsupported_attr_flags != 0 {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.sample_period_or_freq != 0
-        && (attr.sample_type == 0 || attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0)
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_FREQ != 0 && attr.sample_period_or_freq == 0 {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_SAMPLE_ID_ALL != 0
-        && attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0
-        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER != 0
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    // PERF_TYPE_BREAKPOINT (#4101): validate bp_type/bp_addr/bp_len
-    // and the kernel-breakpoint CAP_SYS_ADMIN rule first, so a
-    // malformed or unprivileged request gets Linux's EINVAL/EACCES
-    // instead of a blanket EOPNOTSUPP. A well-formed, permitted
-    // breakpoint is admitted into the per-task DR-slot registry
-    // (4 slots, EBUSY beyond); programming DR0-DR3/DBGBVR on
-    // context switch and delivering hits remain the hardware
-    // remainder, so a breakpoint counts zero until then.
-    if attr.type_ == PERF_TYPE_BREAKPOINT {
-        // Kernel space: top-half address on both arches (x86_64
-        // canonical kernel half, aarch64 TTBR1 half).
-        let kernel_addr = attr.bp_addr_or_config1 >> 63 != 0;
-        match narf_linux_perf_uapi::validate_breakpoint(
-            attr.bp_type,
-            attr.bp_addr_or_config1,
-            attr.bp_len_or_config2,
-            kernel_addr,
-            crate::handlers::capable(CAP_SYS_ADMIN),
-        ) {
-            Ok(()) => {}
-            Err(narf_linux_perf_uapi::BreakpointRefusal::Invalid) => {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            Err(narf_linux_perf_uapi::BreakpointRefusal::Permission) => {
-                ctx.set_return(errno_ret(EACCES));
-                return;
-            }
-        }
-        if breakpoint_program(
-            target_task,
-            attr.bp_type,
-            attr.bp_addr_or_config1,
-            attr.bp_len_or_config2,
-        )
-        .is_none()
-        {
-            ctx.set_return(errno_ret(EBUSY));
+    // `cpuctx->online`
+    let online = || narf_lib::smp::is_online(cpu as u32) && !hotplug::is_down(cpu as usize);
+    // find_get_context: "Must be root to operate on a CPU event".
+    if !has_task {
+        open_try!(ctx, attr_rules::allow(attr_rules::Guarded::Cpu));
+        // "Check if the @cpu we're creating an event for is online."
+        if !online() {
+            ctx.set_return(errno_ret(ENODEV));
             return;
         }
     }
-    // exclude_idle is honoured where idle time is separable: the
-    // software clocks (cpu-clock already subtracts halt time,
-    // task-clock only runs on-task), the software occurrence
-    // counters (no occurrence fires inside a halt), and tracepoints
-    // (sample filtering in `accepts_sample_from`). A hardware/raw
-    // counter keeps counting through the halt and NARF has no
-    // idle sched-out for CPU contexts yet, so those PMUs refuse
-    // the flag (EOPNOTSUPP) instead of silently counting idle.
-    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_IDLE != 0
-        && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
-    if !is_supported_event(&attr) {
-        ctx.set_return(errno_ret(unsupported_event_errno(&attr)));
-        return;
-    }
-    // Sampling and tracepoint events stage records into per-CPU rings from
-    // IRQ context, which cannot allocate them.
-    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
-        && !ensure_sample_rings()
-    {
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
-    // The overflow interrupts, and the throttle that stops a whole group in one,
-    // know an event by what is kept for its counter.
-    if (has_clock || !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT))
-        && !rate::ensure()
-    {
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
-    if attr.type_ == PERF_TYPE_TRACEPOINT {
-        ensure_trace_observers();
-    }
-    // perf_cgroup_connect: `pid` is the fd of a cgroup2 directory, EBADF
-    // when it is not one and ENOENT when the cgroup is gone. Without cgroups
-    // it is EINVAL, as in Linux built without CONFIG_CGROUP_PERF.
-    let cgroup_id = if cgroup {
-        match perf_cgroup_connect(pid) {
-            Ok(id) => id,
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-        }
-    } else if pid == -1 {
-        // Linux takes an event of the CPU into the group of a cgroup event,
-        // since both are in the CPU's context. It is scheduled with its leader
-        // and so counts what the leader's cgroup does.
-        group_file
-            .as_ref()
-            .and_then(as_perf_event)
-            .map_or(0, |leader| leader.cgroup_id)
-    } else {
-        0
-    };
-    let names_cgroup = cgroup;
-    // An event of the root cgroup is one of its CPU ([`CGROUP_TARGET`]).
-    let cgroup = cgroup_id != 0 && cgroup_id != root_cgroup_id();
-    #[cfg(target_arch = "x86_64")]
-    let cpu_event = !has_task && !cgroup;
-    let target_task = if has_task {
-        target_task
-    } else if cgroup {
-        CGROUP_TARGET
-    } else {
-        u64::MAX
-    };
+
     let group_leader = if let Some(leader) = group_file {
         let Some(leader_event) = as_perf_event(&leader) else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
         // "Do not allow a recursive hierarchy (this new sibling becoming part
-        // of another group-sibling)".
-        //
-        // perf_cgroup_connect: "if (group_leader && group_leader->cgrp !=
-        // cgrp) ... -EINVAL".
+        // of another group-sibling)", "All events in a group should have the
+        // same clock", the same CPU and the same context.
         if !leader_event.is_group_leader()
-            || leader_event.target_task() != target_task
+            || leader_event.clock != clock
             || leader_event.target_cpu != cpu
+            || leader_event.target_task() != target_task
             || leader_event.cgroup_id != cgroup_id
         {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
-        // Linux permits these scheduling constraints only on the leader; the
-        // complete group inherits them and is scheduled atomically.
+        // "Only a group leader can be exclusive or pinned"
         if attr.flags & (PERF_ATTR_FLAG_PINNED | PERF_ATTR_FLAG_EXCLUSIVE) != 0 {
             ctx.set_return(errno_ret(EINVAL));
             return;
@@ -8460,162 +7500,31 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         None
     };
 
-    // A CPU context schedules its events for as long as they are open.
-    // Enforce exclusive ownership before touching the PMU. A sibling of the
-    // exclusive leader belongs to the same atomic group and is the sole
-    // exception.
-    // A cgroup event is in its CPU's context too.
-    if !has_task && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
-        let requested_group = group_leader
-            .as_ref()
-            .and_then(|leader| leader.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-            .map(|leader| leader.id);
-        let registry = PERF_EVENT_REGISTRY.lock();
-        let conflict = registry
-            .visible_to(NO_TASK, cpu as usize)
-            .filter_map(Weak::upgrade)
-            .filter(|event| {
-                (event.target_task() == u64::MAX || event.is_cgroup_event())
-                    && event.target_cpu == cpu
-                    && event.attr.type_ != PERF_TYPE_SOFTWARE
-                    && Some(event_group_id(event)) != requested_group
-            })
-            .any(|event| {
-                attr.flags & PERF_ATTR_FLAG_EXCLUSIVE != 0
-                    || event.attr.flags & PERF_ATTR_FLAG_EXCLUSIVE != 0
-            });
-        drop(registry);
-        if conflict {
-            ctx.set_return(errno_ret(EBUSY));
-            return;
-        }
+    // Sampling and tracepoint events stage records into per-CPU rings from
+    // IRQ context, which cannot allocate them, and so does a task switch.
+    if (attr.type_ == PERF_TYPE_TRACEPOINT
+        || attr.sample_period_or_freq != 0
+        || attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0)
+        && !ensure_sample_rings()
+    {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
     }
-
-    // Resolve a core-PMU event (perf_init_event -> x86_pmu_event_init ->
-    // intel_pmu_hw_config) and apply the open-time checks Linux makes once
-    // the PMU is known.
-    let clock;
-    #[cfg(target_arch = "x86_64")]
-    let (core_event, pmu_counter) = {
-        let resolved = match resolve_core_event(&attr) {
-            Some(Ok(event)) => Some(event),
-            Some(Err(errno)) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-            None if matches!(
-                attr.type_,
-                PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT | PERF_TYPE_BREAKPOINT
-            ) =>
-            {
-                None
-            }
-            None => {
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-                return;
-            }
-        };
-        let leader_event = group_leader.as_ref().and_then(as_perf_event);
-        if let Err(errno) = check_core_event_open(resolved.as_ref(), &attr, cpu, leader_event) {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-        clock = match check_event_alloc(&attr, leader_event) {
-            Ok(clock) => clock,
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-        };
-        match resolved {
-            // A sampling CPU event keeps the counter it opens with; counting
-            // events get counters when their context is scheduled in, so the
-            // open neither probes nor reserves one (Linux validates
-            // schedulability with a fake cpuc and multiplexes the rest).
-            Some(event) if cpu_event && attr.sample_period_or_freq != 0 => {
-                match allocate_core_on(cpu as usize, event, count_kernel, count_user) {
-                    Ok(counter) => (Some(event), Some(counter)),
-                    Err(error) => {
-                        ctx.set_return(errno_ret(pmu_open_errno(error)));
-                        return;
-                    }
-                }
-            }
-            Some(event) => {
-                if let Err(errno) =
-                    validate_core_event(&event, &attr, cpu, count_kernel, count_user)
-                {
-                    ctx.set_return(errno_ret(errno));
-                    return;
-                }
-                (Some(event), None)
-            }
-            None => (None, None),
-        }
-    };
+    // The overflow interrupts, and the throttle that stops a whole group in one,
+    // know an event by what is kept for its counter.
+    if (has_clock || !is_software_type(attr.type_)) && !rate::ensure() {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    if attr.type_ == PERF_TYPE_TRACEPOINT {
+        ensure_trace_observers();
+    }
     // x86_pmu_event_init: `if (READ_ONCE(x86_pmu.attr_rdpmc) &&
     // !(event->hw.flags & PERF_X86_EVENT_LARGE_PEBS))`.
     #[cfg(target_arch = "x86_64")]
     let user_read = core_event.is_some() && rdpmc::mode() != rdpmc::RDPMC_NEVER;
     #[cfg(target_arch = "aarch64")]
-    let pmu_event = match resolve_arm_event(&attr, cpu, has_task) {
-        Some(Ok(event)) => {
-            let leader = group_leader.as_ref().and_then(as_perf_event);
-            if let Err(errno) = check_arm_event_open(&event, &attr, leader) {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-            ensure_pmi_handlers();
-            Some(event)
-        }
-        Some(Err(errno)) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-        None => None,
-    };
-    // perf_event_set_clock and the group's clock come after perf_event_alloc.
-    #[cfg(target_arch = "aarch64")]
-    {
-        clock = match check_event_alloc(&attr, group_leader.as_ref().and_then(as_perf_event)) {
-            Ok(clock) => clock,
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-        };
-    }
-    #[cfg(target_arch = "aarch64")]
     let user_read = pmu_event.is_some_and(|event| event.config.user_read);
-
-    // perf_event_alloc: get_callchain_buffers, after perf_init_event. With it
-    // come the buffers that the event's samples are staged in.
-    let callchain_user = if attr.sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
-        PerfCallchainUser::new(i32::from(attr.sample_max_stack))
-            .map(Some)
-            .ok_or(EOVERFLOW)
-    } else {
-        Ok(None)
-    };
-    let callchain_user = callchain_user.and_then(|user| {
-        if attr.sample_period_or_freq == 0 || callchain::ensure_buffers(Needs::of(&attr)) {
-            Ok(user)
-        } else {
-            Err(ENOMEM)
-        }
-    });
-    let callchain_user = match callchain_user {
-        Ok(user) => user,
-        Err(errno) => {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(counter) = pmu_counter {
-                release_pmu_on(counter);
-            }
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
 
     #[cfg(target_arch = "x86_64")]
     let sample_period = if attr.sample_period_or_freq != 0 {
@@ -8625,73 +7534,15 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 return;
             }
             software_clock::period(&attr)
-        } else if let Some(core) = core_event {
+        } else if core_event.is_some() {
             // An event with a frequency starts with the period 1 and finds its
-            // own from there. x86_pmu_hw_config: "if (left >
-            // event->attr.sample_period) return -EINVAL;".
-            let period = if attr.flags & PERF_ATTR_FLAG_FREQ != 0 {
+            // own from there.
+            if attr.flags & PERF_ATTR_FLAG_FREQ != 0 {
                 1
             } else {
                 attr.sample_period_or_freq
-            };
-            if attr.flags & PERF_ATTR_FLAG_FREQ == 0
-                && narf_arch::x86_64::pmu::check_sample_period(&core.hw, period).is_err()
-            {
-                if let Some(counter) = pmu_counter {
-                    release_pmu_on(counter);
-                }
-                ctx.set_return(errno_ret(EINVAL));
-                return;
             }
-            // Validate on a CPU whose PMU counts the event: on a hybrid part
-            // the opener may sit on the other core type.
-            let Some(route_cpu) = pmu_counter
-                .map(|counter| counter.cpu as usize)
-                .or_else(|| validation_cpu(&core.cpus))
-            else {
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-                return;
-            };
-            if ensure_pmi_route_on(route_cpu).is_err() {
-                if let Some(counter) = pmu_counter {
-                    release_pmu_on(counter);
-                }
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-                return;
-            }
-            let validation_counter;
-            let counter = if let Some(counter) = pmu_counter.as_ref() {
-                counter
-            } else {
-                // Task-scoped counters are allocated on switch-in, but validate
-                // overflow support and the requested period synchronously.
-                validation_counter =
-                    match allocate_core_on(route_cpu, core, count_kernel, count_user) {
-                        Ok(counter) => counter,
-                        Err(_) => {
-                            ctx.set_return(errno_ret(EOPNOTSUPP));
-                            return;
-                        }
-                    };
-                &validation_counter
-            };
-            // Long enough not to overflow before the counter is paused again.
-            let probe = narf_arch::x86_64::pmu::SamplePeriod::new(0x7fff_ffff);
-            let armed = arm_pmu_on(*counter, probe);
-            if armed.is_err() {
-                release_pmu_on(*counter);
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-                return;
-            }
-            let _ = pause_pmu_on(*counter);
-            if pmu_counter.is_none() {
-                release_pmu_on(*counter);
-            }
-            period
-        } else if (attr.type_ == PERF_TYPE_SOFTWARE && attr.config == PERF_COUNT_SW_DUMMY)
-            || attr.type_ == PERF_TYPE_TRACEPOINT
-            || attr.type_ == PERF_TYPE_BREAKPOINT
-        {
+        } else if is_software_type(attr.type_) {
             attr.sample_period_or_freq
         } else {
             ctx.set_return(errno_ret(EOPNOTSUPP));
@@ -8709,12 +7560,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 return;
             }
             software_clock::period(&attr)
-        } else if (attr.type_ == PERF_TYPE_SOFTWARE && attr.config == PERF_COUNT_SW_DUMMY)
-            || attr.type_ == PERF_TYPE_TRACEPOINT
-            || attr.type_ == PERF_TYPE_BREAKPOINT
-        {
-            // No counter overflows for these: a dummy event carries only
-            // sideband and directly emitted records, as on x86_64 above.
+        } else if is_software_type(attr.type_) {
+            // No counter overflows for these, as on x86_64 above.
             attr.sample_period_or_freq
         } else if pmu_event.is_some() {
             // As on x86_64, an event with a frequency finds its period itself.
@@ -8732,10 +7579,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
 
     // Allocate an fd
-    if sample_period != 0 {
+    if sample_period != 0 || attr.flags & records::DRAINED != 0 {
         ensure_sample_drain_task();
     }
-    if cgroup || !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
+    if cgroup || has_task || !is_software_type(attr.type_) {
         // The mux timers fire on named CPUs from contexts that may not
         // allocate; their hrtimer bases are created here.
         prepare_mux_timers();
@@ -8752,24 +7599,14 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         0
     };
-    // A group member is scheduled only through its leader, but its own
-    // disabled bit still decides whether it starts enabled: the CLI
-    // opens metric siblings disabled=0 and enables only the leader
-    // (see `sched::initially_enabled`).
-    #[cfg(target_arch = "x86_64")]
-    let owns_counter = pmu_counter.is_some();
-    #[cfg(not(target_arch = "x86_64"))]
-    let owns_counter = false;
-    let initially_enabled = sched::initially_enabled(
-        attr.flags & PERF_ATTR_FLAG_DISABLED != 0,
-        group_leader.is_none(),
-        // Slot-ness is decided on the constructed file below; a member
-        // that is not a slot event must not start enabled, and that is
-        // known here from the type and whether open kept a counter.
-        !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
-            && (has_task || !owns_counter),
-    );
+    if has_task && attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
+        sched_state.tasks = sched::TaskCounts::of(target_task, software_clock::is_clock(&attr));
+    }
     let id = NEXT_PERF_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(breakpoint) = &mut breakpoint {
+        breakpoint.bind(id, clock);
+    }
     let software_clock = if has_clock {
         // A cgroup event's clock keeps one interval, as a CPU event's.
         let key = if cgroup { u64::MAX } else { target_task };
@@ -8805,14 +7642,19 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         }),
         lifecycle: IrqSafeSpinLock::new(()),
         enabled: AtomicBool::new(false),
+        wanted: AtomicBool::new(false),
+        detached: AtomicBool::new(false),
         scheduling_error: AtomicBool::new(false),
         count_base: AtomicU64::new(0),
         count_accumulated: AtomicU64::new(0),
         sched: IrqSafeSpinLock::new(sched_state),
         multiplex_cursor: AtomicUsize::new(0),
         registered: AtomicBool::new(false),
+        entries: context::Entries::new(),
         lost_samples: AtomicU64::new(0),
         clock,
+        ns: EventNs::of(task),
+        breakpoint,
         pending_kill: AtomicU8::new(0),
         exited: AtomicBool::new(false),
         pending_wakeup: AtomicBool::new(false),
@@ -8846,8 +7688,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         output_target: IrqSafeSpinLock::new(None),
         group_members: IrqSafeSpinLock::new(Vec::new()),
         _group_leader: group_leader.clone(),
-        #[cfg(target_arch = "x86_64")]
-        pmu_counter,
+        group_detached: AtomicBool::new(false),
+        enable_on_exec: AtomicBool::new(attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0),
         #[cfg(target_arch = "aarch64")]
         pmu_event,
     });
@@ -8866,6 +7708,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let ops: Arc<dyn FileOps> = file.clone();
     {
         let mut registry = PERF_EVENT_REGISTRY.lock();
+        // "Check if the @cpu we're creating an event for is online", where its
+        // CPU going down cannot come in between.
+        if !has_task && !online() {
+            ctx.set_return(errno_ret(ENODEV));
+            return;
+        }
         // Groups grow under the registry lock only.
         if group_leader
             .as_ref()
@@ -8875,16 +7723,44 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(E2BIG));
             return;
         }
+        if needs_aux_event(&file.attr) {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        }
+        // The leader's task may have exited since the look above.
+        if group_leader
+            .as_ref()
+            .and_then(as_perf_event)
+            .is_some_and(|leader| leader.exited.load(Ordering::Acquire))
+        {
+            ctx.set_return(errno_ret(ENODEV));
+            return;
+        }
         // Publish registry membership and the fast-path gate as one serialized
-        // transition. A sideband hook either sees zero events, or blocks on the
-        // registry until this event is fully enabled and group-linked.
+        // transition, with the event in its group.
         publish_perf_event(&mut registry, &file);
+        // find_get_context: "If it has already passed perf_event_exit_task(), we
+        // must see PF_EXITING": ESRCH. `exit_task` marks the task and then looks
+        // for its events; here the event is published and then the mark is read.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let exited = match &target {
+            Some(target) => target.perf_exited.load(Ordering::SeqCst),
+            // It was gone before there was a reference to take.
+            None => has_task && pid != 0 && !target_is_known(task, pid, target_task),
+        };
+        if exited {
+            if unpublish_perf_event(&file) {
+                registry.remove(&file);
+            }
+            ctx.set_return(errno_ret(ESRCH));
+            return;
+        }
         if let Some(leader) = &group_leader {
             if let Some(event) = leader
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PerfEventFile>())
             {
-                event.add_group_member(&ops);
+                event.add_group_member(&ops, &file);
                 // intel_pmu_hw_config: only once the slots leader has a
                 // metric sibling does it need the TopDown read path
                 // (PERF_X86_EVENT_TOPDOWN on leader and metric).
@@ -8894,9 +7770,16 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 }
             }
         }
-        if initially_enabled {
-            file.enable();
-        }
+    }
+    // perf_install_in_context reprograms the CPU that the event is for, or that
+    // its task runs on, and returns when that is done. No lock is held for it.
+    // perf_event__state_init: the event's own bit alone decides. The CLI opens
+    // the members of a group with disabled=0 and enables the leader.
+    if file.attr.flags & PERF_ATTR_FLAG_DISABLED == 0 {
+        perf_mux_wait(&file.enable());
+    }
+    if file.breakpoint.is_some() {
+        breakpoint::settle();
     }
     // fd_install. Only a table that went away with the reservation refuses
     // it; the event, and with it the counter it owns, goes when `file` does.
@@ -8913,13 +7796,18 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     }
 }
 
+/// Whether `pid` still names `target` to the task `caller`.
+fn target_is_known(caller: u64, pid: i32, target: u64) -> bool {
+    crate::handlers::find_task_by_vpid(caller, pid) == Some(target)
+}
+
 /// Linux `perf_init_event` for the core PMUs: route the attr to `cpu`,
 /// `cpu_core` or `cpu_atom` (a hardware or cache config's extended type in
 /// bits 63:32, or the PMU's own type for a raw event), then resolve the
 /// config on that PMU (`x86_pmu_event_init` -> `x86_pmu_hw_config` /
 /// `set_ext_hw_attr` / `intel_pmu_hw_config`). `None`: not a core-PMU
-/// event. With no PMU at all the event is `-ENODEV`, which perf's
-/// `evsel__fallback` turns into cpu-clock.
+/// event. Without a PMU of the processor no PMU takes the event, `-ENOENT`,
+/// which perf turns into cpu-clock.
 #[cfg(target_arch = "x86_64")]
 fn resolve_core_event(attr: &PerfEventAttr) -> Option<Result<CoreEvent, i64>> {
     use narf_arch::x86_64::pmu_events::{resolve_cache, resolve_hardware, resolve_raw};
@@ -8927,12 +7815,18 @@ fn resolve_core_event(attr: &PerfEventAttr) -> Option<Result<CoreEvent, i64>> {
     let topo = topology();
     let routed = topo.route(attr.type_, attr.config)?;
     if narf_arch::x86_64::pmu::detect().is_none() {
-        return Some(Err(ENODEV));
+        return Some(Err(ENOENT));
     }
     let (pmu, config) = match routed {
         Ok(routed) => routed,
         Err(error) => return Some(Err(sched::resolve_errno(error))),
     };
+    // x86_pmu_hw_config: "if (event->attr.precise_ip > precise) return
+    // -EOPNOTSUPP;". NARF samples with neither PEBS nor IBS, so
+    // `x86_pmu_max_precise` is 0. perf then lowers the level it asks for.
+    if attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK != 0 {
+        return Some(Err(EOPNOTSUPP));
+    }
     // The per-PMU tables (Intel per uarch and core type, AMD per family).
     let resolved = match attr.type_ {
         PERF_TYPE_HARDWARE => resolve_hardware(pmu, config),
@@ -8960,12 +7854,11 @@ pub(crate) fn resolve_core_errno_for_test(attr: &PerfEventAttr) -> Option<i64> {
 
 /// Linux `validate_event`: an event that cannot be scheduled even on an
 /// otherwise empty PMU of its type (a constraint no counter satisfies, an
-/// extra register that faults) is `-EINVAL` at open. NARF asks the counter
-/// layer on a CPU of the event's PMU (the bound CPU, or this CPU or the first
-/// covered one) and releases the counter at once. A busy PMU is not a
-/// failure: the event multiplexes. A metric event is validated with its
-/// group when the group is scheduled (`validate_group`), and a sampling
-/// event by the period validation that follows.
+/// extra register that faults) is `-EINVAL` at open. NARF tries the event on
+/// the counters of a CPU of its PMU, and a sampling event with the overflow
+/// interrupt on. A busy PMU is not a failure: the event multiplexes. A metric
+/// event is validated with its group when the group is scheduled
+/// (`validate_group`).
 #[cfg(target_arch = "x86_64")]
 fn validate_core_event(
     event: &CoreEvent,
@@ -8974,29 +7867,43 @@ fn validate_core_event(
     count_kernel: bool,
     count_user: bool,
 ) -> Result<(), i64> {
-    use narf_arch::x86_64::pmu::PmuError;
     use narf_arch::x86_64::pmu_hybrid::CounterClass;
-    if matches!(event.class, CounterClass::Metric(_)) || attr.sample_period_or_freq != 0 {
+    // x86_pmu_hw_config: "if (left > event->attr.sample_period) return
+    // -EINVAL;", for an event with a period.
+    if attr.sample_period_or_freq != 0
+        && attr.flags & PERF_ATTR_FLAG_FREQ == 0
+        && narf_arch::x86_64::pmu::check_sample_period(&event.hw, attr.sample_period_or_freq)
+            .is_err()
+    {
+        return Err(EINVAL);
+    }
+    if matches!(event.class, CounterClass::Metric(_)) {
         return Ok(());
     }
+    let sampling = attr.sample_period_or_freq != 0;
+    // The CPU the event is bound to, or one that its PMU covers: on a hybrid
+    // part the opener may sit on the other core type.
+    let here = narf_lib::percpu::current_cpu();
     let target = if cpu >= 0 {
         Some(cpu as usize)
+    } else if event.cpus.contains(here) {
+        Some(here)
     } else {
-        validation_cpu(&event.cpus)
+        event
+            .cpus
+            .iter()
+            .find(|&cpu| narf_lib::smp::is_online(cpu as u32))
     };
     let Some(target) = target else {
-        return Ok(());
+        return if sampling { Err(EOPNOTSUPP) } else { Ok(()) };
     };
-    match allocate_core_on(target, *event, count_kernel, count_user) {
-        Ok(counter) => {
-            release_pmu_on(counter);
-            Ok(())
-        }
-        Err(PmuError::UnsupportedEvent) => Err(EINVAL),
-        // NoFreeCounter: busy, multiplexed later. NoPmu here means the
-        // cross-CPU call itself was unavailable; detect() already found a
-        // PMU, so the event is not rejected for it.
-        Err(PmuError::NoFreeCounter | PmuError::NoPmu) => Ok(()),
+    match cross_cpu::probe_counter(target, *event, count_kernel, count_user, sampling) {
+        Ok(()) | Err(ArchPmuError::NoFreeCounter) => Ok(()),
+        // detect() found a PMU, so a counting event is not refused for a CPU
+        // that has none.
+        Err(ArchPmuError::NoPmu) if !sampling => Ok(()),
+        Err(ArchPmuError::UnsupportedEvent) if !sampling => Err(EINVAL),
+        Err(error) => Err(pmu_open_errno(error)),
     }
 }
 
@@ -9096,13 +8003,17 @@ fn resolve_arm_event(attr: &PerfEventAttr, cpu: i32, task: bool) -> Option<Resul
         if attr.sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
             return Err(EOPNOTSUPP);
         }
-        pmu.event_config(&event)
-            .map(|config| ArmEvent { pmu, config })
-            .map_err(|error| match error {
-                MapError::NoEntry => ENOENT,
-                MapError::Invalid => EINVAL,
-                MapError::Unsupported => EOPNOTSUPP,
-            })
+        let config = pmu.event_config(&event).map_err(|error| match error {
+            MapError::NoEntry => ENOENT,
+            MapError::Invalid => EINVAL,
+            MapError::Unsupported => EOPNOTSUPP,
+        })?;
+        // armv8pmu_set_event_filter: "ARM performance counters do not support
+        // mode exclusion". The x86 PMU takes no notice of the flag.
+        if flag(PERF_ATTR_FLAG_EXCLUDE_IDLE) {
+            return Err(EOPNOTSUPP);
+        }
+        Ok(ArmEvent { pmu, config })
     };
     if let Some(type_) = named {
         if let Some(pmu) = pmu_by_type(type_) {
@@ -9247,20 +8158,20 @@ impl PerfClock {
     }
 }
 
-/// What `perf_event_open` checks once it knows the PMU, after the task: the
-/// AUX checks of `perf_event_alloc` and `perf_get_aux_event`, then
-/// `perf_event_set_clock` and "All events in a group should have the same
-/// clock". Returns the event's clock.
-///
-/// No NARF PMU has an AUX area, `PERF_PMU_CAP_AUX_OUTPUT` or
-/// `PERF_PMU_CAP_AUX_PAUSE`: `aux_output` and `aux_start_paused` are
-/// `EOPNOTSUPP` (perf_event_alloc), and an event that needs an AUX event
-/// (`aux_sample_size`, `aux_pause`, `aux_resume`) finds none, `EINVAL`
-/// (perf_get_aux_event), as does `aux_pause` with `aux_resume`.
-fn check_event_alloc(
-    attr: &PerfEventAttr,
-    leader: Option<&PerfEventFile>,
-) -> Result<PerfClock, i64> {
+/// Whether a counter with `attr` counts in the kernel, and in user space. With
+/// `exclude_host` it counts guests alone, and NARF runs none.
+#[cfg(target_arch = "x86_64")]
+const fn counted_levels(attr: &PerfEventAttr) -> (bool, bool) {
+    let host = attr.flags & PERF_ATTR_FLAG_EXCLUDE_HOST == 0;
+    (
+        host && attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL == 0,
+        host && attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER == 0,
+    )
+}
+
+/// The AUX checks of `perf_event_alloc`. No NARF PMU has an AUX area,
+/// `PERF_PMU_CAP_AUX_OUTPUT` or `PERF_PMU_CAP_AUX_PAUSE`.
+fn check_aux(attr: &PerfEventAttr) -> Result<(), i64> {
     let aux_action = attr.__reserved_3;
     if attr.flags & PERF_ATTR_FLAG_AUX_OUTPUT != 0 {
         return Err(EOPNOTSUPP);
@@ -9271,94 +8182,41 @@ fn check_event_alloc(
     if aux_action & PERF_AUX_ACTION_START_PAUSED != 0 {
         return Err(EOPNOTSUPP);
     }
-    let clock = PerfClock::for_event(attr)?;
-    if attr.aux_sample_size != 0
-        || aux_action & (PERF_AUX_ACTION_PAUSE | PERF_AUX_ACTION_RESUME) != 0
-    {
-        return Err(EINVAL);
+    Ok(())
+}
+
+/// `perf_need_aux_event`: the event only makes sense in a group with an AUX
+/// event (`perf_get_aux_event`), of which there is none.
+fn needs_aux_event(attr: &PerfEventAttr) -> bool {
+    attr.aux_sample_size != 0
+        || attr.__reserved_3 & (PERF_AUX_ACTION_PAUSE | PERF_AUX_ACTION_RESUME) != 0
+}
+
+/// Whether an event of `type_` is of a PMU in Linux's software context
+/// (`task_ctx_nr == perf_sw_context`): software events, tracepoints and
+/// hardware breakpoints. None of them takes a counter of the CPU, and all of
+/// them join any group.
+const fn is_software_type(type_: u32) -> bool {
+    matches!(
+        type_,
+        PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT | PERF_TYPE_BREAKPOINT
+    )
+}
+
+/// `perf_init_event` with the `event_init` of the PMUs that are not of the
+/// CPU's counters. Those of the counters follow (`resolve_core_event`).
+fn check_event_init(attr: &PerfEventAttr) -> Result<(), i64> {
+    if is_software_type(attr.type_) {
+        attr_rules::check_sampled_state(attr)?;
     }
-    if leader.is_some_and(|leader| leader.clock != clock) {
-        return Err(EINVAL);
+    if !is_supported_event(attr) {
+        return Err(unsupported_event_errno(attr));
     }
-    Ok(clock)
-}
-
-/// Per-task debug-register slot registry for PERF_TYPE_BREAKPOINT
-/// (#4101): 4 slots per task (DR0-DR3 / DBGBVR0-3). Allocation is
-/// the admission gate; context-switch programming of the registers
-/// and hit delivery are the hardware remainder.
-static BREAKPOINT_SLOTS: IrqSafeSpinLock<Vec<(u64, u8)>> = IrqSafeSpinLock::new(Vec::new());
-
-fn breakpoint_slot_alloc(task: u64) -> Option<u8> {
-    let mut g = BREAKPOINT_SLOTS.lock();
-    let used: Vec<u8> = g
-        .iter()
-        .filter(|(t, _)| *t == task)
-        .map(|(_, slot)| *slot)
-        .collect();
-    let slot = (0..4u8).find(|slot| !used.contains(slot))?;
-    g.push((task, slot));
-    Some(slot)
-}
-
-fn breakpoint_slot_release(task: u64) {
-    let mut g = BREAKPOINT_SLOTS.lock();
-    if let Some(at) = g.iter().rposition(|(t, _)| *t == task) {
-        g.remove(at);
+    // perf_trace_event_perm: "No tracing, just counting, so no obvious leak"
+    if attr.type_ == PERF_TYPE_TRACEPOINT && attr.sample_type & PERF_SAMPLE_RAW != 0 {
+        attr_rules::allow(attr_rules::Guarded::Tracepoint)?;
     }
-}
-
-/// Programmed debug-register state for one task (DR0-DR3 + DR7
-/// encoding on x86, DBGBVR/DBGBCR pairs on aarch64), computed at
-/// breakpoint open and applied on context switch by the arch
-/// hook. `dr7` follows Intel SDM: L0-L3 enable bits, RW0-RW3
-/// (00 exec, 01 write, 11 read/write), LEN0-LEN3.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BreakpointRegs {
-    pub addr: [u64; 4],
-    pub dr7: u64,
-}
-
-static BREAKPOINT_REGS: IrqSafeSpinLock<Vec<(u64, BreakpointRegs)>> =
-    IrqSafeSpinLock::new(Vec::new());
-
-/// Record a breakpoint into the task's DR image; returns the slot.
-pub fn breakpoint_program(task: u64, bp_type: u32, addr: u64, len: u64) -> Option<u8> {
-    let slot = breakpoint_slot_alloc(task)?;
-    let rw: u64 = match bp_type {
-        1 => 0b00, // HW_BREAKPOINT_X
-        2 => 0b01, // HW_BREAKPOINT_W
-        _ => 0b11, // HW_BREAKPOINT_RW / R
-    };
-    let len_enc: u64 = match len {
-        1 => 0b00,
-        2 => 0b01,
-        8 => 0b10,
-        _ => 0b11,
-    };
-    let mut g = BREAKPOINT_REGS.lock();
-    let regs = match g.iter_mut().find(|(t, _)| *t == task) {
-        Some((_, regs)) => regs,
-        None => {
-            g.push((task, BreakpointRegs::default()));
-            &mut g.last_mut().unwrap().1
-        }
-    };
-    regs.addr[slot as usize] = addr;
-    let shift = 16 + u64::from(slot) * 4;
-    regs.dr7 |= 1 << (u64::from(slot) * 2);
-    regs.dr7 |= rw << shift;
-    regs.dr7 |= len_enc << (shift + 2);
-    Some(slot)
-}
-
-/// The DR image to load for `task` on context switch.
-pub fn breakpoint_regs_for(task: u64) -> Option<BreakpointRegs> {
-    BREAKPOINT_REGS
-        .lock()
-        .iter()
-        .find(|(t, _)| *t == task)
-        .map(|(_, regs)| *regs)
+    Ok(())
 }
 
 fn is_supported_event(attr: &PerfEventAttr) -> bool {
@@ -9382,53 +8240,26 @@ fn is_supported_event(attr: &PerfEventAttr) -> bool {
         PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_RAW => true,
         #[cfg(target_arch = "aarch64")]
         type_ if narf_arch::aarch64::pmu::pmu_by_type(type_).is_some() => true,
-        // PERF_TYPE_SOFTWARE
-        PERF_TYPE_SOFTWARE => match attr.config {
-            // Implemented: exact scheduler accounting (cpu/task clocks), the
-            // dummy event whose specified count is exactly zero, and the seven
-            // real software counters (`narf_lib::perf` per-CPU counters for
-            // CPU-wide events, direct `count_accumulated` bumps for
-            // task-bound ones — see `note_task_sw_event`).
-            PERF_COUNT_SW_DUMMY
-            | PERF_COUNT_SW_CPU_CLOCK
-            | PERF_COUNT_SW_TASK_CLOCK
-            | PERF_COUNT_SW_PAGE_FAULTS
-            | PERF_COUNT_SW_CONTEXT_SWITCHES
-            | PERF_COUNT_SW_CPU_MIGRATIONS
-            | PERF_COUNT_SW_PAGE_FAULTS_MIN
-            | PERF_COUNT_SW_PAGE_FAULTS_MAJ
-            | PERF_COUNT_SW_ALIGNMENT_FAULTS
-            | PERF_COUNT_SW_CGROUP_SWITCHES => true,
-            // Recognized but uncounted, and never estimated or silently zero:
-            // `EMULATION_FAULTS` has no countable source in the tree (no
-            // instruction-emulation path: no vsyscall emulation on x86, no
-            // undefined-instruction/MRS emulation on aarch64), and
-            // `BPF_OUTPUT` is not a counter at all — it is the sink for
-            // `bpf_perf_event_output()`, which has no helper and no
-            // PERF_EVENT_ARRAY map type in the tree yet. The open site
-            // declines these as EOPNOTSUPP.
-            PERF_COUNT_SW_EMULATION_FAULTS | PERF_COUNT_SW_BPF_OUTPUT => false,
-            _ => false,
-        },
+        // Every event of `perf_event.h` (`perf_swevent_init`). Nothing in NARF
+        // emulates an instruction, so `EMULATION_FAULTS` stays 0, and nothing
+        // is counted by the dummy event and by `BPF_OUTPUT`, which only
+        // carries records.
+        PERF_TYPE_SOFTWARE => attr.config <= PERF_COUNT_SW_CGROUP_SWITCHES,
         PERF_TYPE_TRACEPOINT => attr.config != 0,
-        // PERF_TYPE_BREAKPOINT: validated at the open site
-        // (bp_type/addr/len + CAP_SYS_ADMIN for kernel addrs) and
-        // admitted into the DR-slot registry there.
-        PERF_TYPE_BREAKPOINT => true,
+        // `perf_breakpoint`
+        PERF_TYPE_BREAKPOINT => cfg!(target_arch = "x86_64"),
         _ => false,
     }
 }
 
 /// Why an event that [`is_supported_event`] does not have is refused:
-/// `perf_init_event` ends with `-ENOENT` when no PMU takes the event, which is
+/// `perf_init_event` ends with `ENOENT` when no PMU takes the event, which is
 /// so for a type that is no PMU's and for a software event past
-/// `PERF_COUNT_SW_MAX` (`perf_swevent_init`). What Linux has and NARF cannot
-/// count is `-EOPNOTSUPP`.
+/// `PERF_COUNT_SW_MAX`; a tracepoint that does not exist is `EINVAL`
+/// (`perf_trace_init`).
 fn unsupported_event_errno(attr: &PerfEventAttr) -> i64 {
     match attr.type_ {
-        // PERF_COUNT_SW_CGROUP_SWITCHES is the last one.
-        PERF_TYPE_SOFTWARE if attr.config <= PERF_COUNT_SW_CGROUP_SWITCHES => EOPNOTSUPP,
-        PERF_TYPE_TRACEPOINT => EOPNOTSUPP,
+        PERF_TYPE_TRACEPOINT => EINVAL,
         _ => ENOENT,
     }
 }

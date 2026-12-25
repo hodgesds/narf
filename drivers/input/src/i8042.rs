@@ -57,6 +57,8 @@ const KBD_BAT_OK: u8 = 0xAA;
 
 /// PS/2 Set LEDs command byte (host → keyboard).
 const KBD_SET_LEDS: u8 = 0xED;
+/// `ATKBD_CMD_SETREP`: the delay and the rate at which it repeats a held key.
+const KBD_SET_RATE: u8 = 0xF3;
 /// PS/2 RESEND response (keyboard → host): retransmit the last byte.
 const KBD_RESEND: u8 = 0xFE;
 
@@ -332,6 +334,10 @@ fn enable_keyboard_channel() -> Result<bool, InitError> {
     }
 
     if scanning_ok {
+        // `atkbd_reset_state`: the reset made it slower than the rate that the
+        // input core says. A keyboard without the command keeps its own.
+        let rate = LED_TX.lock().rate;
+        let _ = keyboard_takes(KBD_SET_RATE) && keyboard_takes(rate);
         // Enable scanning: 0xF4, ACK required. THIS is the bit
         // that flips the keyboard from "reset complete, idle"
         // to "actively sending scancodes."
@@ -350,6 +356,16 @@ fn enable_keyboard_channel() -> Result<bool, InitError> {
 
     narf_input::I8042_KBD_SCANNING_OK.store(scanning_ok, Ordering::Release);
     Ok(scanning_ok)
+}
+
+/// Send `byte` to the keyboard while nobody else reads the port, and say whether it
+/// answers with an ACK.
+fn keyboard_takes(byte: u8) -> bool {
+    let _ = wait_input_clear_ms(KBD_REPLY_MS);
+    // SAFETY: 0x60 is the i8042 data port, which the callers own while they bring
+    // the keyboard up. The input buffer was cleared by the wait above.
+    unsafe { outb(PS2_DATA, byte) };
+    wait_output_byte_ms(KBD_REPLY_MS) == Some(KBD_ACK)
 }
 
 /// Initialise the controller and the keyboard. Returns `Ok` once the
@@ -440,12 +456,14 @@ pub unsafe fn init() -> Result<(), InitError> {
     caps.add_led(led::LED_NUML);
     caps.add_led(led::LED_CAPSL);
     caps.add_led(led::LED_SCROLLL);
-    // Autorepeat (EV_REP): PS/2 keyboard, Linux defaults 250/33ms.
-    caps.add_rep();
+    // Autorepeat (EV_REP): the keyboard's own, Linux defaults 250/33ms.
+    caps.add_hardware_rep();
     // Raw scancodes (EV_MSC MSC_SCAN) precede each EV_KEY.
     caps.add_msc(msc::MSC_SCAN);
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     node_arc.set_led_sink(on_led_state);
+    // `enable_keyboard_channel` set the rate that the node starts with.
+    node_arc.set_rep_sink(on_rep);
     KBD_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
     *KBD_EVDEV_NODE.lock() = Some(node_arc);
     *KBD_EVDEV_ID.lock() = Some(dev_id);
@@ -488,10 +506,8 @@ pub(crate) fn pm_suspend() -> Result<(), DevicePmError> {
         return Ok(());
     }
     i8042_pm::set_suspended();
-    if let Some(node) = kbd_evdev_node() {
-        narf_input::evdev::release_keys_on_node(&node);
-    }
-    narf_input::reset_modifiers();
+    // The release of a key that is down now may never come.
+    ROUTER.release_keys();
     i8042_pm::KBD.arm_wake();
     i8042_pm::AUX.arm_wake();
     if !narf_power::suspend::pm_suspend_no_platform() {
@@ -569,7 +585,7 @@ impl DevicePmOps for I8042Pm {
 
 /// The keyboard reset cleared its LED state; re-drive the desired
 /// bitmap if any LED is lit (the keyboard now shows all-off
-/// regardless of what `inflight` recorded). Linux
+/// regardless of what was sent before). Linux
 /// `atkbd_reconnect` → `atkbd_set_leds`.
 fn redrive_desired_leds() {
     let desired = LED_TX.lock().desired;
@@ -624,6 +640,9 @@ fn resume_decode_state() {
     let mut tx = LED_TX.lock();
     tx.phase = LedPhase::Idle;
     tx.retries = 0;
+    // `enable_keyboard_channel` sets the rate, `redrive_desired_leds` the LEDs.
+    tx.leds_due = false;
+    tx.rate_due = false;
 }
 
 /// Register the "i8042" suspend/resume hooks with the device-PM
@@ -717,7 +736,7 @@ pub fn __drop_stale_kbd_registration_for_test() {
     drop_stale_registration();
 }
 
-// ── Keyboard LED output (PS/2 Set LEDs, command 0xED) ────────────
+// ── Keyboard LEDs and repeat rate (PS/2 commands 0xED and 0xF3) ──
 //
 // The input core owns LED *state* (`DeviceNode::leds`); this driver
 // owns getting it onto the wire. The keyboard protocol (IBM PS/2
@@ -732,6 +751,10 @@ pub fn __drop_stale_kbd_registration_for_test() {
 // (Linux EV_LED codes: Num=0, Caps=1, Scroll=2); `ps2_led_byte`
 // converts explicitly. A keyboard may answer 0xFE (RESEND) instead
 // of ACK to request retransmission of the byte just sent.
+//
+// The repeat rate (`atkbd_set_repeat_rate`) goes the same way: 0xF3,
+// then bits 0..=4 for the period and bits 5 and 6 for the delay. One
+// command is on its way at a time, and `start_next` sends what waits.
 //
 // The exchange is receive-driven, never polled: `on_led_state` (the
 // core's LED sink, callable from IRQ or task context) records
@@ -766,7 +789,7 @@ pub fn ps2_led_byte(leds: u16) -> u8 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LedPhase {
     Idle,
-    /// 0xED sent; waiting for its ACK.
+    /// The command sent; waiting for its ACK.
     AwaitCmdAck,
     /// Data byte sent; waiting for its ACK.
     AwaitDataAck,
@@ -775,12 +798,19 @@ enum LedPhase {
 #[derive(Debug)]
 struct LedTx {
     phase: LedPhase,
-    /// Bitmap the in-flight data byte was encoded from.
-    inflight: u16,
+    /// What is in flight, `KBD_SET_LEDS` or `KBD_SET_RATE`, and its data byte.
+    command: u8,
+    data: u8,
     /// Latest bitmap requested by the core; if it moved while an
     /// exchange was in flight, a follow-up exchange starts when the
     /// current one completes.
     desired: u16,
+    /// `desired` is to be sent.
+    leds_due: bool,
+    /// The data byte of the latest rate. 0 is what the input core starts with, 250
+    /// and 33 ms.
+    rate: u8,
+    rate_due: bool,
     /// RESEND retransmissions of the current byte.
     retries: u8,
 }
@@ -789,17 +819,36 @@ impl LedTx {
     const fn new() -> Self {
         Self {
             phase: LedPhase::Idle,
-            inflight: 0,
+            command: KBD_SET_LEDS,
+            data: 0,
             desired: 0,
+            leds_due: false,
+            rate: 0,
+            rate_due: false,
             retries: 0,
         }
+    }
+
+    /// Start the exchange that waits, if there is one.
+    fn start_next(&mut self) {
+        self.retries = 0;
+        self.command = if self.leds_due {
+            KBD_SET_LEDS
+        } else if self.rate_due {
+            KBD_SET_RATE
+        } else {
+            self.phase = LedPhase::Idle;
+            return;
+        };
+        self.phase = LedPhase::AwaitCmdAck;
+        led_write_byte(self.command);
     }
 }
 
 static LED_TX: narf_lib::sync::IrqSafeSpinLock<LedTx> =
     narf_lib::sync::IrqSafeSpinLock::new(LedTx::new());
 
-/// Every byte written to the keyboard for the LED exchange, in
+/// Every byte written to the keyboard for these exchanges, in
 /// order. Production value: a bounded trace (recording stops at the
 /// cap). Test value: fixtures assert the exact byte stream without
 /// a port to observe.
@@ -831,22 +880,49 @@ fn led_write_byte(byte: u8) {
 }
 
 /// Input-core LED sink for the i8042 keyboard node (registered in
-/// `init()`). May run in IRQ context (physical lock-key press) or
-/// task context (evdev `write()`); it never waits — it records the
+/// `init()`). Runs in task context (the console's lock keys, evdev
+/// `write()`), and could in an interrupt; it never waits — it records the
 /// new desired bitmap and, if no exchange is in flight, writes the
 /// Set-LEDs command byte. The rest of the exchange is driven by
 /// `led_route_byte` from the receive path.
 pub fn on_led_state(leds: u16) {
     let mut tx = LED_TX.lock();
     tx.desired = leds;
+    // The data byte that is on its way may say it already.
+    tx.leds_due = tx.phase != LedPhase::AwaitDataAck
+        || tx.command != KBD_SET_LEDS
+        || tx.data != ps2_led_byte(leds);
     if tx.phase == LedPhase::Idle {
-        tx.phase = LedPhase::AwaitCmdAck;
-        tx.retries = 0;
-        led_write_byte(KBD_SET_LEDS);
+        tx.start_next();
     }
 }
 
-/// Feed one received byte into the LED exchange. Returns `true`
+/// Input-core sink for the repeat rate of the keyboard (`atkbd_set_repeat_rate`):
+/// send the next step that is not faster than `[delay, period]`, and say which that
+/// is. Never waits, as [`on_led_state`].
+pub fn on_rep([delay, period]: [u32; 2]) -> [u32; 2] {
+    const PERIODS: [u32; 32] = [
+        33, 37, 42, 46, 50, 54, 58, 63, 67, 75, 83, 92, 100, 109, 116, 125, 133, 149, 167, 182,
+        200, 217, 232, 250, 270, 303, 333, 370, 400, 435, 470, 500,
+    ];
+    const DELAYS: [u32; 4] = [250, 500, 750, 1000];
+    let step = |table: &[u32], ms: u32| {
+        table
+            .iter()
+            .position(|&value| value >= ms)
+            .unwrap_or(table.len() - 1)
+    };
+    let (delay, period) = (step(&DELAYS, delay), step(&PERIODS, period));
+    let mut tx = LED_TX.lock();
+    tx.rate = ((delay << 5) | period) as u8;
+    tx.rate_due = true;
+    if tx.phase == LedPhase::Idle {
+        tx.start_next();
+    }
+    [DELAYS[delay], PERIODS[period]]
+}
+
+/// Feed one received byte into the exchange in flight. Returns `true`
 /// when the byte was a protocol response (ACK / RESEND) consumed by
 /// the exchange. A byte that is neither — e.g. a scancode arriving
 /// mid-exchange — aborts the exchange and returns `false`: it is
@@ -860,40 +936,44 @@ fn led_route_byte(byte: u8) -> bool {
     if byte == KBD_ACK {
         match phase {
             LedPhase::AwaitCmdAck => {
-                tx.inflight = tx.desired;
-                let data = ps2_led_byte(tx.desired);
+                let data = if tx.command == KBD_SET_LEDS {
+                    tx.leds_due = false;
+                    ps2_led_byte(tx.desired)
+                } else {
+                    tx.rate_due = false;
+                    tx.rate
+                };
+                tx.data = data;
                 tx.phase = LedPhase::AwaitDataAck;
                 tx.retries = 0;
                 led_write_byte(data);
             }
-            _ => {
-                // Data byte ACKed: exchange complete. If the core
-                // state moved while we were in flight, immediately
-                // start a follow-up exchange with the new bitmap.
-                tx.phase = LedPhase::Idle;
-                tx.retries = 0;
-                if tx.desired != tx.inflight {
-                    tx.phase = LedPhase::AwaitCmdAck;
-                    led_write_byte(KBD_SET_LEDS);
-                }
-            }
+            // Data byte ACKed: exchange complete. If the core state moved while
+            // it was in flight, a follow-up exchange starts at once.
+            _ => tx.start_next(),
         }
         true
     } else if byte == KBD_RESEND {
         if tx.retries < LED_RESEND_MAX {
             tx.retries += 1;
-            let again = if phase == LedPhase::AwaitCmdAck {
-                KBD_SET_LEDS
+            led_write_byte(if phase == LedPhase::AwaitCmdAck {
+                tx.command
             } else {
-                ps2_led_byte(tx.inflight)
-            };
-            led_write_byte(again);
+                tx.data
+            });
         } else {
-            tx.phase = LedPhase::Idle;
-            tx.retries = 0;
+            // It does not take this one.
+            if tx.command == KBD_SET_LEDS {
+                tx.leds_due = false;
+            } else {
+                tx.rate_due = false;
+            }
+            tx.start_next();
         }
         true
     } else {
+        // The rate goes again with the next exchange, the LEDs with their next change.
+        tx.rate_due |= tx.command == KBD_SET_RATE;
         tx.phase = LedPhase::Idle;
         tx.retries = 0;
         false
@@ -1063,8 +1143,9 @@ fn emit_key(code: KeyCode, pressed: bool, scan: u32) {
         // device's lifetime — so the borrow is valid and aligned.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let node_ref: &DeviceNode = unsafe { &*raw };
-        let _ = push_key(node_ref.console_key_for(scan, code), pressed);
+        let console = node_ref.console_key_for(scan, code);
         dispatch_key_with_scan_to_node(node_ref, code as u16, pressed, scan);
+        let _ = push_key(console, pressed);
     }
 }
 

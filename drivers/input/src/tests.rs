@@ -15638,7 +15638,7 @@ kernel_test_in!(
 //
 // Smokes for the HID keyboard decode → EV_KEY translation path. The
 // descriptor parse + usage→KEY_* mapping is covered in narf-hid; here
-// we exercise the report-diff (press/release/autorepeat + modifier
+// we exercise the report-diff (press/release + modifier
 // state) and the EV_KEY dispatch onto an evdev DeviceNode that the
 // bind layer adds on top of the decoder.
 
@@ -15668,7 +15668,7 @@ mod i2c_hid_keyboard_smokes {
     }
 
     // Press a, add b, release a, release all — assert the exact EV_KEY
-    // stream incl. modifiers and autorepeat.
+    // stream.
     fn smoke_keyboard_press_add_release_stream() -> TestResult {
         let p = make_profile();
         let mut st = __new_state_for_test();
@@ -15679,22 +15679,16 @@ mod i2c_hid_keyboard_smokes {
             return TestResult::Fail("frame1: expected KEY_A press");
         }
 
-        // Frame 2: add 'b' (0x05 → KEY_B 48). 'a' still held → repeat.
+        // Frame 2: add 'b' (0x05 → KEY_B 48). 'a' is still held, which is no news.
         let e = diff_report(&mut st, &decode(&p, 0, &[0x04, 0x05]));
-        if e != alloc::vec![
-            KeyEmit { code: 30, value: 2 }, // a autorepeat
-            KeyEmit { code: 48, value: 1 }, // b press
-        ] {
-            return TestResult::Fail("frame2: expected KEY_A repeat + KEY_B press");
+        if e != alloc::vec![KeyEmit { code: 48, value: 1 }] {
+            return TestResult::Fail("frame2: expected KEY_B press alone");
         }
 
-        // Frame 3: release 'a', 'b' still held → b repeat.
+        // Frame 3: release 'a', 'b' still held.
         let e = diff_report(&mut st, &decode(&p, 0, &[0x05]));
-        if e != alloc::vec![
-            KeyEmit { code: 30, value: 0 }, // a release
-            KeyEmit { code: 48, value: 2 }, // b autorepeat
-        ] {
-            return TestResult::Fail("frame3: expected KEY_A release + KEY_B repeat");
+        if e != alloc::vec![KeyEmit { code: 30, value: 0 }] {
+            return TestResult::Fail("frame3: expected KEY_A release alone");
         }
 
         // Frame 4: release all.
@@ -15731,13 +15725,10 @@ mod i2c_hid_keyboard_smokes {
             return TestResult::Fail("expected LeftShift + A press");
         }
 
-        // Release shift, keep 'a' → shift release + A repeat.
+        // Release shift, keep 'a' → shift release.
         let e = diff_report(&mut st, &decode(&p, 0, &[0x04]));
-        if e != alloc::vec![
-            KeyEmit { code: 42, value: 0 }, // LeftShift release
-            KeyEmit { code: 30, value: 2 }, // A repeat
-        ] {
-            return TestResult::Fail("expected LeftShift release + A repeat");
+        if e != alloc::vec![KeyEmit { code: 42, value: 0 }] {
+            return TestResult::Fail("expected LeftShift release alone");
         }
         TestResult::Pass
     }
@@ -16021,6 +16012,37 @@ kernel_test_in!(
     smoke_i8042_led_exchange_tracks_midflight_change
 );
 
+/// `atkbd_set_repeat_rate`: a PS/2 keyboard gets the rate in steps that it has, one
+/// exchange at a time with its LEDs.
+fn smoke_i8042_repeat_rate_exchange() -> TestResult {
+    use crate::i8042;
+    use narf_input::evdev::led;
+    i8042::__reset_for_test();
+    let fastest = i8042::on_rep([250, 33]);
+    i8042::on_led_state(1 << led::LED_CAPSL);
+    // Both commands, and the data byte of both.
+    i8042::feed_bytes_for_test(&[0xFA, 0xFA, 0xFA, 0xFA]);
+    let both = i8042::__led_tx_log_for_test();
+    let idle = i8042::__led_tx_idle_for_test();
+    i8042::__reset_for_test();
+    let slower = i8042::on_rep([400, 40]);
+    i8042::feed_bytes_for_test(&[0xFE, 0xFA, 0xFA]);
+    let again = i8042::__led_tx_log_for_test();
+    let slowest = i8042::on_rep([5000, 5000]);
+    i8042::__reset_for_test();
+    if both != alloc::vec![0xF3, 0x00, 0xED, 0x04] || !idle {
+        return TestResult::Fail("the rate and the LEDs must go one after the other");
+    }
+    if again != alloc::vec![0xF3, 0xF3, 0x22] {
+        return TestResult::Fail("the delay or the period is not the next step");
+    }
+    if [fastest, slower, slowest] != [[250, 33], [500, 42], [1000, 500]] {
+        return TestResult::Fail("the input core is not told which rate the keyboard has");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_repeat_rate_exchange);
+
 // ── i8042 device power management (issue #770) ───────────────────
 // The PM hooks touch real ports only when the controller
 // initialised (init() never runs in the harness), so these
@@ -16269,12 +16291,12 @@ kernel_test_in!("drivers/input", smoke_i8042_mouse_resume_outcome);
 
 fn smoke_i8042_led_sink_wired_from_core_dispatch() -> TestResult {
     use crate::i8042;
-    use narf_input::evdev::{key, led, DeviceCaps, EvdevEvent, EventType, ROUTER};
+    use narf_input::evdev::{key, led, DeviceCaps, ROUTER};
     i8042::__reset_for_test();
 
     // A node wired exactly as init() wires the real keyboard:
-    // LED caps + the i8042 sink. A CapsLock press dispatched at the
-    // node must start the wire exchange end-to-end.
+    // LED caps + the i8042 sink. The Caps Lock LED turned on at the
+    // router must start the wire exchange end-to-end.
     let mut caps = DeviceCaps::new();
     caps.add_key(key::KEY_CAPSLOCK);
     caps.add_led(led::LED_NUML);
@@ -16282,12 +16304,7 @@ fn smoke_i8042_led_sink_wired_from_core_dispatch() -> TestResult {
     caps.add_led(led::LED_SCROLLL);
     let (id, node) = ROUTER.register_device(caps);
     node.set_led_sink(i8042::on_led_state);
-    node.dispatch(EvdevEvent {
-        time: 0,
-        type_: EventType::Key,
-        code: key::KEY_CAPSLOCK,
-        value: 1,
-    });
+    ROUTER.set_leds(1 << led::LED_CAPSL, 1 << led::LED_CAPSL);
     if i8042::__led_tx_log_for_test() != alloc::vec![0xED] {
         return TestResult::Fail("core dispatch did not start the LED exchange");
     }
@@ -16299,6 +16316,7 @@ fn smoke_i8042_led_sink_wired_from_core_dispatch() -> TestResult {
         return TestResult::Fail("end-to-end exchange must complete");
     }
     ROUTER.unregister_device(id);
+    ROUTER.set_leds(1 << led::LED_CAPSL, 0);
     i8042::__reset_for_test();
     TestResult::Pass
 }

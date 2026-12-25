@@ -22,14 +22,15 @@
 //! suspended (reverse order) and reports the failure, so the
 //! caller unwinds devices with syscore back up.
 //!
-//! Nothing registers today. Timekeeping, the IOAPICs, the LAPIC and
-//! interrupt remapping stay hand-sequenced inside the platform steps
-//! (`suspend::enter_s3_prepared` and the wake hook) for the reasons
+//! Registrant today: perf on the boot CPU (`narf_lib::perf::cpu_down`),
+//! registered from [`register_builtin_ops`]. Timekeeping, the IOAPICs, the
+//! LAPIC and interrupt remapping stay hand-sequenced inside the platform
+//! steps (`suspend::enter_s3_prepared` and the wake hook) for the reasons
 //! recorded there (AML may sleep and needs the clock). Migrating them is
 //! the remainder, not a silent omission. The device interrupts are no
 //! syscore op: Linux turns them off earlier, before the devices' noirq
 //! suspend (`device_pm::set_platform_noirq`). Suspend-to-idle has no
-//! syscore phase, as in Linux.
+//! syscore phase, as in Linux; it tells perf itself (`s2idle`).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -115,6 +116,27 @@ pub fn syscore_resume() {
     }
 }
 
+/// The boot CPU leaves its perf counters, which a sleep state may clear, while
+/// it can still fold them. Its events only wait: nothing unplugs it.
+fn perf_suspend() -> Result<(), i32> {
+    narf_lib::perf::cpu_down(narf_lib::percpu::current_cpu(), false);
+    Ok(())
+}
+
+fn perf_resume() {
+    narf_lib::perf::cpu_up(narf_lib::percpu::current_cpu());
+}
+
+/// Register the built-in syscore ops. Called from the power
+/// initcalls; idempotent by name.
+pub fn register_builtin_ops() {
+    let _ = register_syscore_ops(SyscoreOps {
+        name: "perf",
+        suspend: perf_suspend,
+        resume: perf_resume,
+    });
+}
+
 /// Test seam: drop every registrant and the suspended flag.
 #[doc(hidden)]
 pub fn __reset_for_test() {
@@ -190,6 +212,7 @@ mod tests {
             return TestResult::Fail("syscore resume did not clear");
         }
         __reset_for_test();
+        register_builtin_ops();
         TestResult::Pass
     }
     kernel_test_in!("power/syscore", smoke_syscore_order_and_rollback);

@@ -1045,6 +1045,9 @@ pub async fn try_attach_via_hub(
 /// `hdev->maxchild` of the hub in `slot_id` of `controller`: the port count
 /// its hub descriptor gave, `None` when that slot is not a bound hub.
 pub(crate) fn hub_num_ports(controller: u8, slot_id: u8) -> Option<u8> {
+    if let Some(c) = crate::legacy::controller_by_id(controller) {
+        return c.hub_descriptor(slot_id).map(|hub| hub.num_ports);
+    }
     HUBS.of(controller)
         .lock()
         .iter()

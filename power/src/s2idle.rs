@@ -586,7 +586,7 @@ fn s2idle_platform(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExi
         (Ok(()), ParkExit::NotParked)
     } else {
         crate::pm_trace::s2idle("s2idle CPUs off");
-        if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+        if crate::nonboot_cpu::disable_nonboot_cpus(false).is_err() {
             (Err(SuspendError::Aborted), ParkExit::NotParked)
         } else {
             let result = s2idle_park(max_halts);
@@ -623,7 +623,12 @@ fn s2idle_park(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);
     STAT_PARKS.fetch_add(1, Ordering::Relaxed);
+    // The firmware may clear the counters of a CPU that is this deep asleep, so
+    // the boot CPU leaves them, as it does in the syscore phase of S3.
+    let boot_cpu = narf_lib::percpu::current_cpu();
+    narf_lib::perf::cpu_down(boot_cpu, false);
     let exit = s2idle_loop(max_halts);
+    narf_lib::perf::cpu_up(boot_cpu);
     STAT_LAST_EXIT.store(exit as u8, Ordering::Release);
     if exit == ParkExit::WakeEvent {
         STAT_WAKES.fetch_add(1, Ordering::Relaxed);

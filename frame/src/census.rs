@@ -574,7 +574,7 @@ pub fn capture() {
 // `acpi-gpes` (after `acpi-input`) and `usb-hid-touchpad-pm` (after
 // `usb-serial-pm`), Device gains `pstore` (after `psmouse-extensions`).
 // DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
-// PostCore (before `cpu-idle`), PostCore drops `syscore-ops`.
+// PostCore (before `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
@@ -607,8 +607,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-bus-pm",
         "cpu-idle",
         "sleep-state-gates",
+        "syscore-ops",
         "thermal-registry",
-    ], // postcore: 4
+    ], // postcore: 5
     &["mce"], // arch: 1
     &[
         "modules-abi",
