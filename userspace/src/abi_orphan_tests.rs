@@ -50,6 +50,7 @@ fn with_family(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
 /// zombie, and a wait finds no child. Only SA_NOCLDWAIT still gets the signal.
 fn smoke_abi_orphan_parent_that_ignores_sigchld_has_no_zombies() -> TestResult {
     const HANDLER: u64 = 0x40_0000;
+    const SIG_DFL: u64 = 0;
     const SIG_IGN: u64 = 1;
     let exit_with = |handler: u64, flags: u32, exit_signal: u8| {
         __test_parent_of_set_with_signal(OTHER_PID, LEADER_TASK, exit_signal);
@@ -73,6 +74,11 @@ fn smoke_abi_orphan_parent_that_ignores_sigchld_has_no_zombies() -> TestResult {
         }
         if __test_parent_link(OTHER_PID).is_some() || wait_any() != Some(ECHILD) {
             return Err("SA_NOCLDWAIT left a zombie");
+        }
+        // It counts for a SIGCHLD left at its default too.
+        exit_with(SIG_DFL, SA_NOCLDWAIT, SIGCHLD);
+        if __test_parent_link(OTHER_PID).is_some() || wait_any() != Some(ECHILD) {
+            return Err("SA_NOCLDWAIT with SIG_DFL left a zombie");
         }
         Ok(())
     })

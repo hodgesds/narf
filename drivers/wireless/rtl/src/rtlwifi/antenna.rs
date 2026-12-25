@@ -13,6 +13,7 @@ use super::{
 use crate::platform::capabilities::{Cap, CapError, CapOp, Read};
 use crate::platform::firmware::{FirmwareBlob, FirmwareError};
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use narf_wireless::reg::RegulatoryDomain;
 #[path = "antenna_hw.rs"]
 mod hardware;

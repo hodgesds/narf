@@ -47,23 +47,19 @@ pub(crate) fn sys_sigaction(ctx: &mut dyn TrapContext) {
         };
         let mut slots = h.lock();
         let prior = slots[signum];
-        slots[signum] = if new_handler == 0 {
-            None
-        } else {
-            Some(SigAction {
-                handler: new_handler,
-                restorer: 0,
-                flags,
-            })
+        slots[signum] = SigAction {
+            handler: new_handler,
+            flags: flags & UAPI_SA_FLAGS,
+            ..SigAction::DEFAULT
         };
         prior
     };
-    let installed = sigaction_lookup_full(task, signum);
+    let installed = sigaction_lookup_full(task, signum).unwrap_or(SigAction::DEFAULT);
     note_disposition_change(task, signum as u32, prior, installed);
 
     if old_out != 0 {
         // Write the prior handler address to user space under the SMAP bracket.
-        let val = prior.map(|a| a.handler).unwrap_or(0);
+        let val = prior.handler;
         // SAFETY: `old_out` is the user old-handler pointer (non-zero, checked above);
         // copy_to_user range-validates it and SMAP-brackets the 8-byte write.
         // SAFETY: Valid memory or trusted environment

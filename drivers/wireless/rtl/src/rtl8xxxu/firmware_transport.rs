@@ -14,6 +14,7 @@
 //! firmware-ready nor radio-ready publishes a station or authorizes packets.
 
 use alloc::sync::Arc;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::platform::firmware::FirmwareError;

@@ -11,6 +11,7 @@ use super::{
     packet_transport::{self, Io as PacketIo, Owner as Packets},
 };
 use alloc::{sync::Arc, vec::Vec};
+use core::future::Future;
 
 #[path = "receive_associated.rs"]
 mod receive_associated;

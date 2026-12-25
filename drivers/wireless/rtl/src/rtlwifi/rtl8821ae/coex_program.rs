@@ -16,6 +16,7 @@ use crate::rtlwifi::{
     prepare::Error,
 };
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const LENGTH: usize = 256;

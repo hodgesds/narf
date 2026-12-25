@@ -448,6 +448,7 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     let vif =
         crate::future_heap::build(|| vif::discover(&mut station.runtime, station.mac)).await?;
     let p2p_firmware = vif.as_ref().is_some_and(|owner| owner.features().p2p);
+    let wake = station.runtime.wake_source();
     let telemetry = Arc::new(super::telemetry::Counters::default());
     let (rx_producer, rx_consumer) = narf_ipc::channel();
     let (tx_producer, tx_consumer) = narf_ipc::channel();
@@ -542,9 +543,12 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     narf_net::iface::install_rx_drain(drain);
     narf_wireless::registry::register(device.clone());
     let worker = device.clone();
-    narf_scheduler::spawn(crate::future_heap::build(move || async move {
-        worker.receive_worker().await;
-    }));
+    crate::brcmfmac::irq::spawn_service(
+        wake.as_ref().map(|(signal, _)| signal.as_ref()),
+        crate::future_heap::build(move || async move {
+            worker.receive_worker().await;
+        }),
+    );
     Ok(device)
 }
 

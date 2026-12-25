@@ -5,6 +5,9 @@
 //! Linux syscall ABI conformance — socket group.
 use crate::abi_test_support::*;
 
+#[cfg(feature = "kernel-test")]
+mod tcp6_device;
+
 // ── Linux socket constants (subset the NARF handlers understand) ──
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;

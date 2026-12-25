@@ -201,6 +201,26 @@ impl Effects {
             monitor::invalidate(old);
         }
     }
+    /// `fib_netdev_event`: the IPv4 routes out of a device go when it is set
+    /// down, and those to the prefixes of its addresses come back when it is
+    /// up. Under PUBLISH, as the change itself, so that the routes hear of
+    /// changes in their order.
+    #[inline(never)]
+    fn tell_routes(&self) {
+        let Some(LinkEffect { event, .. }) = &self.link else {
+            return;
+        };
+        let dev = &event.snapshot;
+        if event.up() {
+            crate::ifaddr::device_up(dev.net_ns_id, &dev.name);
+            if dev.no_carrier() {
+                crate::route::carrier_changed(dev.net_ns_id, &dev.name, false);
+            }
+        } else {
+            crate::route::device_down(dev.net_ns_id, &dev.name);
+        }
+    }
+
     /// A registry-only MTU change: `(old, new)`.
     fn netdev_mtu(&self) -> Option<(u32, u32)> {
         match &self.netdev {
@@ -416,6 +436,7 @@ pub(crate) fn apply(
     let publish = monitor::PUBLISH.lock();
     let effects = admin.invoke_metadata(change)?;
     effects.invalidate();
+    effects.tell_routes();
     drop(publish);
     let device = effects.device;
     let refused_mtu = effects.netdev_mtu();
@@ -455,6 +476,7 @@ pub(super) fn apply_name(name: &str, change: Change) -> bool {
         return false;
     };
     effects.invalidate();
+    effects.tell_routes();
     drop(publish);
     let _ = effects.notify();
     true

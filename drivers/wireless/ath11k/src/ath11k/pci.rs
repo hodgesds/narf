@@ -1817,6 +1817,17 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// The vector of the bound controller's first DP group. The groups share one
+/// service loop, and the vectors of a block are delivered to one CPU.
+#[cfg(feature = "builtin")]
+pub(super) fn dp_vector() -> Option<u8> {
+    with_controller(|d| {
+        let (_, _, base) = d.msi.config.user_assignment("DP", d.msi.ep_base_data)?;
+        Some(d.msi.base_irq + base as u8)
+    })
+    .flatten()
+}
+
 /// Borrow the bound controller (None if unbound).
 pub fn with_controller<R>(f: impl FnOnce(&Ath11kDevice) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)

@@ -5669,9 +5669,10 @@ async fn presenter(display: u8) {
                     None => frame,
                 });
             }
-            slot.presenting.store(false, Ordering::Release);
             // The update may have landed meanwhile; its kick found the
-            // presenter still running.
+            // presenter still running. A swap, so that the look below sees
+            // that update when the kick came from another CPU.
+            slot.presenting.swap(false, Ordering::AcqRel);
             if !planes_pending(display) && !slot.presenting.swap(true, Ordering::AcqRel) {
                 continue;
             }
@@ -6762,14 +6763,28 @@ static STREAM_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// a 20 KiB frame.
 #[inline(never)]
 fn kick_stream_updater() {
-    STREAM_DIRTY.store(true, Ordering::Release);
-    if !STREAM_UPDATER.swap(true, Ordering::AcqRel) {
+    if stream_request(&STREAM_DIRTY, &STREAM_UPDATER) {
         narf_scheduler::spawn(alloc::boxed::Box::pin(stream_updater()));
     }
 }
+/// Note new stream state; true when no updater runs and one must start.
+fn stream_request(dirty: &AtomicBool, running: &AtomicBool) -> bool {
+    dirty.store(true, Ordering::Release);
+    !running.swap(true, Ordering::AcqRel)
+}
+/// End an updater pass; true when a request raced its end and this updater
+/// goes on. Both sides swap `running`: whichever comes second sees what the
+/// other wrote before its swap, on any two CPUs. With a plain store here the
+/// updater could read `dirty` before a requester sees it stopped, and the
+/// request would wait for the display monitor.
+fn stream_pass_done(dirty: &AtomicBool, running: &AtomicBool) -> bool {
+    running.swap(false, Ordering::AcqRel);
+    dirty.load(Ordering::Acquire) && !running.swap(true, Ordering::AcqRel)
+}
 async fn stream_updater() {
     loop {
-        STREAM_DIRTY.store(false, Ordering::Release);
+        // A swap: this pass sees what the request it clears recorded.
+        STREAM_DIRTY.swap(false, Ordering::AcqRel);
         {
             let mut owner = OWNER.lock().await;
             if let Some(boot) = owner.as_mut() {
@@ -6779,9 +6794,7 @@ async fn stream_updater() {
                 crate::out_of_line::boxed!(converge_vrr(boot)).await;
             }
         }
-        STREAM_UPDATER.store(false, Ordering::Release);
-        // A request that raced the release reruns the updater here.
-        if !STREAM_DIRTY.load(Ordering::Acquire) || STREAM_UPDATER.swap(true, Ordering::AcqRel) {
+        if !stream_pass_done(&STREAM_DIRTY, &STREAM_UPDATER) {
             return;
         }
     }
@@ -8956,6 +8969,30 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu/navi48",
         navi48_immediate_flip_follows_the_newest_commit_without_overlays
+    );
+
+    /// A color or VRR request made while the stream updater ends its pass is
+    /// applied by exactly one updater: the one that ends, or a new one.
+    fn navi48_stream_request_racing_the_updater_end_is_not_lost() -> TestResult {
+        let (dirty, running) = (AtomicBool::new(false), AtomicBool::new(false));
+        if !stream_request(&dirty, &running) || stream_request(&dirty, &running) {
+            return TestResult::Fail("a request started no updater, or two");
+        }
+        // The pass took the first requests; one more arrives before its end.
+        dirty.swap(false, Ordering::AcqRel);
+        if stream_request(&dirty, &running) || !stream_pass_done(&dirty, &running) {
+            return TestResult::Fail("a request during the pass was lost");
+        }
+        // Nothing new: the updater ends, and the next request starts one.
+        dirty.swap(false, Ordering::AcqRel);
+        if stream_pass_done(&dirty, &running) || !stream_request(&dirty, &running) {
+            return TestResult::Fail("the updater did not end cleanly");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi48",
+        navi48_stream_request_racing_the_updater_end_is_not_lost
     );
 
     fn navi48_presenter_drain_requires_no_local_or_queued_frame() -> TestResult {

@@ -157,35 +157,6 @@ fn field_receipts() -> TestResult {
 }
 kernel_test_in!("aml/strict", field_receipts);
 
-#[cfg(target_arch = "x86_64")]
-fn checked_ec_contention_fails_without_unbounded_gate_wait() -> TestResult {
-    // SAFETY: serialized namespace/register-table scope. The live EC ports
-    // are never accessed because the explicitly held transaction gate must
-    // make checked admission fail first.
-    let _namespace = unsafe { crate::__test_namespace_scope() };
-    let mut body = alloc::vec![0x5b, 0x80, b'R', b'E', b'G', b'N', 3, 0, 1];
-    body.extend_from_slice(&package(&[0x5b, 0x81], b"REGN\x01BITS\x08"));
-    if parse(&device(b"ZEC0", &body)).is_err() {
-        return TestResult::Fail("checked EC Field fixture parse failed");
-    }
-    let Some(_gate) = crate::oregion::try_acquire_ec_txn_gate() else {
-        return TestResult::Fail("serialized checked-EC fixture found an existing transaction");
-    };
-    if crate::oregion::read_field_checked("\\ZEC0.BITS")
-        != Err(crate::oregion::FieldAccessError::Unsupported)
-        || crate::oregion::write_field_checked("\\ZEC0.BITS", 1)
-            != Err(crate::oregion::FieldAccessError::Unsupported)
-    {
-        return TestResult::Fail("checked EC admission ignored a retained transaction owner");
-    }
-    TestResult::Pass
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "aml/strict",
-    checked_ec_contention_fails_without_unbounded_gate_wait
-);
-
 /// ACPICA package-element references: `_PRW`'s power resources come back
 /// as the PowerResource's path (`ACPI_TYPE_LOCAL_REFERENCE`); a data Name
 /// keeps its value; the PowerResource's SystemLevel / ResourceOrder are

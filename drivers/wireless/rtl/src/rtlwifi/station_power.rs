@@ -21,6 +21,7 @@ use super::{
     rtl8192ee::envelope as ee92, rtl8723be::envelope as be8723, rtl8821ae::envelope,
 };
 use alloc::sync::Arc;
+use core::future::Future;
 
 #[derive(Clone)]
 pub(crate) enum Base {

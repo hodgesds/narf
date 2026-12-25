@@ -82,6 +82,11 @@ pub static MARTIAN_DESTINATIONS: AtomicU64 = AtomicU64::new(0);
 /// `net_ratelimit_state`: ten messages in five seconds.
 static LOG_LIMIT: crate::netfilter::IcmpRateLimit = crate::netfilter::IcmpRateLimit::new(10, 2);
 
+/// `net_ratelimit`: whether the network stack may log one more message now.
+pub(crate) fn net_ratelimit() -> bool {
+    LOG_LIMIT.try_acquire(narf_scheduler::narf_time::monotonic_ns())
+}
+
 /// Whether frames of `iface` have an Ethernet header on the wire
 /// (`dev->hard_header_len`). The one that TUN, WireGuard and xfrm devices show
 /// the stack is made up.
@@ -115,9 +120,7 @@ pub(crate) fn handle_martian(
         Martian::Destination => &MARTIAN_DESTINATIONS,
     };
     counter.fetch_add(1, Ordering::Relaxed);
-    if !narf_lib::sysctl::ipv4::log_martians(iface_in)
-        || !LOG_LIMIT.try_acquire(narf_scheduler::narf_time::monotonic_ns())
-    {
+    if !narf_lib::sysctl::ipv4::log_martians(iface_in) || !net_ratelimit() {
         return;
     }
     let (src, dst) = (Ipv4Addr::from(src), Ipv4Addr::from(dst));

@@ -10,6 +10,7 @@ use crate::platform::capabilities::{Cap, CapError, CapOp, Read};
 use crate::platform::firmware::FirmwareBlob;
 use crate::rtlwifi::{channel_power::Error as PowerError, prepare::Error};
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use narf_wireless::reg::RegulatoryDomain;
 const HEADER: usize = 256;
 const LENGTH: usize = HEADER + 3 * 64 * 2;

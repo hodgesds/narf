@@ -77,6 +77,7 @@ pub(crate) fn install() {
         path: "net/ipv4/ping_group_range",
         read: show,
         write: store,
+        append: None,
     }
     .register();
 }

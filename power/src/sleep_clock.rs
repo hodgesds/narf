@@ -65,7 +65,8 @@ static CLOCK: IrqSafeSpinLock<PersistentClock> = IrqSafeSpinLock::new(Persistent
 fn read_persistent_clock() -> Option<i64> {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: the CMOS RTC's ports, with interrupts off.
+        let _ports = narf_arch::x86_64::rtc::RTC_LOCK.lock();
+        // SAFETY: RTC_LOCK serialises the CMOS RTC's ports.
         unsafe { narf_arch::x86_64::rtc::read_now() }
             .ok()
             .map(|t| t.to_unix_seconds().saturating_mul(NSEC_PER_SEC))

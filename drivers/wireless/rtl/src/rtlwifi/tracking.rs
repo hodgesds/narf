@@ -13,6 +13,7 @@ use super::{
 use crate::platform::capabilities::{Cap, CapError, CapOp, Read};
 use crate::platform::firmware::{FirmwareBlob, FirmwareError};
 use alloc::{format, string::String, sync::Arc};
+use core::future::Future;
 use narf_wireless::reg::RegulatoryDomain;
 const HEADER: usize = 256;
 const LENGTH: usize = HEADER + 64 * 10 * 128;
