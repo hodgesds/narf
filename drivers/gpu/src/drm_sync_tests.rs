@@ -226,6 +226,134 @@ kernel_test_in!(
     sync_timeline_gc_and_iterative_release
 );
 
+/// A pending driver fence: a context (none for 0), and its place in it.
+struct DeviceFence {
+    context: u64,
+    seqno: u64,
+    done: AtomicBool,
+}
+impl DeviceFence {
+    fn new(context: u64, seqno: u64) -> Arc<Self> {
+        Arc::new(DeviceFence {
+            context,
+            seqno,
+            done: AtomicBool::new(false),
+        })
+    }
+}
+impl DrmFence for DeviceFence {
+    fn is_signalled(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+    fn wait(&self, _: u64) -> bool {
+        self.is_signalled()
+    }
+    fn context(&self) -> Option<u64> {
+        (self.context != 0).then_some(self.context)
+    }
+    fn seqno(&self) -> u64 {
+        self.seqno
+    }
+}
+
+/// `dma_fence_unwrap_merge` behind every timeline point: a point holds the
+/// plain fences of what it was given, whatever was copied between timelines
+/// before. Whole timelines copied into each other stand for the one fence
+/// they started from, and signal with it.
+fn sync_timeline_points_never_nest() -> TestResult {
+    let (a, b) = (SyncObjCore::new(None), SyncObjCore::new(None));
+    let job = fence();
+    a.add_point(job.clone(), 1);
+    for point in 1..=256u64 {
+        b.add_point(a.fence().unwrap(), point);
+        a.add_point(b.fence().unwrap(), point + 1);
+    }
+    for core in [&a, &b] {
+        if so::to_drm_leaves(&core.fence().unwrap()).len() != 1 || core.is_signalled() {
+            return TestResult::Fail("copies of one fence are not that one fence");
+        }
+    }
+    job.signal();
+    if !a.is_signalled() || !b.is_signalled() {
+        return TestResult::Fail("copied points do not signal with their fence");
+    }
+
+    // Within a context the latest fence stands for the earlier ones; another
+    // context, and a fence without one, stay beside it.
+    let src = SyncObjCore::new(None);
+    let fences = [
+        DeviceFence::new(7, 1),
+        DeviceFence::new(7, 3),
+        DeviceFence::new(7, 2),
+        DeviceFence::new(8, 1),
+        DeviceFence::new(0, 0),
+        DeviceFence::new(0, 0),
+    ];
+    for (point, fence) in (1u64..).zip(&fences) {
+        src.add_point(so::from_drm_leaves(alloc::vec![fence.clone()]), point);
+    }
+    let dst = SyncObjCore::new(None);
+    dst.add_point(src.fence().unwrap(), 1);
+    let kept = so::to_drm_leaves(&dst.fence().unwrap());
+    let held = |fence: &Arc<DeviceFence>| {
+        let fence: Arc<dyn DrmFence> = fence.clone();
+        kept.iter().any(|leaf| Arc::ptr_eq(leaf, &fence))
+    };
+    if kept.len() != 4 || [1, 3, 4, 5].iter().any(|&i| !held(&fences[i])) {
+        return TestResult::Fail("a merged point keeps the latest fence of each context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/drm-sync", sync_timeline_points_never_nest);
+
+/// A sync_file of a timeline names each fence once, and so does the point it
+/// is imported as: exporting and importing back leaves the list as it was.
+fn sync_timeline_sync_file_round_trips_keep_their_length() -> TestResult {
+    use crate::drm::syncobj_ioctl::{SYNCOBJ_FD_SYNC_FILE as SF, SYNCOBJ_FD_TIMELINE as TL};
+    let files = Files::default();
+    let table = IrqSafeSpinLock::new(SyncObjTable::new());
+    let handle = table.lock().create(0).unwrap();
+    let core = table.lock().get(handle).unwrap().core().clone();
+    let fences = [DeviceFence::new(0, 0), DeviceFence::new(9, 1)];
+    core.add_point(so::from_drm_leaves(alloc::vec![fences[0].clone()]), 1);
+    core.add_point(so::from_drm_leaves(alloc::vec![fences[1].clone()]), 2);
+    for round in 0..32u64 {
+        let mut export = handle_req(handle, SF, -1, 0);
+        if ioctl_files(0xc1, &mut export, &table, &files) != Ok(0) {
+            return TestResult::Fail("EXPORT_SYNC_FILE");
+        }
+        let fd = i32::from_le_bytes(export[8..12].try_into().unwrap());
+        if files.sync_file_fences(fd).map(|leaves| leaves.len()) != Some(2) {
+            return TestResult::Fail("a sync_file names a fence twice");
+        }
+        for point in [2 * round + 3, 2 * round + 4] {
+            if ioctl_files(
+                0xc2,
+                &mut handle_req(handle, SF | TL, fd, point),
+                &table,
+                &files,
+            ) != Ok(0)
+            {
+                return TestResult::Fail("IMPORT_SYNC_FILE as a point");
+            }
+        }
+    }
+    if core.is_signalled() {
+        return TestResult::Fail("signalled before its fences");
+    }
+    for fence in &fences {
+        fence.done.store(true, Ordering::Release);
+    }
+    if !core.is_signalled() {
+        return TestResult::Fail("imported points do not signal with their fences");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_timeline_sync_file_round_trips_keep_their_length
+);
+
 // ── the generic ioctls ────────────────────────────────────────────────
 
 /// CREATE/DESTROY/RESET/SIGNAL/WAIT errnos as `drm_syncobj.c` returns them.

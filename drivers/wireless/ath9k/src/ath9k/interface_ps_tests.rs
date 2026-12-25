@@ -605,6 +605,55 @@ kernel_test_in!(
     "drivers/wireless/ath9k/station-ps",
     smoke_ar9285_station_ps_unacknowledged_notices_keep_the_link
 );
+/// `ath9k_tasklet` does nothing about BMISS, which used to end the link here.
+/// When the beacons stay away the station asks the access point, awake
+/// (`ieee80211_powersave_allowed`), and sleeps again after the next beacon.
+fn smoke_ar9285_station_ps_missed_beacons_poll_the_access_point() -> TestResult {
+    let _policy = crate::ath9k::ht::tests::Policy::install();
+    let (h, _) = prepared(true, false);
+    enable(&h);
+    let notices = h.peer.lock().ps_notices.len();
+    h.model.fire_bmiss();
+    h.pump();
+    if !h.device.link_up() || h.model.ps_sleeping.get() {
+        return TestResult::Fail("BMISS ended the link or the station slept on");
+    }
+    h.env.now.fetch_add(2000, Ordering::AcqRel);
+    h.pump();
+    let (polled, asleep, noticed) = {
+        let peer = h.peer.lock();
+        (peer.nulls.len(), peer.ps_asleep, peer.ps_notices.len())
+    };
+    if !h.device.link_up() || polled != 1 || asleep || noticed != notices {
+        return TestResult::Fail("missed beacons did not lead to one Null frame, awake");
+    }
+    let frame = udp_ipv4(
+        AP,
+        h.plan.station,
+        h.plan.lease_ip,
+        h.plan.server_ip,
+        4992,
+        7,
+        b"no beacon needed",
+    );
+    h.device.enqueue(&frame, narf_net::TxMeta::plain()).unwrap();
+    h.pump();
+    if h.peer.lock().uplink.last() != Some(&frame) || h.model.ps_sleeping.get() {
+        return TestResult::Fail("data waits for a beacon after a connection poll");
+    }
+    beacon(&h, 204800, false, false);
+    h.pump();
+    if h.peer.lock().ps_notices.len() != notices + 1 || !h.model.ps_sleeping.get() {
+        return TestResult::Fail("the next beacon did not bring power save back");
+    }
+    h.device.retire_host();
+    h.pump();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/station-ps",
+    smoke_ar9285_station_ps_missed_beacons_poll_the_access_point
+);
 fn smoke_ar9285_station_ps_source_timer_words_and_owned_policy_reversal() -> TestResult {
     let _policy = crate::ath9k::ht::tests::Policy::install();
     let (h, _) = prepared(true, false);

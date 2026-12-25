@@ -10,8 +10,9 @@
 //! plus the stub instruction bytes that issue the syscall.
 //! Mapping the blob into the child, `arch_prctl` for
 //! FS/GS base, and the FXSAVE/XSAVE area the frame points
-//! at are production OS seams (next sub-slice); nothing
-//! here executes, maps, or resumes anything.
+//! at are the production backend's job
+//! ([`crate::production`]); nothing here executes, maps,
+//! or resumes anything by itself.
 //!
 //! Layout grounding: Linux `arch/x86/include/uapi/asm/
 //! sigcontext.h` (`struct sigcontext_64`, field order

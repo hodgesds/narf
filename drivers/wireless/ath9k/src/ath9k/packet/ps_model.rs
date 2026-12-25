@@ -91,11 +91,18 @@ impl Model {
     /// Actual device-side timer cause: RTC WakeOnInterrupt, secondary cause
     /// and RAC report, followed by the installed signal if one exists.
     pub(in crate::ath9k) fn fire_tim(&self) {
+        self.registers.borrow_mut().insert(0xd8, 0x10);
+        self.fire(0x1000_0000);
+    }
+    /// The interrupt for missed beacons (AR_ISR_BMISS), delivered the same way.
+    pub(in crate::ath9k) fn fire_bmiss(&self) {
+        self.fire(0x0004_0000);
+    }
+    fn fire(&self, cause: u32) {
         let mut registers = self.registers.borrow_mut();
-        let cause = registers.get(&0x80).copied().unwrap_or(0) | 0x10000000;
+        let cause = registers.get(&0x80).copied().unwrap_or(0) | cause;
         registers.insert(0x80, cause);
         registers.insert(0xc0, cause);
-        registers.insert(0xd8, 0x10);
         registers.insert(0x4038, 2);
         if registers.get(&0x704c).is_some_and(|value| value & 2 != 0) {
             registers.insert(0x7044, 2);

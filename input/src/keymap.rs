@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! US-QWERTY key-to-ASCII translation, shared by the console line
-//! discipline (`filesystem::console_tty`) and the boot credential prompt.
+//! US-QWERTY key-to-ASCII translation of the boot credential prompt. A VT has
+//! its key map (`filesystem::vt`).
 //!
 //! Caps Lock inverts Shift for letters only, as Linux's default US keymap
 //! does: `kbd_keycode` (`drivers/tty/vt/keyboard.c`) flips the shift map
@@ -81,6 +81,7 @@ pub fn key_to_ascii(code: KeyCode, mods: Modifiers) -> Option<u8> {
         K::Comma => pick(b',', b'<'),
         K::Dot => pick(b'.', b'>'),
         K::Slash => pick(b'/', b'?'),
+        K::Key102nd => pick(b'<', b'>'),
         _ => return None,
     })
 }

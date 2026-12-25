@@ -48,12 +48,18 @@
 //!   datasheet's §8.2.3.24 + power management chapter describe the
 //!   filter set; whether the board routes auxiliary power and PME
 //!   is what the subsystem id answers.
-//! * X540-AT2 / X550 / X550EM_x — grounded in Linux, NOT in a
-//!   datasheet (the X540/X550 datasheets were not consulted in this
-//!   stream): Linux programs the same WUFC/WUC block for these
-//!   parts on its shared shutdown path, and gates arming on a
-//!   board capability record (see `WolBoardCap`). Nothing arms by
-//!   default: without a permitting record, X540+ stays unarmed.
+//! * X540-AT2 / X550 / X550EM_x — register block re-grounded
+//!   against the X550 datasheet rev. 2.7 (333369-009) in #4303
+//!   (consolidating #1266): §8.2.2.18.1 WUC at 0x00005800,
+//!   §8.2.2.18.2 WUFC at 0x00005808 — the same WUFC/WUC block
+//!   Linux programs for these parts on its shared shutdown
+//!   path, at the same offsets as the 82599 (§8.2.3.24). The
+//!   X540 datasheet was not separately consulted; X540 shares
+//!   the 82599/X550 register layout per Linux, and arming stays
+//!   gated on a board capability record (see `WolBoardCap`).
+//!   Nothing arms by default: without a permitting record,
+//!   X540+ stays unarmed. The address table is pinned by
+//!   `reground_tests`.
 //! * X550 LOM/board gating IS the record: Linux's
 //!   `ixgbe_wol_supported` has no separate LOM concept for X550 —
 //!   the board's EEPROM DEVICE_CAPS word is the opt-in, and a

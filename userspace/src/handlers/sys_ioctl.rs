@@ -256,7 +256,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             // Per page: MAX_USER_COPY bounds copies, not pinned ranges.
             validate_user_range(va, 4096).map_err(|_| FsError::BadAddress)?;
             let at = narf_memory::VirtAddr::new(va);
-            let region = space.lookup(at).ok_or(FsError::BadAddress)?;
+            let region = space.mapping_at(at).ok_or(FsError::BadAddress)?;
             if !region.perms.contains(RegionPerms::READ) {
                 return Err(FsError::BadAddress);
             }
@@ -264,8 +264,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
                 return Err(FsError::OperationNotPermitted);
             }
             // Fault a lazy page in through a guarded user access first.
-            let index = ((va - region.base.as_u64()) / 4096) as usize;
-            if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+            if space
+                .page_backing(at)
+                .is_none_or(|(_, phys)| phys.raw() == 0)
+            {
                 self.read(va, &mut [0])?;
             }
             let pin = if writable {
@@ -2016,7 +2018,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::devfs_pty::{
             TCFLSH, TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
-            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP,
+            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP, TIOCVHANGUP,
         };
 
         let master_id = ops.as_pty_master_id();
@@ -2070,6 +2072,18 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         return;
                     }
                     no_tty(task);
+                    ctx.set_return(SyscallReturn::ok(0));
+                    return;
+                }
+                // A pty hangs itself up.
+                TIOCVHANGUP if console.is_some() => {
+                    if !capable(CAP_SYS_ADMIN) {
+                        ctx.set_return(errno_ret(EPERM));
+                        return;
+                    }
+                    if let Some(port) = console {
+                        console_vhangup(port);
+                    }
                     ctx.set_return(SyscallReturn::ok(0));
                     return;
                 }
