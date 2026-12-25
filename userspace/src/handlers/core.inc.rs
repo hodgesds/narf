@@ -13764,6 +13764,22 @@ fn task_policy(task: u64) -> StoredPolicy {
         .unwrap_or(StoredPolicy::DEFAULT)
 }
 
+/// The nodes that an `MPOL_BIND` policy of `task` itself keeps it to; `None` without
+/// such a policy (`mempolicy_in_oom_domain`).
+pub(crate) fn bound_nodes(task: u64) -> Option<u64> {
+    if !custom_mempolicy_possible() {
+        return None;
+    }
+    let policy = task_policy(task);
+    (policy.mode & !MPOL_MODE_FLAGS == narf_memory::MPOL_BIND)
+        .then(|| mpol_effective_nodemask(policy, online_mems_allowed(task)))
+}
+
+/// The nodes that the cpuset of `task` gives it (`cpuset_mems_allowed`).
+pub(crate) fn cpuset_nodes(task: u64) -> u64 {
+    narf_scheduler::task_mems_allowed(task)
+}
+
 /// The node a `FUTEX2_MPOL` futex hashes to, or `FUTEX_NO_NODE` (-1).
 ///
 /// `kernel/futex/core.c::__futex_key_to_node`. Note what this deliberately
@@ -18528,7 +18544,7 @@ pub(crate) fn cgroup_post_fork(
     child_tgid: u64,
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
-    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
+    narf_filesystem::cgroupfs::post_fork(child_tid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
     }

@@ -28,7 +28,7 @@ impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
         // The node scope is plumbed but not yet applied (tracker #3822
         // remainder).
-        if ctx.memcg != 0 {
+        if ctx.memcg != 0 || ctx.flags.contains(ReclaimFlags::LAST_TRY) {
             return reclaim_from_cgroup(ctx);
         }
         self.reclaim_anon_partitioned(ctx.target_pages, None)
@@ -45,7 +45,8 @@ impl AnonReclaimer for TaskAnonReclaimer {
 const CGROUP_SCAN_PAGES: usize = 4096;
 
 /// Take up to `ctx.target_pages` pages back that are charged to the cgroup of
-/// `ctx` or to one below it.
+/// `ctx` or to one below it; from everybody without one, for the last try before
+/// the OOM killer runs. With a node in `ctx`, only pages that lie there.
 ///
 /// They are mostly those of the cgroup's own processes, which are looked at
 /// first. A process that moved away left its pages charged here, and finding
@@ -62,6 +63,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     let last_try = ctx.flags.contains(ReclaimFlags::LAST_TRY);
     let scan = AnonScan {
         memcg,
+        node: ctx.node,
         used: last_try,
         max_pages: CGROUP_SCAN_PAGES,
     };
@@ -73,7 +75,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     for members in [true, false] {
         // The second pass goes through everybody else's memory and can only swap
         // it out, so it is kept for the last try.
-        if !(members || (last_try && swap)) {
+        if !(members || (last_try && swap && memcg != 0)) {
             break;
         }
         for &(tid, pid) in &tasks {
@@ -81,7 +83,8 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
                 return freed;
             }
             // As in `reclaim_anon_partitioned`.
-            if pid <= 1 || narf_memory::memcg::is_member(pid, memcg) != members {
+            let member = memcg == 0 || narf_memory::memcg::is_member(pid, memcg);
+            if pid <= 1 || member != members {
                 continue;
             }
             let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid))
@@ -96,7 +99,11 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
             seen.insert(at, root);
             if members {
                 aspace.flush_deferred();
-                freed = freed.saturating_add(aspace.discard_lazyfree_pages(target - freed));
+                let given_up = aspace.discard_lazyfree_pages(target - freed);
+                // They may lie on another node than the one that is full.
+                if ctx.node.is_none() {
+                    freed = freed.saturating_add(given_up);
+                }
             }
             // A part at a time, and all of it once if need be: a second look at
             // a page would find it unused only because the first one was just now.
