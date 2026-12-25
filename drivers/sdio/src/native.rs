@@ -16,7 +16,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 /// The owned aperture behind its Linux host front-end profile
 /// (`sdhci::port`); the generic profile is an exact passthrough.
-pub type NativeRegisters = crate::sdhci::port::Ported<Mmio>;
+pub type NativeRegisters = crate::sdhci::port::Ported<Aperture>;
 pub type NativeCard = Card<NativeRegisters>;
 
 /// Private aperture + retained live PCI authority. Every register access
@@ -584,11 +584,13 @@ fn probe_claimed(
         },
         intx: false,
     };
-    let mut card =
-        match Card::initialize(crate::sdhci::port::Ported::new(mmio, profile, None), config) {
-            Ok(card) => card,
-            Err(e) => return Err(init_error_to_probe_error(e)),
-        };
+    let mut card = match Card::initialize(
+        crate::sdhci::port::Ported::new(Aperture::Pci(mmio), profile, None),
+        config,
+    ) {
+        Ok(card) => card,
+        Err(e) => return Err(init_error_to_probe_error(e)),
+    };
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "sdhci-pio".into(),
         kind: narf_drivers::BoundKind::Other,
@@ -909,4 +911,419 @@ mod tests {
         "drivers/sdio/native",
         smoke_sdhci_init_error_maps_to_arbitration
     );
+}
+
+// ── Platform (non-PCI) SDHCI owner (#2984) ──────────────────────
+//
+// Linux shape: `sdhci-pltfm.c` + `sdhci-iproc.c` — a platform/DT
+// driver owns the MMIO aperture, clock and supplies, and hands
+// the MMC core a host; the SDIO function driver (CYW43439) only
+// ever sees the card. That owner is here: a DT match over the
+// `sdhci_iproc_of_match` compatibles (`sdhci::port::OF_IPROC`),
+// parsing `reg` (translated through ancestor `ranges`), `clocks`,
+// `vmmc-supply`/`vqmmc-supply` and `broken-cd` from the node,
+// enabling clock + rails before touching the host, ioremapping
+// the aperture, and dispatching the initialized card to the same
+// function-driver registry the PCI host uses.
+//
+// Arbitration with the storage SDHCI host, which claims the same
+// compatibles: a probe that finds no card or a memory card
+// declines (`NotForThisDriver`) and the DT match registry offers
+// the node to the next claimant; the storage driver likewise
+// declines the Pi 4 Wi-Fi host (`brcm,bcm2835-sdhci` with an
+// enabled `brcm,bcm2711-emmc2` sibling) to this stack. Card
+// interrupt/OOB wake stays polled (the bridge already polls
+// without a host line); WL_REG_ON/reset sequencing is board
+// firmware state on the Pi-class boards this binds, exactly as
+// the storage host treats its rails.
+
+/// Owned platform aperture: the DT node's register window,
+/// ioremapped once at probe. Bounds-checked like the PCI
+/// aperture; no DMA grant (PIO), no INTx (polled).
+pub struct PlatformMmio {
+    region: MmioRegion,
+    base_clock_hz: Option<u32>,
+    gone: bool,
+}
+
+impl core::fmt::Debug for PlatformMmio {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PlatformSdhciMmio")
+            .field("gone", &self.gone)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlatformMmio {
+    fn access<T>(
+        &mut self,
+        offset: u32,
+        width: u32,
+        op: impl FnOnce(&MmioRegion) -> T,
+    ) -> Option<T> {
+        if self.gone
+            || offset % width != 0
+            || u64::from(offset)
+                .checked_add(u64::from(width))
+                .is_none_or(|end| end > self.region.len)
+        {
+            self.gone = true;
+            return None;
+        }
+        Some(op(&self.region))
+    }
+}
+
+impl Registers for PlatformMmio {
+    fn base_clock_hz(&mut self) -> Option<u32> {
+        self.base_clock_hz
+    }
+    fn read8(&mut self, offset: u32) -> u8 {
+        self.access(offset, 1, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.read8(u64::from(offset)) }
+        })
+        .unwrap_or(u8::MAX)
+    }
+    fn read16(&mut self, offset: u32) -> u16 {
+        self.access(offset, 2, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.read16(u64::from(offset)) }
+        })
+        .unwrap_or(u16::MAX)
+    }
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.access(offset, 4, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.read32(u64::from(offset)) }
+        })
+        .unwrap_or(u32::MAX)
+    }
+    fn write8(&mut self, offset: u32, value: u8) {
+        let _ = self.access(offset, 1, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.write8(u64::from(offset), value) }
+        });
+    }
+    fn write16(&mut self, offset: u32, value: u16) {
+        let _ = self.access(offset, 2, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.write16(u64::from(offset), value) }
+        });
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        let _ = self.access(offset, 4, |r| {
+            // SAFETY: complete aligned extent inside the owned window.
+            unsafe { r.write32(u64::from(offset), value) }
+        });
+    }
+}
+
+/// The owned aperture behind a native card, whichever host
+/// produced it. Function drivers see one card type.
+pub enum Aperture {
+    Pci(Mmio),
+    Platform(PlatformMmio),
+}
+
+impl core::fmt::Debug for Aperture {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Aperture::Pci(m) => f.debug_tuple("Pci").field(m).finish(),
+            Aperture::Platform(m) => f.debug_tuple("Platform").field(m).finish(),
+        }
+    }
+}
+
+macro_rules! aperture_delegate {
+    ($self:ident, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Aperture::Pci(m) => m.$method($($arg),*),
+            Aperture::Platform(m) => m.$method($($arg),*),
+        }
+    };
+}
+
+impl Registers for Aperture {
+    fn host_identity(&self) -> Option<crate::pio::HostIdentity> {
+        aperture_delegate!(self, host_identity)
+    }
+    fn source(&self) -> Option<crate::source::Source> {
+        aperture_delegate!(self, source)
+    }
+    fn read8(&mut self, offset: u32) -> u8 {
+        aperture_delegate!(self, read8, offset)
+    }
+    fn read16(&mut self, offset: u32) -> u16 {
+        aperture_delegate!(self, read16, offset)
+    }
+    fn read32(&mut self, offset: u32) -> u32 {
+        aperture_delegate!(self, read32, offset)
+    }
+    fn write8(&mut self, offset: u32, value: u8) {
+        aperture_delegate!(self, write8, offset, value)
+    }
+    fn write16(&mut self, offset: u32, value: u16) {
+        aperture_delegate!(self, write16, offset, value)
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        aperture_delegate!(self, write32, offset, value)
+    }
+    fn enable_intx(&mut self) -> bool {
+        aperture_delegate!(self, enable_intx)
+    }
+    fn pm_caps(&mut self) -> crate::sdio::function::PmFlags {
+        aperture_delegate!(self, pm_caps)
+    }
+    fn enable_dma(&mut self) -> Option<narf_io::DmaDevice> {
+        aperture_delegate!(self, enable_dma)
+    }
+    fn disable_dma(&mut self) -> bool {
+        aperture_delegate!(self, disable_dma)
+    }
+    fn base_clock_hz(&mut self) -> Option<u32> {
+        aperture_delegate!(self, base_clock_hz)
+    }
+    fn clock_changed(&mut self, hz: u32) {
+        aperture_delegate!(self, clock_changed, hz)
+    }
+}
+
+/// MMIO bases of platform hosts this owner bound, so candidate
+/// descriptions (CYW43439 `HostPort::PlatformSdhci`) can tell a
+/// described aperture from an owned, live one.
+static PLATFORM_BOUND: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+/// Clock/supply handles held enabled for the life of each bound
+/// platform host.
+static PLATFORM_POWER: IrqSafeSpinLock<Vec<PlatformPower>> = IrqSafeSpinLock::new(Vec::new());
+
+struct PlatformPower {
+    clock: Option<narf_clk::Clock>,
+    vmmc: Option<narf_regulator::Regulator>,
+    vqmmc: Option<narf_regulator::Regulator>,
+}
+
+impl core::fmt::Debug for PlatformPower {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PlatformPower").finish_non_exhaustive()
+    }
+}
+
+/// Whether the platform owner bound a host at `mmio_base`.
+pub fn platform_bound(mmio_base: u64) -> bool {
+    PLATFORM_BOUND.lock().contains(&mmio_base)
+}
+
+/// Register the DT platform driver. The Stage::Device
+/// `probe_all_dt` walk binds enabled nodes; registration is
+/// keyed by name, so repeat calls replace, never duplicate.
+pub fn register_dt_driver() {
+    narf_bus::register_dt_driver(narf_bus::DtMatch {
+        name: "sdhci-platform",
+        compatible: &PLATFORM_COMPATIBLE,
+        probe: dt_probe,
+    });
+}
+
+/// `sdhci_iproc_of_match` compatibles, in Linux table order.
+pub const PLATFORM_COMPATIBLE: [&str; 5] = [
+    "brcm,bcm2835-sdhci",
+    "brcm,bcm2711-emmc2",
+    "brcm,sdhci-iproc-cygnus",
+    "brcm,sdhci-iproc",
+    "brcm,bcm7211a0-sdhci",
+];
+
+struct DtHost {
+    profile: crate::sdhci::port::Profile,
+    reg: u64,
+    reg_size: u64,
+    clock: Option<(u32, u32)>,
+    vmmc_supply: Option<u32>,
+    vqmmc_supply: Option<u32>,
+    broken_cd: bool,
+}
+
+fn parse_dt_host(blob: &[u8], path: &str) -> Option<DtHost> {
+    use narf_firmware_fdt as fdt;
+    let mut found = None;
+    fdt::walk_with_translation(blob, |node_path, props, cells, translator| {
+        if found.is_some() {
+            return;
+        }
+        let mut full = alloc::string::String::new();
+        for i in 0..node_path.depth() as usize {
+            full.push('/');
+            full.push_str(node_path.segment(i).unwrap_or(""));
+        }
+        if full != path || fdt::node_status(props) != fdt::Status::Okay {
+            return;
+        }
+        let mut profile = None;
+        let mut reg = None;
+        let mut clock = None;
+        let mut vmmc_supply = None;
+        let mut vqmmc_supply = None;
+        let mut broken_cd = false;
+        for (name, value) in props {
+            match name {
+                "compatible" => {
+                    fdt::for_each_compatible_string(value, |c| {
+                        if profile.is_none() {
+                            profile = crate::sdhci::port::of(c);
+                        }
+                    });
+                }
+                "reg" => reg = translator.translate_reg(cells, value, 0),
+                "clocks" if value.len() >= 4 => {
+                    let phandle = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+                    let specifier = if value.len() >= 8 {
+                        u32::from_be_bytes([value[4], value[5], value[6], value[7]])
+                    } else {
+                        0
+                    };
+                    clock = Some((phandle, specifier));
+                }
+                "vmmc-supply" => {
+                    vmmc_supply =
+                        narf_regulator::dt_supply_phandle([("vmmc-supply", value)], "vmmc")
+                }
+                "vqmmc-supply" => {
+                    vqmmc_supply =
+                        narf_regulator::dt_supply_phandle([("vqmmc-supply", value)], "vqmmc")
+                }
+                "broken-cd" => broken_cd = true,
+                _ => {}
+            }
+        }
+        if let (Some(profile), Some((reg, reg_size))) =
+            (profile, reg.filter(|(_, size)| *size >= 0x100))
+        {
+            found = Some(DtHost {
+                profile,
+                reg,
+                reg_size,
+                clock,
+                vmmc_supply,
+                vqmmc_supply,
+                broken_cd,
+            });
+        }
+    });
+    found
+}
+
+fn enable_supply(
+    blob: &[u8],
+    phandle: Option<u32>,
+) -> Result<Option<narf_regulator::Regulator>, narf_bus::ProbeError> {
+    let Some(phandle) = phandle else {
+        return Ok(None);
+    };
+    narf_regulator::register_dt_fixed_regulators(blob);
+    let rail = narf_regulator::lookup(phandle).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    rail.enable().map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    Ok(Some(rail))
+}
+
+fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError> {
+    use core::fmt::Write as _;
+    let host = parse_dt_host(blob, path).ok_or(narf_bus::ProbeError::NotForThisDriver)?;
+    if platform_bound(host.reg) {
+        return Ok(());
+    }
+    // Clock: resolve + prepare/enable when a provider exists; a
+    // deferred resolution keeps firmware clock state (Pi 4
+    // CPRMAN), as the storage host does. The rate, when known,
+    // is the platform base clock (`sdhci_pltfm_clk_get_max_clock`).
+    narf_clk::register_dt_fixed_clocks(blob);
+    let clock = host
+        .clock
+        .and_then(|(phandle, specifier)| narf_clk::lookup_recorded(phandle, specifier).ok())
+        .filter(|clock| clock.prepare_enable().is_ok());
+    let base_clock_hz = clock
+        .as_ref()
+        .and_then(|c| c.rate().ok())
+        .and_then(|hz| u32::try_from(hz).ok())
+        .filter(|hz| *hz != 0);
+    // Supplies: a declared rail that cannot resolve/enable fails
+    // the probe rather than running the host unpowered.
+    let vmmc = enable_supply(blob, host.vmmc_supply)?;
+    let vqmmc = match enable_supply(blob, host.vqmmc_supply) {
+        Ok(rail) => rail,
+        Err(e) => {
+            if let Some(rail) = &vmmc {
+                let _ = rail.disable();
+            }
+            return Err(e);
+        }
+    };
+    // SAFETY: the DT node is this driver's exclusive claim (the
+    // match registry binds a node at most once) and `reg` is the
+    // firmware-described register window.
+    let region = unsafe {
+        narf_memory::ioremap::ioremap(
+            host.reg,
+            host.reg_size,
+            narf_memory::ioremap::MmioAttrs::Device,
+        )
+    }
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = PlatformMmio {
+        region: MmioRegion {
+            phys: narf_memory::PhysAddr::new(host.reg),
+            virt: region.va(),
+            len: host.reg_size,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        },
+        base_clock_hz,
+        gone: false,
+    };
+    let config = Config {
+        non_removable: host.profile.non_removable || host.broken_cd,
+        ..Config::default()
+    };
+    let card = match Card::initialize(
+        crate::sdhci::port::Ported::new(Aperture::Platform(mmio), host.profile, base_clock_hz),
+        config,
+    ) {
+        Ok(card) => card,
+        Err(e) => {
+            if let Some(clock) = &clock {
+                clock.disable_unprepare();
+            }
+            if let Some(rail) = &vmmc {
+                let _ = rail.disable();
+            }
+            if let Some(rail) = &vqmmc {
+                let _ = rail.disable();
+            }
+            // No card / memory card: decline to the storage host.
+            return Err(init_error_to_probe_error(e));
+        }
+    };
+    PLATFORM_POWER
+        .lock()
+        .push(PlatformPower { clock, vmmc, vqmmc });
+    PLATFORM_BOUND.lock().push(host.reg);
+    narf_drivers::record_bound(narf_drivers::BoundDriver {
+        name: "sdhci-platform".into(),
+        kind: narf_drivers::BoundKind::Other,
+        pci_vid: None,
+        pci_did: None,
+        domain: narf_drivers::BoundKind::Other.default_domain(),
+    });
+    let _ = writeln!(
+        narf_console::Writer,
+        "  sdhci-platform: bound {} at {:#x} ({})",
+        path,
+        host.reg,
+        host.profile.name
+    );
+    if let Some(driver) = matching_driver(&card) {
+        (driver.probe)(card);
+    }
+    Ok(())
 }

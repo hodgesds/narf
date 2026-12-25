@@ -42,6 +42,8 @@
 //! Consulting fewer than all three would drop traffic for a genuinely
 //! configured address depending on which API configured it.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::iface;
 use crate::ifaddr;
 use crate::ipv4;
@@ -64,27 +66,150 @@ pub fn is_loopback(dst: [u8; 4]) -> bool {
     dst[0] == 127
 }
 
-/// The loopback martians of `ip_route_input_slow`, with `route_localnet` at
-/// its default of 0: 127.0.0.0/8 as source or destination of a packet that
-/// did not arrive on a loopback device. Such a packet is neither delivered
-/// nor forwarded. Linux skips the check for what the host sent itself
-/// because that skb already carries a route; here everything the host sends
-/// to itself is received on its namespace's `lo`. An unnamed ingress is the
-/// primary NIC, never `lo`.
-#[inline]
-pub(crate) fn is_loopback_martian(iface_in: &str, src: [u8; 4], dst: [u8; 4]) -> bool {
-    (is_loopback(src) || is_loopback(dst)) && iface_in != "lo"
+/// The address for which `ip_route_input_slow` calls a packet martian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Martian {
+    Source,
+    Destination,
 }
 
-/// The IPv6 counterpart, from `ip6_rcv_core`: `::1` never appears outside a
-/// node (RFC 4291 §2.5.3), so a packet with it is dropped unless it arrived on
-/// a loopback device. A v4-mapped source would reach a dual-stack socket as an
-/// IPv4 peer and is dropped on any device.
+/// Packets dropped for their source (`in_martian_src`), those that `rp_filter`
+/// rejects among them.
+pub static MARTIAN_SOURCES: AtomicU64 = AtomicU64::new(0);
+/// Packets dropped for their destination (`in_martian_dst`).
+pub static MARTIAN_DESTINATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// `net_ratelimit_state`: ten messages in five seconds.
+static LOG_LIMIT: crate::netfilter::IcmpRateLimit = crate::netfilter::IcmpRateLimit::new(10, 2);
+
+/// Whether frames of `iface` have an Ethernet header on the wire
+/// (`dev->hard_header_len`). The one that TUN, WireGuard and xfrm devices show
+/// the stack is made up.
+#[cold]
+fn has_link_header(iface: &str) -> bool {
+    crate::tun_pi::noarp_ha(iface).is_none()
+        && crate::wireguard::device::noarp_ha(iface).is_none()
+        && crate::xfrm::dev::noarp_ha(iface).is_none()
+}
+
+/// `martian_destination` and `ip_handle_martian_source`: count the packet and,
+/// with `log_martians`, log it. For a martian source the link-layer header is
+/// the only hint at the sender (RFC 1812 §5.3.8), so it is logged too where the
+/// device has one. A packet for a group is dropped without either, as by
+/// `ip_mc_validate_source`.
+pub(crate) fn handle_martian(
+    martian: Martian,
+    iface_in: &str,
+    eth: &crate::pkt::EthHeader,
+    src: [u8; 4],
+    dst: [u8; 4],
+) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    use narf_console::PriorityWriter;
+    if is_multicast(dst) {
+        return;
+    }
+    let counter = match martian {
+        Martian::Source => &MARTIAN_SOURCES,
+        Martian::Destination => &MARTIAN_DESTINATIONS,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    if !narf_lib::sysctl::ipv4::log_martians(iface_in)
+        || !LOG_LIMIT.try_acquire(narf_scheduler::narf_time::monotonic_ns())
+    {
+        return;
+    }
+    let (src, dst) = (Ipv4Addr::from(src), Ipv4Addr::from(dst));
+    let what = match martian {
+        Martian::Source => "source",
+        Martian::Destination => "destination",
+    };
+    let _ = writeln!(
+        PriorityWriter::<4>,
+        "IPv4: martian {what} (src={src}, dst={dst}, dev={iface_in})"
+    );
+    if martian == Martian::Destination || !has_link_header(iface_in) {
+        return;
+    }
+    let (d, s, [hi, lo]) = (eth.dst, eth.src, eth.ethertype.to_be_bytes());
+    let _ = writeln!(
+        PriorityWriter::<4>,
+        "ll header: 00000000: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} \
+         {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {hi:02x} {lo:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5], s[0], s[1], s[2], s[3], s[4], s[5]
+    );
+}
+
+/// Whether `ip_route_input_slow` or `ip_mc_validate_source` calls a packet of
+/// `protocol` that came in on `iface_in` martian, and for which address. Such
+/// a packet is neither delivered nor forwarded:
+///
+/// * a multicast or limited broadcast source;
+/// * 127.0.0.0/8 as source or destination, unless the device has
+///   `route_localnet`;
+/// * the unspecified source, but to the limited or an unspecified destination
+///   (DHCP), to 224.0.0.0/24 and for IGMP;
+/// * any other source with the unspecified destination;
+/// * a source that is an address of the namespace's own, whatever `rp_filter`
+///   says (`fib_validate_source`), unless the device has `accept_local`.
+///
+/// Linux skips the check for what the host sent itself because that skb
+/// already carries a route; here everything the host sends to itself is
+/// received on its namespace's `lo`. An unnamed ingress is the primary NIC,
+/// never `lo`.
+pub(crate) fn martian(
+    net_ns_id: u64,
+    iface_in: &str,
+    src: [u8; 4],
+    dst: [u8; 4],
+    protocol: u8,
+) -> Option<Martian> {
+    use narf_lib::sysctl::ipv4::{accept_local, route_localnet};
+    const IPPROTO_IGMP: u8 = 2;
+    const UNSPECIFIED: [u8; 4] = [0; 4];
+    if iface_in == "lo" {
+        return None;
+    }
+    if is_multicast(src) || is_limited_broadcast(src) {
+        return Some(Martian::Source);
+    }
+    if src == UNSPECIFIED {
+        let link_local_group = dst[..3] == [224, 0, 0];
+        let group = link_local_group || (is_multicast(dst) && protocol == IPPROTO_IGMP);
+        let allowed = group || is_limited_broadcast(dst) || dst == UNSPECIFIED;
+        return (!allowed).then_some(Martian::Source);
+    }
+    if dst == UNSPECIFIED {
+        return Some(Martian::Destination);
+    }
+    if (is_loopback(src) || is_loopback(dst)) && !route_localnet(iface_in) {
+        return Some(if is_loopback(dst) {
+            Martian::Destination
+        } else {
+            Martian::Source
+        });
+    }
+    let own = iface::is_configured_addr_in(net_ns_id, src) && !accept_local(iface_in);
+    own.then_some(Martian::Source)
+}
+
+/// The IPv6 counterpart, from `ip6_rcv_core`: a packet with addresses that no
+/// other node may have put there. `::1` never appears outside a node (RFC 4291
+/// §2.5.3) and neither does a group of interface-local scope (errata 3480), so
+/// either is dropped unless it arrived on a loopback device. A multicast source
+/// and a group of the reserved scope 0 (§2.7) are dropped on any device, and so
+/// is a v4-mapped source, which would reach a dual-stack socket as an IPv4 peer.
 #[inline]
-pub(crate) fn is_loopback_martian6(iface_in: &str, src: &[u8; 16], dst: &[u8; 16]) -> bool {
+pub(crate) fn is_martian6(iface_in: &str, src: &[u8; 16], dst: &[u8; 16]) -> bool {
     use crate::ipv6::addrs::LOOPBACK;
     const V4_MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-    src[..12] == V4_MAPPED || ((*src == LOOPBACK || *dst == LOOPBACK) && iface_in != "lo")
+    let group_scope = (dst[0] == 0xff).then_some(dst[1] & 0x0f);
+    let node_local = *src == LOOPBACK || *dst == LOOPBACK || group_scope == Some(1);
+    src[..12] == V4_MAPPED
+        || src[0] == 0xff
+        || group_scope == Some(0)
+        || (node_local && iface_in != "lo")
 }
 
 /// True iff `dst` is the directed broadcast of `(addr, mask)` — same network,
@@ -130,8 +255,8 @@ pub fn is_broadcast_or_multicast_on(iface_name: &str, dst: [u8; 4]) -> bool {
 /// Mirrors the `RTN_LOCAL` / `RTN_BROADCAST` / `RTN_MULTICAST` outcomes of
 /// `ip_route_input_noref()`. Everything else would be forwarded or dropped;
 /// with no forwarding plane, NARF drops. The caller has already dropped
-/// loopback martians (`is_loopback_martian`), so a 127.0.0.0/8 destination
-/// here came through `lo`.
+/// loopback martians (`martian`), so a 127.0.0.0/8 destination here came
+/// through `lo` or a device with `route_localnet`.
 pub fn deliver_locally_in(net_ns_id: u64, dst: [u8; 4]) -> bool {
     // Broadcast and multicast are delivered locally in Linux too —
     // `ip_route_input_slow` returns RTN_BROADCAST/RTN_MULTICAST and
@@ -142,8 +267,8 @@ pub fn deliver_locally_in(net_ns_id: u64, dst: [u8; 4]) -> bool {
     if is_limited_broadcast(dst) || is_multicast(dst) || is_loopback(dst) {
         return true;
     }
-    // 0.0.0.0 is not a routable destination; it appears on the bring-up
-    // paths (notably DHCP) that run before an address exists.
+    // Only from the unspecified source, which Linux takes for a broadcast
+    // (`brd_input`): `martian` has dropped any other.
     if dst == [0, 0, 0, 0] {
         return true;
     }

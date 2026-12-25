@@ -46,13 +46,15 @@ fn advance(h: &Harness, time: u64) -> Result<(), &'static str> {
     // native-idle/calibration service, instead of16 redundant full drains.
     for _ in 0..16 {
         h.device.drain();
-        let terminal = {
-            h.device
-                .radio
-                .try_lock()
-                .is_some_and(|radio| radio.terminal())
+        // Thirty seconds without a frame or ACK of the access point start a
+        // connection poll. Calibration waits until its Null frame is done.
+        let (terminal, polled) = {
+            h.device.radio.try_lock().map_or((false, false), |radio| {
+                (radio.terminal(), radio.connection_polled())
+            })
         };
-        if terminal || h.model.word(previous + 48).is_ok_and(|word| word & 1 == 0) {
+        let rearmed = h.model.word(previous + 48).is_ok_and(|word| word & 1 == 0);
+        if terminal || rearmed && !polled {
             return Ok(());
         }
     }

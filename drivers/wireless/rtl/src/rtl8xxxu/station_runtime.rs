@@ -60,6 +60,10 @@ struct Captured {
 /// mac80211 `IEEE80211_MAX_AMPDU_BUF_HT` (rtl8xxxu keeps the default
 /// `max_rx_aggregation_subframes`).
 const BA_MAX_WINDOW: u16 = 64;
+/// Captured frames that wait for the security step.
+const BATCH_MAX: usize = 256;
+/// Block Ack action frames that wait for the management queue.
+const CONTROLS_MAX: usize = 8;
 /// mac80211 `HT_RX_REORDER_BUF_TIMEOUT` (HZ / 10).
 const REORDER_TIMEOUT_NS: u64 = 100_000_000;
 /// `WLAN_STATUS_REQUEST_DECLINED` / `WLAN_STATUS_INVALID_QOS_PARAM`.
@@ -666,8 +670,10 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
             let own = self.radio.local().ok_or(Error::State)?;
             let cut = self.radio.cut();
             for frame in frames {
-                if self.batch.len() >= 256 {
-                    return Err(Error::State);
+                // Nothing is processed while a frame of ours waits for its
+                // status; what exceeds the queue meanwhile is dropped.
+                if self.batch.len() >= BATCH_MAX {
+                    break;
                 }
                 // rtl8xxxu_rx_addr_match/ewma_rssi_add: bound-BSS frames to
                 // us or beacons; no PHY status leaves rx_status->signal 0.
@@ -748,14 +754,12 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
             return Ok(true);
         }
         match b[25] {
-            0 if b.len() >= 33 => {
+            // A request beyond the reply queue gets no answer.
+            0 if b.len() >= 33 && self.controls.len() < CONTROLS_MAX => {
                 let token = b[26];
                 let p = u16::from_le_bytes([b[27], b[28]]);
                 let timeout = u16::from_le_bytes([b[29], b[30]]);
                 let ssn = u16::from_le_bytes([b[31], b[32]]) >> 4;
-                if self.controls.len() == 8 {
-                    return Err(Error::State);
-                }
                 let (status, tid, buf) = self.addba_request(token, p, timeout, ssn, now);
                 // ieee80211_send_addba_resp: A-MSDU bit from
                 // SUPPORTS_AMSDU_IN_AMPDU (unset by rtl8xxxu), immediate policy.
@@ -908,12 +912,10 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
             if session.timeout_tu != 0
                 && now.saturating_sub(session.last_rx)
                     >= u64::from(session.timeout_tu) * 1024 / 1000
+                && self.controls.len() < CONTROLS_MAX
             {
                 if let Some(session) = self.rx_ba[usize::from(tid)].take() {
                     session.reorder.retire();
-                }
-                if self.controls.len() == 8 {
-                    return Err(Error::State);
                 }
                 let mut delba = self.action_header()?;
                 delba.extend_from_slice(&[3, 2]);
@@ -1063,6 +1065,10 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
     async fn apply_tx_ba(&mut self) -> Result<(), Error> {
         let now = self.last_now;
         for tid in 0..8u8 {
+            // Without room for the action frame the step waits for the next pass.
+            if self.controls.len() >= CONTROLS_MAX {
+                break;
+            }
             match self.tx_ba[usize::from(tid)] {
                 Some(TxBa::Starting { token }) => {
                     let (factor, density) = self.plan.peer_ampdu().ok_or(Error::State)?;
@@ -1070,9 +1076,6 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
                         .configure_ampdu(factor, density)
                         .await
                         .map_err(Error::Radio)?;
-                    if self.controls.len() == 8 {
-                        return Err(Error::State);
-                    }
                     let ssn = match &self.security {
                         Some(security) => {
                             security.next_qos_sequence(tid).map_err(Error::Security)?
@@ -1103,9 +1106,6 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
                     self.tx_ba[usize::from(tid)] = None;
                     self.update_ampdu_tx();
                     if delba {
-                        if self.controls.len() == 8 {
-                            return Err(Error::State);
-                        }
                         let mut frame = self.action_header()?;
                         frame.extend_from_slice(&[3, 2]);
                         frame.extend_from_slice(&(u16::from(tid) << 12 | 1 << 11).to_le_bytes());

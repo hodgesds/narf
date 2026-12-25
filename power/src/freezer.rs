@@ -75,8 +75,8 @@ pub enum FreezeError {
     /// These tasks did not reach a freeze point within the timeout
     /// (Linux's "tasks refusing to freeze").
     Timeout { refusing: Vec<u64> },
-    /// A freezable workqueue's running work did not finish in time
-    /// (`wq_busy`).
+    /// A freezable workqueue's running work (`wq_busy`) or an AML evaluation
+    /// did not finish in time.
     WorkqueuesBusy,
     /// A wakeup event came first (`pm_wakeup_pending`).
     Wakeup,
@@ -177,7 +177,10 @@ pub async fn freeze_processes_within(timeout_ns: u64) -> Result<(), FreezeError>
 /// `freeze_kernel_threads`. NARF's kernel tasks are executor futures, not
 /// threads, and its freezable kernel work is `WQ_FREEZABLE` workqueue
 /// work: new work waits, and this waits up to [`freeze_timeout_msecs`]
-/// for the running work to finish. On a timeout it thaws them again.
+/// for the running work to finish, and for every AML evaluation in progress
+/// (`acpi_thermal_prepare` and `acpi_os_wait_events_complete`): one that is
+/// switched out may hold a mutex that `_PTS` or `_WAK` needs. On a timeout it
+/// thaws them again.
 pub async fn freeze_kernel_threads() -> Result<(), FreezeError> {
     freeze_kernel_threads_within(freeze_timeout_ns()).await
 }
@@ -186,7 +189,8 @@ pub async fn freeze_kernel_threads() -> Result<(), FreezeError> {
 pub async fn freeze_kernel_threads_within(timeout_ns: u64) -> Result<(), FreezeError> {
     use narf_scheduler::workqueue;
     workqueue::freeze_workqueues_begin();
-    let busy = || workqueue::freeze_workqueues_busy().then_some(());
+    let busy =
+        || (workqueue::freeze_workqueues_busy() || narf_aml::sync::evaluating()).then_some(());
     wait_for(timeout_ns, busy).await.map_err(|refusal| {
         thaw_kernel_threads();
         match refusal {

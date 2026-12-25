@@ -355,6 +355,14 @@ pub(super) struct Intent {
     pub idle: bool,
     pub force: bool,
 }
+/// What ended an LPS sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Wake {
+    /// Input from the sleeping firmware was waiting.
+    Input,
+    /// The host: a timer, a queued frame or a setting.
+    Host,
+}
 pub(super) struct Manager {
     namespace: Namespace,
     profile: Profile,
@@ -409,13 +417,14 @@ impl Manager {
     pub(super) fn has_owner(&self) -> bool {
         self.owner.is_some()
     }
+    /// Whether the radio sleeps now, and what ended a sleep in this call.
     pub(super) async fn service(
         &mut self,
         io: &mut impl Io,
         peer: Option<Peer>,
         admission: &Admission,
         intent: Intent,
-    ) -> Result<(bool, bool), power::Error> {
+    ) -> Result<(bool, Option<Wake>), power::Error> {
         let Intent {
             identity,
             enabled,
@@ -424,10 +433,10 @@ impl Manager {
         } = intent;
         if self.owner.is_none() {
             if !enabled || !idle || force || self.aid.is_none() {
-                return Ok((false, false));
+                return Ok((false, None));
             }
             let Some(identity) = identity.filter(Lifetime::current) else {
-                return Ok((false, false));
+                return Ok((false, None));
             };
             let binding = Binding::new(
                 peer.ok_or(power::Error::Terminal)?,
@@ -452,7 +461,7 @@ impl Manager {
                 .await;
             if result.is_err() {
                 let _ = io.reset().await;
-                return result.map(|_| (false, false));
+                return result.map(|_| (false, None));
             }
             io.block(false);
         }
@@ -465,18 +474,19 @@ impl Manager {
             let _ = io.reset().await;
             return Err(power::Error::Terminal);
         }
-        match io.pending(&owner.binding) {
-            Ok(pending) => force |= pending,
+        let pending = match io.pending(&owner.binding) {
+            Ok(pending) => pending,
             Err(error) => {
                 owner.terminal();
                 let _ = io.reset().await;
                 return Err(error);
             }
-        }
-        let mut restored = false;
+        };
+        force |= pending;
+        let mut wake = None;
         if owner.phase() == Phase::Deep {
             if enabled && idle && !force {
-                return Ok((true, false));
+                return Ok((true, None));
             }
             io.block(true);
             if let Err(error) = owner.wake(io).await {
@@ -485,12 +495,12 @@ impl Manager {
                 return Err(error);
             }
             io.block(false);
-            restored = true;
+            wake = Some(if pending { Wake::Input } else { Wake::Host });
         }
         if enabled && idle && !force {
             io.block(true);
             match owner.enter(io).await {
-                Ok(true) => return Ok((true, restored)),
+                Ok(true) => return Ok((true, wake)),
                 Ok(false) => io.block(false),
                 Err(error) => {
                     owner.terminal();
@@ -499,6 +509,6 @@ impl Manager {
                 }
             }
         }
-        Ok((false, restored))
+        Ok((false, wake))
     }
 }

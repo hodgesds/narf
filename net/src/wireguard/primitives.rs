@@ -176,12 +176,16 @@ pub fn dh_public(private: &[u8; 32]) -> [u8; 32] {
     narf_crypto::x25519::x25519_public(private).unwrap_or([0; 32])
 }
 
-/// `DH_GENERATE()`: a fresh clamped private key from the kernel CSPRNG.
-pub fn dh_generate() -> Zeroizing<[u8; 32]> {
+/// `DH_GENERATE()`: a fresh clamped private key from the kernel CSPRNG; `None`
+/// until that is seeded, which `wg_noise_handshake_create_*` waits for
+/// (`wait_for_random_bytes`).
+pub fn dh_generate() -> Option<Zeroizing<[u8; 32]>> {
     let mut k = Zeroizing::new([0u8; 32]);
-    crate::ip_output::get_random_bytes(&mut *k);
+    if !crate::ip_output::get_random_bytes_seeded(&mut *k) {
+        return None;
+    }
     super::noise::clamp(&mut k);
-    k
+    Some(k)
 }
 
 /// Constant-time equality.

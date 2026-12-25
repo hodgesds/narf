@@ -20,14 +20,15 @@
 //! **Waiting.** A task on its own stack (a system call, a stackful kernel
 //! task) sleeps until the holder is done, as `mutex_lock` does. A plain
 //! kernel task is polled on the executor's stack and boot code has no task:
-//! they cannot sleep and look again in a loop, letting this CPU's other
-//! kernel tasks run in between ([`crate::sync::contention_yield`]). No wait
+//! they cannot sleep and look again in a loop. They need not let other tasks
+//! run meanwhile, since the holder is never one that lost this CPU. No wait
 //! is longer than [`EC_TXN_TIMEOUT_MS`].
 //!
 //! **Holding.** Because some waiters can only spin, a holder never leaves
-//! its CPU: it is not preempted, and its IBF/OBF waits poll no other task on
-//! top of it. It takes interrupts throughout. A transaction is short (each
-//! step gives up after 100 ms), so this is a bound on the wait too.
+//! its CPU: it is not preempted, and its waits for the EC poll no other task
+//! on top of it. It takes interrupts throughout. A transaction ends when the
+//! EC has answered, or after 2.5 seconds without an answer
+//! ([`crate::ec_transaction`]).
 //!
 //! **Task context only.** No interrupt handler may take it: the SCI handler
 //! records its bits and wakes the task that runs the EC queries.
@@ -57,10 +58,10 @@ static EC_GLOBAL_LOCK: AtomicBool = AtomicBool::new(false);
 /// `ACPI_EC_UDELAY_GLK`: `acpi_acquire_global_lock(1000, ..)`, milliseconds.
 const EC_GLK_TIMEOUT_MS: u16 = 1000;
 
-/// Longest wait for the mutex itself. `mutex_lock` has no limit; this is the
-/// limit of every other wait without one here, and far above what the
-/// transactions of a working or a dead EC take.
-const EC_TXN_TIMEOUT_MS: u64 = crate::sync::MAX_INDEFINITE_WAIT_MS;
+/// Longest wait for the mutex itself. `mutex_lock` has no limit; this is more
+/// than one access to an EC that does not answer takes: burst enable, one byte
+/// and burst disable, each given up after 2.5 seconds.
+const EC_TXN_TIMEOUT_MS: u64 = 8_000;
 
 /// Make EC transactions take the global lock (`_GLK` = 1) or not.
 pub fn set_ec_global_lock(on: bool) {
@@ -72,9 +73,9 @@ pub fn ec_global_lock() -> bool {
     EC_GLOBAL_LOCK.load(Ordering::Acquire)
 }
 
-/// An EC transaction could not start: the global lock was not free within
-/// `ACPI_EC_UDELAY_GLK` (Linux fails it with -ENODEV), or the mutex not
-/// within [`EC_TXN_TIMEOUT_MS`].
+/// An EC transaction failed: the global lock was not free within
+/// `ACPI_EC_UDELAY_GLK` (Linux fails it with -ENODEV), the mutex not within
+/// [`EC_TXN_TIMEOUT_MS`], or the EC did not finish the command (-ETIME).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EcTxnTimeout;
 
@@ -215,8 +216,8 @@ fn sleep_until_released(deadline: narf_time::Deadline) -> bool {
     true
 }
 
-/// For a caller that cannot sleep. The holder runs on another CPU, or, for
-/// boot code, in a task that the sleep pumps poll.
+/// For a caller that cannot sleep. The holder runs on another CPU: it does not
+/// leave its own while it holds the mutex.
 fn spin_within(deadline: narf_time::Deadline) -> Result<Held, EcTxnTimeout> {
     let mut held = None;
     let mut spins = 0u32;
@@ -224,7 +225,6 @@ fn spin_within(deadline: narf_time::Deadline) -> Result<Held, EcTxnTimeout> {
         || {
             held = Held::try_acquire();
             if held.is_none() {
-                crate::sync::contention_yield();
                 // A caller with interrupts masked takes no shootdown IPI.
                 if spins & 0xFF == 0 {
                     narf_lib::sync::service_masked_spin();

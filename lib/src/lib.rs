@@ -46,11 +46,13 @@ pub mod mutex;
 pub mod panic_cpu;
 pub mod percpu;
 pub mod perf;
+pub mod perf_limits;
 pub mod readiness;
 pub mod smp;
 pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
 pub mod zeroed;
+pub mod zstd;
 
 mod tests;

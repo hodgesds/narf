@@ -17,6 +17,7 @@ use core::{
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_wireless::{
     association::{self, JoinPlan, ObservedBss, SecurityMode},
+    conn_monitor::{self, ConnectionMonitor},
     station_security::{self, Security},
 };
 use zeroize::Zeroizing;
@@ -40,6 +41,8 @@ pub(super) enum Error {
     Entropy,
     Timeout,
     PeerLost,
+    /// `ieee80211_sta_connection_lost`: the access point does not answer.
+    ConnectionLost,
     WidthFallback,
     Transport(packet::Error),
     Management(association::Error),
@@ -171,6 +174,8 @@ enum Kind {
     TxDelba(u64),
     PsNull(u64),
     PsPoll(u64),
+    /// The Null frame of a connection poll (`ieee80211_mgd_probe_ap_send`).
+    ConnectionNull,
 }
 struct Pending {
     id: u64,
@@ -247,7 +252,8 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     qos_sequence: [u16; 16],
     established: bool,
     deadline: u64,
-    last_peer: u64,
+    /// Beacon and connection monitor of the open link.
+    monitor: Option<ConnectionMonitor>,
     last_now: u64,
     rates: Option<super::rates::Control>,
     ht: Option<u8>,
@@ -312,7 +318,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             qos_sequence: [1; 16],
             established: false,
             deadline: 0,
-            last_peer: 0,
+            monitor: None,
             last_now: 0,
             rates: None,
             ht: None,
@@ -729,7 +735,10 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
     fn reset_admissible(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
             && matches!(self.phase, Phase::Passive | Phase::Open)
-            && self.pending.as_ref().is_none_or(|p| p.kind == Kind::Data)
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|p| matches!(p.kind, Kind::Data | Kind::ConnectionNull))
             && self.pair_pending.is_none()
             && self.delivered_reply.is_none()
             && self.delivered_ba.is_none()
@@ -777,7 +786,12 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             return Err(Error::State);
         }
         // A drained (never completed) submission does not train rate control.
-        self.pending = None;
+        let drained = self.pending.take();
+        if drained.is_some_and(|p| p.kind == Kind::ConnectionNull) {
+            if let Some(monitor) = &mut self.monitor {
+                monitor.status(true, false, self.last_now);
+            }
+        }
         if let Some(ps) = self.ps.as_mut() {
             ps.resync();
         }
@@ -877,7 +891,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 | Kind::TxBar(_)
                 | Kind::PsNull(_)
                 | Kind::PsPoll(_)
-        ) {
+        ) && bytes[0] != 0xc8
+        {
+            // `ieee80211_tx_h_sequence` leaves a QoS Null frame at zero.
             bytes[22..24].copy_from_slice(&(self.sequence << 4).to_le_bytes());
             self.sequence = (self.sequence + 1) & 4095;
         }
@@ -1018,7 +1034,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     }
                 }
             }
-            self.last_peer = now;
         }
         if let Some(entry) = self
             .cache
@@ -1074,6 +1089,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             {
                 return Err(Error::State);
             }
+            if let Some(monitor) = &mut self.monitor {
+                if d.acked.contains(&true) {
+                    monitor.status(false, true, self.last_now);
+                }
+            }
             if let Some(ba) = &mut self.tx_ba {
                 ba.pair_delivered(
                     d.acked,
@@ -1090,6 +1110,13 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         let pending = self.pending.take().ok_or(Error::State)?;
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.status(
+                pending.kind == Kind::ConnectionNull,
+                delivery.delivered,
+                self.last_now,
+            );
         }
         // `ieee80211_tx_status_ext`: without an ACK the frame counts as sent. The
         // peer may have it all the same, and asks again for what it still needs.
@@ -1191,13 +1218,13 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 .and_then(|_| self.packet.service_begin().map_err(Error::from))
                 .and_then(|events| {
                     if let Some(events) = events {
-                        if events.bmiss && self.ps_bound {
-                            return Err(Error::PeerLost);
-                        }
-                        if self.ps_bound && (events.tim_timer || events.tsf_oor) {
+                        // `ath9k_tasklet` does nothing about BMISS: whether the
+                        // access point is gone is for the connection monitor.
+                        // The station only stays awake for the next beacon.
+                        if self.ps_bound && (events.tim_timer || events.tsf_oor || events.bmiss) {
                             self.packet.ps_receive_on()?;
                             let owner = self.ps.as_mut().ok_or(Error::State)?;
-                            if events.tsf_oor {
+                            if events.tsf_oor || events.bmiss {
                                 owner.resync();
                             } else {
                                 owner.wake_beacon();
@@ -1366,6 +1393,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     && self.repeats.repeated(frame.bytes())
                 {
                     continue;
+                }
+                if let (Some(monitor), Some(ap)) = (&mut self.monitor, ap) {
+                    monitor.frame(frame.bytes(), self.own, ap, false, now);
                 }
                 if self.lost(&frame) {
                     return Err(Error::PeerLost);
@@ -1620,7 +1650,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 }
                             }
                         }
-                        self.last_peer = now;
                         self.phase = Phase::FourWay;
                     }
                 }
@@ -1763,7 +1792,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             if self.received.len() + batch.len() > QUEUE_MAX {
                                 return Err(Error::State);
                             }
-                            self.last_peer = now;
                             self.received.extend(batch);
                         }
                         continue;
@@ -1798,7 +1826,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                 ) {
                                     self.ps_data(frame.bytes());
-                                    self.last_peer = now;
                                     if self.received.len() == QUEUE_MAX {
                                         return Err(Error::State);
                                     }
@@ -1826,7 +1853,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         )
                     }) {
                         self.ps_data(frame.bytes());
-                        self.last_peer = now;
                         if self.received.len() == QUEUE_MAX {
                             return Err(Error::State);
                         }
@@ -1881,7 +1907,8 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         {
             self.established = true;
             self.phase = Phase::Open;
-            self.last_peer = now;
+            let interval = self.peer.as_ref().ok_or(Error::State)?.bss.beacon_interval;
+            self.monitor = Some(ConnectionMonitor::new(interval, now));
         }
         if !self.ps_bound
             && self.receive_open()
@@ -1932,6 +1959,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             if let Some((bytes, kind)) = self.ps_controls.pop_front() {
                 self.transmit(bytes, kind)?;
             }
+        }
+        if let (Some(owner), Some(monitor)) = (&mut self.ps, &self.monitor) {
+            owner.connection_poll(monitor.polling());
         }
         if self.ps_bound
             && idle
@@ -2030,20 +2060,18 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
             }
         }
-        if self.phase != Phase::Passive {
-            let expired = if self.established {
-                now.saturating_sub(self.last_peer) >= 5000
-                    || now >= self.deadline
-                        && self
-                            .security
-                            .as_ref()
-                            .is_some_and(Security::handshake_active)
-            } else {
-                now >= self.deadline
-            };
-            if expired {
-                return Err(Error::Timeout);
-            }
+        if self.phase != Phase::Passive
+            && now >= self.deadline
+            && (!self.established
+                || self
+                    .security
+                    .as_ref()
+                    .is_some_and(Security::handshake_active))
+        {
+            return Err(Error::Timeout);
+        }
+        if self.established {
+            self.connection_poll(now)?;
         }
         // No interrupt announces what this step left in the ring or the queue.
         if (!drained || !self.incoming.is_empty())
@@ -2061,6 +2089,72 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         } else {
             Ok(Vec::new())
         }
+    }
+    /// `ieee80211_sta_work` for an open link: ask an access point that has gone
+    /// quiet with a Null frame, and give up only when that gets no ACK.
+    fn connection_poll(&mut self, now: u64) -> Result<(), Error> {
+        let Some(monitor) = &mut self.monitor else {
+            return Ok(());
+        };
+        match monitor.run(now) {
+            conn_monitor::Action::Idle => return Ok(()),
+            conn_monitor::Action::Lost => return Err(Error::ConnectionLost),
+            conn_monitor::Action::Probe => {}
+        }
+        // One frame is with the hardware at a time. This one is next.
+        if self.pending.is_some()
+            || self.pair_pending.is_some()
+            || self.delivered_reply.is_some()
+            || self.delivered_ba.is_some()
+            || self.delivered_ps.is_some()
+        {
+            return Ok(());
+        }
+        let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
+        // Data goes out with a QoS header exactly on an HT link.
+        let frame = conn_monitor::null_frame(self.own, ap, self.ht.is_some());
+        self.transmit(frame, Kind::ConnectionNull)?;
+        if let Some(owner) = &mut self.ps {
+            owner.awake_sent();
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.sent(now);
+        }
+        Ok(())
+    }
+    /// `ath9k_flush`, which `__ieee80211_suspend` calls first: run the packet
+    /// path until the frame in flight is done, such as the Null frame of a
+    /// connection poll. What comes in meanwhile waits for the resume.
+    pub(super) fn wow_flush(&mut self, mut expired: impl FnMut() -> bool) {
+        let mut kept = Vec::new();
+        while (self.pending.is_some() || self.pair_pending.is_some())
+            && kept.len() < QUEUE_MAX / 2
+            && !expired()
+        {
+            match self.poll() {
+                Ok(frames) => kept.extend(frames),
+                Err(_) => break,
+            }
+            core::hint::spin_loop();
+        }
+        // Room for what the first step after the resume adds.
+        kept.truncate(QUEUE_MAX / 2);
+        for frame in kept.into_iter().rev() {
+            self.received.push_front(frame);
+        }
+    }
+    /// A connection poll is under way.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn connection_polled(&self) -> bool {
+        self.monitor
+            .as_ref()
+            .is_some_and(ConnectionMonitor::polling)
+    }
+    /// Whether `ieee80211_cqm_beacon_loss_notify` is owed.
+    pub(super) fn take_beacon_loss(&mut self) -> bool {
+        self.monitor
+            .as_mut()
+            .is_some_and(ConnectionMonitor::take_beacon_loss)
     }
     /// Full only when large reorder releases meet a reply in flight. Drop the
     /// rest then: the peer controls how much arrives.
@@ -2275,7 +2369,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         self.fragments = None;
         self.rates = Some(rates);
         self.deadline = self.now()?.saturating_add(5000);
-        self.last_peer = self.last_now;
         let auth = plan.start_authentication()?.to_vec();
         self.plan = Some(plan);
         self.phase = Phase::Authentication;
@@ -2534,9 +2627,10 @@ impl<P: Port, E: Environment> Radio<P, E, Dispatch<P>> {
     /// `ath_hw_rx_inactive_check` -> `ath_reset`. The RX-inactivity cause
     /// is queued here directly (its outcome is fixed: RX is known stopped),
     /// so the owner's in-place reset restarts RX without first running the
-    /// packet path against a WoW-sleeping chip or the 5 s link-loss window
-    /// expiring. The link-loss clock restarts, as mac80211's beacon monitor
-    /// does on a WoW resume. A failure closes the generation.
+    /// packet path against a WoW-sleeping chip or the beacon monitor
+    /// expiring. The connection monitor starts anew: mac80211's timers count
+    /// jiffies, which stand still while the system sleeps, so the time in
+    /// suspend never counts there. A failure closes the generation.
     pub(super) fn wow_resume(&mut self) -> Result<(), Error> {
         let result = (|| {
             if !self.wow_sleep || self.terminal() {
@@ -2549,7 +2643,9 @@ impl<P: Port, E: Environment> Radio<P, E, Dispatch<P>> {
             self.wow_sleep = false;
             let now = self.environment.now_ms();
             self.last_now = self.last_now.max(now);
-            self.last_peer = self.last_now;
+            if let Some(monitor) = &mut self.monitor {
+                monitor.restart(self.last_now);
+            }
             self.rx_active_count = 0;
             self.rx_active_check_ms = self.last_now;
             self.reset_wanted = Some(ResetType::RxInactive);
