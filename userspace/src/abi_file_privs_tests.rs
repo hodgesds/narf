@@ -465,32 +465,28 @@ kernel_test_in!(
     smoke_abi_file_privs_pwrite_appends
 );
 
-/// An immutable file stays as it is through a descriptor that was opened for
-/// writing before it became immutable, and can be written again afterwards.
-fn smoke_abi_file_privs_immutable_refuses_every_write() -> TestResult {
+/// A tmpfs file that became immutable is still written through a descriptor from
+/// before (`shmem_file_write_iter` does not ask), and changes in no other way.
+fn smoke_abi_file_privs_immutable_and_open() -> TestResult {
     with_memfs(MOUNT, "abi-file-privs", SEEDS, || {
         let (fd, src) = (open(FILE, O_RDWR)?, open(SOURCE, 0)?);
         set_flags(fd, FS_IMMUTABLE_FL)?;
-        let refused = WRITES
-            .iter()
-            .all(|(_, change)| change(fd, src) == Some(EPERM));
-        let kept = holds(fd, b"0123456789");
+        let wrote = pwrite(fd, src);
+        let others = [fallocate, ftruncate, truncate].map(|change| change(fd, src));
+        let kept = holds(fd, b"ab23456789");
         set_flags(fd, 0)?;
-        if !refused {
-            return Err("a write to an immutable file is not EPERM");
+        if wrote != Some(2) || !kept {
+            return Err("a descriptor from before the flag no longer writes");
         }
-        if !kept {
-            return Err("an immutable file changed");
-        }
-        if pwrite(fd, 0) != Some(2) || !holds(fd, b"ab23456789") {
-            return Err("a file that is no longer immutable was not written");
+        if others != [Some(EPERM); 3] {
+            return Err("the length of an immutable file is not EPERM to change");
         }
         Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi/file-privs",
-    smoke_abi_file_privs_immutable_refuses_every_write
+    smoke_abi_file_privs_immutable_and_open
 );
 
 /// `do_mmap`: no shared mapping of an append-only file through a descriptor

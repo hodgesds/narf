@@ -674,6 +674,18 @@ impl DirOps for IdmappedDir {
         self.inner.dir_mtime_ns()
     }
 
+    fn dir_inode_flags(&self) -> u32 {
+        self.inner.dir_inode_flags()
+    }
+
+    fn dir_fileattr_get<'a>(&'a self, fsx: bool) -> FsFuture<'a, crate::FileAttr> {
+        self.inner.dir_fileattr_get(fsx)
+    }
+
+    fn dir_fileattr_set<'a>(&'a self, attr: crate::FileAttr) -> FsFuture<'a, ()> {
+        self.inner.dir_fileattr_set(attr)
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.inner.inode_attrs()
     }
@@ -930,6 +942,14 @@ impl FileOps for IdmappedFile {
         self.inner.set_inode_flags(flags)
     }
 
+    fn fileattr_get<'a>(&'a self, fsx: bool) -> FsFuture<'a, crate::FileAttr> {
+        self.inner.fileattr_get(fsx)
+    }
+
+    fn fileattr_set<'a>(&'a self, attr: crate::FileAttr) -> FsFuture<'a, ()> {
+        self.inner.fileattr_set(attr)
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.inner.inode_attrs()
     }
@@ -1176,6 +1196,10 @@ impl FileOps for IdmappedFile {
 
     fn is_shmem(&self) -> bool {
         self.inner.is_shmem()
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        self.inner.with_shared_policy(f)
     }
 
     fn supports_mmap_fault(&self) -> bool {

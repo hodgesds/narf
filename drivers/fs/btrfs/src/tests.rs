@@ -10284,6 +10284,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
             gid: 0,
             nlink: 1,
             rdev,
+            flags: 0,
             atime_sec: 0,
             atime_nsec: 0,
             ctime_sec: 0,
