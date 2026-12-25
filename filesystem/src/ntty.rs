@@ -394,6 +394,16 @@ pub fn feed_byte(
             if !t.noflsh() {
                 state.line.clear();
                 state.ready.clear();
+                state.eof = false;
+                state.erasing = false;
+            }
+            // `n_tty_receive_signal_char`: stopped output goes on, and the
+            // character is echoed (`^C`).
+            if t.ixon() {
+                state.stopped = false;
+            }
+            if do_echo {
+                echo_char(t, b, echo);
             }
             return;
         }

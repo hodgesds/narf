@@ -1781,6 +1781,7 @@ pub fn init_per_task_state() {
         // own foreground process group (Linux `isig` -> `kill_pgrp`).
         narf_filesystem::console_tty::install_signal_pgrp_hook(console_isig_to_pgrp);
         narf_filesystem::vt::install_process_hooks(current_task_id, vt_signal_controller);
+        handler_sys_reboot::install_ctrl_alt_del();
         // The console tty's winsize follows the framebuffer console's text
         // grid (Linux `vc_do_resize` → `tty_do_resize`); applied at once if
         // the framebuffer console is already up.

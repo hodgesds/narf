@@ -1609,7 +1609,7 @@ impl FileOps for DevConsole {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
                 crate::vt::wait_active(target).await?;
                 Ok(0)
             } else {
@@ -1632,7 +1632,8 @@ impl FileOps for DevConsole {
             KDGETMODE, KDGKBMODE, KDSETMODE, KDSIGACCEPT, KDSKBMODE, TCFLSH, TCGETS, TCGETS2,
             TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC, TIOCGPGRP,
             TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ, VT_ACTIVATE,
-            VT_GETMODE, VT_GETSTATE, VT_OPENQRY, VT_RELDISP, VT_SETMODE, VT_WAITACTIVE,
+            VT_GETMODE, VT_GETSTATE, VT_LOCKSWITCH, VT_OPENQRY, VT_RELDISP, VT_SETMODE,
+            VT_UNLOCKSWITCH, VT_WAITACTIVE,
         };
         if self.hung_up() {
             return Err(crate::devfs_pty::hung_up_tty_ioctl(cmd));
@@ -1670,9 +1671,11 @@ impl FileOps for DevConsole {
                     VT_ACTIVATE
                         | VT_GETMODE
                         | VT_GETSTATE
+                        | VT_LOCKSWITCH
                         | VT_OPENQRY
                         | VT_RELDISP
                         | VT_SETMODE
+                        | VT_UNLOCKSWITCH
                         | VT_WAITACTIVE
                 )))
         {
@@ -1867,10 +1870,13 @@ impl FileOps for DevConsole {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
                 crate::vt::activate(target)
                     .map(|()| 0)
-                    .map_err(|()| crate::FsError::InvalidData)
+                    .map_err(|()| crate::FsError::NoDeviceAddress)
+            }
+            VT_LOCKSWITCH | VT_UNLOCKSWITCH => {
+                crate::vt::lock_switch(cmd == VT_LOCKSWITCH).map(|()| 0)
             }
             VT_WAITACTIVE => {
                 if !crate::console_tty::vt_perm(self.port()) {
@@ -1879,7 +1885,7 @@ impl FileOps for DevConsole {
                 // The async ioctl_user path waits on a durable wake. Direct
                 // sync callers may only succeed when the target is active.
                 if !(1..=crate::vt::MAX_VT as usize).contains(&arg) {
-                    Err(crate::FsError::InvalidData)
+                    Err(crate::FsError::NoDeviceAddress)
                 } else if crate::vt::active_vt() as usize == arg {
                     Ok(0)
                 } else {

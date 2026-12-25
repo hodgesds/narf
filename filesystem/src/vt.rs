@@ -33,7 +33,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -189,7 +189,11 @@ fn show_active() -> bool {
 /// VT in text mode takes the display from whoever has it (`fbcon_switch`); a
 /// compositor that goes on drawing takes it back with its next frame.
 /// No-op when no hook is installed (serial-only boot). Runs under no VT lock.
-fn notify_switch(target: u32) {
+///
+/// VT `old` was given the keys that were pressed before the switch, a ^C among
+/// them perhaps, which acts now.
+fn notify_switch(old: u32, target: u32) {
+    crate::console_tty::vt_port(old).signal_chars();
     narf_console::prepare_vt(target);
     if show_active() {
         narf_console::fb_release_from_user();
@@ -222,18 +226,20 @@ pub(crate) fn with_active<R>(f: impl FnOnce(u32) -> R) -> R {
 /// receives relsig and must acknowledge via release_display before active VT
 /// and sysfs change. A dead controller falls back to VT_AUTO, as in Linux. A
 /// VT_AUTO VT in graphics mode is not left: whoever draws on it could not be
-/// told (`change_console`); the answer is success all the same.
+/// told (`change_console`), and none is while switching is locked
+/// ([`lock_switch`]); the answer is success all the same.
 pub fn activate(n: u32) -> Result<(), ()> {
     if !(1..=MAX_VT).contains(&n) {
         return Err(());
     }
+    let old;
     {
         let mut state = STATE.lock();
         state.allocated.insert(n);
-        if state.active == n {
+        if state.active == n || DONT_SWITCH.load(Ordering::Acquire) {
             return Ok(());
         }
-        let old = state.active;
+        old = state.active;
         let mode = state.modes.get(&old).copied().unwrap_or_default();
         if mode.mode == VT_PROCESS {
             // Publish before signalling: another CPU may immediately ack.
@@ -250,7 +256,50 @@ pub fn activate(n: u32) -> Result<(), ()> {
         }
         complete_switch(&mut state, n);
     }
-    notify_switch(n);
+    notify_switch(old, n);
+    Ok(())
+}
+
+/// `set_console`: keys pressed on VT `from` ask for another, each from where the
+/// one before it goes (`want_console`). A VT that was never opened has no console
+/// to switch to.
+pub(crate) fn activate_by_keys(
+    from: u32,
+    keys: impl Iterator<Item = crate::console_tty::SwitchKey>,
+) {
+    use crate::console_tty::SwitchKey;
+    let mut want = None;
+    for to in keys {
+        let from = want.unwrap_or(from);
+        // `fn_dec_console`, `fn_inc_console`: the next one that has a console.
+        let beside = |step: u32| {
+            (1..MAX_VT)
+                .map(|i| (from - 1 + i * step) % MAX_VT + 1)
+                .find(|&n| is_allocated(n))
+        };
+        want = match to {
+            SwitchKey::To(n) => Some(n).filter(|&n| is_allocated(n)),
+            SwitchKey::Previous => beside(MAX_VT - 1),
+            SwitchKey::Next => beside(1),
+        }
+        .or(want);
+    }
+    if let Some(n) = want {
+        let _ = activate(n);
+    }
+}
+
+/// `vt_dont_switch`: no key and no `VT_ACTIVATE` switches VTs.
+static DONT_SWITCH: AtomicBool = AtomicBool::new(false);
+
+/// `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, which need `CAP_SYS_TTY_CONFIG`. A switch
+/// that waits for a `VT_PROCESS` controller still completes.
+pub fn lock_switch(lock: bool) -> Result<(), crate::FsError> {
+    const CAP_SYS_TTY_CONFIG: u32 = 26;
+    if !crate::caller_capable(CAP_SYS_TTY_CONFIG) {
+        return Err(crate::FsError::OperationNotPermitted);
+    }
+    DONT_SWITCH.store(lock, Ordering::Release);
     Ok(())
 }
 
@@ -277,7 +326,7 @@ pub fn release_display(vt: u32, response: u64) -> Result<(), ()> {
         }
         complete_switch(&mut state, target);
     }
-    notify_switch(target);
+    notify_switch(vt, target);
     Ok(())
 }
 
@@ -310,7 +359,7 @@ impl Drop for WaitActive {
 /// the future unregisters its durable wake on completion or cancellation.
 pub fn wait_active(target: u32) -> crate::FsFuture<'static, ()> {
     if !(1..=MAX_VT).contains(&target) {
-        return alloc::boxed::Box::pin(async { Err(crate::FsError::InvalidData) });
+        return alloc::boxed::Box::pin(async { Err(crate::FsError::NoDeviceAddress) });
     }
     alloc::boxed::Box::pin(WaitActive {
         target,
@@ -456,6 +505,7 @@ pub fn __reset_for_test() {
     s.pending = None;
     s.owners.clear();
     drop(s);
+    DONT_SWITCH.store(false, Ordering::Release);
     show_active();
     *KBD.lock() = Kbd::new();
 }

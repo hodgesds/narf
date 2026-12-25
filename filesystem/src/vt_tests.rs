@@ -378,7 +378,7 @@ fn smoke_vt_wait_cancellation_and_ioctl() -> TestResult {
     if count.0.load(Ordering::Relaxed) != 1 || ioctl.as_mut().poll(&mut cx) != Poll::Ready(Ok(0)) {
         return TestResult::Fail("async ioctl did not wake after activation");
     }
-    if narf_scheduler::block_on_spin(wait_active(0)) != Err(FsError::InvalidData) {
+    if narf_scheduler::block_on_spin(wait_active(0)) != Err(FsError::NoDeviceAddress) {
         return TestResult::Fail("invalid wait target accepted");
     }
     TestResult::Pass

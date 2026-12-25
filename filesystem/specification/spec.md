@@ -1853,7 +1853,14 @@ Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
 before a VT tty is read or polled, and before the foreground VT or its keyboard
-mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+mode changes; in mode `K_OFF` they are dropped. `console_tty::keyboard_work`,
+which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
+must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
+the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
+and in the modes `K_XLATE` and `K_UNICODE` Alt+Fn, Ctrl+Alt+Fn, Alt+Left and
+Alt+Right switch to a VT that was opened before (`set_console`), and Ctrl+Alt+Del
+calls the hook of `install_ctrl_alt_del_hook`. While `VT_LOCKSWITCH` holds, no key
+and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
 `console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
@@ -1863,7 +1870,8 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
-(`VT_ACTIVATE`, `VT_GETMODE`, `VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
+(`VT_ACTIVATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
+`VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
 `VT_SETMODE`, `VT_WAITACTIVE`) to the VT layer whichever port backs the
 console: the switch is a logical VT-layer operation, so a serial-backed
 console can switch VTs (#2137). The KD ioctls stay rejected on a

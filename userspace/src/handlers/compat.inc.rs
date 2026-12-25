@@ -23538,7 +23538,7 @@ pub(crate) use {
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
     handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
-    handler_sys_reboot::sys_reboot,
+    handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},
     handler_sys_renameat::sys_renameat,
