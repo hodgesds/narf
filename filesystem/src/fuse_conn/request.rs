@@ -141,6 +141,23 @@ impl FuseConnection {
         Ok(())
     }
 
+    /// `fuse_get_req` for a background request: its caller waits while there are
+    /// as many as the server takes (`fc->blocked`), unless it is killed.
+    pub(super) async fn admit_background(&self) -> Result<(), FsError> {
+        self.admit().await?;
+        let room = || {
+            self.background_requests() < self.max_background().max(1) as usize
+                || !self.is_connected()
+        };
+        if !room() {
+            self.wait_until(&self.background_wait, &room).await?;
+        }
+        match self.is_connected() {
+            true => Ok(()),
+            false => Err(FsError::NotConnected),
+        }
+    }
+
     /// The FUSE_INIT is on its way: from here on requests wait for its end.
     pub(super) fn init_started(&self) {
         if !self.initialized.load(Ordering::Acquire) {

@@ -42,6 +42,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
+mod cache;
 mod entry;
 mod open;
 mod request;
@@ -223,9 +224,8 @@ struct FuseInode {
     /// `direct_io_waitq`: the last of what bypasses the page cache ended.
     io_wait: narf_lib::readiness::WaitQueue,
     /// `i_mapping`, once there is something in it: what the server stored with
-    /// FUSE_NOTIFY_STORE. Reads take what is there and do not add to it. Its key
-    /// in the page cache is not the node's id, which another inode may get
-    /// while the pages of this one go.
+    /// FUSE_NOTIFY_STORE, and what was read. Its key in the page cache is not the
+    /// node's id, which another inode may get while the pages of this one go.
     pages: OnceLock<FileMapping>,
 }
 
@@ -630,19 +630,6 @@ impl FuseInode {
         done
     }
 
-    /// How many of the `len` bytes from `offset` on to ask the server for: up to
-    /// the next page after the first that the page cache has.
-    fn until_stored(&self, offset: u64, len: usize) -> usize {
-        let size = self.size();
-        let Some(pages) = self.pages.get().filter(|_| offset < size) else {
-            return len;
-        };
-        let end = size.min(offset.saturating_add(len as u64));
-        (offset / PAGE + 1..end.div_ceil(PAGE))
-            .find(|&page| pages.lookup(page).is_some())
-            .map_or(len, |page| (page * PAGE - offset) as usize)
-    }
-
     /// `fuse_retrieve`: what the page cache has from `offset` on, at most `size`
     /// bytes and no more than one request may carry.
     fn retrieve(&self, offset: u64, size: u32) -> Result<Vec<u8>, FsError> {
@@ -991,10 +978,14 @@ pub struct FuseConnection {
     init_failed: AtomicBool,
     /// `fuse_conn::blocked_waitq`, for that end.
     init_wait: narf_lib::readiness::WaitQueue,
+    /// The same, for the end of a background request.
+    background_wait: narf_lib::readiness::WaitQueue,
     negotiated_minor: AtomicU32,
     negotiated_flags: AtomicU64,
     max_write: AtomicU32,
     max_pages: AtomicU16,
+    /// `bdi->ra_pages`: how far a file is read ahead.
+    readahead_pages: AtomicU32,
     max_background: AtomicU32,
     congestion_threshold: AtomicU32,
     request_timeout_secs: AtomicU16,
@@ -1071,10 +1062,12 @@ impl FuseConnection {
             init_pending: AtomicBool::new(false),
             init_failed: AtomicBool::new(false),
             init_wait: narf_lib::readiness::WaitQueue::new(),
+            background_wait: narf_lib::readiness::WaitQueue::new(),
             negotiated_minor: AtomicU32::new(0),
             negotiated_flags: AtomicU64::new(0),
             max_write: AtomicU32::new(4096),
             max_pages: AtomicU16::new(32),
+            readahead_pages: AtomicU32::new(cache::READAHEAD_PAGES),
             max_background: AtomicU32::new(FUSE_DEFAULT_MAX_BACKGROUND),
             congestion_threshold: AtomicU32::new(FUSE_DEFAULT_CONGESTION_THRESHOLD),
             request_timeout_secs: AtomicU16::new(0),
@@ -1519,6 +1512,7 @@ impl FuseConnection {
         self.delivered.lock().clear();
         self.abort_background();
         self.init_wait.wake(POLL_IN);
+        self.background_wait.wake(POLL_IN);
         // `fuse_abort_conn` → `wake_up_all(&fiq->waitq)`: a poller learns of
         // the disconnect from its recomputed readiness.
         self.request_wait
@@ -1579,6 +1573,7 @@ impl FuseConnection {
     fn set_max_background(&self, value: u32) {
         self.max_background.store(value, Ordering::Release);
         self.promote_background();
+        self.background_wait.wake(POLL_IN);
     }
 
     fn promote_background(&self) {
@@ -1614,6 +1609,7 @@ impl FuseConnection {
         let removed = self.background_active.lock().remove(&unique);
         if removed.is_some() {
             self.promote_background();
+            self.background_wait.wake(POLL_IN);
         }
         removed
     }
@@ -2951,52 +2947,21 @@ impl FileOps for FuseFile {
             if buf.is_empty() {
                 return Ok(0);
             }
+            self.opened(false).await?.read(offset, buf).await
+        })
+    }
+
+    fn read_ahead_pages(&self) -> Option<u32> {
+        let handle = self.known_handle()?;
+        let cached = !handle.has(FOPEN_DIRECT_IO) && handle.backing.is_none();
+        let pages = self.conn.readahead_pages.load(Ordering::Acquire);
+        cached.then_some(pages)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
             let handle = self.opened(false).await?;
-            let fh = handle.fh;
-            let cached = !handle.has(FOPEN_DIRECT_IO);
-            // With FOPEN_DIRECT_IO only a mapping is of the backing.
-            if let Some(backing) = handle.backing.as_ref().filter(|_| cached) {
-                return backing.read(offset, buf).await;
-            }
-            let max_read = usize::from(self.conn.max_pages()) * 4096;
-            let mut read = 0usize;
-            while read < buf.len() {
-                let mut chunk_len = core::cmp::min(buf.len() - read, max_read);
-                let chunk_offset = offset
-                    .checked_add(read as u64)
-                    .ok_or(FsError::InvalidData)?;
-                if cached {
-                    let stored = self.inode.read_stored(chunk_offset, &mut buf[read..]);
-                    if stored != 0 {
-                        read += stored;
-                        continue;
-                    }
-                    chunk_len = self.inode.until_stored(chunk_offset, chunk_len);
-                }
-                let body = pod_as_bytes(&FuseReadIn {
-                    fh,
-                    offset: chunk_offset,
-                    size: chunk_len as u32,
-                    read_flags: 0,
-                    lock_owner: 0,
-                    flags: handle.flags(),
-                    padding: 0,
-                });
-                let data = self
-                    .conn
-                    .request(FuseOpcode::Read, self.inode.nodeid, body)
-                    .await?;
-                if data.len() > chunk_len {
-                    return Err(FsError::InvalidData);
-                }
-                let chunk_read = data.len();
-                buf[read..read + chunk_read].copy_from_slice(&data);
-                read += chunk_read;
-                if chunk_read < chunk_len {
-                    break;
-                }
-            }
-            Ok(read)
+            handle.read_ahead(offset, len, needed).await
         })
     }
 
@@ -4812,7 +4777,7 @@ impl FuseFs {
         let body = pod_as_bytes(&FuseInitIn {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
-            max_readahead: 0,
+            max_readahead: cache::READAHEAD_PAGES * PAGE_SIZE as u32,
             flags: FUSE_SUPPORTED_INIT_FLAGS as u32,
             flags2: (FUSE_SUPPORTED_INIT_FLAGS >> 32) as u32,
             unused: [0; 11],
@@ -4848,6 +4813,13 @@ impl FuseFs {
         self.conn.negotiated_flags.store(flags, Ordering::Release);
         self.conn.max_write.store(max_write, Ordering::Release);
         self.conn.max_pages.store(max_pages, Ordering::Release);
+        // `process_init_reply`: a server before 7.6 does not say how far.
+        let readahead = match minor {
+            0..=5 => self.conn.max_read() as u32,
+            _ => out.max_readahead,
+        };
+        let readahead_pages = cache::READAHEAD_PAGES.min(readahead / PAGE_SIZE as u32);
+        (self.conn.readahead_pages).store(readahead_pages, Ordering::Release);
         if flags & FUSE_REQUEST_TIMEOUT != 0 && out.request_timeout != 0 {
             self.conn
                 .request_timeout_secs

@@ -4252,8 +4252,21 @@ reclaimed like any other). A daemon's notification about any other node is
 
 - `STORE` puts data into the page cache and extends the file (`fuse_notify_store`).
   A page that is not there gets there only whole, or from its start to the end of
-  the file. A read takes what is there and asks the daemon for the rest. The daemon's
-  answers to reads are not kept.
+  the file.
+- A read goes through the page cache, unless the open has `FOPEN_DIRECT_IO` or
+  `O_DIRECT`; those send the lock owner with `FUSE_READ`. What is missing is asked for
+  in whole pages, up to `max_pages` and the mount's `max_read` at once. With
+  `FUSE_AUTO_INVAL_DATA` a read first has the attributes brought up to date if they do
+  not hold any more, and otherwise only one past the end. An answer that ends early
+  ends the file there (`fuse_short_read`), unless the size is newer than the request.
+- `FileOps::read_ahead_pages` (`max_readahead` of the `FUSE_INIT`, at most 128 KiB) and
+  `FileOps::read_ahead` let the syscall layer keep the read-ahead state of the open
+  file and say before a read what to get beside it. With `FUSE_ASYNC_READ` those
+  requests go on in the background, at most `max_background` of them, and from
+  `congestion_threshold` on only those that the read itself needs. A page that one of
+  them did not bring is asked for again by whoever reads it, and gives the error then.
+  `PageFills` has the pages of a request in the page cache as being filled, so that
+  another reader waits and an invalidation makes the answer void.
 - `RETRIEVE` answers with a one-way `FUSE_NOTIFY_REPLY` that carries what the page
   cache has from the offset on, within the file, `max_write` and `max_pages`. It is
   `ENOMEM` while the data of one request by Linux's default (32 pages) waits to be
@@ -4377,7 +4390,8 @@ sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
-act on that state as `generic_fadvise` does. `rq_affinity` picks the
+act on that state as `generic_fadvise` does. A filesystem that reads ahead itself
+has its own limit (`FileOps::read_ahead_pages`, §3.8). `rq_affinity` picks the
 completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
 only. A disk whose device has an inline encryption profile (block §3.9) also
 gets `queue/crypto/` (`blk-crypto-sysfs.c`): `max_dun_bits`, `num_keyslots`,

@@ -298,6 +298,7 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     let mut iov_offset = 0usize;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
+        handler_sys_read::read_ahead_of(&endpoint, offset, want);
         let mut staging = alloc::vec![0u8; want];
         let options = endpoint.read_options();
         let outcome = if endpoint.ops.nonblock_read_eagain()

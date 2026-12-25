@@ -2210,6 +2210,22 @@ pub trait FileOps: Send + Sync {
     /// cheaply.
     fn stat(&self) -> Stat;
 
+    /// How many pages a filesystem that reads ahead itself does at most
+    /// (`bdi->ra_pages`). The caller keeps the state of the open file and says
+    /// before a read what else to get ([`Self::read_ahead`]). `None`: nothing is
+    /// read ahead that way.
+    fn read_ahead_pages(&self) -> Option<u32> {
+        None
+    }
+
+    /// Get what the page cache lacks of the `len` bytes from `offset` on, as far
+    /// as the file goes (`->readahead`). The bytes before `needed` are for a read
+    /// that follows, and the others may be left out. This does not wait for data
+    /// that can come later.
+    fn read_ahead<'a>(&'a self, _offset: u64, _len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Set the file's access/modification times, in wall-clock
     /// nanoseconds since the epoch (`None` = leave unchanged — the
     /// utimensat UTIME_OMIT slot), and ctime to now. A time the filesystem

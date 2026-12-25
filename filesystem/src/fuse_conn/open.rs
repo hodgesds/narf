@@ -24,6 +24,10 @@ const O_CREAT: u32 = 0o100;
 pub(super) const O_EXCL: u32 = 0o200;
 pub(super) const O_NOCTTY: u32 = 0o400;
 pub(super) const O_TRUNC: u32 = 0o1000;
+#[cfg(target_arch = "aarch64")]
+pub(super) const O_DIRECT: u32 = 0o200000;
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) const O_DIRECT: u32 = 0o40000;
 /// `force_o_largefile`, for what the kernel opens itself.
 #[cfg(target_arch = "aarch64")]
 pub(super) const O_LARGEFILE: u32 = 0o400000;

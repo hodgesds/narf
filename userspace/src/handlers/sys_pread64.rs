@@ -103,6 +103,7 @@ pub(super) fn read_at(
     let mut staging = alloc::vec![0u8; core::cmp::min(CHUNK, count)];
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
+        handler_sys_read::read_ahead_of(endpoint, offset, want);
         // `filemap_read`: killable, see `killable_wait::read`.
         let outcome = match crate::killable_wait::read(
             &endpoint.ops,

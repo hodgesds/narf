@@ -608,3 +608,195 @@ fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_open_modes_exclude_each_other);
+
+/// What FUSE_READ asks for: the number of the request, the page and the length.
+fn next_read(conn: &FuseConnection) -> Option<(u64, u64, usize)> {
+    let (header, body) = next_message(conn)?;
+    let input: FuseReadIn = pod_from_bytes(&body)?;
+    let read = header.opcode == FuseOpcode::Read as u32 && input.offset % PAGE == 0;
+    read.then_some((header.unique, input.offset / PAGE, input.size as usize))
+}
+
+/// A regular file on `conn`, node 2 of `size` bytes, open with `flags`; the
+/// server answers the open with `open_flags`.
+fn open_node(
+    conn: &Arc<FuseConnection>,
+    size: u64,
+    flags: u32,
+    open_flags: u32,
+) -> Result<Arc<dyn FileOps>, &'static str> {
+    let fs = FuseFs::new("fuse-node", Arc::clone(conn));
+    let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+        let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+        Some(Ok(if is(FuseOpcode::Lookup) {
+            let mut entry = entry_of(2, S_IFREG | 0o644);
+            entry.attr.size = size;
+            entry.attr_valid = 1000;
+            pod_as_bytes(&entry)
+        } else if is(FuseOpcode::Open) {
+            pod_as_bytes(&FuseOpenOut {
+                fh: 7,
+                open_flags,
+                padding: 0,
+            })
+        } else {
+            return None;
+        }))
+    };
+    let node = serve(conn, fs.root().lookup_async("f"), &server)?.map_err(|_| "no file")?;
+    let open = node.open_file(flags, false).ok_or("nothing to open")?;
+    let file = serve(conn, open, &server)?.map_err(|_| "the open failed")?;
+    Ok(file)
+}
+
+/// `fuse_readahead`, `fuse_read_folio`: what is read ahead does not wait for the
+/// server and comes in one request, later reads take it from the page cache, and
+/// what the server failed to give is asked for again by whoever reads it.
+fn smoke_fs_fuse_reads_through_the_page_cache() -> TestResult {
+    const P: usize = PAGE_SIZE;
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let flags = FuseInitFlag::AsyncRead as u64;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        let file = open_node(&conn, 40 * PAGE, 0, FOPEN_KEEP_CACHE)?;
+        check(
+            file.read_ahead_pages() == Some(cache::READAHEAD_PAGES),
+            "a cached file is not read ahead",
+        )?;
+        let ahead = |page: u64, pages: u64, needed: u64| {
+            let mut ahead = file.read_ahead(page * PAGE, pages * PAGE, needed * PAGE);
+            check(
+                poll_once(ahead.as_mut()) == Poll::Ready(Ok(())),
+                "reading ahead waited for the server",
+            )
+        };
+        ahead(0, 4, 1)?;
+        let mut buf = alloc::vec![0u8; P];
+        let mut read = file.read(0, &mut buf);
+        check(
+            poll_once(read.as_mut()).is_pending(),
+            "a page came from nowhere",
+        )?;
+        let (unique, page, size) = next_read(&conn).ok_or("nothing was read ahead")?;
+        check(
+            (page, size) == (0, 4 * P) && !conn.has_request(),
+            "the pages were not asked for at once",
+        )?;
+        let data: Vec<u8> = (0..4 * P).map(|at| (at / P) as u8 + 1).collect();
+        reply(&conn, unique, 0, &data).map_err(|_| "an answer was refused")?;
+        check(
+            poll_once(read.as_mut()) == Poll::Ready(Ok(P)),
+            "the read did not end with the answer",
+        )?;
+        drop(read);
+        let mut later = alloc::vec![0u8; 2 * P];
+        let again = poll_once(file.read(PAGE + 5, &mut later).as_mut());
+        check(
+            buf == data[..P]
+                && again == Poll::Ready(Ok(2 * P))
+                && later == data[P + 5..3 * P + 5]
+                && !conn.has_request(),
+            "a read did not come from the page cache",
+        )?;
+
+        // The server is busy: only what the reader itself needs.
+        conn.max_pages.store(1, Ordering::Release);
+        conn.__test_set_background_limits(2, 1);
+        ahead(10, 3, 11)?;
+        let (unique, page, _) = next_read(&conn).ok_or("nothing was read")?;
+        check(
+            page == 10 && !conn.has_request(),
+            "a busy server was asked for more than is needed",
+        )?;
+        reply(&conn, unique, -5, &[]).map_err(|_| "an error was refused")?;
+        conn.__test_set_background_limits(12, 9);
+        let mut read = file.read(10 * PAGE, &mut buf);
+        check(
+            poll_once(read.as_mut()).is_pending(),
+            "a page that failed was there",
+        )?;
+        // Asked for in the background, and then by the reader.
+        for last in [false, true] {
+            let (unique, page, _) = next_read(&conn).ok_or("the page is not asked for")?;
+            check(page == 10, "another page is asked for")?;
+            reply(&conn, unique, -5, &[]).map_err(|_| "an error was refused")?;
+            let ended = match poll_once(read.as_mut()) {
+                Poll::Pending => !last,
+                Poll::Ready(read) => last && matches!(read, Err(FsError::Io(_))),
+            };
+            check(ended, "the reader did not get the server's error")?;
+        }
+        drop(read);
+
+        // What is invalidated on its way does not stay.
+        let mut read = file.read(30 * PAGE, &mut buf);
+        check(poll_once(read.as_mut()).is_pending(), "page 30 was there")?;
+        let (unique, ..) = next_read(&conn).ok_or("page 30 is not asked for")?;
+        let inval = pod_as_bytes(&FuseNotifyInvalInodeOut {
+            ino: 2,
+            offset: 0,
+            len: 0,
+        });
+        reply(&conn, 0, FUSE_NOTIFY_INVAL_INODE, &inval).map_err(|_| "no invalidation")?;
+        reply(&conn, unique, 0, &data[..P]).map_err(|_| "an answer was refused")?;
+        check(
+            poll_once(read.as_mut()).is_pending(),
+            "an invalidated page was read",
+        )?;
+        // A short answer is the end of the file.
+        let (unique, page, _) = next_read(&conn).ok_or("page 30 is not asked for again")?;
+        reply(&conn, unique, 0, &data[..7]).map_err(|_| "a short answer was refused")?;
+        check(
+            page == 30 && poll_once(read.as_mut()) == Poll::Ready(Ok(7)),
+            "a short answer did not end the read",
+        )?;
+        drop(read);
+        check(
+            file.stat().size == 30 * PAGE + 7,
+            "a short answer did not end the file",
+        )?;
+        drop(file);
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_reads_through_the_page_cache);
+
+/// `fuse_direct_io`: FOPEN_DIRECT_IO and O_DIRECT bypass the page cache, with the
+/// owner of the caller's record locks. O_DIRECT ends where the file does.
+fn smoke_fs_fuse_direct_reads_bypass_the_page_cache() -> TestResult {
+    use core::cell::Cell;
+    as_plain_caller(|| {
+        for (flags, open_flags) in [(0, FOPEN_DIRECT_IO), (open::O_DIRECT, FOPEN_KEEP_CACHE)] {
+            let conn = Arc::new(FuseConnection::new());
+            let file = open_node(&conn, PAGE, flags, open_flags)?;
+            let reads = Cell::new(0u8);
+            let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+                let input: FuseReadIn = pod_from_bytes(body)?;
+                let owned = input.read_flags == FUSE_READ_LOCKOWNER && input.lock_owner == 9;
+                let read = header.opcode == FuseOpcode::Read as u32;
+                (read && owned && input.flags == flags).then(|| {
+                    reads.set(reads.get() + 1);
+                    Ok(alloc::vec![reads.get(); input.size as usize])
+                })
+            };
+            let mut buf = [0u8; 100];
+            for count in 1..3u8 {
+                let read = serve(&conn, file.read(3, &mut buf), &server)?;
+                check(
+                    read == Ok(100) && buf == [count; 100],
+                    "a direct read did not come from the server",
+                )?;
+            }
+            if flags != 0 {
+                let past = poll_once(file.read(PAGE, &mut [0]).as_mut());
+                check(past == Poll::Ready(Ok(0)), "a read past the end got data")?;
+            }
+            drop(file);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_direct_reads_bypass_the_page_cache
+);

@@ -1431,6 +1431,14 @@ impl FileOps for IdmappedFile {
         self.inner.positioned()
     }
 
+    fn read_ahead_pages(&self) -> Option<u32> {
+        self.inner.read_ahead_pages()
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        self.inner.read_ahead(offset, len, needed)
+    }
+
     fn kills_suidgid(&self) -> bool {
         self.inner.kills_suidgid()
     }

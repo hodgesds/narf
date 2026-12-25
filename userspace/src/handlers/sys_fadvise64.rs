@@ -77,7 +77,7 @@ pub(crate) fn sys_fadvise64(ctx: &mut dyn TrapContext) {
         narf_filesystem::FileType::File | narf_filesystem::FileType::Block
     ) {
         use crate::fd::readahead::Advice;
-        super::handler_sys_read::init_file_readahead(&endpoint.description, file_type);
+        super::handler_sys_read::init_file_readahead(&endpoint, file_type);
         match advice {
             POSIX_FADV_NORMAL => endpoint.description.advise_readahead(Advice::Normal),
             POSIX_FADV_RANDOM => endpoint.description.advise_readahead(Advice::Random),
@@ -102,6 +102,13 @@ pub(super) fn force_readahead(endpoint: &super::CopyFdEndpoint, offset: u64, len
     };
     let span = end.saturating_sub(first);
     let count = span.min(endpoint.description.readahead_force_limit());
+    if endpoint.ops.read_ahead_pages().is_some() {
+        let ops = endpoint.ops.clone();
+        let ahead = async move { ops.read_ahead(first, count, end).await };
+        // Advice: neither an error nor a fatal signal changes the answer.
+        let _ = crate::killable_wait::wait(alloc::boxed::Box::pin(ahead));
+        return;
+    }
     let pinned = endpoint
         .ops
         .mmap_pinned_file(alloc::sync::Arc::clone(&endpoint.ops));

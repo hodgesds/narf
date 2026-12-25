@@ -1186,6 +1186,43 @@ impl PageCache {
         true
     }
 
+    /// Install fill tickets of one page each for the first run of missing pages
+    /// in `[first, end)`, at most `most` of them. Returns the first page of the
+    /// run and the tickets, none if there is nothing to fill.
+    fn start_fills(&self, first: PageKey, end: u64, most: usize) -> (u64, Vec<u64>) {
+        let mut tickets = Vec::with_capacity(most.min((end - first.page_off) as usize));
+        let mut start = first.page_off;
+        let mut g = self.inner.lock();
+        for page_off in first.page_off..end {
+            let key = PageKey { page_off, ..first };
+            if Self::containing_key(&g, key).is_some() {
+                if tickets.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            if tickets.is_empty() {
+                start = page_off;
+            }
+            if tickets.len() == most {
+                break;
+            }
+            let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+            let slot = Slot {
+                state: SlotState::Filling {
+                    ticket,
+                    pages: 1,
+                    waiters: Vec::new(),
+                },
+                referenced: false,
+                queued: ticket,
+            };
+            g.folios.insert(key, slot);
+            tickets.push(ticket);
+        }
+        (start, tickets)
+    }
+
     /// Remove our ticket after a failed or cancelled fill.
     fn abort_fill(&self, head: PageKey, ticket: u64) {
         let waiters = {
@@ -2430,6 +2467,37 @@ impl FileMapping {
         Ok(Self::wrap(filled.into_folio(), published))
     }
 
+    /// Begin to fill the first run of missing pages in `[first, end)`, at most
+    /// `most` of them, from one read of the caller's (Linux `->readahead`, where
+    /// the pages are in the mapping, locked, before the read is issued). Whoever
+    /// needs one of them waits for it. `None` if no page is missing, or there is
+    /// no memory for one.
+    pub fn start_fills(&self, first: u64, end: u64, most: usize) -> Option<PageFills> {
+        if first >= end || most == 0 {
+            return None;
+        }
+        let (start, tickets) = self.cache.start_fills(self.key(first), end, most);
+        let mut fills = PageFills {
+            mapping: self.clone(),
+            first: start,
+            tickets,
+            folios: Vec::new(),
+        };
+        // The folios come from outside the lock, and those that there is no
+        // memory for are left to whoever needs them.
+        for _ in 0..fills.tickets.len() {
+            match CacheFolio::alloc_zeroed() {
+                Some(folio) => fills.folios.push(folio),
+                None => break,
+            }
+        }
+        let rest = fills.tickets.split_off(fills.folios.len());
+        for (page, ticket) in (fills.end()..).zip(rest) {
+            self.cache.abort_fill(self.key(page), ticket);
+        }
+        (!fills.folios.is_empty()).then_some(fills)
+    }
+
     /// The resident page `page`, without filling.
     pub fn lookup(&self, page: u64) -> Option<FileFolio> {
         self.cache
@@ -2557,6 +2625,60 @@ impl FileMapping {
     pub fn drop_clean_range(&self, first_page: u64, end_page: u64) -> usize {
         self.cache
             .drop_clean_range(self.fs_id, self.inode, first_page, end_page)
+    }
+}
+
+/// Successive pages of a [`FileMapping`] that one read is to fill
+/// ([`FileMapping::start_fills`]). Dropped, it leaves those that it did not
+/// publish to the next who needs them.
+#[derive(Debug)]
+pub struct PageFills {
+    mapping: FileMapping,
+    first: u64,
+    tickets: Vec<u64>,
+    folios: Vec<CacheFolio>,
+}
+
+impl PageFills {
+    /// The first page.
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
+    /// The page after the last.
+    pub fn end(&self) -> u64 {
+        self.first + self.folios.len() as u64
+    }
+
+    /// The bytes of the pages.
+    pub fn size(&self) -> usize {
+        self.folios.len() * PAGE_SIZE
+    }
+
+    /// The read is over and brought `data`. What it does not reach to is zeroes.
+    /// A page that was invalidated since the fill began is not published.
+    pub fn publish(mut self, data: &[u8]) {
+        let first = self.first;
+        let folios = core::mem::take(&mut self.folios);
+        let tickets = core::mem::take(&mut self.tickets);
+        for (index, (mut folio, ticket)) in folios.into_iter().zip(tickets).enumerate() {
+            let at = index * PAGE_SIZE;
+            if let Some(bytes) = data.get(at..data.len().min(at + PAGE_SIZE)) {
+                folio[..bytes.len()].copy_from_slice(bytes);
+            }
+            let key = self.mapping.key(first + index as u64);
+            self.mapping.cache.publish(key, ticket, Arc::new(folio));
+        }
+    }
+}
+
+impl Drop for PageFills {
+    fn drop(&mut self) {
+        for (page, ticket) in (self.first..).zip(self.tickets.iter().copied()) {
+            self.mapping
+                .cache
+                .abort_fill(self.mapping.key(page), ticket);
+        }
     }
 }
 

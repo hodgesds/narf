@@ -120,9 +120,37 @@ pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u
     if pinned.supports_mmap_fault() || pinned.mmap_cache_generation().is_none() {
         return;
     }
-    init_file_readahead(&endpoint.description, narf_filesystem::FileType::File);
+    init_file_readahead(endpoint, narf_filesystem::FileType::File);
     for (offset, len) in endpoint.description.note_readahead_read(start, read as u64) {
         crate::mapped_file::populate_file_cache(&pinned, offset, len);
+    }
+}
+
+/// The same for a file whose filesystem fills the page cache itself
+/// ([`narf_filesystem::FileOps::read_ahead`]), before a read of `count` bytes at
+/// `start` (`filemap_get_pages`): what the read needs comes with what is read
+/// ahead of it.
+pub(super) fn read_ahead_of(endpoint: &super::CopyFdEndpoint, start: u64, count: usize) {
+    let cached = endpoint.status_flags & crate::fd::O_DIRECT == 0;
+    if !cached || endpoint.ops.read_ahead_pages().is_none() {
+        return;
+    }
+    init_file_readahead(endpoint, narf_filesystem::FileType::File);
+    let needed = start.saturating_add(count as u64);
+    for (offset, len) in (endpoint.description).note_readahead_read(start, count as u64) {
+        let end = offset.saturating_add(len);
+        // A window right after the read began with it.
+        let from = if offset <= needed.next_multiple_of(4096) {
+            start.min(offset)
+        } else {
+            offset
+        };
+        let ops = endpoint.ops.clone();
+        let ahead = async move { ops.read_ahead(from, end - from, needed).await };
+        // What does not come is asked for again by whoever needs it.
+        if crate::killable_wait::wait(alloc::boxed::Box::pin(ahead)).is_err() {
+            return;
+        }
     }
 }
 
@@ -130,13 +158,21 @@ pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u
 /// the file lives on (its mount's device, `/sys/block/<disk>/queue/
 /// read_ahead_kb`) — or, for a block device node, of that disk itself
 /// (the bdev inode's mapping) — and `bdi_init`'s defaults for a file on no
-/// disk.
+/// disk. A filesystem that reads ahead itself has a limit of its own.
 pub(super) fn init_file_readahead(
-    description: &crate::fd::OpenFileDescription,
+    endpoint: &super::CopyFdEndpoint,
     file_type: narf_filesystem::FileType,
 ) {
     use crate::fd::readahead::Bdi;
+    let description = &endpoint.description;
     if !description.readahead_needs_device() {
+        return;
+    }
+    if let Some(ra_pages) = endpoint.ops.read_ahead_pages() {
+        description.init_readahead(Bdi {
+            ra_pages,
+            ..Bdi::DEFAULT
+        });
         return;
     }
     let bdi = description
@@ -618,6 +654,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             Err(_) => break,
         };
+        read_ahead_of(&endpoint, offset, want);
         // Poll the read future ONCE (Pending → WouldBlock) instead of
         // spin-pumping it in `poll_blocking` when either
         //   - the description is O_NONBLOCK on a stream/char device: it must

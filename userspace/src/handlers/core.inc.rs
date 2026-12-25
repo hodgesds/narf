@@ -8085,6 +8085,7 @@ fn copy_fd_to_fd(
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         let step_out_off = out_off;
+        handler_sys_read::read_ahead_of(input, in_off, want);
         let moved = if crate::pipe::is_pipe(input_ops.as_ref()) {
             if let Some(result) =
                 crate::pipe::transfer(input_ops.as_ref(), output_ops.as_ref(), want, false)
@@ -14634,6 +14635,7 @@ fn transfer_iovecs_at(
             }
         } else {
             let mut staging = alloc::vec![0u8; iovec.len];
+            handler_sys_read::read_ahead_of(endpoint, off, iovec.len);
             // `filemap_read`: killable, see `killable_wait::read`.
             let read = match crate::killable_wait::read(
                 &endpoint.ops,
