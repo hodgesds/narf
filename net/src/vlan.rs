@@ -160,7 +160,7 @@ struct Vlan {
     /// synced (`vlan_sync_address`).
     real_dev_addr: [u8; 6],
     /// What it asks of the real device's receive mode.
-    rx: Arc<VlanRx>,
+    rx: Arc<VlanRxMode>,
 }
 
 /// A receive mode as a VLAN device passes it on: one promiscuity and one
@@ -191,9 +191,9 @@ struct VlanRxState {
 /// The references of a VLAN device on its real device's receive mode. It
 /// outlives the entry in [`VLANS`], so that all of them are given back.
 #[derive(Debug)]
-struct VlanRx(IrqSafeSpinLock<VlanRxState>);
+struct VlanRxMode(IrqSafeSpinLock<VlanRxState>);
 
-impl VlanRx {
+impl VlanRxMode {
     fn new() -> Self {
         Self(IrqSafeSpinLock::new(VlanRxState::default()))
     }
@@ -671,7 +671,7 @@ fn register_vlan_device_common(
         ingress_priority_map: [0; 8],
         egress: Vec::new(),
         real_dev_addr: real.mac,
-        rx: Arc::new(VlanRx::new()),
+        rx: Arc::new(VlanRxMode::new()),
     };
     apply_changes(&mut v, data)?;
     ensure_notifier();

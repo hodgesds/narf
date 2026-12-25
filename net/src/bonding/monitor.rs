@@ -25,7 +25,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
 use super::main::{
     bond_peer_notify_may_events, bond_select_active_slave, bond_set_carrier, bond_update_slave_arr,
-    lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex,
+    lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex, UpSet,
 };
 use super::{
     ad, alb, arp, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
