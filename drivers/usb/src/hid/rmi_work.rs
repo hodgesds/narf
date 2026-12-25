@@ -121,11 +121,14 @@ impl RmiPort for UsbRmiPort {
     }
 }
 
+/// The address and the contents of a block of registers.
+type Block = (u16, Vec<u8>);
+
 /// The registers the worker has read for the report it is on: address and
 /// contents of each block. As a transport they let the decoder read them
 /// without waiting.
 #[derive(Clone, Debug)]
-pub struct Registers(Arc<IrqSafeSpinLock<Vec<(u16, Vec<u8>)>>>);
+pub struct Registers(Arc<IrqSafeSpinLock<Vec<Block>>>);
 
 impl Rmi4Transport for Registers {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
