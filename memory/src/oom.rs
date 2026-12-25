@@ -51,6 +51,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::address_space::AddressSpace;
+use crate::reclaim::Constraint;
 
 /// A process the OOM policy selected to relieve memory pressure. The killer has
 /// already initiated its death (e.g. queued SIGKILL); the `address_space`
@@ -107,11 +108,19 @@ pub enum ReapOutcome {
 pub trait OomKiller: Send + Sync {
     /// Select the highest-badness eligible victim, initiate its death (e.g.
     /// queue SIGKILL), and return it for asynchronous reaping. Returns `None`
-    /// when nothing is eligible (only unkillable / kernel tasks remain).
+    /// when nothing is eligible (only unkillable / kernel tasks remain), and
+    /// while the memory of an earlier victim is about to come back.
     ///
     /// Called from the memory-pressure path: it must not allocate on the
     /// failure path and must not block.
     fn select_victim(&self) -> Option<OomVictim>;
+
+    /// Select a victim among the tasks that can have memory on the nodes of
+    /// `constraint`, which are full while others may have room (Linux
+    /// `oom_cpuset_eligible`). The default knows no nodes.
+    fn select_victim_on(&self, _constraint: Constraint) -> Option<OomVictim> {
+        self.select_victim()
+    }
 
     /// Select the highest-badness victim RESTRICTED to `pids` — the member set
     /// of a cgroup subtree that breached `memory.max`. Returns `None` when no
@@ -250,7 +259,7 @@ pub fn __reset_oom_killer_for_test() {
 /// eligible. Safe to call from the reclaim pump (executor context).
 pub fn request_oom_relief() -> Option<u64> {
     let selection = try_begin_oom_selection()?;
-    let killed = request_oom_relief_unserialized();
+    let killed = request_oom_relief_unserialized(Constraint::None);
     drop(selection);
     if killed.is_some() {
         wake_reaper();
@@ -258,28 +267,131 @@ pub fn request_oom_relief() -> Option<u64> {
     killed
 }
 
-fn request_oom_relief_unserialized() -> Option<u64> {
+fn request_oom_relief_unserialized(constraint: Constraint) -> Option<u64> {
     // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
     // calling into the (possibly allocating) policy.
     let killer = (*OOM_KILLER.lock())?;
-    enqueue_victim(killer.select_victim()?)
+    enqueue_victim(match constraint {
+        Constraint::None => killer.select_victim()?,
+        limited => killer.select_victim_on(limited)?,
+    })
 }
 
-/// Re-check global allocation viability, select at most one victim, and drain
-/// its queued pages while holding the global OOM-selection gate. A competing
-/// node returns `None`; a later allocation failure can retry after this pass.
-pub fn request_oom_relief_and_reap_if(still_needed: fn() -> bool) -> Option<u64> {
+/// Re-check allocation viability on the nodes of `constraint`, select at most one
+/// victim, and drain its queued pages while holding the global OOM-selection gate.
+/// A competing node returns `None`; a later allocation failure can retry after this
+/// pass.
+pub fn request_oom_relief_and_reap_if(
+    constraint: Constraint,
+    still_needed: fn(Constraint) -> bool,
+) -> Option<u64> {
     let selection = try_begin_oom_selection()?;
-    if !still_needed() {
+    if !still_needed(constraint) {
         return None;
     }
-    let killed = request_oom_relief_unserialized();
+    let killed = request_oom_relief_unserialized(constraint);
     let _ = reap_all();
     drop(selection);
     if killed.is_some() || reap_pending() {
         wake_reaper();
     }
     killed
+}
+
+/// When a shortage of memory goes to the OOM killer, for one kswapd (Linux
+/// `should_reclaim_retry`): not while a round of reclaim frees something, and not
+/// at once when one frees nothing. Clean pages may be in use or locked for the
+/// moment, and dirty ones go once they are written.
+#[derive(Debug, Default)]
+pub struct ReclaimRetries {
+    /// Rounds in a row that got nowhere.
+    no_progress: u32,
+    /// Rounds that freed nothing while pages were being written.
+    writing: u32,
+    /// The pages written since boot, as last seen.
+    written: u64,
+}
+
+impl ReclaimRetries {
+    /// Linux `MAX_RECLAIM_RETRIES`.
+    const MAX_NO_PROGRESS: u32 = 16;
+    /// Rounds that wait for writes however many of these end: where all that is
+    /// written is dirtied again, nothing is ever freed.
+    const MAX_WRITING: u32 = 100;
+
+    /// No round yet.
+    pub const fn new() -> Self {
+        Self {
+            no_progress: 0,
+            writing: 0,
+            written: 0,
+        }
+    }
+
+    /// Something was freed, or there is memory again.
+    pub fn restart(&mut self) {
+        self.no_progress = 0;
+        self.writing = 0;
+    }
+
+    /// A round freed nothing. `worth_it`: there is enough left that could be
+    /// freed ([`crate::reclaim::could_reclaim_enough`]); `written`: the pages
+    /// written to files since boot. Whether to reclaim again before a process is
+    /// killed.
+    pub fn again(&mut self, worth_it: bool, written: u64) -> bool {
+        let wrote = core::mem::replace(&mut self.written, written) != written;
+        if worth_it && wrote && self.writing < Self::MAX_WRITING {
+            self.writing += 1;
+            self.no_progress = 0;
+            return true;
+        }
+        if worth_it && self.no_progress < Self::MAX_NO_PROGRESS {
+            self.no_progress += 1;
+            return true;
+        }
+        self.restart();
+        false
+    }
+}
+
+mod reclaim_retry_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::ReclaimRetries;
+
+    /// A process is killed only after a number of rounds that got nowhere, and
+    /// at once when nothing is left to reclaim.
+    fn smoke_oom_comes_after_reclaim_got_nowhere() -> TestResult {
+        let rounds = |retries: &mut ReclaimRetries, written: fn(u32) -> u64| {
+            (0..1000)
+                .find(|round| !retries.again(true, written(*round)))
+                .unwrap_or(u32::MAX)
+        };
+        let mut retries = ReclaimRetries::new();
+        if retries.again(false, 0) {
+            return TestResult::Fail("reclaim goes on although nothing can be reclaimed");
+        }
+        if rounds(&mut retries, |_| 0) != ReclaimRetries::MAX_NO_PROGRESS {
+            return TestResult::Fail("not sixteen rounds without progress before a kill");
+        }
+        // Each round that sees pages written starts the count again, but not for
+        // ever.
+        if rounds(&mut retries, |round| u64::from(round) + 1)
+            != ReclaimRetries::MAX_WRITING + ReclaimRetries::MAX_NO_PROGRESS
+        {
+            return TestResult::Fail("writes are not waited for, or without an end");
+        }
+        for _ in 0..ReclaimRetries::MAX_NO_PROGRESS {
+            let _ = retries.again(true, 0);
+        }
+        retries.restart();
+        if rounds(&mut retries, |_| 0) != ReclaimRetries::MAX_NO_PROGRESS {
+            return TestResult::Fail("progress does not start the count again");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("memory/oom", smoke_oom_comes_after_reclaim_got_nowhere);
 }
 
 /// Cgroup-scoped variant: kill one victim chosen ONLY from `pids` (a cgroup

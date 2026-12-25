@@ -108,7 +108,8 @@ Gate: `FrameCloseGate { enabled, prerequisites }`. The flag alone
 never closes FRAME. Prerequisites, all currently false for
 built-in drivers except boundary types on the NVMe pilot:
 
-1. per-domain slab (slice 2) — else first allocation faults;
+1. per-domain slab (slice 2), without the fallback to the shared
+   heap past the quota — else first allocation faults;
 2. domain-keyed stack — else first push/call faults (stack is
    key 0 today, `memory/src/kstack.rs`);
 3. `FRAME_TCB` tagging + direct-map alias audit

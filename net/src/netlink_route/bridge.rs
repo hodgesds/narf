@@ -93,12 +93,9 @@ fn fill_ifinfo(link: &LinkInfo, msg_type: u16, seq: u32, filter: u32) -> Option<
     Some(frame_message(msg_type, NLM_F_MULTI, seq, 0, &body))
 }
 
-/// `rtnl_bridge_getlink`: the messages of a dump over `links`.
-pub(super) fn getlink(links: &[LinkInfo], seq: u32, filter: u32) -> Vec<Vec<u8>> {
-    links
-        .iter()
-        .filter_map(|link| fill_ifinfo(link, RTM_NEWLINK, seq, filter))
-        .collect()
+/// `rtnl_bridge_getlink`: the message of a dump about `link`, if it has one.
+pub(super) fn getlink(link: &LinkInfo, seq: u32, filter: u32) -> Option<Vec<u8>> {
+    fill_ifinfo(link, RTM_NEWLINK, seq, filter)
 }
 
 /// `br_ifinfo_notify` for the bridge port that is device `uid`.

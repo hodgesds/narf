@@ -64,16 +64,12 @@ impl AnonymousSharedFile {
     }
 
     fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        // Where the memory policy puts it (`shmem_get_pgoff_policy`).
         let index = index as u64;
-        let frame = narf_memory::alloc_shared_anonymous_frame(self.policy.at(index), index)
-            .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
-        if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
-            narf_memory::frame::free_frame(frame);
-            return Err(FsError::OutOfMemory);
-        }
+        // The memory policy places it (`shmem_get_pgoff_policy`).
+        let frame = narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index)
+            .map_err(|_| FsError::OutOfMemory)?;
         // SAFETY: this fresh allocator frame is exclusively owned here and is
         // reachable through the kernel direct map.
         unsafe {
@@ -494,10 +490,16 @@ const UNMAP_PAGES_PER_HOLD: u64 = 16;
 ///
 /// Neighbouring pages are unmapped as one range (one TLB shootdown), at
 /// most [`UNMAP_PAGES_PER_HOLD`] pages per hold of the address space's VMA
-/// transaction, which is released between holds.
+/// transaction, which is released between holds. A page of an `mlock`ed mapping
+/// stays (`VM_LOCKED` in `try_to_unmap_one`).
 pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
     for (space, mut hits) in page_mappings(anchor, pages) {
         let id = space.identity();
+        hits.retain(|(vaddr, _)| {
+            space
+                .page_backing(narf_memory::VirtAddr::new(*vaddr))
+                .is_some_and(|(perms, _)| !perms.contains(narf_memory::RegionPerms::LOCKED))
+        });
         hits.sort_unstable_by_key(|(vaddr, _)| *vaddr);
         let mut index = 0;
         while index < hits.len() {
@@ -4303,6 +4305,21 @@ fn retain_page(phys: u64, writable: bool) -> bool {
     // Dirtiness is recorded by the write-notify fault, not by who maps it.
     let _ = writable;
     true
+}
+
+/// The pages of files that are dirty or being written, and the pages written since
+/// boot, of this cache and of the filesystems' own ones. Reclaim before an OOM kill
+/// goes by them.
+pub(crate) fn unwritten_pages() -> (usize, u64) {
+    use narf_filesystem::writeback::{node_page_state_snapshot, NodeStat};
+
+    let (unwritten, written) = writeback::unwritten();
+    let on_its_way = node_page_state_snapshot(NodeStat::FileDirty)
+        .saturating_add(node_page_state_snapshot(NodeStat::Writeback));
+    (
+        unwritten.saturating_add(on_its_way as usize),
+        written.wrapping_add(node_page_state_snapshot(NodeStat::Written)),
+    )
 }
 
 /// `/proc/meminfo`'s figures for the cache. Counts are O(1); a cache lock

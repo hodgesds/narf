@@ -23,9 +23,12 @@
 
 /// PCM sample format. Maps to the `SDxFMT.bits` field plus a
 /// signed/little-endian convention enforced by the HDA spec (only
-/// signed LE is meaningful on the wire).
+/// signed LE is meaningful on its wire; [`U8`](Self::U8) is for the
+/// older PCI chips).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SampleFormat {
+    /// 8-bit unsigned; silence is 0x80.
+    U8,
     /// 16-bit signed little-endian.
     S16LE,
     /// 20-bit signed LE, 24-bit container (left-justified, pad in
@@ -41,6 +44,7 @@ impl SampleFormat {
     /// Encoded `SDxFMT.bits` field for this format (HDA §3.3.41).
     pub const fn fmt_bits(self) -> u16 {
         match self {
+            SampleFormat::U8 => 0b000,
             SampleFormat::S16LE => 0b001,
             SampleFormat::S20LE => 0b010,
             SampleFormat::S24LE => 0b011,
@@ -52,9 +56,18 @@ impl SampleFormat {
     /// padded up to a byte multiple).
     pub const fn bytes_per_sample(self) -> usize {
         match self {
+            SampleFormat::U8 => 1,
             SampleFormat::S16LE => 2,
             SampleFormat::S20LE | SampleFormat::S24LE => 4,
             SampleFormat::S32LE => 4,
+        }
+    }
+
+    /// The byte that silence consists of (`snd_pcm_format_silence_64`).
+    pub const fn silence(self) -> u8 {
+        match self {
+            SampleFormat::U8 => 0x80,
+            _ => 0,
         }
     }
 }
@@ -64,6 +77,12 @@ impl SampleFormat {
 /// `PARAM_SUPP_PCM_SIZE_RATES` are usable.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SampleRate {
+    R5512,
+    R8000,
+    R11025,
+    R16000,
+    R22050,
+    R32000,
     R44100,
     R48000,
     R88200,
@@ -76,6 +95,12 @@ impl SampleRate {
     /// Numeric Hz value.
     pub const fn hz(self) -> u32 {
         match self {
+            SampleRate::R5512 => 5_512,
+            SampleRate::R8000 => 8_000,
+            SampleRate::R11025 => 11_025,
+            SampleRate::R16000 => 16_000,
+            SampleRate::R22050 => 22_050,
+            SampleRate::R32000 => 32_000,
             SampleRate::R44100 => 44_100,
             SampleRate::R48000 => 48_000,
             SampleRate::R88200 => 88_200,
@@ -93,10 +118,16 @@ impl SampleRate {
             SampleRate::R48000 => 0b0000_0000_0000_0000, // 48k × 1 / 1
             SampleRate::R96000 => 0b0000_1000_0000_0000, // 48k × 2 / 1
             SampleRate::R192000 => 0b0001_1000_0000_0000, // 48k × 4 / 1
+            SampleRate::R32000 => 0b0000_1010_0000_0000, // 48k × 2 / 3
+            SampleRate::R16000 => 0b0000_0010_0000_0000, // 48k × 1 / 3
+            SampleRate::R8000 => 0b0000_0101_0000_0000,  // 48k × 1 / 6
             // 44.1 kHz family: bit 14 = 1.
             SampleRate::R44100 => 0b0100_0000_0000_0000,
             SampleRate::R88200 => 0b0100_1000_0000_0000,
             SampleRate::R176400 => 0b0101_1000_0000_0000,
+            SampleRate::R22050 => 0b0100_0001_0000_0000, // 44.1k / 2
+            SampleRate::R11025 => 0b0100_0011_0000_0000, // 44.1k / 4
+            SampleRate::R5512 => 0b0100_0111_0000_0000,  // 44.1k / 8
         }
     }
 }

@@ -14,9 +14,9 @@ use crate::ipv6::route::{
     PREF_MEDIUM, RTPROT_BOOT,
 };
 use crate::netlink_route::RTN_UNICAST;
-use crate::prefix_trie::PrefixTrie;
+use crate::prefix_trie::{Place, PrefixTrie};
 use crate::route::TABLE_MAIN;
-use crate::route_tests::{mask, result, Numbers};
+use crate::route_tests::{in_pieces, mask, result, Numbers};
 
 /// `fib6_walk`: a prefix comes after all within it, and prefixes apart by
 /// address, while entries come and go.
@@ -43,6 +43,25 @@ fn prefix_trie_lists_inner_prefixes_first() -> TestResult {
             if !trie.inner_first().eq(list.iter()) {
                 return TestResult::Fail("a prefix is listed before one within it");
             }
+            if in_pieces(|place| trie.inner_first_from(place)) != list {
+                return TestResult::Fail("a listing in pieces is another one");
+            }
+        }
+    }
+    // The place behind each value, though its prefix goes.
+    let mut places = Vec::new();
+    let mut walk = trie.inner_first_from(Place::start_of(0));
+    while let Some(value) = walk.next() {
+        places.push((*value, walk.place(0)));
+    }
+    trie.retain(|(_, len)| *len % 3 == 0);
+    list.retain(|(_, len)| *len % 3 == 0);
+    let order = |(key, len): &(u128, u8)| (key | !mask(*len), core::cmp::Reverse(*len));
+    for (value, place) in places.into_iter().filter(|(value, _)| value.1 % 3 != 0) {
+        let gone = order(&value);
+        let behind = list.iter().map(order).filter(|left| *left > gone).min();
+        if trie.inner_first_from(place).next().map(order) != behind {
+            return TestResult::Fail("a listing does not go on behind a prefix that is gone");
         }
     }
     trie.iter_mut().for_each(|entry| entry.1 = 200);

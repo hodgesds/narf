@@ -1,0 +1,39 @@
+# ens137x — Ensoniq AudioPCI sound cards, ES1370 and ES1371 to CT5880
+# (Linux snd-ens1370 and snd-ens1371). Built in only.
+[package]
+name         = "narf-drivers-audio-ens137x"
+description  = "Ensoniq AudioPCI sound cards (ES1370, ES1371)."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_audio_ens137x"
+path = "src/lib.rs"
+
+[features]
+kernel-test = [
+    "dep:narf-kernel-test", "dep:narf-memory",
+    "narf-drivers-audio-ac97/kernel-test", "narf-drivers-audio-core/kernel-test",
+]
+
+[dependencies]
+narf-bus         = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console     = { path = "../../../console" }
+narf-drivers     = { path = "../.." }
+narf-drivers-audio-ac97 = { path = "../ac97" }
+narf-drivers-audio-core = { path = "../core" }
+narf-drivers-sound = { path = "../../sound" }
+narf-interrupts  = { path = "../../../interrupts" }
+narf-io          = { path = "../../../io" }
+narf-memory      = { path = "../../../memory", optional = true }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+narf-lib         = { path = "../../../lib" }
+narf-power       = { path = "../../../power" }
+narf-time        = { path = "../../../time" }
+
+[lints]
+workspace = true

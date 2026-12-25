@@ -14,8 +14,8 @@ use super::dump::{
     nlmsg_parse, Pol, Policy, Tb, NL_VALIDATE_DEPRECATED_STRICT, NL_VALIDATE_LIBERAL,
 };
 use super::{
-    enumerate_in, frame_message, ifindex_for_name_in, multicast, push_rtattr, AF_INET6, EINVAL,
-    NLM_F_MULTI,
+    frame_message, iface_name_for_index_in, ifindex_for_name_in, multicast, push_rtattr, AF_INET6,
+    EINVAL, NLM_F_MULTI,
 };
 
 pub const RTM_NEWNETCONF: u16 = 80;
@@ -29,8 +29,8 @@ const NETCONFA_PROXY_NEIGH: u16 = 5;
 const NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
 const NETCONFA_FORCE_FORWARDING: u16 = 9;
 
-const NETCONFA_IFINDEX_ALL: i32 = -1;
-const NETCONFA_IFINDEX_DEFAULT: i32 = -2;
+pub(super) const NETCONFA_IFINDEX_ALL: i32 = -1;
+pub(super) const NETCONFA_IFINDEX_DEFAULT: i32 = -2;
 
 /// `RTNLGRP_IPV6_NETCONF` as a legacy group mask.
 const IPV6_NETCONF_GROUP: u32 = 1 << (25 - 1);
@@ -146,31 +146,15 @@ pub(super) fn get(net_ns_id: u64, req: &[u8], strict: bool, seq: u32) -> Result<
         NETCONFA_IFINDEX_ALL => Ok(of(Place::All)),
         NETCONFA_IFINDEX_DEFAULT => Ok(of(Place::Default)),
         _ => {
-            let links = enumerate_in(net_ns_id).0;
-            let link = links.iter().find(|link| link.ifindex as i32 == ifindex);
-            Ok(of(Place::Device(&link.ok_or(EINVAL)?.name)))
+            let name = iface_name_for_index_in(net_ns_id, ifindex as u32).ok_or(EINVAL)?;
+            Ok(of(Place::Device(&name)))
         }
     }
 }
 
-/// `inet6_netconf_dump_devconf`: those of `links`, the devices of the namespace, and
-/// then those for all and for new ones.
-pub(super) fn dump(net_ns_id: u64, links: &[super::LinkInfo], seq: u32) -> Vec<Vec<u8>> {
-    let of = |place, ifindex| {
-        fill(
-            net_ns_id,
-            place,
-            ifindex,
-            Changed::Everything,
-            seq,
-            NLM_F_MULTI,
-        )
-    };
-    let mut out: Vec<Vec<u8>> = links
-        .iter()
-        .map(|link| of(Place::Device(&link.name), link.ifindex as i32))
-        .collect();
-    out.push(of(Place::All, NETCONFA_IFINDEX_ALL));
-    out.push(of(Place::Default, NETCONFA_IFINDEX_DEFAULT));
-    out
+/// `inet6_netconf_dump_devconf`: the message of a dump about `place`, whose number is
+/// `ifindex`.
+pub(super) fn dumped(net_ns_id: u64, place: Place<'_>, ifindex: i32, seq: u32) -> Vec<u8> {
+    let all = Changed::Everything;
+    fill(net_ns_id, place, ifindex, all, seq, NLM_F_MULTI)
 }

@@ -297,6 +297,7 @@ impl PcmDevice for Card {
             device,
             index,
             name,
+            iface: None,
         };
         match id.kind {
             ControlKind::HdmiJack => {
@@ -437,6 +438,7 @@ impl Card {
                 self.0.playback_channels_for(slot)
             },
             period_frames: (16, 32768),
+            period_bytes: PcmCapabilities::ANY_BYTES,
             periods: (2, 256),
             buffer_bytes: (4096, 256 * 1024),
             period_byte_alignment: 128,

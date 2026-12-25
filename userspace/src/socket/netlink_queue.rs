@@ -12,8 +12,8 @@
 
 use super::netlink_nsid::Origin;
 use super::{
-    skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK, NETLINK_AUDIT, NETLINK_NETFILTER,
-    NETLINK_SOCKETS,
+    skb_truesize, SockError, SocketFile, SocketOpResult, SocketState, AF_NETLINK, MSG_PEEK,
+    NETLINK_NETFILTER, NETLINK_SOCKETS,
 };
 use crate::errno;
 use alloc::boxed::Box;
@@ -24,16 +24,16 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use narf_lib::mutex::{Mutex, MutexGuard};
-use narf_net::netlink_netfilter::{Dump, Sender};
+use narf_net::netlink_dump::{Answer, Dump, Reader, LARGE};
+use narf_net::netlink_netfilter::Sender;
+use narf_net::netlink_route::link_ops::LinkNets;
 use narf_scheduler::narf_time;
 
 const NLMSG_HDRLEN: usize = 16;
 const NLM_F_REQUEST: u16 = 1;
-const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
 const NLM_F_CAPPED: u16 = 0x100;
 const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
 const NLMSG_MIN_TYPE: u16 = 0x10;
 
 /// `NFNL_MSG_BATCH_BEGIN` (`include/uapi/linux/netfilter/nfnetlink.h`).
@@ -136,42 +136,10 @@ pub(super) enum RunningDump {
     /// A task makes or queues its next messages (`nlk->nl_cb_mutex`).
     Busy,
     /// It goes on when the socket has room.
-    Waiting(Waiting),
+    Waiting(Box<Dump>),
 }
 
-/// What is left of a dump.
-pub(super) enum Waiting {
-    /// All of it was made at once.
-    Made {
-        messages: VecDeque<Vec<u8>>,
-        #[cfg(feature = "cgroup")]
-        _memory: narf_memory::KernelCharge,
-    },
-    /// It is made as it is read.
-    Source(Box<Dump>),
-}
-
-impl Waiting {
-    /// `None` if the memory cgroup of the calling task has no memory for it.
-    fn new(messages: Vec<Vec<u8>>) -> Option<Self> {
-        #[cfg(feature = "cgroup")]
-        let bytes: usize = messages.iter().map(|m| skb_truesize(m.len(), 0)).sum();
-        Some(Self::Made {
-            messages: messages.into(),
-            #[cfg(feature = "cgroup")]
-            _memory: narf_memory::KernelCharge::current(bytes as u64)?,
-        })
-    }
-
-    fn ended(&self) -> bool {
-        match self {
-            Self::Made { messages, .. } => messages.is_empty(),
-            Self::Source(dump) => dump.ended(),
-        }
-    }
-}
-
-/// The calling task and the netfilter socket that it uses, for the time of one
+/// The calling task and the netlink socket that it uses, for the time of one
 /// request or datagram.
 pub(super) struct CurrentTask<'a> {
     socket: &'a SocketFile,
@@ -210,6 +178,16 @@ impl<'a> CurrentTask<'a> {
             Some((socket, origin))
         };
         sockets.into_iter().filter_map(as_member).collect()
+    }
+}
+
+impl Reader for CurrentTask<'_> {
+    fn cond_resched(&self) {
+        Sender::rest(self);
+    }
+
+    fn nets(&self) -> Option<&dyn LinkNets> {
+        Some(self.socket)
     }
 }
 
@@ -308,11 +286,10 @@ impl SocketFile {
             .is_ok()
     }
 
-    /// A message of `len` bytes left the queue: `skb_orphan` and
+    /// A message with a charge of `truesize` left the queue: `skb_orphan` and
     /// `netlink_rcv_wake`.
-    pub(super) fn netlink_uncharge(&self, len: usize) {
-        self.netlink_rmem
-            .fetch_sub(skb_truesize(len, 0), Ordering::AcqRel);
+    pub(super) fn netlink_uncharge(&self, truesize: usize) {
+        self.netlink_rmem.fetch_sub(truesize, Ordering::AcqRel);
         self.netlink_send_waiters.lock().wake();
     }
 
@@ -352,73 +329,115 @@ impl SocketFile {
             self.netlink_overrun();
             return false;
         }
+        let truesize = skb_truesize(message.len(), 0);
         if let Some(queue) = self.state.lock().netlink_queue() {
             queue.push_back(message.to_vec());
-            self.netlink_reply_groups.lock().push_back(origin);
+            let mut origins = self.netlink_reply_groups.lock();
+            origins.push_back((origin, truesize));
         } else {
-            self.netlink_uncharge(message.len());
+            self.netlink_uncharge(truesize);
             return false;
         }
         self.wake_netlink_readable();
         true
     }
 
-    /// Queue the kernel's `replies` to `request` of this socket. Those that do
-    /// not fit are lost, but for a dump, which is queued as it is read. It ends
-    /// with its `NLMSG_DONE`, and is not acknowledged as well. The rules of
-    /// audit are no dump (`audit_list_rules_send`).
-    pub(super) fn queue_netlink_replies(
+    /// `netlink_recvmsg` of what the kernel queued. Of a datagram that is longer
+    /// than `buf` the rest is lost.
+    pub(super) fn recv_netlink_kernel(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
+        let peek = flags & MSG_PEEK != 0;
+        let (message, origin) = {
+            let mut state = self.state.lock();
+            let Some(queue) = state.netlink_queue() else {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            };
+            // Both at once, so that two receives do not mix up theirs.
+            let mut origins = self.netlink_reply_groups.lock();
+            if peek {
+                (queue.front().cloned(), origins.front().copied())
+            } else {
+                (queue.pop_front(), origins.pop_front())
+            }
+        };
+        let Some(message) = message else {
+            return SocketOpResult::Err(SockError::WouldBlock);
+        };
+        let (Origin { group, nsid }, truesize) = origin.unwrap_or_default();
+        self.record_netlink_nsid(nsid);
+        self.record_kernel_netlink_group(group);
+        if !peek {
+            self.netlink_uncharge(truesize);
+        }
+        self.fill_from_netlink_dump(buf.len());
+        let n = buf.len().min(message.len());
+        buf[..n].copy_from_slice(&message[..n]);
+        // Kernel unicast replies use groups=0; multicast notifications expose
+        // their legacy membership mask.
+        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
+        if n < message.len() {
+            SocketOpResult::ReceivedTruncated {
+                copied: n,
+                full_len: message.len(),
+                peer,
+            }
+        } else {
+            SocketOpResult::Received { n, peer }
+        }
+    }
+
+    /// Queue the kernel's `answer` to `request` of this socket, or begin with it.
+    pub(super) fn queue_netlink_answer(
         &self,
         request: &[u8],
-        mut replies: Vec<Vec<u8>>,
+        answer: Answer,
+        task: &CurrentTask<'_>,
     ) -> Result<(), SockError> {
-        let dump = replies
-            .iter()
-            .position(|reply| type_and_flags(reply).1 & NLM_F_MULTI != 0)
-            .filter(|_| self.protocol != NETLINK_AUDIT)
-            .map(|start| {
-                let mut dump = replies.split_off(start);
-                if let Some(done) = dump
-                    .iter()
-                    .position(|message| type_and_flags(message).0 == NLMSG_DONE)
-                {
-                    dump.truncate(done + 1);
-                }
-                dump
-            });
+        match answer {
+            Answer::Messages(mut replies) => {
+                Self::stamp_netlink_reply_portid(&mut replies, self.ensure_netlink_portid());
+                self.queue_netlink_replies(&replies)
+            }
+            Answer::Dump(dump) => {
+                self.start_netlink_dump(request, dump, task);
+                Ok(())
+            }
+        }
+    }
+
+    /// Queue the kernel's `replies`. Those that do not fit are lost.
+    pub(super) fn queue_netlink_replies(&self, replies: &[Vec<u8>]) -> Result<(), SockError> {
         if self.state.lock().netlink_queue().is_none() {
             return Err(SockError::InvalidArg);
         }
-        for reply in &replies {
+        for reply in replies {
             self.queue_netlink_message(0, reply);
-        }
-        if let Some(dump) = dump {
-            self.start_netlink_dump(request, Waiting::new(dump), &CurrentTask::new(self));
         }
         Ok(())
     }
 
     /// `__netlink_dump_start`: a socket has one dump at a time, and another
-    /// request for one is -EBUSY. One that finds no room for its first message
-    /// is answered with -ENOBUFS, and goes on when the queue was read; one that
-    /// there is no memory for (`None`) is not begun.
+    /// request for one is -EBUSY. One that finds no room for its first datagram
+    /// is answered with -ENOBUFS, and goes on when the queue was read.
     pub(super) fn start_netlink_dump(
         &self,
         request: &[u8],
-        dump: Option<Waiting>,
+        mut dump: Box<Dump>,
         task: &CurrentTask<'_>,
     ) {
         let idle = {
             let mut running = self.netlink_dump.lock();
             let idle = matches!(*running, RunningDump::None);
-            if idle && dump.is_some() {
+            if idle {
                 *running = RunningDump::Busy;
             }
             idle
         };
         let errno = if !idle {
             errno::EBUSY
-        } else if dump.is_some_and(|dump| self.run_netlink_dump(dump, true, task)) {
+        } else if let Err(errno) = dump.start(task) {
+            *self.netlink_dump.lock() = RunningDump::None;
+            i64::from(errno)
+        } else if self.run_netlink_dump(dump, true, task) {
             return;
         } else {
             errno::ENOBUFS
@@ -428,16 +447,18 @@ impl SocketFile {
         self.queue_netlink_message(0, &acknowledge(request, errno, cap, portid));
     }
 
-    /// `netlink_recvmsg`: a receive took something from the queue, so put more
-    /// of the dump there, if one waits.
-    pub(super) fn fill_from_netlink_dump(&self) {
+    /// `netlink_recvmsg`: a receive with room for `len` bytes took something from
+    /// the queue, so put more of the dump there, if one waits.
+    pub(super) fn fill_from_netlink_dump(&self, len: usize) {
+        self.netlink_max_recv
+            .fetch_max(len.min(LARGE), Ordering::Relaxed);
         if let Some(dump) = self.take_netlink_dump() {
             self.run_netlink_dump(dump, false, &CurrentTask::new(self));
         }
     }
 
     /// The dump that waits for room, which is `Busy` then.
-    fn take_netlink_dump(&self) -> Option<Waiting> {
+    fn take_netlink_dump(&self) -> Option<Box<Dump>> {
         let mut running = self.netlink_dump.lock();
         match core::mem::replace(&mut *running, RunningDump::Busy) {
             RunningDump::Waiting(dump) => Some(dump),
@@ -448,15 +469,15 @@ impl SocketFile {
         }
     }
 
-    /// `netlink_dump`: queue the next messages of `dump`, which is `Busy`, and
-    /// say whether there were any.
-    fn run_netlink_dump(&self, mut dump: Waiting, start: bool, task: &CurrentTask<'_>) -> bool {
+    /// `netlink_dump`: queue the next datagram of `dump`, which is `Busy`, and say
+    /// whether there was room for one.
+    fn run_netlink_dump(&self, mut dump: Box<Dump>, start: bool, task: &CurrentTask<'_>) -> bool {
         let mut any = false;
         loop {
-            let messages = self.next_of_dump(&mut dump, start && !any, task);
-            any |= !messages.is_empty();
+            let datagram = self.next_of_dump(&mut dump, start && !any, task);
+            any |= datagram.is_some();
             let ended = dump.ended();
-            self.queue_netlink_dump(messages, ended);
+            self.queue_netlink_dump(datagram, ended);
             if ended {
                 return any;
             }
@@ -472,73 +493,45 @@ impl SocketFile {
         }
     }
 
-    /// The next messages of `dump`, charged to this socket. A dump goes on while
-    /// half of `SO_RCVBUF` is free. At the `start` the first message only has to
-    /// fit, below `SO_RCVBUF` with all that is queued, or alone. A part that is
-    /// made here is queued as a whole, as an skb of `netlink_dump` is.
+    /// The next datagram of `dump`, with what it is charged to this socket: all of
+    /// its room. A dump goes on while half of `SO_RCVBUF` is free; at the `start`
+    /// there only has to be some of it free.
     fn next_of_dump(
         &self,
-        dump: &mut Waiting,
+        dump: &mut Dump,
         start: bool,
         task: &CurrentTask<'_>,
-    ) -> Vec<Vec<u8>> {
-        /// How many at a time. The next receive goes on from there.
-        const AT_ONCE: usize = 64;
+    ) -> Option<(Vec<u8>, usize)> {
         let rcvbuf = self.options.lock().rcvbuf as usize;
-        match dump {
-            Waiting::Made { messages, .. } => {
-                let mut next = Vec::new();
-                while let Some(message) = messages.front().filter(|_| next.len() < AT_ONCE) {
-                    let truesize = skb_truesize(message.len(), 0);
-                    let first = start && next.is_empty();
-                    let charged = self.netlink_rmem.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |rmem| {
-                            let fits = if first {
-                                rmem == 0 || rmem + truesize < rcvbuf
-                            } else {
-                                rmem <= rcvbuf / 2
-                            };
-                            fits.then_some(rmem + truesize)
-                        },
-                    );
-                    if charged.is_err() {
-                        break;
-                    }
-                    next.extend(messages.pop_front());
-                }
-                next
-            }
-            Waiting::Source(source) => {
-                let rmem = self.netlink_rmem.load(Ordering::Acquire);
-                let room = if start {
-                    rmem < rcvbuf
-                } else {
-                    rmem <= rcvbuf / 2
-                };
-                if !room {
-                    return Vec::new();
-                }
-                let mut next = source.fill(task);
-                Self::stamp_netlink_reply_portid(&mut next, self.ensure_netlink_portid());
-                let truesize: usize = next.iter().map(|m| skb_truesize(m.len(), 0)).sum();
-                self.netlink_rmem.fetch_add(truesize, Ordering::AcqRel);
-                next
-            }
+        let rmem = self.netlink_rmem.load(Ordering::Acquire);
+        let has_room = if start {
+            rmem < rcvbuf
+        } else {
+            rmem <= rcvbuf / 2
+        };
+        if !has_room {
+            return None;
         }
+        let next = dump.next_datagram(
+            self.netlink_max_recv.load(Ordering::Relaxed),
+            self.ensure_netlink_portid(),
+            self.netlink_ext_ack.load(Ordering::Acquire),
+            task,
+        );
+        let truesize = skb_truesize(next.room, 0);
+        self.netlink_rmem.fetch_add(truesize, Ordering::AcqRel);
+        Some((next.messages, truesize))
     }
 
-    /// Queue `messages` of a dump, which are charged, the last ones if it has
+    /// Queue `datagram` of a dump, which is charged, the last one if it has
     /// `ended`.
-    fn queue_netlink_dump(&self, messages: Vec<Vec<u8>>, ended: bool) {
-        let queued = !messages.is_empty();
+    fn queue_netlink_dump(&self, datagram: Option<(Vec<u8>, usize)>, ended: bool) {
+        let queued = datagram.is_some();
         let mut state = self.state.lock();
-        if let Some(queue) = state.netlink_queue() {
-            self.netlink_reply_groups
-                .lock()
-                .extend(core::iter::repeat_n(Origin::default(), messages.len()));
-            queue.extend(messages);
+        if let Some((queue, (datagram, truesize))) = state.netlink_queue().zip(datagram) {
+            let mut origins = self.netlink_reply_groups.lock();
+            queue.push_back(datagram);
+            origins.push_back((Origin::default(), truesize));
         }
         if ended {
             // With the queue locked: a reader that sees the end can ask for

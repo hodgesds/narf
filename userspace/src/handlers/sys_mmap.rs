@@ -106,7 +106,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
-        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position, false) else {
+        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position) else {
             break;
         };
         let frame_phys = frame.start_address();
@@ -1667,7 +1667,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 shared_publication = Some(publication);
                 frames
             } else {
-                // Pages of the file's cache: the task's policy.
+                // Pages of the file's cache: the task's policy. They are not charged
+                // to a memory cgroup, whose reclaim does not reach them yet.
                 let cache = |_: u64| narf_memory::alloc_cache_frame();
                 match load_file_mapping_pages(&ops, offset, len_bytes, pages, cache) {
                     Ok(frames) => frames,
@@ -1701,7 +1702,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             let private = |index: u64| {
                 let (own, position) = crate::mapped_file::file_page_policy(&ops, index);
-                narf_memory::alloc_new_mapping_frame(own, position, true)
+                narf_memory::alloc_new_mapping_frame(own, position)
             };
             match load_file_mapping_pages(&ops, offset, len_bytes, pages, private) {
                 Ok(frames) => frames,

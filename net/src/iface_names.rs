@@ -544,6 +544,7 @@ fn write_in(
         entry.name_assign_type = name_assign_type;
         old
     };
+    super::walk::changed(net_ns_id, super::walk::Counted::Devices);
     if net_ns_id != 0 && key == "lo" {
         let mut loopbacks = NAMESPACE_LOOPBACKS.lock();
         let lo = loopbacks.get_mut(&net_ns_id).ok_or(ENODEV)?;

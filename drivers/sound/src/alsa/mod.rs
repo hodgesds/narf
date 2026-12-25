@@ -13,11 +13,10 @@ mod pcm;
 mod tests;
 use alloc::vec::Vec;
 pub(crate) use control::changed as control_changed;
-pub(crate) use control::remove_card;
 pub(crate) use control::Control;
 use narf_filesystem::{FsError, IoctlContext};
-pub(crate) use pcm::suspend_card;
 pub(crate) use pcm::Pcm;
+pub(crate) use pcm::{disconnect, suspend_card};
 pub(crate) use pcm::{proc_substream, SubstreamFile};
 
 pub(crate) fn get32(b: &[u8], at: usize) -> u32 {
@@ -65,6 +64,13 @@ pub(crate) fn info(card: u32, device: u32, capture: bool) -> Result<Vec<u8>, FsE
     put32(&mut b, 204, 1);
     Ok(b)
 }
+/// Nobody finds the card any more. Files that are open fail from now on;
+/// [`disconnect`] what this returns once no lock is held.
+pub(crate) fn remove_card(card: u32) -> Vec<alloc::sync::Arc<Pcm>> {
+    control::remove_card(card);
+    pcm::remove_card(card)
+}
+
 pub(crate) fn sound_error(e: crate::SoundError) -> FsError {
     use crate::SoundError::*;
     match e {

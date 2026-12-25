@@ -38,9 +38,10 @@
 //!   only the leaf publishes (its effective config already includes
 //!   every ancestor), so no ancestor can overwrite it afterwards. A
 //!   tunable write at any level recomputes and republishes every
-//!   direct member of the whole subtree in one batch. Detach at the
-//!   leaf clears the published config, restoring default scheduling;
-//!   the task's own nice/RT priority is never touched either way.
+//!   direct member of the whole subtree in one batch. A task that is
+//!   moved keeps its config until the new leaf publishes one, and an
+//!   exit clears it; the task's own nice/RT priority is never touched
+//!   either way.
 //! - **`cpu.stat` `usage_usec`**: REAL (best-effort) — summed from the
 //!   scheduler's per-task measured cycles for current members. See
 //!   `cgroup_cycles_for`. `user_usec` / `system_usec` are not split
@@ -84,12 +85,57 @@ fn cycles_to_usec(cycles: u64) -> u64 {
 /// a group that went can never alias a later one.
 static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Membership key (pid, or tid for a threaded placement) → id of the
-/// leaf `CpuState` it attached at. The core walks the chain leaf-first
+/// Membership key (pid, or tid for a threaded placement) → the leaf
+/// `CpuState` it attached at. The core walks the chain leaf-first
 /// on both attach and detach; the first call for a key is the leaf,
 /// later calls are ancestors that must not republish (that was the
 /// root-overwrites-leaf bug). Detach at the leaf removes the entry.
-static LEAF_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+static LEAF_BY_KEY: IrqSafeSpinLock<BTreeMap<u64, Leaf>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// The nearest level of a task. To look at more than the id, let go of the lock
+/// first: the reference may turn out to be the last one.
+#[derive(Clone)]
+struct Leaf {
+    id: u64,
+    level: Weak<CpuState>,
+}
+
+/// Whether the level `id` is the nearest one of `key`.
+fn is_leaf_of(id: u64, key: u64) -> bool {
+    LEAF_BY_KEY
+        .lock()
+        .get(&key)
+        .is_some_and(|leaf| leaf.id == id)
+}
+
+/// Give `key` what its nearest level and those above allow it, and one that has
+/// none the default. Whoever changes any of that calls this afterwards, and it
+/// goes on until nothing has changed since: of several at the same time, the last
+/// to publish has the last value.
+///
+/// Out of line, as `drop_parents` is: a drop of a level comes by here.
+#[inline(never)]
+fn publish(key: u64) {
+    let allowed = || {
+        let leaf = { LEAF_BY_KEY.lock().get(&key).cloned() };
+        leaf.and_then(|leaf| leaf.level.upgrade()).map_or(
+            narf_scheduler::CgroupCpuConfig {
+                key,
+                ..narf_scheduler::CgroupCpuConfig::DEFAULT
+            },
+            |level| level.effective_config(key),
+        )
+    };
+    let mut config = allowed();
+    loop {
+        push_configs(&[(key, config)]);
+        let after = allowed();
+        if after == config {
+            break;
+        }
+        config = after;
+    }
+}
 
 #[derive(Debug)]
 pub struct CpuController;
@@ -160,19 +206,17 @@ impl Drop for CpuState {
         // removed while members were still published: restore them to
         // the default config instead of leaving a stale weight/quota
         // keyed to a dead state, and withdraw the quota group.
-        let direct: Vec<u64> = self.direct.lock().iter().copied().collect();
-        if !direct.is_empty() {
-            {
-                let mut leaf = LEAF_BY_KEY.lock();
-                for key in &direct {
-                    if leaf.get(key) == Some(&self.id) {
-                        leaf.remove(key);
-                    }
-                }
+        let mut direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        {
+            // One that another level has taken over keeps what that one gave it.
+            let mut leaf = LEAF_BY_KEY.lock();
+            direct.retain(|key| leaf.get(key).is_some_and(|leaf| leaf.id == self.id));
+            for key in &direct {
+                leaf.remove(key);
             }
-            for key in direct {
-                clear_config(key);
-            }
+        }
+        for key in direct {
+            publish(key);
         }
         publish_quota_group(self.group.load(Ordering::Relaxed), None, 0, 0);
         super::drop_parents(self.parent.take(), |state| state.parent.take());
@@ -230,6 +274,34 @@ impl CpuState {
         let mut children = self.children.lock();
         children.retain(|c| c.strong_count() > 0);
         children.push(child);
+    }
+
+    /// Whether the level `id` is above this one, near or far.
+    fn is_below(&self, id: u64) -> bool {
+        let mut level = self.parent.as_deref();
+        while let Some(state) = level {
+            if state.id == id {
+                return true;
+            }
+            level = state.parent.as_deref();
+        }
+        false
+    }
+
+    /// `key` has this level as its nearest one now, and not the one it had.
+    fn adopt(&self, key: u64) {
+        self.members.lock().insert(key);
+        self.direct.lock().insert(key);
+        let leaf = Leaf {
+            id: self.id,
+            level: self.me.clone(),
+        };
+        let had = { LEAF_BY_KEY.lock().insert(key, leaf) };
+        let had = had.filter(|had| had.id != self.id);
+        if let Some(had) = had.and_then(|had| had.level.upgrade()) {
+            had.direct.lock().remove(&key);
+        }
+        publish(key);
     }
 
     fn level(&self) -> Level {
@@ -320,6 +392,11 @@ impl CpuState {
                 push_configs(&state.1);
             }
             let after = now();
+            // One that has left meanwhile gets what its place now allows it.
+            let there: BTreeSet<u64> = after.1.iter().map(|(key, _)| *key).collect();
+            for (key, _) in state.1.iter().filter(|(key, _)| !there.contains(key)) {
+                publish(*key);
+            }
             if !differs(&state.0, &after.0) && !differs(&state.1, &after.1) {
                 break;
             }
@@ -368,41 +445,37 @@ impl CpuState {
 
     /// Set `cpu.max`. No member and no group is without the limits above it in
     /// between: a new group is there before anything leads to it, and one that
-    /// goes is left first.
+    /// goes is left first. Writes take turns, and nothing is locked during the look
+    /// through all run queues that this ends with.
     fn set_quota(&self, quota: Option<u64>, period: u64) {
-        let above = self.parent.as_deref().map_or(0, CpuState::nearest_quota);
-        let left = {
-            // In one go: whoever finds a quota here finds its group too.
-            let mut own = self.quota.lock();
-            *self.period.lock() = period;
-            let had = own.is_some();
-            *own = quota;
-            if quota.is_some() {
-                if !had {
-                    let group = NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed);
-                    self.group.store(group, Ordering::Relaxed);
-                }
-                let group = self.group.load(Ordering::Relaxed);
-                publish_quota_group(group, quota, period, *self.burst.lock());
-                if !had {
-                    link_quota_groups(&[(group, above)]);
-                }
+        let had = self.own_quota_group();
+        if quota.is_some() {
+            let burst = *self.burst.lock();
+            if let Some(group) = had {
+                publish_quota_group(group, quota, period, burst);
+            } else {
+                let group = NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed);
+                let above = self.parent.as_deref().map_or(0, CpuState::nearest_quota);
+                publish_quota_group(group, quota, period, burst);
+                link_quota_groups(&[(group, above)]);
+                self.group.store(group, Ordering::Relaxed);
             }
-            (had && quota.is_none()).then(|| self.group.load(Ordering::Relaxed))
-        };
+        }
+        // Whoever finds a quota here finds its group too.
+        *self.period.lock() = period;
+        *self.quota.lock() = quota;
         self.reapply_subtree();
-        if let Some(group) = left {
+        if let Some(group) = had.filter(|_| quota.is_none()) {
             publish_quota_group(group, None, 0, 0);
         }
     }
 
     /// The burst changed.
     fn republish_quota_group(&self) {
-        // Under the lock: the last to publish has the last value.
-        let quota = self.quota.lock();
-        if quota.is_some() {
-            let group = self.group.load(Ordering::Relaxed);
-            publish_quota_group(group, *quota, *self.period.lock(), *self.burst.lock());
+        if let Some(group) = self.own_quota_group() {
+            let (quota, period) = (*self.quota.lock(), *self.period.lock());
+            let burst = *self.burst.lock();
+            publish_quota_group(group, quota, period, burst);
         }
     }
 }
@@ -414,14 +487,6 @@ fn push_configs(updates: &[(u64, narf_scheduler::CgroupCpuConfig)]) {
 
 #[cfg(not(feature = "cgroup"))]
 fn push_configs(_updates: &[(u64, narf_scheduler::CgroupCpuConfig)]) {}
-
-#[cfg(feature = "cgroup")]
-fn clear_config(key: u64) {
-    narf_scheduler::clear_cgroup_cpu(key);
-}
-
-#[cfg(not(feature = "cgroup"))]
-fn clear_config(_key: u64) {}
 
 #[cfg(feature = "cgroup")]
 fn publish_quota_group(id: u64, quota: Option<u64>, period: u64, burst: u64) {
@@ -630,48 +695,64 @@ impl ControllerState for CpuState {
         // its leaf and publishes the chain-resolved config; ancestors
         // (including the root at its default weight) must not
         // overwrite it.
-        let is_leaf = {
-            let mut leaf = LEAF_BY_KEY.lock();
-            match leaf.get(&pid) {
-                None => {
-                    leaf.insert(pid, self.id);
-                    true
-                }
-                Some(&id) => id == self.id,
-            }
-        };
-        if is_leaf {
-            self.direct.lock().insert(pid);
-            // As in `reapply_subtree`, for a write to a level meanwhile.
-            let mut config = self.effective_config(pid);
-            loop {
-                push_configs(&[(pid, config)]);
-                let after = self.effective_config(pid);
-                if after == config {
-                    break;
-                }
-                config = after;
-            }
+        let leaf = { LEAF_BY_KEY.lock().get(&pid).map(|leaf| leaf.id) };
+        if leaf.is_none_or(|level| level == self.id) {
+            self.adopt(pid);
         }
+    }
+
+    /// The new level takes the task over from the one above that had it, if it is
+    /// not at a level below this one already.
+    fn on_enable(&self, id: u64) {
+        self.members.lock().insert(id);
+        let had = { LEAF_BY_KEY.lock().get(&id).map(|leaf| leaf.id) };
+        if had.is_none_or(|level| self.is_below(level)) {
+            self.adopt(id);
+        }
+    }
+
+    /// The level above takes the task over, with its own limits and those of
+    /// the levels above it.
+    fn on_disable(&self, id: u64) {
+        match &self.parent {
+            Some(above) if is_leaf_of(self.id, id) => {
+                self.members.lock().remove(&id);
+                above.adopt(id);
+            }
+            _ => self.on_detach(id),
+        }
+    }
+
+    /// The task has joined, and this is the nearest level that has the controller.
+    /// It was another one if the controller was turned on or off, or the task was
+    /// moved, meanwhile.
+    fn post_fork(&self, tid: u64) {
+        if !is_leaf_of(self.id, tid) {
+            self.adopt(tid);
+        }
+    }
+
+    fn has(&self, id: u64) -> Option<bool> {
+        Some(self.members.lock().contains(&id))
     }
 
     fn on_detach(&self, pid: u64) {
         self.members.lock().remove(&pid);
+        self.direct.lock().remove(&pid);
         let was_leaf = {
             let mut leaf = LEAF_BY_KEY.lock();
-            if leaf.get(&pid) == Some(&self.id) {
+            let was_leaf = leaf.get(&pid).is_some_and(|leaf| leaf.id == self.id);
+            if was_leaf {
                 leaf.remove(&pid);
-                true
-            } else {
-                false
             }
+            was_leaf
         };
-        if was_leaf {
-            self.direct.lock().remove(&pid);
-            // Restore default scheduling. On a move, the new leaf's
-            // on_attach republishes immediately after; on exit the
-            // clear is final. Nice/RT priority was never touched.
-            clear_config(pid);
+        // One that is moved, and still has its place, keeps what it has until the next
+        // level publishes what it allows (`sched_move_task`). One that exited lost its
+        // place first, and has nothing left once the outermost level has heard of it.
+        // Nice/RT priority was never touched.
+        if (was_leaf || self.parent.is_none()) && super::placement(pid).is_none() {
+            publish(pid);
         }
     }
 

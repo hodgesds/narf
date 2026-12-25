@@ -6635,15 +6635,10 @@ fn smoke_memory_fork_child_demand_faults_lazily() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_fork_child_demand_faults_lazily);
 
-fn smoke_memory_cow_split_survives_reserve_watermark() -> TestResult {
-    // Regression: a copy-on-write break must NOT be refused at the `min`
-    // reserve watermark. `cow_split_on_write` allocates the private copy via
-    // `alloc_user_frame_urgent` (AllocContext::UserReserve), which may consume
-    // the reserve — the faulting task already owns the shared page and is doing
-    // a legitimate write, so refusing it would deliver a spurious SIGSEGV on
-    // writable memory. Before the fix the split used the reserve-respecting
-    // `alloc_user_frame`, so at the watermark it returned Err → the trap path
-    // fell through to SIGSEGV, killing stress-ng workers and wedging the run.
+/// At the `min` watermark a copy-on-write break asks its caller to wait for
+/// reclaim, and leaves the shared page as it is (Linux `wp_page_copy`). The write
+/// succeeds once there is memory.
+fn smoke_memory_cow_split_waits_at_the_min_watermark() -> TestResult {
     use crate::address_space::{AddressSpace, Region, RegionPerms};
     use crate::frame::cow;
     use crate::{reclaim, VirtAddr};
@@ -6694,29 +6689,41 @@ fn smoke_memory_cow_split_survives_reserve_watermark() -> TestResult {
             return TestResult::Fail(e);
         }
         Ok((parent, child, frame)) => {
-            let r = if cow::count(frame) != 2 {
-                TestResult::Fail("COW: refcount should be 2 after fork")
+            let shared = cow::count(frame) == 2;
             // SAFETY: `cow_split_on_write` requires a live low-4-GiB identity
             // map (it memcpys the old frame's bytes into the new one) and an
             // initialised frame allocator + COW refcount table. All three hold
             // inside a kernel test: the identity map is established at boot,
-            // and `cow::count(frame) == 2` immediately above proves the
-            // refcount table is live for this very frame. VADDR names the
-            // present COW mapping the fixture just forked.
-            } else if unsafe { child.cow_split_on_write(VirtAddr::new(VADDR)) }.is_err() {
-                // The bug: the CoW break was refused at the watermark.
-                TestResult::Fail("CoW break refused at the reserve watermark (SIGSEGV regression)")
+            // and the fork above has just shared this very frame through the
+            // refcount table. VADDR names the present COW mapping it made.
+            let refused = unsafe { child.cow_split_on_write(VirtAddr::new(VADDR)) };
+            let still_shared = cow::count(frame) == 2;
+            reclaim::set_min_free_pages(saved_min);
+            // Nobody waits for what the refusal asked for.
+            for node in 0..crate::frame::MAX_NUMA_NODES {
+                let _ = reclaim::take_reclaim_request(node);
+            }
+            // SAFETY: as above.
+            let split = unsafe { child.cow_split_on_write(VirtAddr::new(VADDR)) };
+            let r = if !shared {
+                TestResult::Fail("COW: refcount should be 2 after fork")
+            } else if !matches!(refused, Err(crate::AddressSpaceError::ReclaimPressure(_))) {
+                TestResult::Fail("a copy at the watermark does not ask to wait")
+            } else if !still_shared {
+                TestResult::Fail("a refused copy changed the page's owners")
+            } else if split.is_err() {
+                TestResult::Fail("the copy failed although there is memory again")
             // SAFETY: same address-space and direct-map prerequisites, and the
             // split above has just installed a private frame at VADDR, so the
             // PTE this re-walks is present.
             } else if unsafe { child.remap_page(VirtAddr::new(VADDR)) }.is_err() {
-                TestResult::Fail("remap_page after reserve-watermark split")
+                TestResult::Fail("remap_page after the split")
             } else {
                 let c = child
                     .lookup(VirtAddr::new(VADDR))
                     .expect("child post-split");
                 if c.phys[0] == frame {
-                    TestResult::Fail("reserve-watermark split did not allocate a private frame")
+                    TestResult::Fail("the split did not allocate a private frame")
                 } else if !c.perms.contains(RegionPerms::WRITE) {
                     TestResult::Fail("split lost logical WRITE")
                 } else {
@@ -6737,7 +6744,7 @@ fn smoke_memory_cow_split_survives_reserve_watermark() -> TestResult {
     cow::__test_clear();
     result
 }
-kernel_test_in!("memory", smoke_memory_cow_split_survives_reserve_watermark);
+kernel_test_in!("memory", smoke_memory_cow_split_waits_at_the_min_watermark);
 
 fn smoke_memory_nested_fork_teardown_preserves_allocator_progress() -> TestResult {
     use crate::address_space::{AddressSpace, Region, RegionPerms};

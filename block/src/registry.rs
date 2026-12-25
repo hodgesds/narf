@@ -496,6 +496,25 @@ pub fn register_block_device(name: &'static str, dev: Arc<dyn BlockDeviceSync>) 
     register_block_device_with_meta(name, dev, None);
 }
 
+/// Register a disk that cannot be read just now, as one whose requests are
+/// served by a program that the caller keeps waiting. Its content matters to
+/// the write policy, so call [`check_block_device`] as soon as it can be read.
+pub fn register_block_device_unread(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+    if let Ok((entry, replaced)) = enter(name, None, dev, None, None, None) {
+        crate::disk_policy::note_replaced(&entry, replaced);
+    }
+}
+
+/// Look at what is on the disk `name`, registered with
+/// [`register_block_device_unread`], on behalf of the write policy. This reads
+/// the disk, so the caller must be able to wait.
+pub fn check_block_device(name: &str) {
+    let entry = REGISTRY.lock().iter().find(|e| e.name == name).cloned();
+    if let Some(entry) = entry {
+        crate::disk_policy::note_content(&entry);
+    }
+}
+
 /// Register a block device with GPT partition metadata attached.
 /// Used by the partition scanner when it walks a GPT and finds
 /// per-partition labels / GUIDs. Boot-time `root=PARTLABEL=` /
@@ -689,23 +708,34 @@ fn register_entry(
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
 ) -> Result<(), BlockIoError> {
-    let (entry, replaced) = {
-        let mut g = REGISTRY.lock();
-        let entry = build_entry(
-            &g,
-            name,
-            parent_name,
-            dev,
-            partition,
-            identity,
-            write_parent,
-        )?;
-        let replaced = list_entry(&mut g, entry.clone());
-        (entry, replaced)
-    };
+    let (entry, replaced) = enter(name, parent_name, dev, partition, identity, write_parent)?;
     // Outside the registry lock: the hook may read the device.
     crate::disk_policy::note_registered(&entry, replaced);
     Ok(())
+}
+
+/// Build an entry and list it. Gives the identity of the one it replaced, too;
+/// the caller tells the write policy of both.
+fn enter(
+    name: &'static str,
+    parent_name: Option<&str>,
+    dev: Arc<dyn BlockDeviceSync>,
+    partition: Option<PartitionMetadata>,
+    identity: Option<Arc<DiskIdentity>>,
+    write_parent: Option<DevId>,
+) -> Result<(RegisteredBlockDevice, Option<DevId>), BlockIoError> {
+    let mut g = REGISTRY.lock();
+    let entry = build_entry(
+        &g,
+        name,
+        parent_name,
+        dev,
+        partition,
+        identity,
+        write_parent,
+    )?;
+    let replaced = list_entry(&mut g, entry.clone());
+    Ok((entry, replaced))
 }
 
 // ── partitions of a registered disk ─────────────────────────────────

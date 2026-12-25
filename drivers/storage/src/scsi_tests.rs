@@ -22,6 +22,7 @@ use narf_drivers_storage_core::scsi_cmd::{DataDir, ScsiCmd, ScsiResult, Sense, U
 use narf_drivers_storage_core::scsi_disk::{
     self as disk, Attempts, BoxedScsi, HostLimits, ScsiBlock, ScsiDisk, ScsiHost, Step,
 };
+use narf_drivers_storage_core::scsi_scan::{parse_luns, units, ScanError, Units};
 use narf_drivers_storage_core::scsi_unit;
 use narf_io::DmaDevice;
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
@@ -213,6 +214,149 @@ fn smoke_scsi_retry_budget() -> TestResult {
 }
 kernel_test_in!("drivers/storage/scsi", smoke_scsi_retry_budget);
 
+// ── which units a target has ──────────────────────────────────────
+
+/// Targets with several units, by number: 0 is none, 1 an old one, 2 a new
+/// one, 3 a new one that refuses REPORT LUNS, 4 one that has only
+/// placeholders, 5 one that never gets well, 6 a new one with a list that
+/// fails, 7 a new one with an empty list.
+struct Shelf {
+    dma: DmaDevice,
+    /// Units that exist.
+    luns: &'static [u8],
+    /// The next command is told of a unit attention.
+    attention: core::sync::atomic::AtomicBool,
+    /// Commands to this unit get lost.
+    deaf: Option<u8>,
+    asked: IrqSafeSpinLock<Vec<(u8, u8)>>,
+}
+
+impl ScsiHost for Shelf {
+    fn limits(&self) -> HostLimits {
+        HostLimits {
+            max_segments: 16,
+            max_segment_bytes: 1 << 20,
+            max_transfer_bytes: 1 << 20,
+            dma_alignment: 4,
+            queue_depth: 1,
+        }
+    }
+    fn dma(&self) -> &DmaDevice {
+        &self.dma
+    }
+    fn execute(&self, c: &ScsiCmd) -> ScsiResult {
+        if c.target == 0 {
+            return ScsiResult::host(HostStatus::NoConnect);
+        }
+        self.asked.lock().push((c.cdb[0], c.lun));
+        if c.target == 5 || self.deaf == Some(c.lun) || (c.target == 6 && c.cdb[0] == 0xA0) {
+            return ScsiResult::host(HostStatus::Error);
+        }
+        if self
+            .attention
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+        {
+            return check(6, 0x29, 0);
+        }
+        let there = self.luns.contains(&c.lun) && c.target != 4;
+        match c.cdb[0] {
+            0x12 => {
+                let mut b = [b' '; 36];
+                let version = if c.target == 1 { 2 } else { 6 };
+                b[..8].copy_from_slice(&[0, 0, version, 2, 31, 0, 0, 2]);
+                if !there {
+                    // No device, but the target could have one here.
+                    b[0] = 0x3F;
+                }
+                fill(c, &mut b)
+            }
+            0xA0 if c.target == 2 => {
+                let mut b = alloc::vec![0u8; 8];
+                b[..4].copy_from_slice(&(8 * self.luns.len() as u32).to_be_bytes());
+                for lun in self.luns {
+                    b.extend([0, *lun, 0, 0, 0, 0, 0, 0]);
+                }
+                fill(c, &mut b)
+            }
+            0xA0 if c.target == 7 => fill(c, &mut [0; 8]),
+            _ => check(5, 0x20, 0),
+        }
+    }
+}
+
+fn smoke_scsi_logical_units() -> TestResult {
+    // The list says more than it has, twice the same, and not in order;
+    // two more are on a bus behind the target or further down.
+    let mut b = alloc::vec![0, 0, 0, 200, 9, 9, 9, 9];
+    for lun in [[0, 3], [0, 0], [0, 3], [1, 5], [0x40, 7]] {
+        b.extend(lun);
+        b.extend([0; 6]);
+    }
+    b.extend([0, 8, 0, 0, 0, 1, 0, 0]);
+    b.extend([0, 9, 0]);
+    kt_assert_eq!(parse_luns(&b), [0, 3]);
+    // No more than the header says.
+    b[3] = 8;
+    kt_assert_eq!(parse_luns(&b), [3]);
+    kt_assert!(parse_luns(&b[..7]).is_empty() && parse_luns(&[0; 8]).is_empty());
+
+    if !dma_is_physical() {
+        return NEEDS_PHYSICAL;
+    }
+    let shelf = |luns| Shelf {
+        dma: DmaDevice::coherent(),
+        luns,
+        attention: core::sync::atomic::AtomicBool::new(true),
+        deaf: None,
+        asked: IrqSafeSpinLock::new(Vec::new()),
+    };
+    let all = |luns| {
+        Ok(Units {
+            luns,
+            complete: true,
+        })
+    };
+    let some = |luns| {
+        Ok(Units {
+            luns,
+            complete: false,
+        })
+    };
+    let gaps = shelf(&[0, 1, 2, 5]);
+    kt_assert_eq!(units(&gaps, 0), Err(ScanError::NoTarget));
+    // An old target is asked for one after the other, up to the first gap;
+    // the first command only tells of the reset.
+    kt_assert_eq!(units(&gaps, 1), all(alloc::vec![0, 1, 2]));
+    kt_assert_eq!(
+        *gaps.asked.lock(),
+        [(0x12, 0), (0x12, 0), (0x12, 1), (0x12, 2), (0x12, 3)]
+    );
+    gaps.asked.lock().clear();
+    // A new one lists them.
+    kt_assert_eq!(units(&gaps, 2), all(alloc::vec![0, 1, 2, 5]));
+    kt_assert_eq!(*gaps.asked.lock(), [(0x12, 0), (0xA0, 0)]);
+    kt_assert_eq!(units(&gaps, 3), all(alloc::vec![0, 1, 2]));
+    kt_assert_eq!(units(&gaps, 4), all(Vec::new()));
+    kt_assert_eq!(units(&gaps, 5), Err(ScanError::Unknown));
+    // What did not answer may be there still. A unit 0 that did is, whatever
+    // the list says.
+    kt_assert_eq!(units(&gaps, 6), some(alloc::vec![0, 1, 2]));
+    let mut lost = shelf(&[0, 1, 2]);
+    lost.deaf = Some(1);
+    kt_assert_eq!(units(&lost, 1), some(alloc::vec![0]));
+    kt_assert_eq!(units(&gaps, 7), all(alloc::vec![0]));
+    // An old target has eight at most, and a unit 0 that is not there does
+    // not hide the others of a new one.
+    let many = shelf(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    kt_assert_eq!(units(&many, 1), all((0..8).collect()));
+    kt_assert_eq!(units(&many, 3), all((0..10).collect()));
+    let behind = shelf(&[4]);
+    kt_assert_eq!(units(&behind, 1), all(Vec::new()));
+    kt_assert_eq!(units(&behind, 2), all(alloc::vec![4]));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/scsi", smoke_scsi_logical_units);
+
 // ── a drive whose medium comes and goes ───────────────────────────
 
 const BLOCKS: usize = 1024;
@@ -242,29 +386,30 @@ struct Changer {
     dma: DmaDevice,
 }
 
-impl Changer {
-    fn data(&self, c: &ScsiCmd, bytes: &mut [u8]) -> ScsiResult {
-        let mut done = 0;
-        for s in c.segs.iter() {
-            let n = (s.len as usize).min(bytes.len() - done);
-            let m = PhysAddr::new(s.dma).kernel_mut_ptr::<u8>();
-            // SAFETY: the command names live DMA memory, at its physical
-            // address (`dma_is_physical`).
-            unsafe {
-                if c.dir == DataDir::Out {
-                    core::ptr::copy_nonoverlapping(m, bytes[done..].as_mut_ptr(), n);
-                } else {
-                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), m, n);
-                }
+/// The data phase of `c` against `bytes`.
+fn fill(c: &ScsiCmd, bytes: &mut [u8]) -> ScsiResult {
+    let mut done = 0;
+    for s in c.segs.iter() {
+        let n = (s.len as usize).min(bytes.len() - done);
+        let m = PhysAddr::new(s.dma).kernel_mut_ptr::<u8>();
+        // SAFETY: the command names live DMA memory, at its physical
+        // address (`dma_is_physical`).
+        unsafe {
+            if c.dir == DataDir::Out {
+                core::ptr::copy_nonoverlapping(m, bytes[done..].as_mut_ptr(), n);
+            } else {
+                core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), m, n);
             }
-            done += n;
         }
-        ScsiResult {
-            resid: (c.data_len() as usize - done) as u32,
-            ..ScsiResult::host(HostStatus::Ok)
-        }
+        done += n;
     }
+    ScsiResult {
+        resid: (c.data_len() as usize - done) as u32,
+        ..ScsiResult::host(HostStatus::Ok)
+    }
+}
 
+impl Changer {
     fn one(&self, c: &ScsiCmd) -> ScsiResult {
         let good = ScsiResult::host(HostStatus::Ok);
         let mut d = self.drive.lock();
@@ -275,11 +420,11 @@ impl Changer {
             if c.cdb[1] != 0 {
                 return check(5, 0x24, 0);
             }
-            return self.data(c, &mut b);
+            return fill(c, &mut b);
         }
         if op == 0x4A {
             // No news: the drive does not repeat itself.
-            return self.data(c, &mut [0, 6, 4, 0x10, 0, 2, 0, 0]);
+            return fill(c, &mut [0, 6, 4, 0x10, 0, 2, 0, 0]);
         }
         if core::mem::take(&mut d.attention) {
             return check(6, 0x28, 0);
@@ -296,14 +441,14 @@ impl Changer {
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&((d.medium.len() / bs) as u32 - 1).to_be_bytes());
                 b[4..].copy_from_slice(&(bs as u32).to_be_bytes());
-                self.data(c, &mut b)
+                fill(c, &mut b)
             }
             // Caching, write-enabled.
             0x1A => {
                 let mut b = [0u8; 24];
                 b[0] = 23;
                 b[4..7].copy_from_slice(&[0x08, 18, 0x04]);
-                self.data(c, &mut b)
+                fill(c, &mut b)
             }
             0x35 => {
                 d.syncs += 1;
@@ -318,7 +463,7 @@ impl Changer {
                 d.writes += usize::from(op == 0x2A);
                 let lba = u32::from_be_bytes([c.cdb[2], c.cdb[3], c.cdb[4], c.cdb[5]]) as usize;
                 let len = c.data_len() as usize;
-                let r = self.data(c, &mut d.medium[lba * bs..lba * bs + len]);
+                let r = fill(c, &mut d.medium[lba * bs..lba * bs + len]);
                 drop(d);
                 self.swap_behind(1);
                 r

@@ -64,7 +64,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
@@ -493,37 +492,14 @@ fn publish(device: &Arc<LoopDevice>) {
     crate::sysfs::refresh_block_devices();
 }
 
-/// (Re)run the GPT/MBR partition scan, replacing the partitions the device
-/// has, unless one is in use (`loop_reread_partitions`). A scan failure (no
-/// valid partition table) registers nothing, as on Linux.
+/// (Re)run the GPT/MBR partition scan (`loop_reread_partitions`).
 fn scan_partitions(device: &Arc<LoopDevice>) {
-    let nodes = crate::sysfs::partition_nodes(device.name);
-    let Some(disk) = narf_block::block_devices()
-        .into_iter()
-        .find(|entry| entry.name == device.name)
-    else {
-        return;
-    };
-    match narf_block::partition::rescan(&disk) {
-        Ok((change, _)) => crate::sysfs::partitions_changed(device.name, &nodes, &change),
-        Err(error) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "{}: partition scan failed: {error:?}",
-                device.name
-            );
-        }
-    }
+    crate::devfs_block::read_partitions(device.name);
 }
 
 /// Withdraw a device from the block registry, partitions first.
 fn unpublish(device: &LoopDevice) {
-    let nodes = crate::sysfs::partition_nodes(device.name);
-    let change = narf_block::partition::drop_partitions(device.name);
-    crate::sysfs::partitions_changed(device.name, &nodes, &change);
-    drop(change);
-    narf_block::unregister_block_device(device.name);
-    crate::sysfs::refresh_block_devices();
+    crate::devfs_block::del_disk(device.name);
 }
 
 /// Bind `file` to `device` (`LOOP_SET_FD` / `LOOP_CONFIGURE`). Unless it is

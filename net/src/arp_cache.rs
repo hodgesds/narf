@@ -52,6 +52,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
@@ -148,6 +149,17 @@ pub struct ArpEntry {
     /// Probe: the expiry of the neighbour's resolution timer
     /// (`tcp_stack`'s per-neighbour `timer_list`, Linux `neigh->timer`).
     pub retrans_at: u64,
+}
+
+impl ArpEntry {
+    /// The state at `now`: an entry that was not confirmed in time is stale.
+    fn state_at(&self, now: u64) -> ArpState {
+        if self.state == ArpState::Reachable && now >= self.expires_at {
+            ArpState::Stale
+        } else {
+            self.state
+        }
+    }
 }
 
 // ── Per-interface cache ─────────────────────────────────────────────────
@@ -953,15 +965,51 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
                 mac: e.mac,
                 iface: cache.name.clone(),
                 flags,
-                state: if e.state == ArpState::Reachable && now >= e.expires_at {
-                    ArpState::Stale
-                } else {
-                    e.state
-                },
+                state: e.state_at(now),
             });
         }
     }
     out
+}
+
+/// A neighbour for a listing: address, state now, and MAC.
+pub(crate) type Listed = ([u8; 4], ArpState, [u8; 6]);
+
+/// The next few neighbours for a dump in namespace `net_ns_id` (`neigh_dump_table`):
+/// of the interface `device`, which had the number `index`, those behind `last`;
+/// when there are none, the first ones of the next interface that has any. They
+/// come with the interface and its number, which may be of another namespace.
+pub(crate) fn entries_from(
+    net_ns_id: u64,
+    index: usize,
+    device: Option<&str>,
+    last: Option<[u8; 4]>,
+) -> Option<(usize, String, Vec<Listed>)> {
+    const TAKEN: usize = 32;
+    let now = now_ns();
+    let g = CACHES.lock();
+    let is_it = |cache: &IfaceArpCache| device == Some(&*cache.name);
+    let at = if g.get(index).is_some_and(is_it) {
+        Some(index)
+    } else {
+        g.iter().position(is_it)
+    };
+    let mut last = last.filter(|_| at.is_some());
+    for (at, cache) in g.iter().enumerate().skip(at.unwrap_or(index)) {
+        let from = last.take().map_or(Bound::Unbounded, Bound::Excluded);
+        // All namespaces have a `lo`, and only that of the initial one is here.
+        if net_ns_id != 0 && cache.name == "lo" {
+            continue;
+        }
+        let entries = cache.entries.range((from, Bound::Unbounded)).take(TAKEN);
+        let listed: Vec<Listed> = entries
+            .map(|(ip, e)| (*ip, e.state_at(now), e.mac))
+            .collect();
+        if !listed.is_empty() {
+            return Some((at, cache.name.clone(), listed));
+        }
+    }
+    None
 }
 
 // ── Fake-time test hook ────────────────────────────────────────────────

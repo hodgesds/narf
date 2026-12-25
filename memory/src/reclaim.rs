@@ -213,10 +213,10 @@ pub fn init_watermarks(total_pages: usize) {
 pub fn init_watermarks_zoned(dma32_pages: usize, normal_pages: usize) {
     install_zone_watermarks(Zone::Dma32, dma32_pages as u64);
     install_zone_watermarks(Zone::Normal, normal_pages as u64);
-    // The lowmem reserve is sized from the Dma32 total; install the
+    // The lowmem reserve is sized from the Normal total; install the
     // auto size here so one boot call arms both the watermarks and the
     // reserve. The `lowmem_reserve=` cmdline override replaces it after.
-    init_lowmem_reserve(dma32_pages);
+    init_lowmem_reserve(normal_pages);
 }
 
 /// Install one zone's band from its total: `min` per [`zone_min_for`],
@@ -337,6 +337,13 @@ pub fn watermark_low_zone(zone: Zone) -> u64 {
 /// The `high` (stop-reclaim) free-page watermark for `zone`, or 0 if unconfigured.
 pub fn watermark_high_zone(zone: Zone) -> u64 {
     WMARK_HIGH[zone.index()].load(Ordering::Relaxed)
+}
+
+/// Test-only hook: install a raw `min` mark for `zone` and return the displaced
+/// one, which the caller must put back. `low` and `high` stay.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_swap_watermark_min(zone: Zone, pages: u64) -> u64 {
+    WMARK_MIN[zone.index()].swap(pages, Ordering::Relaxed)
 }
 
 /// Test-only hook: install a raw `high` mark for `zone` and return the
@@ -483,19 +490,17 @@ pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
 
 // ── Lowmem reserve (Linux `lowmem_reserve` analogue) ─────────────
 //
-// A higher-zone (Normal) allocation must not drain the low zone's
-// headroom: granting it is refused once the zone's free pages would
-// fall to or below `min + reserve` (Linux `mm/page_alloc.c:3653,3715`,
+// An allocation that could be served from Normal must not drain the low
+// zone's headroom: Dma32 refuses it once the zone's free pages would fall
+// to or below `min + reserve` (Linux `mm/page_alloc.c:3653,3715`,
 // `__zone_watermark_ok` with `lowmem_reserve`; `setup_per_zone_lowmem_reserve`,
-// `:6492`). The reserve is what stops ordinary allocations peppering
-// the low region — with zones split, a Normal allocation never takes a
-// Dma32 frame directly, but a masked allocation that could be served
-// from Normal must not take Dma32 frames below the reserve either, and
-// a Normal allocation must not consume Normal down to nothing while
-// the low zone's headroom is what DMA32 consumers will need next.
+// `:6492`). In its own zone an allocation has no such reserve to keep, as in
+// Linux, where `lowmem_reserve[Normal]` of the Normal zone is 0: user memory
+// stops there at `min`, and memory the kernel cannot do without goes below.
 //
 // Sizing (Phase 1 decision, design §6 item 1):
-// `reserve = max(64 MiB, Dma32_pages / 256)` — the 1/256 ratio is
+// `reserve = max(64 MiB, Normal_pages / 256)`: a share of the memory above
+// Dma32, whose requests it holds back — the 1/256 ratio is
 // Linux's `sysctl_lowmem_reserve_ratio` default (`mm/page_alloc.c:232`);
 // the 64 MiB floor is the design's own example for "enough for a wifi
 // card's rings + a QMI session". Sized for the ACTIVE device set
@@ -506,15 +511,14 @@ pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
 // unused compiled-in modules.
 //
 // Tunable via the `lowmem_reserve=<MiB>` boot cmdline (`0` or absent =
-// auto). A zone whose `min + reserve` covers its whole total is never
-// gated — the reserve must not make a tiny zone unusable.
+// auto).
 
 /// Boot cmdline key for the lowmem-reserve override, in MiB
 /// (`lowmem_reserve=<MiB>`; `0` = auto-sized).
 pub const LOWMEM_RESERVE_CMDLINE_KEY: &str = "lowmem_reserve";
 /// Floor on the lowmem reserve: 64 MiB in pages (4 KiB pages).
 pub const LOWMEM_RESERVE_FLOOR_PAGES: u64 = 16_384;
-/// `lowmem_reserve` ratio: reserve is at least `Dma32_pages / 256`
+/// `lowmem_reserve` ratio: reserve is at least `Normal_pages / 256`
 /// (Linux's `sysctl_lowmem_reserve_ratio` default).
 pub const LOWMEM_RESERVE_RATIO: u64 = 256;
 /// Parse clamp on `lowmem_reserve=<MiB>`: 1 TiB of reserve is already
@@ -531,22 +535,23 @@ pub fn lowmem_reserve_pages() -> u64 {
     LOWMEM_RESERVE_PAGES.load(Ordering::Relaxed)
 }
 
-/// Install the auto-sized reserve from the Dma32 total:
-/// `max(64 MiB, Dma32_pages / 256)`. Called by [`init_watermarks`];
+/// Install the auto-sized reserve from the memory above Dma32, whose requests it
+/// holds back (Linux `setup_per_zone_lowmem_reserve`):
+/// `max(64 MiB, Normal_pages / 256)`. Called by [`init_watermarks`];
 /// the cmdline override ([`set_lowmem_reserve_mib`]) replaces it after.
-pub fn init_lowmem_reserve(dma32_pages: usize) {
+pub fn init_lowmem_reserve(normal_pages: usize) {
     LOWMEM_RESERVE_PAGES.store(
-        LOWMEM_RESERVE_FLOOR_PAGES.max(dma32_pages as u64 / LOWMEM_RESERVE_RATIO),
+        LOWMEM_RESERVE_FLOOR_PAGES.max(normal_pages as u64 / LOWMEM_RESERVE_RATIO),
         Ordering::Relaxed,
     );
 }
 
 /// Boot-cmdline override for the lowmem reserve, in MiB. `0` re-derives
-/// the auto size from the live Dma32 total; any other value installs
+/// the auto size from the live Normal total; any other value installs
 /// exactly that many MiB (clamped to [`LOWMEM_RESERVE_MAX_MIB`]).
 pub fn set_lowmem_reserve_mib(mib: u64) {
     if mib == 0 {
-        init_lowmem_reserve(crate::frame::zone_total(Zone::Dma32));
+        init_lowmem_reserve(crate::frame::zone_total(Zone::Normal));
         return;
     }
     LOWMEM_RESERVE_PAGES.store(
@@ -568,40 +573,21 @@ pub fn reserve_headroom(zone: Zone) -> usize {
     (crate::frame::zone_free(zone) as u64).saturating_sub(min + lowmem_reserve_pages()) as usize
 }
 
-/// `true` when granting a `2^order`-page allocation from `zone` would
-/// leave its free pages at or below `min(zone) + reserve` — the
-/// lowmem-reserve refusal for higher-zone (Normal) allocations.
-/// Always `false` for Dma32: a DMA32 allocation may consume the
-/// reserve — it is theirs to use, and failing one for the reserve's
-/// sake would be the failure the reserve exists to prevent. Also
-/// `false` when the zone's `min + reserve` covers its whole total (a
-/// degenerate tiny zone the reserve would otherwise make unusable) and
-/// while watermarks are unset.
-pub fn zone_alloc_breaches_reserve(zone: Zone, order: u8) -> bool {
-    if zone != Zone::Normal {
-        return false;
-    }
+/// `true` when `zone` cannot give `2^order` pages without falling below its
+/// `min` watermark: `__zone_watermark_ok(z, order, min_wmark_pages(z), ..)` for
+/// an allocation without a claim on the reserves. `false` while watermarks are
+/// unset.
+pub fn zone_alloc_breaches_min(zone: Zone, order: u8) -> bool {
     let min = watermark_min_zone(zone);
-    if min == 0 {
-        return false;
-    }
-    // A zone smaller than its own reserve is never gated: blocking
-    // every allocation there would make the zone unusable rather than
-    // protected.
-    if min + lowmem_reserve_pages() >= crate::frame::zone_total(zone) as u64 {
-        return false;
-    }
-    reserve_headroom(zone) <= (1usize << order)
+    min != 0 && (crate::frame::zone_free(zone) as u64) < min + (1u64 << order)
 }
 
 /// `true` when a masked allocation that could be served from Normal
 /// must not take Dma32 frames: granting `2^order` pages from Dma32
 /// would leave its free pages at or below `min(Dma32) + reserve`.
-/// A true 32-bit request (no Normal leg) is never blocked by this —
-/// see [`zone_alloc_breaches_reserve`]: the reserve is the DMA32
-/// consumers' to use. `false` while watermarks are unset. Unlike
-/// [`zone_alloc_breaches_reserve`] there is deliberately no degenerate
-/// guard here: when `min + reserve` covers the whole Dma32 zone the
+/// A true 32-bit request (no Normal leg) is never blocked by this: the
+/// reserve is the DMA32 consumers' to use. `false` while watermarks are unset.
+/// There is no guard for a tiny zone: when `min + reserve` covers all of Dma32 the
 /// wide-mask request still has its Normal leg to take, so blocking the
 /// Dma32 leg costs it nothing — while letting it through would spend
 /// the very frames the reserve exists to keep for DMA32 consumers
@@ -972,28 +958,38 @@ pub fn under_min_watermark_zone(zone: Zone) -> bool {
     min != 0 && (crate::frame::zone_free(zone) as u64) < min
 }
 
-/// `true` when a userspace-backing allocation must be refused to keep the
-/// aggregate `min` watermark reserve intact for the kernel. Refuse once
-/// granting one more page would drop total free below total `min` (i.e.
-/// `free <= min`), reserving the `min` band for kernel/atomic allocations
-/// so they never fail under userspace memory pressure. Returns `false`
-/// (never blocks) when watermarks are unset. This is the cross-zone
-/// aggregate; zone-scoped callers use
-/// [`zone_user_alloc_would_breach_reserve`].
+/// `true` when a userspace-backing allocation is refused right now, to keep the
+/// `min` watermark reserve for the kernel. Returns `false` (never blocks) when
+/// watermarks are unset. The OOM killer asks this before it kills.
 pub fn user_alloc_would_breach_reserve() -> bool {
-    let min = watermark_min();
-    min != 0 && (crate::frame_stats().free as u64) <= min
+    zone_is_short(crate::frame::default_zone())
 }
 
-/// `true` when a userspace-backing allocation from `zone` must be
-/// refused to keep that zone's `min` reserve intact: granting one more
-/// page would drop the zone's free pages to or below its `min`.
-/// `false` when the zone's watermark is unset. The per-zone form of
-/// [`user_alloc_would_breach_reserve`], used by the zone-aware reserve
-/// gate.
-pub fn zone_user_alloc_would_breach_reserve(zone: Zone) -> bool {
-    let min = watermark_min_zone(zone);
-    min != 0 && (crate::frame::zone_free(zone) as u64) <= min
+/// Whether an allocation of user memory that is limited to `constraint` is refused
+/// right now: by [`user_alloc_would_breach_reserve`], or because none of its nodes
+/// has a page for it.
+pub fn user_memory_is_short(constraint: Constraint) -> bool {
+    match constraint.nodes() {
+        None => user_alloc_would_breach_reserve(),
+        Some(nodes) => crate::frame::nodes_are_short(nodes),
+    }
+}
+
+/// `true` when a page of user memory asked from `zone` is refused, to keep the
+/// `min` watermark reserve for the kernel: `zone` has no page above its `min`,
+/// and Dma32 cannot help out.
+pub(crate) fn zone_is_short(zone: Zone) -> bool {
+    zone_alloc_breaches_min(zone, 0) && !(zone == Zone::Normal && dma32_can_stand_in(0))
+}
+
+/// Whether `2^order` pages of an ordinary allocation, which come from `Normal`,
+/// may be taken from Dma32: more is free there than its `min` and the lowmem
+/// reserve (`__zone_watermark_ok` with `lowmem_reserve`, for the next zone of
+/// the zonelist).
+pub(crate) fn dma32_can_stand_in(order: u8) -> bool {
+    crate::frame::default_zone() == Zone::Normal
+        && watermark_min_zone(Zone::Dma32) != 0
+        && !dma32_leg_blocked_by_reserve(order)
 }
 
 // ── kswapd/reaper kthread wake hook ────────────────────────────────
@@ -1026,6 +1022,29 @@ const RECLAIM_OOM_BIT: u64 = 1 << 63;
 static RECLAIM_REQUESTS: [AtomicU64; crate::frame::MAX_NUMA_NODES] =
     [const { AtomicU64::new(0) }; crate::frame::MAX_NUMA_NODES];
 
+/// Which nodes a refused allocation could have used (Linux `enum oom_constraint`).
+/// While they are full it does not help that another node has memory, and an OOM
+/// kill for it looks at the tasks that can have memory there.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Constraint {
+    /// All nodes with memory.
+    None,
+    /// The nodes of this mask, by the task's `cpuset.mems`.
+    Cpuset(u64),
+    /// The nodes of this mask, by an `MPOL_BIND` policy.
+    MemoryPolicy(u64),
+}
+
+impl Constraint {
+    /// The mask of nodes; `None` for all.
+    pub const fn nodes(self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::Cpuset(nodes) | Self::MemoryPolicy(nodes) => Some(nodes),
+        }
+    }
+}
+
 /// Exact completion identity for one allocation-pressure request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimTicket {
@@ -1035,6 +1054,8 @@ pub struct ReclaimTicket {
     /// request ends in room or in an OOM kill there, so the fault is retried
     /// however often others take the room first.
     pub memcg: bool,
+    /// The nodes that the allocation is limited to.
+    pub constraint: Constraint,
 }
 
 /// One atomically consumed background-reclaim request.
@@ -1129,6 +1150,7 @@ fn publish_reclaim_work(
         node,
         sequence,
         memcg: false,
+        constraint: Constraint::None,
     })
 }
 
@@ -1150,7 +1172,8 @@ pub fn request_reclaim_with_oom(node: usize, pages: usize) {
 
 /// Publish allocation-pressure work and return its exact completion identity.
 /// The ticket lets a page-fault waiter ignore completion of an older kswapd
-/// cycle that happened to overlap its failed allocation.
+/// cycle that happened to overlap its failed allocation. An allocation that is
+/// limited to some nodes puts its [`Constraint`] into the ticket.
 pub(crate) fn request_reclaim_ticket(
     node: usize,
     pages: usize,
@@ -1162,13 +1185,43 @@ pub(crate) fn request_reclaim_ticket(
 /// Wait until an allocation of user memory that was refused with `error` is worth
 /// another try: for the reclaim cycle it asked for, after `waits` such waits.
 /// `false` when it asked for none, when the caller cannot wait, or when it is to
-/// give up (a fatal signal, or `MAX_RECLAIM_RETRIES`). Call it with no lock held.
+/// give up: after a fatal signal, or at a memory cgroup's limit after
+/// `MAX_RECLAIM_RETRIES`. For free memory it waits however long it takes, as an
+/// allocation of a single page does in Linux. Call it with no lock held.
 pub fn wait_to_retry(error: crate::FrameAllocError, waits: u32) -> bool {
     let crate::FrameAllocError::ReservePressure(ticket) = error else {
         return false;
     };
     // The hook looks at the rest of what keeps a task from sleeping.
     !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits)
+}
+
+/// How often a system call waited for a page that something else then has to take
+/// (a file's write, below its locks), and how often there was one and others took
+/// it first.
+#[derive(Debug, Default)]
+pub struct PageWaits {
+    waits: u32,
+    tries: u32,
+}
+
+impl PageWaits {
+    /// `probe`: whether there is a page now. If not, wait for reclaim
+    /// ([`wait_to_retry`]). `false`: give up. Call it with no lock held.
+    pub fn again(&mut self, probe: Result<(), crate::FrameAllocError>) -> bool {
+        const MAX_TRIES: u32 = 16;
+        match probe {
+            Ok(()) => {
+                self.tries += 1;
+                self.tries <= MAX_TRIES
+            }
+            Err(error) => {
+                self.tries = 0;
+                self.waits = self.waits.saturating_add(1);
+                wait_to_retry(error, self.waits - 1)
+            }
+        }
+    }
 }
 
 /// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after
@@ -1197,9 +1250,9 @@ fn wait_for_cycle(ticket: ReclaimTicket, waits: u32) -> bool {
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
 /// memory cgroup's limit, the reserve or a full node of the memory policy
-/// refuses it, wait for reclaim there and try again, for a number of times, as
-/// the allocation and the charge do in Linux (`MAX_RECLAIM_RETRIES`). Call it
-/// with no lock held.
+/// refuses it, wait for reclaim there and try again, at a cgroup's limit for a
+/// number of times only (`MAX_RECLAIM_RETRIES`), as the allocation and the charge
+/// do in Linux. Call it with no lock held.
 pub(crate) fn retry_at_limit(
     mut attempt: impl FnMut() -> Result<(), crate::AddressSpaceError>,
 ) -> Result<(), crate::AddressSpaceError> {
@@ -1220,8 +1273,8 @@ pub(crate) fn retry_at_limit(
 /// Get a page with `attempt` for a system call that fills pages before a program
 /// can touch them (`shmget`, a mapping of a file read at `mmap`). While what the
 /// page needs is full, a node of the memory policy or a memory cgroup, wait for
-/// reclaim there and try again, for a number of times, as a page fault does.
-/// Call it with no lock held.
+/// reclaim there and try again as a page fault does, at a cgroup's limit for a
+/// number of times only. Call it with no lock held.
 pub fn alloc_waiting(
     mut attempt: impl FnMut() -> Result<crate::PhysFrame, crate::FrameAllocError>,
 ) -> Result<crate::PhysFrame, crate::FrameAllocError> {
@@ -1237,8 +1290,8 @@ pub fn alloc_waiting(
 /// [`crate::frame::alloc_user_frame`] for a user page that a system call
 /// prepares before a program can touch it, as `execve` does for the new one.
 /// When the reserve or a memory cgroup's limit refuses it, wait for reclaim and
-/// try again, for a number of times, as a page fault does. Call it with no
-/// spinlock held.
+/// try again as a page fault does, at a cgroup's limit for a number of times only.
+/// Call it with no spinlock held.
 pub fn alloc_user_frame_waiting() -> Result<crate::PhysFrame, crate::FrameAllocError> {
     let mut waits = 0;
     loop {
@@ -1276,6 +1329,7 @@ pub fn take_reclaim_request(node: usize) -> ReclaimRequest {
             node,
             sequence,
             memcg: false,
+            constraint: Constraint::None,
         }),
     }
 }
@@ -1367,21 +1421,37 @@ mod reclaim_request_tests {
         "memory/reclaim",
         smoke_reclaim_requests_coalesce_and_consume
     );
+
+    /// A page that others keep taking is tried for a number of times, and that count
+    /// has nothing to do with how often there was no page.
+    fn smoke_reclaim_page_waits_end_when_others_keep_the_page() -> TestResult {
+        const TRIES: usize = 16;
+        let mut waits = super::PageWaits::default();
+        let tries = |waits: &mut super::PageWaits| (0..100).position(|_| !waits.again(Ok(())));
+        if tries(&mut waits) != Some(TRIES) {
+            return TestResult::Fail("a page that is there was not tried for 16 times");
+        }
+        // Nothing to wait for: this gives up, and the count begins again.
+        if waits.again(Err(crate::FrameAllocError::Exhausted)) {
+            return TestResult::Fail("a refusal without a ticket was waited for");
+        }
+        if tries(&mut waits) != Some(TRIES) {
+            return TestResult::Fail("misses count as tries");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_page_waits_end_when_others_keep_the_page
+    );
 }
 
 // ── Overcommit policy (vm.overcommit_memory analogue) ──────────────────
 //
-// The `min` reserve ALWAYS protects the kernel — a userspace allocation is
-// refused once it would breach it (graceful ENOMEM), regardless of this knob.
-// That anti-panic invariant is not configurable. What IS configurable is
-// whether that user memory pressure also arms the OOM killer to reclaim a hog:
-//
-//   * Never (2)     — graceful ENOMEM only; the kernel never OOM-kills for user
-//                     pressure. Matches the reserve's no-overcommit behaviour.
-//   * Heuristic (0) — Linux's default: user pressure the reclaimer can't clear
-//                     kills the highest-badness process. NARF default.
-//   * Always (1)    — same OOM behaviour as Heuristic here (both allow the
-//                     killer); kept distinct for the sysctl ABI value.
+// Neither the `min` reserve nor the OOM killer depends on this knob: as in
+// Linux, a program that touches memory the machine does not have waits for
+// reclaim, and for the OOM killer when reclaim frees nothing, in every mode.
 
 /// `vm.overcommit_memory` values.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1394,9 +1464,6 @@ pub enum OvercommitMode {
 /// Boot value for the Linux-compatible overcommit policy.
 pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode = OvercommitMode::Heuristic;
 
-/// Match Linux's default (`Heuristic`): sustained user pressure may select an
-/// OOM victim after reclaim fails, while the protected kernel reserve remains
-/// unavailable to userspace allocations.
 static OVERCOMMIT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(DEFAULT_OVERCOMMIT_MODE as u8);
 
@@ -1415,12 +1482,6 @@ pub fn overcommit_mode() -> OvercommitMode {
         1 => OvercommitMode::Always,
         _ => OvercommitMode::Never,
     }
-}
-
-/// Whether a reserve-refused USER allocation should arm the OOM killer (kill a
-/// hog) rather than only returning ENOMEM. True for Heuristic/Always.
-pub fn user_pressure_arms_oom() -> bool {
-    !matches!(overcommit_mode(), OvercommitMode::Never)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -1796,6 +1857,13 @@ impl ReclaimCtx {
         self
     }
 
+    /// The last try in the same scope before the caller gives up
+    /// ([`ReclaimFlags::LAST_TRY`]).
+    pub const fn last_try(mut self) -> Self {
+        self.flags = self.flags.union(ReclaimFlags::LAST_TRY);
+        self
+    }
+
     /// True when this pass may reclaim from any node.
     pub const fn is_global(self) -> bool {
         self.node.is_none()
@@ -1822,6 +1890,8 @@ pub struct AnonWalk {
 pub struct AnonScan {
     /// Only pages charged to this memory cgroup or to one below it; 0 = any.
     pub memcg: u32,
+    /// Only pages on this NUMA node; `None` = any.
+    pub node: Option<usize>,
     /// Also pages used since the last scan, which are spared otherwise.
     pub used: bool,
     /// Pages to look at.
@@ -1832,9 +1902,20 @@ impl AnonScan {
     /// Unused pages of any cgroup, wherever they are.
     pub const ALL: Self = Self {
         memcg: 0,
+        node: None,
         used: false,
         max_pages: usize::MAX,
     };
+
+    /// Whether to look at the page in frame `phys` at all.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn covers(&self, phys: PhysAddr) -> bool {
+        self.node.is_none_or(|node| {
+            // SAFETY: the kernel provides the topology hook, and `phys` is a page's.
+            let at = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+            at == node
+        })
+    }
 
     /// Whether to take a page whose accessed bit was as given; `None` is a page
     /// without a leaf.
@@ -2215,6 +2296,58 @@ pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
         wake_flushers();
     }
     freed
+}
+
+/// Whether the free pages of the nodes in `constraint` and what could be freed,
+/// `unwritten` pages of files among them, are enough for user memory, so that more
+/// reclaim is worth it before a process is killed (the watermark check of Linux
+/// `should_reclaim_retry`).
+pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
+    let zone = crate::frame::default_zone();
+    // With `LAST_TRY`: a cache whose lock is taken just now must not read as empty.
+    let ctx = ReclaimCtx::global(0).last_try();
+    let reclaimable = shrinkable_pages_ctx(&ctx).saturating_add(unwritten);
+    let (free, min) = match constraint.nodes() {
+        None => (crate::frame::zone_free(zone), watermark_min_zone(zone)),
+        Some(nodes) => (0..crate::frame::MAX_NUMA_NODES)
+            .filter(|node| (nodes >> node) & 1 != 0)
+            .map(|node| {
+                let zone = crate::frame::strict_zone(node);
+                (
+                    crate::frame::node_zone_free(node, zone),
+                    watermark_min_node_zone(node, zone),
+                )
+            })
+            .fold((0, 0), |sum, node| (sum.0 + node.0, sum.1 + node.1)),
+    };
+    reclaimable != 0 && free.saturating_add(reclaimable) as u64 > min
+}
+
+/// The last look for up to `target` pages before the OOM killer is asked: on all
+/// nodes, in every cache as a whole, and among pages in active use too (Linux
+/// `do_try_to_free_pages` at priority 0). With a `constraint`, as many pages of
+/// programs on each of its nodes. Returns the number freed; with a `constraint`
+/// only the pages of programs on its nodes. For kswapd: it does I/O and may
+/// allocate.
+pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
+    let mut ctx = ReclaimCtx::global(target).last_try();
+    if !crate::swap::has_free_slots() {
+        // Pages userspace gave up with MADV_FREE still go.
+        ctx.flags = ctx.flags.union(ReclaimFlags::NO_SWAP);
+    }
+    let freed = try_to_free_ctx(&ctx);
+    let Some(nodes) = constraint.nodes() else {
+        return freed + reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
+    };
+    // The caches do not know nodes: what they gave may lie elsewhere, so it does
+    // not count.
+    (0..crate::frame::MAX_NUMA_NODES)
+        .filter(|node| (nodes >> node) & 1 != 0)
+        .map(|node| {
+            ctx.node = Some(node);
+            reclaim_anon_pages_ctx(&ctx)
+        })
+        .sum()
 }
 
 /// Worker-partitioned [`try_to_free_ctx`]: frame-LRU candidates are

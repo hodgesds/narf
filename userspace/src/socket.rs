@@ -74,6 +74,7 @@ pub(crate) mod proc_sockets;
 mod sockopt;
 pub(crate) mod tcp_port;
 mod tstamp;
+mod udp_diag;
 mod ulp;
 pub(crate) mod xfrm;
 pub use af_alg::{AF_ALG, SOL_ALG};
@@ -1439,6 +1440,9 @@ pub struct SocketFile {
     /// with the endpoint so close/listen unregister the same inode even if an
     /// fd crossed into a different mount namespace.
     bound_unix_path: IrqSafeSpinLock<Option<UnixPathKey>>,
+    /// Kernel services that use the socket, whether a descriptor is left or
+    /// not (`narf_filesystem::stream_socket`).
+    keepers: core::sync::atomic::AtomicUsize,
     /// The inode that `bound_unix_path` names (`u->path`). For as long as this
     /// socket has it, no other inode gets that key.
     bound_unix_node: IrqSafeSpinLock<Option<InodeHold>>,
@@ -1565,9 +1569,10 @@ pub struct SocketFile {
     /// `NETLINK_F_LISTEN_ALL_NSID`.
     netlink_listen_all_nsid: AtomicBool,
     /// Multicast group, and namespace, associated with each kernel-originated
-    /// queued datagram. Kept parallel to the protocol-specific reply queue so
-    /// NETLINK_PKTINFO can report the group of the datagram actually read.
-    netlink_reply_groups: IrqSafeSpinLock<VecDeque<netlink_nsid::Origin>>,
+    /// queued datagram, and what it is charged. Kept parallel to the
+    /// protocol-specific reply queue so NETLINK_PKTINFO can report the group of
+    /// the datagram actually read.
+    netlink_reply_groups: IrqSafeSpinLock<VecDeque<(netlink_nsid::Origin, usize)>>,
     /// Numeric multicast group for the record each task most recently
     /// dequeued. recvmsg consumes its own entry when constructing pktinfo.
     netlink_recv_groups: IrqSafeSpinLock<BTreeMap<u64, u32>>,
@@ -1596,6 +1601,9 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// The same for CAP_SYS_ADMIN, which some generic netlink families ask
+    /// for (`netlink_capable(skb, CAP_SYS_ADMIN)`).
+    opener_init_sys_admin: AtomicBool,
     /// The opener's credential, for `file_ns_capable` over the network
     /// namespaces that a request names.
     #[cfg(feature = "container")]
@@ -1612,6 +1620,9 @@ pub struct SocketFile {
     /// `NETLINK_S_CONGESTED`: messages were lost, and what was queued before
     /// them has not all been read.
     netlink_congested: AtomicBool,
+    /// The largest buffer that a receive had (`nlk->max_recvmsg_len`), which
+    /// says how large the datagrams of a dump are.
+    netlink_max_recv: core::sync::atomic::AtomicUsize,
     /// The dump that this socket reads (`nlk->cb`).
     netlink_dump: IrqSafeSpinLock<netlink_queue::RunningDump>,
     /// Sockets whose unicast to this one waits for room (`nlk->wait`).
@@ -2974,6 +2985,7 @@ impl SocketFile {
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
+            keepers: core::sync::atomic::AtomicUsize::new(0),
             bound_unix_node: IrqSafeSpinLock::new(None),
             connected_unix_path: IrqSafeSpinLock::new(None),
             peer_unix_addr: IrqSafeSpinLock::new(None),
@@ -3026,10 +3038,12 @@ impl SocketFile {
             opener_init_net_admin: AtomicBool::new(false),
             #[cfg(feature = "container")]
             opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
+            opener_init_sys_admin: AtomicBool::new(false),
             netfilter_admin: IrqSafeSpinLock::new(None),
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
             netlink_congested: AtomicBool::new(false),
+            netlink_max_recv: core::sync::atomic::AtomicUsize::new(0),
             netlink_dump: IrqSafeSpinLock::new(netlink_queue::RunningDump::None),
             netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
             netlink_uevent_subscribed: AtomicBool::new(false),
@@ -3187,8 +3201,8 @@ impl SocketFile {
         Ok(Some(0))
     }
 
-    /// Record the opener's CAP_NET_ADMIN verdicts (see `opener_net_admin`
-    /// and `opener_init_net_admin`).
+    /// Record the opener's capability verdicts (see `opener_net_admin`,
+    /// `opener_init_net_admin` and `opener_init_sys_admin`).
     pub(crate) fn record_opener_net_admin(&self, task: u64) {
         self.opener_net_admin
             .store(self.task_net_admin(task), Ordering::Release);
@@ -3200,6 +3214,10 @@ impl SocketFile {
         {
             *self.opener_cred.lock() = crate::handlers::CapCred::of(task);
         }
+        self.opener_init_sys_admin.store(
+            crate::handlers::task_capable(task, crate::handlers::CAP_SYS_ADMIN),
+            Ordering::Release,
+        );
     }
 
     /// `ioctl(fd, SIOCETHTOOL, &ifreq)` — Linux `dev_ioctl` + `dev_ethtool`.
@@ -3404,6 +3422,15 @@ impl SocketFile {
             && crate::handlers::task_capable(
                 crate::handlers::current_task_id(),
                 crate::handlers::CAP_NET_ADMIN,
+            )
+    }
+
+    /// `netlink_capable(skb, CAP_SYS_ADMIN)`; see [`Self::netlink_init_net_admin`].
+    fn netlink_init_sys_admin(&self) -> bool {
+        self.opener_init_sys_admin.load(Ordering::Acquire)
+            && crate::handlers::task_capable(
+                crate::handlers::current_task_id(),
+                crate::handlers::CAP_SYS_ADMIN,
             )
     }
 
@@ -3862,9 +3889,9 @@ impl SocketFile {
             }
         }?;
         if flags & MSG_PEEK == 0 {
-            self.netlink_uncharge(packet.payload.len());
+            self.netlink_uncharge(skb_truesize(packet.payload.len(), 0));
         }
-        self.fill_from_netlink_dump();
+        self.fill_from_netlink_dump(buf.len());
         let n = buf.len().min(packet.payload.len());
         buf[..n].copy_from_slice(&packet.payload[..n]);
         // Report the ORIGINATING group, not a hardcoded 0. Linux's
@@ -3906,33 +3933,6 @@ impl SocketFile {
     fn wake_netlink_readable(&self) {
         self.netlink_readiness.set(narf_filesystem::POLL_IN, 0);
         self.netlink_readiness.notify(narf_filesystem::POLL_IN);
-    }
-
-    /// Book-keeping for the kernel message of `len` bytes just taken off the
-    /// queue, or only looked at with `MSG_PEEK`. Returns its group.
-    fn record_queued_netlink_group(&self, flags: u32, len: usize) -> u32 {
-        let peek = flags & MSG_PEEK != 0;
-        let netlink_nsid::Origin { group, nsid } = {
-            let mut groups = self.netlink_reply_groups.lock();
-            if peek {
-                groups.front().copied()
-            } else {
-                groups.pop_front()
-            }
-        }
-        .unwrap_or_default();
-        self.record_netlink_nsid(nsid);
-        if !peek {
-            self.netlink_uncharge(len);
-        }
-        self.fill_from_netlink_dump();
-        self.netlink_user_recv_creds
-            .lock()
-            .remove(&crate::handlers::current_task_id());
-        self.netlink_recv_groups
-            .lock()
-            .insert(crate::handlers::current_task_id(), group);
-        group
     }
 
     fn record_kernel_netlink_group(&self, group: u32) {
@@ -4662,7 +4662,12 @@ impl SocketFile {
     /// Lets `sys_close` keep its expensive cross-process ownership scan off
     /// the hot path: only a bound or listening socket can strand a name, and
     /// those are a vanishing fraction of the sockets a system closes.
+    ///
+    /// Nothing is given back while a kernel service keeps the socket.
     pub fn has_registration(&self) -> bool {
+        if self.keepers.load(Ordering::Acquire) != 0 {
+            return false;
+        }
         let registered = match &*self.state.lock() {
             SocketState::UnixBound { .. }
             | SocketState::UnixListener { .. }
@@ -5078,7 +5083,71 @@ pub fn parse_sockaddr_in(addr: &SockAddr) -> Option<(u32, u16)> {
     Some((ip, port))
 }
 
+/// A TCP or `AF_UNIX` stream socket in the hands of a kernel service.
+impl narf_filesystem::stream_socket::StreamSocket for SocketFile {
+    fn recv_now(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let me = self.self_weak.upgrade().ok_or(FsError::NotConnected)?;
+        match me.dispatch_op(SocketOp::Recv { buf, flags: 0 }) {
+            SocketOpResult::Received { n, .. } => {
+                // The service has no use for descriptors or credentials sent
+                // along.
+                drop(self.unix_take_recv_fds());
+                let _ = self.recvmsg_cred();
+                Ok(n)
+            }
+            SocketOpResult::Err(e) => Err(stream_error(e)),
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
+    fn send_now(&self, buf: &[u8], more: bool) -> Result<usize, FsError> {
+        let me = self.self_weak.upgrade().ok_or(FsError::NotConnected)?;
+        let flags = MSG_NOSIGNAL | if more { MSG_MORE } else { 0 };
+        match me.dispatch_op(SocketOp::Send {
+            buf,
+            flags,
+            addr: None,
+        }) {
+            SocketOpResult::Ok(n) => Ok(n as usize),
+            SocketOpResult::Err(e) => Err(stream_error(e)),
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(me) = self.self_weak.upgrade() {
+            let _ = me.dispatch_op(SocketOp::Shutdown { how: SHUT_RDWR });
+        }
+    }
+
+    fn keep(&self) {
+        self.keepers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn let_go(&self, file: &Arc<dyn FileOps>) {
+        if self.keepers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::fd::release_unopened(file);
+        }
+    }
+}
+
+/// What a kernel service has to tell apart.
+fn stream_error(e: SockError) -> FsError {
+    match e {
+        SockError::WouldBlock => FsError::WouldBlock,
+        SockError::NotConnected => FsError::NotConnected,
+        _ => FsError::BrokenPipe,
+    }
+}
+
 impl FileOps for SocketFile {
+    /// `sk_is_tcp` or `sk_is_stream_unix`.
+    fn stream_socket(&self) -> Option<&dyn narf_filesystem::stream_socket::StreamSocket> {
+        let tcp =
+            matches!(self.domain, AF_INET | AF_INET6) && matches!(self.protocol, 0 | IPPROTO_TCP);
+        (self.kind == SOCK_STREAM && (tcp || self.domain == AF_UNIX)).then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -9429,10 +9498,10 @@ impl SocketFile {
     }
 
     /// `AF_NETLINK` / `NETLINK_ROUTE` (rtnetlink) dispatcher. A `send` of an
-    /// RTM_GET* dump request builds the reply stream via
-    /// `narf_net::netlink_route::build_dump`, queues each message, and notifies
-    /// readiness so a caller parked in poll/epoll wakes to read the replies.
-    /// `recv` dequeues one queued message per call with a kernel `sockaddr_nl`
+    /// RTM_GET* dump request begins with the listing
+    /// (`narf_net::netlink_route::dump_of`), which goes on as it is read, any
+    /// other queues its replies, and readiness tells a caller parked in poll/epoll.
+    /// `recv` dequeues one queued datagram per call with a kernel `sockaddr_nl`
     /// peer (pid 0); an empty queue → WouldBlock (EAGAIN). Callers that
     /// send-then-recv on the same fd (sd-netlink, libnl) get their dump back.
     fn dispatch_netlink_route(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
@@ -9451,7 +9520,22 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let options = narf_net::netlink_route::ReplyOptions {
+                        ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                        cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                        strict_check: self.netlink_strict_check.load(Ordering::Acquire),
+                        net_admin: self.netlink_net_admin(),
+                        nets: Some(&**self),
+                    };
+                    if answer.is_none() {
+                        let ns = self.net_ns_id();
+                        if let Some(dump) = narf_net::netlink_route::dump_of(ns, request, options) {
+                            self.start_netlink_dump(request, dump, &task);
+                            continue;
+                        }
+                    }
                     // Replies and the multicasts of the mutations that
                     // succeeded, link messages built from the devices
                     // themselves.
@@ -9461,18 +9545,12 @@ impl SocketFile {
                             self.net_ns_id(),
                             request,
                             admin.as_ref(),
-                            narf_net::netlink_route::ReplyOptions {
-                                ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                                cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                                strict_check: self.netlink_strict_check.load(Ordering::Acquire),
-                                net_admin: self.netlink_net_admin(),
-                                nets: Some(&**self),
-                            },
+                            options,
                         )
                         .unwrap_or_default(),
                     };
                     Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, msgs) {
+                    if let Err(error) = self.queue_netlink_replies(&msgs) {
                         return SocketOpResult::Err(error);
                     }
                     for (group, mut message) in notifications {
@@ -9488,44 +9566,7 @@ impl SocketFile {
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(sent)
             }
-            SocketOp::Recv { buf, flags } => {
-                let msg = {
-                    let mut g = self.state.lock();
-                    match &mut *g {
-                        SocketState::NetlinkRoute { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match msg {
-                    Some(bytes) => {
-                        let group = self.record_queued_netlink_group(flags, bytes.len());
-                        let n = core::cmp::min(buf.len(), bytes.len());
-                        buf[..n].copy_from_slice(&bytes[..n]);
-                        // Kernel unicast replies use groups=0; multicast
-                        // notifications expose their legacy membership mask.
-                        let peer = Self::netlink_sockaddr(0, Self::netlink_group_mask(group));
-                        if n < bytes.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: bytes.len(),
-                                peer: Some(peer),
-                            }
-                        } else {
-                            SocketOpResult::Received {
-                                n,
-                                peer: Some(peer),
-                            }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
@@ -9582,11 +9623,13 @@ impl SocketFile {
                 narf_net::netlink_generic::install_event_sink(Self::broadcast_netlink_generic);
                 narf_net::netlink_generic::install_unicast_sink(Self::unicast_netlink_generic);
                 let admin = self.netlink_admin.lock().clone();
-                let endpoint = Arc::new(GenericReplyEndpoint::capture(self, dest_portid));
+                let endpoint: Arc<dyn narf_net::netlink_generic::DeferredReplySink> =
+                    Arc::new(GenericReplyEndpoint::capture(self, dest_portid));
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
-                    let mut replies = match answer {
-                        Some(answer) => answer,
-                        None => narf_net::netlink_generic::build_replies_with_endpoint(
+                    let answer = match answer {
+                        Some(answer) => narf_net::netlink_dump::Answer::Messages(answer),
+                        None => narf_net::netlink_generic::answer(
                             request,
                             narf_net::netlink_generic::ReplyOptions {
                                 ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
@@ -9597,62 +9640,31 @@ impl SocketFile {
                                 admin: admin.as_ref(),
                                 init_net_admin: self.netlink_init_net_admin(),
                                 net_admin: self.netlink_net_admin(),
+                                init_sys_admin: self.netlink_init_sys_admin(),
                                 // Derived per op by the generic-netlink layer.
                                 capable: false,
                                 portid: dest_portid,
                                 ack_cookie: None,
                             },
-                            endpoint.clone(),
+                            &endpoint,
                         )
-                        .unwrap_or_default(),
+                        .unwrap_or(narf_net::netlink_dump::Answer::Messages(Vec::new())),
                     };
-                    Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    if let Err(error) = self.queue_netlink_answer(request, answer, &task) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkGeneric { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
     }
 
     fn dispatch_netlink_sock_diag(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        use narf_net::netlink_dump::Answer;
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
@@ -9661,47 +9673,10 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                let udp4: Vec<_> = udp_snapshot_in(self.net_ns_id())
-                    .into_iter()
-                    .map(|socket| {
-                        // inet_diag_sockid carries IPv4 in the first word.
-                        let widen = |addr: [u8; 4]| {
-                            let mut out = [0; 16];
-                            out[..4].copy_from_slice(&addr);
-                            out
-                        };
-                        narf_net::netlink_diag::UdpDiagRecord {
-                            state: socket.state_code,
-                            local_addr: widen(socket.local_addr),
-                            local_port: socket.local_port,
-                            remote_addr: widen(socket.remote_addr),
-                            remote_port: socket.remote_port,
-                            tx_queue: socket.tx_queue,
-                            rx_queue: socket.rx_queue,
-                            uid: socket.uid,
-                            inode: socket.inode,
-                        }
-                    })
-                    .collect();
-                let udp6: Vec<_> = udp6_snapshot_in(self.net_ns_id())
-                    .into_iter()
-                    .map(|socket| narf_net::netlink_diag::UdpDiagRecord {
-                        state: socket.state_code,
-                        local_addr: socket.local_addr,
-                        local_port: socket.local_port,
-                        remote_addr: socket.remote_addr,
-                        remote_port: socket.remote_port,
-                        tx_queue: socket.tx_queue,
-                        rx_queue: socket.rx_queue,
-                        uid: socket.uid,
-                        inode: socket.inode,
-                    })
-                    .collect();
                 // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
                 let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
-                    udp4: &udp4,
-                    udp6: &udp6,
+                    udp: udp_diag::sockets_from,
                     tcp_identity: crate::handlers::tcb_socket,
                     tcp_ulp_info: if net_admin {
                         ktls::diag_ulp_info
@@ -9709,56 +9684,23 @@ impl SocketFile {
                         |_| None
                     },
                 };
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
-                    let mut replies = answer.unwrap_or_else(|| {
-                        narf_net::netlink_diag::build_replies_in_with(
-                            self.net_ns_id(),
-                            request,
-                            &user,
-                        )
-                        .unwrap_or_default()
-                    });
-                    Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    let answer = answer.map_or_else(
+                        || {
+                            narf_net::netlink_diag::answer(self.net_ns_id(), request, user)
+                                .unwrap_or(Answer::Messages(Vec::new()))
+                        },
+                        Answer::Messages,
+                    );
+                    if let Err(error) = self.queue_netlink_answer(request, answer, &task) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkSockDiag { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
@@ -9794,8 +9736,7 @@ impl SocketFile {
                         Answer::Messages(replies) => (replies, false),
                         Answer::Refused(replies) => (replies, true),
                         Answer::Dump(dump) => {
-                            let dump = netlink_queue::Waiting::Source(dump);
-                            self.start_netlink_dump(request, Some(dump), &task);
+                            self.start_netlink_dump(request, dump, &task);
                             continue;
                         }
                     };
@@ -9803,7 +9744,7 @@ impl SocketFile {
                         netlink_queue::cap_errors(&mut replies);
                     }
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    if let Err(error) = self.queue_netlink_replies(&replies) {
                         return SocketOpResult::Err(error);
                     }
                     if refused {
@@ -9813,39 +9754,7 @@ impl SocketFile {
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkNetfilter { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
@@ -9865,46 +9774,14 @@ impl SocketFile {
                     let mut replies =
                         narf_net::netlink_audit::build_replies(request).unwrap_or_default();
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    if let Err(error) = self.queue_netlink_replies(&replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkAudit { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
@@ -9912,8 +9789,10 @@ impl SocketFile {
 
     /// `AF_NETLINK` / `NETLINK_CRYPTO` dispatcher: each datagram is handed
     /// to `narf_net::netlink_crypto`, which reads and changes the crypto
-    /// registry; the replies queue here, one message per datagram.
+    /// registry; the replies queue here, one message per datagram, but for a
+    /// dump.
     fn dispatch_netlink_crypto(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        use narf_net::netlink_dump::Answer;
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
@@ -9928,50 +9807,20 @@ impl SocketFile {
                 };
                 // Registry work (self-tests on a template instantiation
                 // included) runs before the state lock is taken.
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
-                    let mut replies = answer
-                        .unwrap_or_else(|| narf_net::netlink_crypto::build_replies(request, ctx));
-                    Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    let answer = answer.map_or_else(
+                        || narf_net::netlink_crypto::answer(request, ctx),
+                        Answer::Messages,
+                    );
+                    if let Err(error) = self.queue_netlink_answer(request, answer, &task) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkCrypto { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
@@ -19967,6 +19816,104 @@ fn smoke_wired_tcp_drop_closes_tcb() -> TestResult {
     result
 }
 kernel_test_in!("userspace/socket", smoke_wired_tcp_drop_closes_tcb);
+
+/// A connection that a program handed to a kernel service (`NBD_SET_SOCK`)
+/// outlives the program's descriptors, and closes with the service.
+fn smoke_kept_socket_outlives_its_descriptor() -> TestResult {
+    use narf_filesystem::stream_socket::KeptSocket;
+    use narf_net::tcp::core::{__install_test_tcb, __with_tcb, remove_tcb};
+    use narf_net::tcp_stack::{release, TcpState};
+
+    use crate::abi_test_support::{a0, call, with_setup, FAKE_TASK};
+    use crate::syscall::Syscall;
+
+    let peer = [10, 0, 2, 2];
+    let id = __install_test_tcb([10, 0, 2, 15], 31_127, peer, 10_809, TcpState::Established);
+    let state = || __with_tcb(id, |t| (t.state, t.fin_sent));
+    let result = with_setup(|| {
+        // `close` before the service is done, and after.
+        let socket = SocketFile::new(AF_INET, SOCK_STREAM);
+        *socket.state.lock() = SocketState::InetWired {
+            tcb_id: id,
+            peer_addr: u32::from_be_bytes(peer),
+            peer_port: 10_809,
+        };
+        let entry = || crate::fd::FdEntry {
+            ops: socket.clone(),
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry()).ok_or("no descriptor")?;
+        let first = KeptSocket::new(socket.clone()).ok_or("no stream socket")?;
+        let second = KeptSocket::new(socket.clone()).ok_or("no stream socket")?;
+        drop(second);
+        if state() != Some((TcpState::Established, false)) {
+            return Err("a service let go of an open socket, and that closed it");
+        }
+        if call(Syscall::Close.raw(), a0(fd as u64)) != Some(0) {
+            return Err("close failed");
+        }
+        if state() != Some((TcpState::Established, false)) {
+            return Err("close took the connection from the service");
+        }
+        drop(first);
+        drop(socket);
+        if state() != Some((TcpState::FinWait1, true)) {
+            return Err("the connection outlived the service");
+        }
+        Ok(())
+    });
+    remove_tcb(id);
+    release(id);
+    result
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_kept_socket_outlives_its_descriptor
+);
+
+/// The same for one of an `AF_UNIX` pair: it carries data after the program has
+/// closed it, and its peer sees the end when the service is done.
+fn smoke_kept_unix_socket_carries_on() -> TestResult {
+    use narf_filesystem::stream_socket::KeptSocket;
+
+    use crate::abi_test_support::{a0, call, with_setup, FAKE_TASK};
+    use crate::syscall::Syscall;
+
+    with_setup(|| {
+        let (near, far) = SocketFile::unix_stream_pair();
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: near.clone(),
+                offset: 0,
+                flags: 0,
+                status_flags: crate::fd::O_RDWR,
+            },
+        )
+        .ok_or("no descriptor")?;
+        let kept = KeptSocket::new(near.clone()).ok_or("no stream socket")?;
+        drop(near);
+        if call(Syscall::Close.raw(), a0(fd as u64)) != Some(0) {
+            return Err("close failed");
+        }
+        let far = KeptSocket::new(far).ok_or("no stream socket")?;
+        let peer = far.stream_socket().ok_or("no stream socket")?;
+        let sent = peer.send_now(b"hello", false);
+        let mut buf = [0; 8];
+        let got = kept.stream_socket().map(|s| s.recv_now(&mut buf));
+        if sent != Ok(5) || got != Some(Ok(5)) || buf[..5] != *b"hello" {
+            return Err("the pair is broken after close");
+        }
+        drop(kept);
+        match peer.recv_now(&mut buf) {
+            Ok(0) => Ok(()),
+            _ => Err("the peer did not see the end of the stream"),
+        }
+    })
+}
+kernel_test_in!("userspace/socket", smoke_kept_unix_socket_carries_on);
 
 /// A connection accepted off the NIC (sshd's): the child's names are the
 /// TCB's four-tuple — `inet_getname` reads `inet_daddr`/`inet_dport` for the

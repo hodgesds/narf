@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod asix;
 pub mod attach;
 pub mod ax88179;
 pub mod bluetooth_hooks;
@@ -238,6 +239,10 @@ pub fn register_initcalls() {
         lan95xx::register();
         InitResult::Ok
     });
+    narf_init::register(Stage::Subsys, "usb-asix", || {
+        asix::register();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Subsys, "usb-cdc-ncm", || {
         #[cfg(not(feature = "ncm-module-only"))]
         cdc_ncm::register_initcalls();
@@ -405,6 +410,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-lan95xx", || {
         lan95xx::register();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "usb-asix", || {
+        asix::register();
         InitResult::Ok
     });
 }

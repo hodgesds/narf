@@ -252,7 +252,7 @@ fn alloc_fresh(
 ) -> Option<(u64, usize, PageOrigin)> {
     match size {
         HugeSize::M2 => {
-            let block = frame::alloc_pages_on_ctx(node, 9, AllocContext::Kernel).ok()?;
+            let block = frame::alloc_pages_on_ctx(node, 9, AllocContext::KernelAboveMin).ok()?;
             let phys = block.start_address().raw();
             let landed = frame::node_for_phys(phys).min(MAX_NUMA_NODES - 1);
             if (nodes_allowed >> landed) & 1 == 0 {

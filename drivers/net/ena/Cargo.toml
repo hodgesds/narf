@@ -1,0 +1,37 @@
+# ena — Amazon Elastic Network Adapter, built in.
+
+[package]
+name         = "narf-drivers-net-ena"
+description  = "Amazon Elastic Network Adapter (EC2) Ethernet driver."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_net_ena"
+path = "src/lib.rs"
+
+[dependencies]
+narf-drivers-net-core = { path = "../core" }
+narf-bus          = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console      = { path = "../../../console" }
+narf-drivers      = { path = "../.." }
+narf-interrupts   = { path = "../../../interrupts" }
+narf-io           = { path = "../../../io" }
+narf-ipc          = { path = "../../../ipc" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-lib          = { path = "../../../lib" }
+narf-memory       = { path = "../../../memory", optional = true }
+narf-net          = { path = "../../../net" }
+narf-power        = { path = "../../../power" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+
+[features]
+kernel-test = ["dep:narf-memory"]
+
+[lints]
+workspace = true

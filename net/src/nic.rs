@@ -217,6 +217,17 @@ pub struct RingParam {
     pub tx_pending: u32,
 }
 
+/// The transmit push mode of `struct kernel_ethtool_ringparam`: frames are
+/// written into the device, the first `len` bytes of each with its
+/// descriptors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxPush {
+    pub on: bool,
+    pub len: u32,
+    /// The largest `len` the device takes.
+    pub max: u32,
+}
+
 /// Linux `struct ethtool_ringparam` as `get_ringparam` fills it
 /// (GRINGPARAM; SRINGPARAM's maxima).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,6 +271,8 @@ pub struct KeeeSet {
 /// Linux `ETH_RSS_HASH_NO_CHANGE` / `ETH_RSS_HASH_TOP` (Toeplitz).
 pub const ETH_RSS_HASH_NO_CHANGE: u8 = 0;
 pub const ETH_RSS_HASH_TOP: u8 = 1;
+/// Linux `ETH_RSS_HASH_CRC32`.
+pub const ETH_RSS_HASH_CRC32: u8 = 1 << 2;
 /// Linux `RXH_XFRM_SYM_XOR` / `RXH_XFRM_SYM_OR_XOR` / `RXH_XFRM_NO_CHANGE`.
 pub const RXH_XFRM_SYM_XOR: u8 = 1;
 pub const RXH_XFRM_SYM_OR_XOR: u8 = 2;
@@ -932,6 +945,21 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         s.coalesce_us = c.rx_usecs;
         self.set_settings(s)
     }
+    /// `ethtool_coalesce.use_adaptive_rx_coalesce`: whether the receive
+    /// delay follows the traffic. Read and written only for a driver with
+    /// `ETHTOOL_COALESCE_USE_ADAPTIVE_RX` in [`Self::coalesce_supported`].
+    fn adaptive_rx(&self) -> bool {
+        false
+    }
+    /// The other half of Linux's `set_coalesce`, called after
+    /// [`Self::set_coalesce`] took the delays.
+    fn set_adaptive_rx(&self, _: bool) -> Result<()> {
+        Err(95)
+    }
+    /// The hash of `get_rxfh`: an `ETH_RSS_HASH_*` bit.
+    fn rss_hash_function(&self) -> u8 {
+        ETH_RSS_HASH_TOP
+    }
     /// Linux `igc_ethtool_set_coalesce` validation for one rx/tx usecs pair.
     /// The default accepts everything; the shared `Settings` cap still
     /// bounds the committed value.
@@ -1171,6 +1199,16 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         s.rx_entries = ring.rx_pending;
         s.tx_entries = ring.tx_pending;
         self.set_settings(s)
+    }
+    /// The push mode of `get_ringparam`, for a driver that has one
+    /// (`ETHTOOL_RING_USE_TX_PUSH`, `ETHTOOL_RING_USE_TX_PUSH_BUF_LEN`).
+    fn tx_push(&self) -> Option<TxPush> {
+        None
+    }
+    /// `set_ringparam` for a driver with [`Self::tx_push`], when that is to
+    /// change too. `len` is at most `max`.
+    fn set_ringparam_push(&self, _: RingParam, _: TxPush) -> Result<()> {
+        Err(95)
     }
     /// Linux `ethtool_ops.set_pauseparam` (`ethtool_set_pauseparam` has
     /// no core check). Default: `Settings::pause` through `set_settings`.
@@ -2325,6 +2363,7 @@ mod tests {
             admin: None,
             init_net_admin: admin,
             net_admin: admin,
+            init_sys_admin: false,
             capable: admin,
             portid: 0,
             ack_cookie: None,

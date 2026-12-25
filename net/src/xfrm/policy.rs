@@ -587,6 +587,14 @@ impl NetXfrm {
         gone.len()
     }
 
+    /// The next few policies that are older than the one with the number `than`,
+    /// the newest first, each with its number and direction (`xfrm_policy_walk`).
+    pub fn policies_before(&self, than: u64) -> Vec<(u64, u8, Arc<XfrmPolicy>)> {
+        let spd = self.spd.lock();
+        let older = spd.pols.older(than).take(super::WALKED);
+        older.map(|(at, dir, p)| (at, dir, p.clone())).collect()
+    }
+
     /// Every policy with its direction: by direction, and each in the order of
     /// a lookup.
     pub fn policies(&self) -> Vec<(u8, Arc<XfrmPolicy>)> {

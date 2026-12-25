@@ -12,6 +12,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 /// The destinations one network namespace holds in one table:
 /// `FIB6_EXCEPTION_BUCKET_SIZE` (1024) buckets of `FIB6_MAX_DEPTH` (5).
@@ -94,10 +95,19 @@ impl<V> ExceptionTable<V> {
         }
     }
 
-    /// The destinations of `net_ns_id` and their values.
-    pub(crate) fn iter_in(&self, net_ns_id: u64) -> impl Iterator<Item = (&[u8; 16], &V)> {
+    /// The destinations of `net_ns_id` and their values, those behind the
+    /// destination `last` if there is one.
+    pub(crate) fn iter_behind(
+        &self,
+        net_ns_id: u64,
+        last: Option<[u8; 16]>,
+    ) -> impl Iterator<Item = (&[u8; 16], &V)> {
+        let from = last.map_or(Bound::Included((net_ns_id, [0; 16])), |last| {
+            Bound::Excluded((net_ns_id, last))
+        });
+        let to = Bound::Included((net_ns_id, [0xFF; 16]));
         self.entries
-            .range((net_ns_id, [0; 16])..=(net_ns_id, [0xFF; 16]))
+            .range((from, to))
             .map(|((_, dst), (_, value))| (dst, value))
     }
 

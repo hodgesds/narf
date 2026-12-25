@@ -30,8 +30,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iface::walk::by_ifindex_from;
 use crate::netlink_generic::{
-    GenlFamily, GenlMulticastGroup, GenlOperation, GenlReply, RequestContext,
+    register_dump, DumpSkb, GenlFamily, GenlMulticastGroup, GenlOperation, GenlReply,
+    NetlinkCallback, RequestContext,
 };
 
 /// The family id NARF assigns `netdev` (Linux allocates one dynamically;
@@ -201,6 +203,7 @@ pub fn ensure_registered() {
         handler: unsupported,
     }) {
         let _ = crate::netlink_generic::register_context_handler(GENL_ID_NETDEV, handle);
+        register_dumps();
         // netdev_genl_init: register_netdevice_notifier(&netdev_genl_nb).
         let _ = crate::netdev_notifier::register_netdevice_notifier(&NETDEV_GENL_NB);
     }
@@ -270,22 +273,13 @@ pub fn dev_fill(info: &NetdevDevInfo) -> Vec<u8> {
     a
 }
 
-/// The devices of `net_ns_id` in ifindex order: the loopback (ifindex 1,
-/// no XDP features) and every registered interface.
-fn devices(net_ns_id: u64) -> Vec<NetdevDevInfo> {
-    let mut v = Vec::new();
-    v.push(NetdevDevInfo {
+/// The loopback of a namespace: ifindex 1, no XDP features.
+fn loopback() -> NetdevDevInfo {
+    NetdevDevInfo {
         ifindex: 1,
         xdp_zc_max_segs: 1,
         ..NetdevDevInfo::default()
-    });
-    for nic in crate::iface::snapshot_all_in(net_ns_id) {
-        if nic.ifindex > 1 {
-            v.push(dev_info(&nic.name, nic.ifindex));
-        }
     }
-    v.sort_by_key(|d| d.ifindex);
-    v
 }
 
 fn find_attr(attrs: &[u8], kind: u16) -> Option<&[u8]> {
@@ -309,50 +303,231 @@ fn find_attr(attrs: &[u8], kind: u16) -> Option<&[u8]> {
 pub(crate) fn handle(
     command: u8,
     attrs: &[u8],
-    dump: bool,
+    _dump: bool,
     ctx: RequestContext<'_>,
 ) -> Result<Vec<GenlReply>, i32> {
     match command {
-        NETDEV_CMD_DEV_GET => dev_get(attrs, dump, ctx),
-        NETDEV_CMD_PAGE_POOL_GET | NETDEV_CMD_PAGE_POOL_STATS_GET => {
-            page_pool_get(command, attrs, dump)
-        }
-        NETDEV_CMD_QUEUE_GET => queue_get(attrs, dump, ctx.net_ns_id),
-        NETDEV_CMD_NAPI_GET => napi_get(attrs, dump, ctx.net_ns_id),
-        NETDEV_CMD_QSTATS_GET if dump => qstats_get(attrs, ctx.net_ns_id),
-        NETDEV_CMD_NAPI_SET if !dump => napi_set(attrs, ctx.net_ns_id),
-        NETDEV_CMD_BIND_RX | NETDEV_CMD_BIND_TX | NETDEV_CMD_QUEUE_CREATE if !dump => {
+        NETDEV_CMD_DEV_GET => dev_get(attrs, ctx.net_ns_id),
+        NETDEV_CMD_PAGE_POOL_GET | NETDEV_CMD_PAGE_POOL_STATS_GET => page_pool_get(command, attrs),
+        NETDEV_CMD_QUEUE_GET => queue_get(attrs, ctx.net_ns_id),
+        NETDEV_CMD_NAPI_GET => napi_get(attrs, ctx.net_ns_id),
+        NETDEV_CMD_NAPI_SET => napi_set(attrs, ctx.net_ns_id),
+        NETDEV_CMD_BIND_RX | NETDEV_CMD_BIND_TX | NETDEV_CMD_QUEUE_CREATE => {
             devmem(command, attrs, ctx.net_ns_id)
         }
         _ => Err(EOPNOTSUPP),
     }
 }
 
-/// `netdev_nl_dev_get_doit` / `netdev_nl_dev_get_dumpit`. The do needs
+// ── dumps ───────────────────────────────────────────────────────────
+
+/// The dumps of [`NETDEV_OPS`]. What is wrong with the attributes of a request is
+/// found before the first pass (`genl_start`).
+fn register_dumps() {
+    let _ = register_dump(GENL_ID_NETDEV, NETDEV_CMD_DEV_GET, None, dev_get_dumpit);
+    for command in [NETDEV_CMD_PAGE_POOL_GET, NETDEV_CMD_PAGE_POOL_STATS_GET] {
+        // There are no page pools.
+        let _ = register_dump(GENL_ID_NETDEV, command, None, |_, _, _, _, _| Ok(()));
+    }
+    let _ = register_dump(
+        GENL_ID_NETDEV,
+        NETDEV_CMD_QUEUE_GET,
+        Some(|_, attrs, _, _| attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX).map(|_| ())),
+        queue_get_dumpit,
+    );
+    let _ = register_dump(
+        GENL_ID_NETDEV,
+        NETDEV_CMD_NAPI_GET,
+        Some(|_, attrs, _, _| attr_u32(attrs, NETDEV_A_NAPI_IFINDEX).map(|_| ())),
+        napi_get_dumpit,
+    );
+    let _ = register_dump(
+        GENL_ID_NETDEV,
+        NETDEV_CMD_QSTATS_GET,
+        Some(qstats_get_start),
+        qstats_get_dumpit,
+    );
+}
+
+/// `struct netdev_nl_dump_ctx` in `cb->args`: the number of the device that is
+/// listed, and how far its queues or NAPI instances are.
+const ARG_IFINDEX: usize = 0;
+const ARG_WITHIN: usize = 1;
+
+/// `for_each_netdev_lock_scoped`: `list` for each device of the namespace in the
+/// order of their numbers, or for the one with number `only` (`-ENODEV` for none),
+/// from the one that `cb` holds on. `list` is told how far the device is, moves
+/// that, and says whether all of the device was listed.
+fn each_device(
+    cb: &mut NetlinkCallback,
+    net_ns_id: u64,
+    only: Option<u32>,
+    mut list: impl FnMut(&crate::iface::NetIfaceSnapshot, &mut u64) -> bool,
+) -> Result<(), i32> {
+    let mut one = |cb: &mut NetlinkCallback, dev: &crate::iface::NetIfaceSnapshot| {
+        let mut within = 0;
+        if cb.args[ARG_IFINDEX] == u64::from(dev.ifindex) {
+            within = cb.args[ARG_WITHIN];
+        }
+        let whole = list(dev, &mut within);
+        cb.args[ARG_IFINDEX] = u64::from(dev.ifindex) + u64::from(whole);
+        cb.args[ARG_WITHIN] = if whole { 0 } else { within };
+        whole
+    };
+    if let Some(ifindex) = only {
+        let dev = device(net_ns_id, ifindex).ok_or(ENODEV)?;
+        if cb.args[ARG_IFINDEX] <= u64::from(ifindex) {
+            one(cb, &dev);
+        }
+        return Ok(());
+    }
+    while let Ok(from) = u32::try_from(cb.args[ARG_IFINDEX]) {
+        let devices = by_ifindex_from(net_ns_id, from);
+        if devices.is_empty() {
+            break;
+        }
+        for dev in &devices {
+            if !one(cb, dev) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `netdev_nl_dev_get_dumpit`: every device in the order of their numbers.
+fn dev_get_dumpit(
+    _: u8,
+    _: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    ctx: RequestContext<'_>,
+) -> Result<(), i32> {
+    let none = NetlinkCallback::default();
+    let mut put =
+        |info: &NetdevDevInfo| skb.put(&none, &reply(NETDEV_CMD_DEV_GET, dev_fill(info)), false);
+    if cb.args[ARG_IFINDEX] == 0 {
+        if !put(&loopback()) {
+            return Ok(());
+        }
+        cb.args[ARG_IFINDEX] = 2;
+    }
+    each_device(cb, ctx.net_ns_id, None, |dev, _| {
+        put(&dev_info(&dev.name, dev.ifindex))
+    })
+}
+
+/// `netdev_nl_queue_get_dumpit`: the RX and then the TX queues of each running
+/// device, or of the one `NETDEV_A_QUEUE_IFINDEX` names.
+fn queue_get_dumpit(
+    _: u8,
+    attrs: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    ctx: RequestContext<'_>,
+) -> Result<(), i32> {
+    let none = NetlinkCallback::default();
+    let only = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?;
+    each_device(cb, ctx.net_ns_id, only, |dev, within| {
+        if !dev.link_up {
+            return true;
+        }
+        let (rx, tx) = queue_counts(dev);
+        // The type above, and the number of the queue below.
+        for (qtype, count) in [(NETDEV_QUEUE_TYPE_RX, rx), (NETDEV_QUEUE_TYPE_TX, tx)] {
+            let first = u64::from(qtype) << 32;
+            for queue in 0..count {
+                let at = first | u64::from(queue);
+                if at < *within {
+                    continue;
+                }
+                let filled = queue_fill(dev, queue, qtype);
+                if !skb.put(&none, &reply(NETDEV_CMD_QUEUE_GET, filled), false) {
+                    return false;
+                }
+                *within = at + 1;
+            }
+        }
+        true
+    })
+}
+
+/// `netdev_nl_napi_get_dumpit`: the instances of each device, or of the one
+/// `NETDEV_A_NAPI_IFINDEX` names, newest first.
+fn napi_get_dumpit(
+    _: u8,
+    attrs: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    ctx: RequestContext<'_>,
+) -> Result<(), i32> {
+    let none = NetlinkCallback::default();
+    let only = attr_u32(attrs, NETDEV_A_NAPI_IFINDEX)?;
+    each_device(cb, ctx.net_ns_id, only, |dev, within| loop {
+        // The next one has a lower id.
+        let next = NAPIS
+            .lock()
+            .iter()
+            .find(|n| n.ifname == dev.name && (*within == 0 || u64::from(n.napi_id) < *within))
+            .cloned();
+        let Some(napi) = next else {
+            return true;
+        };
+        if let Some(filled) = napi_fill(&napi) {
+            if !skb.put(&none, &reply(NETDEV_CMD_NAPI_GET, filled), false) {
+                return false;
+            }
+        }
+        *within = u64::from(napi.napi_id);
+    })
+}
+
+/// The policy of `NETDEV_CMD_QSTATS_GET`: `NETDEV_A_QSTATS_SCOPE` past
+/// `NETDEV_QSTATS_SCOPE_QUEUE` is `-EINVAL` (`NLA_POLICY_MASK`).
+fn qstats_get_start(
+    _: u8,
+    attrs: &[u8],
+    _: &mut NetlinkCallback,
+    _: RequestContext<'_>,
+) -> Result<(), i32> {
+    let scope = attr_uint(attrs, NETDEV_A_QSTATS_SCOPE)?;
+    if scope.is_some_and(|scope| scope & !NETDEV_QSTATS_SCOPE_QUEUE != 0) {
+        return Err(EINVAL);
+    }
+    attr_u32(attrs, NETDEV_A_QSTATS_IFINDEX).map(|_| ())
+}
+
+/// `netdev_nl_qstats_get_dumpit`: `-ENODEV` for an unknown
+/// `NETDEV_A_QSTATS_IFINDEX`; a device without `netdev_stat_ops` contributes
+/// nothing, and no NARF driver has them.
+fn qstats_get_dumpit(
+    _: u8,
+    attrs: &[u8],
+    _: &mut DumpSkb<'_>,
+    _: &mut NetlinkCallback,
+    ctx: RequestContext<'_>,
+) -> Result<(), i32> {
+    if let Some(ifindex) = attr_u32(attrs, NETDEV_A_QSTATS_IFINDEX)? {
+        device(ctx.net_ns_id, ifindex).ok_or(ENODEV)?;
+    }
+    Ok(())
+}
+
+/// `netdev_nl_dev_get_doit`: it needs
 /// `NETDEV_A_DEV_IFINDEX` (`GENL_REQ_ATTR_CHECK`: `-EINVAL`), a u32
 /// (`-EINVAL` for another length under strict validation) of at least 1
 /// (`NLA_POLICY_MIN`: `-ERANGE`), naming a device (`-ENODEV`).
-fn dev_get(attrs: &[u8], dump: bool, ctx: RequestContext<'_>) -> Result<Vec<GenlReply>, i32> {
-    let devs = devices(ctx.net_ns_id);
-    if dump {
-        return Ok(devs
-            .iter()
-            .map(|d| GenlReply {
-                command: NETDEV_CMD_DEV_GET,
-                attrs: dev_fill(d),
-            })
-            .collect());
-    }
+fn dev_get(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
     let raw = find_attr(attrs, NETDEV_A_DEV_IFINDEX).ok_or(EINVAL)?;
-    let ifindex = u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?);
-    if ifindex < 1 {
-        return Err(ERANGE);
-    }
-    let dev = devs.iter().find(|d| d.ifindex == ifindex).ok_or(ENODEV)?;
-    Ok(alloc::vec![GenlReply {
-        command: NETDEV_CMD_DEV_GET,
-        attrs: dev_fill(dev),
-    }])
+    let info = match u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?) {
+        0 => return Err(ERANGE),
+        1 => loopback(),
+        ifindex => {
+            let dev = device(net_ns_id, ifindex).ok_or(ENODEV)?;
+            dev_info(&dev.name, ifindex)
+        }
+    };
+    Ok(alloc::vec![reply(NETDEV_CMD_DEV_GET, dev_fill(&info))])
 }
 
 /// `netdev_genl_dev_notify(netdev, NETDEV_CMD_DEV_CHANGE_NTF)` for a device
@@ -402,8 +577,10 @@ static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
 /// `napi_id` (from `MIN_NAPI_ID`, never reused while the counter lasts).
 /// Instances list newest first, as `netdev->napi_list` without an index.
 pub fn napi_add(ifname: &str) -> u32 {
+    let mut napis = NAPIS.lock();
+    // With the lock held: the ids go down in the list.
     let id = NEXT_NAPI_ID.fetch_add(1, Ordering::Relaxed);
-    NAPIS.lock().insert(
+    napis.insert(
         0,
         NapiInfo {
             napi_id: id,
@@ -501,9 +678,7 @@ fn reply(command: u8, attrs: Vec<u8>) -> GenlReply {
 
 /// The device `ifindex` names in `net_ns_id` (`netdev_get_by_index`).
 fn device(net_ns_id: u64, ifindex: u32) -> Option<crate::iface::NetIfaceSnapshot> {
-    crate::iface::snapshot_all_in(net_ns_id)
-        .into_iter()
-        .find(|d| d.ifindex == ifindex)
+    crate::iface::by_index_in(net_ns_id, ifindex)
 }
 
 // ── NETDEV_CMD_NAPI_GET / NAPI_SET ──────────────────────────────────
@@ -538,44 +713,18 @@ fn napi_fill(n: &NapiInfo) -> Option<Vec<u8>> {
     Some(a)
 }
 
-/// `netdev_nl_napi_get_doit` / `_dumpit`: the do needs `NETDEV_A_NAPI_ID`
-/// (`-EINVAL`) naming an instance in the namespace (`-ENOENT`); the dump
-/// lists every device's instances, or one device's with
-/// `NETDEV_A_NAPI_IFINDEX` (`-ENODEV` for none).
-fn napi_get(attrs: &[u8], dump: bool, net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
-    let napis = NAPIS.lock().clone();
-    let in_ns =
-        |n: &NapiInfo| crate::iface::lookup(&n.ifname).is_some_and(|d| d.net_ns_id == net_ns_id);
-    if !dump {
-        let id = attr_u32(attrs, NETDEV_A_NAPI_ID)?.ok_or(EINVAL)?;
-        let n = napis
-            .iter()
-            .find(|n| n.napi_id == id && in_ns(n))
-            .ok_or(ENOENT)?;
-        // A NAPI of a device that is down fills nothing.
-        return Ok(napi_fill(n)
-            .map(|a| alloc::vec![reply(NETDEV_CMD_NAPI_GET, a)])
-            .unwrap_or_default());
+/// `netdev_nl_napi_get_doit`: it needs `NETDEV_A_NAPI_ID` (`-EINVAL`) naming an
+/// instance in the namespace (`-ENOENT`).
+fn napi_get(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    let id = attr_u32(attrs, NETDEV_A_NAPI_ID)?.ok_or(EINVAL)?;
+    let napi = napi_by_id(id).ok_or(ENOENT)?;
+    if crate::iface::lookup(&napi.ifname).is_none_or(|dev| dev.net_ns_id != net_ns_id) {
+        return Err(ENOENT);
     }
-    let filter = attr_u32(attrs, NETDEV_A_NAPI_IFINDEX)?;
-    let only = match filter {
-        Some(i) => Some(device(net_ns_id, i).ok_or(ENODEV)?.name),
-        None => None,
-    };
-    let mut devs = crate::iface::snapshot_all_in(net_ns_id);
-    devs.sort_by_key(|d| d.ifindex);
-    let mut out = Vec::new();
-    for d in devs {
-        if only.as_ref().is_some_and(|o| *o != d.name) {
-            continue;
-        }
-        for n in napis.iter().filter(|n| n.ifname == d.name) {
-            if let Some(a) = napi_fill(n) {
-                out.push(reply(NETDEV_CMD_NAPI_GET, a));
-            }
-        }
-    }
-    Ok(out)
+    // A NAPI of a device that is down fills nothing.
+    Ok(napi_fill(&napi)
+        .map(|filled| alloc::vec![reply(NETDEV_CMD_NAPI_GET, filled)])
+        .unwrap_or_default())
 }
 
 /// `netdev_nl_napi_set_doit` → `netdev_nl_napi_set_config`: `-EINVAL`
@@ -645,89 +794,41 @@ fn queue_counts(d: &crate::iface::NetIfaceSnapshot) -> (u32, u32) {
     (n, n)
 }
 
-/// `netdev_nl_queue_get_doit` / `_dumpit`: the do needs the queue id, type
+/// `netdev_nl_queue_get_doit`: it needs the queue id, type
 /// and ifindex (`-EINVAL`), a device (`-ENODEV`) that is running and a
-/// queue below its real count (`netdev_nl_queue_validate`: `-EINVAL`); the
-/// dump lists each running device's RX then TX queues, or one device's
-/// with `NETDEV_A_QUEUE_IFINDEX`.
-fn queue_get(attrs: &[u8], dump: bool, net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
-    if !dump {
-        let q = attr_u32(attrs, NETDEV_A_QUEUE_ID)?.ok_or(EINVAL)?;
-        let qtype = attr_u32(attrs, NETDEV_A_QUEUE_TYPE)?.ok_or(EINVAL)?;
-        let ifindex = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?.ok_or(EINVAL)?;
-        if qtype > NETDEV_QUEUE_TYPE_TX {
-            return Err(EINVAL);
-        }
-        let d = device(net_ns_id, ifindex).ok_or(ENODEV)?;
-        if !d.link_up {
-            return Err(ENOENT);
-        }
-        let (rx, tx) = queue_counts(&d);
-        let max = if qtype == NETDEV_QUEUE_TYPE_RX {
-            rx
-        } else {
-            tx
-        };
-        if q >= max {
-            return Err(EINVAL);
-        }
-        return Ok(alloc::vec![reply(
-            NETDEV_CMD_QUEUE_GET,
-            queue_fill(&d, q, qtype)
-        )]);
-    }
-    let filter = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?;
-    let mut devs = crate::iface::snapshot_all_in(net_ns_id);
-    if let Some(i) = filter {
-        devs.retain(|d| d.ifindex == i);
-        if devs.is_empty() {
-            return Err(ENODEV);
-        }
-    }
-    devs.sort_by_key(|d| d.ifindex);
-    let mut out = Vec::new();
-    for d in devs.iter().filter(|d| d.link_up) {
-        let (rx, tx) = queue_counts(d);
-        for q in 0..rx {
-            out.push(reply(
-                NETDEV_CMD_QUEUE_GET,
-                queue_fill(d, q, NETDEV_QUEUE_TYPE_RX),
-            ));
-        }
-        for q in 0..tx {
-            out.push(reply(
-                NETDEV_CMD_QUEUE_GET,
-                queue_fill(d, q, NETDEV_QUEUE_TYPE_TX),
-            ));
-        }
-    }
-    Ok(out)
-}
-
-// ── QSTATS, page pools, devmem ──────────────────────────────────────
-
-/// `netdev_nl_qstats_get_dumpit`: `NETDEV_A_QSTATS_SCOPE` past
-/// `NETDEV_QSTATS_SCOPE_QUEUE` is `-EINVAL` (`NLA_POLICY_MASK`), an unknown
-/// `NETDEV_A_QSTATS_IFINDEX` `-ENODEV`; a device without `netdev_stat_ops`
-/// contributes nothing, and no NARF driver has them.
-fn qstats_get(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
-    if attr_uint(attrs, NETDEV_A_QSTATS_SCOPE)?.is_some_and(|s| s & !NETDEV_QSTATS_SCOPE_QUEUE != 0)
-    {
+/// queue below its real count (`netdev_nl_queue_validate`: `-EINVAL`).
+fn queue_get(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    let q = attr_u32(attrs, NETDEV_A_QUEUE_ID)?.ok_or(EINVAL)?;
+    let qtype = attr_u32(attrs, NETDEV_A_QUEUE_TYPE)?.ok_or(EINVAL)?;
+    let ifindex = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?.ok_or(EINVAL)?;
+    if qtype > NETDEV_QUEUE_TYPE_TX {
         return Err(EINVAL);
     }
-    if let Some(i) = attr_u32(attrs, NETDEV_A_QSTATS_IFINDEX)? {
-        device(net_ns_id, i).ok_or(ENODEV)?;
+    let d = device(net_ns_id, ifindex).ok_or(ENODEV)?;
+    if !d.link_up {
+        return Err(ENOENT);
     }
-    Ok(Vec::new())
+    let (rx, tx) = queue_counts(&d);
+    let max = if qtype == NETDEV_QUEUE_TYPE_RX {
+        rx
+    } else {
+        tx
+    };
+    if q >= max {
+        return Err(EINVAL);
+    }
+    Ok(alloc::vec![reply(
+        NETDEV_CMD_QUEUE_GET,
+        queue_fill(&d, q, qtype)
+    )])
 }
 
-/// `netdev_nl_page_pool_get_doit` / `_dumpit` and the stats ones: NARF's
-/// drivers keep no page pools (`page_pool_create`), so a do with an id is
-/// `-ENOENT` (`-EINVAL` without one) and a dump is empty.
-fn page_pool_get(command: u8, attrs: &[u8], dump: bool) -> Result<Vec<GenlReply>, i32> {
-    if dump {
-        return Ok(Vec::new());
-    }
+// ── page pools, devmem ──────────────────────────────────────────────
+
+/// `netdev_nl_page_pool_get_doit` and the stats one: NARF's drivers keep no
+/// page pools (`page_pool_create`), so one with an id is `-ENOENT` (`-EINVAL`
+/// without one).
+fn page_pool_get(command: u8, attrs: &[u8]) -> Result<Vec<GenlReply>, i32> {
     let key = if command == NETDEV_CMD_PAGE_POOL_GET {
         NETDEV_A_PAGE_POOL_ID
     } else {

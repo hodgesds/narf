@@ -15,6 +15,7 @@ use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
+use crate::iface::walk::{changed, Counted};
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::inet6_link;
@@ -690,6 +691,7 @@ fn disabled_changed(net_ns_id: u64, name: &str, disabled: bool) {
     }
     if name == "lo" {
         // `init_loopback`.
+        changed(net_ns_id, Counted::Ipv6);
         let kind = if disabled { RTM_DELADDR } else { RTM_NEWADDR };
         rtmsg_ifaddr6(net_ns_id, kind, &addrs::loopback_ifaddr().into());
     }

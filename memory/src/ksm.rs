@@ -842,14 +842,12 @@ pub fn set_run(flags: u32) -> Result<bool, KsmError> {
 
 /// `unmerge_and_remove_all_rmap_items`.
 fn unmerge_all() -> Result<(), KsmError> {
-    let spaces: Vec<Arc<AddressSpace>> = with_state(|st| {
-        st.slots
-            .values()
-            .filter_map(|s| s.aspace.upgrade())
-            .collect()
-    });
-    for aspace in &spaces {
-        unshare(aspace, 0, u64::MAX)?;
+    let spaces: Vec<Weak<AddressSpace>> =
+        with_state(|st| st.slots.values().map(|s| s.aspace.clone()).collect());
+    // This may wait for memory, so no address space but the one at hand is kept
+    // from going away.
+    for aspace in spaces.iter().filter_map(Weak::upgrade) {
+        unshare(&aspace, 0, u64::MAX)?;
     }
     with_state(|st| {
         let ids: Vec<u64> = st.slots.keys().copied().collect();
@@ -867,7 +865,6 @@ fn unmerge_all() -> Result<(), KsmError> {
         st.cursor = None;
         st.seqnr = 0;
     });
-    drop(spaces);
     Ok(())
 }
 

@@ -54,6 +54,30 @@ pub fn header_size(cmd: u32) -> Option<usize> {
     })
 }
 
+/// The counts of an `ethtool_ringparam`. `ethtool_set_ringparam`:
+/// `get_ringparam`'s maxima (via `ethtool_ringparam_get_cfg`) bound the
+/// request (-EINVAL).
+fn checked_rings(driver: &dyn nic::NicControl, b: &[u8]) -> nic::Result<nic::RingParam> {
+    let max = driver.ringparam()?;
+    let ring = nic::RingParam {
+        rx_pending: get(b, 20),
+        rx_mini_pending: get(b, 24),
+        rx_jumbo_pending: get(b, 28),
+        tx_pending: get(b, 32),
+    };
+    if ring.rx_pending > max.rx_max_pending
+        || ring.rx_mini_pending > max.rx_mini_max_pending
+        || ring.rx_jumbo_pending > max.rx_jumbo_max_pending
+        || ring.tx_pending > max.tx_max_pending
+    {
+        return Err(22);
+    }
+    Ok(ring)
+}
+
+/// `ethtool_coalesce.use_adaptive_rx_coalesce`: field 9 after the command.
+const ADAPTIVE_RX_AT: usize = 4 + 9 * 4;
+
 pub fn request_size(header: &[u8]) -> nic::Result<usize> {
     if header.len() < 4 {
         return Err(22);
@@ -565,6 +589,7 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                 put(b, 8, c.rx_max_frames);
                 put(b, 20, c.tx_usecs);
                 put(b, 24, c.tx_max_frames);
+                put(b, ADAPTIVE_RX_AT, u32::from(driver.adaptive_rx()));
                 return Ok(());
             }
             0x0f => {
@@ -580,12 +605,17 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                         return Err(95);
                     }
                 }
-                return driver.set_coalesce(nic::Coalesce {
+                driver.set_coalesce(nic::Coalesce {
                     rx_usecs: get(b, 4),
                     rx_max_frames: get(b, 8),
                     tx_usecs: get(b, 20),
                     tx_max_frames: get(b, 24),
-                });
+                })?;
+                let mask = driver.coalesce_supported().unwrap_or(0);
+                if mask & nic::ETHTOOL_COALESCE_USE_ADAPTIVE_RX != 0 {
+                    driver.set_adaptive_rx(get(b, ADAPTIVE_RX_AT) != 0)?;
+                }
+                return Ok(());
             }
             0x02 | 0x4d | 0x06 | 0x11 | 0x13 | 0x45 | 0x39 | 0x47 | 0x3d => {
                 return set_op(name, driver, cmd, b);
@@ -748,7 +778,7 @@ fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) ->
                     return Err(22);
                 }
                 let entries = n as usize;
-                b[16] = nic::ETH_RSS_HASH_TOP;
+                b[16] = driver.rss_hash_function();
                 b[17] = 0;
                 for i in 0..entries {
                     put(b, 24 + i * 4, u32::from(s.rss.indirection[i]));
@@ -876,22 +906,7 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
             driver.set_wol(wol)
         }
         0x11 => {
-            // `ethtool_set_ringparam`: `get_ringparam`'s maxima (via
-            // `ethtool_ringparam_get_cfg`) bound the request (-EINVAL).
-            let max = driver.ringparam()?;
-            let ring = nic::RingParam {
-                rx_pending: get(b, 20),
-                rx_mini_pending: get(b, 24),
-                rx_jumbo_pending: get(b, 28),
-                tx_pending: get(b, 32),
-            };
-            if ring.rx_pending > max.rx_max_pending
-                || ring.rx_mini_pending > max.rx_mini_max_pending
-                || ring.rx_jumbo_pending > max.rx_jumbo_max_pending
-                || ring.tx_pending > max.tx_max_pending
-            {
-                return Err(22);
-            }
+            let ring = checked_rings(driver, b)?;
             driver.set_ringparam(ring)
         }
         0x3d => {
@@ -1747,7 +1762,7 @@ fn unsupported_genl(
 }
 
 pub fn ensure_genl_registered() {
-    let _ = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
+    let new = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
         id: GENL_ID_ETHTOOL,
         name: ETHTOOL_GENL_NAME,
         version: ETHTOOL_GENL_VERSION,
@@ -1759,6 +1774,18 @@ pub fn ensure_genl_registered() {
         }],
         handler: unsupported_genl,
     });
+    if new {
+        /// `GENL_CMD_CAP_DUMP`.
+        const DUMP: u32 = 0x04;
+        for op in ETHTOOL_GENL_OPS.iter().filter(|op| op.flags & DUMP != 0) {
+            let _ = crate::netlink_generic::register_dump(
+                GENL_ID_ETHTOOL,
+                op.command,
+                Some(genl::dump_start),
+                genl::dumpit,
+            );
+        }
+    }
     let _ = crate::netlink_generic::register_context_handler(GENL_ID_ETHTOOL, handle_genl);
     // `ethnl_init`: `register_netdevice_notifier(&ethnl_netdev_notifier)`.
     let _ = crate::netdev_notifier::register_netdevice_notifier(&genl::ETHNL_NETDEV_NOTIFIER);
@@ -1966,58 +1993,50 @@ fn encode_mm_reply(
     }
 }
 
+/// The header of a request for the MAC Merge layer, which has nothing else.
+fn mm_get_header(attrs: &[u8]) -> Result<Option<&[u8]>, i32> {
+    let mut header = None;
+    walk_nla(attrs, |kind, payload| {
+        if kind != ETHTOOL_A_MM_HEADER {
+            return Err(22);
+        }
+        header = Some(payload);
+        Ok(())
+    })?;
+    Ok(header)
+}
+
+/// The MAC Merge layer of the device `name`, whose number is `ifindex`.
+fn mm_get(
+    ifindex: u32,
+    name: &str,
+    flags: u32,
+) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
+    let (cfg, status) = nic::with_control(name, |d| d.preemption())?;
+    let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
+        nic::with_control(name, |d| d.mm_stats()).ok()
+    } else {
+        None
+    };
+    Ok(alloc::vec![encode_mm_reply(
+        ifindex, name, cfg, status, stats,
+    )])
+}
+
 pub(crate) fn handle_genl(
     command: u8,
     attrs: &[u8],
-    dump: bool,
+    _dump: bool,
     context: crate::netlink_generic::RequestContext<'_>,
 ) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
     if command < ETHTOOL_MSG_MM_GET {
-        return genl::handle(command, attrs, dump, context);
+        return genl::handle(command, attrs, context);
     }
     match command {
         ETHTOOL_MSG_MM_GET => {
-            let mut header_raw: Option<&[u8]> = None;
-            walk_nla(attrs, |kind, payload| {
-                if kind == ETHTOOL_A_MM_HEADER {
-                    header_raw = Some(payload);
-                    Ok(())
-                } else {
-                    Err(22)
-                }
-            })?;
-            if dump {
-                let flags = header_flags(header_raw)?;
-                let mut out = alloc::vec::Vec::new();
-                for snap in crate::iface::snapshot_all_in(context.net_ns_id) {
-                    if let Ok((cfg, status)) = nic::with_control(&snap.name, |d| d.preemption()) {
-                        let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                            nic::with_control(&snap.name, |d| d.mm_stats()).ok()
-                        } else {
-                            None
-                        };
-                        out.push(encode_mm_reply(
-                            snap.ifindex,
-                            &snap.name,
-                            cfg,
-                            status,
-                            stats,
-                        ));
-                    }
-                }
-                return Ok(out);
-            }
-            let (ifindex, name, flags) =
-                parse_header_dev(header_raw.ok_or(22)?, context.net_ns_id)?;
-            let (cfg, status) = nic::with_control(&name, |d| d.preemption())?;
-            let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                nic::with_control(&name, |d| d.mm_stats()).ok()
-            } else {
-                None
-            };
-            Ok(alloc::vec![encode_mm_reply(
-                ifindex, &name, cfg, status, stats,
-            )])
+            let header = mm_get_header(attrs)?.ok_or(22)?;
+            let (ifindex, name, flags) = parse_header_dev(header, context.net_ns_id)?;
+            mm_get(ifindex, &name, flags)
         }
         ETHTOOL_MSG_MM_SET => {
             let mut header_raw: Option<&[u8]> = None;

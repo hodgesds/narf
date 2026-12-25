@@ -24,6 +24,7 @@
 //! nothing may take the table lock while holding a socket's `state`.
 
 use super::*;
+use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
 
 /// `sk_shutdown` bits (`include/net/sock.h`: `RCV_SHUTDOWN`, `SEND_SHUTDOWN`).
@@ -94,45 +95,46 @@ fn view_of(s: &SocketFile) -> Option<BindView> {
 /// `net_ns_id` (Linux `udp4_seq_show`): rx_queue is `sk_rmem_alloc`, uid
 /// the socket owner, inode the sockfs inode `/proc/<pid>/fd` links name.
 pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::UdpSocketSnapshot> {
-    let sockets: Vec<Arc<SocketFile>> = INET_DGRAM_BOUND
-        .lock()
-        .as_ref()
-        .map(|map| {
-            map.iter()
-                .filter(|((ns, _), _)| *ns == net_ns_id)
-                .flat_map(|(_, sockets)| sockets.iter().cloned())
-                .collect()
-        })
-        .unwrap_or_default();
-    sockets
-        .into_iter()
-        .filter_map(|socket| {
-            let uid = socket.sk_uid;
-            let state = socket.state.lock();
-            let SocketState::InetDgram {
-                local_addr,
-                local_port,
-                peer,
-                rmem,
-                ..
-            } = &*state
-            else {
-                return None;
-            };
-            let (remote_addr, remote_port) = peer.unwrap_or((0, 0));
-            Some(super::UdpSocketSnapshot {
-                local_addr: local_addr.to_be_bytes(),
-                local_port: *local_port,
-                remote_addr: remote_addr.to_be_bytes(),
-                remote_port,
-                state_code: if peer.is_some() { 0x01 } else { 0x07 },
-                tx_queue: 0,
-                rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
-                uid,
-                inode: socket.inode.ino,
-            })
-        })
+    udp_diag::all_of(net_ns_id, bound_from)
+        .iter()
+        .filter_map(|socket| snapshot_of(socket))
         .collect()
+}
+
+/// The next few bound sockets of namespace `net_ns_id` behind `from`.
+pub(super) fn bound_from(net_ns_id: u64, from: UserUdpPlace) -> udp_diag::Bound {
+    let bound = INET_DGRAM_BOUND.lock();
+    bound
+        .as_ref()
+        .map_or_else(Vec::new, |map| udp_diag::next_of(map, net_ns_id, from))
+}
+
+/// The row of `socket`, unless it has been closed.
+pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::UdpSocketSnapshot> {
+    let uid = socket.sk_uid;
+    let state = socket.state.lock();
+    let SocketState::InetDgram {
+        local_addr,
+        local_port,
+        peer,
+        rmem,
+        ..
+    } = &*state
+    else {
+        return None;
+    };
+    let (remote_addr, remote_port) = peer.unwrap_or((0, 0));
+    Some(super::UdpSocketSnapshot {
+        local_addr: local_addr.to_be_bytes(),
+        local_port: *local_port,
+        remote_addr: remote_addr.to_be_bytes(),
+        remote_port,
+        state_code: if peer.is_some() { 0x01 } else { 0x07 },
+        tx_queue: 0,
+        rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
+        uid,
+        inode: socket.inode.ino,
+    })
 }
 
 /// Deliver an ICMP error (from the net-layer `install_udp_icmp_hook` sink) to

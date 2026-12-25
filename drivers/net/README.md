@@ -13,6 +13,7 @@ Network device drivers. Exports frames via the `HwNic` trait and the
 | `e100` | Intel 8255x (EtherExpress PRO/100) and ICH LAN, 10/100 Mbps | credited derived work of Linux `e100.c`: command-block and receive rings, INTx, MII link, filters, `ethtool` operations, Wake-on-LAN, suspend/resume. Built in only. |
 | `e1000` | Intel 8254x family | clean-room from public Intel datasheet; TX + RX descriptor rings, polled. |
 | `e1000e` | Intel 8257x family | shares the `e1000` core, extension VID/DIDs. |
+| `ena` | Amazon Elastic Network Adapter (EC2) | credited derived work of Linux `ena`: a queue pair and MSI-X vector per CPU, low-latency queues, TSO, checksums, RSS, adaptive moderation, native XDP, `ethtool` operations, resets. Built in only. |
 | `igc` | Intel I225 / I226 family — 2.5 GbE | Per-function multi-queue MSI-X/RSS, checked checksum/SCTP/TSO/VLAN offloads, jumbo RX, ethtool controls/stats, pause/EEE/WoL, PHC/packet timestamps, native TSN/MAC Merge and XDP/direct UMEM, PCI recovery/removal, PM and a functional copy-mode `.ko`. Linux reference: `~/git/linux` at `ecd997b0189a`. Physical I225-V acceptance remains open; see the [driver contract](specification/spec.md#3-public-interface). |
 | `rtl8139` | Realtek RTL8139 10/100 Mbps | clean-room from public Realtek programming guide; CONFIG1 unlock + CR.RST + IDR0..5 MAC + 64 KiB cyclic RX ring + 4 × 2 KiB TX buffers + tx/rx + link status; a functional copy-mode `.ko` following Linux 8139too (INTx + poller, 32-bit DMA, `wrap_copy`, `rtl8139_rx_err`). |
 | `atheros` | Atheros/Attansic AR813x / AR815x (atl1c: L1c, L2c, L1d) | clean-room built-in driver (MAC, TPD/RFD/RRS rings, MDIO PHY, link); a functional copy-mode `.ko` following Linux atl1c (full `atl1c_pci_tbl`, PCIe/PHY/MAC bring-up, INTx + poller, 32-bit DMA, PHY-driven link restart). |
@@ -57,7 +58,7 @@ check; successful enumeration alone does not validate hardware traffic.
   x86-only infra.
 - PCI matching via `narf_bus::register_pci_driver`. DMA via
   `narf-io::alloc_coherent`. Locks via `narf-lib::sync::IrqSafeSpinLock`.
-- Except for `e100`, a credited derived work of its Linux counterpart, all
-  built-in NIC drivers in this directory are clean-room — register layouts
+- Except for `e100` and `ena`, credited derived works of their Linux
+  counterparts, all built-in NIC drivers in this directory are clean-room — register layouts
   and command formats come from public datasheets / PRMs only, never
   from a GPL Linux source.

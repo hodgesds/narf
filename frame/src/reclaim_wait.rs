@@ -21,15 +21,15 @@ use core::task::Waker;
 
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::reclaim::ReclaimTicket;
+use narf_memory::reclaim::{Constraint, ReclaimTicket};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
 
 static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
     [const { AtomicU32::new(0) }; FRAME_MAX_NUMA_NODES];
 
-/// Linux bounds consecutive reclaim failures at `MAX_RECLAIM_RETRIES` before
-/// entering its OOM path. NARF's reclaim/OOM work runs in kswapd rather than
-/// inline, so each iteration below waits for one exact completed cycle.
+/// How many cycles of reclaim a system call waits for below a memory cgroup's
+/// limit before it fails (Linux `MAX_RECLAIM_RETRIES`). When the machine is short
+/// of memory neither a system call nor a page fault has such a bound.
 const MAX_RECLAIM_RETRIES: usize = 16;
 
 /// Wakers a completion takes out of a queue per pass. They are woken after
@@ -129,28 +129,37 @@ fn sequence_reached(completed: u32, target: u32) -> bool {
     distance <= HALF_RANGE
 }
 
-/// Whether a live fault waiter owns any request coalesced into `ticket`'s
-/// cycle. User-fault OOM authority expires when this becomes false, so a late
-/// kswapd pass cannot kill an unrelated process after the original allocator
-/// failure was handled or its task exited.
+/// What a live waiter is short of whose request was coalesced into `ticket`'s
+/// cycle: the first one for which `short` still holds. User-fault OOM authority
+/// expires without one, so a late kswapd pass cannot kill an unrelated process
+/// after the original allocator failure was handled or its task exited. A memory
+/// cgroup's limit has an OOM killer of its own.
 #[allow(dead_code)] // kswapd is compiled out of several test-only frame images.
-pub(crate) fn has_waiter_for(ticket: ReclaimTicket) -> bool {
-    let Some(queue) = RECLAIM_WAITERS.get(ticket.node) else {
-        return false;
-    };
-    let queue = queue.lock();
+pub(crate) fn shortage_of_waiters(
+    ticket: ReclaimTicket,
+    short: fn(Constraint) -> bool,
+) -> Option<Constraint> {
+    let queue = RECLAIM_WAITERS.get(ticket.node)?.lock();
     let mut cursor = queue.front();
+    // Most wait for the same nodes: ask once.
+    let mut has_room = None;
     while let Some(entry) = cursor {
         // SAFETY: linked into this queue, whose lock is held; owners unlink
         // under the same lock before their stack frame goes.
-        let waiter = unsafe { &entry.as_ref().value };
-        if sequence_reached(ticket.sequence, waiter.ticket.sequence) {
-            return true;
+        let waiting = unsafe { entry.as_ref().value.ticket };
+        if !waiting.memcg
+            && has_room != Some(waiting.constraint)
+            && sequence_reached(ticket.sequence, waiting.sequence)
+        {
+            if short(waiting.constraint) {
+                return Some(waiting.constraint);
+            }
+            has_room = Some(waiting.constraint);
         }
         // SAFETY: as above.
         cursor = unsafe { queue.next(entry) };
     }
-    false
+    None
 }
 
 fn ticket_completed(ticket: ReclaimTicket) -> bool {
@@ -316,18 +325,14 @@ fn retry_after_pressure(
     mut signalled: impl FnMut(ReclaimTicket) -> bool,
 ) -> Result<(), AddressSpaceError> {
     let mut result = attempt();
-    let mut retries = 0;
-    while retries < MAX_RECLAIM_RETRIES {
+    loop {
         let Err(AddressSpaceError::ReclaimPressure(ticket)) = result else {
             return result;
         };
-        // At a cgroup's limit other tasks may take what reclaim freed, any
-        // number of times. Linux tries on (`try_charge_memcg`), or fails the
+        // Other tasks may take what reclaim freed, any number of times. Linux
+        // tries on (`__alloc_pages_slowpath`, `try_charge_memcg`), or fails the
         // fault, which user mode then repeats; it never sends SIGSEGV. A cycle
-        // that frees nothing ends in an OOM kill there.
-        if !ticket.memcg {
-            retries += 1;
-        }
+        // that frees nothing ends in an OOM kill.
         // A fatal signal (notably SIGKILL from stress-ng's timeout/OOM parent)
         // must break a task out of reclaim backpressure. The signal path kicks
         // the scheduler slot, so `yield_current_stackful` below resumes, but a
@@ -339,13 +344,12 @@ fn retry_after_pressure(
         }
         result = attempt();
     }
-    result
 }
 
-/// Resolve one demand fault, parking only for anonymous reserve pressure and
-/// retrying after completed reclaim cycles with Linux's bounded retry count (at
-/// a memory cgroup's limit, until there is room or the task is killed).
-/// No-stackful/full-table paths terminate immediately; none busy-yield.
+/// Resolve one demand fault, parking only for reserve pressure and at a memory
+/// cgroup's limit, and retrying after completed reclaim cycles until there is
+/// room or the task is killed. No-stackful paths terminate immediately; none
+/// busy-yield.
 ///
 /// The access can be a system call's copy: its buffer may have been swapped out
 /// to get a cgroup under its limit, and `EFAULT` for a valid buffer would be
@@ -353,8 +357,8 @@ fn retry_after_pressure(
 /// (`suspend_guarded_copy`). Where the access may not sleep, the pressure is
 /// returned and the copy fails.
 ///
-/// `user`: the access was made in user mode, so that any signal ends the wait at
-/// a cgroup's limit; see [`refused_at_limit`]. The access of a process that is
+/// `user`: the access was made in user mode, so that any signal ends the wait;
+/// see [`refused_for_now`]. The access of a process that is
 /// exiting waits only once: its memory may be what the others wait for
 /// (`task_is_dying` in `try_charge_memcg`).
 pub(crate) fn demand_page(
@@ -362,18 +366,11 @@ pub(crate) fn demand_page(
     vaddr: VirtAddr,
     user: bool,
 ) -> Result<(), AddressSpaceError> {
-    // Asked before and after every wait.
     let mut asked = 0u32;
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
         park_until_reclaim,
-        |ticket| {
-            asked += 1;
-            narf_userspace::handlers::current_task_fatal_signal_pending()
-                || (ticket.memcg
-                    && ((user && narf_userspace::handlers::current_task_signal_pending())
-                        || (asked > 2 && narf_userspace::handlers::current_process_exiting())))
-        },
+        |_| wait_is_over(user, &mut asked),
     );
     if result.is_ok() {
         throttle_over_high();
@@ -381,52 +378,44 @@ pub(crate) fn demand_page(
     result
 }
 
+/// Whether the wait of a fault is over; asked before and after every wait. See
+/// [`demand_page`].
+fn wait_is_over(user: bool, asked: &mut u32) -> bool {
+    *asked += 1;
+    narf_userspace::handlers::current_task_fatal_signal_pending()
+        || (user && narf_userspace::handlers::current_task_signal_pending())
+        || (*asked > 2 && narf_userspace::handlers::current_process_exiting())
+}
+
 /// Give the task that writes to a shared private page at `vaddr` its own copy
-/// (`wp_page_copy`). When the nodes its memory policy allows are full, it waits
-/// for one reclaim cycle there, in place of the reclaim inside the allocation in
-/// Linux, and then takes the copy from any node. The trap suspends a guarded
-/// copy first, as for [`demand_page`].
+/// (`wp_page_copy`), and wait for memory, on the nodes that the mapping's policy
+/// allows, as [`demand_page`] does. The trap suspends a guarded copy first here too.
 pub(crate) fn split_shared_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
+    user: bool,
 ) -> Result<(), AddressSpaceError> {
-    split_after_wait(
-        |waited| {
-            // SAFETY: callers are the architecture's write-fault paths: the
-            // direct map, the frame allocator and the share counts are up, and
-            // `aspace` is the active user address space.
-            unsafe { aspace.cow_split_for_fault(vaddr, waited) }
+    let mut asked = 0u32;
+    retry_after_pressure(
+        || {
+            // SAFETY: callers are the architecture's write-fault paths: the direct
+            // map, the frame allocator and the share counts are up, and `aspace` is
+            // the active user address space.
+            unsafe { aspace.cow_split_on_write(vaddr) }
         },
-        |ticket| {
-            if !narf_userspace::handlers::current_task_fatal_signal_pending() {
-                let _ = park_until_reclaim(ticket);
-            }
-        },
+        park_until_reclaim,
+        |_| wait_is_over(user, &mut asked),
     )
 }
 
-/// `split(false)`, and after one `wait` for the ticket it may give,
-/// `split(true)`.
-fn split_after_wait(
-    mut split: impl FnMut(bool) -> Result<(), AddressSpaceError>,
-    wait: impl FnOnce(ReclaimTicket),
-) -> Result<(), AddressSpaceError> {
-    match split(false) {
-        Err(AddressSpaceError::ReclaimPressure(ticket)) => {
-            wait(ticket);
-            split(true)
-        }
-        done => done,
-    }
-}
-
-/// Whether [`demand_page`] ended without room at a cgroup's limit. For a user
-/// access the trap then delivers what signals there are and has the access made
-/// again, as Linux goes back to user mode between two tries: without room, and
-/// without a process to kill, a task must still be open to Ctrl-C. It is never a
-/// SIGSEGV, also when the signal that ended the wait is gone by then.
-pub(crate) fn refused_at_limit(result: Result<(), AddressSpaceError>) -> bool {
-    matches!(result, Err(AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg)
+/// Whether [`demand_page`] or [`split_shared_page`] ended for want of memory, of
+/// the machine's or below a cgroup's limit. For a user access the trap then
+/// delivers what signals there are and has the access made again, as Linux goes
+/// back to user mode between two tries (`pagefault_out_of_memory`): without room,
+/// and without a process to kill, a task must still be open to Ctrl-C. It is never
+/// a SIGSEGV, also when the signal that ended the wait is gone by then.
+pub(crate) fn refused_for_now(result: Result<(), AddressSpaceError>) -> bool {
+    matches!(result, Err(AddressSpaceError::ReclaimPressure(_)))
 }
 
 /// `mem_cgroup_handle_over_high`: memory this fault was given took a cgroup
@@ -447,8 +436,11 @@ pub(crate) fn throttle_over_high() {
 /// before this one.
 pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32) -> bool {
     let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
-    // See `demand_page` on an exiting process.
-    let give_up = waits as usize >= MAX_RECLAIM_RETRIES
+    // A single page is tried for until there is one or the task is killed
+    // (`__alloc_pages_slowpath`). A bound near the number of rounds after which
+    // kswapd asks for a kill would fail the call just before that. See
+    // `demand_page` on an exiting process.
+    let give_up = (ticket.memcg && waits as usize >= MAX_RECLAIM_RETRIES)
         || (waits != 0 && narf_userspace::handlers::current_process_exiting());
     !give_up && !killed() && park_until_reclaim(ticket) && !killed()
 }
@@ -492,6 +484,7 @@ mod tests {
                 current + 1
             },
             memcg: false,
+            constraint: Constraint::None,
         }
     }
 
@@ -567,7 +560,8 @@ mod tests {
         // completed sequence again must not wake any of them twice.
         notify_reclaim_progress(ticket);
         let rewoken = WAKES.load(Ordering::Relaxed) - woken;
-        let any_waiter = has_waiter_for(ticket);
+        let any_waiter = shortage_of_waiters(ticket, |_| true).is_some();
+        let none_short = shortage_of_waiters(ticket, |_| false).is_none();
         drop(registrations);
         if woken != WAITERS {
             return TestResult::Fail("reclaim progress did not wake every waiter");
@@ -575,8 +569,11 @@ mod tests {
         if rewoken != 0 {
             return TestResult::Fail("one completion woke an entry twice");
         }
-        if !any_waiter || has_waiter_for(ticket) {
-            return TestResult::Fail("has_waiter_for did not track the linked waiters");
+        if !any_waiter || shortage_of_waiters(ticket, |_| true).is_some() {
+            return TestResult::Fail("shortage_of_waiters did not track the linked waiters");
+        }
+        if !none_short {
+            return TestResult::Fail("a waiter that could go on is short of memory");
         }
         TestResult::Pass
     }
@@ -585,51 +582,83 @@ mod tests {
         smoke_reclaim_wait_has_no_waiter_capacity
     );
 
-    fn smoke_reclaim_wait_retry_is_bounded() -> TestResult {
+    /// A kill is for the nodes that a waiter cannot do without: those that still
+    /// have nothing, and not a memory cgroup's limit.
+    fn smoke_reclaim_wait_kill_goes_by_the_waiters_nodes() -> TestResult {
+        const NODE: usize = FRAME_MAX_NUMA_NODES - 1;
+        let ticket = next_ticket(NODE);
+        let bound = Constraint::MemoryPolicy(1 << NODE);
+        let short = |tickets: [ReclaimTicket; 2]| {
+            let [first, second] = tickets;
+            let mut first = core::pin::pin!(ReclaimWaiter::new(first, counting_waker()));
+            let mut second = core::pin::pin!(ReclaimWaiter::new(second, counting_waker()));
+            let first = register_waiter(first.as_mut());
+            let second = register_waiter(second.as_mut());
+            let found = shortage_of_waiters(ticket, |what| what != Constraint::None);
+            drop((first, second));
+            found
+        };
+        let limited = ReclaimTicket {
+            constraint: bound,
+            ..ticket
+        };
+        // Only the second one is short.
+        if short([ticket, limited]) != Some(bound) {
+            return TestResult::Fail("a full node was not found behind another waiter");
+        }
+        let at_limit = ReclaimTicket {
+            memcg: true,
+            ..limited
+        };
+        if short([ticket, at_limit]).is_some() {
+            return TestResult::Fail("a cgroup's limit counts as a shortage of the machine");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "frame/reclaim_wait",
+        smoke_reclaim_wait_kill_goes_by_the_waiters_nodes
+    );
+
+    fn smoke_reclaim_wait_goes_on_until_there_is_room() -> TestResult {
         let ticket = ReclaimTicket {
             node: 0,
             sequence: 1,
             memcg: false,
+            constraint: Constraint::None,
         };
-        let mut attempts = 0usize;
-        let mut waits = 0usize;
-        let result = retry_after_pressure(
-            || {
-                attempts += 1;
-                Err(AddressSpaceError::ReclaimPressure(ticket))
-            },
-            |_| {
-                waits += 1;
-                true
-            },
-            |_| false,
-        );
-        if result != Err(AddressSpaceError::ReclaimPressure(ticket))
-            || attempts != MAX_RECLAIM_RETRIES + 1
-            || waits != MAX_RECLAIM_RETRIES
-        {
-            return TestResult::Fail("zero-progress pressure exceeded the Linux retry bound");
+        // Neither the machine's shortage nor a cgroup's limit fails a fault,
+        // however often others are faster.
+        for memcg in [false, true] {
+            let mut attempts = 0usize;
+            let result = retry_after_pressure(
+                || {
+                    attempts += 1;
+                    if attempts <= 3 * MAX_RECLAIM_RETRIES {
+                        Err(AddressSpaceError::ReclaimPressure(ReclaimTicket {
+                            memcg,
+                            ..ticket
+                        }))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| true,
+                |_| false,
+            );
+            if result.is_err() {
+                return TestResult::Fail("a fault gave up while memory was short");
+            }
+            // Should a signal end it, user mode makes the access again.
+            if !refused_for_now(Err(AddressSpaceError::ReclaimPressure(ReclaimTicket {
+                memcg,
+                ..ticket
+            }))) {
+                return TestResult::Fail("a shortage of memory counts as a bad access");
+            }
         }
-
-        // A cgroup's limit is waited out, however often others are faster.
-        let mut attempts = 0usize;
-        let result = retry_after_pressure(
-            || {
-                attempts += 1;
-                if attempts <= 3 * MAX_RECLAIM_RETRIES {
-                    Err(AddressSpaceError::ReclaimPressure(ReclaimTicket {
-                        memcg: true,
-                        ..ticket
-                    }))
-                } else {
-                    Ok(())
-                }
-            },
-            |_| true,
-            |_| false,
-        );
-        if result.is_err() {
-            return TestResult::Fail("a fault gave up at a cgroup's limit");
+        if refused_for_now(Ok(())) || refused_for_now(Err(AddressSpaceError::Unmapped)) {
+            return TestResult::Fail("a settled fault counts as refused for now");
         }
 
         let mut nonpressure_attempts = 0usize;
@@ -650,53 +679,14 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("frame", smoke_reclaim_wait_retry_is_bounded);
-
-    /// A write to a shared page whose nodes are full waits once for the cycle
-    /// it was given and then takes any node; no other result waits.
-    fn smoke_reclaim_wait_page_split_waits_once() -> TestResult {
-        let ticket = ReclaimTicket {
-            node: 0,
-            sequence: 11,
-            memcg: false,
-        };
-        let mut waited_for = None;
-        let mut tries = [None; 3];
-        let mut count = 0usize;
-        let result = split_after_wait(
-            |waited| {
-                if let Some(slot) = tries.get_mut(count) {
-                    *slot = Some(waited);
-                }
-                count += 1;
-                if waited {
-                    Ok(())
-                } else {
-                    Err(AddressSpaceError::ReclaimPressure(ticket))
-                }
-            },
-            |ticket| waited_for = Some(ticket),
-        );
-        if result.is_err() || tries != [Some(false), Some(true), None] {
-            return TestResult::Fail("a full node did not get exactly one more try");
-        }
-        if waited_for != Some(ticket) {
-            return TestResult::Fail("the write did not wait for its own cycle");
-        }
-        let mut waited = false;
-        let result = split_after_wait(|_| Err(AddressSpaceError::Bus), |_| waited = true);
-        if result != Err(AddressSpaceError::Bus) || waited {
-            return TestResult::Fail("a refused store waited for memory");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("frame", smoke_reclaim_wait_page_split_waits_once);
+    kernel_test_in!("frame", smoke_reclaim_wait_goes_on_until_there_is_room);
 
     fn smoke_reclaim_wait_fatal_signal_aborts_after_single_wake() -> TestResult {
         let ticket = ReclaimTicket {
             node: 0,
             sequence: 1,
             memcg: false,
+            constraint: Constraint::None,
         };
         let fatal = core::cell::Cell::new(false);
         let mut attempts = 0usize;
@@ -731,6 +721,7 @@ mod tests {
             node: 0,
             sequence: 1,
             memcg: false,
+            constraint: Constraint::None,
         };
         let mut attempts = 0usize;
         let mut waits = 0usize;

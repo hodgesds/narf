@@ -166,14 +166,11 @@ fn allocate_zeroed_frames(len: u64, inode: u64) -> Result<(u64, Vec<u64>), Shmem
         // after `shmat` still places it. All are made here, so only the
         // creator's own policy and cpuset do.
         let position = inode.wrapping_add(index);
-        // With the creator's nodes or memory cgroup full, wait for room there,
-        // as the touch does in Linux.
+        // Charged like the shmem page it is; its final free returns that. With
+        // memory short, or the creator's nodes or memory cgroup full, wait for room
+        // there, as the touch does in Linux.
         let made = narf_memory::reclaim::alloc_waiting(|| {
-            let frame = narf_memory::alloc_shared_anonymous_frame(None, position)?;
-            // Charged like the shmem page it is; its final free returns that.
-            narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
-                .inspect_err(|_| narf_memory::free_frame(frame))?;
-            Ok(frame)
+            narf_memory::frame::alloc_shmem_frame(None, position)
         });
         let Ok(frame) = made else {
             free_phys_frames(frames);

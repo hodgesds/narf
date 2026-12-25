@@ -12,10 +12,14 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use crate::iface;
+use crate::iface::{
+    self,
+    walk::{base_seq, Counted},
+};
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config};
 use crate::ipv6::slaac::{self, SlaacConfig};
 use crate::ipv6::{conf, ndp};
+use crate::netlink_dump::TEST_KNOBS;
 use crate::netlink_route::{self as rt, netconf};
 
 type Outcome = Result<(), &'static str>;
@@ -257,7 +261,7 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
 kernel_test_in!("net/ipv6_conf", forwarding_makes_a_router_and_is_told);
 
 /// `inet6_netconf_get_devconf`, `inet6_netconf_dump_devconf`: one device, all and the
-/// default by their numbers, and every one of them in a dump.
+/// default by their numbers, and every one of them in a dump, also in pieces.
 fn netconf_requests_are_answered() -> TestResult {
     with_iface("v6conf-nc", |name| {
         let ask = |flags: u16, ifindex: Option<i32>| {
@@ -296,6 +300,13 @@ fn netconf_requests_are_answered() -> TestResult {
         let places: Vec<Option<i32>> = all.iter().map(|m| number(m, 4, 1)).collect();
         if !places.contains(&dev) || !places.ends_with(&[Some(-1), Some(-2), None]) {
             return Err("a dump is not the devices, all and the default");
+        }
+        // As a socket reads it, with room for one message at a time.
+        *TEST_KNOBS.lock() = (Some(100), None);
+        let apart = ask(rt::NLM_F_DUMP, None);
+        *TEST_KNOBS.lock() = (None, None);
+        if !apart.iter().map(|m| number(m, 4, 1)).eq(places) {
+            return Err("a dump in pieces has not each place once");
         }
         Ok(())
     })
@@ -1051,11 +1062,17 @@ fn the_end_of_an_address_is_told() -> TestResult {
             messages.iter().filter(ours).map(about).collect::<Vec<_>>()
         };
         let proto = Some(alloc::vec![7u8]);
+        // `inet6_base_seq`: a dump that is under way says that they changed.
+        let seq = || base_seq(0, Counted::Ipv6);
+        let before = seq();
         if !hear(99).is_empty()
             || hear(101) != [(rt::RTM_NEWADDR, Some(0x22), proto.clone())]
             || hear(201) != [(rt::RTM_DELADDR, Some(0x22), proto)]
         {
             return Err("the end of an address was not told as it should be");
+        }
+        if seq().wrapping_sub(before) < 2 {
+            return Err("the end of an address does not count as a change");
         }
         if !within(name, &[]).is_empty() {
             return Err("an address outlived its lifetime");

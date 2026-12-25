@@ -9,7 +9,7 @@ use super::*;
 use crate::{format::*, hardware::*, mixer::*, SoundError};
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use narf_filesystem::{FileOps, FsFuture, POLL_ERR, POLL_IN, POLL_OUT};
+use narf_filesystem::{FileOps, FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -17,6 +17,8 @@ struct Memory {
     bytes: IrqSafeSpinLock<Vec<u8>>,
     files: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
     read_only: AtomicU64,
+    /// The file was opened without O_NONBLOCK.
+    blocking: AtomicBool,
 }
 impl Memory {
     fn new() -> Self {
@@ -24,6 +26,7 @@ impl Memory {
             bytes: IrqSafeSpinLock::new(alloc::vec![0;65536]),
             files: IrqSafeSpinLock::new(Vec::new()),
             read_only: AtomicU64::new(0),
+            blocking: AtomicBool::new(false),
         }
     }
     fn put(&self, at: usize, b: &[u8]) {
@@ -70,7 +73,7 @@ impl IoctlContext for Memory {
         Ok(())
     }
     fn nonblocking(&self) -> bool {
-        true
+        !self.blocking.load(Ordering::Acquire)
     }
 }
 #[derive(Debug)]
@@ -83,6 +86,10 @@ struct Backend {
     fail_start: AtomicBool,
     batch: AtomicBool,
     interleaved_only: AtomicBool,
+    eight_bit: AtomicBool,
+    /// The default parameters are none that it takes.
+    odd_default: AtomicBool,
+    configured: AtomicU64,
     samples: IrqSafeSpinLock<Vec<u8>>,
 }
 impl Default for Backend {
@@ -96,6 +103,9 @@ impl Default for Backend {
             fail_start: AtomicBool::new(false),
             batch: AtomicBool::new(false),
             interleaved_only: AtomicBool::new(false),
+            eight_bit: AtomicBool::new(false),
+            odd_default: AtomicBool::new(false),
+            configured: AtomicU64::new(0),
             samples: IrqSafeSpinLock::new(Vec::new()),
         }
     }
@@ -118,12 +128,30 @@ fn defaults() -> HwParams {
         periods: 4,
     }
 }
+impl Backend {
+    /// A frame is four bytes either way.
+    fn params(&self) -> HwParams {
+        if self.eight_bit.load(Ordering::Acquire) {
+            HwParams {
+                format: SampleFormat::U8,
+                channels: ChannelCount::Quad,
+                ..defaults()
+            }
+        } else {
+            defaults()
+        }
+    }
+}
 impl PcmDevice for Device {
     fn default_params(&self, _: bool) -> HwParams {
-        defaults()
+        let mut p = self.0.params();
+        if self.0.odd_default.load(Ordering::Acquire) {
+            p.rate = SampleRate::R96000;
+        }
+        p
     }
     fn capabilities(&self, _: bool) -> PcmCapabilities {
-        let mut caps = PcmCapabilities::fixed(defaults());
+        let mut caps = PcmCapabilities::fixed(self.0.params());
         caps.batch = self.0.batch.load(Ordering::Acquire);
         caps
     }
@@ -137,7 +165,7 @@ impl PcmDevice for Device {
         Ok(Box::new(Stream {
             backend: self.0.clone(),
             capture,
-            params: defaults(),
+            params: self.0.params(),
             application: 0,
         }))
     }
@@ -163,9 +191,10 @@ impl PcmDevice for Device {
 }
 impl PcmHardware for Stream {
     fn configure(&mut self, p: HwParams) -> Result<(), SoundError> {
-        if p != defaults() {
+        if p != self.backend.params() {
             return Err(SoundError::InvalidParams);
         }
+        self.backend.configured.fetch_add(1, Ordering::AcqRel);
         self.params = p;
         Ok(())
     }
@@ -411,6 +440,106 @@ test!(alsa_pcm_rw_backpressure_xrun_and_recovery, {
     );
     assert_eq!(ioctl(f.as_ref(), &m, 0x40, 0, 0, 0), Ok(0));
     assert_eq!(f.poll_readiness() & POLL_ERR, 0);
+});
+
+// `snd_card_disconnect`: whoever waits for a card that is removed is told, and
+// its open files only fail from then on.
+test!(alsa_removed_card_ends_its_files, {
+    const XFER: u8 = 0x50;
+    const DRAIN: u8 = 0x44;
+    let gone = POLL_ERR | POLL_NVAL;
+    let none = FsError::NoDevice;
+    // One program waits for room, another for the end of what it plays.
+    for (nr, dir, size, told) in [(XFER, 1, 24, FsError::BadFileState), (DRAIN, 0, 0, none)] {
+        let fixture = Fixture::new();
+        let other = Fixture::new();
+        let m = Memory::new();
+        let (f, capture) = (fixture.pcm(false), fixture.pcm(true));
+        let linked = other.pcm(false);
+        let control = fixture.control();
+        for f in [&f, &capture, &linked] {
+            configure(f.as_ref(), &m, 3).unwrap();
+        }
+        m.files.lock().push(linked.clone());
+        // Not descriptor 0, which would be a null argument.
+        m.files.lock().push(linked.clone());
+        assert_eq!(ioctl(capture.as_ref(), &m, 0x60, 1, 4, 1), Ok(0));
+        m.put(64, &1u32.to_ne_bytes());
+        ctl(control.as_ref(), &m, 0x16, 4, 64).unwrap();
+        assert_eq!(control.poll_readiness(), 0);
+        let mut transfer = [0; 24];
+        put64(&mut transfer, 8, 4096);
+        put64(&mut transfer, 16, 256);
+        m.put(2048, &transfer);
+        assert_eq!(ioctl(f.as_ref(), &m, XFER, 1, 24, 2048), Ok(0));
+        assert_eq!(state(f.as_ref(), &m), 3);
+        assert_eq!(f.poll_readiness(), 0);
+        m.put(2048, &transfer);
+        m.blocking.store(true, Ordering::Release);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut waits = f.ioctl_user(command(b'A', nr, dir, size), 2048, &m);
+        assert!(waits.as_mut().poll(&mut cx).is_pending());
+
+        crate::unregister_hardware_card(fixture.card);
+        assert_eq!(f.poll_readiness(), gone);
+        assert_eq!(capture.poll_readiness(), gone);
+        assert_eq!(control.poll_readiness(), gone);
+        let until = narf_time::Deadline::after_ms(2);
+        while !until.expired() {
+            core::hint::spin_loop();
+        }
+        assert_eq!(
+            waits.as_mut().poll(&mut cx),
+            core::task::Poll::Ready(Err(told))
+        );
+        drop(waits);
+        m.blocking.store(false, Ordering::Release);
+        assert_eq!(run(f.write(0, &[0; 4])), Err(none));
+        assert_eq!(run(capture.read(0, &mut [0; 4])), Err(none));
+        for nr in [0x40, 0x42, 0x43, 0x44, 0x61] {
+            assert_eq!(ioctl(f.as_ref(), &m, nr, 0, 0, 0), Err(none));
+        }
+        assert_eq!(f.mmap_backing(0, 4096).unwrap_err(), none);
+        assert_eq!(run(control.read(0, &mut [0; 72])), Err(none));
+        assert_eq!(ctl(control.as_ref(), &m, 0x16, 4, 64), Err(none));
+        // The other card's stream has lost the one that it was linked to, as
+        // if that had been closed.
+        linked.poll_readiness();
+        assert_eq!(state(linked.as_ref(), &m), 1);
+        assert_eq!(ioctl(linked.as_ref(), &m, 0x40, 0, 0, 0), Ok(0));
+        // The hardware is let go of with the last file.
+        let claimed = || fixture.backend.claimed[0].load(Ordering::Acquire);
+        assert!(claimed());
+        drop(f);
+        assert!(!claimed());
+    }
+});
+
+// `snd_pcm_release`: the device is free when close(2) returns, whoever may
+// still look at the stream.
+test!(alsa_close_frees_the_device_at_once, {
+    let fixture = Fixture::new();
+    let m = Memory::new();
+    for playing in [false, true] {
+        let f = fixture.pcm(false);
+        let pump = crate::devfs_bridge::pcm_from_file(f.as_ref()).unwrap();
+        if playing {
+            configure(f.as_ref(), &m, 0).unwrap();
+            let mut sync = [0; 136];
+            put32(&mut sync, 0, 4);
+            put64(&mut sync, 72, 256);
+            m.put(1024, &sync);
+            ioctl(f.as_ref(), &m, 0x23, 3, 136, 1024).unwrap();
+            ioctl(f.as_ref(), &m, 0x42, 0, 0, 0).unwrap();
+        }
+        drop(f);
+        let again = fixture.pcm(false);
+        // The old stream does nothing to the new one.
+        pump.refresh();
+        assert!(fixture.backend.claimed[0].load(Ordering::Acquire));
+        drop(again);
+        assert!(!fixture.backend.claimed[0].load(Ordering::Acquire));
+    }
 });
 
 test!(alsa_pcm_mmap_commit_and_backing_lifetime, {
@@ -1280,16 +1409,19 @@ impl PcmDevice for PerPcmHdmi {
                 device: 0,
                 index: 0,
                 name: Some(alloc::format!("HDMI/DP,pcm={} Jack", device)),
+                iface: None,
             },
             ControlKind::Eld => ControlWire {
                 device,
                 index: 0,
                 name: None,
+                iface: None,
             },
             _ => ControlWire {
                 device: 0,
                 index: pcm,
                 name: None,
+                iface: None,
             },
         })
     }
@@ -1490,6 +1622,365 @@ kernel_test_in!(
     "drivers/sound/alsa",
     alsa_interleaved_only_device_offers_no_planar_access
 );
+
+// Silence in unsigned samples is the middle of the range, not zero: a zero
+// fill would pop at full negative swing.
+test!(alsa_unsigned_silence_is_not_zero, {
+    let fixture = Fixture::new();
+    fixture.backend.eight_bit.store(true, Ordering::Release);
+    let m = Memory::new();
+    let p = fixture.pcm(false);
+    configure(p.as_ref(), &m, 3).unwrap();
+    policy(p.as_ref(), &m, 1024, 256, 128, 64);
+    run(p.write(0, &[7; 128])).unwrap();
+    ioctl(p.as_ref(), &m, 0x42, 0, 0, 0).unwrap();
+    let samples = fixture.backend.samples.lock().clone();
+    assert!(samples[..128].iter().all(|b| *b == 7));
+    assert!(samples[128..256].iter().all(|b| *b == 0x80));
+    drop(p);
+    // A null plane is silence too. This one starts by itself.
+    let p = fixture.pcm(false);
+    configure(p.as_ref(), &m, 4).unwrap();
+    m.put(4096, &[0; 32]);
+    let mut transfer = [0; 24];
+    put64(&mut transfer, 8, 4096);
+    put64(&mut transfer, 16, 16);
+    m.put(2048, &transfer);
+    ioctl(p.as_ref(), &m, 0x52, 1, 24, 2048).unwrap();
+    let samples = fixture.backend.samples.lock().clone();
+    assert!(samples[..64].iter().all(|b| *b == 0x80));
+});
+
+/// A card with controls of its own naming, as AC'97 codecs have.
+#[derive(Debug)]
+struct NamedMixer {
+    values: IrqSafeSpinLock<[(i32, i32); 4]>,
+    /// One control with a value for each of four speakers.
+    quad: IrqSafeSpinLock<[i32; 4]>,
+}
+impl NamedMixer {
+    const KINDS: [ControlKind; 5] = [
+        ControlKind::NamedInteger,
+        ControlKind::NamedSwitch,
+        ControlKind::NamedEnum,
+        ControlKind::NamedSwitch,
+        ControlKind::NamedInteger,
+    ];
+    const SOURCES: [&'static str; 3] = ["Mic", "CD", "Line"];
+}
+impl PcmDevice for NamedMixer {
+    fn open(&self, _: bool, _: u32) -> Result<Box<dyn PcmHardware>, SoundError> {
+        Err(SoundError::NoSuchDevice)
+    }
+    fn controls(&self) -> Vec<ControlId> {
+        (0..)
+            .zip(Self::KINDS)
+            .map(|(index, kind)| ControlId { index, kind })
+            .collect()
+    }
+    fn control_wire(&self, id: ControlId) -> Option<ControlWire> {
+        let name = match id.index {
+            0 => "3D Control - Wide",
+            1 => "Mix Playback Switch",
+            2 => "Capture Source",
+            3 => "Jack Detect",
+            _ => "Quad Playback Volume",
+        };
+        Some(ControlWire {
+            device: 0,
+            index: 0,
+            name: Some(name.into()),
+            iface: (id.index == 3).then_some(0),
+        })
+    }
+    fn control_info(&self, id: ControlId) -> Result<ControlInfo, SoundError> {
+        Ok(ControlInfo {
+            id,
+            name: id.kind.name(),
+            value_min: 0,
+            value_max: [15, 1, 2, 1, 31][id.index as usize],
+            step: 1,
+            channels: [2, 2, 2, 1, 4][id.index as usize],
+            is_boolean: id.kind == ControlKind::NamedSwitch,
+            is_read_only: false,
+        })
+    }
+    fn control_items(&self, _: ControlId) -> Vec<&'static str> {
+        Self::SOURCES.to_vec()
+    }
+    fn has_fixed_tlv(&self, id: ControlId) -> bool {
+        id.index == 0
+    }
+    fn control_tlv(&self, _: ControlId) -> Result<Vec<u32>, SoundError> {
+        Ok(alloc::vec![1, 8, (-2250i32) as u32, 150])
+    }
+    fn get_control(&self, id: ControlId) -> Result<ControlValue, SoundError> {
+        if id.index == 4 {
+            return Ok(ControlValue::integers(&*self.quad.lock()));
+        }
+        let (left, right) = self.values.lock()[id.index as usize];
+        Ok(ControlValue::Integer { left, right })
+    }
+    fn set_control(&self, id: ControlId, v: ControlValue) -> Result<(), SoundError> {
+        if id.index == 4 {
+            if v != ControlValue::integers(&[1, 2, 3, 31]) {
+                return Err(SoundError::InvalidParams);
+            }
+            *self.quad.lock() = [1, 2, 3, 31];
+            return Ok(());
+        }
+        let ControlValue::Integer { left, right } = v else {
+            return Err(SoundError::InvalidParams);
+        };
+        self.values.lock()[id.index as usize] = (left, right);
+        Ok(())
+    }
+    fn proc_files(&self) -> Vec<alloc::string::String> {
+        alloc::vec!["codec97#0/ac97#0-0".into()]
+    }
+    fn proc_text(&self, name: &str) -> Option<alloc::string::String> {
+        (name == "codec97#0/ac97#0-0").then(|| "a codec\n".into())
+    }
+}
+test!(alsa_controls_a_card_names, {
+    use narf_filesystem::FsInstance as _;
+    let device = Arc::new(NamedMixer {
+        values: IrqSafeSpinLock::new([(0, 0); 4]),
+        quad: IrqSafeSpinLock::new([0; 4]),
+    });
+    let card = crate::register_hardware_card(
+        crate::CardInfo {
+            index: 0,
+            driver: "alsa-test",
+            id: "Named",
+            name: "Named controls",
+            playback_count: 1,
+            capture_count: 0,
+        },
+        device.clone(),
+    );
+    let f = crate::devfs_bridge::SoundControlFile::new(card)
+        .open_instance_checked(true)
+        .unwrap()
+        .unwrap();
+    let m = Memory::new();
+    let word = |at: usize| get32(&m.bytes.lock(), 1024 + at);
+    // INFO by name: (type, access, count, max).
+    let describe = |iface: u32, name: &str, item: u32| {
+        let mut b = alloc::vec![0; 272];
+        put32(&mut b, 4, iface);
+        string(&mut b, 16, 44, name);
+        put32(&mut b, 84, item);
+        m.put(1024, &b);
+        ctl(f.as_ref(), &m, 0x11, 272, 1024).map(|_| (word(64), word(68), word(72)))
+    };
+    assert_eq!(describe(2, "3D Control - Wide", 0), Ok((2, 3 | 0x10, 2)));
+    assert_eq!(word(88), 15);
+    assert_eq!(describe(2, "Mix Playback Switch", 0), Ok((1, 3, 2)));
+    assert_eq!(describe(2, "Jack Detect", 0), Err(FsError::NotFound));
+    assert_eq!(describe(0, "Jack Detect", 0), Ok((1, 3, 1)));
+    // Item names, the last one for any number past it.
+    for (item, name) in [(0, "Mic"), (2, "Line"), (9, "Line")] {
+        assert_eq!(describe(2, "Capture Source", item), Ok((3, 3, 2)));
+        assert_eq!((word(80), word(84)), (3, item.min(2)));
+        let bytes = m.bytes.lock();
+        assert_eq!(&bytes[1112..1112 + name.len()], name.as_bytes());
+        assert_eq!(bytes[1112 + name.len()], 0);
+    }
+    // Two-channel values of each type.
+    let write = |num: u32, fill: &dyn Fn(&mut [u8])| {
+        let mut b = alloc::vec![0; 1224];
+        put32(&mut b, 0, num);
+        fill(&mut b);
+        m.put(1024, &b);
+        ctl(f.as_ref(), &m, 0x13, 1224, 1024)
+    };
+    let pair = |left: u64, right: u64| {
+        move |b: &mut [u8]| {
+            put64(b, 72, left);
+            put64(b, 80, right);
+        }
+    };
+    let items = |left: u32, right: u32| {
+        move |b: &mut [u8]| {
+            put32(b, 72, left);
+            put32(b, 76, right);
+        }
+    };
+    assert_eq!(write(1, &pair(15, 3)), Ok(0));
+    assert_eq!(write(1, &pair(16, 3)), Err(FsError::InvalidData));
+    assert_eq!(write(1, &pair(3, u64::MAX)), Err(FsError::InvalidData));
+    assert_eq!(write(2, &pair(1, 0)), Ok(0));
+    assert_eq!(write(2, &pair(2, 0)), Err(FsError::InvalidData));
+    assert_eq!(write(3, &items(2, 1)), Ok(0));
+    assert_eq!(write(3, &items(0, 3)), Err(FsError::InvalidData));
+    // The second value of a one-channel control means nothing.
+    assert_eq!(write(4, &pair(1, 77)), Ok(0));
+    assert_eq!(*device.values.lock(), [(15, 3), (1, 0), (2, 1), (1, 1)]);
+    let mut b = alloc::vec![0; 1224];
+    put32(&mut b, 0, 3);
+    m.put(1024, &b);
+    assert_eq!(ctl(f.as_ref(), &m, 0x12, 1224, 1024), Ok(0));
+    assert_eq!((word(72), word(76), word(80)), (2, 1, 0));
+    // More than two channels: each has its value, and each is checked.
+    assert_eq!(describe(2, "Quad Playback Volume", 0), Ok((2, 3, 4)));
+    let each = |values: [u64; 4]| {
+        move |b: &mut [u8]| {
+            for (at, value) in (72..).step_by(8).zip(values) {
+                put64(b, at, value);
+            }
+        }
+    };
+    assert_eq!(write(5, &each([1, 2, 3, 32])), Err(FsError::InvalidData));
+    assert_eq!(*device.quad.lock(), [0; 4]);
+    assert_eq!(write(5, &each([1, 2, 3, 31])), Ok(0));
+    let mut b = alloc::vec![0; 1224];
+    put32(&mut b, 0, 5);
+    m.put(1024, &b);
+    assert_eq!(ctl(f.as_ref(), &m, 0x12, 1224, 1024), Ok(0));
+    assert_eq!([72, 80, 88, 96, 104].map(word), [1, 2, 3, 31, 0]);
+    // The dB scale reads back; the switch has none.
+    let tlv = |num: u32| {
+        let mut b = [0; 8];
+        put32(&mut b, 0, num);
+        put32(&mut b, 4, 64);
+        m.put(1024, &b);
+        ctl(f.as_ref(), &m, 0x1a, 8, 1024)
+    };
+    assert_eq!(tlv(1), Ok(0));
+    assert_eq!((word(8), word(12), word(20)), (1, 8, 150));
+    assert_eq!(tlv(2), Err(FsError::NoDeviceAddress));
+    // Its own files in /proc/asound, and no HDA codec dump.
+    let dir = narf_filesystem::procfs::ProcFs
+        .root()
+        .lookup_dir("asound")
+        .and_then(|d| d.lookup_dir(&alloc::format!("card{card}")))
+        .unwrap();
+    assert!(dir.lookup("codec#0").is_none());
+    let file = dir
+        .lookup_dir("codec97#0")
+        .and_then(|d| d.lookup("ac97#0-0"))
+        .unwrap();
+    let mut text = [0; 32];
+    assert_eq!(run(file.read(0, &mut text)), Ok(8));
+    assert_eq!(&text[..8], b"a codec\n");
+    drop(f);
+    crate::unregister_hardware_card(card);
+});
+
+/// 96 kHz in stereo, and four channels at 48 kHz only.
+#[derive(Debug)]
+struct DoubleRate;
+impl PcmDevice for DoubleRate {
+    fn open(&self, _: bool, _: u32) -> Result<Box<dyn PcmHardware>, SoundError> {
+        Err(SoundError::NoSuchDevice)
+    }
+    fn capabilities(&self, _: bool) -> PcmCapabilities {
+        PcmCapabilities {
+            rates: alloc::vec![SampleRate::R48000, SampleRate::R96000],
+            channels: alloc::vec![ChannelCount::Stereo, ChannelCount::Quad],
+            // As many frames in either case, of four bytes or of eight.
+            period_bytes: (256, 512),
+            buffer_bytes: (1024, 2048),
+            ..PcmCapabilities::fixed(defaults())
+        }
+    }
+    fn supports(&self, _: bool, _: u32, params: &HwParams) -> bool {
+        params.rate == SampleRate::R48000 || params.channels == ChannelCount::Stereo
+    }
+}
+test!(alsa_refine_drops_unsupported_combinations, {
+    let refine = |rate: u32, channels: u32| {
+        let mut b = any_params(3);
+        // Intervals 2 (channels) and 3 (rate).
+        for (interval, value) in [(2, channels), (3, rate)] {
+            if value != 0 {
+                put32(&mut b, 260 + interval * 12, value);
+                put32(&mut b, 264 + interval * 12, value);
+            }
+        }
+        let caps = DoubleRate.capabilities(false);
+        params::refine(
+            &mut b,
+            &caps,
+            false,
+            true,
+            &|p| DoubleRate.supports(false, 0, p),
+            &|p| (p.rate == SampleRate::R96000).then_some(12),
+        )
+        .map(|_| {
+            assert_eq!(get32(&b, 524), if rate == 96000 { 12 } else { 16 });
+            let range = |i: usize| (get32(&b, 260 + i * 12), get32(&b, 264 + i * 12));
+            (range(2), range(3))
+        })
+    };
+    assert_eq!(refine(0, 0), Ok(((2, 4), (48000, 96000))));
+    assert_eq!(refine(96000, 0), Ok(((2, 2), (96000, 96000))));
+    assert_eq!(refine(0, 4), Ok(((4, 4), (48000, 48000))));
+    assert!(refine(96000, 4).is_err());
+});
+
+// Hardware that counts bytes allows a number of frames that depends on what a
+// frame is (Linux: snd_pcm_hardware.period_bytes_{min,max}).
+test!(alsa_refine_limits_a_period_in_bytes, {
+    let caps = PcmCapabilities {
+        channels: alloc::vec![ChannelCount::Mono, ChannelCount::Stereo],
+        period_frames: (16, 4096),
+        period_bytes: (64, 8192),
+        buffer_bytes: (64, 65536),
+        ..PcmCapabilities::fixed(defaults())
+    };
+    for (channels, period_size) in [(0, (16, 4096)), (1, (32, 4096)), (2, (16, 2048))] {
+        let mut b = any_params(3);
+        if channels != 0 {
+            put32(&mut b, 260 + 2 * 12, channels);
+            put32(&mut b, 264 + 2 * 12, channels);
+        }
+        assert_eq!(
+            params::refine(&mut b, &caps, false, true, &|_| true, &|_| None),
+            Ok(None)
+        );
+        let range = |i: usize| (get32(&b, 260 + i * 12), get32(&b, 264 + i * 12));
+        assert_eq!(range(5), period_size);
+        assert_eq!(range(6), (64, 8192));
+    }
+});
+
+// Linux open(2) reserves the substream and no more: the ES1370, for one, has
+// no 48 kHz, and a clock that two of its streams share. The parameters come
+// with HW_PARAMS, or from the first write of a program that does not know
+// about any.
+test!(alsa_open_leaves_the_parameters_alone, {
+    let fixture = Fixture::new();
+    let backend = &fixture.backend;
+    backend.odd_default.store(true, Ordering::Release);
+    let m = Memory::new();
+    for capture in [false, true] {
+        let p = fixture.pcm(capture);
+        assert_eq!(backend.configured.swap(0, Ordering::AcqRel), 0);
+        configure(&*p, &m, 3).unwrap();
+        assert_eq!(backend.configured.swap(0, Ordering::AcqRel), 1);
+    }
+    let plain = fixture.pcm(false);
+    assert_eq!(run(plain.write(0, &[1; 64])), Err(FsError::InvalidData));
+    backend.odd_default.store(false, Ordering::Release);
+    assert_eq!(run(plain.write(0, &[1; 64])), Ok(64));
+    assert_eq!(run(plain.write(0, &[1; 64])), Ok(64));
+    assert_eq!(backend.configured.load(Ordering::Acquire), 1);
+});
+
+test!(alsa_card_id_from_short_name, {
+    for (name, id) in [
+        ("Intel 82801AA-ICH", "I82801AAICH"),
+        ("Intel ICH6", "ICH6"),
+        ("NVidia nForce2", "nForce2"),
+        ("Ensoniq AudioPCI", "AudioPCI"),
+        ("4Front", "D4Front"),
+        ("A card (with no word)", "word"),
+    ] {
+        assert_eq!(crate::card_id_from_name(name), id);
+    }
+});
 
 test!(alsa_ctl_hwdep_rawmidi_info_enxio_not_enotty, {
     // Linux sound/core/{hwdep,rawmidi}.c control ioctls: HWDEP_INFO

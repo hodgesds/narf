@@ -343,7 +343,7 @@ pub(super) async fn element(
     })();
     Some(result)
 }
-/// A driver control's TLV: only a read of a `has_tlv` control, computed
+/// A driver control's TLV: only a read of a control that has one, computed
 /// like a Linux TLV callback (snd_ctl_tlv_ioctl; ENOMEM when the caller's
 /// buffer is short, as hdmi_chmap_ctl_tlv returns).
 fn native_tlv(
@@ -362,7 +362,7 @@ fn native_tlv(
     else {
         return Err(FsError::NotFound);
     };
-    if nr != 0x1a || !id.kind.has_tlv() {
+    if nr != 0x1a || !mx.has_tlv(id) {
         return Err(FsError::NoDeviceAddress);
     }
     let words = mx.control_tlv(id).map_err(sound_error)?;

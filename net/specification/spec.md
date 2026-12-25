@@ -45,7 +45,12 @@ inside the kernel. `nic_protocol` defines the endian-stable version 1 layout.
 reject unsupported operations and report actual ring maxima. Driver-specific
 `set_eee`, `eee_supported_modes` and `eee_tx_lpi_timer` preserve per-driver EEE
 rules. `pause_status` reports negotiated pause while settings retain the
-configured advertisement. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
+configured advertisement. `adaptive_rx` / `set_adaptive_rx` carry
+`use_adaptive_rx_coalesce` for a driver whose `coalesce_supported` has that
+bit, and `rss_hash_function` the hash `ETHTOOL_GRSSH` reports (Toeplitz unless
+the driver says otherwise). `tx_push` / `set_ringparam_push` carry the
+transmit push mode of `ETHTOOL_MSG_RINGS` (`tx-push`, `tx-push-buf-len`): one
+call takes the ring sizes and the mode, after both passed the codec's limits. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
 it does not truncate through the older 32-bit ioctl format.
 
 Native NIC extensions live in `net::nic::NicControl`, reached through
@@ -1364,7 +1369,37 @@ rather than changing the initial namespace.
 
 ### 3.6 Linux rtnetlink compatibility
 
-`NETLINK_ROUTE` provides Linux wire-compatible dumps for
+**Netlink dumps** (`netlink_dump`, Linux `net/netlink/af_netlink.c`). A listing of
+any family is made one datagram at a time, the next one when its reader has taken
+the one before. A family gives a `Walk`: `start(reader)` before the first pass,
+whose error is the `NLMSG_ERROR` to the request, and
+`pass(&mut Skb, &mut Callback, reader)`, which puts messages into the datagram and
+keeps the place of the last one, so that the next pass goes on behind it.
+`EMSGSIZE` says that there is more; any other error, like the end, is the i32 of
+`NLMSG_DONE`. `Dump::new(seq, walk)` is the callback of a socket, `start` begins,
+`next_datagram(max_recvmsg_len, portid, ext_ack, reader)` makes the next one and
+`ended` says that it was the last. A datagram has room for 3776 bytes
+(`NLMSG_GOODSIZE`), or for what the reader's largest buffer had, up to 32448; a
+message that is larger than that room doubles it until it fits, and one that does
+not fit into 32448 bytes ends the dump with `EMSGSIZE`. `Callback::seq` is the generation of what is
+listed: `Skb::put_checked` and `NLMSG_DONE` have `NLM_F_DUMP_INTR` when it moved
+since the last message (`nl_dump_check_consistent`). `NLMSG_DONE` has a datagram of
+its own where Linux gives it one (`Walk::done_apart`). `Reader` is the reading task:
+a scheduling point between pieces, and the namespace names of its socket.
+`Answer` is what a family answers a request with: `Messages` or a `Dump`, whose
+`into_messages(ext_ack, reader)` makes all of it for a caller that is no socket.
+A walk copies a few entries at a time with the table's lock held and makes the
+messages without it. It finds its place again in a trie by prefix, in a sorted map
+by key, among devices by ifindex, and in another list by the entry's number or, if
+the list changed, by the entry. An entry that is there all along is listed once,
+whatever comes or goes in between, but for the lists by number (IPv6 addresses and
+neighbours, UDP sockets, rules of one priority, routes of one prefix): when the
+entry where the walk stopped goes away together with one before it, the next one
+may be left out, as with the numbers that Linux counts. LINUX-GAP: the devices of
+all namespaces are in one list, which each piece of a dump goes over.
+
+`NETLINK_ROUTE` (`netlink_route::dump_of(net_ns_id, request, options) ->
+Option<Box<Dump>>`) provides Linux wire-compatible dumps for
 `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_GETNEIGH`, and
 `RTM_GETRULE`, plus `RTM_GETQDISC`. Replies expose the interface registry,
 configured IPv4 and IPv6 addresses, both IP-version FIBs, live IPv4 ARP plus IPv6 NDP neighbor
@@ -1858,15 +1893,18 @@ Duplicate IDs or names are rejected. Family callbacks return attribute streams;
 the netlink core owns generic headers, multipart termination, acknowledgements,
 and sequence/sender fields. `register_dump_handler(id, command, dumpit)`
 runs that command's dumps as `netlink_dump` does: `dumpit(command, attrs,
-&mut DumpSkb, &mut NetlinkCallback, context)` once per dump skb
-(`SKB_WITH_OVERHEAD(32768)` bytes; `DumpSkb::put` refuses a message that
-does not fit, `-EMSGSIZE`) until a pass adds nothing, keeping its position
-in `NetlinkCallback::args`; `put(.., check = true)` is
+&mut DumpSkb, &mut NetlinkCallback, context)` once per datagram (`DumpSkb::put(cb,
+&reply, check)` refuses a message that does not fit) until a pass adds nothing,
+keeping its position in `NetlinkCallback::args`; `check` is
 `genl_dump_check_consistent` against `NetlinkCallback::seq` (the family's
 generation), marking the message, and then `NLMSG_DONE`, `NLM_F_DUMP_INTR`
 when the generation moved between passes; a dumpit error ends the dump in
-`NLMSG_DONE` (`dump_done_errno`). The MACsec family's `GET_TXSC` dump uses
-it (`macsec_dump_txsc`, `macsec_generation`).
+`NLMSG_DONE` (`dump_done_errno`). `register_dump(id, command, start, dumpit)` adds
+`genl_ops.start`, whose error answers the request before there is a dump. A command
+that advertises `GENL_CMD_CAP_DUMP` needs a dumpit (`EOPNOTSUPP` without one); the
+request callback only gets do-requests. `answer(request, options, context,
+endpoint)` is the `Answer` to one request. All families here (MACsec, WireGuard,
+ethtool, netdev, `nlctrl`) and nl80211 list this way.
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -1980,8 +2018,9 @@ and of the sender, in the initial user namespace and over the socket's
 network namespace respectively.
 
 Families may additionally register a `ContextHandler` receiving
-`RequestContext { net_ns_id, admin, init_net_admin, net_admin, capable,
-portid, ack_cookie }`. `portid` is the sender's port (`info->snd_portid`;
+`RequestContext { net_ns_id, admin, init_net_admin, init_sys_admin, net_admin,
+capable, portid, ack_cookie }`. `init_sys_admin` is `netlink_capable(skb,
+CAP_SYS_ADMIN)`, for families that ask for it themselves, as `nbd` does. `portid` is the sender's port (`info->snd_portid`;
 the socket bridge assigns it before dispatch, `netlink_autobind`);
 `ack_cookie` is where a doit leaves `nl_set_extack_cookie_u64`'s value,
 which the layer appends to the success ACK as `NLMSGERR_ATTR_COOKIE` (with
@@ -2089,11 +2128,13 @@ connection that socket owned).
 
 `NETLINK_SOCK_DIAG` accepts Linux `SOCK_DIAG_BY_FAMILY` /
 `inet_diag_req_v2` dumps for IPv4 and IPv6 TCP and UDP. It filters by the requested
-Linux socket-state mask and emits `inet_diag_msg` records from
-namespace-scoped transport snapshots, followed by
-`NLMSG_DONE`. Aligned requests may be batched, their sequences remain
+Linux socket-state mask and emits `inet_diag_msg` records from the
+transport tables of the namespace, a few at a time as they are read, followed by
+`NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
+request; `UserSockets::udp` gives it the sockets of programs behind a
+`UserUdpPlace`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
-successful query. Messages without `NLM_F_REQUEST` return `EINVAL`.
+successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
@@ -2123,14 +2164,14 @@ code in place of the ports of TCP and UDP, and one of another protocol neither. 
 acknowledgement behind it (`netlink_dump_start`).
 
 A socket reads one dump at a time: while it does, another is `EBUSY`, and
-nothing of it is made. A dump is made as it is read, some 16 KiB when it is
-asked for and again whenever half of the receive buffer is free after a message
-was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the buffer is
-full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
+nothing of it is made. A dump is made as it is read, one datagram when it is
+asked for and one again whenever half of the receive buffer is free after a
+datagram was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the
+buffer is full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
 place in nf_tables, not the ruleset: each message is made from the ruleset of its
-moment, the elements of a set from the last key on. From the first message made
-from another generation than the dump began with, all carry `NLM_F_DUMP_INTR`,
-`NLMSG_DONE` included (`nl_dump_check_consistent`), and a set that is gone ends
+moment, the elements of a set from the last key on. A message made from another
+generation than the one before it carries `NLM_F_DUMP_INTR`, and so does
+`NLMSG_DONE` (`nl_dump_check_consistent`), and a set that is gone ends
 the dump with `ENOENT` in `NLMSG_DONE` (`nf_tables_dump_set`). A dump makes no
 state for a namespace that has none. Between two messages of a datagram, and between two
 of a dump, the sending task has a scheduling point, and a fatal signal ends its
@@ -2730,7 +2771,7 @@ flag filter, as `struct crypto_user_alg` (module `kernel`, `cru_refcnt` = 2 +
 users: the lookup holds one; a dump reports 1 + users) plus `CRYPTOCFGA_PRIORITY_VAL` and the type's report attribute
 (`REPORT_HASH` for every hash, `REPORT_BLKCIPHER`, `REPORT_AEAD`,
 `REPORT_RNG`, `REPORT_AKCIPHER`, `REPORT_KPP`, `REPORT_SIG`; a KEM has
-none); with `NLM_F_DUMP` it reports every registration, one datagram each,
+none); with `NLM_F_DUMP` it reports every registration, as it is read,
 then `NLMSG_DONE`. `cru_flags` carries the `CRYPTO_ALG_TYPE_*` bits,
 `CRYPTO_ALG_TESTED` for a passed self-test, `CRYPTO_ALG_ASYNC |
 CRYPTO_ALG_KERN_DRIVER_ONLY` for an offload driver and `CRYPTO_ALG_INSTANCE`
@@ -3170,7 +3211,9 @@ encapsulations).
   does not bind an IPv6 outer route; ICMPv6 errors reach only a local
   sender through `lo`.
 - **Sockets.** `NETLINK_XFRM` (protocol 6) sockets live in
-  `userspace/src/socket/xfrm.rs`. `sock::user_policy` is
+  `userspace/src/socket/xfrm.rs`; `netlink::answer` answers one request, and a
+  listing of SAs or policies is made as it is read, the newest first
+  (`xfrm_state_walk`, `xfrm_policy_walk`). `sock::user_policy` is
   `xfrm_user_policy`: the netlink key manager compiles
   `IP_XFRM_POLICY`/`IPV6_XFRM_POLICY` (an `xfrm_userpolicy_info` and
   templates), then PF_KEY's `key::compile_policy` compiles
@@ -5201,8 +5244,8 @@ References (public-only, all IETF documents):
   again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
   written to every device, makes routers of them (the Router flag, the groups ff02::2,
   ff01::2 and ff05::2, no default route of others) and is told to
-  `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default`, a device or
-  all of them.
+  `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default` or a device,
+  and a dump goes over the devices to those for `all` and `default`.
 - A device that comes up with carrier makes a link-local address as `addr_gen_mode`
   says: 0 from its MAC, 1 none, 2 and 3 the identifier of RFC 7217 from
   `stable_secret` or a random secret, with `net.ipv6.idgen_retries` more where other

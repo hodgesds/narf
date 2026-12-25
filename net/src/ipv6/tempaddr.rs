@@ -16,6 +16,7 @@ use super::addrs::{
     self, AddrState, Dad, Ipv6IfAddr, NamespacedAddr, ADDRS, FOREVER_NS, IFA_F_OPTIMISTIC,
 };
 use super::{conf, timer};
+use crate::iface::walk::{changed, Counted};
 use crate::netlink_route::{rtmsg_ifaddr6, RTM_NEWADDR};
 
 const SECOND_NS: u64 = 1_000_000_000;
@@ -58,7 +59,7 @@ pub(super) fn manage(
     let desync = u64::from(conf::get(net_ns_id, iface).desync_s) * SECOND_NS;
     let longest_preferred = seconds(net_ns_id, iface, Key::TempPreferedLft).saturating_sub(desync);
     let mut has_one = false;
-    let mut changed = Vec::new();
+    let mut refreshed = Vec::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()
@@ -80,10 +81,11 @@ pub(super) fn manage(
             a.state = AddrState::Preferred;
         }
         if a.state != AddrState::Tentative {
-            changed.push(e.shown());
+            refreshed.push(e.shown());
         }
     }
-    for ifa in &changed {
+    for ifa in &refreshed {
+        changed(net_ns_id, Counted::Ipv6);
         rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, ifa);
     }
     if create || (!has_one && ends.valid_ns > now_ns) {

@@ -493,6 +493,29 @@ pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
     out
 }
 
+/// A place among the socket policies: the key of a socket and the number of its
+/// policy.
+pub(crate) type PolicyPlace = (usize, usize);
+
+/// The next few of [`socket_policies`] behind the one at `last`, or from the first
+/// on, each with its place and direction.
+pub(crate) fn socket_policies_behind(
+    net_ns_id: u64,
+    last: Option<PolicyPlace>,
+) -> Vec<(PolicyPlace, u8, Arc<XfrmPolicy>)> {
+    let socks = SOCKS.lock();
+    let sockets = socks.entries.range(last.map_or(0, |(id, _)| id)..);
+    let of_ns = sockets.filter(|(_, e)| e.net_ns_id == net_ns_id);
+    let policies = of_ns.flat_map(|(id, e)| {
+        let policies = e.pols.iter().enumerate();
+        policies.filter_map(move |(d, p)| Some(((*id, d), d as u8, p.as_ref()?.clone())))
+    });
+    policies
+        .skip_while(|(place, ..)| last.is_some_and(|last| *place <= last))
+        .take(super::WALKED)
+        .collect()
+}
+
 /// Forget the namespace's sockets.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let mut socks = SOCKS.lock();

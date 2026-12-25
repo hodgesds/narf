@@ -606,7 +606,8 @@ pub fn process_vnr(pid: u64) -> u64 {
     pid_report(pid).unwrap_or(0)
 }
 
-pub(crate) fn current_pid() -> u64 {
+/// The process id of the caller, 0 when there is none.
+pub fn current_pid() -> u64 {
     let v = CURRENT_PID_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return 0;

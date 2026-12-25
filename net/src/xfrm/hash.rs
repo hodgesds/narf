@@ -13,6 +13,7 @@
 //! last one moves into the place of one that goes, so a place names an entry
 //! only until the next one is taken out.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::replace;
 
@@ -80,6 +81,9 @@ pub(super) struct Table<T, const N: usize> {
     /// none before the first entry.
     heads: [Vec<u32>; N],
     stamp: u64,
+    /// Where the entry with each `Slot::stamp` is (`xfrm.state_all`,
+    /// `xfrm.policy_all`).
+    by_stamp: BTreeMap<u64, u32>,
 }
 
 impl<T: Hashed<N>, const N: usize> Default for Table<T, N> {
@@ -88,6 +92,7 @@ impl<T: Hashed<N>, const N: usize> Default for Table<T, N> {
             slots: Vec::new(),
             heads: core::array::from_fn(|_| Vec::new()),
             stamp: 0,
+            by_stamp: BTreeMap::new(),
         }
     }
 }
@@ -124,6 +129,7 @@ impl<T: Hashed<N>, const N: usize> Table<T, N> {
             prev: [NIL; N],
             next: [NIL; N],
         });
+        self.by_stamp.insert(self.stamp, at);
         for chain in 0..N {
             self.link(at, chain);
         }
@@ -135,8 +141,10 @@ impl<T: Hashed<N>, const N: usize> Table<T, N> {
             self.unlink(at, chain);
         }
         let slot = self.slots.swap_remove(at as usize);
+        self.by_stamp.remove(&slot.stamp);
         if (at as usize) < self.slots.len() {
             // The last one is here now: tell its neighbours.
+            self.by_stamp.insert(self.slots[at as usize].stamp, at);
             for chain in 0..N {
                 let moved = &self.slots[at as usize];
                 let (prev, next) = (moved.prev[chain], moved.next[chain]);
@@ -208,6 +216,13 @@ impl<T: Hashed<N>, const N: usize> Table<T, N> {
     /// were added later.
     pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
         self.slots.iter().map(|slot| (slot.stamp, &slot.item))
+    }
+
+    /// The entries that were added before the one with the number `than`, the newest
+    /// first, with their numbers as in [`Self::iter`].
+    pub(super) fn older(&self, than: u64) -> impl Iterator<Item = (u64, &T)> {
+        let older = self.by_stamp.range(..than).rev();
+        older.map(|(stamp, at)| (*stamp, &self.slots[*at as usize].item))
     }
 
     /// Make `at` what follows `prev`, or the first entry of its chain.
