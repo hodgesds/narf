@@ -101,6 +101,27 @@ impl core::fmt::Debug for Dentry {
     }
 }
 
+impl Drop for Dentry {
+    /// `dput`: a directory whose last child goes may go with it, and so may the
+    /// one above.
+    #[inline(never)]
+    fn drop(&mut self) {
+        drop_above(self.parent.take());
+    }
+}
+
+/// Let go of `above` and, where that was the last reference to it, of what is
+/// above it. That is a loop, as a path can be as deep as there is memory.
+///
+/// Out of line like the drop: each entry's own drop comes back here once, with no
+/// parent, and the stack-frame gate takes no function that calls itself.
+#[inline(never)]
+fn drop_above(mut above: Option<Arc<Dentry>>) {
+    while let Some(mut dentry) = above.and_then(Arc::into_inner) {
+        above = dentry.parent.take();
+    }
+}
+
 impl Dentry {
     pub(crate) fn root(directory: Arc<dyn DirOps>) -> Arc<Self> {
         Self::new_root(directory, true)
@@ -2242,6 +2263,40 @@ mod tests {
         })())
     }
     kernel_test_in!("filesystem/dcache", smoke_dpath_renders_nested_path);
+
+    /// The last reference to the end of a path takes the way there with it,
+    /// however long that is.
+    fn smoke_dentry_drop_of_a_deep_path() -> TestResult {
+        const DEPTH: usize = 50_000;
+        let fs = crate::MemFs::new("dentry-deep");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        let mut end = Arc::clone(&root);
+        for _ in 0..DEPTH {
+            end = reference_directory(&end, "d", Arc::clone(&dir));
+        }
+        let middle = {
+            let mut at = Arc::clone(&end);
+            for _ in 0..DEPTH / 2 {
+                let Some(above) = at.parent.clone() else {
+                    return TestResult::Fail("a dentry lost its parent");
+                };
+                at = above;
+            }
+            at
+        };
+        drop(end);
+        // What somebody still has stays, with all that is above it.
+        if Arc::strong_count(&middle) != 1 || Arc::strong_count(&root) != 2 {
+            return TestResult::Fail("the wrong part of a path was freed");
+        }
+        drop(middle);
+        if Arc::strong_count(&root) != 1 {
+            return TestResult::Fail("a path stayed when its end was dropped");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dentry_drop_of_a_deep_path);
 
     fn smoke_dpath_root_renders_slash() -> TestResult {
         verdict((|| {
