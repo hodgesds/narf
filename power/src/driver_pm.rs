@@ -40,6 +40,10 @@ pub struct DriverPm {
     ops: Arc<dyn DriverPowerOps>,
     pub runtime: Arc<RuntimePmDevice>,
     system: AtomicBool,
+    /// The idle poll is asking the driver. It looks at `system` after it set
+    /// this, and `prepare` waits for it after it set `system`, so the poll
+    /// never reaches a device that system sleep is putting down.
+    polling: AtomicBool,
     retired: AtomicBool,
     wake: IrqSafeSpinLock<Option<PciWake>>,
 }
@@ -51,9 +55,9 @@ impl core::fmt::Debug for DriverPm {
             .finish_non_exhaustive()
     }
 }
-// prepare's only await is runtime.disable. Cancellation while waiting for
-// an in-flight transition must release the system gate (disable has not yet
-// taken its reference). After that await hardware operations are synchronous.
+// prepare awaits only the idle poll and runtime.disable. Cancellation while
+// waiting for the poll or an in-flight transition must release the system
+// gate (disable has not yet taken its reference). After that await hardware operations are synchronous.
 struct Preparing<'a>(&'a AtomicBool, bool);
 impl Drop for Preparing<'_> {
     fn drop(&mut self) {
@@ -135,6 +139,23 @@ impl DriverPm {
     fn live(&self) -> bool {
         !self.retired.load(Ordering::Acquire) && self.ops.live()
     }
+    /// One look at whether the device is idle, or signaled a PME while it was
+    /// suspended. Not during system sleep, see `polling`.
+    fn poll_idle(&self) {
+        self.polling.store(true, Ordering::SeqCst);
+        if !self.system.load(Ordering::SeqCst) {
+            if self.runtime.suspended() {
+                if self.ops.power_event(2) != 0 {
+                    let _ = self.runtime.request_resume();
+                }
+            } else if self.ops.power_event(0) == 0 {
+                let _ = self.runtime.request_idle();
+            } else {
+                self.runtime.mark_last_busy();
+            }
+        }
+        self.polling.store(false, Ordering::SeqCst);
+    }
     fn release_wake(&self) -> Result<(), DevicePmError> {
         let wake = self.wake.lock().take();
         if let Some(mut wake) = wake {
@@ -173,10 +194,13 @@ impl DriverPm {
         }
     }
     async fn prepare(&self, target: SleepState) -> Result<(), DevicePmError> {
-        if self.system.swap(true, Ordering::AcqRel) {
+        if self.system.swap(true, Ordering::SeqCst) {
             return Err(DevicePmError::DriverError);
         }
         let mut preparing = Preparing(&self.system, true);
+        while self.polling.load(Ordering::SeqCst) {
+            narf_time::sleep_ms(1).await;
+        }
         self.runtime.disable().await;
         let result = (|| {
             if !self.live() {
@@ -282,17 +306,7 @@ pub fn register(
             if !pm.live() {
                 return;
             }
-            if !pm.system.load(Ordering::Acquire) {
-                if pm.runtime.suspended() {
-                    if pm.ops.power_event(2) != 0 {
-                        let _ = pm.runtime.request_resume();
-                    }
-                } else if pm.ops.power_event(0) == 0 {
-                    let _ = pm.runtime.request_idle();
-                } else {
-                    pm.runtime.mark_last_busy();
-                }
-            }
+            pm.poll_idle();
             drop(pm);
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(100).as_instant()).await;
         }
@@ -316,6 +330,7 @@ fn create(
         ops,
         runtime: RuntimePmDevice::new(name, Some(Arc::new(Runtime(weak.clone()))), parent, env),
         system: AtomicBool::new(false),
+        polling: AtomicBool::new(false),
         retired: AtomicBool::new(false),
         wake: IrqSafeSpinLock::new(None),
     });

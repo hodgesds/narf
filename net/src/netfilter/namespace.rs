@@ -113,7 +113,7 @@ pub enum NetfilterAuthorityError {
 
 impl NetfilterNamespace {
     fn new(id: u64) -> Self {
-        let (conntrack, conntrack6) = super::conntrack::tables(0);
+        let (conntrack, conntrack6) = super::conntrack::tables(id, 0);
         Self {
             id,
             filter: Filter::new(),
@@ -158,6 +158,7 @@ pub(crate) fn remove(id: u64) {
         gone.conntrack.clear();
         gone.conntrack6.clear();
     }
+    narf_lib::sysctl::conntrack::remove_namespace(id);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

@@ -605,11 +605,11 @@ async fn retire(o: &mut Owner) -> bool {
 /// generation reset in flight holds `CONTROL` and reports Busy.
 pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let _control = super::pm_lock(|| CONTROL.try_lock())?;
     let Some(owner) = OWNER.lock().clone() else {
         return Ok(());
     };
-    let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut o = super::pm_lock(|| owner.try_lock())?;
     if o.removed {
         return Ok(());
     }
@@ -617,7 +617,7 @@ pub(super) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
         return Err(DeviceSuspendError::DriverError);
     }
     if let Some(station) = o.station.clone() {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = super::pm_lock(|| station.try_lock())?;
         interface::retire(&station);
         if !radio.retire() {
             o.pinned = true;
@@ -658,7 +658,7 @@ pub(super) fn pm_resume_work(
         return Ok(None);
     };
     {
-        let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut o = super::pm_lock(|| owner.try_lock())?;
         if !o.suspended || o.removed {
             return Ok(None);
         }

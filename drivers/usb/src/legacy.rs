@@ -4344,8 +4344,15 @@ async fn unbind_drivers(
             crate::usb_port::remove_hub_ports(rec);
         }
     }
+    // The other devices keep reporting while a bind of this one runs into its
+    // deadlines.
+    crate::enumeration_wait::run(
+        crate::class_registry::wait_for_probes(controller.id, Some(slot)),
+        || pump_hid(bound),
+    )
+    .await;
     crate::class_registry::dispatch_unbind(controller.id, slot);
-    if let Some(rec) = &b.rec {
+    if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
         let _ = rec.release_drivers(|_, _| false);
     }
 }
@@ -4464,6 +4471,54 @@ async fn clear_translators(controller: &Arc<LegacyController>, bound: &BTreeMap<
     }
 }
 
+/// Take one report of every bound HID device and arm the next.
+fn pump_hid(bound: &mut BTreeMap<u8, Bound>) {
+    for b in bound.values_mut() {
+        if let Some((hid, dci)) = &mut b.hid {
+            let dci = *dci;
+            let mut buf = [0u8; 8];
+            match b.usb.poll_interrupt_in(dci, &mut buf) {
+                Ok(Some(n)) => {
+                    match hid {
+                        HidBinding::Keyboard(kbd) => {
+                            let mut report = [0u8; 8];
+                            report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
+                            kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
+                        }
+                        HidBinding::Mouse(mouse) => {
+                            mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
+                                &buf[..n.min(8)],
+                            ));
+                        }
+                    }
+                    let _ = b.usb.arm_interrupt_in(dci, 8);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = b.usb.arm_interrupt_in(dci, 8);
+                }
+            }
+        }
+    }
+}
+
+/// Send the lamps of every bound keyboard that wants them changed.
+async fn send_leds(bound: &mut BTreeMap<u8, Bound>) {
+    for b in bound.values_mut() {
+        let Some((HidBinding::Keyboard(kbd), _)) = &mut b.hid else {
+            continue;
+        };
+        if let Some(leds) = kbd.leds_due() {
+            // SET_REPORT, output report 0.
+            let interface = u16::from(kbd.interface_num);
+            let _ = b
+                .usb
+                .control_out(0x21, 0x09, 0x0200, interface, &[leds])
+                .await;
+        }
+    }
+}
+
 /// Detach one bound device and its subtree.
 async fn detach_bound(
     controller: &Arc<LegacyController>,
@@ -4500,43 +4555,8 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
         controller.ack_advance();
         controller.reap();
         // HID pump.
-        for b in bound.values_mut() {
-            if let Some((hid, dci)) = &mut b.hid {
-                let dci = *dci;
-                let mut buf = [0u8; 8];
-                match b.usb.poll_interrupt_in(dci, &mut buf) {
-                    Ok(Some(n)) => {
-                        match hid {
-                            HidBinding::Keyboard(kbd) => {
-                                let mut report = [0u8; 8];
-                                report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
-                                kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
-                            }
-                            HidBinding::Mouse(mouse) => {
-                                mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
-                                    &buf[..n.min(8)],
-                                ));
-                            }
-                        }
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                }
-                if let HidBinding::Keyboard(kbd) = hid {
-                    if let Some(leds) = kbd.leds_due() {
-                        // SET_REPORT, output report 0.
-                        let interface = u16::from(kbd.interface_num);
-                        let _ = b
-                            .usb
-                            .control_out(0x21, 0x09, 0x0200, interface, &[leds])
-                            .await;
-                    }
-                }
-            }
-        }
+        pump_hid(&mut bound);
+        send_leds(&mut bound).await;
         // The ports of a deauthorized or hub-less root hub, and disabled
         // ones, count as empty.
         let bus = crate::usbdev::legacy_busnum(controller.id);

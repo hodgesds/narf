@@ -76,9 +76,10 @@ field reach the Arg/Local, and the caller that passed the buffer, and reads see
 later stores to the descriptor (ACPICA `acpi_ds_init_buffer_field`). The field
 must fit the buffer, so a zero CreateField length or a field past the end fails
 with `OperandValue`. It is a temporary node owned by the creating method frame,
-deleted when that method returns or fails. A second live frame creating the
-same path fails with `TypeMismatch`, ACPICA's `AE_ALREADY_EXISTS`; NARF does
-not serialize methods. Method-local Names and path-bound fields still persist
+deleted when that method returns or fails. A second caller of a method that
+creates objects waits for the first (synchronization.md §3.2); a recursive call
+creating the same path fails with `TypeMismatch`, ACPICA's
+`AE_ALREADY_EXISTS`. Method-local Names and path-bound fields still persist
 across evaluations.
 
 Buffer construction uses `max(declared length, initializer byte count)` and

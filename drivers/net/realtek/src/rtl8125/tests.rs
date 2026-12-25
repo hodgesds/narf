@@ -613,6 +613,7 @@ fn with_test_nic(check: impl FnOnce(super::RtlNic) -> TestResult) -> TestResult 
         tx_ring,
         tx_pool: alloc::vec![buffer],
         tx: IrqSafeSpinLock::new(super::TxState::new().unwrap()),
+        tx_consumer: IrqSafeSpinLock::new(None),
         rx_ring,
         rx_pool: alloc::vec::Vec::new(),
         rx_head: IrqSafeSpinLock::new(0),
