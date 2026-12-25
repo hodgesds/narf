@@ -110,6 +110,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if ino == super::super::EXT2_ROOT_INO {
             return Err(FsError::OperationNotPermitted);
         }
+        // `ext4_set_context`: no DAX on an encrypted file.
+        if self.authoritative_inode(ino).await?.flags & narf_filesystem::FS_DAX_FL != 0 {
+            return Err(FsError::OperationNotSupported);
+        }
         let st = self.xattr_load(ino).await?;
         let entries = xattr::with_value(
             &st,

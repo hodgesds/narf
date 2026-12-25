@@ -2289,9 +2289,10 @@ pub fn alloc_user_frame() -> Result<PhysFrame, FrameAllocError> {
 /// Allocate one CPU-local `Movable` frame for a copy-on-write break, permitted
 /// to dip into the `min` reserve. See [`AllocContext::UserReserve`]: a CoW split
 /// is a legitimate write to a page the process already owns, so it must not be
-/// refused at the watermark and turned into a spurious SIGSEGV. Only
-/// `cow_split_on_write` uses this; every other user-backing fault stays on the
-/// reserve-respecting [`alloc_user_frame`].
+/// refused at the watermark and turned into a spurious SIGSEGV.
+/// `cow_split_on_write` takes its copy the same way, on the node the mapping's
+/// memory policy names (`mempolicy::alloc_cow_frame`); every other user-backing
+/// fault stays on the reserve-respecting [`alloc_user_frame`].
 pub fn alloc_user_frame_urgent() -> Result<PhysFrame, FrameAllocError> {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_alloc_caller(core::panic::Location::caller());
@@ -2491,9 +2492,14 @@ pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), 
 /// Allocate the page of a tmpfs file or a memfd. It is user memory: it leaves
 /// the kernel the `min` reserve, and the current task's memory cgroup is charged
 /// for it, as shmem. The caller zeroes it. A refusal has asked for reclaim, which
-/// [`crate::reclaim::wait_to_retry`] waits for.
-pub fn alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError> {
-    let frame = alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::UserUncharged)?;
+/// [`crate::reclaim::wait_to_retry`] waits for. `position` is the page's place
+/// in an interleave cycle, the inode number plus the page index, and `file`
+/// the policy the file has for it (Linux `shmem_get_pgoff_policy`).
+pub fn alloc_shmem_frame(
+    file: Option<crate::RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    let frame = crate::mempolicy::alloc_shmem_frame(file, position)?;
     if let Err(error) = charge_shmem_frame_to_current(frame, 0) {
         free_frame(frame);
         return Err(error);
@@ -3450,10 +3456,11 @@ fn alloc_frame_on_strict_inner(
     ctx: AllocContext,
     charge: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
-    reserve_permits(ctx, node)?;
+    let zone = strict_zone(node);
+    reserve_permits_zoned(ctx, node, zone)?;
     let charge_ctx = if charge { ctx } else { AllocContext::Kernel };
     let charged = charge_user_alloc(charge_ctx, node, PAGE_SIZE)?;
-    let r = buddy_alloc_frame_on_strict(node, preferred);
+    let r = buddy_alloc_frame_on_strict(node, preferred, zone);
     commit_user_charge(charged, &r, PAGE_SIZE);
     if r.is_err() {
         // A strict-node miss may be local fragmentation rather than global
@@ -3463,23 +3470,47 @@ fn alloc_frame_on_strict_inner(
     r
 }
 
-/// Strict per-node buddy allocation: only `node`'s zone is consulted.
+/// The zone a request for `node` alone begins with: the default one, or Dma32
+/// on a node whose memory is all below 4 GiB. A policy may name just that node,
+/// and its memory is then not the low end of anything (Linux
+/// `setup_per_zone_lowmem_reserve` counts the higher zones of the same node).
+pub(crate) fn strict_zone(node: usize) -> buddy::Zone {
+    let only_low = node_zone_total(node, buddy::Zone::Normal) == 0
+        && node_zone_total(node, buddy::Zone::Dma32) != 0;
+    if only_low {
+        buddy::Zone::Dma32
+    } else {
+        default_zone()
+    }
+}
+
+/// Strict per-node buddy allocation: only `node` is consulted, `first` and then
+/// the zone below it, as Linux walks one node's part of the zonelist. Dma32
+/// keeps its reserve for 32-bit devices when it is the second choice.
 fn buddy_alloc_frame_on_strict(
     node: usize,
     preferred: usize,
+    first: buddy::Zone,
 ) -> Result<PhysFrame, FrameAllocError> {
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return Err(FrameAllocError::Uninitialised);
     }
-    let zone = if ALLOC.numa_aware.load(Ordering::Acquire) {
+    let node = if ALLOC.numa_aware.load(Ordering::Acquire) {
         node.min(MAX_NUMA_NODES - 1)
     } else if node == 0 {
         0
     } else {
         return Err(FrameAllocError::Exhausted);
     };
-    let frame = alloc_order0_on(zone, default_zone()).ok_or(FrameAllocError::Exhausted)?;
-    account_numa_allocation(preferred, zone, 1);
+    let mut frame = alloc_order0_on(node, first);
+    if frame.is_none()
+        && first == buddy::Zone::Normal
+        && !crate::reclaim::dma32_leg_blocked_by_reserve(0)
+    {
+        frame = alloc_order0_on(node, buddy::Zone::Dma32);
+    }
+    let frame = frame.ok_or(FrameAllocError::Exhausted)?;
+    account_numa_allocation(preferred, node, 1);
     Ok(frame)
 }
 

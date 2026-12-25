@@ -1929,6 +1929,16 @@ impl Backend for Hardware {
             .tx_sequence
             .take_ap_ack()
     }
+    fn give_up_management_ack(&mut self) -> Result<(), Error> {
+        let now = self.now_ns();
+        self.owner
+            .storage
+            .as_mut()
+            .ok_or(Error::Busy)?
+            .tx_sequence
+            .give_up_management_ack(now);
+        Ok(())
+    }
     fn arm_p2p_management(
         &mut self,
         vif: crate::mt7921::vif_slots::Vif,

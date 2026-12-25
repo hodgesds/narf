@@ -25,18 +25,23 @@
 //! con_font_op`, `drivers/tty/vt/vc_screen.c`.
 //!
 //! LINUX-GAP: NARF's console driver has no loadable font, so every font
-//! operation ends where dummycon's does (-ENOSYS); `/dev/vcs*` exist for
-//! allocated VTs but are not connected to the text the framebuffer console
-//! keeps for each VT, so they read as empty.
+//! operation ends where dummycon's does (-ENOSYS). `/dev/vcs*` show the text the
+//! framebuffer console keeps for each VT, and are empty without one. Its cells
+//! are one byte and have no attributes: every attribute reads as 0x07, and a
+//! written one is ignored. They send no `SIGIO`.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::console_tty::{vt_perm, TtyPort};
+use crate::console_tty::{is_callers_ctty, vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
+pub(crate) const KDGETLED: u32 = 0x4B31;
+pub(crate) const KDSETLED: u32 = 0x4B32;
 pub(crate) const KDGKBTYPE: u32 = 0x4B33;
 pub(crate) const KDGKBENT: u32 = 0x4B46;
 pub(crate) const KDSKBENT: u32 = 0x4B47;
@@ -46,9 +51,22 @@ pub(crate) const KDGKBDIACR: u32 = 0x4B4A;
 pub(crate) const KDSKBDIACR: u32 = 0x4B4B;
 pub(crate) const KDGKBMETA: u32 = 0x4B62;
 pub(crate) const KDSKBMETA: u32 = 0x4B63;
+pub(crate) const KDGKBLED: u32 = 0x4B64;
+pub(crate) const KDSKBLED: u32 = 0x4B65;
 pub(crate) const KDFONTOP: u32 = 0x4B72;
 pub(crate) const KDGKBDIACRUC: u32 = 0x4BFA;
 pub(crate) const KDSKBDIACRUC: u32 = 0x4BFB;
+
+/// `VT_GETHIFONTMASK`, `VT_SETACTIVATE`, `VT_GETCONSIZECSRPOS`.
+const VT_GETHIFONTMASK: u32 = 0x560D;
+const VT_SETACTIVATE: u32 = 0x560F;
+const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
+/// `KIOCSOUND`, `KDMKTONE`.
+const KIOCSOUND: u32 = 0x4B2F;
+const KDMAPDISP: u32 = 0x4B3C;
+const KDUNMAPDISP: u32 = 0x4B3D;
+const KDMKTONE: u32 = 0x4B30;
+const TIOCLINUX: u32 = 0x541C;
 
 /// `KB_101`.
 const KB_101: u8 = 0x02;
@@ -78,6 +96,109 @@ fn conv_uni_to_8bit(uni: u32) -> u8 {
     }
 }
 
+/// More of `vt_ioctl` and `vt_k_ioctl`, on `vt` through a file of `port`.
+fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64, FsError> {
+    match cmd {
+        // `kd_mksound` on a machine without a speaker.
+        KIOCSOUND | KDMKTONE | VT_SETACTIVATE if !vt_perm(port) => {
+            Err(FsError::OperationNotPermitted)
+        }
+        KIOCSOUND | KDMKTONE => Ok(0),
+        // `struct vt_setactivate { unsigned int console; struct vt_mode mode; }`.
+        VT_SETACTIVATE => {
+            let mut raw = [0u8; 12];
+            // SAFETY: `arg` is the caller's `struct vt_setactivate *`.
+            unsafe { copy_in(arg, &mut raw)? };
+            let console = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if !(1..=crate::vt::MAX_VT).contains(&console) {
+                return Err(FsError::NoDeviceAddress);
+            }
+            let signal = |at: usize| i16::from_ne_bytes([raw[at], raw[at + 1]]);
+            let mode = crate::vt::VtMode {
+                mode: raw[4],
+                waitv: raw[5],
+                relsig: signal(6),
+                acqsig: signal(8),
+                frsig: 0,
+            };
+            // Any mode will do here, unlike for VT_SETMODE.
+            crate::vt::set_any_mode(console, mode);
+            crate::vt::activate(console)
+                .map(|()| 0)
+                .map_err(|()| FsError::InvalidData)
+        }
+        // Fonts have at most 256 characters.
+        VT_GETHIFONTMASK => {
+            // SAFETY: `arg` is the caller's `unsigned short *`.
+            unsafe { copy_out(arg, &0u16.to_ne_bytes())? };
+            Ok(0)
+        }
+        // `struct vt_consizecsrpos { __u16 con_rows, con_cols, csr_row, csr_col; }`.
+        VT_GETCONSIZECSRPOS => {
+            let (cols, rows, (x, y)) = match narf_console::vt_text(vt) {
+                Some(text) => (text.cols, text.rows, text.cursor),
+                None => {
+                    let size = port.winsize();
+                    (u32::from(size.cols), u32::from(size.rows), (0, 0))
+                }
+            };
+            let mut raw = [0u8; 8];
+            for (field, value) in raw.chunks_exact_mut(2).zip([rows, cols, y, x]) {
+                field.copy_from_slice(&(value as u16).to_ne_bytes());
+            }
+            // SAFETY: `arg` is the caller's `struct vt_consizecsrpos *`.
+            unsafe { copy_out(arg, &raw)? };
+            Ok(0)
+        }
+        TIOCLINUX => tioclinux(port, arg),
+        // "This could be easily finished."
+        KDMAPDISP | KDUNMAPDISP => Err(FsError::InvalidData),
+        _ => Err(FsError::Unsupported),
+    }
+}
+
+/// `tioclinux`: what the byte at `arg` says.
+///
+/// There is never a selection, so there is nothing to paste, and the console keeps
+/// no lines to scroll back to, as fbcon.
+///
+/// LINUX-GAP: TIOCL_SETSEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT and
+/// TIOCL_BLANKSCREEN are -EINVAL, and the screen is never blank.
+fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
+    if !is_callers_ctty(port) && !crate::caller_capable(CAP_SYS_ADMIN) {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let mut code = [0u8; 1];
+    // SAFETY: `arg` is the caller's `char *`.
+    unsafe { copy_in(arg, &mut code)? };
+    let read = |at: usize, buf: &mut [u8]| {
+        // SAFETY: the parameter is in the same structure of the caller's.
+        unsafe { copy_in(arg.wrapping_add(at), buf) }
+    };
+    let answer = match code[0] {
+        // TIOCL_PASTESEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT.
+        3 | 5 | 11 if !crate::caller_capable(CAP_SYS_ADMIN) => {
+            return Err(FsError::OperationNotPermitted);
+        }
+        3 => return Ok(0),
+        // TIOCL_SETVESABLANK, TIOCL_SCROLLCONSOLE.
+        10 => return read(1, &mut [0; 1]).map(|_| 0),
+        13 => return read(4, &mut [0; 4]).map(|_| 0),
+        // TIOCL_GETSHIFTSTATE.
+        6 => crate::vt::shift_state(),
+        // TIOCL_GETMOUSEREPORTING, TIOCL_GETKMSGREDIRECT: neither is on.
+        7 | 17 => 0,
+        // TIOCL_GETFGCONSOLE counts from 0.
+        12 => return Ok(u64::from(crate::vt::active_vt() - 1)),
+        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN, TIOCL_GETBRACKETEDPASTE.
+        4 | 15 | 16 => return Ok(0),
+        _ => return Err(FsError::InvalidData),
+    };
+    // SAFETY: the answer goes where the subcode was.
+    unsafe { copy_out(arg, &[answer])? };
+    Ok(0)
+}
+
 /// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`, on
 /// `vt` through a file of `port`.
 pub(crate) fn vt_keyboard_ioctl(
@@ -103,6 +224,25 @@ pub(crate) fn vt_keyboard_ioctl(
         KDSKBMETA => crate::vt::set_kbd_meta(vt, arg as u32)
             .map(|()| 0)
             .map_err(|()| FsError::InvalidData),
+        // `vt_do_kdskled`: the lock flags of the VT, and the lamps.
+        KDGKBLED | KDGETLED => {
+            let flags = if cmd == KDGKBLED {
+                crate::vt::kbd_lock_flags(vt)
+            } else {
+                crate::vt::kbd_lamps()
+            };
+            // SAFETY: `arg` is the caller's `char *`.
+            unsafe { copy_out(arg, &[flags])? };
+            Ok(0)
+        }
+        KDSKBLED | KDSETLED if !vt_perm(port) => Err(FsError::OperationNotPermitted),
+        KDSKBLED => crate::vt::set_kbd_lock_flags(vt, arg)
+            .map(|()| 0)
+            .map_err(|()| FsError::InvalidData),
+        KDSETLED => {
+            crate::vt::set_kbd_lamps(vt, arg);
+            Ok(0)
+        }
         // `vt_do_kdsk_ioctl`: `struct kbentry { u8 kb_table, kb_index; u16
         // kb_value; }`.
         KDGKBENT | KDSKBENT => {
@@ -237,7 +377,7 @@ pub(crate) fn vt_keyboard_ioctl(
             Ok(0)
         }
         KDFONTOP => font_op(port, vt, arg),
-        _ => Err(FsError::Unsupported),
+        _ => vt_screen_ioctl(port, vt, cmd, arg),
     }
 }
 
@@ -354,22 +494,225 @@ pub(crate) fn vcs_names() -> Vec<alloc::string::String> {
     out
 }
 
-/// A `/dev/vcs*` node.
+/// A `/dev/vcs*` node, or a file that is open on it.
 #[derive(Debug)]
 pub(crate) struct DevVcs {
-    pub(crate) kind: VcsKind,
-    pub(crate) vt: u32,
+    kind: VcsKind,
+    vt: u32,
+    /// `vcs_poll_data::event` of an open file: the generation of the text
+    /// (`narf_console::vt_text_generation`) that was read last. [`UNPOLLED`]
+    /// until the first poll, which reports a change for want of knowing better.
+    seen: AtomicU64,
+}
+
+/// See [`DevVcs::seen`]. Neither is a generation, which has 32 bits.
+const UNPOLLED: u64 = u64::MAX;
+const UNSEEN: u64 = 1 << 32;
+
+/// Bytes in front of the cells of `/dev/vcsa*`: rows, columns, and the cursor's
+/// column and row.
+const VCSA_HEADER: usize = 4;
+
+impl DevVcs {
+    pub(crate) const fn new(kind: VcsKind, vt: u32) -> Self {
+        Self {
+            kind,
+            vt,
+            seen: AtomicU64::new(UNPOLLED),
+        }
+    }
+
+    /// `vcs_vc`: the VT, for minor 0 the one in the foreground now. A VT that was
+    /// forgotten since the open has nothing to show.
+    fn vt(&self) -> Result<u32, FsError> {
+        match self.vt {
+            0 => Ok(crate::vt::active_vt()),
+            vt if crate::vt::is_allocated(vt) => Ok(vt),
+            _ => Err(FsError::NoDeviceAddress),
+        }
+    }
+
+    /// `vcs_size`: how long the file is now. Empty without a framebuffer
+    /// console.
+    fn size(&self) -> usize {
+        let cells = narf_console::vt_text_size().map(|(cols, rows)| cols as usize * rows as usize);
+        match (cells, self.kind) {
+            (None, _) => 0,
+            (Some(cells), VcsKind::Text) => cells,
+            (Some(cells), VcsKind::Unicode) => cells * 4,
+            (Some(cells), VcsKind::Attr) => VCSA_HEADER + cells * 2,
+        }
+    }
+
+    /// The file of VT `vt` as it is now: [`Self::size`] bytes.
+    fn contents(&self, vt: u32) -> Vec<u8> {
+        let Some(text) = narf_console::vt_text(vt) else {
+            return Vec::new();
+        };
+        let chars = text.chars.iter().map(|&c| if c == 0 { b' ' } else { c });
+        match self.kind {
+            VcsKind::Text => chars.collect(),
+            VcsKind::Unicode => chars.flat_map(|c| u32::from(c).to_ne_bytes()).collect(),
+            VcsKind::Attr => {
+                let clamp = |n: u32| n.min(0xFF) as u8;
+                let (col, row) = text.cursor;
+                [text.rows, text.cols, col, row]
+                    .map(clamp)
+                    .into_iter()
+                    .chain(chars.flat_map(|c| [c, 0x07]))
+                    .collect()
+            }
+        }
+    }
+
+    /// `vcs_write` of `buf` at `offset`, which is not past the end of a file of
+    /// `size` bytes, to VT `vt`.
+    fn store(&self, vt: u32, size: usize, offset: usize, buf: &[u8]) -> usize {
+        let buf = &buf[..buf.len().min(size - offset)];
+        if self.kind == VcsKind::Text {
+            narf_console::write_vt_text(vt, offset, buf);
+            return buf.len();
+        }
+        let at = |pos: usize| pos.checked_sub(offset).and_then(|i| buf.get(i)).copied();
+        // The size of the screen cannot be written. The cursor can, but not
+        // through the file of the VT in the foreground (`!viewed`).
+        if self.vt != 0 && (at(2).is_some() || at(3).is_some()) {
+            if let Some(text) = narf_console::vt_text(vt) {
+                let col = at(2).map_or(text.cursor.0, u32::from);
+                let row = at(3).map_or(text.cursor.1, u32::from);
+                narf_console::set_vt_cursor(vt, col, row);
+            }
+        }
+        // The characters are at the even offsets.
+        let first = offset.max(VCSA_HEADER).next_multiple_of(2);
+        let cells: Vec<u8> = (first..offset + buf.len())
+            .step_by(2)
+            .filter_map(at)
+            .collect();
+        if !cells.is_empty() {
+            narf_console::write_vt_text(vt, (first - VCSA_HEADER) / 2, &cells);
+        }
+        buf.len()
+    }
 }
 
 impl FileOps for DevVcs {
-    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // The VT's text is out of reach here (module LINUX-GAP).
-        Box::pin(async { Ok(0) })
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::new(Self::new(self.kind, self.vt)))
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // `vcs_write` stops at the end of the screen, which is 0 bytes here.
-        Box::pin(async { Ok(0) })
+    /// `vcs_poll`: `POLLPRI` when the text changed since it was read, or was never
+    /// read, and `POLLHUP` once the VT is forgotten. There is always something to
+    /// read and room to write.
+    fn poll_readiness(&self) -> u32 {
+        const DEFAULT: u32 = crate::POLL_IN | crate::POLL_OUT;
+        let seen =
+            match self
+                .seen
+                .compare_exchange(UNPOLLED, UNSEEN, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => UNSEEN,
+                Err(seen) => seen,
+            };
+        if self.vt().is_err() {
+            DEFAULT | crate::POLL_ERR | crate::POLL_HUP
+        } else if seen != u64::from(narf_console::vt_text_generation(self.vt)) {
+            DEFAULT | crate::POLL_PRI
+        } else {
+            DEFAULT
+        }
+    }
+
+    fn readiness_notifies(&self) -> bool {
+        true
+    }
+
+    fn arm_readiness(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        Some(narf_console::VT_TEXT_WAIT.arm(id, interest, waker, || self.poll_readiness()))
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        Some(
+            narf_console::VT_TEXT_WAIT
+                .arm_persistent(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    fn disarm_readiness(&self, id: u64) -> bool {
+        narf_console::VT_TEXT_WAIT.disarm(id);
+        true
+    }
+
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            // "To use a u32 at a time, position and count have to be aligned."
+            if self.kind == VcsKind::Unicode && (offset | buf.len() as u64) & 3 != 0 {
+                return Err(FsError::InvalidData);
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.seen.load(Ordering::Acquire) != UNPOLLED {
+                let now = narf_console::vt_text_generation(self.vt);
+                self.seen.store(u64::from(now), Ordering::Release);
+            }
+            let contents = self.contents(self.vt()?);
+            let rest = usize::try_from(offset)
+                .ok()
+                .and_then(|at| contents.get(at..))
+                .unwrap_or(&[]);
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        })
+    }
+
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            if self.kind == VcsKind::Unicode {
+                return Err(FsError::OperationNotSupported);
+            }
+            let vt = self.vt()?;
+            let size = self.size();
+            match usize::try_from(offset) {
+                Ok(at) if at <= size => Ok(self.store(vt, size, at, buf)),
+                _ => Err(FsError::InvalidData),
+            }
+        })
+    }
+
+    /// `vcs_lseek`: `fixed_size_llseek` over what the file holds now, for its
+    /// size is not in its inode.
+    fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {
+        const ENXIO: i64 = 6;
+        const EINVAL: i64 = 22;
+        if self.vt().is_err() {
+            return Some(Err(ENXIO));
+        }
+        let size = self.size() as i64;
+        let to = match whence {
+            0 => Some(offset),
+            1 => i64::try_from(pos)
+                .ok()
+                .and_then(|pos| pos.checked_add(offset)),
+            2 => size.checked_add(offset),
+            _ => None,
+        };
+        Some(
+            to.filter(|to| (0..=size).contains(to))
+                .map(|to| to as u64)
+                .ok_or(EINVAL),
+        )
     }
 
     fn stat(&self) -> Stat {

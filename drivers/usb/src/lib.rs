@@ -549,16 +549,14 @@ async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
 async fn device_stays(
     controller: &xhci::Xhci,
     root_port: u8,
-    route: u32,
+    route: xhci::Route,
     reconnected: bool,
 ) -> bool {
     let Some(slot) = controller.slot_for_route(root_port, route) else {
         return false;
     };
-    enumeration_wait::run(usbdev::still_there(controller, slot, reconnected), || {
-        pump_bound_devices(controller);
-    })
-    .await
+    let asked = alloc::boxed::Box::pin(usbdev::still_there(controller, slot, reconnected));
+    enumeration_wait::run(asked, || pump_bound_devices(controller)).await
 }
 
 /// Retry interval for a controller reset that could not run.
@@ -679,6 +677,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         last_epoch,
                         epoch
                     );
+                    usb_authorization::controller_reset(c.id());
                     attach::detach_all_bindings(c.id());
                     claimed_root = 0;
                     root_fail_count = [0u8; 128];
@@ -693,12 +692,20 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // Acknowledge every root port's change bits (Linux: the hub
             // driver's ClearPortFeature(C_*) → `xhci_clear_port_change_bit`)
             // so the next change raises a new Port Status Change Event.
+            // Claimed ports with a new connection: their device may have been
+            // replaced before the port was seen empty.
             let mut reconnected_root: u128 = 0;
             for p in 1..=c.max_ports() {
                 let acked = c.ack_root_port_changes(p);
                 usb_port::note_root_changes(c, p, acked);
-                if acked & xhci::op::PORTSC_CSC != 0 {
-                    reconnected_root |= 1u128 << (p as u32 & 127);
+                if acked & xhci::PORTSC_CSC == 0 {
+                    continue;
+                }
+                let bit = 1u128 << (p as u32 & 127);
+                if claimed_root & bit == 0 {
+                    usb_authorization::root_port_changed(c.id(), p);
+                } else {
+                    reconnected_root |= bit;
                 }
             }
             let mut connected_root: alloc::vec::Vec<u8> =
@@ -746,6 +753,9 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     root_fail_count[(p as usize) & 127] = 0;
                 }
             }
+            // A port without a device keeps no decision, whether its last
+            // device was attached or not.
+            usb_authorization::root_ports_seen(c.id(), &connected_root);
             // A written `disable` switches its port's power once the
             // child is gone (usb_port).
             usb_port::apply_root_power(c).await;
@@ -854,6 +864,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         usb_port::note_attempt_root(c, p, true);
                     }
                     AttachOutcome::UnknownClass => {
+                        usb_authorization::attach_failed((c.id(), p, 0));
                         usb_port::note_attempt_root(c, p, false);
                         let before = root_fail_count[pi];
                         root_fail_count[pi] = enumeration_wait::charge_failure(
@@ -892,7 +903,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // cycle. Snapshot the (route, tier, root_port, hub_slot,
             // num_ports) tuples up front so the registry lock isn't
             // held across the per-port enumeration attempts.
-            let walks: alloc::vec::Vec<(u32, u32, u8, u8, u8, u64)> = {
+            let walks: alloc::vec::Vec<(xhci::Route, u32, u8, u8, u8, u64)> = {
                 let g = hubs.lock();
                 g.iter()
                     .map(|h| {
@@ -979,6 +990,12 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         }
                     }
                 }
+                usb_authorization::hub_ports_seen(
+                    c.id(),
+                    (*root_port, *route, *tier),
+                    *num_ports,
+                    &connected,
+                );
                 if cleared_bits != 0 {
                     let mut g = hubs.lock();
                     if let Some(h) = g.get_mut(idx) {
@@ -1047,6 +1064,11 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                             usb_port::note_attempt(port_id, dp, true);
                         }
                         AttachOutcome::UnknownClass => {
+                            usb_authorization::attach_failed((
+                                c.id(),
+                                *root_port,
+                                xhci::Topology::for_downstream(*route, *tier, dp).route_string,
+                            ));
                             usb_port::note_attempt(port_id, dp, false);
                             let fails = hub_fail_count.entry((*hub_slot, dp)).or_insert(0);
                             let before = *fails;

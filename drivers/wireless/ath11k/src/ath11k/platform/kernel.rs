@@ -7,7 +7,6 @@
 pub use narf_console::Writer as Console;
 pub use narf_lib::mutex::{Mutex, MutexGuard};
 pub use narf_lib::sync::IrqSafeSpinLock;
-pub use narf_scheduler::block_on_spin;
 
 /// Synchronous hardware delay that keeps the kernel's sleep pumps (console,
 /// framebuffer, cursor) ticking.

@@ -2690,6 +2690,7 @@ dependencies = [
  "narf-aml",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-driver-runtime",
  "narf-drivers",
@@ -2699,6 +2700,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-regulator",
  "narf-scheduler",
  "narf-time",
 ]

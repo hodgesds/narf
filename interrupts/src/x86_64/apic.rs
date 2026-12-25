@@ -772,6 +772,12 @@ impl narf_time::clockevent::ClockEvent for LapicClockEvent {
             narf_time::set_periodic_tick_wanted(cpu, !stop_tick);
             if !stop_tick && was_stopped {
                 TICK_NEXT[cpu].store(now.saturating_add(period), Ordering::Relaxed);
+            } else if stop_tick && !was_stopped {
+                let ahead = TICK_NEXT[cpu].load(Ordering::Relaxed).saturating_sub(now);
+                narf_time::clockevent::note_last_tick(
+                    cpu,
+                    narf_time::monotonic_ns().saturating_add(narf_time::cycles_to_ns(ahead)),
+                );
             }
             TSC_SCHED_DEADLINE[cpu].store(budget_deadline.unwrap_or(u64::MAX), Ordering::Relaxed);
             let periodic = if stop_tick {

@@ -18,7 +18,7 @@ use crate::usb_authorization::{self, Job};
 use crate::usb_intf;
 use crate::usb_sysfs::{self, publish_device_at, publish_interfaces, publish_root_hub_at};
 use crate::usbdev::{self, Owner, RootHub, UsbDev, UsbDevSpec};
-use crate::xhci::PortSpeed;
+use crate::xhci::{PortSpeed, Topology};
 use crate::{usb_power, usb_sysfs_ext};
 
 const PCI: &str = "devices/pci0000:c6/0000:c6:00.4";
@@ -321,4 +321,169 @@ fn smoke_usb_authorization_deauthorize_keeps_devnum() -> TestResult {
 kernel_test_in!(
     "drivers/usb/authorization",
     smoke_usb_authorization_deauthorize_keeps_devnum
+);
+
+/// Bus 7 with the policy "no new device", after a device was approved at
+/// root port 1.
+fn approved_then_closed() -> Result<Arc<UsbDev>, &'static str> {
+    reset();
+    root_hub();
+    let dev = device(5, 0);
+    if !usb_authorization::admit(7, (CONTROLLER, 1, 0), &dev.descriptor)
+        || !usb_authorization::confirm(&dev)
+    {
+        return Err("an open bus approves a device");
+    }
+    let rh = alloc::format!("{PCI}/usb7");
+    store(&rh, "authorized_default", "0").map_err(|_| "authorized_default=0 refused")?;
+    Ok(dev)
+}
+
+/// An approval ends with its device: when the port is seen empty, reports a
+/// connect change, or the attach failed. Until then a device enumerated
+/// again in its place keeps it.
+fn an_approval_ends_with_its_device() -> TestResult {
+    let loc = (CONTROLLER, 1, 0);
+    let ends: [(fn(), &'static str); 4] = [
+        (
+            || usb_authorization::root_ports_seen(CONTROLLER, &[2]),
+            "an empty root port kept an approval",
+        ),
+        (
+            || usb_authorization::root_port_changed(CONTROLLER, 1),
+            "a connect change kept an approval",
+        ),
+        (
+            || usb_authorization::attach_failed((CONTROLLER, 1, 0)),
+            "a failed attach kept an approval",
+        ),
+        (
+            || usb_authorization::__port_disconnected_for_test(CONTROLLER, 1, 0),
+            "an unplug kept an approval",
+        ),
+    ];
+    for (end, why) in ends {
+        let dev = match approved_then_closed() {
+            Ok(dev) => dev,
+            Err(e) => return verdict(Err(e)),
+        };
+        usb_authorization::root_ports_seen(CONTROLLER, &[1]);
+        if !usb_authorization::admit(7, loc, &dev.descriptor) {
+            return verdict(Err("a device enumerated again in place lost its approval"));
+        }
+        end();
+        if usb_authorization::admit(7, loc, &dev.descriptor) {
+            return verdict(Err(why));
+        }
+    }
+    verdict(Ok(()))
+}
+kernel_test_in!(
+    "drivers/usb/authorization",
+    an_approval_ends_with_its_device
+);
+
+/// A refusal survives a failed attach, so a retry is refused too.
+fn a_refusal_survives_a_failed_attach() -> TestResult {
+    reset();
+    root_hub();
+    let loc = (CONTROLLER, 1, 0);
+    let dev = device(5, 0);
+    let _ = usb_authorization::admit(7, loc, &dev.descriptor);
+    usb_authorization::__request_for_test(loc, false);
+    usb_authorization::attach_failed(loc);
+    let refused = !usb_authorization::admit(7, loc, &dev.descriptor);
+    verdict(if refused {
+        Ok(())
+    } else {
+        Err("a refused device was admitted at the next attempt")
+    })
+}
+kernel_test_in!(
+    "drivers/usb/authorization",
+    a_refusal_survives_a_failed_attach
+);
+
+/// `descriptors_changed`: after a controller reset an approval holds for
+/// the device it was given to and for no other.
+fn a_controller_reset_keeps_approvals_by_device() -> TestResult {
+    let loc = (CONTROLLER, 1, 0);
+    // Same device; another product; another serial number.
+    for (product, serial, expected) in [
+        (0x0407u16, None, true),
+        (0x0408, None, false),
+        (0x0407, Some("2"), false),
+    ] {
+        let dev = match approved_then_closed() {
+            Ok(dev) => dev,
+            Err(e) => return verdict(Err(e)),
+        };
+        usb_authorization::controller_reset(CONTROLLER);
+        // Ports read empty and changed for a while after a reset, and the
+        // first attempt at the device may fail.
+        usb_authorization::root_ports_seen(CONTROLLER, &[]);
+        usb_authorization::root_port_changed(CONTROLLER, 1);
+        usb_authorization::attach_failed(loc);
+        let configs = dev.configs.clone();
+        let mut descriptor = dev.descriptor;
+        descriptor[10..12].copy_from_slice(&product.to_le_bytes());
+        usbdev::__reset_for_test();
+        let mut now = usbdev::__spec_for_test(UsbDevSpec {
+            controller: CONTROLLER,
+            slot: 3,
+            busnum: 7,
+            devnum: 6,
+            root_port: 1,
+            route: 0,
+            devpath: String::from("1"),
+            speed: PortSpeed::High,
+            descriptor,
+            configs,
+            config: 0,
+        });
+        now.serial = serial.map(String::from);
+        let _ = usb_authorization::admit(7, loc, &descriptor);
+        let now = usbdev::__insert_dev_for_test(now);
+        if usb_authorization::confirm(&now) != expected
+            || usb_authorization::authorized(loc) != expected
+        {
+            return verdict(Err("wrong answer for a device found after a reset"));
+        }
+    }
+    verdict(Ok(()))
+}
+kernel_test_in!(
+    "drivers/usb/authorization",
+    a_controller_reset_keeps_approvals_by_device
+);
+
+/// An empty hub port keeps no decision; its neighbours keep theirs, also
+/// where the controller's route string has one digit for several ports.
+fn hub_port_decisions_end_with_their_devices() -> TestResult {
+    reset();
+    root_hub();
+    let none = [0u8; 18];
+    let far = |port| Topology::for_downstream(0, 0, port).route_string;
+    for route in [0x1, 0x2, 0x12, far(15), far(16)] {
+        let _ = usb_authorization::admit(7, (CONTROLLER, 1, route), &none);
+    }
+    let rh = alloc::format!("{PCI}/usb7");
+    if store(&rh, "authorized_default", "0").is_err() {
+        return verdict(Err("authorized_default=0 refused"));
+    }
+    // A hub on root port 1 with 16 ports; ports 1 and 15 are in use.
+    usb_authorization::hub_ports_seen(CONTROLLER, (1, 0, 0), 16, &[1, 15]);
+    let ask = |route| usb_authorization::admit(7, (CONTROLLER, 1, route), &none);
+    let r = if !ask(0x1) || !ask(far(15)) {
+        Err("a port in use lost its decision")
+    } else if ask(0x2) || ask(0x12) || ask(far(16)) {
+        Err("an empty port, or what was below it, kept a decision")
+    } else {
+        Ok(())
+    };
+    verdict(r)
+}
+kernel_test_in!(
+    "drivers/usb/authorization",
+    hub_port_decisions_end_with_their_devices
 );

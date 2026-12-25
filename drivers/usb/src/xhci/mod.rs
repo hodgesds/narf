@@ -217,7 +217,7 @@ const USBSTS_CNR: u32 = 1 << 11; // Controller Not Ready
 
 // PORTSC bits (§5.4.8).
 const PORTSC_CCS: u32 = 1 << 0; // Current Connect Status (RO)
-const PORTSC_PED: u32 = 1 << 1; // Port Enabled / Disabled (RW1C)
+pub(crate) const PORTSC_PED: u32 = 1 << 1; // Port Enabled / Disabled (RW1C)
 /// PORTSC.PLS — Port Link State, bits 5..8.
 const PORTSC_PLS_MASK: u32 = 0xF << 5;
 /// PORTSC.PP — Port Power, bit 9.
@@ -225,7 +225,7 @@ const PORTSC_PP: u32 = 1 << 9;
 /// PORTSC change bits at [17..23] are RW1C — preserve the RO/RW
 /// fields below them when writing back.
 const PORTSC_CHG_MASK: u32 = 0x00FE_0000;
-const PORTSC_CSC: u32 = 1 << 17; // Connect Status Change (RW1C)
+pub(crate) const PORTSC_CSC: u32 = 1 << 17; // Connect Status Change (RW1C)
 const PORTSC_PEC: u32 = 1 << 18; // Port Enable Change (RW1C)
 const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 
@@ -350,6 +350,24 @@ const TIMEOUT_REPORT_LIMIT: u32 = 16;
 pub const USB_REQ_GET_DESCRIPTOR: u8 = 6;
 const USB_DESC_TYPE_DEVICE: u8 = 1;
 
+/// The way from a root port to a device behind hubs. Bits 0 to 19 are the
+/// xHCI route string, four bits for the port on each hub. It says 15 for
+/// every port from 15 up, so bits 20 to 59 hold what each of the five port
+/// numbers has above that, and two ports of a hub never have the same route.
+pub type Route = u64;
+
+/// The part of a [`Route`] that the controller gets.
+pub const ROUTE_STRING_MASK: Route = 0x000F_FFFF;
+
+/// The hub port that `route` takes at `tier` (0 at the root port), or 0.
+pub const fn route_port(route: Route, tier: u32) -> u8 {
+    if tier >= 5 {
+        return 0;
+    }
+    let digit = (route >> (4 * tier)) & 0xF;
+    (digit + ((route >> (20 + 8 * tier)) & 0xFF)) as u8
+}
+
 /// Per xHCI 1.2 §4.5.2 / §6.2.2: bus topology hint passed to
 /// `address_device_with` so the controller can route through one or
 /// more USB hubs to reach a downstream device. Construct via
@@ -360,8 +378,8 @@ pub struct Topology {
     /// xHCI 1.2 §4.5.2 "Route String": packed 4-bit hop sequence
     /// from the root downwards. Tier 1 hub port goes in bits[3:0],
     /// tier 2 in bits[7:4], etc., up to 5 tiers (20 bits). 0 for a
-    /// device on the root hub.
-    pub route_string: u32,
+    /// device on the root hub. See [`Route`] for what lies above.
+    pub route_string: Route,
     /// Slot ID of the parent high-speed hub when this is a low- or
     /// full-speed device behind it (§6.2.2 dword2[7:0]). 0 for HS+
     /// devices or devices on the root hub.
@@ -394,19 +412,20 @@ impl Topology {
     /// matter when stepping LS/FS through an HS hub). Callers that
     /// know they're addressing an LS/FS device should override
     /// those fields manually.
-    pub const fn for_downstream(parent_route: u32, parent_tier: u32, hub_port: u8) -> Self {
+    pub const fn for_downstream(parent_route: Route, parent_tier: u32, hub_port: u8) -> Self {
         // Append `hub_port` to the next 4-bit nibble. xHCI clamps
         // the route string at 20 bits (5 hubs); ports >15 must be
         // encoded as 15 per §4.5.2.
-        let port4 = if hub_port > 15 {
-            15u32
+        let digit = if hub_port > 15 { 15 } else { hub_port };
+        let route = if parent_tier < 5 {
+            parent_route
+                | ((digit as Route) << (4 * parent_tier))
+                | (((hub_port - digit) as Route) << (20 + 8 * parent_tier))
         } else {
-            hub_port as u32
+            parent_route
         };
-        let shift = parent_tier * 4;
-        let route = parent_route | ((port4 & 0xF) << shift);
         Self {
-            route_string: route & 0x000F_FFFF,
+            route_string: route,
             parent_hub_slot_id: 0,
             parent_hub_port: 0,
             mtt: false,
@@ -4478,7 +4497,7 @@ impl Xhci {
         let slot_d0 = (1u32 << 27)              // Context Entries = 1
                     | ((speed as u32) << 20)    // Speed
                     | (if topology.mtt { slot::SLOT_CTX_MTT_BIT } else { 0 })
-                    | (topology.route_string & 0x000F_FFFF); // Route String
+                    | ((topology.route_string & ROUTE_STRING_MASK) as u32); // Route String
         let slot_d1 = (port as u32) << 16; // Root Hub Port Number
         let slot_d2 =
             (topology.parent_hub_slot_id as u32) | ((topology.parent_hub_port as u32) << 8);
@@ -5698,7 +5717,7 @@ impl Xhci {
     }
 
     /// Route assigned by Address Device, used for a SuperSpeed hub's SET_HUB_DEPTH.
-    pub(crate) fn slot_route_string(&self, slot_id: u8) -> Option<u32> {
+    pub(crate) fn slot_route_string(&self, slot_id: u8) -> Option<Route> {
         let devices = self.devices.lock();
         Some(
             devices
@@ -5715,7 +5734,7 @@ impl Xhci {
     /// by the route `Topology::for_downstream` computed at address
     /// time. The supervisor's detach path uses this to map a
     /// (root port, route) pair back to the slot to tear down.
-    pub fn slot_for_route(&self, root_port: u8, route_string: u32) -> Option<u8> {
+    pub fn slot_for_route(&self, root_port: u8, route_string: Route) -> Option<u8> {
         let g = self.devices.lock();
         for (idx, slot) in g.iter().enumerate() {
             if let Some(d) = slot {

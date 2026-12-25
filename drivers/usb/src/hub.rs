@@ -304,14 +304,13 @@ pub struct PortWalk {
     pub powered: u64,
     /// Ports reporting `C_PORT_OVER_CURRENT`.
     pub over_current: u64,
-    /// Connected ports that are on.
+    /// Ports that are on (`PORT_ENABLE`).
     pub enabled: u64,
     /// Connected ports that went off since the last walk. The device there
     /// was replaced, or lost its power.
     pub dropped: u64,
-    /// Connected ports that are on after a new connection. A USB 3 port turns
-    /// itself on, so the device there may be another one, or need a new
-    /// address.
+    /// Ports reporting `C_PORT_CONNECTION`. A USB 3 port turns itself on, so
+    /// the device there may be another one, or need a new address.
     pub reconnected: u64,
 }
 
@@ -357,6 +356,8 @@ pub enum HubError {
     Xhci(xhci::XhciError),
     BadDescriptor,
     PortResetTimeout,
+    /// The hub sits at `MAX_TOPO_LEVEL` (Linux `hub_probe`: -E2BIG).
+    TooDeep,
 }
 
 impl From<xhci::XhciError> for HubError {
@@ -585,8 +586,11 @@ impl UsbHub {
         device_protocol: u8,
         speed: PortSpeed,
         config: &[u8],
-        route: u32,
+        route: xhci::Route,
     ) -> Result<Self, HubError> {
+        if crate::attach::route_level(route) >= crate::attach::MAX_TOPO_LEVEL {
+            return Err(HubError::TooDeep);
+        }
         let (mut interface_alt, mut interface_protocol) =
             hub_interface_mode(config, iface_num, device_protocol, speed)?;
         if interface_alt != 0
@@ -636,9 +640,6 @@ impl UsbHub {
         if superspeed {
             // The external hub directly on the root port uses route nibble zero.
             let depth = crate::attach::route_tier(route);
-            if depth >= 5 {
-                return Err(HubError::BadDescriptor);
-            }
             transport
                 .write(
                     slot_id,
@@ -848,7 +849,7 @@ impl UsbHub {
     /// high-speed and faster children use only the route string.
     pub(crate) fn child_topology(
         &self,
-        parent_route: u32,
+        parent_route: xhci::Route,
         parent_tier: u32,
         hub_port: u8,
         child_speed: PortSpeed,
@@ -1102,6 +1103,12 @@ impl UsbHub {
             if s & power_bit != 0 {
                 walk.powered |= bit;
             }
+            if s & (1 << 16) != 0 {
+                walk.reconnected |= bit;
+            }
+            if s & (1 << 1) != 0 {
+                walk.enabled |= bit;
+            }
             // port_event: C_PORT_OVER_CURRENT counts an over-current event.
             if s & (1 << 19) != 0 {
                 walk.over_current |= bit;
@@ -1131,12 +1138,7 @@ impl UsbHub {
             if (s as u16) & PSTAT_CONNECTION != 0 {
                 walk.connected.push(p);
                 // hub_port_connect_change, port_event.
-                if (s as u16) & PSTAT_ENABLE != 0 {
-                    walk.enabled |= bit;
-                    if s & (1 << 16) != 0 {
-                        walk.reconnected |= bit;
-                    }
-                } else if s & (3 << 16) != 0 {
+                if (s as u16) & PSTAT_ENABLE == 0 && s & (3 << 16) != 0 {
                     walk.dropped |= bit;
                 }
             }

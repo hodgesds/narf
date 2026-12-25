@@ -1502,7 +1502,11 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    kept: Option<Arc<KeptFile>>,
 }
+
+/// Where the file goes that a kernel-internal open opened ([`reserve_kept`]).
+pub(crate) type KeptFile = IrqSafeSpinLock<Option<FdEntry>>;
 
 impl FdReservation {
     /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
@@ -1529,7 +1533,13 @@ impl FdReservation {
         self.fd
     }
 
+    /// `None`: the file did not get the number. So it is for one that is kept
+    /// ([`reserve_kept`]).
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
+        if let Some(kept) = &self.kept {
+            *kept.lock() = Some(entry);
+            return None;
+        }
         let installed = with_table(self.task_id, |table| {
             table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
@@ -1561,7 +1571,18 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        kept: None,
     })
+}
+
+/// [`reserve`] for an open whose file is for the kernel alone (`filp_open`): it
+/// goes to the second of the two and never has a descriptor, so that no thread
+/// can put another one in its place.
+pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>)> {
+    let kept = Arc::new(KeptFile::new(None));
+    let mut reservation = reserve(task_id)?;
+    reservation.kept = Some(Arc::clone(&kept));
+    Some((reservation, kept))
 }
 
 /// Install two descriptors that must both exist, or neither.
@@ -1745,11 +1766,11 @@ pub struct ConsoleFile;
 
 /// Whether a console read parked on tty `tty_id` should wake and re-run:
 /// that tty has input a read would consume (completed line-discipline input
-/// or bytes still queued by its device). An unknown id falls back to any
-/// console input.
-pub fn console_input_ready(tty_id: u32) -> bool {
+/// or bytes still queued by its device), or was hung up since it had been
+/// `hangups` times. An unknown id falls back to any console input.
+pub fn console_input_ready(tty_id: u32, hangups: u32) -> bool {
     match narf_filesystem::console_tty::port_by_id(tty_id) {
-        Some(port) => port.readable_bytes() > 0,
+        Some(port) => port.hangups() != hangups || port.readable_bytes() > 0,
         None => narf_input::pending_input() > 0,
     }
 }
@@ -1822,8 +1843,7 @@ pub const TIOCGSID: u32 = 0x5429;
 /// `ioctl(fd, TCSBRK, int)` — drain output, optionally send a BREAK.
 /// The console has no hardware BREAK; drain is a no-op, so this succeeds.
 pub const TCSBRK: u32 = 0x5409;
-/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow). No flow
-/// control on the singleton console — accepted as a no-op.
+/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow).
 pub const TCXONC: u32 = 0x540A;
 /// `ioctl(fd, TCFLSH, int)` — flush pending input/output (tcflush).
 /// Output is unbuffered, so only the input has anything to flush.
@@ -1844,9 +1864,8 @@ pub const KDGKBMODE: u32 = 0x4B44;
 /// Validated and stored per VT (`narf_filesystem::vt`).
 pub const KDSKBMODE: u32 = 0x4B45;
 /// `ioctl(fd, KDSIGACCEPT, int)` — nominate the signal delivered on the
-/// magic "keyboard request" (kbrequest) SysRq. systemd-PID-1 arms this
-/// on `/dev/console` during early init; accepted and ignored (NARF has
-/// no VT kbrequest source to route through it).
+/// magic "keyboard request" (kbrequest), the `KeyboardSignal` of a key map.
+/// systemd-PID-1 arms this on `/dev/console` during early init.
 pub const KDSIGACCEPT: u32 = 0x4B4E;
 /// `ioctl(fd, KDGETMODE, &int)` — query the VT graphics/text mode. agetty
 /// on a Linux VT probes this.
@@ -1953,6 +1972,9 @@ impl FileOps for ConsoleFile {
         if let Some(target) = narf_filesystem::console_tty::redirect() {
             return Box::pin(async move { target.write(0, buf).await });
         }
+        if console_port().output_stopped() && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        }
         // The tty write path of the console's port: OPOST, then that tty's
         // device (the UART for `ttyS0`, the framebuffer console for the VT).
         // Eagerly write: the future just reports the count.
@@ -1979,18 +2001,14 @@ impl FileOps for ConsoleFile {
         }
     }
     /// `poll(2)` readiness — POLLIN only when at least one ASCII
-    /// byte is queued in the input ring, POLLOUT always (the
-    /// kernel console writer never blocks). Returning POLLIN
+    /// byte is queued in the input ring, POLLOUT unless the output is
+    /// stopped (`^S`, `TCOOFF`). Returning POLLIN
     /// unconditionally — the default — breaks interactive shells:
     /// busybox sh's read-loop does `poll(stdin, POLLIN, -1)`,
     /// reads zero bytes when the ring is empty, interprets that
     /// as EOF and exits the moment the user gets to a prompt.
     fn poll_readiness(&self) -> u32 {
-        let mut mask = narf_filesystem::POLL_OUT;
-        if console_port().poll_readable() {
-            mask |= narf_filesystem::POLL_IN;
-        }
-        mask
+        console_port().poll_mask()
     }
     /// `n_tty_poll`: queue on the console's input wait queue, then recompute.
     fn arm_readiness(
@@ -2027,6 +2045,12 @@ impl FileOps for ConsoleFile {
     fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
         narf_filesystem::console_tty::tiocsctty(console_port(), arg, readable)?;
         Ok(true)
+    }
+    fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
+        console_port().write_lock()
+    }
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        narf_filesystem::console_tty::redirect()
     }
     /// Job control: TOSTOP from the shared console termios.
     fn tty_tostop(&self) -> bool {
@@ -2126,14 +2150,7 @@ impl FileOps for ConsoleFile {
                 }
                 Ok(0)
             }
-            TCXONC => {
-                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
-                // TCION(3); anything else is -EINVAL.
-                if arg > 3 {
-                    return Err(FsError::InvalidData);
-                }
-                Ok(0)
-            }
+            TCXONC => console_port().flow_control(arg),
             TIOCGWINSZ => {
                 let ws = console_winsize();
                 // SAFETY: `Winsize` is a `repr(C)` POD of four `u16` (8 bytes)
@@ -2242,8 +2259,9 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 narf_filesystem::vt::set_kbd_mode(console_port().ioctl_vt(), arg as u32)
-                    .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::InvalidData)?;
+                console_port().flush_input();
+                Ok(0)
             }
             KDGKBMODE => {
                 // `vt_do_kdgkbmode` for the console's VT. This used to report
@@ -2328,10 +2346,16 @@ impl FileOps for ConsoleFile {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| FsError::NoDeviceAddress)?;
                 narf_filesystem::vt::activate(target)
                     .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::NoDeviceAddress)
+            }
+            narf_filesystem::devfs_pty::VT_LOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(true).map(|()| 0)
+            }
+            narf_filesystem::devfs_pty::VT_UNLOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(false).map(|()| 0)
             }
             VT_WAITACTIVE => {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
@@ -2341,12 +2365,15 @@ impl FileOps for ConsoleFile {
                 // already active; the async wait lives in the devfs
                 // `ioctl_user` path.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
-                    Err(FsError::InvalidData)
+                    Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
                     Ok(0)
                 } else {
                     Err(FsError::WouldBlock)
                 }
+            }
+            narf_filesystem::devfs_pty::VT_DISALLOCATE => {
+                narf_filesystem::vt::disallocate(arg).map(|()| 0)
             }
             VT_GETMODE => {
                 let m = narf_filesystem::vt::get_mode(console_port().ioctl_vt());
@@ -2396,7 +2423,7 @@ impl FileOps for ConsoleFile {
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
-            _ => Err(FsError::Unsupported),
+            _ => narf_filesystem::console_tty::keyboard_ioctl(console_port(), cmd, arg),
         }
     }
 }
@@ -2540,6 +2567,7 @@ fn release_closed(task: u64, file: ClosedFile) {
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
+    crate::perf_event::note_close(&file.ops);
     // `__fput` drops the description's locks before it calls `->release`, and
     // the mount last (`mntput`): the shutdown of its superblock has to find an
     // inode that this was the last file of.
