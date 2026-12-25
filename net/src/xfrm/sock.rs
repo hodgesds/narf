@@ -27,6 +27,11 @@
 //! datagram path would. Entries hold the socket weakly and fall away
 //! when it closes.
 //!
+//! The table finds the sockets a packet may belong to by namespace, protocol
+//! and port (`udp_table`), so what a packet reads does not depend on how many
+//! other sockets there are. The socket layer says when a socket's port changes
+//! ([`port_changed`]) and when it closes ([`forget`]).
+//!
 //! Lock order: the table's lock is innermost. A socket is asked for its
 //! binding, which takes the socket's own lock, and let go of, which may
 //! close it, only once the table's lock is released: a socket sends, and
@@ -34,6 +39,7 @@
 //! sockets of its own namespace and protocol, so the packets that a closing
 //! TCP socket sends never keep another socket.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
@@ -80,6 +86,10 @@ struct Entry {
     net_ns_id: u64,
     /// [`XfrmSock::xfrm_proto`].
     proto: Option<u8>,
+    /// The port of its binding; 0 while it has none.
+    port: u16,
+    /// Of two entries the one that came first has the lower number.
+    stamp: u64,
     /// In, out.
     pols: [Option<Arc<XfrmPolicy>>; 2],
     /// `up->encap_type` once `UDP_ENCAP` was set.
@@ -87,9 +97,10 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether a packet of `net_ns_id` and `proto` may belong to the socket.
-    fn may_own(&self, net_ns_id: u64, proto: u8) -> bool {
-        self.net_ns_id == net_ns_id && self.proto == Some(proto)
+    /// Its place in [`Socks::ports`], if a packet may belong to the socket.
+    fn place(&self, id: usize) -> Option<Place> {
+        let proto = self.proto.filter(|_| self.port != 0)?;
+        Some((self.net_ns_id, proto, self.port, self.stamp, id))
     }
 
     fn objects(&self) -> usize {
@@ -97,46 +108,157 @@ impl Entry {
     }
 }
 
-/// Innermost: see the module's lock order.
-static SOCKS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+/// Namespace, protocol, port, [`Entry::stamp`] and the entry's key.
+type Place = (u64, u8, u16, u64, usize);
 
-fn prune(v: &mut Vec<Entry>) {
-    let mut gone = 0;
-    v.retain(|e| {
-        let live = e.sock.strong_count() != 0 && e.objects() != 0;
-        if !live {
-            gone += e.objects();
-        }
-        live
-    });
-    super::active_sub(gone);
+struct Socks {
+    /// By the address of the socket ([`id`]).
+    entries: BTreeMap<usize, Entry>,
+    /// The entries whose socket has a port.
+    ports: BTreeSet<Place>,
+    /// How many of the policies have an index (`net->xfrm.policy_byidx`).
+    indexes: BTreeMap<u32, u32>,
+    stamp: u64,
 }
 
-/// The protocol for [`entry`], asked for before the table is locked.
+impl Socks {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ports: BTreeSet::new(),
+            indexes: BTreeMap::new(),
+            stamp: 0,
+        }
+    }
+
+    fn entry(
+        &mut self,
+        sock: &Weak<dyn XfrmSock>,
+        net_ns_id: u64,
+        proto: Option<u8>,
+    ) -> &mut Entry {
+        self.entries.entry(id(sock)).or_insert_with(|| {
+            self.stamp += 1;
+            Entry {
+                sock: sock.clone(),
+                net_ns_id,
+                proto,
+                port: 0,
+                stamp: self.stamp,
+                pols: [None, None],
+                encap: None,
+            }
+        })
+    }
+
+    /// The entry of `sock` has `port` now.
+    fn set_port(&mut self, sock: &Weak<dyn XfrmSock>, port: u16) {
+        let id = id(sock);
+        let Some(e) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if let Some(place) = e.place(id) {
+            self.ports.remove(&place);
+        }
+        e.port = port;
+        if let Some(place) = e.place(id) {
+            self.ports.insert(place);
+        }
+    }
+
+    /// The entries with this port, those that came first ahead.
+    fn with_port(&self, net_ns_id: u64, proto: u8, port: u16) -> impl Iterator<Item = &Entry> {
+        let from: Place = (net_ns_id, proto, port, 0, 0);
+        let to: Place = (net_ns_id, proto, port, u64::MAX, usize::MAX);
+        self.ports
+            .range(from..=to)
+            .filter_map(move |(.., id)| self.entries.get(id))
+    }
+
+    /// Put `pol` in the place of an entry's policy, and return that.
+    fn set_policy(
+        &mut self,
+        id: usize,
+        dir: u8,
+        pol: Option<Arc<XfrmPolicy>>,
+    ) -> Option<Arc<XfrmPolicy>> {
+        let e = self.entries.get_mut(&id)?;
+        if let Some(p) = &pol {
+            *self.indexes.entry(p.index()).or_default() += 1;
+        }
+        let old = core::mem::replace(&mut e.pols[usize::from(dir)], pol)?;
+        let index = old.index();
+        if let Some(n) = self.indexes.get_mut(&index) {
+            *n -= 1;
+            if *n == 0 {
+                self.indexes.remove(&index);
+            }
+        }
+        Some(old)
+    }
+
+    /// Take the entry at `id` out.
+    fn remove(&mut self, id: usize) -> Option<Entry> {
+        for dir in [XFRM_POLICY_IN, XFRM_POLICY_OUT] {
+            if let Some(old) = self.set_policy(id, dir, None) {
+                old.kill();
+                super::active_sub(1);
+            }
+        }
+        let e = self.entries.remove(&id)?;
+        if let Some(place) = e.place(id) {
+            self.ports.remove(&place);
+        }
+        super::active_sub(e.objects());
+        Some(e)
+    }
+}
+
+/// Innermost: see the module's lock order.
+static SOCKS: IrqSafeSpinLock<Socks> = IrqSafeSpinLock::new(Socks::new());
+
+/// The key of a socket's entry: its address, which no other socket gets while
+/// the entry has a reference to it, if only a weak one.
+fn id(sock: &Weak<dyn XfrmSock>) -> usize {
+    sock.as_ptr().cast::<()>() as usize
+}
+
+/// The protocol for [`Socks::entry`], asked for before the table is locked.
 fn proto_of(sock: &Weak<dyn XfrmSock>) -> Option<u8> {
     sock.upgrade()?.xfrm_proto()
 }
 
-fn entry<'a>(
-    v: &'a mut Vec<Entry>,
-    sock: &Weak<dyn XfrmSock>,
-    net_ns_id: u64,
-    proto: Option<u8>,
-) -> &'a mut Entry {
-    let i = match v.iter().position(|e| Weak::ptr_eq(&e.sock, sock)) {
-        Some(i) => i,
-        None => {
-            v.push(Entry {
-                sock: sock.clone(),
-                net_ns_id,
-                proto,
-                pols: [None, None],
-                encap: None,
-            });
-            v.len() - 1
-        }
+/// The entry of `sock` is new, maybe: note the port that the socket has. It may
+/// get another one at the same time, so ask again until both agree. One that
+/// never has a port is not asked.
+fn note_port(sock: &Weak<dyn XfrmSock>) {
+    let port = || {
+        let sock = sock.upgrade()?;
+        sock.xfrm_proto()?;
+        Some(sock.xfrm_binding().map_or(0, |b| b.port))
     };
-    &mut v[i]
+    let mut now = port();
+    while let Some(noted) = now {
+        SOCKS.lock().set_port(sock, noted);
+        now = port().filter(|port| *port != noted);
+    }
+}
+
+/// `sock` is bound to `port` now, or with 0 to none any more (`udp_lib_get_port`,
+/// `udp_lib_unhash`). The caller may hold the lock of what it tells as its
+/// binding.
+pub fn port_changed(sock: &Weak<dyn XfrmSock>, port: u16) {
+    if super::active() {
+        SOCKS.lock().set_port(sock, port);
+    }
+}
+
+/// `sock` closes (`xfrm_sk_free_policy`).
+pub fn forget(sock: &Weak<dyn XfrmSock>) {
+    if super::active() {
+        let gone = SOCKS.lock().remove(id(sock));
+        drop(gone);
+    }
 }
 
 /// `xfrm_sk_policy_insert`: set (or clear) one direction.
@@ -149,19 +271,34 @@ fn insert(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<Xf
         p.set_index(idx);
     }
     let proto = proto_of(sock);
-    let mut v = SOCKS.lock();
-    let e = entry(&mut v, sock, net_ns_id, proto);
-    let had = e.pols[usize::from(dir)].is_some();
     let has = pol.is_some();
-    if let Some(old) = core::mem::replace(&mut e.pols[usize::from(dir)], pol) {
-        old.kill();
-    }
-    match (had, has) {
+    let old = {
+        let mut socks = SOCKS.lock();
+        if has {
+            socks.entry(sock, net_ns_id, proto);
+        }
+        let old = socks.set_policy(id(sock), dir, pol);
+        if !has
+            && socks
+                .entries
+                .get(&id(sock))
+                .is_some_and(|e| e.objects() == 0)
+        {
+            let _ = socks.remove(id(sock));
+        }
+        old
+    };
+    match (old.is_some(), has) {
         (false, true) => super::active_add(1),
         (true, false) => super::active_sub(1),
         _ => {}
     }
-    prune(&mut v);
+    if let Some(old) = old {
+        old.kill();
+    }
+    if has {
+        note_port(sock);
+    }
 }
 
 /// `setsockopt(IP_XFRM_POLICY / IPV6_XFRM_POLICY / IP_IPSEC_POLICY /
@@ -229,20 +366,24 @@ pub fn set_udp_encap(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, val: i32) -> Res
         _ => return Err(ENOPROTOOPT),
     };
     let proto = proto_of(sock);
-    let mut v = SOCKS.lock();
-    let e = entry(&mut v, sock, net_ns_id, proto);
-    if e.encap.replace(ty).is_none() {
+    let first = {
+        let mut socks = SOCKS.lock();
+        let e = socks.entry(sock, net_ns_id, proto);
+        e.encap.replace(ty).is_none()
+    };
+    if first {
         super::active_add(1);
+        note_port(sock);
     }
     Ok(())
 }
 
 /// `getsockopt(UDP_ENCAP)`.
 pub fn udp_encap(sock: &Weak<dyn XfrmSock>) -> u16 {
-    SOCKS
-        .lock()
-        .iter()
-        .find(|e| Weak::ptr_eq(&e.sock, sock))
+    let socks = SOCKS.lock();
+    socks
+        .entries
+        .get(&id(sock))
         .and_then(|e| e.encap)
         .unwrap_or(0)
 }
@@ -275,8 +416,7 @@ const V4MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 pub fn encap_for(net_ns_id: u64, family: u16, daddr: &XAddr, dport: u16) -> Option<u16> {
     let socks: Vec<(Arc<dyn XfrmSock>, u16)> = SOCKS
         .lock()
-        .iter()
-        .filter(|e| e.may_own(net_ns_id, IPPROTO_UDP))
+        .with_port(net_ns_id, IPPROTO_UDP, dport)
         .filter_map(|e| {
             let ty = e.encap.filter(|&ty| ty != UDP_ENCAP_L2TPINUDP)?;
             Some((e.sock.upgrade()?, ty))
@@ -301,8 +441,7 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
     };
     let socks: Vec<(Arc<dyn XfrmSock>, Arc<XfrmPolicy>)> = SOCKS
         .lock()
-        .iter()
-        .filter(|e| e.may_own(net_ns_id, fl.proto))
+        .with_port(net_ns_id, fl.proto, port)
         .filter_map(|e| {
             let pol = e.pols[usize::from(dir)].as_ref()?;
             Some((e.sock.upgrade()?, pol.clone()))
@@ -325,16 +464,14 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
 
 /// Whether a socket policy holds `index`.
 pub(crate) fn index_in_use(index: u32) -> bool {
-    SOCKS
-        .lock()
-        .iter()
-        .any(|e| e.pols.iter().flatten().any(|p| p.index() == index))
+    SOCKS.lock().indexes.contains_key(&index)
 }
 
 /// Socket policies per direction (in, out, fwd) for `GETSPDINFO`.
 pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
     let mut c = [0u32; 3];
-    for e in SOCKS.lock().iter().filter(|e| e.net_ns_id == net_ns_id) {
+    let socks = SOCKS.lock();
+    for e in socks.entries.values().filter(|e| e.net_ns_id == net_ns_id) {
         for (d, p) in e.pols.iter().enumerate() {
             c[d] += u32::from(p.is_some());
         }
@@ -344,10 +481,9 @@ pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
 
 /// The namespace's live socket policies with their direction.
 pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
-    let mut v = SOCKS.lock();
-    prune(&mut v);
+    let socks = SOCKS.lock();
     let mut out = Vec::new();
-    for e in v.iter().filter(|e| e.net_ns_id == net_ns_id) {
+    for e in socks.entries.values().filter(|e| e.net_ns_id == net_ns_id) {
         for (d, p) in e.pols.iter().enumerate() {
             if let Some(p) = p {
                 out.push((d as u8, p.clone()));
@@ -359,21 +495,17 @@ pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
 
 /// Forget the namespace's sockets.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    let mut v = SOCKS.lock();
-    let mut gone = 0;
-    v.retain(|e| {
-        let keep = e.net_ns_id != net_ns_id;
-        if !keep {
-            gone += e.objects();
-        }
-        keep
-    });
-    super::active_sub(gone);
+    let mut socks = SOCKS.lock();
+    let of_ns = |(id, e): (&usize, &Entry)| (e.net_ns_id == net_ns_id).then_some(*id);
+    let gone: Vec<usize> = socks.entries.iter().filter_map(of_ns).collect();
+    for id in gone {
+        let _ = socks.remove(id);
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -496,6 +628,8 @@ mod tests {
         let encapsulates = set_udp_encap(&sock, NS, i32::from(UDP_ENCAP_ESPINUDP)).is_ok();
         *probe.open.lock() = Some(probe.clone());
         drop(probe);
+        // It was asked for its port when it came into the table.
+        let asked_first = seen.asked.swap(false, Ordering::AcqRel);
 
         let encap = encap_for(NS, AF_INET, &a4(ADDR), PORT);
         let asked_encap = seen.asked.swap(false, Ordering::AcqRel);
@@ -508,7 +642,8 @@ mod tests {
         if !encapsulates || encap != Some(UDP_ENCAP_ESPINUDP) || !found {
             return TestResult::Fail("a packet did not find the socket it belongs to");
         }
-        if !asked_encap
+        if !asked_first
+            || !asked_encap
             || !seen.asked.load(Ordering::Acquire)
             || !seen.closed.load(Ordering::Acquire)
         {
@@ -548,9 +683,13 @@ mod tests {
         }
         let entries = SOCKS
             .lock()
-            .iter()
+            .entries
+            .values()
             .filter(|e| [NS, OTHER_NS].contains(&e.net_ns_id))
             .count();
+        for seen in [&mine, &others] {
+            seen.asked.store(false, Ordering::Release);
+        }
         let found = sock_policy(NS, XFRM_POLICY_OUT, &packet(IPPROTO_UDP), 0).is_some();
         let encap = encap_for(NS, AF_INET, &a4(ADDR), PORT);
         let asked = others.asked.load(Ordering::Acquire);
@@ -568,4 +707,67 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ipsec", smoke_xfrm_packet_leaves_other_sockets_alone);
+
+    /// Among many sockets a packet finds the one of its port, also after that
+    /// got another port, and none that has closed or has no port.
+    fn smoke_xfrm_sockets_are_found_by_port() -> TestResult {
+        /// A socket bound to what is in it.
+        struct Bound(AtomicU16);
+        impl XfrmSock for Bound {
+            fn xfrm_proto(&self) -> Option<u8> {
+                Some(IPPROTO_UDP)
+            }
+            fn xfrm_binding(&self) -> Option<SockBinding> {
+                Some(SockBinding {
+                    net_ns_id: NS,
+                    family: AF_INET,
+                    proto: IPPROTO_UDP,
+                    addr: XAddr::default(),
+                    port: self.0.load(Ordering::Acquire),
+                })
+            }
+        }
+        const FIRST: u16 = 20_000;
+        super::super::remove_namespace(NS);
+        let socks: Vec<Arc<Bound>> = (0..200)
+            .map(|i| Arc::new(Bound(AtomicU16::new(FIRST + i))))
+            .collect();
+        let weak = |at: usize| -> Weak<dyn XfrmSock> {
+            let sock: Arc<dyn XfrmSock> = socks[at].clone();
+            Arc::downgrade(&sock)
+        };
+        let set_port = |at: usize, port: u16| {
+            socks[at].0.store(port, Ordering::Release);
+            port_changed(&weak(at), port);
+        };
+        let encap = |port: u16| encap_for(NS, AF_INET, &a4(ADDR), port);
+        let read = |port: u16| SOCKS.lock().with_port(NS, IPPROTO_UDP, port).count();
+        let mut failed = false;
+        for at in 0..socks.len() {
+            let ty = i32::from(UDP_ENCAP_ESPINUDP);
+            failed |= set_udp_encap(&weak(at), NS, ty).is_err();
+            insert(&weak(at), NS, XFRM_POLICY_OUT, Some(allow()));
+        }
+        for port in FIRST..FIRST + 200 {
+            failed |= encap(port) != Some(UDP_ENCAP_ESPINUDP) || read(port) != 1;
+        }
+        failed |= encap(FIRST + 200).is_some() || policy_counts(NS)[1] != 200;
+        let index = socket_policies(NS).first().map_or(0, |(_, p)| p.index());
+        failed |= index == 0 || !index_in_use(index);
+
+        set_port(7, FIRST + 300);
+        failed |= encap(FIRST + 7).is_some() || encap(FIRST + 300).is_none();
+        set_port(8, 0);
+        failed |= encap(FIRST + 8).is_some() || encap(0).is_some();
+        forget(&weak(9));
+        failed |= encap(FIRST + 9).is_some() || udp_encap(&weak(9)) != 0;
+        super::super::remove_namespace(NS);
+        failed |= encap(FIRST).is_some() || index_in_use(index);
+        failed |= SOCKS.lock().ports.iter().any(|(ns, ..)| *ns == NS);
+        if failed {
+            return TestResult::Fail("a packet did not find just the sockets of its port");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ipsec", smoke_xfrm_sockets_are_found_by_port);
 }

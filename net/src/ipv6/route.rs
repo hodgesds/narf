@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! IPv6 routing table — longest-prefix-match over `(prefix, len)` tuples.
+//! IPv6 routing table — longest-prefix-match over `(prefix, len)` tuples
+//! (Linux `net/ipv6/ip6_fib.c`, `net/ipv6/route.c`).
 //!
 //! References (public-only):
 //! - RFC 8200 — Internet Protocol, Version 6 (IPv6) Specification.
@@ -20,11 +21,15 @@
 //! - RFC 4191 — Default Router Preferences and More-Specific Routes.
 //!   <https://datatracker.ietf.org/doc/html/rfc4191>
 //!
-//! Stage-1 scope: a single ordered `Vec` of entries. Longest-prefix
-//! search is O(N), trivially adequate for the dozen-entry tables that
-//! arise from a couple of on-link prefixes plus a default route. The
-//! table is ordered by `prefix_len` (longer first) and metric, so the
-//! search ends with the first group of routes that has one to use.
+//! Each namespace has a radix tree over address prefixes
+//! ([`crate::prefix_trie`]), with the routes of one prefix by metric. A search
+//! goes from the longest prefix that has the address to shorter ones, and ends
+//! with the first group of routes that has one to use, so it takes no longer
+//! when there are more routes elsewhere.
+//!
+//! Which tables a lookup reads, and in which order, the policy rules say
+//! ([`crate::fib_rules`], `net/ipv6/fib6_rules.c`): by default local, then main,
+//! where the kernel's own routes and those of advertisements are.
 //!
 //! Special cases:
 //! - `fe80::/10`: always `Direct(iface)`. Link-local traffic is never
@@ -45,7 +50,21 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
+use crate::fib_rules::{FibRule, RuleSet};
+use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
 use crate::per_net::PerNet;
+use crate::prefix_trie::{At, PrefixTrie};
+use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
+
+mod change;
+mod query;
+
+pub use change::Flow6;
+pub(crate) use change::{
+    delete_in, device_of_in, gateway_device_in, insert_in, list_groups_in, own_prefix_route_in,
+    Group, RouteKey,
+};
+pub(crate) use query::taken_in;
 
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +128,11 @@ const ROUTER_PROBE_NS: u64 = 60_000_000_000;
 struct NamespacedRoute {
     net_ns_id: u64,
     route: Route,
+    /// `fib6_type`, an `RTN_*`. A route that refuses its packets
+    /// ([`refusal`]) is one out of lo (`RTF_REJECT`).
+    kind: u8,
+    /// `fib_nh_weight`: its share of the flows among its siblings, 1 to 256.
+    weight: u16,
     /// From a Router Advertisement (`RTF_ADDRCONF`). Another advertisement
     /// changes or removes it, and changes no route that is not one.
     learned: bool,
@@ -117,6 +141,11 @@ struct NamespacedRoute {
     silent_since: Option<u64>,
     /// [`ask_silent_routers`] is to ask the gateway again.
     ask: bool,
+    /// RTNH_F_DEAD: the device is down. A sibling stays so while another one is
+    /// not (`fib6_ifdown`).
+    dead: bool,
+    /// RTNH_F_LINKDOWN: the device has no carrier.
+    linkdown: bool,
 }
 
 impl NamespacedRoute {
@@ -124,10 +153,40 @@ impl NamespacedRoute {
         Self {
             net_ns_id,
             route,
+            kind: RTN_UNICAST,
+            weight: 1,
             learned,
             silent_since: None,
             ask: false,
+            dead: false,
+            linkdown: false,
         }
+    }
+
+    /// Whether no packet takes it now (`rt6_is_dead`): its device is down, or has
+    /// no carrier where such routes are ignored.
+    fn unusable(&self) -> bool {
+        self.dead || (self.linkdown && sysctl::ignores_routes_with_linkdown(&self.route.iface))
+    }
+
+    /// `fib_nexthop_info`: RTNH_F_DEAD and RTNH_F_LINKDOWN as rtnetlink shows them.
+    fn flags(&self) -> u8 {
+        let linkdown = self.dead || self.linkdown;
+        u8::from(self.unusable()) | (u8::from(linkdown) << 4)
+    }
+
+    /// `fib6_rule_suppress` and `fib6_rule_saddr`: whether `rule` leaves this
+    /// route to `dst` to a packet of `flow`.
+    fn may_serve(&self, rule: &FibRule, dst: &[u8; 16], flow: &Flow6<'_>) -> bool {
+        let route = &self.route;
+        if rule.suppresses(route.prefix_len, &route.iface) {
+            return false;
+        }
+        if !rule.finds_source() || flow.src != [0; 16] {
+            return true;
+        }
+        super::addrs::pick_source_in(self.net_ns_id, &route.iface, dst)
+            .is_some_and(|source| rule.has_source(key(&source)))
     }
 
     fn goes_through(&self, net_ns_id: u64, iface: &str, gateway: &[u8; 16]) -> bool {
@@ -155,7 +214,177 @@ impl NamespacedRoute {
     }
 }
 
-static ROUTES: PerNet<NamespacedRoute> = PerNet::new();
+type Fib6 = PrefixTrie<NamespacedRoute>;
+
+/// `fib6_rules_net_init`: the priority and the table of each rule.
+const DEFAULT_RULES: &[(u32, u32)] = &[(0, TABLE_LOCAL), (32_766, TABLE_MAIN)];
+
+/// The routes of a namespace.
+#[derive(Clone, Debug)]
+struct Tables {
+    /// RT6_TABLE_MAIN: the kernel's own routes and those that advertisements
+    /// gave go here (RT6_TABLE_DFLT, RT6_TABLE_PREFIX).
+    main: Fib6,
+    /// The other tables by their number.
+    others: Vec<(u32, Fib6)>,
+    /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
+    rules: RuleSet,
+}
+
+/// Where a route is: its table, and its place there.
+type Place = (u32, At, usize);
+
+impl Default for Tables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn other_in(others: &mut [(u32, Fib6)], id: u32) -> Option<&mut Fib6> {
+    let at = others.binary_search_by_key(&id, |t| t.0).ok()?;
+    Some(&mut others[at].1)
+}
+
+fn numbered((id, table): &(u32, Fib6)) -> (u32, &Fib6) {
+    (*id, table)
+}
+
+impl Tables {
+    const fn new() -> Self {
+        Self {
+            main: PrefixTrie::new(),
+            others: Vec::new(),
+            rules: RuleSet::new(DEFAULT_RULES),
+        }
+    }
+
+    /// `fib6_get_table`.
+    fn table(&self, id: u32) -> Option<&Fib6> {
+        if id == TABLE_MAIN {
+            return Some(&self.main);
+        }
+        let at = self.others.binary_search_by_key(&id, |t| t.0).ok()?;
+        Some(&self.others[at].1)
+    }
+
+    fn table_mut(&mut self, id: u32) -> Option<&mut Fib6> {
+        if id == TABLE_MAIN {
+            return Some(&mut self.main);
+        }
+        other_in(&mut self.others, id)
+    }
+
+    /// `fib6_new_table`. One that had a route stays, while there are few.
+    fn new_table(&mut self, id: u32) -> &mut Fib6 {
+        /// So many are kept although they may have no route any more, and those
+        /// that a rule names always. The others go each time that there are twice as
+        /// many, so that a request seldom looks at all of them.
+        const KEPT: usize = 256;
+        if id == TABLE_MAIN {
+            return &mut self.main;
+        }
+        let count = self.others.len();
+        if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
+            let named = self.rules.named_tables();
+            self.others
+                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
+        }
+        let at = match self.others.binary_search_by_key(&id, |t| t.0) {
+            Ok(at) => at,
+            Err(at) => {
+                self.others.insert(at, (id, PrefixTrie::new()));
+                at
+            }
+        };
+        &mut self.others[at].1
+    }
+
+    /// The tables by their number.
+    fn all(&self) -> impl Iterator<Item = (u32, &Fib6)> {
+        let main = self.others.partition_point(|(id, _)| *id < TABLE_MAIN);
+        let (before, after) = self.others.split_at(main);
+        before
+            .iter()
+            .map(numbered)
+            .chain(core::iter::once((TABLE_MAIN, &self.main)))
+            .chain(after.iter().map(numbered))
+    }
+
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Fib6> {
+        let others = self.others.iter_mut().map(|(_, table)| table);
+        core::iter::once(&mut self.main).chain(others)
+    }
+
+    /// Every route of every table.
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut NamespacedRoute> {
+        self.all_mut().flat_map(|table| table.iter_mut())
+    }
+
+    /// The routes as Linux lists them: the tables by their number, and in each
+    /// of them a prefix after those within it (`fib6_walk`).
+    fn routes(&self) -> impl Iterator<Item = &NamespacedRoute> {
+        self.all().flat_map(|(_, table)| table.inner_first())
+    }
+
+    fn len(&self) -> usize {
+        self.all().map(|(_, table)| table.len()).sum()
+    }
+
+    /// `fib6_rule_lookup`: the place of the route to `dst` in the first table,
+    /// in the order of the rules, that has one, or the errno of the rule that
+    /// refuses the packets. With [`Oif::First`], a route out of another device is
+    /// taken only if none of these tables has one out of that.
+    fn lookup(
+        &mut self,
+        net_ns_id: u64,
+        dst: &[u8; 16],
+        oif: Oif<'_>,
+        flow: &Flow6<'_>,
+        ask: &mut bool,
+    ) -> Option<Result<Place, i32>> {
+        let Self {
+            main,
+            others,
+            rules,
+        } = self;
+        let mut elsewhere: Option<Result<Place, i32>> = None;
+        let found = rules.lookup(
+            || flow.for_rules(net_ns_id, dst, oif.name()),
+            |id, rule| {
+                let table = if id == TABLE_MAIN {
+                    &mut *main
+                } else {
+                    other_in(others, id)?
+                };
+                let (node, at) = pol_route(table, dst, oif, flow, ask)?;
+                let found = &table.items(node)[at];
+                let answer = match refusal(found.kind) {
+                    Some(errno) => refused(errno)?,
+                    None if rule.is_some_and(|rule| !found.may_serve(rule, dst, flow)) => {
+                        return None;
+                    }
+                    None => Ok((id, node, at)),
+                };
+                if matches!(oif, Oif::First(name) if found.route.iface != name) {
+                    elsewhere.get_or_insert(answer);
+                    return None;
+                }
+                Some(answer)
+            },
+        );
+        found.or(elsewhere)
+    }
+}
+
+static ROUTES: PerNet<Tables> = PerNet::new(Tables::new());
+/// Whether some route's gateway may be silent: an answer looks for its routes
+/// only then.
+static SILENT: AtomicBool = AtomicBool::new(false);
+
+/// `addr` as a [`PrefixTrie`] key.
+fn key(addr: &[u8; 16]) -> u128 {
+    u128::from_be_bytes(*addr)
+}
 
 /// `net->ipv6.sysctl.ip6_rt_gc_timeout`: a redirect that no packet has used
 /// for this long is forgotten (`rt6_age_examine_exception`).
@@ -196,31 +425,99 @@ fn iface_namespace(iface: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Install a route, replacing any existing entry with the same
-/// `(prefix, prefix_len, iface)`.
+/// Install a route in the main table, replacing any existing entry with the
+/// same `(prefix, prefix_len, iface)`.
 pub fn add(route: Route) {
     add_in(iface_namespace(&route.iface), route);
 }
 
 pub fn add_in(net_ns_id: u64, route: Route) {
+    let iface = route.iface.clone();
+    let linkdown = without_carrier(net_ns_id, &iface);
     let routes = ROUTES.of_mut(net_ns_id);
     let mut g = routes.lock();
-    g.retain(|r| {
-        !(r.route.prefix == route.prefix
-            && r.route.prefix_len == route.prefix_len
-            && r.route.iface == route.iface)
+    let _ = remove_from(&mut g.main, &route.prefix, route.prefix_len, |r| {
+        r.route.iface == route.iface
     });
-    insert_sorted(&mut g, NamespacedRoute::new(net_ns_id, route, false));
+    let entry = NamespacedRoute {
+        linkdown,
+        ..NamespacedRoute::new(net_ns_id, route, false)
+    };
+    insert_sorted(&mut g.main, entry);
     drop(g);
+    recheck_carrier(net_ns_id, &iface, linkdown);
     forget_orphaned_redirects();
 }
 
-/// Add `entry` behind the routes that are as good: longest prefix first, ties
-/// by metric ascending, so that a lookup is one scan.
-fn insert_sorted(routes: &mut Vec<NamespacedRoute>, entry: NamespacedRoute) {
-    let rank = |r: &NamespacedRoute| (core::cmp::Reverse(r.route.prefix_len), r.route.metric);
-    let at = routes.partition_point(|r| rank(r) <= rank(&entry));
-    routes.insert(at, entry);
+/// Whether `iface` has no carrier (`!netif_carrier_ok`).
+#[inline(never)]
+fn without_carrier(net_ns_id: u64, iface: &str) -> bool {
+    crate::iface::lookup_in(net_ns_id, iface).is_some_and(|dev| dev.no_carrier())
+}
+
+/// A route out of `iface` was added as one of a device that was so: where it is
+/// not any more, the routes hear of it. On Linux nothing can change in between
+/// (rtnl).
+fn recheck_carrier(net_ns_id: u64, iface: &str, linkdown: bool) {
+    let now = without_carrier(net_ns_id, iface);
+    if now != linkdown {
+        carrier_changed(net_ns_id, iface, !now);
+    }
+}
+
+/// `rt6_sync_up` and `rt6_sync_down_dev` for NETDEV_CHANGE: note at the routes out
+/// of `iface` whether it has carrier. Those out of a device without are used all
+/// the same unless its `ignore_routes_with_linkdown` is set.
+pub(crate) fn carrier_changed(net_ns_id: u64, iface: &str, carrier: bool) {
+    let routes = ROUTES.of(net_ns_id);
+    let mut tables = routes.lock();
+    for r in tables.iter_mut().filter(|r| r.route.iface == iface) {
+        r.linkdown = !carrier;
+    }
+}
+
+/// Add `entry` behind the routes of its prefix that are as good: they are by
+/// metric ascending (`fib6_add_rt2node`).
+fn insert_sorted(routes: &mut Fib6, entry: NamespacedRoute) {
+    let (prefix, len, metric) = (
+        key(&entry.route.prefix),
+        entry.route.prefix_len,
+        entry.route.metric,
+    );
+    routes.insert(prefix, len, entry, |held| {
+        held.partition_point(|r| r.route.metric <= metric)
+    });
+}
+
+/// The place of the first route to exactly `prefix/len` for which `f` holds.
+fn position(
+    routes: &Fib6,
+    prefix: &[u8; 16],
+    len: u8,
+    f: impl Fn(&NamespacedRoute) -> bool,
+) -> Option<(At, usize)> {
+    let node = routes.find(key(prefix), len)?;
+    let at = routes
+        .items(node)
+        .iter()
+        .position(|r| r.route.prefix == *prefix && f(r))?;
+    Some((node, at))
+}
+
+/// Remove the routes to exactly `prefix/len` for which `gone` holds. Returns
+/// whether there was one.
+fn remove_from(
+    routes: &mut Fib6,
+    prefix: &[u8; 16],
+    len: u8,
+    gone: impl Fn(&NamespacedRoute) -> bool,
+) -> bool {
+    let Some(node) = routes.find(key(prefix), len) else {
+        return false;
+    };
+    let before = routes.len();
+    routes.retain_at(node, |_, r| r.route.prefix != *prefix || !gone(r));
+    routes.len() != before
 }
 
 /// How many default routers, and on-link prefixes, `iface` keeps from
@@ -242,8 +539,9 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
     let limit = learned_limit(&route.iface);
     {
         let routes = ROUTES.of_mut(net_ns_id);
-        let mut g = routes.lock();
-        if let Some(r) = g.iter_mut().find(|r| {
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let known = position(g, &route.prefix, route.prefix_len, |r| {
             r.is_learned(
                 net_ns_id,
                 &route.prefix,
@@ -251,13 +549,15 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
                 &route.iface,
                 route.gateway,
             )
-        }) {
+        });
+        if let Some((node, at)) = known {
+            let r = &mut g.items_mut(node)[at];
             r.route.valid_deadline_ns = route.valid_deadline_ns;
             r.route.pref = route.pref;
             return true;
         }
         let held = g
-            .iter()
+            .inner_first()
             .filter(|r| {
                 r.learned
                     && r.route.iface == route.iface
@@ -267,7 +567,7 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
         if held >= limit {
             return false;
         }
-        insert_sorted(&mut g, NamespacedRoute::new(net_ns_id, route, true));
+        insert_sorted(g, NamespacedRoute::new(net_ns_id, route, true));
     }
     super::timer::arm_gc();
     true
@@ -293,6 +593,7 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
             let gateway = r.route.gateway.as_ref();
             if gateway.is_some_and(|gateway| has_failed(r.net_ns_id, &r.route.iface, gateway)) {
                 r.silent_since = Some(now);
+                SILENT.store(true, Ordering::Release);
             }
         }
     });
@@ -302,6 +603,9 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
 /// The neighbour `gateway` has an address: routes through it are as good as
 /// others again.
 pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]) {
+    if !SILENT.load(Ordering::Acquire) {
+        return;
+    }
     for r in ROUTES.of(net_ns_id).lock().iter_mut() {
         if r.silent_since.is_some() && r.goes_through(net_ns_id, iface, gateway) {
             r.silent_since = None;
@@ -311,6 +615,13 @@ pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]
 }
 
 static ASK_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(ask_silent_routers), false);
+
+/// Have the routers asked that a lookup marked: asking looks for a route itself,
+/// and the caller may hold locks.
+fn ask_soon() {
+    // SAFETY: the delayed work is a static.
+    unsafe { workqueue::queue_delayed_work(workqueue::system_power_efficient_wq(), &ASK_WORK, 1) };
+}
 
 /// `rt6_probe_deferred`: ask the routers a lookup marked for their address.
 fn ask_silent_routers(_: WorkRef) {
@@ -348,35 +659,33 @@ pub(crate) fn forget_learned_in(
     iface: &str,
     gateway: Option<[u8; 16]>,
 ) {
-    ROUTES
-        .of(net_ns_id)
-        .lock()
-        .retain(|r| !r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway));
+    let routes = ROUTES.of(net_ns_id);
+    let _ = remove_from(&mut routes.lock().main, prefix, prefix_len, |r| {
+        r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway)
+    });
     forget_orphaned_redirects();
 }
 
-/// Remove a route by `(prefix, prefix_len, iface)`. Returns true iff a
-/// matching entry existed.
+/// Remove a route of the main table by `(prefix, prefix_len, iface)`. Returns
+/// true iff a matching entry existed.
 pub fn remove(prefix: &[u8; 16], prefix_len: u8, iface: &str) -> bool {
     remove_in(iface_namespace(iface), prefix, prefix_len, iface)
 }
 
 pub fn remove_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8, iface: &str) -> bool {
     let routes = ROUTES.of(net_ns_id);
-    let mut g = routes.lock();
-    let before = g.len();
-    g.retain(|r| {
-        !(&r.route.prefix == prefix && r.route.prefix_len == prefix_len && r.route.iface == iface)
+    let removed = remove_from(&mut routes.lock().main, prefix, prefix_len, |r| {
+        r.route.iface == iface
     });
-    let removed = g.len() != before;
-    drop(g);
     if removed {
         forget_orphaned_redirects();
     }
     removed
 }
 
-/// Snapshot every route. Diagnostic use.
+/// Snapshot every route, as Linux lists them: the tables by their number, and
+/// in each of them a prefix after those within it, and otherwise by address, so
+/// that the default route is last (`fib6_walk`).
 pub fn list_all() -> Vec<Route> {
     list_all_in(0)
 }
@@ -385,14 +694,61 @@ pub fn list_all_in(net_ns_id: u64) -> Vec<Route> {
     ROUTES
         .of(net_ns_id)
         .lock()
-        .iter()
+        .routes()
         .map(|entry| entry.route.clone())
         .collect()
 }
 
-/// How many routes namespace `net_ns_id` has.
+/// The routes of the main table to exactly `prefix/prefix_len`, but for those
+/// that refuse their packets.
+pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) -> Vec<Route> {
+    let routes = ROUTES.of(net_ns_id);
+    let tables = routes.lock();
+    let g = &tables.main;
+    let Some(node) = g.find(key(prefix), prefix_len) else {
+        return Vec::new();
+    };
+    let held = g.items(node).iter();
+    held.filter(|entry| entry.route.prefix == *prefix && refusal(entry.kind).is_none())
+        .map(|entry| entry.route.clone())
+        .collect()
+}
+
+/// How many routes and rules namespace `net_ns_id` has.
 pub(crate) fn held_in(net_ns_id: u64) -> usize {
-    ROUTES.of(net_ns_id).lock().len()
+    let tables = ROUTES.of(net_ns_id);
+    let tables = tables.lock();
+    tables.len() + tables.rules.len()
+}
+
+/// Whether there is a table `id`; the local table and main are always there.
+pub(crate) fn table_exists_in(net_ns_id: u64, id: u32) -> bool {
+    id == TABLE_LOCAL || ROUTES.of(net_ns_id).lock().table(id).is_some()
+}
+
+/// Change the rules of namespace `net_ns_id`.
+pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -> T {
+    let tables = ROUTES.of_mut(net_ns_id);
+    let mut tables = tables.lock();
+    f(&mut tables.rules)
+}
+
+/// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
+/// or where a route has several next hops.
+pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
+    crate::multipath::ports_count(true) || ROUTES.of(net_ns_id).lock().rules.is_changed()
+}
+
+/// The rules of namespace `net_ns_id` in their order, the default ones too.
+pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
+    ROUTES.of(net_ns_id).lock().rules.list()
+}
+
+/// Make table `id` if there is none: a rule that leads there does that too
+/// (`fib6_rule_configure`).
+pub(crate) fn make_table_in(net_ns_id: u64, id: u32) {
+    let tables = ROUTES.of_mut(net_ns_id);
+    tables.lock().new_table(id);
 }
 
 /// Snapshot for `/proc/net/ipv6_route`. Linux's format:
@@ -412,7 +768,8 @@ pub struct Ipv6RouteSnapshot {
     pub iface: String,
 }
 
-/// Snapshot every IPv6 route.
+/// Snapshot every IPv6 route, in the order of [`list_all`]
+/// (`ipv6_route_seq_ops`).
 pub fn snapshot() -> Vec<Ipv6RouteSnapshot> {
     snapshot_in(0)
 }
@@ -421,9 +778,14 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     let routes = ROUTES.of(net_ns_id);
     let g = routes.lock();
     let mut out = Vec::with_capacity(g.len());
-    for r in g.iter().map(|entry| &entry.route) {
+    for entry in g.routes() {
+        let r = &entry.route;
         let gateway = r.gateway.unwrap_or([0u8; 16]);
-        let mut flags: u32 = 0x0001; // RTF_UP
+        let mut flags: u32 = if refusal(entry.kind).is_some() {
+            0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
+        } else {
+            0x0001 // RTF_UP
+        };
         if r.gateway.is_some() {
             flags |= 0x0002; // RTF_GATEWAY
         }
@@ -447,9 +809,11 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
 /// route that expires is left.
 pub fn age_tick(now_ns: u64) -> bool {
     let mut left = false;
-    ROUTES.for_each(|g| {
-        g.retain(|r| r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns);
-        left |= g.iter().any(|r| r.route.valid_deadline_ns != 0);
+    ROUTES.for_each(|tables| {
+        for g in tables.all_mut() {
+            g.retain(|r| r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns);
+            left |= g.inner_first().any(|r| r.route.valid_deadline_ns != 0);
+        }
     });
     forget_orphaned_redirects();
     left
@@ -487,36 +851,123 @@ pub fn lookup(dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
     lookup_in(0, dst, scope_iface)
 }
 
+/// What an output device (`flowi6_oif`) means to a lookup.
+#[derive(Clone, Copy)]
+enum Oif<'a> {
+    /// None was given.
+    Any,
+    /// Of the routes that are equally good, one out of this device
+    /// (`rt6_score_route`).
+    Prefer(&'a str),
+    /// A route out of this device, also a less specific one, before the others.
+    First(&'a str),
+    /// No route out of another device counts (`RT6_LOOKUP_F_IFACE`).
+    Only(&'a str),
+}
+
+impl<'a> Oif<'a> {
+    fn first(name: Option<&'a str>) -> Self {
+        name.map_or(Self::Any, Self::First)
+    }
+
+    /// `flowi6_oif`.
+    fn name(self) -> Option<&'a str> {
+        match self {
+            Self::Any => None,
+            Self::Prefer(name) | Self::First(name) | Self::Only(name) => Some(name),
+        }
+    }
+}
+
+/// [`find_in`] for a socket bound to the device `oif`: the most specific route
+/// out of that device (`ip6_route_output_flags` with `sk_bound_dev_if`).
+/// Without one, `dst` is not reachable.
+pub(crate) fn find_on_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: &str,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::Only(oif), flow)
+}
+
+/// [`find_in`] for an answer that no socket sends (`tcp_v6_send_response`):
+/// `oif` decides between routes that are equally good.
+pub(crate) fn find_preferring_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: &str,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::Prefer(oif), flow)
+}
+
+/// [`lookup`] in a namespace, for packets of which only the destination is
+/// known: where several routes share them, all go one way.
 pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
+    lookup_flow_in(net_ns_id, dst, scope_iface, &Flow6::default())
+}
+
+/// [`lookup_in`], for the packets of `flow`. One that a socket bound to no
+/// address sends has 0 as its source there (`fl6->saddr`): the address it then
+/// carries is one of the device found here.
+pub(crate) fn lookup_flow_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+    flow: &Flow6<'_>,
+) -> NextHop {
+    find_in(net_ns_id, dst, scope_iface, flow).unwrap_or(NextHop::Unreachable)
+}
+
+/// [`lookup_flow_in`], and why there is no way: the errno of the rule that
+/// refuses the packets, or `None` when no table has a route
+/// (`fib6_rule_lookup`).
+pub fn find_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
+    first_hop(net_ns_id, dst, Oif::first(scope_iface), flow)
+}
+
+/// The next hop of the route to `dst`, or where a redirect moved it.
+fn first_hop(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    flow: &Flow6<'_>,
+) -> Result<NextHop, NoRoute> {
     // Link-local — always direct, scope required.
     if super::addrs::scope_of(dst) == AddrScope::LinkLocal {
-        return match scope_iface {
-            Some(iface) => NextHop::Direct(String::from(iface)),
-            None => NextHop::Unreachable,
-        };
+        let direct = oif.name().map(|iface| NextHop::Direct(String::from(iface)));
+        return direct.ok_or(None);
     }
     // Multicast — always direct on whatever iface the caller named.
     if dst[0] == 0xFF {
-        return match scope_iface {
-            Some(iface) => NextHop::Direct(String::from(iface)),
-            None => {
-                // Default: try to pick the first iface from the table.
+        if let Some(iface) = oif.name() {
+            return Ok(NextHop::Direct(String::from(iface)));
+        }
+        // That of the route to the group, else of some route.
+        return match table_lookup(net_ns_id, dst, Oif::Any, flow) {
+            Ok((iface, _)) => Ok(NextHop::Direct(iface)),
+            Err(None) => {
                 let routes = ROUTES.of(net_ns_id);
-                let first = routes.lock().first().map(|r| r.route.iface.clone());
-                match first {
-                    Some(iface) => NextHop::Direct(iface),
-                    None => NextHop::Unreachable,
-                }
+                let g = routes.lock();
+                let first = g.main.inner_first().find(|r| refusal(r.kind).is_none());
+                first
+                    .map(|r| NextHop::Direct(r.route.iface.clone()))
+                    .ok_or(None)
             }
+            Err(refused) => Err(refused),
         };
     }
-    let Some((iface, gateway)) = table_lookup(net_ns_id, dst) else {
-        return NextHop::Unreachable;
-    };
+    let (iface, gateway) = table_lookup(net_ns_id, dst, oif, flow)?;
     let Some(router) = gateway else {
-        return NextHop::Direct(iface);
+        return Ok(NextHop::Direct(iface));
     };
-    match redirected(net_ns_id, dst, &iface, &router) {
+    Ok(match redirected(net_ns_id, dst, &iface, &router) {
         Some(target) if target == *dst => NextHop::Direct(iface),
         Some(target) => NextHop::Gateway {
             iface,
@@ -526,92 +977,148 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
             iface,
             gateway: router,
         },
-    }
+    })
 }
 
-/// `fib6_table_lookup`: the interface and gateway of the route to `dst`.
-fn table_lookup(net_ns_id: u64, dst: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
+/// The interface and gateway of the route to `dst` ([`Tables::lookup`]).
+#[inline(never)]
+fn table_lookup(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    flow: &Flow6<'_>,
+) -> Result<(String, Option<[u8; 16]>), NoRoute> {
     let mut ask = false;
     let found = {
         let routes = ROUTES.of(net_ns_id);
         let mut g = routes.lock();
-        choose(&mut g, net_ns_id, dst, &mut ask)
-            .map(|at| (g[at].route.iface.clone(), g[at].route.gateway))
+        match g.lookup(net_ns_id, dst, oif, flow, &mut ask) {
+            Some(Ok((id, node, at))) => {
+                let route = g.table(id).map(|table| &table.items(node)[at].route);
+                route
+                    .map(|route| (route.iface.clone(), route.gateway))
+                    .ok_or(None)
+            }
+            Some(Err(errno)) => Err(Some(errno)),
+            None => Err(None),
+        }
     };
     if ask {
-        // Asking looks for a route itself, and the caller may hold locks.
-        // SAFETY: the delayed work is a static.
-        unsafe {
-            workqueue::queue_delayed_work(workqueue::system_power_efficient_wq(), &ASK_WORK, 1)
-        };
+        ask_soon();
     }
     found
+}
+
+/// `ip6_pol_route`: the place in one table of the route that the packets of
+/// `flow` take to `dst` (`fib6_table_lookup`, `fib6_select_path`). One of several
+/// that share the packets is picked out of any device but with [`Oif::Only`].
+fn pol_route(
+    g: &mut Fib6,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    flow: &Flow6<'_>,
+    ask: &mut bool,
+) -> Option<(At, usize)> {
+    let best = match oif {
+        Oif::First(_) => Oif::Any,
+        oif => oif,
+    };
+    let (node, at) = choose(g, dst, best, ask)?;
+    let held = g.items(node);
+    let picked = if held.len() > 1 {
+        let hash = flow.multipath_hash(dst);
+        let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
+        change::select_path(held, at, hash, answering)
+    } else {
+        at
+    };
+    let leaves_by = |name: &str| held[picked].route.iface == name;
+    match oif {
+        Oif::Only(name) if !leaves_by(name) => Some((node, at)),
+        Oif::First(name) if !leaves_by(name) => {
+            choose(g, dst, Oif::Only(name), ask).or(Some((node, picked)))
+        }
+        _ => Some((node, picked)),
+    }
 }
 
 /// The place of the route to `dst`: one through a router that does not answer
 /// only if there is no other, not even a less specific one. A router
 /// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
-fn choose(
-    routes: &mut [NamespacedRoute],
-    net_ns_id: u64,
-    dst: &[u8; 16],
-    ask: &mut bool,
-) -> Option<usize> {
+fn choose(routes: &mut Fib6, dst: &[u8; 16], oif: Oif<'_>, ask: &mut bool) -> Option<(At, usize)> {
     let now = monotonic_ns();
     let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
-        find_rr_leaf(routes, net_ns_id, dst, now, Some(ask))
+        select_up(routes, dst, oif, now, Some(ask))
     } else {
         None
     };
-    answering.or_else(|| find_rr_leaf(routes, net_ns_id, dst, now, None))
+    answering.or_else(|| select_up(routes, dst, oif, now, None))
 }
 
-/// `rt6_select` for one prefix length after the other: of the routes with the
-/// lowest metric, else of all others, the first of the highest preference that
-/// has not expired. With `ask`, one whose router is silent does not count, and
-/// `ask` is set if that router is to be asked again (`rt6_probe`).
+/// `fib6_node_lookup`, then `rt6_select` for one prefix after the other, from
+/// the longest up (`fib6_backtrack`).
+fn select_up(
+    routes: &mut Fib6,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    now_ns: u64,
+    mut ask: Option<&mut bool>,
+) -> Option<(At, usize)> {
+    let mut up = routes.longest(key(dst));
+    while let Some(node) = up {
+        if let Some(at) = find_rr_leaf(routes.items_mut(node), oif, now_ns, ask.as_deref_mut()) {
+            return Some((node, at));
+        }
+        up = routes.shorter(node);
+    }
+    None
+}
+
+/// `find_rr_leaf` for the routes of one prefix: of those with the lowest
+/// metric, else of all others, the first of the highest preference that has
+/// not expired, one out of the device that `oif` prefers before others. With
+/// `ask`, one whose router is silent does not count, and `ask` is set if that
+/// router is to be asked again (`rt6_probe`).
 fn find_rr_leaf(
     routes: &mut [NamespacedRoute],
-    net_ns_id: u64,
-    dst: &[u8; 16],
+    oif: Oif<'_>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
 ) -> Option<usize> {
-    // The routes compared with each other: their prefix length, and their
-    // metric while they are the first of that length.
-    let mut group: Option<(u8, Option<u32>)> = None;
-    // The place and the score of the best so far.
-    let mut best: Option<(usize, u8)> = None;
-    for (at, r) in routes.iter_mut().enumerate() {
-        let (len, metric) = (r.route.prefix_len, r.route.metric);
-        if r.net_ns_id != net_ns_id || !match_prefix(dst, &r.route.prefix, len) {
-            continue;
-        }
-        group = match group {
-            Some((l, m)) if l == len && m.is_none_or(|m| m == metric) => group,
-            Some(_) if best.is_some() => break,
-            Some((l, _)) if l == len => Some((len, None)),
-            _ => Some((len, Some(metric))),
-        };
-        // `fib6_check_expired`.
-        if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
-            continue;
-        }
-        if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
-            if now_ns.saturating_sub(since) >= ROUTER_PROBE_NS {
-                r.silent_since = Some(now_ns);
-                r.ask = true;
-                *ask = true;
+    let lowest = routes.first()?.route.metric;
+    let others = routes.partition_point(|r| r.route.metric <= lowest);
+    for range in [0..others, others..routes.len()] {
+        // The place and the score of the best so far.
+        let mut best: Option<(usize, u8)> = None;
+        for at in range {
+            let r = &mut routes[at];
+            if r.unusable() || matches!(oif, Oif::Only(name) if r.route.iface != name) {
+                continue;
             }
-            continue;
+            // `fib6_check_expired`.
+            if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
+                continue;
+            }
+            if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
+                if now_ns.saturating_sub(since) >= ROUTER_PROBE_NS {
+                    r.silent_since = Some(now_ns);
+                    r.ask = true;
+                    *ask = true;
+                }
+                continue;
+            }
+            // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
+            let preferred = matches!(oif, Oif::Prefer(name) if r.route.iface == name);
+            let score = ((r.route.pref ^ 2) << 1) | u8::from(preferred);
+            if best.is_none_or(|(_, highest)| score > highest) {
+                best = Some((at, score));
+            }
         }
-        // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
-        let score = r.route.pref ^ 2;
-        if best.is_none_or(|(_, highest)| score > highest) {
-            best = Some((at, score));
+        if let Some((at, _)) = best {
+            return Some(at);
         }
     }
-    best.map(|(at, _)| at)
+    None
 }
 
 /// Where a redirect sends packets for `dst`, whose route leads to `router`.
@@ -652,16 +1159,32 @@ pub(crate) fn redirect_in(
 ) -> bool {
     let now = monotonic_ns();
     // The gateways on `iface`, the most specific route's first.
-    let routers: Vec<[u8; 16]> = ROUTES
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .filter(|r| r.route.iface == iface)
-        .map(|r| &r.route)
-        .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
-        .filter(|r| match_prefix(&dst, &r.prefix, r.prefix_len))
-        .filter_map(|r| r.gateway)
-        .collect();
+    let mut routers: Vec<[u8; 16]> = Vec::new();
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let tables = routes.lock();
+        let flow = Flow6::default();
+        // Each table that packets for `dst` are looked up in.
+        let _: Option<Result<(), i32>> = tables.rules.lookup(
+            || flow.for_rules(net_ns_id, &dst, Some(iface)),
+            |id, _| {
+                let g = tables.table(id)?;
+                let mut up = g.longest(key(&dst));
+                while let Some(node) = up {
+                    routers.extend(
+                        g.items(node)
+                            .iter()
+                            .map(|r| &r.route)
+                            .filter(|r| r.iface == iface)
+                            .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
+                            .filter_map(|r| r.gateway),
+                    );
+                    up = g.shorter(node);
+                }
+                None
+            },
+        );
+    }
     let key = (net_ns_id, dst);
     let mut table = REDIRECTS.lock();
     let mut kept = table.get_mut(&key).map(core::mem::take).unwrap_or_default();
@@ -715,7 +1238,7 @@ fn forget_orphaned_redirects() {
     ROUTES.for_each(|routes| {
         routers.extend(
             routes
-                .iter()
+                .routes()
                 .filter_map(|r| Some((r.net_ns_id, r.route.iface.clone(), r.route.gateway?))),
         );
     });
@@ -731,10 +1254,10 @@ fn forget_orphaned_redirects() {
 
 /// `rt6_nh_dump_exceptions`: each destination that a route of `net_ns_id`
 /// does not treat like the others, as a route of its own (`RTF_CACHE`), with
-/// its path MTU if that is known.
-pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
+/// its path MTU if that is known, and the number of its table.
+pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(u32, Route, Option<u32>)> {
     let now = monotonic_ns();
-    let mut routes: Vec<NamespacedRoute> = ROUTES.of(net_ns_id).lock().clone();
+    let mut routes: Tables = ROUTES.of(net_ns_id).lock().clone();
     let redirected: Vec<([u8; 16], Vec<Redirect>)> = REDIRECTS
         .lock()
         .iter_in(net_ns_id)
@@ -748,40 +1271,57 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
         ..route.clone()
     };
     // Each destination's, with the gateway of the route they belong to.
-    type Cached = (Option<[u8; 16]>, Route, Option<u32>);
+    type Cached = (Option<[u8; 16]>, u32, Route, Option<u32>);
     let mut found: BTreeMap<[u8; 16], Vec<Cached>> = BTreeMap::new();
     for (dst, redirects) in redirected {
         for redirect in redirects.iter().filter(|r| r.in_use(now)) {
-            let from = routes.iter().map(|r| &r.route).find(|r| {
-                r.iface == redirect.iface
-                    && r.gateway == Some(redirect.router)
-                    && match_prefix(&dst, &r.prefix, r.prefix_len)
-            });
-            if let Some(from) = from {
+            let of_router = |routes: &Fib6| {
+                let mut up = routes.longest(key(&dst));
+                while let Some(node) = up {
+                    let mut held = routes.items(node).iter().map(|r| &r.route);
+                    let route = held
+                        .find(|r| r.iface == redirect.iface && r.gateway == Some(redirect.router));
+                    if route.is_some() {
+                        return route.cloned();
+                    }
+                    up = routes.shorter(node);
+                }
+                None
+            };
+            let from = routes
+                .all()
+                .find_map(|(id, table)| Some((id, of_router(table)?)));
+            if let Some((id, from)) = from {
                 let gateway = (redirect.target != dst).then_some(redirect.target);
                 found.entry(dst).or_default().push((
                     from.gateway,
-                    cached(from, dst, gateway, 0),
+                    id,
+                    cached(&from, dst, gateway, 0),
                     None,
                 ));
             }
         }
     }
     for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
-        let Some(at) = choose(&mut routes, net_ns_id, &dst, &mut false) else {
+        let place = routes.lookup(net_ns_id, &dst, Oif::Any, &Flow6::default(), &mut false);
+        let Some(Ok((id, node, at))) = place else {
             continue;
         };
-        let from = &routes[at].route;
+        let Some(table) = routes.table(id) else {
+            continue;
+        };
+        let from = &table.items(node)[at].route;
         let of_dst = found.entry(dst).or_default();
-        if let Some((_, route, known)) = of_dst
+        if let Some((_, _, route, known)) = of_dst
             .iter_mut()
-            .find(|(router, route, _)| *router == from.gateway && route.iface == from.iface)
+            .find(|(router, _, route, _)| *router == from.gateway && route.iface == from.iface)
         {
             route.valid_deadline_ns = expires_ns;
             *known = Some(mtu);
         } else {
             of_dst.push((
                 from.gateway,
+                id,
                 cached(from, dst, from.gateway, expires_ns),
                 Some(mtu),
             ));
@@ -790,7 +1330,7 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
     found
         .into_values()
         .flatten()
-        .map(|(_, route, mtu)| (route, mtu))
+        .map(|(_, id, route, mtu)| (id, route, mtu))
         .collect()
 }
 
@@ -805,16 +1345,72 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     forget_redirects(|ns, _, _| ns == net_ns_id);
 }
 
+/// `rt6_disable_ip`: `iface` was set down, and the routes out of it go. One with
+/// siblings out of devices that are up stays, and has no flow until `iface` is up
+/// again.
+pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
+    let mut gone = Vec::new();
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        without_device(TABLE_MAIN, &mut tables.main, iface, &mut gone);
+        for (id, table) in &mut tables.others {
+            without_device(*id, table, iface, &mut gone);
+        }
+    }
+    forget_orphaned_redirects();
+    crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
+}
+
+/// [`device_down`] for the table `id`. What is no longer in it is added to `gone`.
+fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut Vec<Group>) {
+    let of = |r: &NamespacedRoute| (r.route.prefix, r.route.prefix_len, r.route.metric);
+    for r in table.iter_mut() {
+        r.dead |= r.route.iface == iface;
+    }
+    let alive = table.inner_first().filter(|r| r.shares() && !r.dead);
+    let mut alive: Vec<_> = alive.map(of).collect();
+    alive.sort_unstable();
+    table.retain(|r| {
+        let stays = !r.dead || (r.shares() && alive.binary_search(&of(r)).is_ok());
+        if !stays {
+            gone.push(Group::of_one(id, r.kind, r.route.clone()));
+        }
+        stays
+    });
+}
+
+/// `rt6_sync_up`: `iface` is up, and the routes out of it are used again.
+pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
+    let linkdown = without_carrier(net_ns_id, iface);
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        for r in tables.iter_mut().filter(|r| r.route.iface == iface) {
+            r.dead = false;
+            r.linkdown = linkdown;
+        }
+    }
+    recheck_carrier(net_ns_id, iface, linkdown);
+}
+
 /// Drop every route out of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
-    ROUTES.for_each(|routes| routes.retain(|entry| entry.route.iface != iface));
+    ROUTES.for_each(|tables| {
+        for routes in tables.all_mut() {
+            routes.retain(|entry| entry.route.iface != iface);
+        }
+    });
     forget_redirects(|_, _, redirect| redirect.iface == iface);
 }
 
 /// Reset the table. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    ROUTES.for_each(Vec::clear);
+    ROUTES.for_each(|tables| {
+        tables.main = Fib6::new();
+        tables.others.clear();
+    });
     forget_redirects(|_, _, _| true);
 }
 
@@ -847,7 +1443,7 @@ mod silent_router_tests {
             (SINCE + ROUTER_PROBE_NS + 1, false),
         ] {
             let mut ask = false;
-            let found = find_rr_leaf(&mut routes, NS, &[0x20; 16], now, Some(&mut ask));
+            let found = find_rr_leaf(&mut routes, Oif::Any, now, Some(&mut ask));
             if found.is_some() {
                 return TestResult::Fail("a silent router counted as one that answers");
             }
@@ -855,7 +1451,7 @@ mod silent_router_tests {
                 return TestResult::Fail("a silent router is not asked again once a minute");
             }
         }
-        if find_rr_leaf(&mut routes, NS, &[0x20; 16], SINCE, None) != Some(0) {
+        if find_rr_leaf(&mut routes, Oif::Any, SINCE, None) != Some(0) {
             return TestResult::Fail("the only router is not used");
         }
         TestResult::Pass

@@ -36,7 +36,6 @@
 //! `XFRM_MSG_EXPIRE` (hard = 0) once and marks the SA dying; a hard one
 //! deletes it and sends the hard expire.
 
-use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -44,10 +43,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::algo::{AhCrypto, AlgSpec, EspCrypto};
+use super::hash::{addr_words, hash, Hashed, Table};
 use super::replay::Replay;
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
 use super::uapi::*;
 use super::NetXfrm;
+use crate::iface::DevUid;
 
 /// `enum xfrm_state_*` (`km.state`).
 pub const KM_VOID: u8 = 0;
@@ -597,14 +598,6 @@ impl XfrmState {
         d.curlft.packets = d.curlft.packets.saturating_add(1);
         d.lastused = super::now_secs();
     }
-
-    /// `xfrm_state_addr_check`.
-    fn addr_check(&self, daddr: &XAddr, saddr: &XAddr, family: u16) -> bool {
-        addr_equal(&self.daddr, daddr, family)
-            && (addr_equal(&self.saddr, saddr, family)
-                || addr_any(saddr, family)
-                || addr_any(&self.saddr, family))
-    }
 }
 
 fn alg_errno(e: super::algo::AlgError) -> i32 {
@@ -614,10 +607,77 @@ fn alg_errno(e: super::algo::AlgError) -> i32 {
     }
 }
 
+/// The chains an SA is in: `state_bydst`, `state_bysrc`, `state_byspi` and
+/// `state_byseq`, and two for what Linux has a pointer to.
+const BY_DST: usize = 0;
+const BY_SRC: usize = 1;
+/// SAs with an SPI only.
+const BY_SPI: usize = 2;
+/// SAs with an ACQUIRE sequence only.
+const BY_SEQ: usize = 3;
+const BY_SERIAL: usize = 4;
+/// SAs bound to a device only.
+const BY_DEVICE: usize = 5;
+const CHAINS: usize = 6;
+
+/// `xfrm_dst_hash`.
+fn dst_hash(daddr: &XAddr, saddr: &XAddr, reqid: u32, family: u16) -> u32 {
+    let ([d0, d1], [s0, s1]) = (addr_words(daddr, family), addr_words(saddr, family));
+    hash(&[d0, d1, s0, s1, (u64::from(family) << 32) | u64::from(reqid)])
+}
+
+/// `xfrm_src_hash`.
+fn src_hash(daddr: &XAddr, saddr: &XAddr, family: u16) -> u32 {
+    let ([d0, d1], [s0, s1]) = (addr_words(daddr, family), addr_words(saddr, family));
+    hash(&[d0, d1, s0, s1, u64::from(family)])
+}
+
+/// `xfrm_spi_hash`.
+fn spi_hash(daddr: &XAddr, spi: u32, proto: u8, family: u16) -> u32 {
+    let [d0, d1] = addr_words(daddr, family);
+    let rest = (u64::from(family) << 40) | (u64::from(proto) << 32) | u64::from(spi);
+    hash(&[d0, d1, rest])
+}
+
+/// `xfrm_seq_hash`.
+fn seq_hash(seq: u32) -> u32 {
+    hash(&[u64::from(seq)])
+}
+
+fn device_hash(dev: DevUid, handle: u32) -> u32 {
+    hash(&[(u64::from(dev.raw()) << 32) | u64::from(handle)])
+}
+
+impl Hashed<CHAINS> for Arc<XfrmState> {
+    fn hash(&self, chain: usize) -> Option<u32> {
+        let (d, s, family) = (&self.daddr, &self.saddr, self.family);
+        match chain {
+            BY_DST => Some(dst_hash(d, s, self.reqid, family)),
+            BY_SRC => Some(src_hash(d, s, family)),
+            BY_SPI => match self.spi() {
+                0 => None,
+                spi => Some(spi_hash(d, spi, self.proto, family)),
+            },
+            BY_SEQ => (self.km_seq != 0).then(|| seq_hash(self.km_seq)),
+            BY_SERIAL => Some(hash(&[self.serial])),
+            _ => self.offload().map(|o| device_hash(o.dev, o.handle)),
+        }
+    }
+
+    /// `XFRM_STATE_INSERT`: the newest first, but after those that a device
+    /// handles whole.
+    fn ahead_of(&self, other: &Self, _: usize) -> bool {
+        self.packet_offload() || !other.packet_offload()
+    }
+}
+
 /// The namespace's SAD (`net->xfrm.state_all` and its hashes).
 #[derive(Debug)]
 pub struct Sad {
-    pub states: Vec<Arc<XfrmState>>,
+    states: Table<Arc<XfrmState>, CHAINS>,
+    /// How many tunnel SAs of IPv4 and of IPv6 there are
+    /// ([`NetXfrm::has_tunnel`]).
+    tunnels: [usize; 2],
     /// `net.core.xfrm_acq_expires`.
     pub acq_expires: u32,
     /// `net.core.xfrm_aevent_etime` / `xfrm_aevent_rseqth`.
@@ -628,11 +688,72 @@ pub struct Sad {
 impl Default for Sad {
     fn default() -> Self {
         Self {
-            states: Vec::new(),
+            states: Table::default(),
+            tunnels: [0; 2],
             acq_expires: 30,
             aevent_etime: 10,
             aevent_rseqth: 2,
         }
+    }
+}
+
+/// Which of [`Sad::tunnels`] counts SAs of `proto`.
+fn tunnel_kind(proto: u8) -> Option<usize> {
+    match proto {
+        IPPROTO_IPIP => Some(0),
+        IPPROTO_IPV6 => Some(1),
+        _ => None,
+    }
+}
+
+impl Sad {
+    /// `net->xfrm.state_num`.
+    pub(super) fn count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// `net->xfrm.state_hmask + 1`.
+    pub(super) fn buckets(&self) -> usize {
+        self.states.buckets()
+    }
+
+    pub(super) fn add(&mut self, x: Arc<XfrmState>) {
+        if let Some(kind) = tunnel_kind(x.proto) {
+            self.tunnels[kind] += 1;
+        }
+        self.states.insert(x);
+    }
+
+    /// Where `x` is in `states`.
+    fn place(&self, x: &Arc<XfrmState>) -> Option<u32> {
+        self.states
+            .chain(BY_SERIAL, hash(&[x.serial]))
+            .find(|(_, y)| Arc::ptr_eq(y, x))
+            .map(|(at, _)| at)
+    }
+
+    /// Take `x` out; `false` when it is not in.
+    fn take(&mut self, x: &Arc<XfrmState>) -> bool {
+        let Some(at) = self.place(x) else {
+            return false;
+        };
+        self.states.remove(at);
+        if let Some(kind) = tunnel_kind(x.proto) {
+            self.tunnels[kind] -= 1;
+        }
+        true
+    }
+
+    /// Take out the SAs for which `gone` holds.
+    pub(super) fn drain(
+        &mut self,
+        gone: impl FnMut(&Arc<XfrmState>) -> bool,
+    ) -> Vec<Arc<XfrmState>> {
+        let out = self.states.drain(gone);
+        for kind in out.iter().filter_map(|x| tunnel_kind(x.proto)) {
+            self.tunnels[kind] -= 1;
+        }
+        out
     }
 }
 
@@ -671,10 +792,20 @@ impl NetXfrm {
         family: u16,
         mark: u32,
     ) -> Option<Arc<XfrmState>> {
-        self.sad
-            .lock()
-            .states
-            .iter()
+        Self::lookup_locked(&self.sad.lock(), daddr, spi, proto, family, mark)
+    }
+
+    fn lookup_locked(
+        sad: &Sad,
+        daddr: &XAddr,
+        spi: u32,
+        proto: u8,
+        family: u16,
+        mark: u32,
+    ) -> Option<Arc<XfrmState>> {
+        sad.states
+            .chain(BY_SPI, spi_hash(daddr, spi, proto, family))
+            .map(|(_, x)| x)
             .find(|x| {
                 x.spi() == spi
                     && x.proto == proto
@@ -685,25 +816,71 @@ impl NetXfrm {
             .cloned()
     }
 
-    /// The SA with `serial`, if still in the SAD.
-    /// The first SA for which `f` holds (the IPsec offload fallback finds
-    /// an SA by its device binding).
-    pub(crate) fn state_find_by(&self, f: impl Fn(&XfrmState) -> bool) -> Option<Arc<XfrmState>> {
-        self.sad.lock().states.iter().find(|x| f(x)).cloned()
+    /// The newest SA from `saddr` to `daddr` for which `f` holds
+    /// (`__xfrm_state_lookup_byaddr`, `xfrm_migrate_state_find`).
+    pub(super) fn state_find_byaddr(
+        &self,
+        daddr: &XAddr,
+        saddr: &XAddr,
+        family: u16,
+        f: impl Fn(&XfrmState) -> bool,
+    ) -> Option<Arc<XfrmState>> {
+        Self::find_byaddr_locked(&self.sad.lock(), daddr, saddr, family, f)
     }
 
+    fn find_byaddr_locked(
+        sad: &Sad,
+        daddr: &XAddr,
+        saddr: &XAddr,
+        family: u16,
+        f: impl Fn(&XfrmState) -> bool,
+    ) -> Option<Arc<XfrmState>> {
+        sad.states
+            .chain(BY_SRC, src_hash(daddr, saddr, family))
+            .map(|(_, x)| x)
+            .find(|x| {
+                x.family == family
+                    && addr_equal(&x.daddr, daddr, family)
+                    && addr_equal(&x.saddr, saddr, family)
+                    && f(x)
+            })
+            .cloned()
+    }
+
+    /// The outbound crypto-offload SA that the device `dev` knows as
+    /// `handle`.
+    pub(crate) fn state_find_offloaded(&self, dev: DevUid, handle: u32) -> Option<Arc<XfrmState>> {
+        let sad = self.sad.lock();
+        let found = sad
+            .states
+            .chain(BY_DEVICE, device_hash(dev, handle))
+            .map(|(_, x)| x)
+            .find(|x| {
+                x.offload().is_some_and(|o| {
+                    o.dev == dev
+                        && o.handle == handle
+                        && o.dir == super::device::XFRM_DEV_OFFLOAD_OUT
+                        && o.ty == super::device::XFRM_DEV_OFFLOAD_CRYPTO
+                })
+            });
+        found.cloned()
+    }
+
+    /// The SA with `serial`, if still in the SAD.
     pub fn state_by_serial(&self, serial: u64) -> Option<Arc<XfrmState>> {
         self.sad
             .lock()
             .states
-            .iter()
+            .chain(BY_SERIAL, hash(&[serial]))
+            .map(|(_, x)| x)
             .find(|x| x.serial == serial)
             .cloned()
     }
 
     fn find_acq_byseq_locked(sad: &Sad, mark: u32, seq: u32) -> Option<Arc<XfrmState>> {
         sad.states
-            .iter()
+            .chain(BY_SEQ, seq_hash(seq))
+            .map(|(_, x)| x)
             .find(|x| x.km_seq == seq && x.km_state() == KM_ACQ && x.mark.matches(mark))
             .cloned()
     }
@@ -726,7 +903,8 @@ impl NetXfrm {
         saddr: &XAddr,
     ) -> Option<Arc<XfrmState>> {
         sad.states
-            .iter()
+            .chain(BY_DST, dst_hash(daddr, saddr, reqid, family))
+            .map(|(_, x)| x)
             .find(|x| {
                 x.reqid == reqid
                     && x.mode == mode
@@ -764,7 +942,7 @@ impl NetXfrm {
         {
             return Some(x);
         }
-        if !create || super::check_room(self.net_ns_id, sad.states.len()).is_err() {
+        if !create || super::check_room(self.net_ns_id, sad.count()).is_err() {
             return None;
         }
         let host = if family == AF_INET { 32 } else { 128 };
@@ -793,7 +971,7 @@ impl NetXfrm {
             0,
             sad.acq_expires,
         );
-        sad.states.push(x.clone());
+        sad.add(x.clone());
         drop(sad);
         super::active_add(1);
         arm_tick();
@@ -803,30 +981,17 @@ impl NetXfrm {
     /// `__xfrm_state_locate` for an SA about to be inserted.
     fn locate_locked(sad: &Sad, x: &XfrmState) -> Option<Arc<XfrmState>> {
         let mark = x.mark.v & x.mark.m;
-        sad.states
-            .iter()
-            .find(|y| {
-                if uses_spi(x.proto) {
-                    y.spi() == x.spi()
-                        && y.proto == x.proto
-                        && y.family == x.family
-                        && addr_equal(&y.daddr, &x.daddr, x.family)
-                        && y.mark.matches(mark)
-                } else {
-                    y.proto == x.proto
-                        && y.family == x.family
-                        && addr_equal(&y.daddr, &x.daddr, x.family)
-                        && addr_equal(&y.saddr, &x.saddr, x.family)
-                        && y.mark.matches(mark)
-                }
+        if uses_spi(x.proto) {
+            Self::lookup_locked(sad, &x.daddr, x.spi(), x.proto, x.family, mark)
+        } else {
+            Self::find_byaddr_locked(sad, &x.daddr, &x.saddr, x.family, |y| {
+                y.proto == x.proto && y.mark.matches(mark)
             })
-            .cloned()
+        }
     }
 
     fn remove_locked(sad: &mut Sad, x: &Arc<XfrmState>) -> bool {
-        let before = sad.states.len();
-        sad.states.retain(|y| !Arc::ptr_eq(y, x));
-        let removed = sad.states.len() != before;
+        let removed = sad.take(x);
         if removed {
             x.kill();
         }
@@ -868,9 +1033,9 @@ impl NetXfrm {
             );
         }
         if acq.is_none() && !moved {
-            super::check_room(self.net_ns_id, sad.states.len())?;
+            super::check_room(self.net_ns_id, sad.count())?;
         }
-        sad.states.push(x.clone());
+        sad.add(x.clone());
         let removed = acq.filter(|a| Self::remove_locked(&mut sad, a));
         drop(sad);
         super::active_add(1);
@@ -897,7 +1062,7 @@ impl NetXfrm {
             if x.dir() != 0 && x1.dir() != x.dir() {
                 return Err(ESRCH);
             }
-            sad.states.push(x.clone());
+            sad.add(x.clone());
             Self::remove_locked(&mut sad, &x1);
             drop(sad);
             super::device::state_release(&x1);
@@ -949,7 +1114,7 @@ impl NetXfrm {
     /// an SA with the same triple (a migrated SA, whose original the
     /// caller deletes next).
     pub(crate) fn state_insert(&self, x: &Arc<XfrmState>) {
-        self.sad.lock().states.insert(0, x.clone());
+        self.sad.lock().add(x.clone());
         super::active_add(1);
         arm_tick();
     }
@@ -966,22 +1131,17 @@ impl NetXfrm {
         removed
     }
 
-    /// [`NetXfrm::state_delete`] of all of `gone` in one pass over the SAD.
-    /// Returns those that this call removed.
-    fn states_delete(&self, gone: Vec<Arc<XfrmState>>) -> Vec<Arc<XfrmState>> {
+    /// [`NetXfrm::state_delete`] of all of `gone` at once. Returns those that
+    /// this call removed.
+    fn states_delete(&self, mut gone: Vec<Arc<XfrmState>>) -> Vec<Arc<XfrmState>> {
         if gone.is_empty() {
             return gone;
         }
-        let serials: BTreeSet<u64> = gone.iter().map(|x| x.serial).collect();
-        let mut removed = Vec::with_capacity(gone.len());
-        self.sad.lock().states.retain(|x| {
-            let keep = !serials.contains(&x.serial);
-            if !keep {
-                x.kill();
-                removed.push(x.clone());
-            }
-            keep
-        });
+        {
+            let mut sad = self.sad.lock();
+            gone.retain(|x| Self::remove_locked(&mut sad, x));
+        }
+        let removed = gone;
         super::active_sub(removed.len());
         for x in &removed {
             super::device::state_release(x);
@@ -993,14 +1153,10 @@ impl NetXfrm {
     /// `xfrm_state_flush`: every SA whose protocol matches `proto`, but
     /// not the tunnel SAs IPComp SAs use (they go with the last of those).
     pub fn state_flush(&self, proto: u8) -> usize {
-        let gone: Vec<Arc<XfrmState>> = {
-            let mut sad = self.sad.lock();
-            let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut sad.states)
-                .into_iter()
-                .partition(|x| !x.kern() && proto_match(x.proto, proto));
-            sad.states = keep;
-            gone
-        };
+        let gone = self
+            .sad
+            .lock()
+            .drain(|x| !x.kern() && proto_match(x.proto, proto));
         for x in &gone {
             x.kill();
         }
@@ -1017,12 +1173,18 @@ impl NetXfrm {
     /// to the xfrm input path (the `xfrm4_tunnel` / `xfrm6_tunnel`
     /// handlers Linux registers with the first such SA).
     pub fn has_tunnel(&self, proto: u8) -> bool {
-        self.sad.lock().states.iter().any(|x| x.proto == proto)
+        tunnel_kind(proto).is_some_and(|kind| self.sad.lock().tunnels[kind] != 0)
     }
 
-    /// A snapshot of the SAD (dumps, the tick).
+    /// A snapshot of the SAD, newest first (`net->xfrm.state_all`: dumps, the
+    /// tick).
     pub fn states(&self) -> Vec<Arc<XfrmState>> {
-        self.sad.lock().states.clone()
+        let mut all: Vec<(u64, Arc<XfrmState>)> = {
+            let sad = self.sad.lock();
+            sad.states.iter().map(|(at, x)| (at, x.clone())).collect()
+        };
+        all.sort_unstable_by_key(|(at, _)| core::cmp::Reverse(*at));
+        all.into_iter().map(|(_, x)| x).collect()
     }
 
     /// `xfrm_alloc_spi`: give the larval state `x` an SPI in
@@ -1030,7 +1192,7 @@ impl NetXfrm {
     /// (`xfrm_state_lookup_spi_proto`); `-ENOENT` when there is none. Each free SPI is as likely as another; the SAD is
     /// read once, however full the range is.
     pub fn alloc_spi(&self, x: &Arc<XfrmState>, min: u32, max: u32) -> Result<(), i32> {
-        let sad = self.sad.lock();
+        let mut sad = self.sad.lock();
         if x.km_state() == KM_DEAD {
             return Err(ENOENT);
         }
@@ -1041,6 +1203,7 @@ impl NetXfrm {
         let mut used: Vec<u32> = sad
             .states
             .iter()
+            .map(|(_, y)| y)
             .filter(|y| (min..=max).contains(&y.spi()) && y.proto == x.proto)
             .map(|y| y.spi())
             .collect();
@@ -1064,6 +1227,9 @@ impl NetXfrm {
             spi += 1;
         }
         x.spi.store(spi as u32, Ordering::Release);
+        if let Some(at) = sad.place(x) {
+            sad.states.rehash(at, BY_SPI);
+        }
         Ok(())
     }
 
@@ -1093,24 +1259,22 @@ impl NetXfrm {
             (Some(_), None) => false,
             (None, o) => !o.is_some_and(|o| o.is_packet()),
         };
+        // SAs from `saddr`, and only then those for any source.
         {
             let sad = self.sad.lock();
-            for wildcard in [false, true] {
-                for x in &sad.states {
+            for saddr in [saddr, &XAddr::default()] {
+                let chain = dst_hash(daddr, saddr, tmpl.reqid, encap_family);
+                for (_, x) in sad.states.chain(BY_DST, chain) {
                     if !offload_ok(x) {
                         continue;
                     }
-                    let addr_ok = if wildcard {
-                        addr_equal(&x.daddr, daddr, encap_family)
-                    } else {
-                        x.addr_check(daddr, saddr, encap_family)
-                    };
                     if !(x.family == encap_family
                         && x.reqid == tmpl.reqid
                         && x.mark.matches(fl.mark)
                         && x.if_id() == if_id
                         && x.flags & XFRM_STATE_WILDRECV == 0
-                        && addr_ok
+                        && addr_equal(&x.daddr, daddr, encap_family)
+                        && addr_equal(&x.saddr, saddr, encap_family)
                         && tmpl.mode == x.mode
                         && tmpl.id.proto == x.proto
                         && (tmpl.id.spi == x.spi() || tmpl.id.spi == 0))
@@ -1176,7 +1340,7 @@ impl NetXfrm {
         }
         let (held, acq_expires) = {
             let sad = self.sad.lock();
-            (sad.states.len(), sad.acq_expires)
+            (sad.count(), sad.acq_expires)
         };
         if let Err(e) = super::check_room(self.net_ns_id, held) {
             return Found::None(e);
@@ -1218,7 +1382,7 @@ impl NetXfrm {
             x.kill();
             return Found::None(ESRCH);
         }
-        self.sad.lock().states.push(x);
+        self.sad.lock().add(x);
         super::active_add(1);
         arm_tick();
         Found::Pending

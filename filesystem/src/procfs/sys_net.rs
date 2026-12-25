@@ -28,9 +28,11 @@
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
+//! | `conf/{all,<dev>}/src_valid_mark` | `net::tcp_stack` `reverse_path_ok`  |
 //! | `conf/{all,<dev>}/accept_local` | `net::ip_local::martian`, ARP input |
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
+//! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
 //! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
 //! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
@@ -38,10 +40,15 @@
 //! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
 //! | `ipv6/conf/{all,<dev>}/accept_dad` | `net::ipv6::addrs`: DAD off where both are below 1 (2 is as 1) |
 //! | `ipv6/conf/<dev>/dad_transmits` | ditto, how many probes DAD sends      |
+//! | `ipv6/conf/{all,<dev>}/keep_addr_on_down` | ditto, when a device is set down |
+//! | `ipv6/conf/<dev>/ignore_routes_with_linkdown` | `net::ipv6::route` lookups |
 //!
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
 //! reaches every device's value, as `addrconf_disable_ipv6` does).
+//! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
+//! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
+//! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
@@ -65,7 +72,8 @@
 //! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
-//! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`            |
+//! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
+//! |                                | for each network namespace             |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -102,11 +110,15 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::net::{callers_net_ns_id, resolve_namespace};
 use super::sys::{register_sysctl, SysctlEntry};
+use super::{register_proc, ProcFile};
 use crate::FsError;
 
 // ── net.core atomics ────────────────────────────────────────────────────
@@ -194,6 +206,7 @@ static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
 use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
+use narf_lib::sysctl::multipath;
 static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
@@ -339,15 +352,81 @@ fn write_at_least(a: &'static AtomicU32, s: &str, min: u32) -> Result<(), FsErro
     write_u8_minmax(a, s, min, i32::MAX as u32)
 }
 
-/// `proc_dointvec_jiffies`: seconds that have to fit an int as jiffies
-/// (`INT_MAX / HZ`, HZ 1000).
-fn write_seconds(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
-    let v = parse_u32(s)?;
-    if v > i32::MAX as u32 / 1000 {
-        return Err(FsError::InvalidData);
+/// `nf_conntrack_max` and `nf_conntrack_buckets`: numbers of the host, which the
+/// other network namespaces only read (`nf_conntrack_standalone_init_sysctl`).
+/// The keys that each namespace has a value of its own for are
+/// `narf_userspace::conntrack_sysctl`.
+#[derive(Clone, Copy, Debug)]
+struct ConntrackSize {
+    value: &'static AtomicU32,
+    write: fn(&str) -> Result<(), FsError>,
+    /// The network namespace that a lookup bound the file to.
+    namespace: Option<u64>,
+}
+
+impl ConntrackSize {
+    fn is_the_hosts(&self) -> bool {
+        self.namespace.or_else(callers_net_ns_id) == Some(0)
     }
-    a.store(v, Ordering::Relaxed);
-    Ok(())
+
+    fn register(name: &str, value: &'static AtomicU32, write: fn(&str) -> Result<(), FsError>) {
+        let file = Self {
+            value,
+            write,
+            namespace: None,
+        };
+        let path = format!("sys/net/netfilter/nf_conntrack_{name}");
+        register_proc(&path, Arc::new(file));
+    }
+}
+
+impl ProcFile for ConntrackSize {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        let namespace = Some(resolve_namespace(target)?.id());
+        Some(Arc::new(Self { namespace, ..*self }))
+    }
+
+    fn read(&self) -> Vec<u8> {
+        read_atomic(self.value).into_bytes()
+    }
+
+    fn writable(&self) -> bool {
+        self.is_the_hosts()
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.is_the_hosts() {
+            return Err(FsError::ReadOnly);
+        }
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        (self.write)(text.trim())?;
+        Ok(buf.len())
+    }
+}
+
+/// `net.nf_conntrack_max`, which the initial namespace alone has
+/// (`nf_ct_netfilter_table`).
+#[derive(Debug)]
+struct HostConntrackMax;
+
+impl ProcFile for HostConntrackMax {
+    fn net_ns_id(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        read_atomic(&narf_lib::sysctl::conntrack::MAX).into_bytes()
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        write_conntrack_max(text.trim())?;
+        Ok(buf.len())
+    }
 }
 
 /// `nf_conntrack_max` and `net.nf_conntrack_max`, two names of one value,
@@ -648,6 +727,18 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/accept_local",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
@@ -681,6 +772,18 @@ pub fn register_all() {
         path: "net/ipv4/conf/default/log_martians",
         read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/ignore_routes_with_linkdown",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/ignore_routes_with_linkdown",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1105,6 +1208,16 @@ pub fn register_all() {
         "net/ipv6/conf/default/dad_transmits",
         V6::DadTransmits
     );
+    ipv6_conf!(
+        "net/ipv6/conf/all/keep_addr_on_down",
+        "net/ipv6/conf/default/keep_addr_on_down",
+        V6::KeepAddrOnDown
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/ignore_routes_with_linkdown",
+        "net/ipv6/conf/default/ignore_routes_with_linkdown",
+        V6::IgnoreRoutesWithLinkdown
+    );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
         read: || read_atomic(&IPV6_BINDV6ONLY),
@@ -1112,57 +1225,51 @@ pub fn register_all() {
         perms: 0o644,
     });
 
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_policy",
+        read: || read_atomic(&multipath::IPV4_HASH_POLICY),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_POLICY, s, 0, 3)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_fields",
+        read: || read_atomic(&multipath::IPV4_HASH_FIELDS),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_use_neigh",
+        read: || read_atomic(&multipath::IPV4_USE_NEIGH),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_USE_NEIGH, s, 0, 1)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_seed",
+        read: || read_atomic(&multipath::HASH_SEED),
+        // `proc_douintvec_minmax`.
+        write: Some(|s| write_atomic(&multipath::HASH_SEED, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/fib_multipath_hash_policy",
+        read: || read_atomic(&multipath::IPV6_HASH_POLICY),
+        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_POLICY, s, 0, 3)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/fib_multipath_hash_fields",
+        read: || read_atomic(&multipath::IPV6_HASH_FIELDS),
+        // `proc_douintvec_minmax`.
+        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
+        perms: 0o644,
+    });
+
     // ── net.netfilter (`nf_ct_sysctl_table`) ─────────────────────────────
 
     use narf_lib::sysctl::conntrack as ct;
-    for path in [
-        "net/netfilter/nf_conntrack_max",
-        // `nf_ct_netfilter_table`.
-        "net/nf_conntrack_max",
-    ] {
-        register_sysctl(SysctlEntry {
-            path,
-            read: || read_atomic(&ct::MAX),
-            write: Some(write_conntrack_max),
-            perms: 0o644,
-        });
-    }
-    register_sysctl(SysctlEntry {
-        path: "net/netfilter/nf_conntrack_buckets",
-        read: || read_atomic(&ct::BUCKETS),
-        write: Some(write_conntrack_buckets),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/netfilter/nf_conntrack_tcp_loose",
-        read: || read_atomic(&ct::TCP_LOOSE),
-        write: Some(|s| write_bool_atomic(&ct::TCP_LOOSE, s)),
-        perms: 0o644,
-    });
-    macro_rules! conntrack_timeout {
-        ($key:literal, $timeout:expr) => {
-            register_sysctl(SysctlEntry {
-                path: concat!("net/netfilter/nf_conntrack_", $key),
-                read: || read_atomic(&$timeout),
-                write: Some(|s| write_seconds(&$timeout, s)),
-                perms: 0o644,
-            });
-        };
-    }
-    conntrack_timeout!("generic_timeout", ct::GENERIC);
-    conntrack_timeout!("icmp_timeout", ct::ICMP);
-    conntrack_timeout!("icmpv6_timeout", ct::ICMPV6);
-    conntrack_timeout!("udp_timeout", ct::UDP);
-    conntrack_timeout!("udp_timeout_stream", ct::UDP_STREAM);
-    conntrack_timeout!("tcp_timeout_syn_sent", ct::TCP_SYN_SENT);
-    conntrack_timeout!("tcp_timeout_syn_recv", ct::TCP_SYN_RECV);
-    conntrack_timeout!("tcp_timeout_established", ct::TCP_ESTABLISHED);
-    conntrack_timeout!("tcp_timeout_fin_wait", ct::TCP_FIN_WAIT);
-    conntrack_timeout!("tcp_timeout_close_wait", ct::TCP_CLOSE_WAIT);
-    conntrack_timeout!("tcp_timeout_last_ack", ct::TCP_LAST_ACK);
-    conntrack_timeout!("tcp_timeout_time_wait", ct::TCP_TIME_WAIT);
-    conntrack_timeout!("tcp_timeout_close", ct::TCP_CLOSE);
-    conntrack_timeout!("tcp_timeout_unacknowledged", ct::TCP_UNACKNOWLEDGED);
+    ConntrackSize::register("max", &ct::MAX, write_conntrack_max);
+    ConntrackSize::register("buckets", &ct::BUCKETS, write_conntrack_buckets);
+    register_proc("sys/net/nf_conntrack_max", Arc::new(HostConntrackMax));
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -1559,18 +1666,22 @@ enum DevKey {
     SendRedirects,
     RpFilter,
     AcceptLocal,
+    SrcValidMark,
     RouteLocalnet,
     LogMartians,
+    IgnoreLinkdown,
 }
 
 impl DevKey {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         DevKey::Forwarding,
         DevKey::SendRedirects,
         DevKey::RpFilter,
         DevKey::AcceptLocal,
+        DevKey::SrcValidMark,
         DevKey::RouteLocalnet,
         DevKey::LogMartians,
+        DevKey::IgnoreLinkdown,
     ];
 
     fn name(self) -> &'static str {
@@ -1579,8 +1690,10 @@ impl DevKey {
             DevKey::SendRedirects => "send_redirects",
             DevKey::RpFilter => "rp_filter",
             DevKey::AcceptLocal => "accept_local",
+            DevKey::SrcValidMark => "src_valid_mark",
             DevKey::RouteLocalnet => "route_localnet",
             DevKey::LogMartians => "log_martians",
+            DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
         }
     }
 
@@ -1590,8 +1703,10 @@ impl DevKey {
             DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
             DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
+            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
         }
     }
 
@@ -1603,8 +1718,10 @@ impl DevKey {
             }
             DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
+            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),
         }
     }
 }
@@ -2022,8 +2139,8 @@ kernel_test_in!(
     smoke_ipv6_conf_device_keys_reach_the_stack
 );
 
-/// The connection-tracking keys exist, are what tracking reads, and refuse
-/// what Linux refuses.
+/// The connection-tracking keys of the host are what tracking reads, refuse what
+/// Linux refuses, and are only read in another network namespace.
 fn smoke_conntrack_keys() -> TestResult {
     use narf_lib::sysctl::conntrack as ct;
     register_all();
@@ -2031,39 +2148,15 @@ fn smoke_conntrack_keys() -> TestResult {
         Some(ProcNodeSnapshot::File(f)) => Some(f),
         _ => None,
     };
-    for (key, value) in [
-        ("nf_conntrack_max", &ct::MAX),
-        ("nf_conntrack_tcp_loose", &ct::TCP_LOOSE),
-        ("nf_conntrack_generic_timeout", &ct::GENERIC),
-        ("nf_conntrack_icmp_timeout", &ct::ICMP),
-        ("nf_conntrack_icmpv6_timeout", &ct::ICMPV6),
-        ("nf_conntrack_udp_timeout", &ct::UDP),
-        ("nf_conntrack_udp_timeout_stream", &ct::UDP_STREAM),
-        ("nf_conntrack_tcp_timeout_syn_sent", &ct::TCP_SYN_SENT),
-        ("nf_conntrack_tcp_timeout_syn_recv", &ct::TCP_SYN_RECV),
-        ("nf_conntrack_tcp_timeout_established", &ct::TCP_ESTABLISHED),
-        ("nf_conntrack_tcp_timeout_fin_wait", &ct::TCP_FIN_WAIT),
-        ("nf_conntrack_tcp_timeout_close_wait", &ct::TCP_CLOSE_WAIT),
-        ("nf_conntrack_tcp_timeout_last_ack", &ct::TCP_LAST_ACK),
-        ("nf_conntrack_tcp_timeout_time_wait", &ct::TCP_TIME_WAIT),
-        ("nf_conntrack_tcp_timeout_close", &ct::TCP_CLOSE),
-        (
-            "nf_conntrack_tcp_timeout_unacknowledged",
-            &ct::TCP_UNACKNOWLEDGED,
-        ),
-    ] {
-        let Some(f) = file(&["sys", "net", "netfilter", key]) else {
-            return TestResult::Fail("a conntrack key is missing");
-        };
-        let before = value.load(Ordering::Relaxed);
-        let written = f.write(b"1\n");
-        let after = value.load(Ordering::Relaxed);
-        let read = f.read();
-        let refused = f.write(b"4294967295\n").is_err();
-        value.store(before, Ordering::Relaxed);
-        if written.is_err() || after != 1 || read != b"1\n" || !refused {
-            return TestResult::Fail("a conntrack key does not take what it should");
-        }
+    let Some(max) = file(&["sys", "net", "netfilter", "nf_conntrack_max"]) else {
+        return TestResult::Fail("nf_conntrack_max is missing");
+    };
+    let before = ct::MAX.load(Ordering::Relaxed);
+    let written = max.write(b"1\n").is_ok() && max.write(b"4294967295\n").is_err();
+    let read = max.read();
+    ct::MAX.store(before, Ordering::Relaxed);
+    if !written || read != b"1\n" {
+        return TestResult::Fail("nf_conntrack_max does not take what it should");
     }
     let Some(max) = file(&["sys", "net", "nf_conntrack_max"]) else {
         return TestResult::Fail("net.nf_conntrack_max is missing");
@@ -2080,6 +2173,15 @@ fn smoke_conntrack_keys() -> TestResult {
     ct::BUCKETS.store(before, Ordering::Relaxed);
     if !written || read != b"1024\n" {
         return TestResult::Fail("nf_conntrack_buckets is not in whole pages");
+    }
+    let elsewhere = ConntrackSize {
+        value: &ct::MAX,
+        write: write_conntrack_max,
+        namespace: Some(0x7566_7901),
+    };
+    let refused = matches!(elsewhere.write(b"5\n"), Err(FsError::ReadOnly));
+    if !refused || elsewhere.perms() != 0o444 {
+        return TestResult::Fail("a namespace may change the size of every table");
     }
     TestResult::Pass
 }

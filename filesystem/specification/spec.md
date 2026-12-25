@@ -4764,16 +4764,24 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
-`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+`/proc/net/nf_conntrack` has the lines of `ct_seq_show`: a state for TCP alone,
+type, code and identifier for ICMP and ICMPv6 in place of ports, `[UNREPLIED]` and
+`[ASSURED]`. It is 0440 and belongs to root of the user namespace that
 the network namespace was made in, or to the host's root when that one had no
 ids at the time (`nf_conntrack_standalone_init_proc`).
 `/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
 the reader's network namespace (`procfs::net::install_conntrack_count`);
-`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
-`nf_conntrack_tcp_loose` and the timeouts beside it are
-`narf_lib::sysctl::conntrack`, one value for all namespaces.
-`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
-to size. There is nothing for features that connection tracking does not have.
+`nf_conntrack_max` (at least 1; in the initial namespace also as
+`net.nf_conntrack_max`) and `nf_conntrack_buckets`, which takes and shows a
+number but has no hash table to size, are the host's: another namespace only
+reads them. The other keys beside them (`nf_conntrack_checksum`,
+`nf_conntrack_tcp_loose`, `_tcp_be_liberal`, `_tcp_ignore_invalid_rst`,
+`_tcp_max_retrans`, the timeouts) have a value of their own in each network
+namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
+one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
+root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
+(`net_ctl_permissions`). There is nothing for features that connection tracking
+does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

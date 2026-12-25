@@ -1739,6 +1739,8 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
+    crate::conntrack_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -22276,7 +22278,7 @@ pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     }
 }
 
-fn uid_to_user(task: u64, uid: u32) -> u32 {
+pub(crate) fn uid_to_user(task: u64, uid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)

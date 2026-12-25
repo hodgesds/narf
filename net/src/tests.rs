@@ -5391,8 +5391,13 @@ fn nf_build_tcp(
     p[22..24].copy_from_slice(&dport.to_be_bytes());
     p[32] = 0x50; // data offset = 5 (20 bytes)
     p[33] = flags;
+    if flags & 0x10 != 0 {
+        p[31] = 1; // acknowledges the SYN of sequence number 0
+    }
     p[34] = 0xFF;
     p[35] = 0xFF; // window
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum(src, dst, &p[20..]);
+    p[36..38].copy_from_slice(&sum.to_be_bytes());
     p
 }
 
@@ -5494,7 +5499,7 @@ fn smoke_ct_new_tcp_syn_creates_syn_sent() -> TestResult {
     {
         let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut packet);
         let _ = conntrack_hook(&mut ctx);
-        id_opt = ctx.conntrack_id;
+        id_opt = ctx.conntrack_id();
     }
     if ct().len() != 1 {
         return TestResult::Fail("conntrack table should hold 1 entry");
@@ -5515,7 +5520,7 @@ fn smoke_ct_new_tcp_syn_creates_syn_sent() -> TestResult {
     if entry.lock().id != id {
         return TestResult::Fail("id mismatch");
     }
-    if entry.lock().tcp_state != Some(TcpCtState::SynSent) {
+    if entry.lock().tcp.map(|tcp| tcp.state) != Some(TcpCtState::SynSent) {
         return TestResult::Fail("TCP state should be SynSent");
     }
     TestResult::Pass
@@ -5551,7 +5556,7 @@ fn smoke_ct_tcp_synack_advances_to_synrecv() -> TestResult {
     let entry = ct().lookup(&tuple).expect("entry");
     let g = entry.lock();
     // After SYN+ACK the state moves to SynRecv (await ACK to become Established).
-    if g.tcp_state != Some(TcpCtState::SynRecv) {
+    if g.tcp.map(|tcp| tcp.state) != Some(TcpCtState::SynRecv) {
         return TestResult::Fail("TCP state should be SynRecv after SYN+ACK reply");
     }
     TestResult::Pass
@@ -5561,7 +5566,7 @@ kernel_test_in!("net/netfilter", smoke_ct_tcp_synack_advances_to_synrecv);
 fn smoke_ct_udp_new_then_reply_established() -> TestResult {
     use crate::netfilter::{
         __reset_all_for_test,
-        conntrack::{conntrack_hook, ct, CtState},
+        conntrack::{conntrack_hook, ct},
         HookPoint, PktCtx, Tuple,
     };
     __reset_all_for_test();
@@ -5578,7 +5583,7 @@ fn smoke_ct_udp_new_then_reply_established() -> TestResult {
         proto: 17,
     };
     let entry = ct().lookup(&t).expect("entry");
-    if entry.lock().state != CtState::New {
+    if entry.lock().seen_reply {
         return TestResult::Fail("first UDP packet should be NEW");
     }
     drop(entry);
@@ -5589,7 +5594,7 @@ fn smoke_ct_udp_new_then_reply_established() -> TestResult {
         let _ = conntrack_hook(&mut c2);
     }
     let entry = ct().lookup(&t).expect("entry");
-    if entry.lock().state != CtState::Established {
+    if !entry.lock().seen_reply {
         return TestResult::Fail("UDP should be ESTABLISHED after reply");
     }
     TestResult::Pass
@@ -5677,19 +5682,17 @@ kernel_test_in!("net/netfilter", smoke_ct_lru_evicts_oldest_at_capacity);
 
 fn smoke_nat_masquerade_rewrites_egress() -> TestResult {
     use crate::netfilter::{
-        __reset_all_for_test,
-        nat::{nat, nat_masquerade_add, snat_postrouting},
-        HookPoint, PktCtx, Verdict,
+        __reset_all_for_test, conntrack,
+        nat::{nat_masquerade_add, snat_postrouting},
+        HookPoint, PktCtx, Tuple, Verdict,
     };
     __reset_all_for_test();
     nat_masquerade_add("eth0", [10, 0, 0, 0], 24, [203, 0, 113, 7]);
     let mut packet = nf_build_tcp([10, 0, 0, 5], [198, 51, 100, 1], 1234, 80, 0x02);
-    let ct_id;
     let v;
     {
         let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut packet);
-        v = snat_postrouting(&mut ctx);
-        ct_id = ctx.conntrack_id;
+        v = conntrack::tracked(&mut ctx, snat_postrouting);
     }
     if v != Verdict::Accept {
         return TestResult::Fail("verdict should be Accept");
@@ -5702,9 +5705,15 @@ fn smoke_nat_masquerade_rewrites_egress() -> TestResult {
     if new_sport == 0 {
         return TestResult::Fail("src port should not be 0");
     }
-    let ct_id = ct_id.expect("ct id");
-    if nat().lookup_ct(ct_id).is_none() {
-        return TestResult::Fail("NAT mapping not recorded");
+    let answer = Tuple {
+        src_ip: [198, 51, 100, 1],
+        dst_ip: new_src,
+        src_port: 80,
+        dst_port: new_sport,
+        proto: 6,
+    };
+    if conntrack::ct().lookup(&answer).is_none() {
+        return TestResult::Fail("the answers do not find the flow");
     }
     TestResult::Pass
 }
@@ -5712,7 +5721,7 @@ kernel_test_in!("net/netfilter", smoke_nat_masquerade_rewrites_egress);
 
 fn smoke_nat_reverse_restores_dst_on_reply() -> TestResult {
     use crate::netfilter::{
-        __reset_all_for_test,
+        __reset_all_for_test, conntrack,
         nat::{dnat_prerouting, nat_masquerade_add, snat_postrouting},
         HookPoint, PktCtx,
     };
@@ -5721,13 +5730,13 @@ fn smoke_nat_reverse_restores_dst_on_reply() -> TestResult {
     let mut egress = nf_build_tcp([10, 0, 0, 5], [198, 51, 100, 1], 1234, 80, 0x02);
     {
         let mut ec = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut egress);
-        let _ = snat_postrouting(&mut ec);
+        let _ = conntrack::tracked(&mut ec, snat_postrouting);
     }
     let nat_sport = u16::from_be_bytes([egress[20], egress[21]]);
     let mut reply = nf_build_tcp([198, 51, 100, 1], [203, 0, 113, 7], 80, nat_sport, 0x12);
     {
         let mut rc = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut reply);
-        let _ = dnat_prerouting(&mut rc);
+        let _ = conntrack::tracked(&mut rc, dnat_prerouting);
     }
     let new_dst = [reply[16], reply[17], reply[18], reply[19]];
     let new_dport = u16::from_be_bytes([reply[22], reply[23]]);
@@ -5743,7 +5752,7 @@ kernel_test_in!("net/netfilter", smoke_nat_reverse_restores_dst_on_reply);
 
 fn smoke_nat_port_collision_reallocates() -> TestResult {
     use crate::netfilter::{
-        __reset_all_for_test,
+        __reset_all_for_test, conntrack,
         nat::{nat_masquerade_add, snat_postrouting},
         HookPoint, PktCtx,
     };
@@ -5752,13 +5761,13 @@ fn smoke_nat_port_collision_reallocates() -> TestResult {
     let mut a = nf_build_tcp([10, 0, 0, 5], [198, 51, 100, 1], 32768, 80, 0x02);
     {
         let mut ac = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut a);
-        let _ = snat_postrouting(&mut ac);
+        let _ = conntrack::tracked(&mut ac, snat_postrouting);
     }
     let a_sport = u16::from_be_bytes([a[20], a[21]]);
     let mut b = nf_build_tcp([10, 0, 0, 6], [198, 51, 100, 1], 32768, 80, 0x02);
     {
         let mut bc = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut b);
-        let _ = snat_postrouting(&mut bc);
+        let _ = conntrack::tracked(&mut bc, snat_postrouting);
     }
     let b_sport = u16::from_be_bytes([b[20], b[21]]);
     if a_sport == b_sport {
@@ -5845,7 +5854,7 @@ kernel_test_in!("net/netfilter", smoke_icmp_ratelimit_drops_excess);
 fn smoke_nf_e2e_nat_round_trip_smoke() -> TestResult {
     use crate::netfilter::{
         __reset_all_for_test,
-        conntrack::{conntrack_hook, ct, TcpCtState},
+        conntrack::{ct, tracked, TcpCtState},
         nat::{dnat_prerouting, nat_masquerade_add, snat_postrouting},
         HookPoint, PktCtx, Tuple,
     };
@@ -5853,12 +5862,8 @@ fn smoke_nf_e2e_nat_round_trip_smoke() -> TestResult {
     nat_masquerade_add("eth0", [10, 0, 0, 0], 24, [203, 0, 113, 7]);
     let mut syn = nf_build_tcp([10, 0, 0, 5], [8, 8, 8, 8], 42000, 80, 0x02);
     {
-        let mut c1 = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut syn);
-        let _ = conntrack_hook(&mut c1);
-    }
-    {
-        let mut c2 = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut syn);
-        let _ = snat_postrouting(&mut c2);
+        let mut c1 = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut syn);
+        let _ = tracked(&mut c1, snat_postrouting);
     }
     let nat_sport = u16::from_be_bytes([syn[20], syn[21]]);
     let new_src = [syn[12], syn[13], syn[14], syn[15]];
@@ -5870,12 +5875,8 @@ fn smoke_nf_e2e_nat_round_trip_smoke() -> TestResult {
     // NAT_DST (-100). Conntrack needs the pre-DNAT tuple to match
     // the entry's reply (8.8.8.8 → 203.0.113.7:nat_sport).
     {
-        let mut c3 = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut synack);
-        let _ = conntrack_hook(&mut c3);
-    }
-    {
-        let mut c4 = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut synack);
-        let _ = dnat_prerouting(&mut c4);
+        let mut c2 = PktCtx::new_ipv4(HookPoint::PreRouting, "eth0", "", &mut synack);
+        let _ = tracked(&mut c2, dnat_prerouting);
     }
     let dst = [synack[16], synack[17], synack[18], synack[19]];
     let dport = u16::from_be_bytes([synack[22], synack[23]]);
@@ -5890,7 +5891,7 @@ fn smoke_nf_e2e_nat_round_trip_smoke() -> TestResult {
         proto: 6,
     };
     let entry = ct().lookup(&t).expect("entry");
-    let state = entry.lock().tcp_state;
+    let state = entry.lock().tcp.map(|tcp| tcp.state);
     if state != Some(TcpCtState::SynRecv) {
         return TestResult::Fail("TCP state should be SynRecv after SYN+ACK reply");
     }

@@ -54,7 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::selector::{v4, Flow};
+use super::selector::Flow;
 use super::state::XfrmState;
 use super::uapi::*;
 use crate::iface::DevUid;
@@ -546,7 +546,8 @@ fn xmit(xi: &XfrmIf, dev: &crate::iface::NetIfaceSnapshot, frame: &[u8]) -> Resu
         return Err(());
     };
     let (daddr, family) = outer_daddr(&fl, &xs);
-    let Some(tdev) = outer_dev(xi.net, &daddr, family, xi.p.link) else {
+    let way = super::output::Way::of(&fl, pkt, &xs);
+    let Some(tdev) = way.dev(xi.net, &daddr, family) else {
         link_failure(dev, pkt);
         return Err(());
     };
@@ -569,7 +570,7 @@ fn xmit(xi: &XfrmIf, dev: &crate::iface::NetIfaceSnapshot, frame: &[u8]) -> Resu
             return Err(());
         }
     }
-    if super::output::send_bundle(&n, &xs, pkt.to_vec(), xi.p.link) {
+    if super::output::send_bundle(&n, &xs, &fl, pkt.to_vec()) {
         crate::iface::dev_sw_netstats_tx_add(&dev.name, 1, len);
     } else {
         crate::iface::note_tx_errors(&dev.name, 1);
@@ -588,31 +589,6 @@ fn outer_daddr(fl: &Flow, xs: &[Arc<XfrmState>]) -> (XAddr, u16) {
         }
     }
     (daddr, family)
-}
-
-/// The device the outer packet leaves by in `ns` (`dst->dev` of the
-/// bundle), the IPv4 route bound to `oif` when it is nonzero.
-fn outer_dev(
-    ns: u64,
-    daddr: &XAddr,
-    family: u16,
-    oif: u32,
-) -> Option<crate::iface::NetIfaceSnapshot> {
-    if family == AF_INET {
-        let d = v4(daddr);
-        if crate::iface::is_local_addr_in(ns, d) {
-            return crate::iface::lookup_in(ns, "lo");
-        }
-        return crate::iface::ethernet_route_in(ns, d, oif).map(|r| r.dev);
-    }
-    if crate::ipv6::addrs::is_local_in(ns, daddr) {
-        return crate::iface::lookup_in(ns, "lo");
-    }
-    match crate::ipv6::route::lookup_in(ns, daddr, None) {
-        crate::ipv6::route::NextHop::Direct(i)
-        | crate::ipv6::route::NextHop::Gateway { iface: i, .. } => crate::iface::lookup_in(ns, &i),
-        crate::ipv6::route::NextHop::Unreachable => None,
-    }
 }
 
 /// `x->props.header_len` as `esp_init_state` / `ah_init_state` /

@@ -3596,8 +3596,9 @@ impl DirOps for ProcDynamicDir {
         let mut children = list_registry_dir(&comps);
         if comps.len() > 1 {
             // A directory of per-device files (`net/bonding`) or directories
-            // (`sys/net/ipv4/conf`).
-            let files = comps[0] == "net";
+            // (`sys/net/ipv4/conf`), or of the keys that every namespace has and
+            // some that one alone has.
+            let files = comps[0] == "net" || comps == ["sys", "net"];
             children.retain(|(name, _)| {
                 let mut path = comps.clone();
                 path.push(name);

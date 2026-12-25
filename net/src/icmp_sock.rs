@@ -157,6 +157,20 @@ pub struct EchoSendOpts {
     /// `skb->priority`: `ipc.sockc.priority` (`sk_priority`, or this send's
     /// `SO_PRIORITY` cmsg; `ip_setup_cork` → `__ip_make_skb`).
     pub priority: u32,
+    /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message.
+    pub route_by: crate::route::RouteBy,
+}
+
+impl EchoSendOpts {
+    /// The packets of `proto` that are sent so.
+    fn flow(&self, proto: u8) -> crate::route::SocketFlow {
+        crate::route::SocketFlow {
+            by: self.route_by,
+            src: self.src.unwrap_or([0; 4]),
+            proto,
+            ..Default::default()
+        }
+    }
 }
 
 /// An ICMP echo socket.  Represents a single `ping` session.
@@ -449,8 +463,11 @@ pub fn icmp_echo_send_tstamped(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_in(sock.net_ns_id, target, opts.oif)
-        .ok_or(IcmpError2::NoInterface)?;
+    } = {
+        let sent = opts.flow(IP_PROTO_ICMP);
+        let flow = crate::route::Flow4::sent(sock.net_ns_id, target, &sent);
+        iface::ethernet_route_for(flow, opts.oif).map_err(IcmpError2::Route)?
+    };
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
@@ -699,6 +716,8 @@ pub enum IcmpError2 {
     InvalidHeader,
     NoInterface,
     NetworkUnreachable,
+    /// The errno of the route lookup (`ip_route_output_flow`).
+    Route(i32),
     BufferTooSmall,
     /// The echo message is over 0xFFFF bytes (`ping_v4_sendmsg` → -EMSGSIZE
     /// before routing; no error-queue record).
@@ -772,7 +791,7 @@ pub fn on_icmp_rx_csum(
     match icmp_type {
         ICMP_ECHO_REQUEST => {
             // Answer ping requests addressed to us.
-            handle_echo_request(net_ns_id, src_ip, dst_ip, icmp_body);
+            handle_echo_request(net_ns_id, src_ip, dst_ip, icmp_body, meta.tos);
         }
         ICMP_ECHO_REPLY => {
             // Deliver to waiting echo sockets.
@@ -782,7 +801,14 @@ pub fn on_icmp_rx_csum(
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
         ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
             // Route the error back to the originating socket.
-            deliver_error_in(net_ns_id, src_ip, icmp_type, icmp_code, icmp_body);
+            deliver_error_in(
+                net_ns_id,
+                meta.ifindex,
+                src_ip,
+                icmp_type,
+                icmp_code,
+                icmp_body,
+            );
         }
         _ => {}
     }
@@ -791,7 +817,13 @@ pub fn on_icmp_rx_csum(
     deliver_to_raw(net_ns_id, src_ip, icmp_type, icmp_code, icmp_body);
 }
 
-fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_body: &[u8]) {
+fn handle_echo_request(
+    net_ns_id: u64,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    icmp_body: &[u8],
+    tos: u8,
+) {
     if icmp_body.len() < 8 {
         return;
     }
@@ -810,9 +842,21 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         dev: iface,
         nexthop,
         src,
-    } = match raw::route(net_ns_id, src_ip, 0) {
-        Some(i) => i,
-        None => return,
+    } = {
+        // `icmp_reply`: from the address that was asked, with the type of service
+        // of the request and no mark (`fwmark_reflect` is off).
+        let asked = EchoSendOpts {
+            src: Some(dst_ip).filter(|ip| iface::is_local_addr_in(net_ns_id, *ip)),
+            route_by: crate::route::RouteBy {
+                tos,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        match raw::route(net_ns_id, src_ip, 0, &asked.flow(IP_PROTO_ICMP)) {
+            Ok(route) => route,
+            Err(_) => return,
+        }
     };
 
     // net.ipv4.icmp_echo_ignore_broadcasts — the Smurf-amplification guard,
@@ -862,6 +906,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         reply_src,
         src_ip,
     );
+    frame[ETH_HDR_LEN + 1] = tos;
     // `icmp_reply` sends through the per-CPU ICMP control socket, which
     // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
     // `__ip_select_ident`, and fragmented when the echoed payload exceeds
@@ -1009,11 +1054,14 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
 /// Mirrors Linux `icmp_err` → `udp_err` (net/ipv4/udp.c:633) and
 /// `tcp_v4_err` (net/ipv4/tcp_ipv4.c:483).
 pub fn deliver_error(from_ip: [u8; 4], icmp_type: u8, icmp_code: u8, icmp_body: &[u8]) {
-    deliver_error_in(0, from_ip, icmp_type, icmp_code, icmp_body);
+    deliver_error_in(0, 0, from_ip, icmp_type, icmp_code, icmp_body);
 }
 
+/// [`deliver_error`] in a namespace, for an error that arrived on the device
+/// `dif`, 0 if that is not known.
 pub fn deliver_error_in(
     net_ns_id: u64,
+    dif: u32,
     from_ip: [u8; 4],
     icmp_type: u8,
     icmp_code: u8,
@@ -1100,6 +1148,7 @@ pub fn deliver_error_in(
             // sequence number, which `tcp_v4_err` checks against the window.
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
+                dif,
                 orig_src_ip,
                 orig_src_port,
                 orig_dst_ip,

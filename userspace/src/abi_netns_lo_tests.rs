@@ -566,6 +566,7 @@ fn ipv4_ifreq(fd: u64, name: &str, cmd: u64, value: [u8; 4]) -> Result<[u8; 4], 
 fn smoke_abi_netns_ifconfig_ipv4() -> TestResult {
     with_setup(|| {
         let dev = narf_net::iface::register("ifcfg%d", [2, 0, 0, 0x77, 0, 2], outer_send);
+        narf_net::iface::set_link_state(&dev, true);
         let result = (|| {
             let fd = open(AF_INET, SOCK_DGRAM, 0)?;
             let mut ifr = ifreq(&dev);
@@ -824,7 +825,7 @@ fn smoke_abi_netns_lo_route_on_lo_stays_in_namespace() -> TestResult {
                     prefix_len: 24,
                 },
                 "lo",
-                RT_TABLE_MAIN,
+                narf_net::route::TABLE_MAIN,
             );
         }
         expect(

@@ -306,6 +306,7 @@ impl SocketFile {
         };
         let binding = Binding {
             addr,
+            oif: self.options.lock().bindtodevice_index,
             ..held.binding
         };
         binds.push(TcpBind {
