@@ -26,6 +26,7 @@ pub use deferred::{
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(test, feature = "kernel-test"))]
 const NLMSG_DONE: u16 = 3;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
@@ -768,12 +769,16 @@ fn build_one(
             ack_cookie: Some(&cookie),
             ..context
         };
-        let dumpit = DUMP_HANDLERS
-            .lock()
-            .iter()
-            .find(|known| dump && known.family == kind && known.command == command)
-            .copied();
-        if let Some(dumpit) = dumpit {
+        if dump {
+            let dumpit = DUMP_HANDLERS
+                .lock()
+                .iter()
+                .find(|known| known.family == kind && known.command == command)
+                .copied();
+            let Some(dumpit) = dumpit else {
+                note_refusal(&family, command, dump, context.portid, EOPNOTSUPP);
+                return Ok(Answer::Messages(vec![error(EOPNOTSUPP, seq, request)]));
+            };
             let walk = FamilyDump {
                 family,
                 dumpit,
@@ -800,16 +805,16 @@ fn build_one(
             .iter()
             .find(|(id, _)| *id == kind)
             .map(|(_, handler)| *handler);
-        let deferred = endpoint.map(|sink| DeferredRequest::new(sink.clone(), dump));
+        let deferred = endpoint.map(|sink| DeferredRequest::new(sink.clone(), false));
         let result = if let (Some(slot), Some(handler)) = (&deferred, deferred::handler(kind)) {
-            handler(command, &request[NLMSG_HDRLEN + 4..], dump, context, slot)
+            handler(command, &request[NLMSG_HDRLEN + 4..], false, context, slot)
         } else if let Some(handler) = contextual {
-            handler(command, &request[NLMSG_HDRLEN + 4..], dump, context)
+            handler(command, &request[NLMSG_HDRLEN + 4..], false, context)
         } else {
-            (family.handler)(command, &request[NLMSG_HDRLEN + 4..], dump)
+            (family.handler)(command, &request[NLMSG_HDRLEN + 4..], false)
         };
         if let Err(errno) = &result {
-            note_refusal(&family, command, dump, context.portid, *errno);
+            note_refusal(&family, command, false, context.portid, *errno);
         }
         if let Some(job) = deferred.as_ref().and_then(DeferredRequest::take) {
             if matches!(&result, Ok(replies) if replies.is_empty()) {
@@ -836,19 +841,12 @@ fn build_one(
                 .map(|reply| {
                     let mut body = vec![reply.command, family.version, 0, 0];
                     body.extend_from_slice(&reply.attrs);
-                    frame(family.id, if dump { NLM_F_MULTI } else { 0 }, seq, &body)
+                    frame(family.id, 0, seq, &body)
                 })
                 .collect::<Vec<_>>(),
             Err(errno) => vec![error(errno, seq, request)],
         };
-        // A family without a dumpit of its own makes the whole dump at once.
-        if dump
-            && !matches!(out.first(), Some(message) if message.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()))
-        {
-            out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
-        }
         if flags & NLM_F_ACK != 0
-            && !dump
             && !out
                 .iter()
                 .any(|message| message.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()))

@@ -1883,7 +1883,11 @@ The family also implements `TRIGGER_SCAN`, `GET_SCAN`, `CONNECT`,
 `SET_TX_BITRATE_MASK`, `GET_STATION` and range-capable `SET_CQM` (plus the userspace-SME and AP
 commands below), and the `config`, `scan`, `regulatory`, `mlme`, `vendor` and
 `nan` multicast groups; none of the groups carries `GENL_MCAST_CAP_*`, so any
-socket may join them, as with Linux `genl_bind`.
+socket may join them, as with Linux `genl_bind`. The dumps (`GET_WIPHY`,
+`GET_INTERFACE`, `GET_STATION`, `GET_SCAN`, `GET_SURVEY`, `GET_REG`) are made as
+they are read, by the number of the object as Linux counts it; one of scan
+results that changed in between has `NLM_F_DUMP_INTR` (`bss_generation`), and an
+error is in its `NLMSG_DONE`.
 
 **Permissions** follow Linux generic netlink exactly. Each `GenlOperation`
 carries its `nl80211_ops` `.flags` (`narf_net::netlink_generic::

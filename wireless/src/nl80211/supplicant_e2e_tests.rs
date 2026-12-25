@@ -252,7 +252,8 @@ fn message(family: u16, command: u8, flags: u16, attrs: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Send one request; the replies, or the negative errno of an error reply.
+/// Send one request; the replies, or the errno of an error reply or of a dump
+/// that ends with one at once.
 fn send(
     command: u8,
     flags: u16,
@@ -266,7 +267,8 @@ fn send(
     )
     .map_err(|_| -1)?;
     match replies.first() {
-        Some(r) if u16::from_ne_bytes(r[4..6].try_into().unwrap()) == 2 => {
+        // NLMSG_ERROR, or the NLMSG_DONE of a dump that lists nothing.
+        Some(r) if matches!(u16::from_ne_bytes([r[4], r[5]]), 2 | 3) => {
             let errno = -i32::from_ne_bytes(r[16..20].try_into().unwrap());
             if errno == 0 {
                 Ok(replies)
@@ -474,6 +476,7 @@ fn smoke_nl80211_wpa_supplicant_wpa2_psk_end_to_end() -> TestResult {
         busy: true,
         results: Vec::new(),
         seen: Vec::new(),
+        generation: 0,
     });
     EVENTS.lock().clear();
     narf_scheduler::block_on_spin(execute(
@@ -849,6 +852,7 @@ fn smoke_nl80211_wpa_supplicant_wpa3_sae_offload_end_to_end() -> TestResult {
         busy: true,
         results: Vec::new(),
         seen: Vec::new(),
+        generation: 0,
     });
     let mut scan = ifindex_attr(ifindex);
     let mut ssids = Vec::new();

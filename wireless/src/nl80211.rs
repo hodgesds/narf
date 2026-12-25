@@ -27,7 +27,10 @@ pub use control::station::{
 extern crate alloc;
 
 use alloc::vec::Vec;
-use narf_net::netlink_generic::{GenlFamily, GenlMulticastGroup, GenlOperation, GenlReply};
+use narf_net::netlink_generic::{
+    DumpSkb, GenlFamily, GenlMulticastGroup, GenlOperation, GenlReply, NetlinkCallback,
+    RequestContext,
+};
 
 pub const NL80211_FAMILY_ID: u16 = 0x13;
 pub const NL80211_CMD_GET_WIPHY: u8 = 1;
@@ -1794,7 +1797,75 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
 }
 
 fn handle(command: u8, attrs: &[u8], dump: bool) -> Result<Vec<GenlReply>, i32> {
-    handle_in(command, attrs, dump, 0)
+    let all = Window::all();
+    handle_in(command, attrs, dump.then_some(&all), 0)
+}
+
+/// The objects of a listing that one step of a dump takes: those behind the first
+/// `skip`, `take` of them at most.
+pub(crate) struct Window {
+    skip: usize,
+    take: usize,
+    /// `cb->seq`: the generation of what is listed, for a table that has one.
+    generation: core::cell::Cell<u32>,
+}
+
+impl Window {
+    /// A message with this command stands for an object that the listing leaves
+    /// out: it counts, and is not sent.
+    const LEFT_OUT: u8 = 0;
+
+    fn new(skip: usize, take: usize) -> Self {
+        Self {
+            skip,
+            take,
+            generation: core::cell::Cell::new(0),
+        }
+    }
+
+    fn all() -> Self {
+        Self::new(0, usize::MAX)
+    }
+
+    /// The part of `list` in the window.
+    fn of<I: Iterator>(&self, list: I) -> core::iter::Take<core::iter::Skip<I>> {
+        list.skip(self.skip).take(self.take)
+    }
+
+    fn left_out() -> GenlReply {
+        GenlReply {
+            command: Self::LEFT_OUT,
+            attrs: Vec::new(),
+        }
+    }
+}
+
+/// The dumpit of each command: the messages of the objects from number
+/// `cb->args[0]` on, as Linux counts them, while they fit.
+fn dump_pass(
+    command: u8,
+    attrs: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    context: RequestContext<'_>,
+) -> Result<(), i32> {
+    /// So many messages are made at a time.
+    const TAKEN: usize = 8;
+    loop {
+        let window = Window::new(cb.args[0] as usize, TAKEN);
+        let replies = control::dump(command, attrs, &window, context)?;
+        cb.seq = window.generation.get();
+        let more = replies.len() == TAKEN;
+        for reply in &replies {
+            if reply.command != Window::LEFT_OUT && !skb.put(cb, reply, true) {
+                return Ok(());
+            }
+            cb.args[0] += 1;
+        }
+        if !more {
+            return Ok(());
+        }
+    }
 }
 
 fn in_namespace(iface: &dyn crate::WirelessNetIface, namespace: u64) -> bool {
@@ -1948,7 +2019,15 @@ fn dump_wiphy_filter(
     Ok(filter)
 }
 
-fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlReply>, i32> {
+fn handle_in(
+    command: u8,
+    attrs: &[u8],
+    dump: Option<&Window>,
+    namespace: u64,
+) -> Result<Vec<GenlReply>, i32> {
+    let all = Window::all();
+    let window = dump.unwrap_or(&all);
+    let dump = dump.is_some();
     let interfaces = crate::registry::list();
     let replies: Vec<GenlReply> = match command {
         NL80211_CMD_GET_WIPHY => {
@@ -1957,7 +2036,8 @@ fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Ve
             } else {
                 Some(wiphy_from_attrs(&interfaces, attrs, namespace)?)
             };
-            crate::registry::wiphys()
+            let wiphys = crate::registry::wiphys();
+            let wanted = wiphys
                 .iter()
                 .enumerate()
                 .filter(|(_, iface)| {
@@ -1966,7 +2046,9 @@ fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Ve
                             && in_namespace(candidate.as_ref(), namespace)
                     })
                 })
-                .filter(|(index, _iface)| wanted.is_none_or(|wanted| wanted == *index as u32))
+                .filter(|(index, _iface)| wanted.is_none_or(|wanted| wanted == *index as u32));
+            window
+                .of(wanted)
                 .map(|(index, iface)| {
                     let mut attrs = wiphy_attrs(
                         index as u32,
@@ -1981,40 +2063,43 @@ fn handle_in(command: u8, attrs: &[u8], dump: bool, namespace: u64) -> Result<Ve
                 })
                 .collect()
         }
-        NL80211_CMD_GET_INTERFACE => interfaces
-            .iter()
-            .enumerate()
-            .filter(|(_, iface)| in_namespace(iface.as_ref(), namespace))
-            .filter(|(_index, iface)| {
-                dump || find_attr(attrs, NL80211_ATTR_WDEV).is_some_and(|raw| {
-                    raw.len() == 8
-                        && interface_wdev(iface.as_ref())
-                            == Some(u64::from_ne_bytes(raw.try_into().unwrap_or([0; 8])))
-                }) || find_attr(attrs, NL80211_ATTR_IFINDEX).is_some_and(|raw| {
-                    raw.len() == 4
-                        && narf_net::netlink_route::ifindex_for_name(
-                            &iface.get_wireless_info().base_name,
-                        ) == Some(u32::from_ne_bytes(raw.try_into().unwrap_or([0; 4])))
-                }) || find_attr(attrs, NL80211_ATTR_IFNAME).is_some_and(|raw| {
-                    let key = iface.get_wireless_info().base_name;
-                    raw.strip_suffix(&[0]).unwrap_or(raw)
-                        == narf_net::iface::ifname_of(&key).as_bytes()
+        NL80211_CMD_GET_INTERFACE => window
+            .of(interfaces
+                .iter()
+                .filter(|iface| in_namespace(iface.as_ref(), namespace))
+                .filter(|iface| {
+                    dump || find_attr(attrs, NL80211_ATTR_WDEV).is_some_and(|raw| {
+                        raw.len() == 8
+                            && interface_wdev(iface.as_ref())
+                                == Some(u64::from_ne_bytes(raw.try_into().unwrap_or([0; 8])))
+                    }) || find_attr(attrs, NL80211_ATTR_IFINDEX).is_some_and(|raw| {
+                        raw.len() == 4
+                            && narf_net::netlink_route::ifindex_for_name(
+                                &iface.get_wireless_info().base_name,
+                            ) == Some(u32::from_ne_bytes(raw.try_into().unwrap_or([0; 4])))
+                    }) || find_attr(attrs, NL80211_ATTR_IFNAME).is_some_and(|raw| {
+                        let key = iface.get_wireless_info().base_name;
+                        raw.strip_suffix(&[0]).unwrap_or(raw)
+                            == narf_net::iface::ifname_of(&key).as_bytes()
+                    })
                 })
-            })
-            .filter(|(_, iface)| {
-                dump || find_attr(attrs, NL80211_ATTR_WDEV).is_none_or(|raw| {
-                    raw.len() == 8
-                        && interface_wdev(iface.as_ref())
-                            == Some(u64::from_ne_bytes(raw.try_into().unwrap_or([0; 8])))
-                })
-            })
-            .filter_map(|(_index, iface)| {
+                .filter(|iface| {
+                    dump || find_attr(attrs, NL80211_ATTR_WDEV).is_none_or(|raw| {
+                        raw.len() == 8
+                            && interface_wdev(iface.as_ref())
+                                == Some(u64::from_ne_bytes(raw.try_into().unwrap_or([0; 8])))
+                    })
+                }))
+            .filter_map(|iface| {
                 let attrs = interface_attrs(
                     crate::registry::wiphy_index(iface.wiphy_id()).unwrap_or(0),
                     iface.as_ref(),
                     iface.current_iftype(),
                 );
-                (!attrs.is_empty()).then_some(GenlReply {
+                if attrs.is_empty() {
+                    return dump.then(Window::left_out);
+                }
+                Some(GenlReply {
                     command: NL80211_CMD_NEW_INTERFACE,
                     attrs,
                 })
@@ -2173,6 +2258,13 @@ pub fn register() -> bool {
     if registered {
         let _ =
             narf_net::netlink_generic::register_context_handler(NL80211_FAMILY_ID, control::handle);
+        for op in OPERATIONS.iter().filter(|op| op.flags & DUMP != 0) {
+            let _ = narf_net::netlink_generic::register_dump_handler(
+                NL80211_FAMILY_ID,
+                op.command,
+                dump_pass,
+            );
+        }
         let _ = narf_net::netlink_generic::register_deferred_context_handler(
             NL80211_FAMILY_ID,
             control::deferred_handle,
