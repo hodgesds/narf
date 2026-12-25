@@ -70,7 +70,7 @@ use crate::{
     POLL_PRI,
 };
 
-pub use controller::{register_controller, Controller, ControllerState};
+pub use controller::{register_controller, Controller, ControllerState, ForkCharge};
 #[doc(hidden)]
 pub use permission::__test_swap_current_cred_hook;
 pub use permission::{install_current_cred_hook, Credential, CurrentCredHook};
@@ -217,6 +217,9 @@ pub struct Cgroup {
     threaded: AtomicBool,
     /// `cgroup.freeze` requested on this cgroup itself.
     frozen: AtomicBool,
+    /// How often `cgroup.kill` was written here or above (`cgrp->kill_seq`): a
+    /// fork that began before looks at it, see [`Fork::is_killed`].
+    kill_seq: AtomicU64,
     /// `rmdir` removed the cgroup (`!CSS_ONLINE`). Set once, under `children`,
     /// `members` and `threads` with all three empty; whoever adds to one of
     /// them reads it under that lock, so nothing is added from then on.
@@ -350,6 +353,7 @@ impl Cgroup {
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
+            kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(BTreeSet::new()),
             ctrl_state: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -398,6 +402,7 @@ impl Cgroup {
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
+            kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(BTreeSet::new()),
             ctrl_state: IrqSafeSpinLock::new(state),
@@ -1319,21 +1324,9 @@ fn detach_chain(cg: &Arc<Cgroup>, pid: u64) {
     }
 }
 
-/// Two-phase attach over `cg`'s chain: pre-check every `can_attach`
-/// (charging nothing), then commit with `on_attach`.
-fn attach_chain(cg: &Arc<Cgroup>, pid: u64) -> Result<(), FsError> {
-    for node in charge_chain(cg) {
-        for (_, state) in snapshot_ctrl_states(&node) {
-            state.can_attach(pid)?;
-        }
-    }
-    charge_unasked(cg, pid);
-    Ok(())
-}
-
 /// Run `on_attach(id)` for every active controller on every level of `cg`'s
-/// chain, whatever its limits: `id` is inherited into `cg`, or is back where
-/// it was before a move that failed.
+/// chain. A move is not limited, and neither is a way back from one that failed;
+/// a fork asks before it creates anything ([`can_fork`]).
 fn charge_unasked(cg: &Arc<Cgroup>, id: u64) {
     for node in charge_chain(cg) {
         for (_, state) in snapshot_ctrl_states(&node) {
@@ -1364,10 +1357,9 @@ fn vet_migration_dst(dst: &Arc<Cgroup>) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Move process `pid` and all its threads into `dst`, honouring controller
-/// vetoes (`can_attach`); on rejection the process stays put. The
-/// `cgroup.procs`-write path. `judge` decides whether the process may come out
-/// of the cgroup it is in, and it comes out of no other.
+/// Move process `pid` and all its threads into `dst`; if that fails the process
+/// stays put. The `cgroup.procs`-write path. `judge` decides whether the process
+/// may come out of the cgroup it is in, and it comes out of no other.
 fn place(
     pid: u64,
     dst: &Arc<Cgroup>,
@@ -1414,14 +1406,7 @@ fn move_process(
         }
         detach_chain(prev, pid);
     }
-    if let Err(e) = attach_chain(dst, pid) {
-        // Roll back: re-charge the previous cgroup so the failed move is
-        // accounting-neutral.
-        if let Some(prev) = &prev {
-            charge_unasked(prev, pid);
-        }
-        return Err(e.into());
-    }
+    charge_unasked(dst, pid);
     Placed::Process.commit(pid, prev.as_ref(), dst)?;
     perf_cgroup_attach(pid);
     #[cfg(feature = "cgroup-psi")]
@@ -1441,16 +1426,17 @@ fn move_process(
     Ok(())
 }
 
-/// Move `pid` into the cgroup that `dst` finds, unconditionally (no veto) —
+/// Move `pid` into the cgroup that `dst` finds, unconditionally —
 /// fork inheritance and boot placement, where the process already exists.
 /// `dst` finds the cgroup of a task, or the root. If that one is removed before
 /// `pid` is in it, the task has left it, and `dst` is asked again.
 fn place_forced(pid: u64, dst: impl Fn() -> Arc<Cgroup>) {
-    while pid != 0 && !try_place_forced(pid, &dst()) {}
+    while pid != 0 && !try_place_forced(pid, &dst(), None) {}
 }
 
-/// Whether that is all: `pid` is in `dst` now, or it has exited.
-fn try_place_forced(pid: u64, dst: &Arc<Cgroup>) -> bool {
+/// Whether that is all: `pid` is in `dst` now, or it has exited. A new process
+/// comes with its `fork`.
+fn try_place_forced(pid: u64, dst: &Arc<Cgroup>, fork: Option<&mut Fork>) -> bool {
     let prev = TASK_CGROUP.lock().get(&pid).cloned();
     if let Some(prev) = &prev {
         if Arc::ptr_eq(prev, dst) {
@@ -1458,7 +1444,10 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>) -> bool {
         }
         detach_chain(prev, pid);
     }
-    charge_unasked(dst, pid);
+    match fork {
+        Some(fork) => fork.charge(dst, pid),
+        None => charge_unasked(dst, pid),
+    }
     match Placed::Process.commit(pid, prev.as_ref(), dst) {
         Ok(()) => {}
         Err(NotMoved::Refused(FsError::NoSuchProcess)) => return true,
@@ -1517,28 +1506,119 @@ pub fn attach_to_root(pid: u64) {
 /// Linux `cgroup_can_fork`: may the task `parent_tid` (of process
 /// `parent_pid`) fork a child into its cgroup? Asked of every active
 /// controller on every level up to the root before fork or clone creates
-/// anything; false is the fork's -EAGAIN (`pids.max`). The child is charged
-/// when it joins ([`fork_inherit`] / [`fork_thread_inherit`]).
-pub fn can_fork(parent_pid: u64, parent_tid: u64) -> bool {
-    let cg = thread_cgroup_of(parent_tid, parent_pid);
-    charge_chain(&cg).iter().all(|node| {
-        snapshot_ctrl_states(node)
-            .iter()
-            .all(|(_, state)| state.can_fork())
-    })
+/// anything; `None` is the fork's -EAGAIN (`pids.max`).
+pub fn can_fork(parent_pid: u64, parent_tid: u64) -> Option<Fork> {
+    Fork::begin(&thread_cgroup_of(parent_tid, parent_pid))
+}
+
+/// A fork under way, as far as cgroups go (the `cset`, `cgrp` and `kill_seq` of
+/// Linux's `kernel_clone_args`): the child is counted where it is to start.
+/// Dropping it takes back what the child did not use (`cgroup_cancel_fork`).
+#[derive(Debug)]
+#[must_use = "the child is not counted once this is dropped"]
+pub struct Fork {
+    /// Where the child starts.
+    cgroup: Arc<Cgroup>,
+    /// [`Cgroup::kill_seq`] of it before the child was made.
+    kill_seq: u64,
+    /// The cgroup it was to start in before that one was killed.
+    killed: bool,
+    /// The states that have counted the child and that it has not joined.
+    counted: Vec<Arc<dyn ControllerState>>,
+}
+
+impl Fork {
+    fn begin(cgroup: &Arc<Cgroup>) -> Option<Self> {
+        let mut fork = Fork {
+            cgroup: cgroup.clone(),
+            kill_seq: cgroup.kill_seq.load(Ordering::Acquire),
+            killed: false,
+            counted: Vec::new(),
+        };
+        let chain = charge_chain(cgroup);
+        for (level, node) in chain.iter().enumerate() {
+            for (name, state) in snapshot_ctrl_states(node) {
+                match state.can_fork() {
+                    ForkCharge::Uncounted => {}
+                    ForkCharge::Counted => fork.counted.push(state),
+                    ForkCharge::Refused => {
+                        state.fork_refused(true);
+                        for above in chain.iter().skip(level + 1) {
+                            if let Some(state) = snapshot_ctrl_state(above, name) {
+                                state.fork_refused(false);
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(fork)
+    }
+
+    /// The child `id` joins every level of `dst`'s chain. Those that have counted
+    /// it do not count it again.
+    fn charge(&mut self, dst: &Arc<Cgroup>, id: u64) {
+        if !Arc::ptr_eq(&self.cgroup, dst) {
+            // Whoever forks was moved: a write that came before that has killed
+            // them, one that comes later finds the child or is seen here.
+            self.killed = self.is_killed();
+            self.kill_seq = dst.kill_seq.load(Ordering::Acquire);
+            self.cgroup = dst.clone();
+        }
+        for node in charge_chain(dst) {
+            for (_, state) in snapshot_ctrl_states(&node) {
+                let counted = self.counted.iter().position(|c| Arc::ptr_eq(c, &state));
+                match counted {
+                    Some(at) => {
+                        self.counted.swap_remove(at);
+                        state.on_fork(id);
+                    }
+                    None => state.on_attach(id),
+                }
+            }
+        }
+    }
+
+    /// The new process `child` starts in the cgroup of the thread that forks.
+    /// Linux copies the *forking thread's* css_set, so a process forked by a
+    /// thread that was moved into a threaded cgroup starts there, not in its
+    /// parent process's.
+    pub fn join_process(&mut self, parent_tid: u64, parent_tgid: u64, child: u64) {
+        while child != 0
+            && !try_place_forced(
+                child,
+                &thread_cgroup_of(parent_tid, parent_tgid),
+                Some(&mut *self),
+            )
+        {}
+    }
+
+    /// The new thread `child` starts in the cgroup of the one that creates it,
+    /// which may be a threaded-subtree override.
+    pub fn join_thread(&mut self, parent_tid: u64, parent_tgid: u64, child: u64) {
+        inherit_thread(parent_tid, parent_tgid, child, Some(self));
+    }
+
+    /// `cgroup.kill` was written since the fork began, so that the child, which
+    /// was not there yet, has to go as well (`cgroup_post_fork`). Asked once the
+    /// child is in its cgroup.
+    pub fn is_killed(&self) -> bool {
+        self.killed || self.cgroup.kill_seq.load(Ordering::Acquire) != self.kill_seq
+    }
+}
+
+impl Drop for Fork {
+    fn drop(&mut self) {
+        for state in &self.counted {
+            state.cancel_fork();
+        }
+    }
 }
 
 /// Fork/clone inheritance: a child process joins its parent's cgroup.
 pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || cgroup_of(parent_pid));
-}
-
-/// Fork/clone inheritance from a known thread: Linux copies the *forking
-/// thread's* css_set, so a process forked by a thread that was moved into a
-/// threaded cgroup starts in that threaded cgroup, not in its parent
-/// process's.
-pub fn fork_inherit_thread(parent_tid: u64, parent_pid: u64, child_pid: u64) {
-    place_forced(child_pid, || thread_cgroup_of(parent_tid, parent_pid));
 }
 
 /// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` of the
@@ -1607,7 +1687,7 @@ fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
         if !Arc::ptr_eq(&cgroup_of(pid), dst) {
             return;
         }
-        let _ = place_thread(tid, pid, Some(&from), dst);
+        let _ = place_thread(tid, pid, Some(&from), dst, None);
     }
 }
 
@@ -1618,6 +1698,7 @@ fn place_thread(
     tgid: u64,
     src: Option<&Arc<Cgroup>>,
     dst: &Arc<Cgroup>,
+    fork: Option<&mut Fork>,
 ) -> Result<(), NotMoved> {
     if tid == 0 {
         return Err(FsError::InvalidData.into());
@@ -1640,11 +1721,9 @@ fn place_thread(
     if let Some(old) = &previous {
         detach_chain(old, tid);
     }
-    if let Err(error) = attach_chain(dst, tid) {
-        if let Some(old) = &previous {
-            charge_unasked(old, tid);
-        }
-        return Err(error.into());
+    match fork {
+        Some(fork) => fork.charge(dst, tid),
+        None => charge_unasked(dst, tid),
     }
     Placed::Thread.commit(tid, previous.as_ref(), dst)?;
     perf_cgroup_attach(tid);
@@ -1668,10 +1747,15 @@ fn place_thread(
 /// Ordinary CLONE_THREAD inheritance: the new Linux TID starts in the
 /// creating thread's css_set, which may be a threaded-subtree override.
 pub fn fork_thread_inherit(parent_tid: u64, parent_tgid: u64, child_tid: u64) {
+    inherit_thread(parent_tid, parent_tgid, child_tid, None);
+}
+
+fn inherit_thread(parent_tid: u64, parent_tgid: u64, child_tid: u64, mut fork: Option<&mut Fork>) {
     loop {
         let dst = thread_cgroup_of(parent_tid, parent_tgid);
+        let placed = place_thread(child_tid, parent_tgid, None, &dst, fork.as_deref_mut());
         // A cgroup that was removed is one the creating thread has left.
-        if place_thread(child_tid, parent_tgid, None, &dst).is_ok() || dst.is_online() {
+        if placed.is_ok() || dst.is_online() {
             return;
         }
     }
@@ -1682,16 +1766,18 @@ pub fn fork_thread_inherit(parent_tid: u64, parent_tgid: u64, child_tid: u64) {
 /// calling thread `parent_tid` needs what opening and writing `cgroup.procs`
 /// of `dst` would take: write permission on it and on that of the common
 /// ancestor of its own cgroup and `dst`, and with `nsdelegate` both in its
-/// cgroup namespace. Controller vetoes are honoured.
+/// cgroup namespace. A controller of `dst` that takes no more tasks refuses it
+/// with `TryAgain`.
 ///
-/// Linux ref: `kernel/cgroup/cgroup.c::cgroup_css_set_fork`.
+/// Linux ref: `kernel/cgroup/cgroup.c::cgroup_css_set_fork`,
+/// `cgroup_can_fork`.
 pub fn clone_into(
     dst: &Arc<Cgroup>,
     parent_tid: u64,
     parent_tgid: u64,
     child: u64,
     thread: bool,
-) -> Result<(), FsError> {
+) -> Result<Fork, FsError> {
     if !dst.is_online() {
         return Err(FsError::NoDevice);
     }
@@ -1701,10 +1787,27 @@ pub fn clone_into(
     // `dst` whatever becomes of the caller in the meantime.
     let src = thread_cgroup_of(parent_tid, parent_tgid);
     caller.may_migrate(&src, dst)?;
+    vet_migration_dst(dst)?;
     if thread {
-        attach_thread(&src, dst, parent_tgid, child)
+        vet_thread_move(&src, dst)?;
+    }
+    let mut fork = Fork::begin(dst).ok_or(FsError::TryAgain)?;
+    if thread {
+        attach_thread(&src, dst, parent_tgid, child, Some(&mut fork))?;
+    } else if child == 0 {
+        return Err(FsError::InvalidData);
+    } else if !try_place_forced(child, dst, Some(&mut fork)) {
+        return Err(FsError::NoDevice);
+    }
+    Ok(fork)
+}
+
+/// One thread, unlike a process, moves only within its threaded domain.
+fn vet_thread_move(src: &Arc<Cgroup>, dst: &Arc<Cgroup>) -> Result<(), FsError> {
+    if Arc::ptr_eq(&threaded_domain(src), &threaded_domain(dst)) {
+        Ok(())
     } else {
-        place(child, dst, |_| Ok(()))
+        Err(FsError::Unsupported)
     }
 }
 
@@ -1717,12 +1820,11 @@ fn attach_thread(
     dst: &Arc<Cgroup>,
     parent_tgid: u64,
     child_tid: u64,
+    mut fork: Option<&mut Fork>,
 ) -> Result<(), FsError> {
     vet_migration_dst(dst)?;
-    if !Arc::ptr_eq(&threaded_domain(src), &threaded_domain(dst)) {
-        return Err(FsError::Unsupported);
-    }
-    move_from_where_it_is(|| place_thread(child_tid, parent_tgid, None, dst))
+    vet_thread_move(src, dst)?;
+    move_from_where_it_is(|| place_thread(child_tid, parent_tgid, None, dst, fork.as_deref_mut()))
 }
 
 /// The kernel's own [`clone_into`] of a thread, by the cgroupfs-relative
@@ -1735,12 +1837,12 @@ pub fn attach_thread_by_path(
 ) -> Result<(), FsError> {
     let dst = cgroup_by_path(path).ok_or(FsError::NotFound)?;
     let src = thread_cgroup_of(parent_tid, parent_tgid);
-    attach_thread(&src, &dst, parent_tgid, child_tid)
+    attach_thread(&src, &dst, parent_tgid, child_tid, None)
 }
 
 /// The kernel's own move of the process `pid` into the cgroup at `path`
 /// (cgroupfs-relative, e.g. `/system.slice/foo.service`; `""` or `"/"` = the
-/// root cgroup): nobody's permission is asked. Controller vetoes are honoured.
+/// root cgroup): nobody's permission is asked.
 pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
     let cur = cgroup_by_path(path).ok_or(FsError::NotFound)?;
     place(pid, &cur, |_| Ok(()))
@@ -2345,7 +2447,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
         if tgid == tid {
             move_process(tid, &src, dst, false)
         } else {
-            place_thread(tid, tgid, Some(&src), dst)
+            place_thread(tid, tgid, Some(&src), dst, None)
         }
     })
 }
@@ -2818,8 +2920,14 @@ fn set_frozen(cg: &Arc<Cgroup>, freeze: bool) {
     cg.notify_events();
 }
 
-/// `cgroup.kill` — SIGKILL every process in the subtree.
+/// `cgroup.kill` — SIGKILL every process in the subtree, and every one that a
+/// fork is about to put there. Either the list has the child, or the fork sees
+/// that the count moved ([`Fork::is_killed`]).
 fn kill_subtree(cg: &Arc<Cgroup>) {
+    cg.kill_seq.fetch_add(1, Ordering::AcqRel);
+    for below in cg.descendants() {
+        below.kill_seq.fetch_add(1, Ordering::AcqRel);
+    }
     let hook = *KILL_HOOK.lock();
     if let Some(h) = hook {
         let mut pids = Vec::new();

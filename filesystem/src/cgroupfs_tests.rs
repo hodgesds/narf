@@ -890,28 +890,39 @@ fn smoke_cgroup_pids() -> TestResult {
         }
         let a: u64 = 4_100_000_001;
         let b: u64 = 4_100_000_002;
-        let r1 = attach_pid(cg, a); // within limit
-        let r2 = attach_pid(cg, b); // exceeds pids.max=1
+        // "Organisational operations are not blocked by cgroup policies": both
+        // moves succeed. A fork is refused from the limit on.
+        let within = attach_pid(cg, a);
+        let full = crate::cgroupfs::can_fork(a, a).is_none();
+        let beyond = attach_pid(cg, b);
         let cur = read_attr(cg, "pids.current").unwrap_or_default();
         task_exited(a);
         task_exited(b);
-        match (r1, r2) {
-            (Ok(()), Err(())) if cur.trim() == "1" => TestResult::Pass,
-            (Ok(()), Ok(())) => TestResult::Fail("pids.max not enforced"),
-            _ => TestResult::Fail("unexpected pids attach result"),
+        if within.is_err() || beyond.is_err() || cur.trim() != "2" {
+            return TestResult::Fail("pids.max refused a move");
         }
+        if !full {
+            return TestResult::Fail("pids.max not enforced for a fork");
+        }
+        TestResult::Pass
     })
 }
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids);
 
-/// A move that is refused leaves the process charged where it was, on every
-/// level, also when the limit there would not let it in again.
+/// A fork is counted at every level when it asks, so that those that ask next
+/// see it; it joins without being counted again, and one that comes to nothing
+/// gives its place back. A refusal takes nothing and is an event of the level
+/// that refused and of those above.
 #[cfg(feature = "cgroup-pids")]
-fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
+fn smoke_cgroup_pids_fork_is_counted_before_it_joins() -> TestResult {
+    use crate::cgroupfs::can_fork;
+
     const PID: u64 = 4_100_000_011;
+    const CHILD: u64 = 4_100_000_012;
+    const THREAD: u64 = 4_100_000_013;
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
-    with_root_controller("pids", "t_pids_move", |cg| {
+    with_root_controller("pids", "t_pids_fork_count", |cg| {
         let result = (|| {
             write_attr(cg, "cgroup.subtree_control", b"+pids")
                 .map_err(|()| "enabling pids in the parent failed")?;
@@ -920,26 +931,53 @@ fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
                 _ => return Err("mkdir of the children failed"),
             };
             attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
-            for dir in [&a, &b] {
-                write_attr(dir, "pids.max", b"0").map_err(|()| "setting pids.max failed")?;
+            write_attr(&a, "pids.max", b"3").map_err(|()| "setting pids.max failed")?;
+            let shows = |dir: &Arc<dyn DirOps>, file: &str, want: &str| {
+                read_attr(dir, file).unwrap_or_default().trim() == want
+            };
+            let count =
+                |want: &str| shows(cg, "pids.current", want) && shows(&a, "pids.current", want);
+            let (first, second) = (can_fork(PID, PID), can_fork(PID, PID));
+            let (Some(mut first), Some(second)) = (first, second) else {
+                return Err("a fork within pids.max was refused");
+            };
+            if can_fork(PID, PID).is_some() || !count("3") {
+                return Err("forks under way are not counted");
             }
-            if attach_pid(&b, PID).is_ok() {
-                return Err("a move past pids.max was not refused");
+            if !shows(&a, "pids.events.local", "max 1")
+                || !shows(&a, "pids.events", "max 1")
+                || !shows(cg, "pids.events", "max 1")
+                || !shows(cg, "pids.events.local", "max 0")
+            {
+                return Err("a refused fork is not the event of the right levels");
             }
-            let charged =
-                |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current").unwrap_or_default();
-            if charged(cg).trim() != "1" || charged(&a).trim() != "1" {
-                return Err("a refused move lost the charge of the old cgroup");
+            drop(second);
+            if !count("2") {
+                return Err("a fork that failed kept its place");
             }
-            if charged(&b).trim() != "0" {
-                return Err("a refused move charged the new cgroup");
+            first.join_process(PID, PID, CHILD);
+            drop(first);
+            if !count("2") {
+                return Err("a child was not counted once");
             }
+            let mut third = can_fork(PID, PID).ok_or("the last place was refused")?;
+            // Whoever forks is moved meanwhile: the child starts there.
+            attach_pid(&b, PID).map_err(|()| "moving the pid failed")?;
+            third.join_thread(PID, PID, THREAD);
+            drop(third);
+            if !shows(&a, "pids.current", "1") || !shows(&b, "pids.current", "2") {
+                return Err("a child is not counted where it started");
+            }
+            crate::cgroupfs::thread_exited(THREAD);
+            task_exited(CHILD);
             task_exited(PID);
-            if charged(cg).trim() != "0" || charged(&a).trim() != "0" {
-                return Err("the exit did not take the charge back");
+            if !count("0") || !shows(&b, "pids.current", "0") {
+                return Err("the exits did not take the counts back");
             }
             Ok(())
         })();
+        crate::cgroupfs::thread_exited(THREAD);
+        task_exited(CHILD);
         task_exited(PID);
         let _ = poll_once(cg.rmdir("a"));
         let _ = poll_once(cg.rmdir("b"));
@@ -952,8 +990,66 @@ fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!(
     "filesystem/cgroupfs",
-    smoke_cgroup_pids_refused_move_keeps_the_charge
+    smoke_cgroup_pids_fork_is_counted_before_it_joins
 );
+
+/// `cgroup.kill` reaches a child that is not in the cgroup yet: the fork sees
+/// the write, at this level or above, until it has ended.
+fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
+    const PID: u64 = 4_100_000_021;
+    const CHILD: u64 = 4_100_000_022;
+    let root = root_dir();
+    let (Some(Ok(top)), Some(Ok(other))) = (
+        poll_once(root.mkdir("t_kill_fork")),
+        poll_once(root.mkdir("t_kill_other")),
+    ) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let result = (|| {
+        let Some(Ok(leaf)) = poll_once(top.mkdir("leaf")) else {
+            return Err("mkdir of the leaf failed");
+        };
+        attach_pid(&leaf, PID).map_err(|()| "attaching the pid failed")?;
+        let begin = || crate::cgroupfs::can_fork(PID, PID).ok_or("a fork was refused");
+        let kill = |dir: &Arc<dyn DirOps>| {
+            write_attr(dir, "cgroup.kill", b"1").map_err(|()| "writing cgroup.kill failed")
+        };
+        kill(&top)?;
+        let mut fork = begin()?;
+        fork.join_process(PID, PID, CHILD);
+        if fork.is_killed() {
+            return Err("a kill from before a fork killed the child");
+        }
+        kill(&other)?;
+        if fork.is_killed() {
+            return Err("the kill of another cgroup killed the child");
+        }
+        kill(&top)?;
+        if !fork.is_killed() {
+            return Err("a child survived the kill of a cgroup above");
+        }
+        task_exited(CHILD);
+        // Killed first, then moved away and forked on.
+        let mut fork = begin()?;
+        kill(&leaf)?;
+        attach_pid(&other, PID).map_err(|()| "moving the pid failed")?;
+        fork.join_process(PID, PID, CHILD);
+        if !fork.is_killed() {
+            return Err("a move made a fork forget the kill");
+        }
+        Ok(())
+    })();
+    task_exited(CHILD);
+    task_exited(PID);
+    let _ = poll_once(top.rmdir("leaf"));
+    let _ = poll_once(root.rmdir("t_kill_fork"));
+    let _ = poll_once(root.rmdir("t_kill_other"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_kill_is_seen_by_a_fork);
 
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc() -> TestResult {
@@ -2210,9 +2306,9 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_nested_procs_membership);
 // ── pids: events counter + free decrements current ──────────────────
 //
 // Sets pids.max=2, then: two attaches succeed and drive pids.current to
-// 2; a third attach is denied and increments the pids.events `max`
-// counter; freeing a member (task_exited) decrements pids.current so the
-// slot can be reused by a subsequent attach.
+// 2; a fork is denied and increments the pids.events `max` counter;
+// freeing a member (task_exited) decrements pids.current so the slot can
+// be reused by a subsequent fork.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_pids_events_and_free() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
@@ -2243,12 +2339,11 @@ fn smoke_cgroup_pids_events_and_free() -> TestResult {
             task_exited(b);
             return TestResult::Fail("pids.events not initially 'max 0'");
         }
-        // Third attach is denied and bumps the events `max` counter.
-        if attach_pid(cg, c).is_ok() {
+        // A fork is denied and bumps the events `max` counter.
+        if crate::cgroupfs::can_fork(a, a).is_some() {
             task_exited(a);
             task_exited(b);
-            task_exited(c);
-            return TestResult::Fail("over-limit attach was allowed");
+            return TestResult::Fail("over-limit fork was allowed");
         }
         if !read_attr(cg, "pids.events")
             .unwrap_or_default()
@@ -2264,12 +2359,13 @@ fn smoke_cgroup_pids_events_and_free() -> TestResult {
             task_exited(a);
             return TestResult::Fail("free did not decrement pids.current");
         }
-        // The freed slot is reusable: attach now succeeds again.
-        if attach_pid(cg, c).is_err() {
+        // The freed slot is reusable: a fork now succeeds again.
+        let Some(mut fork) = crate::cgroupfs::can_fork(a, a) else {
             task_exited(a);
-            task_exited(c);
-            return TestResult::Fail("attach after free was denied");
-        }
+            return TestResult::Fail("fork after free was denied");
+        };
+        fork.join_process(a, a, c);
+        drop(fork);
         let cur = read_attr(cg, "pids.current").unwrap_or_default();
         task_exited(a);
         task_exited(c);
@@ -5470,7 +5566,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_threaded_type_is_derived);
 // `cgroup.procs` writes move every thread; a fork from a threaded thread
 // starts the child in that thread's cgroup.
 fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
-    use crate::cgroupfs::{fork_inherit_thread, fork_thread_inherit, thread_exited};
+    use crate::cgroupfs::{can_fork, fork_thread_inherit, thread_exited};
 
     let root = root_dir();
     let dom_name = "t_thr_move_dom";
@@ -5540,7 +5636,11 @@ fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
         return cleanup("thread root cgroup.procs lost the process");
     }
     // A fork from a thread in the threaded child starts there.
-    fork_inherit_thread(tid1, pid, child);
+    let Some(mut fork) = can_fork(pid, tid1) else {
+        return cleanup("a fork was refused");
+    };
+    fork.join_process(tid1, pid, child);
+    drop(fork);
     if !ids(&thr, "cgroup.threads").contains(&child) || !ids(&dom, "cgroup.procs").contains(&child)
     {
         return cleanup("fork did not inherit the forking thread's cgroup");

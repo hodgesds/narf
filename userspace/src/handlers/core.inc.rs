@@ -15352,7 +15352,7 @@ fn place_clone_into_cgroup(
     cgroup_fd: u32,
     child_linux_id: u64,
     thread: bool,
-) -> Result<(), u64> {
+) -> Result<narf_filesystem::cgroupfs::Fork, u64> {
     let target = cgroup_of_fd(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
     let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
     let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
@@ -15371,6 +15371,7 @@ fn place_clone_into_cgroup(
             narf_filesystem::FsError::Busy => 16,    // EBUSY
             narf_filesystem::FsError::BadFd => 9,    // EBADF
             narf_filesystem::FsError::Unsupported => 95, // EOPNOTSUPP
+            narf_filesystem::FsError::TryAgain => 11, // EAGAIN
             _ => 22,                                 // EINVAL
         }
     });
@@ -15382,7 +15383,7 @@ fn place_clone_into_cgroup(
             child_linux_id,
             crate::mqueue::fd_path(parent_task, cgroup_fd),
             target.cgroup_id(),
-            result
+            result.as_ref().map(|_| ())
         );
     }
     result
@@ -15409,7 +15410,7 @@ pub fn place_clone_into_cgroup_for_test(
     cgroup_fd: u32,
     child_pid: u64,
 ) -> Result<(), u64> {
-    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false)
+    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false).map(drop)
 }
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CLONE_PARENT: u64 = 0x0000_8000;
@@ -16097,6 +16098,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     } else {
         None
     };
+    let mut fork_signals =
+        (flags & CLONE_THREAD == 0).then(|| ForkSignals::begin(process_state_key(parent_pid)));
+    if signals_go_before_fork(ctx) {
+        return;
+    }
 
     let parent_as = match current_address_space() {
         Some(a) => a,
@@ -16144,18 +16150,23 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         return;
     }
     // `cgroup_can_fork` → `pids_can_fork`, threads included: the child would
-    // take a level of the parent's cgroup past pids.max. A CLONE_INTO_CGROUP
-    // child joins its target instead, whose controllers decide at placement.
+    // take a level of the parent's cgroup past pids.max. It is counted from
+    // here on, and no more if this call fails. A CLONE_INTO_CGROUP child joins
+    // its target instead, whose controllers decide at placement.
     #[cfg(feature = "cgroup")]
-    if flags & CLONE_INTO_CGROUP == 0 {
+    let mut cgroup_fork = if flags & CLONE_INTO_CGROUP == 0 {
         let task = current_task_id();
         let tgid = task_to_pid_raw(task).unwrap_or(task);
         let tid = task_to_linux_tid_raw(task).unwrap_or(tgid);
-        if !narf_filesystem::cgroupfs::can_fork(tgid, tid) {
+        let fork = narf_filesystem::cgroupfs::can_fork(tgid, tid);
+        if fork.is_none() {
             ctx.set_return(errno_ret(EAGAIN));
             return;
         }
-    }
+        fork
+    } else {
+        None
+    };
     // `sched_fork`: `if (dl_prio(p->prio)) return -EAGAIN;` — threads
     // included; a SCHED_DEADLINE reservation cannot be duplicated.
     if sched_fork_denied(current_task_id()) {
@@ -16555,7 +16566,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             allocated_linux_id,
             share_thread,
         ) {
-            Ok(()) => true,
+            Ok(fork) => {
+                cgroup_fork = Some(fork);
+                true
+            }
             Err(errno) => {
                 #[cfg(feature = "container")]
                 {
@@ -16762,17 +16776,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // the TaskId raw, getpid translates TaskId → PID.
     if share_thread {
         #[cfg(feature = "cgroup")]
-        if !clone_into_cgroup_placed {
+        if let Some(fork) = cgroup_fork
+            .as_mut()
+            .filter(|_| !clone_into_cgroup_placed)
+        {
             let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
             let parent_tid = task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid);
-            narf_filesystem::cgroupfs::fork_thread_inherit(
-                parent_tid,
-                parent_tgid,
-                allocated_linux_id,
-            );
+            fork.join_thread(parent_tid, parent_tgid, allocated_linux_id);
         }
         register_thread_task_mapping(allocated_linux_id, child_tid.raw(), child_visible_pid);
     } else {
+        if let Some(fork) = &fork_signals {
+            fork.child_is(child_tid.raw());
+        }
         register_pid_task_mapping(child_visible_pid, child_tid.raw());
         // A clone() that creates a new process (not a thread) joins
         // the parent's cgroup. Threads share the process's membership
@@ -16782,12 +16798,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // became visible. Ordinary clones inherit here; explicitly placed
         // children retain the already-committed target membership.
         #[cfg(feature = "cgroup")]
-        if !clone_into_cgroup_placed {
+        if let Some(fork) = cgroup_fork
+            .as_mut()
+            .filter(|_| !clone_into_cgroup_placed)
+        {
             // cgroup membership is keyed by ProcessId — look the parent up by
             // its ProcessId, not the raw TaskId (see sys_fork). The child
             // starts in the cloning THREAD's cgroup, which may be threaded.
             let parent_tgid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-            narf_filesystem::cgroupfs::fork_inherit_thread(
+            fork.join_process(
                 task_to_linux_tid_raw(parent_pid).unwrap_or(parent_tgid),
                 parent_tgid,
                 child_visible_pid,
@@ -16862,15 +16881,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }) == Some(true);
         assert!(installed, "reserved clone pidfd slot disappeared");
     }
-
-    // A child (process or thread) inherits its parent's process group,
-    // session, and controlling terminal (POSIX). pgid inheritance is what
-    // keeps a forked foreground job in the terminal's foreground pgrp so
-    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
-    // first console read; a job-control shell moves it out via setpgid.
-    // One fused call: one pass over the three job-control tables (see
-    // `job_control_fork`).
-    job_control_fork(parent_pid, child_tid.raw());
 
     // `copy_fs`: CLONE_FS shares the parent's root + cwd (a chdir or chroot
     // by either is seen by both); otherwise the child gets a copy. Without
@@ -16982,6 +16992,19 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         signal_fork(parent_pid, child_tid.raw());
     }
 
+    // A child (process or thread) inherits its parent's process group,
+    // session, and controlling terminal (POSIX). pgid inheritance is what
+    // keeps a forked foreground job in the terminal's foreground pgrp so
+    // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
+    // first console read; a job-control shell moves it out via setpgid.
+    // One fused call: one pass over the three job-control tables (see
+    // `job_control_fork`). A signal to the group finds a new process from here
+    // on, so its handlers are in place.
+    match fork_signals.take() {
+        Some(fork) => fork_join_signals(fork, parent_pid, child_tid.raw()),
+        None => job_control_fork(parent_pid, child_tid.raw()),
+    }
+
     // CLONE_PARENT_SETTID: write child TID to *parent_tid in the
     // parent's AS (still active here — we haven't returned to the
     // user yet, so the parent's CR3 is in place from before the
@@ -17062,9 +17085,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
             child_tid.raw(),
             allocated_linux_id,
             task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+            cgroup_fork.take(),
         );
     } else {
-        cgroup_post_fork(child_tid.raw(), child_visible_pid, child_visible_pid);
+        cgroup_post_fork(
+            child_tid.raw(),
+            child_visible_pid,
+            child_visible_pid,
+            cgroup_fork.take(),
+        );
     }
     #[cfg(feature = "container")]
     if pid_plan.is_closed() {
@@ -17073,6 +17102,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
     // can be found in all its groups.
     narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
+    end_fork_of_killed(parent_pid, child_tid.raw(), share_thread);
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
     const CLONE: u32 = Syscall::Clone.raw();
@@ -18243,14 +18273,64 @@ fn cgroup_freeze_hook(tid: u64, freeze: bool) {
 }
 
 /// `cgroup_post_fork`: a new thread or process has the CPUs and memory nodes
-/// of its cgroup, and one whose cgroup is frozen starts frozen, before it runs
-/// a user instruction. Called after its ids are published and before it is
-/// spawned.
+/// of its cgroup, one whose cgroup is frozen starts frozen, and one whose cgroup
+/// was killed since its `fork` began dies with it, before it runs a user
+/// instruction. Called after its ids are published and before it is spawned.
 #[cfg(feature = "cgroup")]
-pub(crate) fn cgroup_post_fork(child_task: u64, child_tid: u64, child_tgid: u64) {
+pub(crate) fn cgroup_post_fork(
+    child_task: u64,
+    child_tid: u64,
+    child_tgid: u64,
+    fork: Option<narf_filesystem::cgroupfs::Fork>,
+) {
     narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
+    }
+    if fork.is_some_and(|fork| fork.is_killed()) {
+        raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
+    }
+}
+
+/// "Force any signals received before this point to be delivered before the fork
+/// happens" (`copy_process`): with one pending, the call does nothing and is made
+/// again after it. A task whose signals keep coming forks between two of them, or
+/// blocks them, as on Linux.
+pub(crate) fn signals_go_before_fork(ctx: &mut dyn TrapContext) -> bool {
+    let task = current_task_id();
+    let first = has_interrupting_signal(task) || task_fatal_signal_pending(task);
+    if first {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+    }
+    first
+}
+
+/// The new process `child` joins the process group, session and terminal of
+/// `parent`, and gets what was sent to several processes during the `fork`. Its
+/// signal handlers are in place by now. Linux has no siginfo for those signals:
+/// SI_USER from nobody.
+pub(crate) fn fork_join_signals(fork: ForkSignals, parent: u64, child: u64) {
+    fork.join(
+        || job_control_fork(parent, child),
+        |signum| {
+            let nobody = QueuedSiginfo::generic(SI_USER, 0, 0);
+            let _ = raise_group_signal(child, signum, GroupSigInfo::Queued(nobody));
+        },
+    );
+}
+
+/// "Let kill terminate clone/fork in the middle" (`copy_process`): what a killed
+/// task was about to make does not outlive it. Here the child has been made and
+/// goes before it runs a user instruction. A new thread goes alone, for its
+/// process may live on: an exec kills the other threads.
+pub(crate) fn end_fork_of_killed(parent_task: u64, child_task: u64, thread: bool) {
+    if !task_fatal_signal_pending(parent_task) {
+        return;
+    }
+    if thread {
+        zap_thread(child_task);
+    } else {
+        raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
     }
 }
 
@@ -21636,13 +21716,17 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
     if pgrp == 0 {
         return;
     }
-    for (process, member) in pgrp_processes(pgrp) {
-        if exiting == Some(process) {
-            continue;
-        }
-        let _ = raise_group_signal(member, SIGHUP, GroupSigInfo::Kernel);
-        if wake {
-            let _ = raise_group_signal(member, SIGCONT, GroupSigInfo::Kernel);
+    // One `kill_pgrp` for each signal.
+    for signum in [Some(SIGHUP), wake.then_some(SIGCONT)].into_iter().flatten() {
+        let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+        let mut next = 0;
+        while let Some(&(process, member)) = processes.get(next) {
+            next += 1;
+            if exiting == Some(process) {
+                continue;
+            }
+            let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
         }
     }
 }

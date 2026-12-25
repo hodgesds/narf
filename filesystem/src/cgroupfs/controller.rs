@@ -28,6 +28,9 @@
 //! parent's effective mask): `new_state` is handed the parent cgroup's
 //! state for the same controller (if any), which the controller may
 //! downcast via [`ControllerState::as_any`].
+//!
+//! A move is never refused by a controller: "organisational operations are not
+//! blocked by cgroup policies". Only a fork is ([`ControllerState::can_fork`]).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -51,10 +54,22 @@ pub trait Controller: Send + Sync + 'static {
     fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState>;
 }
 
+/// What a level says to one more task that is about to be forked into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkCharge {
+    /// It does not count tasks before they join.
+    Uncounted,
+    /// It has counted the task, until [`ControllerState::on_fork`] or
+    /// [`ControllerState::cancel_fork`].
+    Counted,
+    /// It takes no more tasks, and has not counted this one.
+    Refused,
+}
+
 /// Per-cgroup state for one controller.
 ///
 /// Renders/parses the controller's interface files and accounts
-/// membership through `can_attach` / `on_attach` / `on_detach`. The
+/// membership through `can_fork` / `on_attach` / `on_detach`. The
 /// core invokes the attach/detach hooks on *every* ancestor level that
 /// has the controller active, so each state need only track its own
 /// cgroup's charge.
@@ -78,25 +93,30 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
         false
     }
 
-    /// Veto a process joining this cgroup (e.g. `pids.max` reached).
-    /// Called as a pure pre-check on each active ancestor level before
-    /// any `on_attach` runs, so a rejection charges nothing. Default:
-    /// allow.
-    fn can_attach(&self, _pid: u64) -> Result<(), FsError> {
-        Ok(())
+    /// Linux `cgroup_subsys::can_fork`: one more task is to be forked into this
+    /// level. Asked of every active level before fork or clone creates anything,
+    /// and what is counted here is counted for the forks that ask next. A refusal
+    /// is the fork's -EAGAIN.
+    fn can_fork(&self) -> ForkCharge {
+        ForkCharge::Uncounted
     }
 
-    /// Linux `cgroup_subsys::can_fork`: may one more task be forked into
-    /// this level? Asked of every active level before fork or clone creates
-    /// anything (`pids_can_fork` refuses past `pids.max`); a refusal is the
-    /// fork's -EAGAIN. Default: allow.
-    fn can_fork(&self) -> bool {
-        true
+    /// Linux `cgroup_subsys::cancel_fork`: the task that `can_fork` counted does
+    /// not come.
+    fn cancel_fork(&self) {}
+
+    /// The task that `can_fork` counted joins this level as `pid`, in place of
+    /// [`Self::on_attach`].
+    fn on_fork(&self, pid: u64) {
+        self.on_attach(pid);
     }
 
     /// Linux `cgroup_subsys::fork`: the new task with the Linux id `_tid`, a
     /// member of this level, can be reached now and has not run yet.
     fn post_fork(&self, _tid: u64) {}
+
+    /// A fork was refused, by this level (`here`) or by one below it.
+    fn fork_refused(&self, _here: bool) {}
 
     /// Commit: a process joined this cgroup level. Charge counters here.
     fn on_attach(&self, _pid: u64) {}

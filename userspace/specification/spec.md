@@ -2706,6 +2706,11 @@ write permission on that file and on the one of the common ancestor with the
 caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
+What a task killed during its `fork` or `clone` was making, and what was being
+made in a cgroup when `cgroup.kill` was written, is killed before it runs.
+`fork` and `clone` first let the caller take its pending signals, and are made
+again afterwards (`ERESTARTNOINTR`). A signal that goes to a process group or to
+everybody while one of the processes forks reaches the child too.
 On both architectures, each user task enters and resumes EL0/CPL3 with a
 dedicated scheduler-owned kernel stack. Timer preemption retains the complete
 trap continuation, FP/SIMD image, address space, and TLS value; a TLS value of
