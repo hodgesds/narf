@@ -390,6 +390,10 @@ impl DiskIdentity {
     pub fn by_path_name(&self) -> Option<String>;
 }
 pub fn register_block_device_with_identity(name: &'static str, dev, identity: DiskIdentity);
+// For a disk that cannot be read while it is registered. The write policy looks
+// at its content in check_block_device, which the caller owes it.
+pub fn register_block_device_unread(name: &'static str, dev);
+pub fn check_block_device(name: &str);
 pub fn identity_of(name: &str) -> Option<Arc<DiskIdentity>>;
 pub fn find_by_fs_uuid(uuid: &str) -> Option<RegisteredBlockDevice>;   // unique match only
 pub fn find_by_partuuid(uuid: &str) -> Option<RegisteredBlockDevice>;  // unique match only

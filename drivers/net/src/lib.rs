@@ -37,6 +37,8 @@ pub use narf_drivers_net_cxgb4::cxgb4;
 pub use narf_drivers_net_e100 as e100;
 #[cfg(feature = "e1000")]
 pub use narf_drivers_net_e1000::e1000;
+#[cfg(feature = "ena")]
+pub use narf_drivers_net_ena as ena;
 #[cfg(feature = "enic")]
 pub use narf_drivers_net_enic::enic;
 #[cfg(feature = "forcedeth")]
@@ -82,6 +84,7 @@ pub mod m_can;
     feature = "cxgb4",
     feature = "e100",
     feature = "e1000",
+    feature = "ena",
     feature = "enic",
     feature = "forcedeth",
     feature = "genet",
@@ -119,6 +122,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "e100",
     #[cfg(all(feature = "e1000", not(feature = "e1000-module-only")))]
     "e1000",
+    #[cfg(feature = "ena")]
+    "ena",
     #[cfg(feature = "i40e")]
     "i40e",
     #[cfg(feature = "realtek")]
@@ -220,6 +225,7 @@ pub fn register_initcalls() {
         feature = "cxgb4",
         feature = "e100",
         feature = "e1000",
+        feature = "ena",
         feature = "enic",
         feature = "forcedeth",
         feature = "genet",
@@ -253,6 +259,11 @@ pub fn register_initcalls() {
     #[cfg(all(feature = "e1000", not(feature = "e1000-module-only")))]
     narf_init::register(Stage::Subsys, "e1000", || {
         narf_drivers_net_e1000::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "ena")]
+    narf_init::register(Stage::Subsys, "ena", || {
+        narf_drivers_net_ena::register();
         InitResult::Ok
     });
     #[cfg(feature = "i40e")]

@@ -1366,6 +1366,19 @@ pub fn populate_block_class() {
     refresh_block_devices();
 }
 
+/// Adds the attributes that a driver's disks have in `/sys/block/<disk>/`. It
+/// is asked about every disk, as often as the tree is refreshed.
+pub type DiskAttrs = fn(name: &'static str, disk: &Kobject);
+static DISK_ATTRS: IrqSafeSpinLock<Vec<DiskAttrs>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The disks of a driver of another crate have attributes of their own.
+pub fn register_disk_attrs(add: DiskAttrs) {
+    let mut all = DISK_ATTRS.lock();
+    if !all.iter().any(|&a| core::ptr::fn_addr_eq(a, add)) {
+        all.push(add);
+    }
+}
+
 /// Refresh block discovery after a registration, table change, rename or removal.
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
@@ -1581,6 +1594,10 @@ pub fn refresh_block_devices() {
         }
         if let Some(device) = crate::devfs_zram::by_name(name) {
             zram::add_disk_attrs(&kobj, &device);
+        }
+        if !is_partition {
+            let drivers = DISK_ATTRS.lock().clone();
+            drivers.iter().for_each(|add| add(name, &kobj));
         }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise

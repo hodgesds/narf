@@ -416,6 +416,28 @@ LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
 
+A driver of another crate whose disks come and go on demand (`loop` and `nbd`
+do it this way) uses `devfs_block`:
+
+```rust
+pub struct BlockMajor { major: u32, name: &'static str,
+                        number: fn(&str) -> Option<(u32, u32)> }
+pub fn register_blkdev(major: BlockMajor);        // numbers, /proc/devices
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>); // does not read
+pub fn del_disk(name: &str);                      // its partitions first
+pub fn disk_changed(name: &str, resized: bool);   // sysfs, uevent `change`
+pub fn read_partitions(name: &str);               // reads the disk: may wait
+```
+
+`add_disk` returns without reading the disk, whose requests may need the very
+task that adds it. The driver calls `narf_block::check_block_device(name)`, from
+a task that can wait, as soon as the disk can be read: until then the write
+policy knows the disk by its name alone.
+
+`sysfs::register_disk_attrs(add: fn(&'static str, &Kobject))` lets it add
+attributes to `/sys/block/<disk>/`; it is asked about every disk whenever the
+tree is refreshed.
+
 A target may announce a condition of its own in a CHANGE uevent of the mapping
 (`EventSink::uevent`): `verity` names a corrupt block.
 
@@ -1700,6 +1722,28 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+`caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
+request that names a descriptor and arrives without an `IoctlContext`, such as
+a netlink message: the calling process's table, `BadFd` for a descriptor that is
+not open or is `O_PATH`. The syscall layer installs it
+(`install_caller_file_hook`).
+
+`FileOps::stream_socket() -> Option<&dyn StreamSocket>` is a connected TCP or
+`AF_UNIX` stream socket as a kernel service uses one (Linux `sock_sendmsg` on a
+`struct socket`; default `None`). `StreamSocket` has `recv_now(buf)`,
+`send_now(buf, more)`, neither of which waits (`WouldBlock`; 0 bytes received
+is the end of the stream), and `shutdown()`. `stream_socket::recv_exact` and
+`send_all` wait on the file's readiness and move a whole message, whose bytes a
+callback hands out piece by piece; a `stop` condition ends the wait
+(`Canceled`), and a stream that ends in the middle is `BrokenPipe`.
+`KeptSocket::new(file)` (`None` for no stream socket) is for a service that
+goes on with the socket after the program that handed it over has closed its
+descriptors or ended: the connection stays up until the `KeptSocket` is
+dropped, which closes it if no descriptor is left. It must be dropped where no
+lock is held. A socket implements `StreamSocket::{keep, let_go}` for it.
+
+`killable::interruptible(future)` gives up (`None`) when the calling task has a
+signal to take while it waits.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
