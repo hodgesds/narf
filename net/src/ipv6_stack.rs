@@ -2608,12 +2608,27 @@ fn rx_frame_l2_at_csum(
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
-    let passes_in =
-        |packet: &[u8]| crate::netfilter::ipv6_passes(net_ns_id, &HOOKS_IN, iface, "", packet);
+    let passes_in = |packet: &[u8], csum_unnecessary: bool| {
+        crate::netfilter::ipv6_hooks(
+            net_ns_id,
+            &HOOKS_IN,
+            iface,
+            "",
+            packet,
+            csum_unnecessary,
+            None,
+        )
+        .is_some()
+    };
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
     let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(net_ns_id);
-    if !defrag && !passes_in(&frame_after_eth[..IPV6_HDR_LEN + payload.len()]) {
+    if !defrag
+        && !passes_in(
+            &frame_after_eth[..IPV6_HDR_LEN + payload.len()],
+            csum_unnecessary,
+        )
+    {
         return false;
     }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
@@ -2655,7 +2670,7 @@ fn rx_frame_l2_at_csum(
         hdr.next_header = next_nh;
         let mut invoking = hdr.encode().to_vec();
         invoking.extend_from_slice(&body);
-        if defrag && !passes_in(&invoking) {
+        if defrag && !passes_in(&invoking, reasm_csum_unnecessary) {
             return false;
         }
         return dispatch_l4(
