@@ -119,6 +119,25 @@ struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
     fence: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
+    /// The next moves leave no fence behind.
+    settled: AtomicBool,
+    /// The last move ran under a KERNEL fence of its buffer.
+    fenced: AtomicBool,
+}
+impl Engine {
+    fn begin(&self, object: &GemObject) {
+        let resv = &object.dma_buf().resv;
+        let kernel = narf_filesystem::dma_buf::DmaResvUsage::Kernel;
+        self.fenced
+            .store(!resv.fences(kernel).is_empty(), Ordering::Release);
+        let fence = if self.settled.load(Ordering::Acquire) {
+            FakeFence::signalled()
+        } else {
+            FakeFence::new()
+        };
+        *self.fence.lock() = Some(fence.clone());
+        resv.add_fence(fence, kernel);
+    }
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -126,6 +145,8 @@ impl Default for Engine {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             fence: IrqSafeSpinLock::new(None),
+            settled: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
         }
     }
 }
@@ -143,12 +164,7 @@ impl VramTransfer for Engine {
                 return Err(FsError::InvalidData);
             }
             self.reads.fetch_add(1, Ordering::AcqRel);
-            let fence = FakeFence::new();
-            *self.fence.lock() = Some(fence.clone());
-            object
-                .dma_buf()
-                .resv
-                .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+            self.begin(&object);
             let bytes = alloc::vec![0x5au8; source.byte_len as usize];
             // SAFETY: the destination is the mover's private, newly
             // allocated system backing of this size.
@@ -168,12 +184,7 @@ impl VramTransfer for Engine {
                 return Err(FsError::InvalidData);
             }
             self.writes.fetch_add(1, Ordering::AcqRel);
-            let fence = FakeFence::new();
-            *self.fence.lock() = Some(fence.clone());
-            object
-                .dma_buf()
-                .resv
-                .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+            self.begin(&object);
             Ok(())
         })
     }
@@ -638,10 +649,26 @@ kernel_test_in!(
     visible_vram_moves_go_through_the_engine
 );
 
-/// Promotion of a buffer with an unsignalled job fence outstanding
-/// completes without waiting for idle, and the replaced source backing
-/// stays allocated until the fences signal — then a lookup frees it.
-fn in_flight_promotion_completes_without_an_idle_wait() -> TestResult {
+/// Poll a move of `object` once. True if it is still waiting; the buffer then
+/// stays where it is.
+fn move_waits(object: &Arc<GemObject>, to_vram: bool) -> bool {
+    use core::future::Future;
+    let was = object.system();
+    let card = object.card().unwrap();
+    let mut moving = core::pin::pin!(async {
+        let gate = lock_placement(card).await;
+        crate::amdgpu_vm::relocate(&gate, object, to_vram).await
+    });
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    moving.as_mut().poll(&mut cx).is_pending() && object.system() == was
+}
+
+/// `amdgpu_ttm_prepare_job`: a move copies what the jobs before it wrote. It
+/// waits for each fence of the buffer's reservation, BOOKKEEP ones included,
+/// runs under a KERNEL fence there, and keeps the replaced backing until the
+/// engine's own fence signals.
+fn a_move_comes_after_the_fences_of_its_buffer() -> TestResult {
+    use narf_filesystem::dma_buf::DmaResvUsage;
     const CARD: u32 = 0x4b04;
     let fx = setup(CARD);
     let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
@@ -649,35 +676,41 @@ fn in_flight_promotion_completes_without_an_idle_wait() -> TestResult {
     let Ok((_, object)) = fx.make(vram | gtt, 0) else {
         return TestResult::Fail("VRAM buffer");
     };
-    // A job still reading the buffer: an unsignalled Write fence.
-    let job = FakeFence::new();
-    object
-        .dma_buf()
-        .resv
-        .add_fence(job.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    let resv = &object.dma_buf().resv;
     let before = fx.pool.available();
-    if fx.relocate(&object, false).is_err() || !object.system() {
-        return TestResult::Fail("in-flight demotion did not complete");
+    for usage in [DmaResvUsage::Write, DmaResvUsage::Bookkeep] {
+        let job = FakeFence::new();
+        resv.add_fence(job.clone(), usage);
+        if !move_waits(&object, false) || fx.engine.reads.load(Ordering::Acquire) != 0 {
+            return TestResult::Fail("a copy ran before the buffer's jobs");
+        }
+        if !resv.fences(DmaResvUsage::Kernel).is_empty() {
+            return TestResult::Fail("a move that was given up left its fence");
+        }
+        job.signal();
     }
-    // The old VRAM backing is retained while the job and the move fence
-    // are outstanding.
+    if fx.relocate(&object, false).is_err()
+        || !object.system()
+        || !fx.engine.fenced.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("the move did not run under its fence");
+    }
     if fx.pool.available() != before {
-        return TestResult::Fail("in-flight demotion freed its source early");
+        return TestResult::Fail("the source went before the engine was done");
     }
-    job.signal();
     let Some(fence) = fx.engine.fence.lock().clone() else {
-        return TestResult::Fail("demotion left no move fence");
+        return TestResult::Fail("the engine left no fence");
     };
     fence.signal();
     object.prune_retired();
-    if fx.pool.available() != before + 4096 {
-        return TestResult::Fail("retired source was not freed once its fences signalled");
+    if fx.pool.available() != before + 4096 || !resv.fences(DmaResvUsage::Kernel).is_empty() {
+        return TestResult::Fail("the source or the move's fence outlived the move");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    in_flight_promotion_completes_without_an_idle_wait
+    a_move_comes_after_the_fences_of_its_buffer
 );
 
 /// Lookup promotion of a NO_CPU_ACCESS buffer in GTT refuses the CPU
@@ -793,10 +826,11 @@ fn map_page(state: &GemState, vm: &crate::amdgpu_vm::VmState, handle: u32) -> Re
     )
 }
 
-/// A moved buffer's old backing stays allocated until every job of every
-/// address space that maps it has left the hardware: also a job that did not
-/// list the buffer, and one that reported an error before its ring stopped.
-/// With no such job left, a move frees the old backing with its own fence.
+/// A move waits for the jobs of every address space that maps the buffer, also
+/// for one that did not list it. The old backing stays allocated until they
+/// have left the hardware, also after one that reported an error before its
+/// ring stopped. With no such job left, a move frees the old backing with its
+/// own fence.
 fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
     const CARD: u32 = 0x4b09;
     let fx = setup(CARD);
@@ -821,14 +855,14 @@ fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
         }
         object.prune_retired();
     };
-    if fx.relocate(&object, false).is_err() || !object.system() {
-        return TestResult::Fail("a buffer of a running space did not move");
-    }
-    end_move();
-    if fx.pool.available() != held {
-        return TestResult::Fail("the old backing went while a job could reach it");
+    if !move_waits(&object, false) || fx.engine.reads.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a copy ran before a job that can write the buffer");
     }
     jobs.failed.store(true, Ordering::Release);
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("a buffer of a failed job did not move");
+    }
+    end_move();
     crate::amdgpu_cs::retire(CARD, &|ticket| {
         crate::amdgpu_cs::Submitter::retired(&*jobs, ticket)
     });
@@ -897,15 +931,16 @@ fn an_allocation_waits_for_the_jobs_of_what_it_evicts() -> TestResult {
         if create.as_mut().poll(&mut cx).is_ready() {
             return TestResult::Fail("an allocation did not wait for the evicted range's job");
         }
-        if !object.system() {
-            return TestResult::Fail("the mapped buffer was not evicted");
+        if object.system() {
+            return TestResult::Fail("the mapped buffer was evicted under its job");
         }
-        if let Some(fence) = fx.engine.fence.lock().clone() {
-            fence.signal();
-        }
+        fx.engine.settled.store(true, Ordering::Release);
         jobs.done.store(true, Ordering::Release);
         narf_scheduler::block_on_spin(create)
     };
+    if !object.system() {
+        return TestResult::Fail("the mapped buffer was not evicted");
+    }
     if created != Some(Ok(0)) {
         return TestResult::Fail("the evicted range was not handed on after its job");
     }
@@ -920,9 +955,57 @@ kernel_test_in!(
     an_allocation_waits_for_the_jobs_of_what_it_evicts
 );
 
-/// The CPU copy that is left when no engine takes a move waits for the jobs
-/// as well: it is refused while one can still reach the buffer.
-fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
+/// A move into full VRAM is refused before it waits for the buffer's jobs. With
+/// room there it waits for them, no longer than its caller says.
+fn a_move_into_full_vram_does_not_wait() -> TestResult {
+    const CARD: u32 = 0x4b0d;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let Ok((_, object)) = fx.make(vram | gtt, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    fx.engine.settled.store(true, Ordering::Release);
+    if fx.relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("moving the buffer out of VRAM");
+    }
+    let job = FakeFence::new();
+    object
+        .dma_buf()
+        .resv
+        .add_fence(job.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    let Ok(all) = fx.pool.reserve(fx.pool.available()) else {
+        return TestResult::Fail("filling the heap");
+    };
+    if fx.relocate(&object, true) != Err(FsError::NoSpace) {
+        return TestResult::Fail("a move into full VRAM waited for a job");
+    }
+    drop(all);
+    if !move_waits(&object, true) {
+        return TestResult::Fail("a move did not wait for the buffer's job");
+    }
+    let over = narf_time::monotonic_ns();
+    let late = narf_scheduler::block_on_spin(async {
+        let gate = lock_placement(CARD).await;
+        crate::amdgpu_vm::relocate_until(&gate, &object, true, over).await
+    });
+    if late != Err(FsError::Busy) || !object.system() {
+        return TestResult::Fail("a move waited beyond its caller's time");
+    }
+    job.signal();
+    if fx.relocate(&object, true).is_err() || object.system() {
+        return TestResult::Fail("an idle buffer did not move into VRAM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_move_into_full_vram_does_not_wait
+);
+
+/// The CPU copy that is left when no engine takes a move is refused while a
+/// failed job may still be on its ring.
+fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
     #[derive(Debug)]
     struct Withdrawn;
     impl VramTransfer for Withdrawn {
@@ -953,9 +1036,14 @@ fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
         return TestResult::Fail("mapping the buffer");
     }
     vm.note_job(1);
+    if !move_waits(&object, false) {
+        return TestResult::Fail("a move did not wait for a running job");
+    }
+    jobs.failed.store(true, Ordering::Release);
     if fx.relocate(&object, false) != Err(FsError::Busy) || object.system() {
         return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
     }
+    jobs.failed.store(false, Ordering::Release);
     jobs.done.store(true, Ordering::Release);
     if fx.relocate(&object, false).is_err() || !object.system() {
         return TestResult::Fail("an idle buffer did not move by CPU copy");
@@ -964,5 +1052,140 @@ fn a_move_no_engine_takes_is_refused_while_a_job_runs() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    a_move_no_engine_takes_is_refused_while_a_job_runs
+    a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring
+);
+
+/// `VRAM_WIPE_ON_RELEASE`: the engine zeroes a buffer's VRAM when the buffer
+/// is closed or leaves it. The range goes back to its pool with the zeros, and
+/// an allocation that needs it waits for them. Other buffers are not wiped.
+fn a_wiped_buffer_keeps_its_range_until_the_zeros_land() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b0c;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let clears = || fx.visible_clear.calls.load(Ordering::Acquire);
+    let (Ok(plain), Ok((handle, wiped)), Ok((_, moved))) = (
+        fx.make(vram, 0),
+        fx.make(vram, flag),
+        fx.make(vram | gtt, flag),
+    ) else {
+        return TestResult::Fail("VRAM buffers");
+    };
+    let created = clears();
+    let held = fx.pool.available();
+    fx.state.remove(plain.0);
+    drop(plain);
+    if clears() != created || fx.pool.available() != held + 4096 {
+        return TestResult::Fail("a buffer without the flag was wiped");
+    }
+    fx.engine.settled.store(true, Ordering::Release);
+    if fx.relocate(&moved, false).is_err() || clears() != created + 1 {
+        return TestResult::Fail("the VRAM that a buffer left was not wiped");
+    }
+    let zeros = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(zeros.clone());
+    fx.state.remove(handle);
+    drop(wiped);
+    if clears() != created + 2 || fx.pool.available() != held + 2 * 4096 {
+        return TestResult::Fail("the range did not wait for its zeros");
+    }
+    // The whole visible heap, in VRAM or not at all.
+    let mut request = [
+        fx.pool.size(),
+        4096,
+        vram,
+        u64::from(uapi::AMDGPU_GEM_CREATE_DISCARDABLE),
+    ];
+    let made = {
+        let mut create = core::pin::pin!(dispatch_async(
+            drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_CREATE,
+            request.as_mut_ptr() as usize,
+            &fx.state,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        if create.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("an allocation did not wait for the zeros");
+        }
+        zeros.signal();
+        narf_scheduler::block_on_spin(create)
+    };
+    if made != Some(Ok(0)) {
+        return TestResult::Fail("the wiped range was not handed on");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_wiped_buffer_keeps_its_range_until_the_zeros_land
+);
+
+/// `ttm_bo_move_memcpy`: the VRAM that a buffer leaves by the CPU's copy goes
+/// back to its pool at once, `VRAM_WIPE_ON_RELEASE` or not.
+fn a_move_by_the_cpu_gives_its_range_back_at_once() -> TestResult {
+    const CARD: u32 = 0x4b0e;
+    let fx = setup(CARD);
+    let domains = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM | uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let Ok((_, object)) = fx.make(domains, flag) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    let clears = fx.visible_clear.calls.load(Ordering::Acquire);
+    let held = fx.pool.available();
+    // An engine that would keep the range.
+    *fx.visible_clear.pending.lock() = Some(FakeFence::new());
+    if object.relocate(false).is_err() || !object.system() {
+        return TestResult::Fail("the CPU did not move the buffer");
+    }
+    if fx.visible_clear.calls.load(Ordering::Acquire) != clears
+        || fx.pool.available() != held + 4096
+    {
+        return TestResult::Fail("the range did not come back with the move");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_move_by_the_cpu_gives_its_range_back_at_once
+);
+
+/// `ttm_resource_manager_evict_all` for a suspend, which stops the engine next:
+/// it ends once the engine wiped what the buffers left.
+fn an_eviction_for_suspend_waits_for_the_zeros() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b10;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let flag = u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE);
+    let Ok((_, object)) = fx.make(vram, flag) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    fx.engine.settled.store(true, Ordering::Release);
+    let zeros = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(zeros.clone());
+    let (touched, evicted) = {
+        let mut eviction = core::pin::pin!(async {
+            let gate = lock_placement(CARD).await;
+            evict_all(&gate).await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        if eviction.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the engine could stop before its wipe");
+        }
+        if !object.system() {
+            return TestResult::Fail("the buffer was not evicted");
+        }
+        zeros.signal();
+        narf_scheduler::block_on_spin(eviction)
+    };
+    restore_domains(touched);
+    if evicted.is_err() || fx.pool.available() != fx.pool.size() {
+        return TestResult::Fail("the eviction did not end with the wipe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    an_eviction_for_suspend_waits_for_the_zeros
 );
