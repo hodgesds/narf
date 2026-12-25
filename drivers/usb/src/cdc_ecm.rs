@@ -739,11 +739,11 @@ pub async fn try_bind_ecm_already_addressed(
             }
         }
     }
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(xhci_dev.id(), async move {
         ecm_rx_pump(idx).await;
     });
     if notif_dci != 0 {
-        narf_scheduler::spawn(async move {
+        crate::giveback::spawn_giveback(xhci_dev.id(), async move {
             ecm_notif_pump(idx).await;
         });
     }

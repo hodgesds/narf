@@ -16,13 +16,13 @@ in `build/cargo-narf/src/dev/configs.rs`, never a silent `"n"`.
 
 ## Config surface
 
-72 keys across 14 tables; 58 are valid `"m"` (the `MODULE_CRATES`
+75 keys across 14 tables; 58 are valid `"m"` (the `MODULE_CRATES`
 rows in `configs.rs`, the translator's only `"m"` authority):
 15 net, 11 usb, 8 platform, 8 wireless, 4 storage, 4 fs,
 2 bluetooth, 1 accel, 1 serial, 1 sound, 1 thunderbolt, 1 video,
 1 virtio.
 
-The 14 keys that are not valid `"m"`, by reason:
+The 17 keys that are not valid `"m"`, by reason:
 
 - No datapath in either build (conversion is not the blocker):
   net `bnxt`/`cxgb4`/`enic` and storage `megaraid`/`mpt3sas`/
@@ -32,8 +32,9 @@ The 14 keys that are not valid `"m"`, by reason:
   three NIC transports) must land first, grounded in a named
   wire spec and validated on hardware. Remainder: #3955 (HBA).
 - Datapath built in, not yet wired over the KABI: storage
-  `ata_piix`/`pvscsi` (no block KABI path for the SCSI disk
-  layer under them), net `e100` (no module form yet), and gpu
+  `ata_piix`/`mptfusion`/`pvscsi` (no block KABI path for the
+  SCSI disk layer under them) and `nbd` (no module form yet), net
+  `e100`/`ena` (no module form yet), and gpu
   `amdgpu`/`intel` (registration-only `.ko`s declining
   `-ENODEV` until the GPU datapath KABI lands; remainder #3976),
   sound `hda`/`acp` (registration-only `.ko`s until their bodies

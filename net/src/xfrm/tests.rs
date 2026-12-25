@@ -653,9 +653,11 @@ fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
             )
         };
         let larval = |reqid| larval_at(reqid, 0);
-        let mut states = alloc::vec![larval(8); full - 1];
-        states.push(larval(7));
-        n.sad.lock().states = states;
+        let many = larval(8);
+        for _ in 1..full {
+            n.sad.lock().add(many.clone());
+        }
+        n.sad.lock().add(larval(7));
         super::active_add(full);
         let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
         let attrs: &[(u16, &[u8])] = &[(XFRMA_ALG_AEAD, &aead)];
@@ -686,10 +688,9 @@ fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
         };
         let new = |p: &[u8]| errno(&req(ns, &msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, p, &[])));
         check!(new(&policy(1, 1)) == 0, "NEWPOLICY");
-        {
-            let mut spd = n.spd.lock();
-            let first = spd.pols[usize::from(XFRM_POLICY_OUT)][0].clone();
-            spd.pols[usize::from(XFRM_POLICY_IN)] = alloc::vec![first; full - 1];
+        let (_, first) = n.policies().remove(0);
+        for _ in 1..full {
+            n.spd.lock().pols.add(XFRM_POLICY_IN, first.clone());
         }
         super::active_add(full - 1);
         check!(new(&policy(1, 2)) == ENOMEM, "no room for a policy");

@@ -226,3 +226,23 @@ kernel_test_in!(
     "drivers/wireless/ath10k/irq",
     smoke_ath10k_irq_signal_wakes_and_falls_back
 );
+
+/// The P2P netdevs' workers have a wake source of their own, but run on the
+/// CPU of the radio's vector like the home worker.
+fn smoke_ath10k_sibling_worker_follows_the_radio_vector() -> TestResult {
+    let radio = Signal::new();
+    if radio.vector().is_some() || radio.sibling().vector().is_some() {
+        return TestResult::Fail("a polled radio has no vector to follow");
+    }
+    radio.set_vector(0x5a);
+    let sibling = radio.sibling();
+    sibling.raise();
+    if sibling.vector() != Some(0x5a) || radio.count() != 0 || sibling.count() != 1 {
+        return TestResult::Fail("a sibling shares the vector, not the wakes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/irq",
+    smoke_ath10k_sibling_worker_follows_the_radio_vector
+);

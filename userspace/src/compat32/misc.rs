@@ -407,16 +407,22 @@ fn waitid_staged(ctx: &mut dyn TrapContext) -> Result<Option<SyscallReturn>, i64
     } else {
         0
     };
-    let Some(ret) = native(
+    let ret = native(
         ctx,
         Syscall::Waitid,
         args(which, pid, info_at, options, ru_at, 0),
-    ) else {
-        return Ok(None);
+    );
+    let Some(ret) = ret.filter(succeeded) else {
+        // Linux writes the fields as zeros for an error, and for a call that a
+        // signal interrupted, too.
+        if infop != 0 {
+            let written = conv::write_user(infop, &[0u8; 24]);
+            if ret.is_some() {
+                written?;
+            }
+        }
+        return Ok(ret);
     };
-    if !succeeded(&ret) {
-        return Ok(Some(ret));
-    }
     if ru != 0 {
         conv::write_user(ru, &rusage_to_compat(&stage::read_back(ru_at, RUSAGE)?))?;
     }

@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! xHCI adapter for the real Stop Endpoint / Set TR Dequeue coordinator.
-//! Serves the bulk TDs (`Xhci::stop_bulk`, streamed or not — #833),
+//! Serves the bulk TDs (`Xhci::stop_bulk`, streamed or not — #833), the
+//! interrupt TDs with a bulk receipt (`Xhci::begin_interrupt_in`),
 //! and the isochronous TDs (`Xhci::stop_isoch`, #885 timeout
 //! retirement): the coordinator is endpoint-type agnostic, and the
 //! claim/context/commit steps dispatch on the endpoint kind (and,
@@ -44,6 +45,8 @@ impl Bus for Xhci {
             ep.kind,
             EndpointKind::BulkIn
                 | EndpointKind::BulkOut
+                | EndpointKind::InterruptIn
+                | EndpointKind::InterruptOut
                 | EndpointKind::IsochIn
                 | EndpointKind::IsochOut
         ) {

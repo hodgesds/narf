@@ -35,6 +35,12 @@ clears it after a flush, unless the volume was dirty when it was mounted: it
 mounts read-write and stays dirty (Linux `vol_flags_persistent`). Every content mutation bumps the entry's
 page-cache generation before the bytes move.
 
+A rename decides under the write lock that a directory does not go below
+itself (`InvalidData`), and that nothing takes the place of a directory that it
+is in (`Busy`; an exchange `InvalidData`). exFAT has no `..`: a node keeps the
+directories above it as its lookup found them, and the volume those that moved
+since the mount (`ExfatVolume::is_within`).
+
 A mount uses only a boot sector with both signatures, no FAT geometry
 (`ExfatBootSector::is_zeroed_bpb`) and regions that fit together
 (`shifts_in_range`, `regions_in_range`); any other is `InvalidData`

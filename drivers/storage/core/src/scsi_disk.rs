@@ -119,6 +119,10 @@ pub trait ScsiHost: Send + Sync {
     fn reset(&self, _target: u32, _scope: ResetScope) -> bool {
         false
     }
+    /// The channel and id that users know `target` by.
+    fn address(&self, target: u32) -> (u32, u32) {
+        (0, target)
+    }
 }
 
 /// Standard INQUIRY data.

@@ -93,12 +93,14 @@ fn format_of(code: u32) -> Option<SampleFormat> {
         snd_abi::SND_FORMAT_S20LE => SampleFormat::S20LE,
         snd_abi::SND_FORMAT_S24LE => SampleFormat::S24LE,
         snd_abi::SND_FORMAT_S32LE => SampleFormat::S32LE,
+        snd_abi::SND_FORMAT_U8 => SampleFormat::U8,
         _ => return None,
     })
 }
 
 fn format_code(format: SampleFormat) -> u32 {
     match format {
+        SampleFormat::U8 => snd_abi::SND_FORMAT_U8,
         SampleFormat::S16LE => snd_abi::SND_FORMAT_S16LE,
         SampleFormat::S20LE => snd_abi::SND_FORMAT_S20LE,
         SampleFormat::S24LE => snd_abi::SND_FORMAT_S24LE,
@@ -114,6 +116,12 @@ fn rate_of(hz: u32) -> Option<SampleRate> {
         96_000 => SampleRate::R96000,
         176_400 => SampleRate::R176400,
         192_000 => SampleRate::R192000,
+        5_512 => SampleRate::R5512,
+        8_000 => SampleRate::R8000,
+        11_025 => SampleRate::R11025,
+        16_000 => SampleRate::R16000,
+        22_050 => SampleRate::R22050,
+        32_000 => SampleRate::R32000,
         _ => return None,
     })
 }
@@ -177,6 +185,8 @@ fn kind_code(kind: ControlKind) -> u32 {
         ControlKind::Iec958Switch => 15,
         ControlKind::ChannelMap => 16,
         ControlKind::JackButton => 17,
+        // `kind_of` makes none of these for a module's card.
+        ControlKind::NamedInteger | ControlKind::NamedSwitch | ControlKind::NamedEnum => u32::MAX,
     }
 }
 
@@ -242,6 +252,7 @@ fn caps_of(c: &snd_abi::CSndCaps) -> Option<PcmCapabilities> {
             .filter_map(|(_, count)| channels_of(*count))
             .collect(),
         period_frames: (c.period_frames_min, c.period_frames_max),
+        period_bytes: PcmCapabilities::ANY_BYTES,
         periods: (c.periods_min, c.periods_max),
         buffer_bytes: (c.buffer_bytes_min, c.buffer_bytes_max),
         period_byte_alignment: c.period_byte_alignment.max(1),
@@ -810,6 +821,7 @@ pub(crate) fn card_register(
                 device: wire.device,
                 index: wire.index,
                 name: (!name.is_empty()).then(|| String::from(name)),
+                iface: None,
             },
         ));
     }

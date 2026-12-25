@@ -51,6 +51,14 @@ pub trait LedDevice: Send + Sync + core::fmt::Debug {
     /// `[0, max_brightness()]` before touching hardware.
     fn set_brightness(&self, level: u32);
 
+    /// Blink in hardware, `on_ms` on and `off_ms` off in turn, or at a rate
+    /// of the device's choice if both are 0. Whether it does; if not, the
+    /// timer trigger turns the LED on and off itself. Linux
+    /// `led_classdev::blink_set` (`drivers/leds/led-core.c:led_blink_setup`).
+    fn blink_set(&self, _on_ms: u32, _off_ms: u32) -> bool {
+        false
+    }
+
     /// Active trigger that drives this LED. `Trigger::None` means
     /// userspace / driver controls brightness directly.
     fn current_trigger(&self) -> Trigger;

@@ -819,19 +819,31 @@ fn designate_root_inner(
 /// entry it replaced under the same name). Revokes the designation when the
 /// designated device was replaced or another device carries its UUID.
 pub(crate) fn note_registered(entry: &RegisteredBlockDevice, replaced: Option<DevId>) {
+    note_replaced(entry, replaced);
+    note_content(entry);
+}
+
+/// The part of [`note_registered`] that does not read the device.
+pub(crate) fn note_replaced(entry: &RegisteredBlockDevice, replaced: Option<DevId>) {
     esp::note_registered(entry, replaced);
-    if let Some(old) = replaced {
-        forget_log_stick(old);
+    let Some(old) = replaced else {
+        return;
+    };
+    forget_log_stick(old);
+    if DESIGNATED.lock().as_ref().is_some_and(|d| d.dev == old) {
+        revoke("the designated root device was re-registered");
     }
+}
+
+/// The part of [`note_registered`] that may read the device.
+pub(crate) fn note_content(entry: &RegisteredBlockDevice) {
     let Some(designated) = DESIGNATED.lock().clone() else {
         return;
     };
-    if REVOKED.load(Ordering::Acquire) {
-        return;
-    }
-    if replaced == Some(designated.dev) {
-        revoke("the designated root device was re-registered");
-    } else if entry.dev_id != designated.dev && entry_uuid(entry) == Some(designated.uuid) {
+    if !REVOKED.load(Ordering::Acquire)
+        && entry.dev_id != designated.dev
+        && entry_uuid(entry) == Some(designated.uuid)
+    {
         revoke("a second device carries the root filesystem UUID");
     }
 }
