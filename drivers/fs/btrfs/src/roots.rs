@@ -13,7 +13,7 @@ use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
 use crate::btree;
-use crate::format::{self, le64, BtrfsKey};
+use crate::format::{self, le32, le64, BtrfsKey};
 use crate::volume::{may_be_stale, BtrfsVolume};
 
 // Offsets within `struct btrfs_root_item` (which begins with a 160-byte
@@ -87,6 +87,31 @@ pub(crate) async fn find_root_usage<B: BlockDevice + 'static>(
             Ok((level, le64(body, ROOT_ITEM_BYTES_USED)?))
         }
         _ => Err(FsError::NotFound),
+    }
+}
+
+/// `btrfs_root_item.refs`: 0 once the subvolume was deleted
+/// (`btrfs_root_refs`).
+pub(crate) const ROOT_ITEM_REFS: usize = 216;
+
+/// [`find_root_with_flags`] for a subvolume that is not deleted
+/// (`btrfs_get_fs_root` with `check_ref`): `None` if there is none.
+pub(crate) async fn find_live_root<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root_tree: u64,
+    objectid: u64,
+) -> Result<Option<(u64, u8, u64)>, FsError> {
+    let start = BtrfsKey::new(objectid, format::ROOT_ITEM_KEY, 0);
+    let cursor = btree::Cursor::seek(vol, root_tree, &start).await?;
+    match cursor.current()? {
+        Some((key, body)) if key.objectid == objectid && key.item_type == format::ROOT_ITEM_KEY => {
+            let (bytenr, level) = decode_root_item(body)?;
+            if le32(body, ROOT_ITEM_REFS)? == 0 {
+                return Ok(None);
+            }
+            Ok(Some((bytenr, level, le64(body, ROOT_ITEM_FLAGS)?)))
+        }
+        _ => Ok(None),
     }
 }
 

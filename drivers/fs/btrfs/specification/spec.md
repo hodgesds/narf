@@ -908,30 +908,46 @@ and extent items a write's data is read back through are logged either way
 logs the same inode state for both).
 
 At mount, `write::log_replay::replay_log` merges a pending log into the
-subvolume trees in Linux's order (`btrfs_recover_log_trees`): every logged
-inode item with its xattrs (`overwrite_item`, `replay_xattr_deletes`, the
-drop of extents past the logged size), then names (`add_inode_ref`,
-unlinking a conflicting entry first) and file extents (`replay_one_extent`:
-a new extent gets its extent item and the checksums from the log, a
-committed one a reference), then link counts
-(`fixup_inode_link_counts`), all as one transaction whose commit clears the
-pointer. The log's blocks and the data extents it names are withheld from
-every allocator for the duration. Directory items are replayed as before
-(`DIR_LOG_INDEX` ranges unlink what the log lacks, logged `DIR_INDEX`
-items are inserted with their `DIR_ITEM` twin). Under the `RootRw` profile
-the read-write gate admits
-a filesystem with a pending log only when `log_replay::replayable` finds
-nothing in it beyond what this replay covers in full (regular files; names
-only for files the committed tree lacks); a log Linux wrote for a directory
-is beyond that.
-A log tree names each of its blocks once, every child is verified against its
-parent, and a data extent it names is whole sectors inside one chunk: any
-other log is not replayable.
+subvolume trees as Linux does (`btrfs_recover_log_trees`), whoever wrote it
+and whatever inodes it holds. The log is read whole first; its blocks and the
+data extents it names are withheld from every allocator until the commit. Then
+each stage runs over the log of every subvolume, the highest first, before the
+next begins:
+
+- inodes: in the ranges of indexes the log vouches for (`DIR_LOG_INDEX`) an
+  entry it does not have is unlinked (`replay_dir_deletes`), the inode item is
+  taken over (`overwrite_item`) with its xattrs (`replay_xattr_deletes`), and a
+  regular file's extents past the logged size are dropped. An inode logged
+  without a link is left out with everything logged for it;
+- directory entries: a logged `DIR_INDEX` replaces what stands under its name
+  or index, with its `DIR_ITEM` and the inode's reference, unless the log has
+  that reference itself or the inode is not there (`replay_one_name`);
+- names and extents: a logged `INODE_REF` or `INODE_EXTREF` gives the inode its
+  names in the directories that exist and takes those the log does not have
+  (`add_inode_ref`, `unlink_old_inode_refs`); a logged file extent replaces the
+  range it covers, with a new extent item or one more reference, and the
+  checksums the log has for the part the file has (`replay_one_extent`).
+
+Every inode a name came or went of gets the number of its names as its link
+count, the highest inode number first (`fixup_inode_link_counts`). One left
+without a name becomes an orphan, which the mount evicts like any other; a
+directory left without one loses its entries first, and one that had moved out
+of it is counted after that. Names are bytes throughout. A step may use the
+global reserve, and no quota refuses it. All of it is one transaction, whose
+commit clears the pointer; the trees of a subvolume and its snapshot take part
+in it side by side, on one account of the references they change
+(`FsBatch::refs`). A log whose subvolume was deleted is skipped
+(`drivers/fs/btrfs/logreplay`, `src/tests/log_replay.rs`).
+The read-write gate reads the log first (`log_replay::replayable`): each block
+is the child of one parent and verified against it, every item is one the tree
+checker accepts, and a data extent is whole sectors inside one chunk. A log
+that fails there, or later in the replay, has changed nothing but free space:
+the superblock is as it was
+(`smoke_btrfs_log_replay_broken_log_changes_nothing`).
 A read-write mount fails under every profile if its log cannot be replayed, as
 in Linux (`btrfs_replay_log`), and leaves the log in place: with what the
 replay or the reading of the log failed with, or `Unsupported` (EOPNOTSUPP) for
-a log the gate does not admit and for one of a filesystem with a member
-missing, which is never written
+the log of a filesystem with a member missing, which is never written
 (`smoke_btrfs_degraded_mount_fails_for_a_pending_log`). The error is not
 `ReadOnly`, for which `mount(8)` would mount the filesystem read-only without
 its last fsyncs (`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A

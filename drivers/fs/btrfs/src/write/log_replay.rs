@@ -5,12 +5,18 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/fs/btrfs/tree-log.c
 // Modified for NARF, 2026-12-09. The replay of a logged inode item
 // (overwrite_item, replay_xattr_deletes, the truncation in
-// replay_one_buffer), of its names (add_inode_ref, unlink_old_inode_refs),
-// of a file extent (replay_one_extent) and the link-count fixup
-// (fixup_inode_link_counts) are adapted from that file. Staging each step
-// through the batch's ordinary operations, and holding the log's blocks and
-// extents out of the allocators meanwhile, are NARF's own; the directory
-// index and deletion-range replay was written for NARF before this file.
+// replay_one_buffer) and of a file extent (replay_one_extent) are adapted from
+// that file.
+// Modified for NARF, 2026-12-25. The stages of the replay
+// (btrfs_recover_log_trees) and the replay of names (replay_dir_deletes,
+// check_item_in_log, drop_one_dir_item, replay_one_name, add_inode_ref,
+// unlink_old_inode_refs, fixup_inode_link_counts) follow that file from memory
+// of it, not from a copy.
+// Reading a log whole before anything is staged, staging each step through
+// the batch's ordinary operations, keeping the inodes whose names need a
+// count in memory (Linux: items of BTRFS_TREE_LOG_FIXUP_OBJECTID), and
+// holding the log's blocks and extents out of the allocators meanwhile, are
+// NARF's own.
 
 //! Tree-log replay: the mount-time half of [`super::tree_log`].
 //!
@@ -19,39 +25,48 @@
 //! superblock's commit. Replay merges them into the subvolume trees and
 //! commits; the commit's superblock no longer names the log.
 //!
-//! The order is Linux's (`btrfs_recover_log_trees`): every logged inode item
-//! first (`LOG_WALK_REPLAY_INODES`), then names and file extents
-//! (`LOG_WALK_REPLAY_ALL`), then the link counts. Each step is staged as an
-//! ordinary operation of one transaction, which commits once at the end.
+//! The stages are Linux's (`btrfs_recover_log_trees`), each run over every
+//! log before the next begins, the highest subvolume first:
+//!
+//! 1. the log's blocks and the data extents it names are pinned;
+//! 2. `LOG_WALK_REPLAY_INODES`: every logged inode item, with the xattrs and
+//!    directory entries that the log says are gone;
+//! 3. `LOG_WALK_REPLAY_DIR_INDEX`: the logged directory entries;
+//! 4. `LOG_WALK_REPLAY_ALL`: names (`INODE_REF`, `INODE_EXTREF`) and file
+//!    extents, then the link counts of every inode a name came or went of.
+//!
+//! Each step is staged as an ordinary operation of one transaction, which
+//! commits once at the end.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
 use super::fileops::{self, FileItem, Kind};
+use super::log_names::{self as names, Linked, NameRef};
 use super::tree_log::{
-    csum_key, inode_ref_names, INODE_GENERATION, INODE_ITEM_SIZE, INODE_MODE, INODE_NBYTES,
-    INODE_NLINK, INODE_SIZE, INODE_TRANSID, S_IFDIR, S_IFMT, S_IFREG,
+    csum_key, INODE_GENERATION, INODE_ITEM_SIZE, INODE_MODE, INODE_NBYTES, INODE_NLINK, INODE_SIZE,
+    S_IFDIR, S_IFMT, S_IFREG,
 };
 use super::{
-    align_up, batch_begin, batch_gen, batch_stage_refs, commit_fs_edits, dir_item_body,
-    ensure_private_subvol, inode_ref, qgroup_begin_op, qgroup_reserve_meta, rmdir_dir, unlink_file,
+    align_up, batch_begin, batch_gen, batch_stage_refs, ensure_private_subvol, qgroup_begin_op,
     DataRef, DataRefId, Edit,
 };
 use crate::btree;
-use crate::checksum::name_hash;
-use crate::dir::{append_dir_item, decode_dir_items, find_dir_item, remove_dir_item};
-use crate::format::{self, le64, BtrfsKey};
+use crate::format::{self, le32, le64, BtrfsKey};
+use crate::out_of_line::boxed;
 use crate::roots;
 use crate::volume::BtrfsVolume;
 
-/// One subvolume's log, read whole.
+type Items = Vec<(BtrfsKey, Vec<u8>)>;
+
+/// One subvolume's log as the device has it, read whole.
 struct SubvolLog {
     root_id: u64,
-    items: Vec<(BtrfsKey, Vec<u8>)>,
+    items: Items,
 }
 
 /// The data checksums a log carries, by the logical address of each item's
@@ -84,68 +99,78 @@ impl LogCsums {
         })
     }
 
-    /// The checksum of the sector at `logical`, if the log has it.
-    fn sector(&self, logical: u64) -> Option<&[u8]> {
-        let (&start, body) = self.items.range(..=logical).next_back()?;
-        let slot = usize::try_from((logical - start) / self.sectorsize).ok()?;
-        let at = slot.checked_mul(self.csum_size)?;
-        body.get(at..at + self.csum_size)
-    }
-
-    /// The checksums of the extent `[bytenr, bytenr + len)`: all of them,
-    /// or empty when the log has none (`nodatasum`, preallocation). A log
-    /// that covers only part of a new extent (Linux logs the referenced
-    /// part of an uncompressed one) is not replayed here.
-    ///
-    /// The work is bounded by the checksums the log holds, not by `len`.
-    fn of_extent(&self, bytenr: u64, len: u64) -> Result<Vec<u8>, FsError> {
-        let end = bytenr.checked_add(len).ok_or(FsError::InvalidData)?;
-        let mut out = Vec::new();
-        for i in 0..len / self.sectorsize {
-            let Some(sum) = self.sector(bytenr + i * self.sectorsize) else {
-                // Nothing for the first sector: is there any further in?
-                let partial = i != 0
-                    || self
-                        .items
-                        .range(bytenr..end)
-                        .any(|(_, body)| !body.is_empty());
-                return if partial {
-                    Err(FsError::Unsupported)
-                } else {
-                    Ok(Vec::new())
-                };
-            };
-            out.extend_from_slice(sum);
+    /// The checksums the log has for `[start, end)`, sector by sector
+    /// (`btrfs_lookup_csums_list`). The work is bounded by the checksums the
+    /// log holds, not by the length of the range.
+    fn sectors(&self, start: u64, end: u64) -> BTreeMap<u64, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        if start >= end {
+            return out;
         }
-        Ok(out)
+        let before = self.items.range(..start).next_back();
+        for (&first, body) in before.into_iter().chain(self.items.range(start..end)) {
+            let mut at = first;
+            for sum in body.chunks_exact(self.csum_size) {
+                if (start..end).contains(&at) {
+                    out.insert(at, sum.to_vec());
+                }
+                at = at.saturating_add(self.sectorsize);
+            }
+        }
+        out
     }
 }
 
-/// Every log tree the log root tree at `log_root` names, and the address of
-/// every block of the log.
+/// Check the root block of a log tree: its level, and its generation where
+/// that is recorded, have to be what names it says (`btrfs_read_tree_root`).
+async fn check_log_root<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root: u64,
+    level: u8,
+    generation: Option<u64>,
+) -> Result<(), FsError> {
+    let node = vol.read_node_shared(root).await?;
+    if btree::level(&node)? != level
+        || le64(&node, super::HDR_OWNER)? != format::TREE_LOG_OBJECTID
+        || generation.is_some_and(|want| le64(&node, super::HDR_GENERATION) != Ok(want))
+    {
+        return Err(FsError::InvalidData);
+    }
+    Ok(())
+}
+
+/// Every log tree the log root tree of the superblock names, and the address
+/// of every block of the log.
 async fn read_logs<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
-    log_root: u64,
 ) -> Result<(Vec<SubvolLog>, BTreeSet<u64>), FsError> {
+    let sb = vol.superblock();
     let mut blocks = BTreeSet::new();
-    tree_blocks(vol, log_root, &mut blocks).await?;
+    check_log_root(vol, sb.log_root, sb.log_root_level, None).await?;
+    tree_blocks(vol, sb.log_root, &mut blocks).await?;
     let start = BtrfsKey::new(format::TREE_LOG_OBJECTID, format::ROOT_ITEM_KEY, 0);
-    let mut cursor = btree::Cursor::seek(vol, log_root, &start).await?;
+    let mut cursor = btree::Cursor::seek(vol, sb.log_root, &start).await?;
     let mut logs = Vec::new();
     while let Some((key, root_item)) = cursor.current()? {
         if key.objectid != format::TREE_LOG_OBJECTID || key.item_type != format::ROOT_ITEM_KEY {
             break;
         }
-        if root_item.len() < 239 {
+        // A log belongs to a subvolume.
+        if root_item.len() < 239 || !crate::tree_checker::is_fstree(key.offset) {
             return Err(FsError::InvalidData);
         }
         let root = le64(root_item, 176)?;
+        check_log_root(vol, root, root_item[238], Some(le64(root_item, 160)?)).await?;
         tree_blocks(vol, root, &mut blocks).await?;
         let mut items = Vec::new();
         let mut log_cursor = btree::Cursor::seek(vol, root, &BtrfsKey::new(0, 0, 0)).await?;
         while let Some((item_key, body)) = log_cursor.current()? {
-            items.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-            items.push((item_key, body.to_vec()));
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(body.len())
+                .and_then(|()| items.try_reserve(1))
+                .map_err(|_| FsError::OutOfMemory)?;
+            copy.extend_from_slice(body);
+            items.push((item_key, copy));
             log_cursor.advance().await?;
         }
         logs.push(SubvolLog {
@@ -232,135 +257,64 @@ fn disk_extent(key: &BtrfsKey, body: &[u8]) -> Result<Option<(u64, u64)>, FsErro
     })
 }
 
-/// Whether every log the superblock names is one this module replays in
-/// full: the logs [`super::tree_log`] writes — regular files, with names
-/// only for files the committed tree does not have. The read-write gate
-/// asks before it lets a filesystem with a pending log be written
-/// (`BtrfsVolume::apply_rw_gate`); a log beyond this (a directory's, which
-/// Linux writes) is `Unsupported`, one that does not read is what the read
-/// failed with. Either fails the mount and leaves the log in place for one
-/// that can replay it.
+/// Whether the log the superblock names can be read whole, every item of it
+/// is one a log may have ([`crate::tree_checker`], on every block read) and
+/// every data extent it names can be one. The read-write gate asks before it
+/// lets a filesystem with a pending log be written
+/// (`BtrfsVolume::apply_rw_gate`): nothing is staged for a log that is
+/// broken, the mount fails with what the read failed with, and the log stays
+/// in place.
 pub(crate) async fn replayable<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
 ) -> Result<(), FsError> {
-    match check_logs(vol).await {
-        Ok(true) => Ok(()),
-        // `NotFound` is a subvolume or tree the log needs, not the device
-        // the mount named.
-        Ok(false) | Err(FsError::NotFound) => Err(FsError::Unsupported),
-        Err(error) => Err(error),
-    }
-}
-
-async fn check_logs<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<bool, FsError> {
-    let (logs, _) = read_logs(vol, vol.superblock().log_root).await?;
-    if logs.is_empty() {
-        return Ok(false);
-    }
-    let (root_tree, _) = vol.root_tree_root();
+    let (logs, _) = match boxed!(read_logs(vol)).await {
+        // Not the device the mount named, but a block of the log.
+        Err(FsError::NotFound) => return Err(FsError::InvalidData),
+        read => read?,
+    };
     for log in &logs {
-        let (fs_root, _) = roots::find_root(vol, root_tree, log.root_id).await?;
-        if !check_log(vol, fs_root, &log.items).await? {
-            return Ok(false);
+        for (key, body) in &log.items {
+            if key.item_type != format::EXTENT_DATA_KEY {
+                continue;
+            }
+            if let Some((bytenr, len)) = disk_extent(key, body)? {
+                if !is_data_extent(vol, bytenr, len) {
+                    return Err(FsError::InvalidData);
+                }
+            }
         }
+        LogCsums::of(vol, &log.items)?;
     }
-    Ok(true)
+    Ok(())
 }
 
-async fn check_log<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    fs_root: u64,
-    items: &[(BtrfsKey, Vec<u8>)],
-) -> Result<bool, FsError> {
-    let csums = LogCsums::of(vol, items)?;
-    let inodes: BTreeSet<u64> = items
-        .iter()
-        .filter(|(key, _)| key.item_type == format::INODE_ITEM_KEY)
-        .map(|(key, _)| key.objectid)
-        .collect();
-    for (key, body) in items {
-        if *key == csum_key(key.offset) {
-            continue;
-        }
-        if !inodes.contains(&key.objectid) {
-            return Ok(false);
-        }
-        match key.item_type {
-            format::INODE_ITEM_KEY => {
-                if body.len() < INODE_ITEM_SIZE
-                    || format::le32(body, INODE_MODE)? & S_IFMT != S_IFREG
-                    || format::le32(body, INODE_NLINK)? == 0
-                    || le64(body, INODE_GENERATION)? == 0
-                {
-                    return Ok(false);
-                }
-            }
-            format::XATTR_ITEM_KEY => {}
-            format::INODE_EXTREF_KEY => {
-                if btree::find_item(vol, fs_root, key).await?.as_deref() != Some(body.as_slice()) {
-                    return Ok(false);
-                }
-            }
-            format::INODE_REF_KEY => {
-                if btree::find_item(vol, fs_root, key).await?.as_deref() == Some(body.as_slice()) {
-                    continue;
-                }
-                let inode_key = BtrfsKey::new(key.objectid, format::INODE_ITEM_KEY, 0);
-                if btree::find_item(vol, fs_root, &inode_key).await?.is_some() {
-                    return Ok(false);
-                }
-                let parent = key.offset;
-                let parent_key = BtrfsKey::new(parent, format::INODE_ITEM_KEY, 0);
-                if btree::find_item(vol, fs_root, &parent_key).await?.is_none() {
-                    return Ok(false);
-                }
-                for (index, name) in inode_ref_names(body)? {
-                    let index_key = BtrfsKey::new(parent, format::DIR_INDEX_KEY, index);
-                    if btree::find_item(vol, fs_root, &index_key).await?.is_some() {
-                        return Ok(false);
-                    }
-                    let Ok(name_str) = core::str::from_utf8(name) else {
-                        return Ok(false);
-                    };
-                    let bucket_key =
-                        BtrfsKey::new(parent, format::DIR_ITEM_KEY, u64::from(name_hash(name)));
-                    if let Some(bucket) = btree::find_item(vol, fs_root, &bucket_key).await? {
-                        if let Ok(entry) = find_dir_item(&bucket, name_str) {
-                            if entry.location.item_type != format::INODE_ITEM_KEY
-                                || entry.ftype == format::FT_DIR
-                            {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
-            }
-            format::EXTENT_DATA_KEY => {
-                if let Some((bytenr, len)) = disk_extent(key, body)? {
-                    if !extent_committed(vol, bytenr, len).await?
-                        && (!is_data_extent(vol, bytenr, len)
-                            || csums.of_extent(bytenr, len).is_err())
-                    {
-                        return Ok(false);
-                    }
-                }
-            }
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
+/// The data side of a replay step.
+#[derive(Default)]
+struct DataSide {
+    dropped: Vec<DataRefId>,
+    added: Vec<DataRefId>,
+    new_data: Vec<DataRef>,
+    csums: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Stage one replay step into the open transaction. No space retry: a
 /// retry commits, and replay is one transaction (a commit drops the log,
 /// as `btrfs_commit_transaction` does), so running out of space fails the
-/// replay, as it does in Linux.
-async fn stage<B: BlockDevice + 'static>(
+/// replay, as it does in Linux. Before that a step may borrow the global
+/// reserve (`btrfs_use_block_rsv`). No quota refuses one: Linux starts the
+/// replay's transaction with nothing reserved, and the commit counts what the
+/// subvolume has then.
+pub(super) async fn stage<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     edits: &[Edit],
-    dropped: Vec<DataRefId>,
-    added: Vec<DataRefId>,
-    new_data: Vec<DataRef>,
+) -> Result<(), FsError> {
+    stage_data(vol, edits, DataSide::default()).await
+}
+
+async fn stage_data<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    edits: &[Edit],
+    data: DataSide,
 ) -> Result<(), FsError> {
     if edits.is_empty() {
         return Ok(());
@@ -368,12 +322,23 @@ async fn stage<B: BlockDevice + 'static>(
     let mut guard = batch_begin(vol).await?;
     let batch = guard.as_mut().ok_or(FsError::InvalidData)?;
     qgroup_begin_op(batch);
-    qgroup_reserve_meta(vol, batch, vol.fs_tree_id(), edits.len()).await?;
-    batch_stage_refs(vol, batch, edits, dropped, added, new_data).await
+    batch.op_reclaims = true;
+    let DataSide {
+        dropped,
+        added,
+        new_data,
+        csums,
+    } = data;
+    alloc::boxed::Box::pin(batch_stage_refs(
+        vol, batch, edits, dropped, added, new_data,
+    ))
+    .await?;
+    batch.new_csums.extend(csums);
+    Ok(())
 }
 
 /// `BTRFS_FT_*` of an inode mode (Linux `btrfs_inode_type`).
-fn dir_type(mode: u32) -> u8 {
+pub(super) fn dir_type(mode: u32) -> u8 {
     match mode & S_IFMT {
         S_IFDIR => format::FT_DIR,
         0o020_000 => format::FT_CHRDEV,
@@ -403,13 +368,16 @@ async fn replay_inode<B: BlockDevice + 'static>(
     let (fs_root, _) = vol.fs_tree_root();
     let key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
     let existing = btree::find_item(vol, fs_root, &key).await?;
-    let mode = format::le32(logged, INODE_MODE)? & S_IFMT;
+    let mode = le32(logged, INODE_MODE)? & S_IFMT;
     let mut edits: Vec<Edit> = Vec::new();
 
     // The log is authoritative for the inode's xattrs: one the tree has
     // and the log does not was deleted before the fsync.
     for (xattr, _) in btree::collect_for(vol, fs_root, ino, format::XATTR_ITEM_KEY).await? {
-        if !xattrs.iter().any(|(logged, _)| *logged == xattr) {
+        if xattrs
+            .binary_search_by(|(logged, _)| logged.cmp(&xattr))
+            .is_err()
+        {
             edits.push(Edit::Delete(xattr));
         }
     }
@@ -422,7 +390,7 @@ async fn replay_inode<B: BlockDevice + 'static>(
     let mut body = logged.to_vec();
     match &existing {
         Some(old) if old.len() >= INODE_ITEM_SIZE => {
-            let old_mode = format::le32(old, INODE_MODE)? & S_IFMT;
+            let old_mode = le32(old, INODE_MODE)? & S_IFMT;
             if le64(logged, INODE_GENERATION)? == 0 {
                 // Logged only to say the inode exists: the tree's item
                 // stays, but for a regular file's logged (non-zero) size.
@@ -455,15 +423,15 @@ async fn replay_inode<B: BlockDevice + 'static>(
         }
     }
 
-    let mut dropped = Vec::new();
-    let mut added = Vec::new();
+    let mut data = DataSide::default();
     if mode == S_IFREG {
         // "extents past the new EOF": the logged file ends at its size.
         let from = align_up(le64(&body, INODE_SIZE)?, u64::from(vol.sectorsize()));
         let items = fileops::file_items_in(vol, fs_root, ino, from, u64::MAX).await?;
         for item in items.iter().filter(|item| item.kind == Kind::Inline) {
+            // An inline extent is in the first sector.
             if from != 0 {
-                return Err(FsError::Unsupported);
+                return Err(FsError::InvalidData);
             }
             edits.push(Edit::Delete(item.key));
         }
@@ -471,17 +439,17 @@ async fn replay_inode<B: BlockDevice + 'static>(
             item.kind != Kind::Inline
         })?;
         edits.extend(carved.edits);
-        dropped = carved.dropped;
-        added = carved.added;
+        data.dropped = carved.dropped;
+        data.added = carved.added;
     }
     edits.push(Edit::Upsert(key, body));
-    stage(vol, &edits, dropped, added, Vec::new()).await
+    stage_data(vol, &edits, data).await
 }
 
 /// Replay one logged file extent item (Linux `replay_one_extent`): drop
 /// what the tree has in its range, insert it, and give its disk extent a
-/// reference — the extent's first, with its checksums from the log, when
-/// the extent was created by the transaction that was lost.
+/// reference — the extent's first when it was created by the transaction
+/// that was lost — and the checksums the log has for it.
 async fn replay_extent<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     key: BtrfsKey,
@@ -525,8 +493,11 @@ async fn replay_extent<B: BlockDevice + 'static>(
         old.kind != Kind::Inline
     })?;
     edits.extend(carved.edits);
-    let mut added = carved.added;
-    let mut new_data = Vec::new();
+    let mut data = DataSide {
+        dropped: carved.dropped,
+        added: carved.added,
+        ..Default::default()
+    };
     match item.kind {
         Kind::Inline => edits.push(Edit::Upsert(key, body.to_vec())),
         // With NO_HOLES a hole is the absence of an item.
@@ -540,423 +511,526 @@ async fn replay_extent<B: BlockDevice + 'static>(
             let id = item.ref_id(tree_id, ino)?;
             if introduced.contains(&id.bytenr) || extent_committed(vol, id.bytenr, id.len).await? {
                 // `btrfs_inc_extent_ref`
-                added.push(id);
+                data.added.push(id);
             } else {
-                // `btrfs_alloc_logged_file_extent`, and the checksums the
-                // log carries for it.
+                // `btrfs_alloc_logged_file_extent`
                 introduced.insert(id.bytenr);
-                let csums = csums.of_extent(id.bytenr, id.len)?;
-                new_data.push(DataRef { id, csums });
+                data.new_data.push(DataRef {
+                    id,
+                    csums: Vec::new(),
+                });
             }
+            // The checksums the log has: of the whole extent if it is
+            // compressed, of the part the file has if not. They replace what
+            // the checksum tree has there: an extent that was preallocated
+            // and committed before gets its first ones here.
+            let (from, to) = if body[fileops::FE_COMPRESSION] != 0 {
+                (id.bytenr, id.bytenr.saturating_add(id.len))
+            } else {
+                let from = id
+                    .bytenr
+                    .checked_add(le64(body, fileops::FE_OFFSET)?)
+                    .ok_or(FsError::InvalidData)?;
+                (from, from.saturating_add(item.end - item.start))
+            };
+            data.csums = csums.sectors(from, to);
         }
     }
-    stage(vol, &edits, carved.dropped, added, new_data).await
+    stage_data(vol, &edits, data).await
 }
 
-/// Give inode `ino` the name `name` at `index` of directory `parent`
-/// (Linux `add_inode_ref` for one name: `__add_inode_ref`'s conflict
-/// handling, then `btrfs_add_link`).
-async fn add_name<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    ino: u64,
-    parent: u64,
-    index: u64,
-    name: &[u8],
-) -> Result<(), FsError> {
-    let name_str = core::str::from_utf8(name).map_err(|_| FsError::Unsupported)?;
-    let parent_key = BtrfsKey::new(parent, format::INODE_ITEM_KEY, 0);
-    let bucket_key = BtrfsKey::new(parent, format::DIR_ITEM_KEY, u64::from(name_hash(name)));
-    let index_key = BtrfsKey::new(parent, format::DIR_INDEX_KEY, index);
-    let is_ours = |entry: &crate::dir::DirEntry| {
-        entry.location.objectid == ino && entry.location.item_type == format::INODE_ITEM_KEY
-    };
-    let (fs_root, _) = vol.fs_tree_root();
-    // The parent is gone — deleted, or unlinked under an orphan item by a
-    // deletion replayed above: there is nowhere to add the name (not an
-    // error in `add_inode_ref` either), and adding it under the orphan
-    // would leave eviction an entry it must refuse.
-    match btree::find_item(vol, fs_root, &parent_key).await? {
-        None => return Ok(()),
-        Some(parent) if format::le32(&parent, INODE_NLINK)? == 0 => return Ok(()),
-        Some(_) => {}
-    }
-    // A conflicting name, or a conflicting index: another inode's entry
-    // goes first (`drop_one_dir_item`).
-    let mut conflicts: Vec<(String, u8)> = Vec::new();
-    if let Some(bucket) = btree::find_item(vol, fs_root, &bucket_key).await? {
-        if let Ok(entry) = find_dir_item(&bucket, name_str) {
-            if !is_ours(&entry) {
-                conflicts.push((entry.name.clone(), entry.ftype));
-            }
-        }
-    }
-    if let Some(at_index) = btree::find_item(vol, fs_root, &index_key).await? {
-        for entry in decode_dir_items(&at_index)? {
-            if (!is_ours(&entry) || entry.name != name_str)
-                && !conflicts.iter().any(|(other, _)| *other == entry.name)
-            {
-                conflicts.push((entry.name.clone(), entry.ftype));
-            }
-        }
-    }
-    for (other, ftype) in conflicts {
-        let gone = if ftype == format::FT_DIR {
-            rmdir_dir(vol, parent, &other).await
-        } else {
-            unlink_file(vol, parent, &other).await
-        };
-        match gone {
-            Ok(()) | Err(FsError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    let gen = batch_gen(vol).await?;
-    let (fs_root, _) = vol.fs_tree_root();
-    let inode_key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
-    let inode = btree::find_item(vol, fs_root, &inode_key)
-        .await?
-        .ok_or(FsError::InvalidData)?;
-    let entry_body = dir_item_body(ino, gen, dir_type(format::le32(&inode, INODE_MODE)?), name);
-    let mut edits: Vec<Edit> = Vec::new();
-    let bucket = btree::find_item(vol, fs_root, &bucket_key).await?;
-    let in_bucket = bucket
-        .as_deref()
-        .is_some_and(|bucket| find_dir_item(bucket, name_str).is_ok());
-    if !in_bucket {
-        edits.push(Edit::Upsert(
-            bucket_key,
-            append_dir_item(bucket.as_deref(), name_str, &entry_body)?,
-        ));
-    }
-    let at_index = btree::find_item(vol, fs_root, &index_key).await?;
-    if at_index.is_none() {
-        edits.push(Edit::Upsert(index_key, entry_body));
-    }
-    if !in_bucket || at_index.is_none() {
-        // `btrfs_add_link`: the directory grows by the name, counted twice.
-        let mut dir = btree::find_item(vol, fs_root, &parent_key)
-            .await?
-            .ok_or(FsError::InvalidData)?;
-        let size = le64(&dir, INODE_SIZE)? + 2 * name.len() as u64;
-        dir[INODE_TRANSID..INODE_TRANSID + 8].copy_from_slice(&gen.to_le_bytes());
-        dir[INODE_SIZE..INODE_SIZE + 8].copy_from_slice(&size.to_le_bytes());
-        edits.push(Edit::Upsert(parent_key, dir));
-    }
-    let ref_key = BtrfsKey::new(ino, format::INODE_REF_KEY, parent);
-    let mut refs = btree::find_item(vol, fs_root, &ref_key)
-        .await?
-        .unwrap_or_default();
-    if !inode_ref_names(&refs)?.iter().any(|(_, has)| *has == name) {
-        refs.extend_from_slice(&inode_ref(index, name));
-        edits.push(Edit::Upsert(ref_key, refs));
-    }
-    stage(vol, &edits, Vec::new(), Vec::new(), Vec::new()).await
+/// One subvolume's log as it is replayed: its items in key order, and a view
+/// of the subvolume.
+struct Log<B: BlockDevice + 'static> {
+    view: Arc<BtrfsVolume<B>>,
+    items: Items,
+    csums: LogCsums,
+    /// Inodes logged without a link, a file of `O_TMPFILE` that never got a
+    /// name: nothing logged for them is replayed (`wc->ignore_cur_inode`).
+    ignored: BTreeSet<u64>,
 }
 
-/// Replay one logged `INODE_REF` item of an inode the log also holds
-/// (Linux `add_inode_ref`): names the tree has for that parent and the log
-/// does not are unlinked (`unlink_old_inode_refs`), names the log has and
-/// the tree does not are added.
-async fn replay_names<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    key: BtrfsKey,
-    body: &[u8],
-) -> Result<(), FsError> {
-    let (fs_root, _) = vol.fs_tree_root();
-    let in_tree = btree::find_item(vol, fs_root, &key).await?;
-    if in_tree.as_deref() == Some(body) {
-        return Ok(());
-    }
-    let wanted = inode_ref_names(body)?;
-    if let Some(old) = &in_tree {
-        for (_, name) in inode_ref_names(old)? {
-            if wanted.iter().any(|(_, keep)| *keep == name) {
-                continue;
-            }
-            let name = core::str::from_utf8(name).map_err(|_| FsError::Unsupported)?;
-            match unlink_file(vol, key.offset, name).await {
-                Ok(()) | Err(FsError::NotFound) => {}
-                Err(error) => return Err(error),
+/// The inodes of one subvolume whose names have to be counted
+/// (`link_to_fixup_dir`).
+type Fixup = BTreeSet<u64>;
+
+impl<B: BlockDevice + 'static> Log<B> {
+    fn new(view: Arc<BtrfsVolume<B>>, items: Items) -> Result<Self, FsError> {
+        let csums = LogCsums::of(&view, &items)?;
+        let mut ignored = BTreeSet::new();
+        for (key, body) in &items {
+            if key.item_type == format::INODE_ITEM_KEY && le32(body, INODE_NLINK)? == 0 {
+                ignored.insert(key.objectid);
             }
         }
+        Ok(Log {
+            view,
+            items,
+            csums,
+            ignored,
+        })
     }
-    for (index, name) in wanted {
-        add_name(vol, key.objectid, key.offset, index, name).await?;
-    }
-    Ok(())
-}
 
-/// The number of names in a `btrfs_inode_extref` item body (parent, index,
-/// name length, name; repeated).
-fn extref_count(body: &[u8]) -> Result<u32, FsError> {
-    let mut names = 0u32;
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let len = usize::from(format::le16(body, pos + 16)?);
-        pos = pos
-            .checked_add(18 + len)
-            .filter(|&end| end <= body.len())
-            .ok_or(FsError::InvalidData)?;
-        names += 1;
+    fn find(&self, key: &BtrfsKey) -> Option<&[u8]> {
+        let at = self.items.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+        self.items.get(at).map(|(_, body)| body.as_slice())
     }
-    Ok(names)
-}
 
-/// Bring a replayed inode's link count to its names and a regular file's
-/// `nbytes` to its extents (Linux `fixup_inode_link_counts`; `nbytes` is
-/// kept as the extents are replayed there, `inode_add_bytes`).
-async fn fixup_inode<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    ino: u64,
-) -> Result<(), FsError> {
-    let (fs_root, _) = vol.fs_tree_root();
-    let key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
-    let Some(mut inode) = btree::find_item(vol, fs_root, &key).await? else {
-        return Ok(());
-    };
-    let before = inode.clone();
-    let mode = format::le32(&inode, INODE_MODE)? & S_IFMT;
-    if mode != S_IFDIR {
-        // `count_inode_refs` and `count_inode_extrefs`.
-        let mut names = 0u32;
-        for (_, body) in btree::collect_for(vol, fs_root, ino, format::INODE_REF_KEY).await? {
-            names += inode_ref_names(&body)?.len() as u32;
-        }
-        for (_, body) in btree::collect_for(vol, fs_root, ino, format::INODE_EXTREF_KEY).await? {
-            names += extref_count(&body)?;
-        }
-        // An inode replay left without a name is an orphan, which the
-        // unlink that took its last name has recorded.
-        if names != 0 {
-            inode[INODE_NLINK..INODE_NLINK + 4].copy_from_slice(&names.to_le_bytes());
-        }
+    /// The items of one type of one object.
+    fn of(&self, objectid: u64, item_type: u8) -> &[(BtrfsKey, Vec<u8>)] {
+        let kind = (objectid, item_type);
+        let from = self
+            .items
+            .partition_point(|(key, _)| (key.objectid, key.item_type) < kind);
+        let to = self
+            .items
+            .partition_point(|(key, _)| (key.objectid, key.item_type) <= kind);
+        &self.items[from..to]
     }
-    if mode == S_IFREG {
-        let nbytes: u64 = fileops::file_items_in(vol, fs_root, ino, 0, u64::MAX)
-            .await?
+
+    /// The items of the inodes that are replayed.
+    fn replayed(&self) -> impl Iterator<Item = &(BtrfsKey, Vec<u8>)> {
+        self.items
             .iter()
-            .map(FileItem::nbytes)
-            .sum();
-        inode[INODE_NBYTES..INODE_NBYTES + 8].copy_from_slice(&nbytes.to_le_bytes());
-    }
-    if inode == before {
-        return Ok(());
-    }
-    stage(
-        vol,
-        &[Edit::Upsert(key, inode)],
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )
-    .await
-}
-
-/// Merge one subvolume's log into the mounted subvolume's tree.
-///
-/// Directory items are replayed as before this module took the inode side
-/// from Linux: modern `DIR_LOG_INDEX` authoritative ranges remove each
-/// committed `DIR_INDEX` entry whose index/name is absent from the log,
-/// using the normal unlink/rmdir COW paths so inode refs, link counts, data
-/// extents, checksums and parent metadata stay consistent; logged
-/// `DIR_INDEX` items are inserted with their hash-keyed `DIR_ITEM` twin.
-/// Log-only range items are never copied into the FS tree.
-async fn replay_log_items<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    log_items: Vec<(BtrfsKey, Vec<u8>)>,
-    introduced: &mut BTreeSet<u64>,
-) -> Result<(), FsError> {
-    ensure_private_subvol(vol).await?;
-    let csums = LogCsums::of(vol, &log_items)?;
-    // Current Linux kernels log directory indexes only. Decode them once up
-    // front both to validate the log before applying ranges and to make
-    // same-index/name authority checks unambiguous.
-    let mut logged_dir_indexes = Vec::new();
-    for (key, body) in &log_items {
-        if key.item_type != format::DIR_INDEX_KEY {
-            continue;
-        }
-        let entries = decode_dir_items(body)?;
-        if entries.len() != 1 {
-            return Err(FsError::InvalidData);
-        }
-        logged_dir_indexes.push((key.objectid, key.offset, entries[0].name.clone()));
+            .filter(|(key, _)| !self.ignored.contains(&key.objectid))
     }
 
-    // Linux tree logs describe directory removals indirectly: each range says
-    // the log is authoritative for DIR_INDEX offsets [start, end]. A committed
-    // entry in that range which has no same-index/name entry in the log was
-    // deleted before fsync and must be unlinked during recovery.
-    let mut deletions = Vec::new();
-    for (range_key, range_body) in &log_items {
-        if range_key.item_type != format::DIR_LOG_INDEX_KEY {
-            continue;
-        }
-        if range_body.len() != 8 {
-            return Err(FsError::InvalidData);
-        }
-        let range_end = le64(range_body, 0)?;
-        if range_end < range_key.offset {
-            return Err(FsError::InvalidData);
-        }
-        let (fs_root, _) = vol.fs_tree_root();
-        for (key, body) in
-            btree::collect_for(vol, fs_root, range_key.objectid, format::DIR_INDEX_KEY).await?
+    /// Whether the log's item `key` of references names `name` in directory
+    /// `parent` (`backref_in_log`).
+    fn has_name_in(&self, key: &BtrfsKey, parent: u64, name: &[u8]) -> Result<bool, FsError> {
+        let Some(body) = self.find(key) else {
+            return Ok(false);
+        };
+        Ok(names::names_of(key, body)?
+            .iter()
+            .any(|one| one.parent == parent && one.name == name))
+    }
+
+    /// Whether the log has a reference from inode `ino` to its name `name` in
+    /// directory `parent`, of either kind.
+    fn has_name(&self, ino: u64, parent: u64, name: &[u8]) -> Result<bool, FsError> {
+        let [plain, extended] = names::ref_keys(ino, parent, name);
+        Ok(self.has_name_in(&plain, parent, name)? || self.has_name_in(&extended, parent, name)?)
+    }
+
+    /// Remove an entry of directory `dir` (`drop_one_dir_item`): the inode it
+    /// names has to be there, and may be left without a name.
+    async fn drop_entry(
+        &self,
+        dir: u64,
+        location: BtrfsKey,
+        name: &[u8],
+        index: Option<u64>,
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let ino = location.objectid;
+        // A subvolume is deleted by a commit, never by a log.
+        if location.item_type != format::INODE_ITEM_KEY
+            || names::inode(&self.view, ino).await?.is_none()
         {
-            if key.offset < range_key.offset || key.offset > range_end {
-                continue;
-            }
-            let entries = decode_dir_items(&body)?;
-            if entries.len() != 1 {
-                return Err(FsError::InvalidData); // DIR_INDEX offsets are unique
-            }
-            let entry = &entries[0];
-            let present = logged_dir_indexes.iter().any(|(dir, index, name)| {
-                *dir == key.objectid && *index == key.offset && *name == entry.name
-            });
-            if !present
-                && !deletions
-                    .iter()
-                    .any(|(dir, index, _, _)| *dir == key.objectid && *index == key.offset)
-            {
-                deletions.push((key.objectid, key.offset, entry.name.clone(), entry.ftype));
-            }
+            return Err(FsError::InvalidData);
         }
-    }
-    deletions.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (parent, _index, name, ftype) in deletions {
-        let result = if ftype == format::FT_DIR {
-            rmdir_dir(vol, parent, &name).await
-        } else {
-            unlink_file(vol, parent, &name).await
-        };
-        match result {
-            Ok(()) | Err(FsError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+        fixup.insert(ino);
+        names::unlink(&self.view, dir, ino, name, index).await
     }
 
-    // `LOG_WALK_REPLAY_INODES`: every logged inode item, with its xattrs.
-    // An inode logged with no link is ignored, with everything logged for
-    // it (`wc->ignore_cur_inode`).
-    let mut inodes: BTreeSet<u64> = BTreeSet::new();
-    let mut ignored: BTreeSet<u64> = BTreeSet::new();
-    for (key, body) in &log_items {
-        if key.item_type != format::INODE_ITEM_KEY {
-            continue;
+    /// Remove the entries of directory `dir` in the range of indexes
+    /// `[from, to]` that the log does not have, or all of them if `all`.
+    async fn delete_range(
+        &self,
+        dir: u64,
+        (from, to): (u64, u64),
+        all: bool,
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let mut doomed = Vec::new();
+        {
+            let (fs_root, _) = self.view.fs_tree_root();
+            let start = names::dir_index_key(dir, from);
+            let mut cursor = btree::Cursor::seek(&self.view, fs_root, &start).await?;
+            while let Some((key, body)) = cursor.current()? {
+                if key.objectid != dir || key.item_type != format::DIR_INDEX_KEY || key.offset > to
+                {
+                    break;
+                }
+                let entry = names::index_entry(body)?;
+                let kept = match self.find(&key).filter(|_| !all) {
+                    Some(logged) => names::index_entry(logged)?.name == entry.name,
+                    None => false,
+                };
+                if !kept {
+                    doomed.push((key.offset, entry.location, entry.name.to_vec()));
+                }
+                cursor.advance().await?;
+            }
         }
-        if body.len() >= INODE_ITEM_SIZE && format::le32(body, INODE_NLINK)? == 0 {
-            ignored.insert(key.objectid);
-            continue;
+        for (index, location, name) in doomed {
+            boxed!(self.drop_entry(dir, location, &name, Some(index), fixup)).await?;
         }
-        let xattrs: Vec<(BtrfsKey, Vec<u8>)> = log_items
-            .iter()
-            .filter(|(xattr, _)| {
-                xattr.objectid == key.objectid && xattr.item_type == format::XATTR_ITEM_KEY
-            })
-            .cloned()
-            .collect();
-        replay_inode(vol, key.objectid, body, &xattrs).await?;
-        inodes.insert(key.objectid);
+        Ok(())
     }
 
-    // `LOG_WALK_REPLAY_ALL`: names and file extents, in key order. The
-    // `introduced` set lives across every log of the replay: an extent
-    // shared across subvolumes (a snapshot's file) and named by two logs
-    // is recorded as new data once, with a refcount, not allocated twice.
-    for (key, body) in &log_items {
-        if ignored.contains(&key.objectid) {
-            continue;
+    /// `replay_dir_deletes`: in every range of indexes the log vouches for
+    /// (`DIR_LOG_INDEX`), an entry it does not have is gone.
+    async fn replay_dir_deletes(&self, dir: u64, fixup: &mut Fixup) -> Result<(), FsError> {
+        // The directory may be new: its inode is replayed after this.
+        if names::inode(&self.view, dir).await?.is_none() {
+            return Ok(());
         }
-        match key.item_type {
-            format::EXTENT_DATA_KEY => {
-                replay_extent(vol, *key, body, &csums, introduced).await?;
+        for (key, body) in self.of(dir, format::DIR_LOG_INDEX_KEY) {
+            let end = le64(body, 0)?;
+            if body.len() != 8 || end < key.offset {
+                return Err(FsError::InvalidData);
             }
-            format::INODE_REF_KEY if inodes.contains(&key.objectid) => {
-                replay_names(vol, *key, body).await?;
+            boxed!(self.delete_range(dir, (key.offset, end), false, fixup)).await?;
+        }
+        Ok(())
+    }
+
+    /// `LOG_WALK_REPLAY_INODES`.
+    async fn replay_inodes(&self, fixup: &mut Fixup) -> Result<(), FsError> {
+        for (key, body) in self
+            .replayed()
+            .filter(|(key, _)| key.item_type == format::INODE_ITEM_KEY)
+        {
+            let ino = key.objectid;
+            if le32(body, INODE_MODE)? & S_IFMT == S_IFDIR {
+                boxed!(self.replay_dir_deletes(ino, fixup)).await?;
             }
-            format::INODE_EXTREF_KEY if inodes.contains(&key.objectid) => {
-                // Extended references are replayed only where they are
-                // what the tree already has.
-                let (fs_root, _) = vol.fs_tree_root();
-                if btree::find_item(vol, fs_root, key).await?.as_deref() != Some(body.as_slice()) {
-                    return Err(FsError::Unsupported);
+            let xattrs = self.of(ino, format::XATTR_ITEM_KEY);
+            boxed!(replay_inode(&self.view, ino, body, xattrs)).await?;
+            fixup.insert(ino);
+        }
+        Ok(())
+    }
+
+    /// `LOG_WALK_REPLAY_DIR_INDEX`: every logged directory entry.
+    /// `DIR_ITEM`s, which old kernels logged as well, say nothing more.
+    async fn replay_dir_index(&self, fixup: &mut Fixup) -> Result<(), FsError> {
+        for (key, body) in self
+            .replayed()
+            .filter(|(key, _)| key.item_type == format::DIR_INDEX_KEY)
+        {
+            boxed!(self.replay_entry(key.objectid, key.offset, body, fixup)).await?;
+        }
+        Ok(())
+    }
+
+    /// `replay_one_name`.
+    async fn replay_entry(
+        &self,
+        dir: u64,
+        index: u64,
+        body: &[u8],
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let vol = &*self.view;
+        let entry = names::index_entry(body)?;
+        if names::inode(vol, dir).await?.is_none() {
+            return Err(FsError::InvalidData);
+        }
+        // An entry for a subvolume is there already, or never will be:
+        // making one commits.
+        if !names::is_inode(&entry) {
+            return Ok(());
+        }
+        let child = entry.location.objectid;
+        // An entry in the way goes only if the inode of the logged one is
+        // there to take its place.
+        let exists = names::inode(vol, child).await?.is_some();
+        let same = (entry.location, entry.ftype);
+        let by_name = names::lookup(vol, dir, entry.name).await?;
+        if let Some((location, _)) = by_name.filter(|found| exists && *found != same) {
+            self.drop_entry(dir, location, entry.name, None, fixup)
+                .await?;
+        }
+        let mut by_index = None;
+        if let Some(found) = names::item(vol, &names::dir_index_key(dir, index)).await? {
+            let found = names::index_entry(&found)?;
+            if found.name == entry.name {
+                by_index = Some((found.location, found.ftype));
+                if exists && by_index != Some(same) {
+                    self.drop_entry(dir, found.location, found.name, Some(index), fixup)
+                        .await?;
                 }
             }
-            _ => {}
         }
+        if by_name == Some(same) && by_index == Some(same) {
+            return Ok(());
+        }
+        // The name comes with the inode's reference to it, in the next stage.
+        if self.has_name(child, dir, entry.name)? {
+            return Ok(());
+        }
+        let at = NameRef {
+            parent: dir,
+            index,
+            name: entry.name,
+        };
+        if names::link(vol, at, child, true).await? == Linked::Added {
+            fixup.insert(child);
+        }
+        Ok(())
     }
 
-    // Merge the remaining logged items. Range markers are log-only
-    // metadata and must never appear in the committed FS tree; checksums
-    // went to the csum tree with their extents; a logged inode's items were
-    // replayed above.
-    let mut edits = Vec::new();
-    for (key, body) in log_items {
-        if ignored.contains(&key.objectid) || key == csum_key(key.offset) {
-            continue;
-        }
-        match key.item_type {
-            format::DIR_LOG_ITEM_KEY
-            | format::DIR_LOG_INDEX_KEY
-            | format::INODE_ITEM_KEY
-            | format::EXTENT_DATA_KEY => continue,
-            format::XATTR_ITEM_KEY | format::INODE_REF_KEY | format::INODE_EXTREF_KEY
-                if inodes.contains(&key.objectid) =>
+    /// Unlink the names in the subvolume's item `key` of references that the
+    /// log's item of that key does not have (`unlink_old_inode_refs`), all of
+    /// them or those in directory `only`. A name the log has in the other kind
+    /// of item goes too: that item brings it back, at its own index.
+    async fn unlink_absent(
+        &self,
+        key: &BtrfsKey,
+        only: Option<u64>,
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let ino = key.objectid;
+        let Some(body) = names::item(&self.view, key).await? else {
+            return Ok(());
+        };
+        for old in names::names_of(key, &body)? {
+            if old.parent == ino
+                || only.is_some_and(|parent| parent != old.parent)
+                || self.has_name_in(key, old.parent, old.name)?
             {
-                continue
+                continue;
             }
-            _ => {}
+            fixup.insert(ino);
+            names::unlink(&self.view, old.parent, ino, old.name, Some(old.index)).await?;
         }
-        edits.push(Edit::Upsert(key, body.clone()));
-        if key.item_type != format::DIR_INDEX_KEY {
-            continue;
-        }
+        Ok(())
+    }
 
-        // Linux no longer logs the hash-keyed DIR_ITEM twin. Reconstruct it
-        // from the logged DIR_INDEX body so lookup and readdir remain coherent.
-        // Merge at record granularity because multiple logged/existing names can
-        // share the same CRC32C hash bucket.
-        let entries = decode_dir_items(&body)?;
-        if entries.len() != 1 {
+    /// Replay one logged item of references (`add_inode_ref`): every name in
+    /// it whose directory exists is given to the inode, and the inode loses
+    /// the names there that the log does not have.
+    async fn replay_refs(
+        &self,
+        key: &BtrfsKey,
+        body: &[u8],
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let vol = &*self.view;
+        let ino = key.objectid;
+        if names::inode(vol, ino).await?.is_none() {
             return Err(FsError::InvalidData);
         }
-        let entry = &entries[0];
-        let dir_item_key = BtrfsKey::new(
-            key.objectid,
-            format::DIR_ITEM_KEY,
-            u64::from(name_hash(entry.name.as_bytes())),
-        );
-        let (fs_root, _) = vol.fs_tree_root();
-        let pending = edits.iter().rposition(|edit| edit.key() == &dir_item_key);
-        let mut bucket = match pending.map(|slot| match &edits[slot] {
-            Edit::Upsert(_, pending_body) => pending_body.clone(),
-            Edit::Delete(_) => Vec::new(),
-        }) {
-            Some(body) => body,
-            None => btree::find_item(vol, fs_root, &dir_item_key)
-                .await?
-                .unwrap_or_default(),
-        };
-        if find_dir_item(&bucket, &entry.name).is_ok() {
-            bucket = remove_dir_item(&bucket, &entry.name)?;
+        let mut kept = Vec::new();
+        for at in names::names_of(key, body)? {
+            // The reference of the subvolume's root to itself.
+            if at.parent == ino {
+                return Ok(());
+            }
+            // Not every parent is logged. One that is not there has no names:
+            // the link count goes by those that are.
+            let Some(dir) = names::inode(vol, at.parent).await? else {
+                continue;
+            };
+            if le32(&dir, INODE_MODE)? & S_IFMT != S_IFDIR {
+                return Err(FsError::InvalidData);
+            }
+            // A directory without a name of its own keeps no entries.
+            if le32(&dir, INODE_NLINK)? == 0 {
+                fixup.insert(at.parent);
+            }
+            kept.push(at);
+            boxed!(self.replay_ref(ino, at, fixup)).await?;
         }
-        bucket = append_dir_item(Some(&bucket), &entry.name, &body)?;
-        let edit = Edit::Upsert(dir_item_key, bucket);
-        if let Some(slot) = pending {
-            edits[slot] = edit;
-        } else {
-            edits.push(edit);
+        self.unlink_absent(key, None, fixup).await?;
+        let body = names::refs_body(key.item_type, &kept);
+        if kept.is_empty() || names::item(vol, key).await?.as_deref() == Some(body.as_slice()) {
+            return Ok(());
         }
-    }
-    if !edits.is_empty() {
-        commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
+        stage(vol, &[Edit::Upsert(*key, body)]).await
     }
 
-    // `fixup_inode_link_counts`.
-    for ino in inodes {
-        fixup_inode(vol, ino).await?;
+    /// `__add_inode_ref` and `btrfs_add_link` for one name.
+    async fn replay_ref(
+        &self,
+        ino: u64,
+        at: NameRef<'_>,
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        let vol = &*self.view;
+        let is_ours = |location: BtrfsKey| {
+            location.objectid == ino && location.item_type == format::INODE_ITEM_KEY
+        };
+        let index_key = names::dir_index_key(at.parent, at.index);
+        let by_name = names::lookup(vol, at.parent, at.name).await?;
+        if by_name.is_some_and(|(location, _)| is_ours(location)) {
+            if let Some(found) = names::item(vol, &index_key).await? {
+                let found = names::index_entry(&found)?;
+                if is_ours(found.location) && found.name == at.name {
+                    return Ok(());
+                }
+            }
+        }
+        // Names of the inode in this directory that the log does not have.
+        for key in names::ref_keys(ino, at.parent, at.name) {
+            self.unlink_absent(&key, Some(at.parent), fixup).await?;
+        }
+        // An entry at the same index, and one with the same name.
+        if let Some(found) = names::item(vol, &index_key).await? {
+            let found = names::index_entry(&found)?;
+            self.drop_entry(at.parent, found.location, found.name, Some(at.index), fixup)
+                .await?;
+        }
+        if let Some((location, _)) = names::lookup(vol, at.parent, at.name).await? {
+            self.drop_entry(at.parent, location, at.name, None, fixup)
+                .await?;
+        }
+        fixup.insert(ino);
+        match names::link(vol, at, ino, false).await? {
+            Linked::Added => Ok(()),
+            Linked::Exists | Linked::NoInode => Err(FsError::InvalidData),
+        }
+    }
+
+    /// `LOG_WALK_REPLAY_ALL`: names and file extents, in key order.
+    /// `introduced` lives across every log of the replay: an extent that two
+    /// logs name is recorded as new data once, with a count, not twice.
+    async fn replay_all(
+        &self,
+        introduced: &mut BTreeSet<u64>,
+        fixup: &mut Fixup,
+    ) -> Result<(), FsError> {
+        for (key, body) in self.replayed() {
+            match key.item_type {
+                format::INODE_REF_KEY | format::INODE_EXTREF_KEY => {
+                    boxed!(self.replay_refs(key, body, fixup)).await?;
+                }
+                format::EXTENT_DATA_KEY => {
+                    boxed!(replay_extent(
+                        &self.view,
+                        *key,
+                        body,
+                        &self.csums,
+                        introduced
+                    ))
+                    .await?;
+                    fixup.insert(key.objectid);
+                }
+                // Replayed with the inode, which is logged with them.
+                format::XATTR_ITEM_KEY => {
+                    let inode = BtrfsKey::new(key.objectid, format::INODE_ITEM_KEY, 0);
+                    self.find(&inode).ok_or(FsError::InvalidData)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `fixup_inode_link_counts`: every inode a name came or went of gets the
+    /// count of its names. One left without is an orphan, for the mount to
+    /// evict, and the entries of a directory left without go too, which can
+    /// leave more inodes without: each of them is taken up in turn.
+    ///
+    /// A directory that moved out of one that is deleted has two names until
+    /// the entries of that one go. Every step is checked as it is staged, and
+    /// no directory may have two links, so it waits for that.
+    async fn fixup(&self, mut fixup: Fixup) -> Result<(), FsError> {
+        let mut waiting = Fixup::new();
+        while let Some(ino) = fixup.pop_last() {
+            if boxed!(self.fixup_inode(ino, &mut fixup)).await? {
+                waiting.remove(&ino);
+            } else {
+                waiting.insert(ino);
+            }
+        }
+        if waiting.is_empty() {
+            Ok(())
+        } else {
+            Err(FsError::InvalidData)
+        }
+    }
+
+    /// Whether inode `ino` has its count now: not a directory that has more
+    /// than one name. It is in `fixup` again once one of them goes.
+    async fn fixup_inode(&self, ino: u64, fixup: &mut Fixup) -> Result<bool, FsError> {
+        let vol = &*self.view;
+        let mut inode = names::inode(vol, ino).await?.ok_or(FsError::InvalidData)?;
+        let before = inode.clone();
+        let (fs_root, _) = vol.fs_tree_root();
+        let mode = le32(&inode, INODE_MODE)? & S_IFMT;
+        // `count_inode_refs` and `count_inode_extrefs`.
+        let mut nlink = 0u32;
+        for item_type in [format::INODE_REF_KEY, format::INODE_EXTREF_KEY] {
+            for (key, body) in btree::collect_for(vol, fs_root, ino, item_type).await? {
+                let found = names::names_of(&key, &body)?.len();
+                nlink = u32::try_from(found)
+                    .ok()
+                    .and_then(|found| nlink.checked_add(found))
+                    .ok_or(FsError::InvalidData)?;
+            }
+        }
+        if mode == S_IFDIR && nlink > 1 {
+            return Ok(false);
+        }
+        inode[INODE_NLINK..INODE_NLINK + 4].copy_from_slice(&nlink.to_le_bytes());
+        // Linux keeps `nbytes` as the extents are replayed.
+        if mode == S_IFREG {
+            let nbytes: u64 = fileops::file_items_in(vol, fs_root, ino, 0, u64::MAX)
+                .await?
+                .iter()
+                .map(FileItem::nbytes)
+                .sum();
+            inode[INODE_NBYTES..INODE_NBYTES + 8].copy_from_slice(&nbytes.to_le_bytes());
+        }
+        let mut edits = Vec::new();
+        if inode != before {
+            let key = BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0);
+            edits.push(Edit::Upsert(key, inode));
+        }
+        if nlink == 0 {
+            // `btrfs_insert_orphan_item`; one may be there already.
+            let orphan = crate::orphans::key(ino);
+            if names::item(vol, &orphan).await?.is_none() {
+                edits.push(Edit::Upsert(orphan, Vec::new()));
+            }
+        }
+        stage(vol, &edits).await?;
+        if nlink == 0 && mode == S_IFDIR {
+            self.delete_range(ino, (0, u64::MAX), true, fixup).await?;
+        }
+        Ok(true)
+    }
+}
+
+/// Stage the replay of `logs`, which are in ascending order of their
+/// subvolumes.
+async fn replay_stages<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    logs: Vec<SubvolLog>,
+) -> Result<(), FsError> {
+    let (root_tree, _) = vol.root_tree_root();
+    let mut opened: Vec<(Log<B>, Fixup)> = Vec::new();
+    for log in logs.into_iter().rev() {
+        let id = log.root_id;
+        // A subvolume deleted since has nothing to replay into.
+        let live = boxed!(roots::find_live_root(vol, root_tree, id)).await?;
+        let Some((root, level, flags)) = live else {
+            continue;
+        };
+        // Nothing is logged for a read-only subvolume, and none becomes one
+        // without a commit.
+        if flags & format::ROOT_SUBVOL_RDONLY != 0 {
+            return Err(FsError::InvalidData);
+        }
+        vol.core().track_subvol(id, root, level, flags);
+        let view = BtrfsVolume::view_for_tree(vol.core(), id);
+        boxed!(ensure_private_subvol(&view)).await?;
+        opened.push((Log::new(view, log.items)?, Fixup::new()));
+    }
+    for (log, fixup) in &mut opened {
+        boxed!(log.replay_inodes(fixup)).await?;
+    }
+    for (log, fixup) in &mut opened {
+        boxed!(log.replay_dir_index(fixup)).await?;
+    }
+    let mut introduced: BTreeSet<u64> = BTreeSet::new();
+    for (log, mut fixup) in opened {
+        boxed!(log.replay_all(&mut introduced, &mut fixup)).await?;
+        boxed!(log.fixup(fixup)).await?;
     }
     Ok(())
 }
@@ -969,18 +1043,14 @@ async fn replay_log_items<B: BlockDevice + 'static>(
 /// steps are staged with commits held, and the commit at the end writes the
 /// first superblock without the log pointer. Until then the log's own
 /// blocks and the data extents it names — free space, as far as the
-/// committed trees know — are withheld from every allocator, so a commit
-/// that could not be held (the filesystem ran out of metadata space) keeps
-/// a log that can be replayed again, the pointer still set.
+/// committed trees know — are withheld from every allocator. A replay that
+/// fails has written to free space only: no superblock names any of it, and
+/// the log can be replayed again.
 pub async fn replay_log<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<bool, FsError> {
-    let sb = vol.superblock();
-    if sb.log_root == 0 {
+    if vol.superblock().log_root == 0 {
         return Ok(false);
     }
-    let (logs, blocks) = read_logs(vol, sb.log_root).await?;
-    if logs.is_empty() {
-        return Err(FsError::InvalidData);
-    }
+    let (logs, blocks) = boxed!(read_logs(vol)).await?;
     let nodesize = vol.nodesize() as u64;
     let mut holds = Vec::new();
     for &addr in &blocks {
@@ -999,29 +1069,10 @@ pub async fn replay_log<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Resul
         }
     }
 
-    let replayed = async {
+    let replayed = {
         let _one_transaction = vol.hold_commits();
-        let original_root = vol.fs_tree_id();
-        // One set for the whole replay, so an extent shared across
-        // subvolumes is introduced once (see `replay_log_items`).
-        let mut introduced: BTreeSet<u64> = BTreeSet::new();
-        for log in logs {
-            if log.root_id != vol.fs_tree_id() {
-                vol.switch_to_subvol(&crate::volume::Subvol::Id(log.root_id))
-                    .await?;
-            }
-            if !vol.supports_writes() {
-                return Err(FsError::Unsupported);
-            }
-            replay_log_items(vol, log.items, &mut introduced).await?;
-        }
-        if original_root != vol.fs_tree_id() {
-            vol.switch_to_subvol(&crate::volume::Subvol::Id(original_root))
-                .await?;
-        }
-        Ok(())
-    }
-    .await;
+        boxed!(replay_stages(vol, logs)).await
+    };
     if let Err(error) = replayed {
         // Part of the log is staged and the rest is not: nothing of it may
         // be committed (Linux aborts the transaction and fails the mount;

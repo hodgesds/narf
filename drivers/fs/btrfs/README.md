@@ -332,18 +332,16 @@ items into a log tree and rewrites the last committed superblock to name it
 log does not carry (directories, renamed files, `notreelog`, no free-space
 tree, errors) commit instead. `write::log_replay::replay_log` runs once at
 mount: if the superblock names a log (`log_root != 0`, as a crash between an
-fsync and the next commit leaves it) it preloads every mapped subvolume log,
-replays each into its own fs tree in Linux's order (inode items, then names
-and file extents with their checksums, then link counts) as one transaction,
-and clears the pointer with that transaction's commit. A read-write mount
-fails if its log cannot be replayed. `write_log` is a test
-vehicle that writes an arbitrary log — the mounted subvolume's log tree plus
-the `log_root` tree mapping `subvolid → log`, in currently-free space — so
-directory replay is exercised in-kernel (`smoke_btrfs_tree_log_replay` and
-the nested-subvolume replay smoke). `DIR_LOG_INDEX` authoritative ranges
-replay missing entries through the normal unlink/rmdir transactions; logged
-directory indexes also reconstruct their hash-keyed `DIR_ITEM` twins;
-log-only range markers never leak into the FS tree.
+fsync and the next commit leaves it) it reads every subvolume's log and replays
+them stage by stage in Linux's order (inode items, directory entries, then
+names and file extents with their checksums, then link counts) as one
+transaction, and clears the pointer with that transaction's commit. Logs that
+Linux wrote are replayed as well as this driver's: directories, renamed and
+deleted names, extended references. A mount fails if its log cannot be
+replayed. `write_log` is a test vehicle that writes an arbitrary log, the
+mounted subvolume's log tree plus the `log_root` tree mapping
+`subvolid → log`, in currently-free space, so what only Linux logs is exercised
+in-kernel (`tests/log_replay.rs`).
 
 Bound (fails loudly): trees grow to at most `BTRFS_MAX_LEVEL` (8) levels. Trees
 taller than two levels are exercised in-kernel (`smoke_btrfs_tall_tree` writes and

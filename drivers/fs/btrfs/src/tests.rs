@@ -39,6 +39,7 @@ mod grow_tall;
 mod hung_wait;
 mod inode_lock;
 mod item_limits;
+mod log_replay;
 mod member_selection;
 mod metadata_times;
 mod mirror_repair;
@@ -4823,7 +4824,14 @@ fn smoke_btrfs_tree_log_deletion_replay() -> TestResult {
         return TestResult::Fail("new directory indexes are not consecutive");
     }
     let range_key = BtrfsKey::new(parent, format::DIR_LOG_INDEX_KEY, range_start);
+    // The directory's own item is what has its ranges looked at.
+    let parent_key = BtrfsKey::new(parent, format::INODE_ITEM_KEY, 0);
+    let parent_item = match poll_once(btree::find_item(&vol, fs_root, &parent_key)) {
+        Some(Ok(Some(body))) => body,
+        _ => return TestResult::Fail("directory inode item missing"),
+    };
     let log_items = [
+        (parent_key, parent_item),
         (range_key, range_end.to_le_bytes().to_vec()),
         (keep_key, keep_body),
     ];

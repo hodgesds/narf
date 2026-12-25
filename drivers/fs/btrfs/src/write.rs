@@ -85,6 +85,7 @@ mod free_space_edit_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "write/free_space_tests.rs"]
 mod free_space_tests;
+mod log_names;
 pub(crate) mod log_replay;
 pub(crate) mod reserve;
 pub(crate) mod tree_log;
@@ -855,6 +856,38 @@ async fn csum_release_edits<B: BlockDevice + 'static>(
     Ok(edits)
 }
 
+/// Checksums by sector as items of the checksum tree: `(first sector, bytes
+/// covered, checksums)` for each run of sectors, an item at most as large as
+/// Linux makes one (`MAX_CSUM_ITEMS`). Sectors of an extent in `released`
+/// have none to record.
+fn csum_items<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    csums: &BTreeMap<u64, Vec<u8>>,
+    released: &[(u64, u64)],
+) -> Result<Vec<(u64, u64, Vec<u8>)>, FsError> {
+    let sectorsize = u64::from(vol.sectorsize());
+    let csum_bytes = crate::checksum::size(vol.csum_type())?;
+    let leaf = vol.nodesize() - HEADER_SIZE;
+    let most = ((leaf - 2 * LEAF_ITEM_SIZE) / csum_bytes - 1).min(4096 / csum_bytes) * csum_bytes;
+    let mut out: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    for (&at, sum) in csums {
+        if released
+            .iter()
+            .any(|&(start, len)| at >= start && at - start < len)
+        {
+            continue;
+        }
+        match out.last_mut() {
+            Some((start, len, sums)) if *start + *len == at && sums.len() < most => {
+                sums.extend_from_slice(sum);
+                *len += sectorsize;
+            }
+            _ => out.push((at, sectorsize, sum.clone())),
+        }
+    }
+    Ok(out)
+}
+
 /// `struct btrfs_inode_item::flags` offset.
 const INODE_ITEM_FLAGS: usize = 64;
 /// `BTRFS_INODE_NODATASUM`.
@@ -1481,6 +1514,9 @@ pub(crate) struct FsBatch {
     /// one backref identity, i.e. an `EXTENT_DATA_REF` count of two.
     added_data: Vec<DataRefId>,
     new_data: Vec<DataRef>,
+    /// Checksums of sectors of data extents, by logical address, that log
+    /// replay puts in the checksum tree over whatever it has for them.
+    new_csums: BTreeMap<u64, Vec<u8>>,
     ops: usize,
     /// Raw monotonic cycles at which this transaction opened, for the commit
     /// interval below. Cycles rather than `Instant` because the test hook has
@@ -1529,6 +1565,12 @@ pub(crate) struct FsBatch {
 }
 
 impl FsBatch {
+    /// What the checksums log replay brings add to the commit, in new data
+    /// extents: an item for the sectors of a tile of [`MAX_WRITE_EXTENT`].
+    fn csum_load(&self) -> usize {
+        self.new_csums.len().div_ceil(32)
+    }
+
     /// Whether any operation has been staged into this transaction.
     pub(crate) fn has_ops(&self) -> bool {
         self.ops > 0
@@ -1564,7 +1606,7 @@ impl FsBatch {
             (sum.0 + tree.cow.pending.len(), sum.1 + tree.cow.freed.len())
         });
         let load = reserve::CommitLoad {
-            new_data: self.new_data.len() as u64,
+            new_data: (self.new_data.len() + self.csum_load()) as u64,
             dropped_data: self.dropped_data.len() as u64,
             added_data: self.added_data.len() as u64,
             new_meta: new_meta as u64,
@@ -1623,6 +1665,7 @@ async fn batch_begin<'a, B: BlockDevice + 'static>(
             dropped_data: Vec::new(),
             added_data: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             ops: 0,
             opened_at: narf_time::now_cycles(),
             reserved: BTreeMap::new(),
@@ -2174,7 +2217,7 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // borrow the global reserve, and the batch then commits at once.
     {
         let load = reserve::CommitLoad {
-            new_data: (batch.new_data.len() + new_data.len()) as u64,
+            new_data: (batch.new_data.len() + new_data.len() + batch.csum_load()) as u64,
             dropped_data: (batch.dropped_data.len() + dropped_data.len()) as u64,
             added_data: (batch.added_data.len() + added_data.len()) as u64,
             new_meta: (other_trees.0 + state.pending.len()) as u64,
@@ -2259,6 +2302,8 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         match batch.new_data.iter().position(|d| d.id.bytenr == id.bytenr) {
             Some(born_here) => {
                 let born = batch.new_data.remove(born_here);
+                let gone = born.id.bytenr..born.id.bytenr.saturating_add(born.id.len);
+                batch.new_csums.retain(|at, _| !gone.contains(at));
                 // A log of this transaction may name the extent (an `fsync`
                 // logged the file before this operation dropped it), and the
                 // log outlives the batch: it is replayed until the commit's
@@ -2507,7 +2552,7 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
     {
         let trees = core::iter::once(&primary).chain(batch.trees.values());
         let mut load = reserve::CommitLoad {
-            new_data: batch.new_data.len() as u64,
+            new_data: (batch.new_data.len() + batch.csum_load()) as u64,
             dropped_data: batch.dropped_data.len() as u64,
             added_data: batch.added_data.len() as u64,
             ref_items: batch.refs.item_count() as u64,
@@ -2568,6 +2613,7 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: batch.new_data,
+            new_csums: batch.new_csums,
             root_flags: None,
             extra_trees,
             root_edits: Vec::new(),
@@ -2875,6 +2921,9 @@ struct Txn {
     dropped_meta: Vec<MetaRefId>,
     /// Data extents whose `EXTENT_ITEM` + csums are added.
     new_data: Vec<DataRef>,
+    /// Checksums that replace what the checksum tree has for their sectors
+    /// ([`FsBatch::new_csums`]).
+    new_csums: BTreeMap<u64, Vec<u8>>,
     /// Replacement `btrfs_root_item.flags` for the mounted subvolume. This is a
     /// root-tree-only administration transaction: the fs tree itself remains
     /// byte-for-byte unchanged.
@@ -2940,6 +2989,7 @@ pub(crate) async fn set_subvol_flags<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: Some(flags),
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -4491,6 +4541,7 @@ async fn ensure_private_subvol<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta,
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -5840,6 +5891,7 @@ async fn commit_qgroup_edits<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -5978,6 +6030,7 @@ async fn quota_enable_mode<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: alloc::vec![ExtraTree {
                 owner: format::QUOTA_TREE_OBJECTID,
@@ -6064,6 +6117,7 @@ pub(crate) async fn quota_disable<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: alloc::vec![Edit::Delete(BtrfsKey::new(
@@ -6480,7 +6534,8 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
         matches!(quota_mode, QuotaMode::Simple { .. }),
     ))
     .await?;
-    let touch_csum = !txn.new_data.is_empty() || !data_changes.released.is_empty();
+    let touch_csum =
+        !txn.new_data.is_empty() || !txn.new_csums.is_empty() || !data_changes.released.is_empty();
     let old_csum = match touch_csum {
         true => Some(roots::find_root(vol, root_tree, format::CSUM_TREE_OBJECTID).await?),
         false => None,
@@ -6558,10 +6613,20 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     // it back was cheap once nodes were cached; writing it never was.
     // Path-COW touches only the root-to-leaf paths the edits reach, which is
     // what the fs and extent trees beside it already do.
+    let replayed_csums = csum_items(vol, &txn.new_csums, &data_changes.released)?;
     let mut csum_edits: Vec<Edit> = match old_csum {
-        Some((csum_root, _)) => csum_release_edits(vol, csum_root, &data_changes.released).await?,
+        Some((csum_root, _)) => {
+            let mut stale = data_changes.released.clone();
+            stale.extend(replayed_csums.iter().map(|&(start, len, _)| (start, len)));
+            csum_release_edits(vol, csum_root, &stale).await?
+        }
         None => Vec::new(),
     };
+    csum_edits.extend(
+        replayed_csums
+            .into_iter()
+            .map(|(start, _, sums)| Edit::Upsert(tree_log::csum_key(start), sums)),
+    );
     // A `nodatasum` extent has no checksums and gets no (empty) csum item.
     csum_edits.extend(
         txn.new_data
@@ -7893,6 +7958,7 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
@@ -8119,6 +8185,7 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
@@ -8398,6 +8465,7 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta,
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
