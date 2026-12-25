@@ -276,6 +276,7 @@ fn ensure_builtin() {
     let _ = rtnl_link_register(&crate::bridge::BRIDGE_LINK_OPS);
     let _ = rtnl_link_register(&crate::vxlan::VXLAN_LINK_OPS);
     let _ = rtnl_link_register(&crate::dummy::DUMMY_LINK_OPS);
+    let _ = rtnl_link_register(&crate::ipvlan::IPVLAN_LINK_OPS);
     let _ = rtnl_link_register(&crate::macsec::dev::MACSEC_LINK_OPS);
     let _ = rtnl_link_register(&crate::macvlan::MACVLAN_LINK_OPS);
     let _ = rtnl_link_register(&crate::veth::VETH_LINK_OPS);

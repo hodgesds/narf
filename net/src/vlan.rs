@@ -476,9 +476,8 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         return Err(ENODEV);
     };
     let proto = data.protocol.unwrap_or(ETH_P_8021Q);
-    // `vlan_check_real_dev`: only Ethernet devices (NARF has no
-    // NETIF_F_VLAN_CHALLENGED driver), one device per (proto, VID).
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    // `vlan_check_real_dev`: only Ethernet devices, one device per (proto, VID).
+    if vlan_challenged(&real) {
         link_ops::set_extack("8021q: VLANs not supported on device");
         return Err(EOPNOTSUPP);
     }
@@ -1666,6 +1665,11 @@ fn ifnamsiz(mut name: String) -> String {
     name
 }
 
+/// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, or no Ethernet device.
+fn vlan_challenged(real: &NetIfaceSnapshot) -> bool {
+    real.hatype() != crate::raw_sock::ARPHRD_ETHER || crate::ipvlan::is_ipvlan(&real.name)
+}
+
 /// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the
 /// namespace's name type, `REORDER_HDR`, the real device's MTU and
 /// address (`NET_NAME_UNKNOWN`).
@@ -1674,7 +1678,7 @@ fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
         return Err(ERANGE);
     }
     // `vlan_check_real_dev`.
-    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    if vlan_challenged(real) {
         return Err(EOPNOTSUPP);
     }
     if find_dev(real.uid, ETH_P_8021Q, vid).is_some() {

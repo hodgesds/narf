@@ -3181,6 +3181,7 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
+                crate::ipvlan::may_change(&iface_name, authority.nets, authority.net_ns_id)?;
                 changelink(&iface_name, Some(data))?;
             }
             // `do_setlink`: the move comes first, and the rest changes the device

@@ -5501,8 +5501,13 @@ static ANY_RX_HANDLER: AtomicBool = AtomicBool::new(false);
 
 /// Linux `netdev_rx_handler_register(dev, handler, data)`: -EBUSY when
 /// the device already has another handler; registering the same handler
-/// again is a no-op (the caller keeps its own per-device data).
+/// again is a no-op (the caller keeps its own per-device data). An ipvlan device
+/// can have none (-EINVAL).
 pub fn netdev_rx_handler_register(name: &str, handler: NetdevRxHandler) -> Result<(), i32> {
+    // `IFF_NO_RX_HANDLER`.
+    if crate::ipvlan::is_ipvlan(name) {
+        return Err(22);
+    }
     let mut handlers = RX_HANDLERS.lock();
     if let Some((_, h)) = handlers.iter().find(|(n, _)| n == name) {
         return if *h as usize == handler as usize {
