@@ -206,6 +206,7 @@ impl Backend {
                 fence: base,
                 seq: PROBE,
                 user_fence: None,
+                gart_flush: None,
             };
             let words =
                 submit::encode_cp(&config.layout, &submit::gfxhub_regs(config.die), &frame)?;
@@ -467,6 +468,7 @@ pub(crate) async fn register(
             hdp: Arc::new(boot.memory().ok_or(Error::NoDevice)?.hdp_flusher()),
         },
     );
+    crate::amdgpu_gart::attach(card, boot.memory().and_then(|gmc| gmc.gart_window()));
     boot.enable_client_faults().map_err(|_| Error::NoDevice)?;
     engine.publish()?;
     start_service(epoch, card, &engine);

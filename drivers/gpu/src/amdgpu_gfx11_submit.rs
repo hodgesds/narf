@@ -96,6 +96,7 @@ use crate::amdgpu_clearstate;
 use crate::amdgpu_ctx::Health;
 use crate::amdgpu_discovery::GcInfo;
 use crate::amdgpu_fence_navi22::signaled;
+use crate::amdgpu_gart::RingWrites;
 use crate::amdgpu_pm4_defs as pm4;
 use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{Geometry, VmState};
@@ -332,8 +333,8 @@ pub const HW_SUBMISSIONS: u32 = 2;
 /// submission into up to twelve CS ioctls, each paying its own HDP
 /// flush, fence and doorbell. The worst-case frame still fits half
 /// the GC11 ring (2048 dwords, two hardware submissions in flight):
-/// every optional packet plus 192 gfx IBs encodes to 852 dwords, and
-/// 125 compute IBs each resetting the GDS wave-id limit to 956 — both
+/// every optional packet plus 192 gfx IBs encodes to 867 dwords, and
+/// 125 compute IBs each resetting the GDS wave-id limit to 971 — both
 /// under 1024, as the fixture test proves against `encode_cp` itself.
 pub const MAX_IBS_GFX: usize = 192; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_GFX)
 pub const MAX_IBS_COMPUTE: usize = 125; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_COMPUTE)
@@ -505,7 +506,7 @@ pub fn release_mem_fence(address: u64, seq: u32) -> [u32; 8] {
 /// `gfx_v11_0_ring_emit_fence`, 64-bit data, no interrupt: the user fence
 /// write (`amdgpu_ring_emit_fence` after the IBs, as in Linux). DATA_SEL 2
 /// writes the full ticket in one packet, so a polling reader never sees a
-/// torn value; the address must be 8-byte aligned (the submitter filters).
+/// torn value; the address must be 8-byte aligned (`amdgpu_cs` checks it).
 pub fn release_mem_fence_64(address: u64, ticket: u64) -> [u32; 8] {
     [
         pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6),
@@ -585,8 +586,12 @@ pub struct Frame<'a> {
     /// A second, 64-bit fence the ring writes once the IBs complete: its
     /// GPU address and value. The packet runs in VMID 0, so the address is
     /// one of the kernel's address space (Linux's `job->uf_addr`), never
-    /// one a client chose.
+    /// one a client chose. It comes before the job's own fence, so that a
+    /// job whose fence is seen writes nothing more.
     pub user_fence: Option<(u64, u64)>,
+    /// Flush VMID 0 first, then write this 64-bit value at this address
+    /// (`amdgpu_gart`).
+    pub gart_flush: Option<(u64, u64)>,
 }
 
 /// Encode one CP submission (gfx or compute), in `amdgpu_ib_schedule`
@@ -607,6 +612,19 @@ fn encode_job(
     let base = layout.gc_base;
     let eng_sel = u32::from(gfx);
     let mut w = Vec::new();
+    if let Some((address, value)) = f.gart_flush {
+        w.extend(wait_reg_mem(
+            eng_sel,
+            0,
+            1,
+            base + hub.inv_req + engine,
+            base + hub.inv_ack + engine,
+            invalidate_request(0),
+            1,
+            0x20,
+        ));
+        w.extend(release_mem_fence_64(address, value));
+    }
     if let Some((address, value)) = f.sync {
         // gfx_v11_0_ring_emit_pipeline_sync
         w.extend(wait_reg_mem(
@@ -731,12 +749,10 @@ fn encode_job(
         w.extend(cp_wreg(gfx, reg, 1));
     }
     let ibs = ibs_start..w.len();
-    w.extend(release_mem_fence(f.fence, f.seq));
     if let Some((address, ticket)) = f.user_fence {
-        // The job's own fence first, then the user fence: a client polling
-        // the slot sees the ticket only after the IBs ran.
         w.extend(release_mem_fence_64(address, ticket));
     }
+    w.extend(release_mem_fence(f.fence, f.seq));
     if gfx {
         // amdgpu_ib_schedule: emit_switch_buffer after the job fence
         // (gfx_v11_0_ring_emit_sb), gfx ring only.
@@ -1059,6 +1075,7 @@ struct Emit<'a> {
     grant: Grant,
     context: u64,
     ibs: &'a [Ib],
+    writes: RingWrites,
 }
 
 impl Navi31Submitter {
@@ -1738,8 +1755,8 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
-            // `amdgpu_cs::UserFence` stores a client's when its job retires.
-            user_fence: None,
+            user_fence: job.writes.user_fence,
+            gart_flush: job.writes.flush,
         };
         let (words, ibs) = encode_job(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1869,6 +1886,11 @@ impl Navi31Submitter {
                 Self::park(observed, deadline).await;
                 continue;
             };
+            let writes = crate::amdgpu_gart::writes(
+                self.card,
+                submission.fence_buffer.as_ref(),
+                job.ticket,
+            )?;
             let result = {
                 // Only this ring's state lock is taken, for the emit
                 // itself: a submit on GFX never waits on compute.
@@ -1881,6 +1903,7 @@ impl Navi31Submitter {
                         grant,
                         context,
                         ibs: &ibs,
+                        writes,
                     },
                     completed,
                 )
@@ -1892,6 +1915,9 @@ impl Navi31Submitter {
                         .lock()
                         .commit_with_flush(request, grant, ticket, ticket | (1 << 63));
                     self.jobs.lock().published(job.ticket, ticket, grant.vmid);
+                    if writes.flush.is_some() {
+                        crate::amdgpu_gart::settle_after(self.card, job.ticket);
+                    }
                     break;
                 }
                 Err(Error::Busy) => {

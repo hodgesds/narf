@@ -909,6 +909,10 @@ it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
 past the end is SIGBUS. Seals are looked at and the file is changed under one
 lock, which `F_ADD_SEALS` takes too. `fallocate` follows `shmem_fallocate`:
 punching a hole under a write seal and growing under `F_SEAL_GROW` are `EPERM`.
+`F_SEAL_WRITE` is `EBUSY` while a shared mapping may write the file, now or after
+an `mprotect` (`FileOps::mmap_map_writable` counts them), and from it on none can
+be made. `F_SEAL_EXEC` on an executable memfd adds the shrink, grow and write
+seals. `MFD_NOEXEC_SEAL` allows sealing and sets `F_SEAL_EXEC`, as in Linux.
 
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
@@ -3184,6 +3188,10 @@ the files in it.
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
 relaxation for a caller privileged over the mount is not offered.
+Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
+(`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
+the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
+is gone or has exited and `EINVAL` for an argument that is not 0.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal

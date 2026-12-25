@@ -3434,6 +3434,12 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     fn capacity(&self) -> u64 {
         self.capacity
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            external: true,
+            ..Default::default()
+        }
+    }
     /// While a user's command has the interface, or the system sleeps.
     fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
         let (xhci, dev) = self.transport_snapshot().ok()?;

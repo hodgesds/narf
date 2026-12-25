@@ -125,6 +125,14 @@ impl BlockDeviceSync for RtsxBlockDevice {
         self.capacity_blocks
     }
 
+    /// A card in a slot.
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            external: true,
+            ..Default::default()
+        }
+    }
+
     /// Read `n_blocks` × 512 bytes starting at `lba` (CMD17 per block).
     ///
     /// Linux ref: `mmc_read_blocks` → `mmc_wait_for_req` →
