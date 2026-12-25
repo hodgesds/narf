@@ -1747,7 +1747,7 @@ fn unsupported_genl(
 }
 
 pub fn ensure_genl_registered() {
-    let _ = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
+    let new = crate::netlink_generic::register_family(crate::netlink_generic::GenlFamily {
         id: GENL_ID_ETHTOOL,
         name: ETHTOOL_GENL_NAME,
         version: ETHTOOL_GENL_VERSION,
@@ -1759,6 +1759,18 @@ pub fn ensure_genl_registered() {
         }],
         handler: unsupported_genl,
     });
+    if new {
+        /// `GENL_CMD_CAP_DUMP`.
+        const DUMP: u32 = 0x04;
+        for op in ETHTOOL_GENL_OPS.iter().filter(|op| op.flags & DUMP != 0) {
+            let _ = crate::netlink_generic::register_dump(
+                GENL_ID_ETHTOOL,
+                op.command,
+                Some(genl::dump_start),
+                genl::dumpit,
+            );
+        }
+    }
     let _ = crate::netlink_generic::register_context_handler(GENL_ID_ETHTOOL, handle_genl);
     // `ethnl_init`: `register_netdevice_notifier(&ethnl_netdev_notifier)`.
     let _ = crate::netdev_notifier::register_netdevice_notifier(&genl::ETHNL_NETDEV_NOTIFIER);
@@ -1966,58 +1978,50 @@ fn encode_mm_reply(
     }
 }
 
+/// The header of a request for the MAC Merge layer, which has nothing else.
+fn mm_get_header(attrs: &[u8]) -> Result<Option<&[u8]>, i32> {
+    let mut header = None;
+    walk_nla(attrs, |kind, payload| {
+        if kind != ETHTOOL_A_MM_HEADER {
+            return Err(22);
+        }
+        header = Some(payload);
+        Ok(())
+    })?;
+    Ok(header)
+}
+
+/// The MAC Merge layer of the device `name`, whose number is `ifindex`.
+fn mm_get(
+    ifindex: u32,
+    name: &str,
+    flags: u32,
+) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
+    let (cfg, status) = nic::with_control(name, |d| d.preemption())?;
+    let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
+        nic::with_control(name, |d| d.mm_stats()).ok()
+    } else {
+        None
+    };
+    Ok(alloc::vec![encode_mm_reply(
+        ifindex, name, cfg, status, stats,
+    )])
+}
+
 pub(crate) fn handle_genl(
     command: u8,
     attrs: &[u8],
-    dump: bool,
+    _dump: bool,
     context: crate::netlink_generic::RequestContext<'_>,
 ) -> Result<alloc::vec::Vec<crate::netlink_generic::GenlReply>, i32> {
     if command < ETHTOOL_MSG_MM_GET {
-        return genl::handle(command, attrs, dump, context);
+        return genl::handle(command, attrs, context);
     }
     match command {
         ETHTOOL_MSG_MM_GET => {
-            let mut header_raw: Option<&[u8]> = None;
-            walk_nla(attrs, |kind, payload| {
-                if kind == ETHTOOL_A_MM_HEADER {
-                    header_raw = Some(payload);
-                    Ok(())
-                } else {
-                    Err(22)
-                }
-            })?;
-            if dump {
-                let flags = header_flags(header_raw)?;
-                let mut out = alloc::vec::Vec::new();
-                for snap in crate::iface::snapshot_all_in(context.net_ns_id) {
-                    if let Ok((cfg, status)) = nic::with_control(&snap.name, |d| d.preemption()) {
-                        let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                            nic::with_control(&snap.name, |d| d.mm_stats()).ok()
-                        } else {
-                            None
-                        };
-                        out.push(encode_mm_reply(
-                            snap.ifindex,
-                            &snap.name,
-                            cfg,
-                            status,
-                            stats,
-                        ));
-                    }
-                }
-                return Ok(out);
-            }
-            let (ifindex, name, flags) =
-                parse_header_dev(header_raw.ok_or(22)?, context.net_ns_id)?;
-            let (cfg, status) = nic::with_control(&name, |d| d.preemption())?;
-            let stats = if flags & ETHTOOL_FLAG_STATS != 0 {
-                nic::with_control(&name, |d| d.mm_stats()).ok()
-            } else {
-                None
-            };
-            Ok(alloc::vec![encode_mm_reply(
-                ifindex, &name, cfg, status, stats,
-            )])
+            let header = mm_get_header(attrs)?.ok_or(22)?;
+            let (ifindex, name, flags) = parse_header_dev(header, context.net_ns_id)?;
+            mm_get(ifindex, &name, flags)
         }
         ETHTOOL_MSG_MM_SET => {
             let mut header_raw: Option<&[u8]> = None;

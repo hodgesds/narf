@@ -394,7 +394,7 @@ fn nla_u64(attrs: &[u8], kind: u16) -> Option<u64> {
 /// unknown one `-ENODEV`; the dump lists the loopback and the devices.
 fn smoke_netdev_genl_dev_get() -> TestResult {
     use crate::netdev_genl::{
-        handle, NETDEV_A_DEV_IFINDEX, NETDEV_A_DEV_XDP_FEATURES,
+        handle, GENL_ID_NETDEV, NETDEV_A_DEV_IFINDEX, NETDEV_A_DEV_XDP_FEATURES,
         NETDEV_A_DEV_XDP_RX_METADATA_FEATURES, NETDEV_A_DEV_XDP_ZC_MAX_SEGS,
         NETDEV_A_DEV_XSK_FEATURES, NETDEV_CMD_DEV_GET,
     };
@@ -423,7 +423,8 @@ fn smoke_netdev_genl_dev_get() -> TestResult {
     let missing = handle(NETDEV_CMD_DEV_GET, &[], false, ctx).err();
     let zero = handle(NETDEV_CMD_DEV_GET, &attr(0), false, ctx).err();
     let unknown = handle(NETDEV_CMD_DEV_GET, &attr(0x7fff_fff3), false, ctx).err();
-    let dump = handle(NETDEV_CMD_DEV_GET, &[], true, ctx).unwrap_or_default();
+    let dump = crate::netlink_generic::__dump(GENL_ID_NETDEV, NETDEV_CMD_DEV_GET, &[], ctx)
+        .unwrap_or_default();
     classifier::unregister_xdp_device(IF);
     let _ = iface::unregister(IF);
     let Ok(got) = got else {
@@ -612,14 +613,23 @@ fn smoke_netdev_genl_napi_queue() -> TestResult {
     q9.extend_from_slice(&a32(NETDEV_A_QUEUE_TYPE, NETDEV_QUEUE_TYPE_RX));
     q9.extend_from_slice(&a32(NETDEV_A_QUEUE_IFINDEX, ifindex));
     let past = handle(NETDEV_CMD_QUEUE_GET, &q9, false, ctx).err();
-    let qstats_bad = handle(
-        NETDEV_CMD_QSTATS_GET,
-        &a32(NETDEV_A_QSTATS_SCOPE, 2),
-        true,
-        ctx,
+    let dump =
+        |command, attrs: &[u8]| crate::netlink_generic::__dump(GENL_ID_NETDEV, command, attrs, ctx);
+    let qstats_bad = dump(NETDEV_CMD_QSTATS_GET, &a32(NETDEV_A_QSTATS_SCOPE, 2)).err();
+    let qstats = dump(NETDEV_CMD_QSTATS_GET, &[]).map(|v| v.len());
+    // One queue or NAPI instance to a datagram.
+    let second = napi_add(IF);
+    let of_device = |attr| a32(attr, ifindex);
+    crate::netlink_generic::__dump_test_knobs(Some(96), None);
+    let napis = dump(NETDEV_CMD_NAPI_GET, &of_device(NETDEV_A_NAPI_IFINDEX));
+    let queues = dump(NETDEV_CMD_QUEUE_GET, &of_device(NETDEV_A_QUEUE_IFINDEX));
+    crate::netlink_generic::__dump_test_knobs(None, None);
+    let no_device = dump(
+        NETDEV_CMD_NAPI_GET,
+        &a32(NETDEV_A_NAPI_IFINDEX, 0x7fff_fff3),
     )
     .err();
-    let qstats = handle(NETDEV_CMD_QSTATS_GET, &[], true, ctx).map(|v| v.len());
+    napi_del(second);
     let pool = handle(
         NETDEV_CMD_PAGE_POOL_GET,
         &a32(NETDEV_A_PAGE_POOL_ID, 1),
@@ -662,6 +672,20 @@ fn smoke_netdev_genl_napi_queue() -> TestResult {
     }
     if past != Some(22) || qstats_bad != Some(22) || qstats != Ok(0) || pool != Some(2) {
         return TestResult::Fail("queue / qstats / page-pool answers differ from Linux");
+    }
+    let ids = |list: Result<Vec<_>, i32>, of: u16| -> Vec<u64> {
+        let list: Vec<crate::netlink_generic::GenlReply> = list.unwrap_or_default();
+        list.iter().filter_map(|m| nla_u64(&m.attrs, of)).collect()
+    };
+    if ids(napis, NETDEV_A_NAPI_ID) != [u64::from(second), u64::from(napi)] {
+        return TestResult::Fail("a dump lists the instances of the device, newest first");
+    }
+    let types = ids(queues, NETDEV_A_QUEUE_TYPE);
+    if types.len() < 2 || types[0] != 0 || types.last() != Some(&1) || !types.is_sorted() {
+        return TestResult::Fail("a dump lists the RX and then the TX queues");
+    }
+    if no_device != Some(19) {
+        return TestResult::Fail("a dump of a device that is not there ends with ENODEV");
     }
     TestResult::Pass
 }

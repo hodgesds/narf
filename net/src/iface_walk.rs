@@ -120,3 +120,28 @@ pub(crate) fn devices_from(
     let more = start + LOOKED_AT < entries.len();
     (taken, more.then_some(last))
 }
+
+/// The devices of namespace `net_ns_id` with the lowest numbers of those from
+/// `ifindex` on, in the order of their numbers (`for_each_netdev_dump`): a few,
+/// and none when there are no more. Not a namespace's own `lo`.
+pub(crate) fn by_ifindex_from(net_ns_id: u64, ifindex: u32) -> Vec<NetIfaceSnapshot> {
+    const TAKEN: usize = 16;
+    // Where the lowest so far are, by their numbers.
+    let mut lowest: Vec<(u32, usize)> = Vec::with_capacity(TAKEN);
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.net_ns_id != net_ns_id || entry.ifindex < ifindex {
+            continue;
+        }
+        let place = lowest.partition_point(|(lower, _)| *lower < entry.ifindex);
+        if place < TAKEN {
+            lowest.truncate(TAKEN - 1);
+            lowest.insert(place, (entry.ifindex, index));
+        }
+    }
+    lowest
+        .iter()
+        .map(|(_, index)| snapshot(&entries[*index]))
+        .collect()
+}
