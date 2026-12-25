@@ -84,13 +84,13 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
                 return None;
             }
         };
-        if let Some((victim_uid, victim_gid, _)) = victim {
+        if let Some(victim) = victim {
             // `security_path_rmdir`.
             if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, true) {
                 refused = Some(-errno);
                 return None;
             }
-            if let Err(errno) = may_delete_in(&*parent, victim_uid, victim_gid, task) {
+            if let Err(errno) = may_delete_in(&*parent, victim, task) {
                 refused = Some(errno);
                 return None;
             }

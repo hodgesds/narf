@@ -117,6 +117,39 @@ fn smoke_shmem_removed_handle_waits_for_last_mapping() -> TestResult {
 }
 kernel_test_in!("shmem", smoke_shmem_removed_handle_waits_for_last_mapping);
 
+/// `shmem_get_pgoff_policy` counts a page's interleave position from the inode
+/// number on: two segments begin at different nodes, and each page of one keeps
+/// its place wherever it is moved. An unnamed object's pages have none here.
+fn smoke_shmem_segments_start_an_interleave_cycle_apart() -> TestResult {
+    use crate::{__reset_for_test, create, frames_of, syscall_vtable};
+    __reset_for_test();
+    let vtable = syscall_vtable();
+    let places = |handle: u64| -> Option<alloc::vec::Vec<u64>> {
+        frames_of(handle)?
+            .iter()
+            .map(|phys| (vtable.frame_position)(phys.raw()))
+            .collect()
+    };
+    let (Ok(first), Ok(second)) = (create(9004, 8192), create(9004, 8192)) else {
+        return TestResult::Fail("create");
+    };
+    let verdict = if places(first) != Some(alloc::vec![first, first + 1]) {
+        TestResult::Fail("a page is not counted from its segment's number")
+    } else if places(second) != Some(alloc::vec![second, second + 1]) || first == second {
+        TestResult::Fail("two segments start at the same place")
+    } else if (vtable.frame_position)(0).is_some() {
+        TestResult::Fail("a frame outside the registry has a place in it")
+    } else {
+        TestResult::Pass
+    };
+    __reset_for_test();
+    verdict
+}
+kernel_test_in!(
+    "shmem",
+    smoke_shmem_segments_start_an_interleave_cycle_apart
+);
+
 fn smoke_anonymous_shmem_page_refs_survive_creator_and_migration() -> TestResult {
     use crate::{__reset_for_test, syscall_vtable};
     use narf_memory::{PhysAddr, PhysFrame};

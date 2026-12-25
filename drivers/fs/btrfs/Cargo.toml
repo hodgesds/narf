@@ -14,7 +14,9 @@ path = "src/lib.rs"
 [dependencies]
 blake2 = { version = "0.10", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-ruzstd = { version = "0.8", default-features = false }
+# 0.9.1 holds a block to the format's Block_Maximum_Size, all but its literals
+# (`narf_lib::zstd`).
+ruzstd = { version = "0.9.1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 narf-block = { path = "../../../block" }
 narf-boot = { path = "../../../boot" }

@@ -2521,17 +2521,25 @@ fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlock
 fn journaled_volume(
     incompat: u32,
 ) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+    journaled_volume_with(incompat, 100)
+}
+
+/// [`journaled_volume`] with `free` free blocks, of which there can be 900.
+fn journaled_volume_with(
+    incompat: u32,
+    free: u16,
+) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
-    for bit in (0..28usize).chain(128..2048) {
+    for bit in (0..28).chain(28 + usize::from(free)..2048) {
         image[3 * FS_BS + bit / 8] |= 1 << (bit % 8);
     }
     for bit in 0..12usize {
         image[4 * FS_BS + bit / 8] |= 1 << (bit % 8);
     }
-    put_le32(&mut image, 1024 + 12, 100);
+    put_le32(&mut image, 1024 + 12, free.into());
     put_le32(&mut image, 1024 + 16, 20);
-    put_le16(&mut image, 2 * FS_BS + 12, 100);
+    put_le16(&mut image, 2 * FS_BS + 12, free);
     put_le16(&mut image, 2 * FS_BS + 14, 20);
     let features = le32_at(&image, 1024 + 96) | incompat;
     put_le32(&mut image, 1024 + 96, features);
@@ -3120,4 +3128,236 @@ fn smoke_ext4_shrink_on_a_full_volume() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_shrink_on_a_full_volume
+);
+
+fn chattr(file: &dyn narf_filesystem::FileOps, flags: u32) -> Result<(), FsError> {
+    run(file.fileattr_set(narf_filesystem::FileAttr {
+        old_flags: file.inode_flags(),
+        ..narf_filesystem::FileAttr::from_flags(flags)
+    }))
+}
+
+/// A file with a block map, on a volume where files have extents, and a block
+/// of data at every second place up to `blocks`.
+fn block_mapped_file(
+    volume: &Arc<Ext2Volume<RamBlockDevice>>,
+    blocks: u64,
+) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+    let file = run(volume.root().create("mapped")).ok()?;
+    chattr(&*file, 0).ok()?;
+    for at in (0..blocks).step_by(2) {
+        let data = [at as u8 | 1; FS_BS];
+        if run(file.write(at * FS_BS as u64, &data)) != Ok(FS_BS) {
+            return None;
+        }
+    }
+    (file.inode_flags() == 0).then_some(file)
+}
+
+/// Whether `file` still holds what [`block_mapped_file`] wrote.
+fn holds_mapped(file: &dyn narf_filesystem::FileOps, blocks: u64) -> bool {
+    (0..blocks).all(|at| {
+        let mut got = [0xffu8; FS_BS];
+        let want = if at % 2 == 0 { at as u8 | 1 } else { 0 };
+        let len = if at + 1 == blocks && at % 2 == 1 {
+            0
+        } else {
+            FS_BS
+        };
+        run(file.read(at * FS_BS as u64, &mut got)) == Ok(len)
+            && got[..len].iter().all(|&byte| byte == want)
+    })
+}
+
+/// `chattr +e` of a file whose extents do not fit in one transaction, nor in
+/// one level below the root. A full disk leaves the file and the free blocks as they were.
+fn smoke_ext4_chattr_moves_a_large_map() -> TestResult {
+    use crate::inode::I_FLAGS_EXTENTS;
+    use crate::superblock::incompat;
+
+    // 344 extents: five leaves, and the root has room for four.
+    const BLOCKS: u64 = 688;
+    let Some((device, volume)) = journaled_volume_with(incompat::EXTENTS, 700) else {
+        return TestResult::Fail("mount failed");
+    };
+    let Some(file) = block_mapped_file(&volume, BLOCKS) else {
+        return TestResult::Fail("could not make the file");
+    };
+    let root = volume.root();
+    let Ok(spare) = run(root.create("spare")) else {
+        return TestResult::Fail("create failed");
+    };
+    if run(spare.write(0, &[1; 3 * FS_BS])) != Ok(3 * FS_BS) || fill_volume(&volume).is_none() {
+        return TestResult::Fail("filling the volume failed");
+    }
+    drop(spare);
+    if run(root.unlink("spare")).is_err() || run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    let free = || run(volume.statfs()).map_or(0, |stat| stat.blocks_free);
+    let (room, blocks) = (free(), file.stat().blocks);
+    volume.__test_set_transaction_limit(2);
+    if chattr(&*file, I_FLAGS_EXTENTS) != Err(FsError::NoSpace)
+        || run(volume.journal_commit()).is_err()
+        || file.inode_flags() != 0
+        || free() != room
+        || file.stat().blocks != blocks
+        || !holds_mapped(&*file, BLOCKS)
+    {
+        return TestResult::Fail("chattr +e on a full disk changed something");
+    }
+    if run(root.unlink("filler")).is_err() || run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("unlink of the filler failed");
+    }
+    let room = free();
+    // Four indirect blocks go. Five leaves and an index block come.
+    if chattr(&*file, I_FLAGS_EXTENTS).is_err()
+        || run(volume.journal_commit()).is_err()
+        || file.inode_flags() != I_FLAGS_EXTENTS
+        || free() + 2 != room
+        || file.stat().blocks != blocks + 2 * 2
+        || !holds_mapped(&*file, BLOCKS)
+    {
+        return TestResult::Fail("chattr +e did not move the map");
+    }
+    if run(root.create("after")).is_err() || run(volume.journal_commit()).is_err() {
+        return TestResult::Fail("the volume stopped writing");
+    }
+    drop((file, root, volume));
+    let Ok(volume) = run(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount failed");
+    };
+    match run(volume.root().lookup_async("mapped")) {
+        Ok(file) if file.inode_flags() == I_FLAGS_EXTENTS && holds_mapped(&*file, BLOCKS) => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("the extents are not on the disk"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_chattr_moves_a_large_map
+);
+
+/// A commit in the middle of `chattr +e` gives a hole that was stored to
+/// through a mapping its block. The extents have that one as well.
+fn smoke_ext4_chattr_keeps_a_block_from_a_commit() -> TestResult {
+    use crate::inode::I_FLAGS_EXTENTS;
+    use crate::superblock::incompat;
+    use narf_filesystem::page_cache;
+
+    const BLOCKS: u64 = 24;
+    let Some((device, volume)) = journaled_volume(incompat::EXTENTS) else {
+        return TestResult::Fail("mount failed");
+    };
+    let Some(file) = block_mapped_file(&volume, BLOCKS) else {
+        return TestResult::Fail("could not make the file");
+    };
+    let Ok(phys) = run(file.mmap_fault_async(8 * FS_BS as u64)) else {
+        return TestResult::Fail("mmap fault failed");
+    };
+    let stored = page_cache::mapped_folio_write_fault(phys);
+    page_cache::release_mapped_folio(phys);
+    let blocks = file.stat().blocks;
+    // The transaction with the file's data has room for one more block.
+    let mut limit = 1;
+    volume.__test_set_transaction_limit(limit);
+    while volume.journal_due() {
+        limit += 1;
+        volume.__test_set_transaction_limit(limit);
+    }
+    if !stored || chattr(&*file, I_FLAGS_EXTENTS).is_err() {
+        return TestResult::Fail("chattr +e failed");
+    }
+    // Two of the page's four blocks were holes. An indirect block went, and a
+    // leaf came.
+    if file.stat().blocks != blocks + 2 * 2 || !holds_mapped(&*file, BLOCKS) {
+        return TestResult::Fail("chattr +e did not count the new blocks");
+    }
+    let ino = file.ino() as u32;
+    let mapped = |volume: &Arc<Ext2Volume<RamBlockDevice>>| {
+        run(volume.read_inode(ino)).is_ok_and(|inode| {
+            inode.flags & I_FLAGS_EXTENTS != 0
+                && (8..12).all(|at| run(volume.map_block(&inode, at)).is_ok_and(|to| to != 0))
+        })
+    };
+    if !mapped(&volume) || run(volume.sync_filesystem()).is_err() {
+        return TestResult::Fail("chattr +e lost a block that a commit allocated");
+    }
+    drop((file, volume));
+    match run(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Ok(volume) if mapped(&volume) => TestResult::Pass,
+        _ => TestResult::Fail("the extents are not on the disk"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_chattr_keeps_a_block_from_a_commit
+);
+
+/// `chattr` moves the map of a directory too. A lookup that has a copy of the
+/// inode from before does not take what the old map led to for damage.
+fn smoke_ext4_chattr_moves_the_map_of_a_directory() -> TestResult {
+    use crate::inode::I_FLAGS_EXTENTS;
+    use crate::superblock::incompat;
+    use alloc::format;
+    use narf_filesystem::FileAttr;
+
+    // Three to a block, in twenty of them: past the twelve in the inode.
+    const NAMES: usize = 60;
+    let Some((device, volume)) = journaled_volume(incompat::EXTENTS) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Ok(dir) = run(root.mkdir("dir")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let set = |flags: u32| {
+        run(dir.dir_fileattr_set(FileAttr {
+            old_flags: dir.dir_inode_flags(),
+            ..FileAttr::from_flags(flags)
+        }))
+    };
+    if set(0).is_err() || run(dir.create("file")).is_err() {
+        return TestResult::Fail("chattr -e of a directory failed");
+    }
+    let name = |at: usize| format!("{at:0>250}");
+    let made = (0..NAMES).all(|at| run(dir.link("file", &name(at))).is_ok());
+    let ino = dir.ino() as u32;
+    let Ok(old) = run(volume.authoritative_inode(ino)) else {
+        return TestResult::Fail("the directory has no inode");
+    };
+    if !made || old.flags & I_FLAGS_EXTENTS != 0 || old.block[12] == 0 {
+        return TestResult::Fail("the directory got no indirect block");
+    }
+    if set(I_FLAGS_EXTENTS).is_err() || dir.dir_inode_flags() & I_FLAGS_EXTENTS == 0 {
+        return TestResult::Fail("chattr +e of a directory failed");
+    }
+    // Something else is in what was the indirect block.
+    if run(volume.write_block(old.block[12].into(), &[0xEE; FS_BS])).is_err()
+        || run(volume.map_block(&old, 12)).is_ok()
+    {
+        return TestResult::Fail("the old map still leads somewhere");
+    }
+    if sb_state(&device.snapshot()) & 0x2 != 0 {
+        return TestResult::Fail("a lookup with the old map recorded damage");
+    }
+    let found = |dir: &dyn narf_filesystem::DirOps| {
+        (0..NAMES).all(|at| run(dir.lookup_async(&name(at))).is_ok())
+    };
+    if !found(&*dir) || run(volume.sync_filesystem()).is_err() {
+        return TestResult::Fail("the directory lost its names");
+    }
+    drop((dir, root, volume));
+    let Ok(volume) = run(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("remount failed");
+    };
+    match run(volume.root().lookup_dir_async("dir")) {
+        Ok(dir) if found(&*dir) => TestResult::Pass,
+        _ => TestResult::Fail("the extents are not on the disk"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_chattr_moves_the_map_of_a_directory
 );
