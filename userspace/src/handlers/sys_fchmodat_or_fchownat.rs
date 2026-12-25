@@ -42,14 +42,8 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         }
     };
     let task = current_task_id();
-    let requested_uid = args.arg2 as u32;
-    let requested_gid = args.arg3 as u32;
-    let Some((requested_uid, requested_gid)) =
-        chown_ids_from_user(task, requested_uid, requested_gid)
-    else {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    };
+    // `chown_common` refuses ids without a mapping, after the walk and the mount.
+    let ids = chown_ids_from_user(task, args.arg2 as u32, args.arg3 as u32);
 
     if raw.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
@@ -60,14 +54,14 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         if dirfd == -100 {
             let path = resolve_from_pin(task, ".");
             if let Some(dir) = resolve_dir_absolute(&path) {
-                chown_dir(ctx, &path, dir, requested_uid, requested_gid, task);
+                chown_dir(ctx, &path, dir, ids, task);
             } else {
                 ctx.set_return(errno_ret(ENOENT));
             }
         } else if dirfd >= 0 {
             // The descriptor is resolved as a PATH here, so an O_PATH
             // descriptor is fine (unlike `fchown`'s `fdget`).
-            fchown_fd(ctx, dirfd as u32, requested_uid, requested_gid, true);
+            fchown_fd(ctx, dirfd as u32, ids, true);
         } else {
             ctx.set_return(errno_ret(EBADF));
         }
@@ -91,6 +85,10 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
+        let Some((requested_uid, requested_gid)) = ids else {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
+        };
         if let Err(errno) = fresh_attr_permission(&*file) {
             ctx.set_return(errno_ret(errno));
             return;
@@ -138,7 +136,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(dir) = resolve_dir_absolute(&path) {
-        chown_dir(ctx, &path, dir, requested_uid, requested_gid, task);
+        chown_dir(ctx, &path, dir, ids, task);
         return;
     }
 
@@ -150,14 +148,17 @@ fn chown_dir(
     ctx: &mut dyn TrapContext,
     path: &str,
     dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-    requested_uid: u32,
-    requested_gid: u32,
+    ids: Option<(u32, u32)>,
     task: u64,
 ) {
     if let Err(errno) = mnt_want_write(path) {
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let Some((requested_uid, requested_gid)) = ids else {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    };
     // `fuse_setattr`, ahead of `setattr_prepare`.
     if let Err(errno) = dir_fresh_attr_permission(&*dir) {
         ctx.set_return(errno_ret(errno));

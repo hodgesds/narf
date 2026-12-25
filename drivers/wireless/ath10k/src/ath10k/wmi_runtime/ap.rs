@@ -11,6 +11,12 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_wireless::StationConfig;
 
+/// Received frames at which a service pass stops reading and delivers.
+const RECEIVED_BATCH: usize = 64;
+/// Received frames kept at most: a batch and what one more target event, or a
+/// command that waits for its answer, adds to it.
+const RECEIVED_MAX: usize = 512;
+
 /// Original signed database snapshot, not a later equal-value replacement.
 /// Both providers are fixed kernel database owners; no callback runs in Radio.
 #[derive(Clone)]
@@ -426,12 +432,19 @@ impl Session {
             ),
         })
     }
+    /// Whether the next service pass has a batch to deliver before it reads
+    /// more: the frames behind it stay in the target's queues.
+    pub fn received_full(&self) -> bool {
+        self.received.len() >= RECEIVED_BATCH
+    }
     pub fn push(&mut self, event: Event, data: bool) -> Result<(), Error> {
         if self.failed {
             return Ok(());
         }
-        if self.received.len() == 64 {
-            return Err(Error::Exhausted);
+        // The state change of a Deauthentication is made before its frame
+        // comes here, so that a dropped frame costs only the notification.
+        if self.received.len() >= RECEIVED_MAX {
+            return Ok(());
         }
         self.received.try_reserve(1).map_err(|_| Error::NoMemory)?;
         let mut capture = self.capture(data, !matches!(&event, Event::Management(_)))?;

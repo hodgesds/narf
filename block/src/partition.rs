@@ -548,6 +548,11 @@ impl BlockDeviceSync for PartitionBlockDevice {
     fn is_read_only(&self) -> bool {
         self.parent.is_read_only()
     }
+    /// The disk's: whoever has a partition open has the disk open
+    /// (`blkdev_get_part`).
+    fn open(&self) -> Option<crate::Opener> {
+        self.parent.open()
+    }
     /// The disk's: a partition shares its disk's queue (Linux).
     fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
         self.parent.crypto_profile()

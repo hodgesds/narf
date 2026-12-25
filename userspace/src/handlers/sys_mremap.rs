@@ -409,6 +409,9 @@ fn mremap_core_limited(
         flags,
         new_addr,
     )?;
+    // Mappings that a fixed move replaces, or a shrink cuts off, are closed
+    // with no lock held.
+    let _closing = crate::mapped_file::CloseRetired(as_ref.identity());
     if flags & MREMAP_FIXED != 0 {
         // SysV uses its own per-AS owner table. Only a fixed move can retire a
         // SysV target, so keep its global registry entirely off the common

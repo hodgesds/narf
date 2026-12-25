@@ -523,12 +523,14 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     // Register the Intel-HDA PCI match so the bus probe walker
     // binds AMD Phoenix / Radeon HD Audio Controllers.
+    #[cfg(not(feature = "hda-no-builtin"))]
     narf_init::register(Stage::Subsys, "hda-pci", || {
         hda_params::register();
         hda::register_pci_driver();
         InitResult::Ok
     });
     // Native Phoenix ACP 6.3 PDM capture; PCI revision and ACPI gate probe.
+    #[cfg(not(feature = "acp-no-builtin"))]
     narf_init::register(Stage::Subsys, "acp6-pci", || {
         acp6::register_pci_driver();
         InitResult::Ok
@@ -541,6 +543,7 @@ pub fn register_initcalls() {
     // arbitration, unrelated — it is not the dispatcher.
     // PDM+SoundWire wirings compose through the PDM probe instead
     // (see audio spec §3.2).
+    #[cfg(not(feature = "acp-no-builtin"))]
     narf_init::register(Stage::Subsys, "acp63-sdw-pci", || {
         acp63_sdw::register_pci_driver();
         InitResult::Ok
@@ -551,6 +554,7 @@ pub fn register_initcalls() {
         // the command line carries snd_dummy.enable=1, and runs
         // after the hardware drivers above so a real controller
         // keeps the earlier card index.
+        #[cfg(not(feature = "snd-dummy-no-builtin"))]
         narf_drivers_sound::dummy::register_from_cmdline();
         InitResult::Ok
     });

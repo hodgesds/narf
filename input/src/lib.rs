@@ -1293,6 +1293,18 @@ pub fn push_key(code: KeyCode, pressed: bool) -> bool {
     }))
 }
 
+/// A key that is held repeats, which changes no modifier (`kbd_event` with a value
+/// of 2).
+pub fn repeat_key(code: KeyCode) {
+    if code != KeyCode::Unknown {
+        push_global(InputEvent::Key(KeyEvent {
+            code,
+            pressed: true,
+            modifiers: current_modifiers(),
+        }));
+    }
+}
+
 /// Clear global modifier state to zero. Keyboard drivers call
 /// this when the device is re-probed or power-cycled: a modifier
 /// held across the cycle may never deliver its release, and
