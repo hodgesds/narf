@@ -379,6 +379,9 @@ pub struct TreeMount {
     /// `mnt_devname`.
     pub devname: Option<Arc<str>>,
     pub propagation: MountPropagation,
+    /// Keeps the superblock active, if it is already: a filesystem that was
+    /// never mounted becomes active with its first mount.
+    pub active: Option<Arc<super_active::SuperActive>>,
 }
 
 impl fmt::Debug for TreeMount {
@@ -397,8 +400,7 @@ impl fmt::Debug for TreeMount {
 ///
 /// LINUX-GAP: Linux asks the inode, which these functions make one of an always
 /// empty directory (`is_empty_dir_inode`). Here such a directory is known by
-/// its path in either filesystem, whatever is in it: `/kernel/tracing` has
-/// files of sysfs's own.
+/// its path in either filesystem, whatever is in it.
 const EMPTY_DIRS: &[&str] = &[
     "/firmware/efi/efivars",
     "/fs/bpf",
@@ -1740,6 +1742,10 @@ impl VfsRegistry {
                     flags: mount.flags() & !(mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
                     devname: mount.devname.clone(),
                     propagation: mount.propagation.copied(),
+                    // A walk's snapshot stands for one mount, and keeps none of
+                    // those on it.
+                    active: (purpose != CloneFor::Walk || index == source)
+                        .then(|| Arc::clone(&mount.active)),
                 }
             })
             .collect();

@@ -166,7 +166,8 @@ fn with_tmpfs(body: impl FnOnce() -> Step) -> TestResult {
             body()
         })();
         for target in [c"/abi-idmap-to", c"/abi-idmap"] {
-            let _ = call(Syscall::Umount2.raw(), a1(target.as_ptr() as u64, 0));
+            // `MNT_DETACH`: `body` may have left the fd of a mount open.
+            let _ = call(Syscall::Umount2.raw(), a1(target.as_ptr() as u64, 2));
         }
         result
     })
@@ -263,11 +264,17 @@ fn smoke_abi_idmap_refusals() -> TestResult {
         {
             return Err("a mount attached since its fd was made cannot be ID-mapped");
         }
-        if call(
-            Syscall::Umount2.raw(),
-            a1(c"/abi-idmap-to".as_ptr() as u64, 0),
-        ) != Some(0)
-        {
+        let unmount = || {
+            call(
+                Syscall::Umount2.raw(),
+                a1(c"/abi-idmap-to".as_ptr() as u64, 0),
+            )
+        };
+        if unmount() != Some(EBUSY) {
+            return Err("a mount whose own fd is open was unmounted");
+        }
+        close(tree);
+        if unmount() != Some(0) {
             return Err("unmounting the attached clone failed");
         }
 
