@@ -894,6 +894,17 @@ pub(crate) fn kexec_execute() -> i64 {
     //    No loader virtual address is touched after CR3 loads.
     let _ = writeln!(narf_console::Writer, "kexec: jumping to purgatory");
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: point of no return. Devices are parked, the
+    // IOMMU is torn down, and APs are INIT-parked above, so
+    // nothing else runs or DMAs. `cli` masks interrupts on
+    // this CPU; `pml4` names the staged identity page tables
+    // built by `finish`, under which the purgatory page and
+    // the control stack (`stack_top`, also staged control
+    // memory) keep their physical addresses, so the jump
+    // target stays valid across the CR3 load. No loader
+    // virtual address is touched after CR3 loads, and the
+    // asm is `noreturn` — control passes to purgatory and
+    // never returns to this kernel.
     unsafe {
         core::arch::asm!(
             "cli",
