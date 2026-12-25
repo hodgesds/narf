@@ -126,20 +126,172 @@ fn smoke_hid_extract_checks_length_first() -> TestResult {
 }
 kernel_test_in!("hid", smoke_hid_extract_checks_length_first);
 
-fn smoke_hid_descriptor_long_item_skipped() -> TestResult {
-    // Long item: 0xFE, dataSize=2, longTag=0x55, two data bytes.
-    // Followed by a valid Usage Page (Generic Desktop) item.
-    let blob = [0xFE, 0x02, 0x55, 0x11, 0x22, 0x05, 0x01];
-    let d = parse(&blob).expect("parse");
-    if !d.fields.is_empty() {
-        return TestResult::Fail("usage-page on its own should not emit a Field");
+/// What `hid_open_report` refuses besides sizes, each beside the descriptor
+/// that differs from it in the one item and is taken.
+fn smoke_hid_descriptor_refusals() -> TestResult {
+    use crate::DescriptorError::{
+        InvalidLogicalRange, InvalidReportId, LongItem, PushPopUnderflow, PushTooDeep, Truncated,
+        UnbalancedDelimiter, UnclosedCollection, UnknownGlobalItem,
+    };
+    let cases: &[(&[u8], crate::DescriptorError, &'static str)] = &[
+        (&[], Truncated, "an empty descriptor is refused"),
+        (
+            &[0xFE, 0x02, 0x55, 0x11, 0x22, 0x05, 0x01],
+            LongItem,
+            "a long item is refused",
+        ),
+        (&[0xF4], LongItem, "tag 15 of any type is a long item"),
+        (&[0x85, 0x00], InvalidReportId, "Report ID 0 is refused"),
+        (
+            &[0x86, 0x00, 0x01],
+            InvalidReportId,
+            "Report ID 256 is refused",
+        ),
+        (
+            &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01],
+            UnclosedCollection,
+            "an open collection at the end is refused",
+        ),
+        (
+            &[0x15, 0x05, 0x25, 0x04, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02],
+            InvalidLogicalRange,
+            "a maximum below the minimum is refused",
+        ),
+        (
+            &[0x15, 0xFF, 0x25, 0xFE, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02],
+            InvalidLogicalRange,
+            "a signed maximum below the minimum is refused",
+        ),
+        (
+            &[0xA9, 0x01, 0xA9, 0x01],
+            UnbalancedDelimiter,
+            "a delimited set within another is refused",
+        ),
+        (
+            &[0xA9, 0x00],
+            UnbalancedDelimiter,
+            "a set closed that was not open is refused",
+        ),
+        (
+            &[0xA9, 0x01],
+            UnbalancedDelimiter,
+            "a set open at the end is refused",
+        ),
+        (&[0xC4], UnknownGlobalItem, "Global tag 12 is refused"),
+        (&[0xB4], PushPopUnderflow, "Pop alone is refused"),
+        (
+            &[0xA4, 0xA4, 0xA4, 0xA4, 0xA4],
+            PushTooDeep,
+            "a fifth Push is refused",
+        ),
+    ];
+    for &(blob, error, why) in cases {
+        if parse(blob) != Err(error) {
+            return TestResult::Fail(why);
+        }
     }
-    if !d.top_level_apps.is_empty() {
-        return TestResult::Fail("no Collection — top_level_apps should be empty");
+    let taken: &[(&[u8], &'static str)] = &[
+        (&[0x85, 0xFF], "Report ID 255 is taken"),
+        (&[0xA4, 0xA4, 0xA4, 0xA4], "four Push items are taken"),
+        (&[0x0C], "an item of the reserved type is skipped"),
+        (&[0xD0], "a Main item nobody knows is skipped"),
+        (
+            &[0x15, 0x00, 0x25, 0xFF, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02],
+            "a maximum of 0xFF after a minimum of 0 is 255",
+        ),
+    ];
+    for &(blob, why) in taken {
+        if parse(blob).is_err() {
+            return TestResult::Fail(why);
+        }
+    }
+    // Deeper than any device goes, and closed again.
+    let mut deep = [0xA1, 0x02].repeat(40);
+    deep.extend_from_slice(&[0xC0; 40]);
+    if parse(&deep).is_err() {
+        return TestResult::Fail("40 nested collections are taken");
     }
     TestResult::Pass
 }
-kernel_test_in!("hid", smoke_hid_descriptor_long_item_skipped);
+kernel_test_in!("hid", smoke_hid_descriptor_refusals);
+
+/// `hid_parser_local` and `hid_lookup_collection`: the first delimited set of
+/// usages counts, a range stops at `HID_MAX_USAGES`, and a field knows the
+/// innermost collection of each kind.
+fn smoke_hid_descriptor_usages_and_collections() -> TestResult {
+    let blob: &[u8] = &[
+        0x05, 0x0D, // Digitizer
+        0x09, 0x04, 0xA1, 0x01, // Touch Screen, Application
+        0x09, 0x22, 0xA1, 0x02, // Finger, Logical
+        0x09, 0x20, 0xA1, 0x00, // Stylus, Physical
+        0x75, 0x08, 0x95, 0x02, // two bytes
+        0xA9, 0x01, 0x09, 0x30, 0xA9, 0x00, // {Tip Pressure}
+        0xA9, 0x01, 0x09, 0x31, 0xA9, 0x00, // {Barrel Pressure}
+        0x81, 0x02, //
+        0x19, 0x01, 0x2A, 0xFF, 0x7F, // Usage 1 to 0x7FFF
+        0x81, 0x02, 0xC0, 0xC0, 0xC0,
+    ];
+    let Ok(parsed) = parse(blob) else {
+        return TestResult::Fail("the descriptor must parse");
+    };
+    let [delimited, range] = &parsed.fields[..] else {
+        return TestResult::Fail("two input items make two fields");
+    };
+    let linux = &delimited.as_linux;
+    if linux.usage_ranges != [(0x0D, 0x30, 0x30)] {
+        return TestResult::Fail("only the first delimited set of usages counts");
+    }
+    if (linux.application, linux.logical, linux.physical)
+        != ((0x0D, 0x04), (0x0D, 0x22), (0x0D, 0x20))
+    {
+        return TestResult::Fail("collections are looked up by their kind");
+    }
+    if range.as_linux.usage_ranges != [(0x0D, 1, 12288)] {
+        return TestResult::Fail("a range of usages stops at HID_MAX_USAGES");
+    }
+    if parsed.max_report_len(FieldKind::Input) != 4 {
+        return TestResult::Fail("the input report is four bytes long and has no id");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_descriptor_usages_and_collections);
+
+/// `HID_MAX_FIELDS`: the 257th field of a report only takes its place in it.
+fn smoke_hid_descriptor_field_limit() -> TestResult {
+    let mut blob = alloc::vec![0x05, 0x09, 0x75, 0x08, 0x95, 0x01];
+    for _ in 0..258 {
+        blob.extend_from_slice(&[0x09, 0x01, 0x81, 0x02]);
+    }
+    let Ok(parsed) = parse(&blob) else {
+        return TestResult::Fail("the descriptor must parse");
+    };
+    let fields = parsed
+        .fields
+        .iter()
+        .filter(|f| !f.flags.contains(FieldFlags::CONSTANT))
+        .count();
+    if fields != 256 {
+        return TestResult::Fail("a report has at most 256 fields");
+    }
+    if parsed.report_body_bits(0, FieldKind::Input) != 258 * 8 {
+        return TestResult::Fail("the fields left out keep their place in the report");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_descriptor_field_limit);
+
+/// `hid_field_extract`: an element of more than 32 bits gives its first 32.
+fn smoke_hid_extract_long_element() -> TestResult {
+    let blob = [0x05, 0x09, 0x09, 0x01, 0x75, 0x28, 0x95, 0x02, 0x81, 0x02];
+    let Ok(parsed) = parse(&blob) else {
+        return TestResult::Fail("the descriptor must parse");
+    };
+    match extract(&parsed.fields[0], &[1, 0, 0, 0, 9, 2, 0, 0, 0, 9]) {
+        Ok(values) if values == [1, 2] => TestResult::Pass,
+        _ => TestResult::Fail("40 bit elements must read as their first 32 bits"),
+    }
+}
+kernel_test_in!("hid", smoke_hid_extract_long_element);
 
 fn smoke_hid_descriptor_collections_recorded() -> TestResult {
     // Two Application Collections — Generic Desktop Pointer, then
@@ -493,12 +645,13 @@ kernel_test_in!("hid", smoke_hid_report_extract_short_buffer_errors);
 
 fn smoke_hid_report_pack_unpack_roundtrip() -> TestResult {
     // 4-bit field count=2 starting at offset 0.
-    let blob: [u8; 18] = [
+    let blob: [u8; 19] = [
         0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, // GD / Mouse
         0x15, 0x00, 0x25, 0x0F, // Logical 0..15
         0x75, 0x04, 0x95, 0x02, // size 4, count 2
         0x09, 0x30, // Usage X
         0x81, 0x02, // Input (Data,Var,Abs)
+        0xC0, // End Collection
     ];
     let d = parse(&blob).expect("parse");
     let f = &d.fields[0];
