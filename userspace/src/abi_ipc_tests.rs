@@ -5042,6 +5042,115 @@ kernel_test_in!(
     smoke_abi_ipc_shm_page_moves_only_with_every_mapping
 );
 
+/// `get_futex_key` of a word in a segment: the segment and the offset in it. It is
+/// one futex through every attachment, and it stays the same one when the page
+/// moves.
+fn smoke_abi_ipc_shm_futex_goes_by_segment_and_offset() -> TestResult {
+    use crate::handlers::get_futex_key;
+
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+            };
+            let first = attach().ok_or("setup: shmat failed")?;
+            let mut second = None;
+            let verdict = (|| -> Result<(), &'static str> {
+                let key = |addr| get_futex_key(false, addr).map_err(|_| "no futex key");
+                let word = key(first + 0x1008)?;
+                if key(first + 8)? == word || key(first + 0x100c)? == word {
+                    return Err("two words of a segment are one futex");
+                }
+                let old = space
+                    .lookup(VirtAddr::new(first))
+                    .and_then(|region| region.phys.get(1).map(|phys| phys.raw()))
+                    .ok_or("the attachment has no second page")?;
+                let new = narf_memory::alloc_frame().map_err(|_| "setup: no frame")?;
+                narf_memory::with_shared_mapping_transaction(|| {
+                    let spaces = [Arc::clone(space)];
+                    crate::handlers::move_registry_frame(vtable, &spaces, old, new)
+                })
+                .map_err(|_| "the segment's page did not move")?;
+                if key(first + 0x1008)? != word {
+                    return Err("a futex is another one after its page moved");
+                }
+                let base = *second.insert(attach().ok_or("the second shmat failed")?);
+                if key(base + 0x1008)? != word || key(base + 8)? == word {
+                    return Err("two attachments of a segment do not share its futexes");
+                }
+                Ok(())
+            })();
+            for base in [Some(first), second].into_iter().flatten() {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            verdict
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_futex_goes_by_segment_and_offset
+);
+
+/// `CLONE_CHILD_CLEARTID` on a word in a segment: the exit of a child with its
+/// own memory wakes the futex that the parent waits on.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ipc_shm_clear_child_tid_is_the_parents_futex() -> TestResult {
+    use crate::handlers::{__test_take_clear_child_tid_key, futex_shared_key_in, pid_to_task_raw};
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const SIGCHLD: u64 = 17;
+
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            narf_scheduler::__reset_queues_for_test();
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            // struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal.
+            let mut args = [0u64; 11];
+            args[0] = CLONE_CHILD_CLEARTID;
+            args[2] = base + 0x108;
+            args[4] = SIGCHLD;
+            let size = core::mem::size_of_val(&args) as u64;
+            let cloned = call(Syscall::Clone3.raw(), a1(args.as_ptr() as u64, size));
+            let waited_on = futex_shared_key_in(space, base + 0x108, false).ok();
+            let mut woken = None;
+            if let Some(pid) = cloned.filter(|pid| *pid > 0) {
+                // The child never ran: end it here.
+                let pid = pid as u64;
+                let child = pid_to_task_raw(pid).unwrap_or(pid);
+                woken = __test_take_clear_child_tid_key(child);
+                crate::handlers::shm_process_exit(pid, child);
+                #[cfg(feature = "container")]
+                crate::namespaces::release_task(child);
+                let _ = crate::task::release_task(child);
+                narf_scheduler::__reset_queues_for_test();
+            }
+            let _ = call(Syscall::Shmdt.raw(), a0(base));
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if woken.is_none() || woken != waited_on {
+                return Err("the child's exit does not wake the parent's futex");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_clear_child_tid_is_the_parents_futex
+);
+
 fn smoke_abi_ipc_mremap_fixed_detaches_destination_shm() -> TestResult {
     with_setup(|| {
         with_ipc_shm_as(|as_ref| {

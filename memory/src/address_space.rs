@@ -16939,7 +16939,9 @@ impl AddressSpace {
     /// the backing object), on the futex hot path. A `SHARED` frame is never
     /// migrated (`relocate_page_inner` / `migrate_frame_multi` refuse it) nor
     /// swapped (`swap_out_private_batch` refuses it), so the frame returned
-    /// for a SHARED page is stable for as long as any VMA maps it.
+    /// for a SHARED page is stable for as long as any VMA maps it. A page
+    /// of the shared-memory registry (System V) is the exception: `move_pages`
+    /// moves it with every mapping.
     pub fn page_backing(&self, vaddr: VirtAddr) -> Option<(RegionPerms, PhysAddr)> {
         let address = vaddr.raw();
         {
