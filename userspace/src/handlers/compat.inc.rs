@@ -20949,6 +20949,7 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
     table.install_raw(Syscall::Setns, "setns", RawFnHandler(sys_setns));
     table.install_raw(Syscall::Chroot, "chroot", RawFnHandler(sys_chroot));
+    table.install_raw(Syscall::Fchroot, "fchroot", RawFnHandler(sys_fchroot));
     table.install_raw(
         Syscall::PivotRoot,
         "pivot_root",

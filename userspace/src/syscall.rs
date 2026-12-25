@@ -1140,6 +1140,10 @@ pub enum Syscall {
     /// Gated behind `linux-compat`.
     Chroot,
 
+    /// Linux 7.3 `fchroot(int fd, unsigned int flags)` changes the root
+    /// using an open directory, including an O_PATH descriptor.
+    Fchroot,
+
     /// `pivot_root(new_root, put_old)` — Linux 155 (x86_64) / 41
     /// (aarch64). Atomically swap the calling task's root with
     /// `new_root`; the previous root becomes accessible at
@@ -3077,6 +3081,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::FileGetattr, 468),
     (Syscall::FileSetattr, 469),
     (Syscall::Listns, 470),
+    (Syscall::Fchroot, 472),
     (Syscall::Syslog, 103),
     (Syscall::ProcessMrelease, 448),
     (Syscall::Lremovexattr, 198),
@@ -3560,6 +3565,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::FileGetattr, 468),
     (Syscall::FileSetattr, 469),
     (Syscall::Listns, 470),
+    (Syscall::Fchroot, 472),
     (Syscall::Syslog, 116),
     (Syscall::ProcessMrelease, 448),
     (Syscall::Lremovexattr, 15),

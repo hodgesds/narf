@@ -458,6 +458,18 @@ therefore leaves the root unchanged, as on Linux — pacman runs every hook
 with `chroot("/")` inside PID 1's root, and `ldconfig -r .` adds its own
 `chroot(".")`.
 
+Linux 7.3 `fchroot(int fd, unsigned int flags)` (472 on x86_64, AArch64
+and i386) sets the shared filesystem root from an open directory, including
+an `O_PATH` directory. It leaves the working directory alone. Nonzero flags
+give `EINVAL` before descriptor lookup. A bad fd gives `EBADF`, a file that
+is not a directory gives `ENOTDIR`, and search permission is checked again
+before `CAP_SYS_CHROOT` in the caller's user namespace (`EPERM`).
+The open description tracks renames and supplies the mount reference.
+NARF still needs a host path for the root. A directory it cannot identify
+at that path on the original mount (including an unlinked directory) gives
+`ENOENT`. Linux can install a root by reference alone. NARF has no failfs,
+so `FD_FAILFS_ROOT` (-10004) with zero flags returns `ENOSYS`.
+
 `pivot_root(new_root, put_old)` attaches the old root at `put_old` with every
 mount below it except the new root's own subtree, as Linux `path_pivot_root`
 moves the whole old root tree: right after `pivot_root("/tmp", "oldroot")` the
@@ -694,7 +706,7 @@ only after the filesystem is synced (`cleanup_mnt` → `deactivate_super` →
 `sync_filesystem`, filesystem spec §3.5.2). After `MNT_DETACH`, the sync runs
 when the last reference on the mount is released: a description opened
 through it (`file->f_path.mnt`), a task's root or cwd on it (`fs->root`,
-`fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir` — from the
+`fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir`, `fchroot` — from the
 descriptor's own reference — copied by a fork without `CLONE_FS`, dropped
 when the fs_struct's last user exits), a file mapping (`vma->vm_file`: one
 made by `mmap(2)`, from the mapped descriptor's reference, an eagerly read
