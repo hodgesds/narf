@@ -35,6 +35,7 @@ extern crate alloc;
 
 use narf_driver_macros::narf_driver;
 
+#[cfg(feature = "builtin")]
 pub mod bootlog;
 /// Pure BPB decoder: shared by both builds.
 pub mod bpb;

@@ -28,6 +28,7 @@
 #![cfg(any(not(test), feature = "kernel-test", feature = "module"))]
 #![allow(dead_code)]
 
+#[cfg(feature = "builtin")]
 mod creator;
 extern crate alloc;
 

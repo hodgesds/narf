@@ -42,8 +42,8 @@
 
 extern crate alloc;
 
-#[cfg(any(test, feature = "kernel-test"))]
 mod creator;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
 pub mod dispatch;

@@ -50,8 +50,9 @@ extern crate alloc;
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "module")]
+#[cfg(feature = "builtin")]
 mod creator;
+#[cfg(feature = "module")]
 mod module_probe;
 
 narf_driver! {

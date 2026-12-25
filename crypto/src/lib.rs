@@ -35,6 +35,7 @@ pub mod accel;
 #[cfg(feature = "kernel")]
 pub mod api;
 pub(crate) mod arch;
+#[cfg(feature = "kernel")]
 mod creator;
 #[cfg(feature = "kernel")]
 pub mod pq;

@@ -58,8 +58,9 @@ pub mod rtw88_rx_status;
 pub mod rtw89;
 pub mod rtw89_rx_dma_recalc;
 
-#[cfg(feature = "module")]
+#[cfg(feature = "builtin")]
 mod creator;
+#[cfg(feature = "module")]
 mod module_probe;
 
 narf_driver! {

@@ -302,7 +302,8 @@ impl Scanout {
             .collect();
         let (gpu, mut words, _, _) = fixture();
         words[Self::CNTL] |= Self::NO_OUTSTANDING;
-        let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: exclusively owned inert register fixture, no hardware fetches it.
         let flip = unsafe { Flip::new_phoenix(&gpu, cap, 2) }.unwrap();
         // SAFETY: same inert pipe, already modeled as enabled by fixture().

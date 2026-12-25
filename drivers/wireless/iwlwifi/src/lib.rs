@@ -52,9 +52,10 @@ pub(crate) mod future_heap;
 #[cfg(feature = "builtin")]
 pub(crate) use narf_drivers_wireless_core::{firmware_asset, future_heap};
 
+#[cfg(feature = "builtin")]
+mod creator;
 /// The driver. Built in, every layer; as a module, the kernel-free subset
 /// plus [`iwlwifi::module`] (see the crate docs).
-mod creator;
 pub mod iwlwifi;
 pub mod iwlwifi_rx_napi_budget;
 pub mod iwlwifi_rx_queue_irq;

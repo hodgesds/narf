@@ -33,6 +33,7 @@ use narf_driver_macros::narf_driver;
 #[cfg(feature = "builtin")]
 extern crate alloc;
 
+#[cfg(feature = "builtin")]
 pub mod adapter;
 #[cfg(feature = "builtin")]
 pub mod cm;

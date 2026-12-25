@@ -23,6 +23,7 @@ extern crate alloc;
 
 #[cfg(feature = "builtin")]
 mod creator;
+#[cfg(feature = "builtin")]
 mod imp;
 #[cfg(feature = "builtin")]
 pub use imp::*;

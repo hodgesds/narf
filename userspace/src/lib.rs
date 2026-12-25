@@ -43,8 +43,8 @@
 
 extern crate alloc;
 
-pub mod container;
 #[cfg(feature = "container")]
+pub mod container;
 mod creator;
 pub mod linux_compat;
 

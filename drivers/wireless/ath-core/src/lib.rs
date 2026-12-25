@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod board;
+#[cfg(feature = "kernel")]
 mod creator;
 pub mod eth;
 #[cfg(feature = "kernel")]

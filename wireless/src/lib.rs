@@ -25,6 +25,7 @@ pub mod caps;
 pub mod ccmp;
 pub mod conn_monitor;
 pub mod cqm;
+#[cfg(feature = "kernel")]
 mod creator;
 pub mod dfs_csa;
 pub mod eapol;

@@ -33,8 +33,8 @@
 
 extern crate alloc;
 
-mod cputime_user;
 #[cfg(feature = "user-mode-e2e")]
+mod cputime_user;
 mod creator;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod debug_user;

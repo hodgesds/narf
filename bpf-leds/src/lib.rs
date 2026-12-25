@@ -77,4 +77,5 @@ pub fn register_initcalls() {
 
 #[cfg(feature = "kernel-test")]
 mod creator;
+#[cfg(feature = "kernel-test")]
 mod tests;
