@@ -118,7 +118,7 @@ fn mmap_handle(offset: u64) -> Option<u32> {
 }
 
 /// `DRM_IOCTL_GEM_CLOSE`'s command number — generic DRM, not amdgpu-private.
-const DRM_GEM_CLOSE_NR: u32 = 0x09;
+pub(crate) const DRM_GEM_CLOSE_NR: u32 = 0x09;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -2545,7 +2545,17 @@ impl GemState {
     /// reference goes, which is not necessarily here — a buffer still mapped
     /// into a process stays alive until the mapping is torn down.
     pub(crate) fn remove(&self, handle: u32) -> bool {
-        self.table().lock().remove(&handle).is_some()
+        self.take(handle).is_some()
+    }
+
+    /// [`Self::remove`], handing the reference to the caller.
+    pub(crate) fn take(&self, handle: u32) -> Option<Arc<GemObject>> {
+        self.table().lock().remove(&handle)
+    }
+
+    /// Whether this open has a handle for `object`.
+    pub(crate) fn names(&self, object: &Arc<GemObject>) -> bool {
+        self.table().lock().values().any(|o| Arc::ptr_eq(o, object))
     }
 
     /// The open's GEM table entry for `handle`, by its public name.

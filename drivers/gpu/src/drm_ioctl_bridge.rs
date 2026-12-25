@@ -1196,6 +1196,11 @@ impl VirtGpuRenderState {
     ) -> &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable> {
         &self.syncobjs
     }
+    /// Whether `handle` is one of this open's virtio-gpu buffers.
+    #[cfg(feature = "amdgpu")]
+    pub(crate) fn holds(&self, handle: u32) -> bool {
+        self.find(handle).is_some()
+    }
 }
 
 fn handle_syncobj(nr: u32, arg: usize, state: &VirtGpuRenderState) -> Result<u64, FsError> {

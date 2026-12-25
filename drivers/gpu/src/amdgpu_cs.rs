@@ -1069,6 +1069,16 @@ const RESET_START_MS: u64 = 10_000;
 /// `NoDevice` once the card is lost, or its engine is and no reset brings a
 /// new one; `Restart` if the calling task has a signal to take or must freeze.
 pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    wait_gone_or(card, jobs, true).await
+}
+
+/// [`wait_gone`] for what has to be finished: only a kill ends it early, with
+/// `Restart`.
+pub(crate) async fn wait_gone_unless_killed(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    wait_gone_or(card, jobs, false).await
+}
+
+async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsError> {
     let mut lost = None;
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
@@ -1098,9 +1108,13 @@ pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
             // the job's: an error is reported before the hardware has stopped.
             if error.is_none() {
                 let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
-                let _ = interruptible(engine.wait(ticket, deadline))
-                    .await
-                    .ok_or(FsError::Restart)?;
+                let wait = engine.wait(ticket, deadline);
+                let ended = if signals {
+                    interruptible(wait).await
+                } else {
+                    killable(wait).await
+                };
+                let _ = ended.ok_or(FsError::Restart)?;
                 if engine.gone(ticket) {
                     continue;
                 }
@@ -1108,7 +1122,12 @@ pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
         } else if !reset {
             return Err(FsError::NoDevice);
         }
-        interruptible(nap()).await.ok_or(FsError::Restart)?;
+        if signals {
+            interruptible(nap()).await
+        } else {
+            killable(nap()).await
+        }
+        .ok_or(FsError::Restart)?;
     }
 }
 

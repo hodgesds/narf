@@ -44,7 +44,7 @@
 //! synchronously with the VA ioctl, so a delayed UNMAP, CLEAR or REPLACE waits
 //! for the space's jobs as well.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -547,6 +547,50 @@ struct Entry {
     object: Option<alloc::sync::Arc<MappedObject>>,
 }
 
+/// An address space's mappings by address, and which of them are of one buffer
+/// (`bo_va->valids` and `bo_va->invalids`).
+#[derive(Debug, Default)]
+struct Records {
+    by_address: BTreeMap<u64, Entry>,
+    /// A buffer's identity ([`Records::key`]) and the address of a mapping.
+    by_object: BTreeSet<(usize, u64)>,
+}
+impl core::ops::Deref for Records {
+    type Target = BTreeMap<u64, Entry>;
+    fn deref(&self) -> &Self::Target {
+        &self.by_address
+    }
+}
+impl Records {
+    /// The buffer stays at its address as long as a mapping names it.
+    fn key(object: &Arc<crate::amdgpu_gem::GemObject>) -> usize {
+        Arc::as_ptr(object) as usize
+    }
+    /// The caller has checked that no record is at `entry`'s address.
+    fn insert(&mut self, entry: Entry) {
+        let va = entry.mapping.va;
+        if let Some(mapped) = &entry.object {
+            self.by_object.insert((Self::key(&mapped.object), va));
+        }
+        self.by_address.insert(va, entry);
+    }
+    fn remove(&mut self, va: u64) -> Option<Entry> {
+        let entry = self.by_address.remove(&va)?;
+        if let Some(mapped) = &entry.object {
+            self.by_object.remove(&(Self::key(&mapped.object), va));
+        }
+        Some(entry)
+    }
+    /// The mappings of `object`, by address.
+    fn of(&self, object: &Arc<crate::amdgpu_gem::GemObject>) -> impl Iterator<Item = &Entry> {
+        let key = Self::key(object);
+        let by_address = &self.by_address;
+        self.by_object
+            .range((key, 0)..=(key, u64::MAX))
+            .filter_map(move |(_, va)| by_address.get(va))
+    }
+}
+
 /// The identity used for reservation synchronization and its address lease.
 #[derive(Debug)]
 struct MappedObject {
@@ -586,7 +630,7 @@ type EntityReceipts = hashbrown::HashMap<u64, Arc<EntityReceipt>, rustc_hash::Fx
 #[derive(Debug)]
 pub struct VmInner {
     geometry: Geometry,
-    mappings: IrqSafeSpinLock<Option<BTreeMap<u64, Entry>>>,
+    mappings: IrqSafeSpinLock<Option<Records>>,
     /// The root page directory and the hierarchy beneath it. `None` until the
     /// first mapping, so an open that never submits allocates nothing.
     root: IrqSafeSpinLock<Option<Node>>,
@@ -738,12 +782,8 @@ pub(crate) async fn relocate(
             mappings
                 .as_ref()
                 .into_iter()
-                .flat_map(|m| m.values())
-                .filter_map(|entry| {
-                    let mapped = entry.object.as_ref()?;
-                    alloc::sync::Arc::ptr_eq(&mapped.object, object)
-                        .then(|| (entry.mapping, mapped.clone()))
-                })
+                .flat_map(|records| records.of(object))
+                .filter_map(|entry| Some((entry.mapping, entry.object.clone()?)))
                 .collect()
         };
         if !mapped.is_empty() {
@@ -1332,7 +1372,7 @@ impl VmInner {
             .and_then(|(_, e)| e.object.as_ref().map(|o| o.object.clone()))
     }
 
-    fn overlaps(map: &BTreeMap<u64, Entry>, va: u64, size: u64) -> bool {
+    fn overlaps(map: &Records, va: u64, size: u64) -> bool {
         let end = va.saturating_add(size);
         // The mapping starting at or before `va`, and the one after it.
         if let Some((_, prev)) = map.range(..=va).next_back() {
@@ -1350,11 +1390,10 @@ impl VmInner {
 
     /// Whether a mapping here names `object`.
     fn maps(&self, object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>) -> bool {
-        self.mappings.lock().as_ref().is_some_and(|map| {
-            map.values()
-                .filter_map(|entry| entry.object.as_ref())
-                .any(|mapped| alloc::sync::Arc::ptr_eq(&mapped.object, object))
-        })
+        self.mappings
+            .lock()
+            .as_ref()
+            .is_some_and(|records| records.of(object).next().is_some())
     }
 
     fn insert(
@@ -1376,7 +1415,7 @@ impl VmInner {
             self.release_removed(removed, any);
         }
         let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
+        let map = g.get_or_insert_with(Records::default);
         // `amdgpu_vm_bo_map` returns -EINVAL for an overlap; REPLACE is the op
         // that asks for one to be dropped.
         if Self::overlaps(map, mapping.va, mapping.size) {
@@ -1387,7 +1426,7 @@ impl VmInner {
         if object.is_some() {
             self.kernel_fences.lock().invalidate();
         }
-        map.insert(mapping.va, Entry { mapping, object });
+        map.insert(Entry { mapping, object });
         Ok(())
     }
 
@@ -1401,11 +1440,7 @@ impl VmInner {
     /// does, and takes the first [`RECORDS_PER_HOLD`] of them: [`Self::clear`]
     /// takes them all. Returns the removed records' buffers, for the caller to
     /// release.
-    fn clear_range(
-        map: &mut BTreeMap<u64, Entry>,
-        va: u64,
-        size: u64,
-    ) -> Vec<alloc::sync::Arc<MappedObject>> {
+    fn clear_range(map: &mut Records, va: u64, size: u64) -> Vec<alloc::sync::Arc<MappedObject>> {
         let end = va.saturating_add(size);
         let mut removed = Vec::new();
         // Records do not overlap: besides those that start inside the range,
@@ -1420,7 +1455,7 @@ impl VmInner {
             .map(|(k, _)| *k)
             .collect();
         for k in doomed {
-            let Some(Entry { mapping: m, object }) = map.remove(&k) else {
+            let Some(Entry { mapping: m, object }) = map.remove(k) else {
                 continue;
             };
             removed.extend(object.clone());
@@ -1430,13 +1465,10 @@ impl VmInner {
                     size: va - m.va,
                     ..m
                 };
-                map.insert(
-                    left.va,
-                    Entry {
-                        mapping: left,
-                        object: object.clone(),
-                    },
-                );
+                map.insert(Entry {
+                    mapping: left,
+                    object: object.clone(),
+                });
             }
             if end < m_end {
                 let right = Mapping {
@@ -1445,13 +1477,10 @@ impl VmInner {
                     offset: m.offset + (end - m.va),
                     ..m
                 };
-                map.insert(
-                    right.va,
-                    Entry {
-                        mapping: right,
-                        object,
-                    },
-                );
+                map.insert(Entry {
+                    mapping: right,
+                    object,
+                });
             }
         }
         removed
@@ -1459,7 +1488,7 @@ impl VmInner {
 
     /// The mapping at `va` of the buffer `object`, or of a PRT range.
     fn mapping_of(
-        map: &BTreeMap<u64, Entry>,
+        map: &Records,
         object: Option<&alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
         va: u64,
     ) -> Result<Mapping, FsError> {
@@ -1483,9 +1512,9 @@ impl VmInner {
         va: u64,
     ) -> Result<(Mapping, Vec<alloc::sync::Arc<MappedObject>>), FsError> {
         let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
+        let map = g.get_or_insert_with(Records::default);
         let mapping = Self::mapping_of(map, object, va)?;
-        let removed = map.remove(&va).and_then(|entry| entry.object);
+        let removed = map.remove(va).and_then(|entry| entry.object);
         Ok((mapping, removed.into_iter().collect()))
     }
 
@@ -1495,9 +1524,9 @@ impl VmInner {
     /// it.
     fn unmap(&self, va: u64, size: u64) -> Result<Vec<alloc::sync::Arc<MappedObject>>, FsError> {
         let mut g = self.mappings.lock();
-        let map = g.get_or_insert_with(BTreeMap::new);
+        let map = g.get_or_insert_with(Records::default);
         let removed = match map.get(&va).map(|e| e.mapping) {
-            Some(m) if m.size == size => map.remove(&va),
+            Some(m) if m.size == size => map.remove(va),
             Some(_) => return Err(FsError::InvalidData),
             None => return Err(FsError::NotFound),
         };
@@ -1512,7 +1541,7 @@ impl VmInner {
         let mut removed = Vec::new();
         loop {
             let mut g = self.mappings.lock();
-            let map = g.get_or_insert_with(BTreeMap::new);
+            let map = g.get_or_insert_with(Records::default);
             if size == 0 || !Self::overlaps(map, va, size) {
                 return removed;
             }
@@ -1533,6 +1562,35 @@ impl VmInner {
         // Counts what it clears.
         self.dematerialise(va, size);
         self.release(removed);
+    }
+
+    /// `amdgpu_vm_bo_del` and `amdgpu_vm_clear_freed` for the closed buffer
+    /// `object`: drop every mapping of it. As for any destructive edit, no job
+    /// of this space may be left that could use one.
+    fn unmap_all(&self, object: &Arc<crate::amdgpu_gem::GemObject>) {
+        loop {
+            let removed: Vec<Entry> = {
+                let mut mappings = self.mappings.lock();
+                let Some(records) = mappings.as_mut() else {
+                    return;
+                };
+                let doomed: Vec<u64> = records
+                    .of(object)
+                    .take(RECORDS_PER_HOLD)
+                    .map(|entry| entry.mapping.va)
+                    .collect();
+                doomed
+                    .into_iter()
+                    .filter_map(|va| records.remove(va))
+                    .collect()
+            };
+            if removed.is_empty() {
+                return;
+            }
+            for Entry { mapping, object } in removed {
+                self.retire_range(mapping.va, mapping.size, object.into_iter().collect());
+            }
+        }
     }
 
     /// Map one exclusively owned kernel diagnostic BO through the same
@@ -1759,6 +1817,74 @@ pub async fn dispatch_async(
     }
 }
 
+/// The handle that a GEM_CLOSE (or, with `dumb`, a DESTROY_DUMB) names.
+/// `None` for any other ioctl.
+pub(crate) fn closed_handle(cmd: u32, arg: usize, dumb: bool) -> Option<Result<u32, FsError>> {
+    let size = if drm_uapi::ioc_nr(cmd) == crate::amdgpu_gem::DRM_GEM_CLOSE_NR {
+        8
+    } else if dumb && cmd == drm_uapi::DRM_IOCTL_MODE_DESTROY_DUMB && arg != 0 {
+        4
+    } else {
+        return None;
+    };
+    // SAFETY: `arg` is the ioctl pointer the trap layer validated; `copy_in`
+    // bounds-checks and brackets the read.
+    let bytes = unsafe { copy_in(arg, size) };
+    Some(bytes.map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+}
+
+/// `drm_gem_handle_delete` with `amdgpu_gem_object_close`: close `handle` of
+/// this open, and with the last handle that it has for a buffer, however it got
+/// them, every mapping of that buffer in its address space. False if the open
+/// has no such handle.
+///
+/// The mappings go as a GEM_VA UNMAP takes them: once this space's jobs are
+/// gone, while new ones wait. The entries are cleared before the buffer is
+/// released. A buffer that is unmapped already waits for nothing. If the card
+/// is lost or the task killed first, the mappings go with the address space.
+pub(crate) async fn close_handle(
+    handle: u32,
+    vm: &VmState,
+    gem: &crate::amdgpu_gem::GemState,
+) -> bool {
+    let Some(object) = gem.take(handle) else {
+        return false;
+    };
+    // After the handle is gone: see the end of MAP in `dispatch_inner`.
+    if !vm.maps(&object) || gem.names(&object) {
+        return true;
+    }
+    let _hold = vm.hold_submissions();
+    loop {
+        let placement = match vm.card() {
+            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+                Ok(guard) => Some(guard),
+                Err(_) => return true,
+            },
+            None => None,
+        };
+        // An import of its dma-buf may have given it a new handle.
+        if gem.names(&object) {
+            return true;
+        }
+        let jobs = vm.last_jobs();
+        let Some(card) = vm
+            .card()
+            .filter(|&card| !crate::amdgpu_cs::jobs_gone(card, &jobs))
+        else {
+            vm.unmap_all(&object);
+            return true;
+        };
+        drop(placement);
+        if crate::amdgpu_cs::wait_gone_unless_killed(card, &jobs)
+            .await
+            .is_err()
+        {
+            return true;
+        }
+    }
+}
+
 /// The jobs that [`mapping_dependencies`] names, unless all of them are gone.
 /// A failed fence wakes its clients before the hardware has stopped using the
 /// mapping, so only that permits the edit.
@@ -1939,7 +2065,7 @@ fn check_request(
                 Some(gem.object_unvalidated(handle).ok_or(FsError::NotFound)?)
             };
             let mut mappings = vm.mappings.lock();
-            let map = mappings.get_or_insert_with(BTreeMap::new);
+            let map = mappings.get_or_insert_with(Records::default);
             VmInner::mapping_of(map, object.as_ref(), va & !(GPU_PAGE_SIZE - 1))?;
         }
         // CLEAR: `check_va_request` has refused every other operation.
@@ -2061,6 +2187,13 @@ fn dispatch_inner(
                     vm.dematerialise(va, size);
                 }
                 return Err(error);
+            }
+            // Its last handle may have been closed since the look-up. Either
+            // this sees that, or the closing saw the mapping ([`close_handle`]).
+            if !gem.owns(handle) && !gem.names(&object) {
+                let removed = vm.unmap(va, size)?;
+                vm.retire_range(va, size, removed);
+                return Err(FsError::NotFound);
             }
             // Jobs that can now reach the buffer wait for its kernel work.
             vm.depend_on(

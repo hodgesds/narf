@@ -15234,7 +15234,13 @@ paths; only the tables differ.
   `store_u64` read and write 8 bytes through the kernel's own mapping.
 - Lifetimes: each VA mapping record holds its buffer (`Arc<GemObject>`, as
   `amdgpu_bo_va` holds its BO) and its `Arc<GemPlacement>` address lease, so `GEM_CLOSE` cannot free pages the tables
-  still point at; a CPU mapping holds it too (`GemState::mapping_object`,
+  still point at. A user's GEM_CLOSE or DESTROY_DUMB of the last handle that an
+  open has for a buffer, an imported one's too, ends the buffer's mappings in
+  that open's address space (`amdgpu_vm::close_handle`,
+  `amdgpu_gem_object_close`). It waits for the space's jobs like an UNMAP, but
+  only a kill ends the wait early, and the call never fails for it: what is
+  left then goes with the address space. The kernel's own synchronous
+  `amdgpu_gem::dispatch` drops the handle alone. A CPU mapping holds it too (`GemState::mapping_object`,
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
   offsets and entries; only the covered range's entries are cleared.
