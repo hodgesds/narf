@@ -5,6 +5,34 @@
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// `amdgpu_device_check_vram_lost`: any change within the 64 magic bytes means
+/// that VRAM was lost, and what is behind them does not count.
+fn phoenix_reset_magic_tells_whether_vram_survived() -> TestResult {
+    let memory = Allocator::Coherent.allocate(4096).unwrap();
+    let store = |dword: u64, value: u32| {
+        // SAFETY: exclusive coherent memory of this test, in bounds.
+        unsafe { core::ptr::write_volatile(memory.cpu_mut_ptr_at::<u32>(dword * 4), value) };
+    };
+    for dword in 0..17 {
+        store(dword, 0xc000_0000 | dword as u32);
+    }
+    let before = reset_magic(&memory);
+    assert_eq!(before.len() * 4, 64);
+    store(16, 0);
+    assert_eq!(reset_magic(&memory), before);
+    for dword in [0, 15] {
+        store(dword, 0);
+        assert_ne!(reset_magic(&memory), before);
+        store(dword, 0xc000_0000 | dword as u32);
+        assert_eq!(reset_magic(&memory), before);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-boot",
+    phoenix_reset_magic_tells_whether_vram_survived
+);
+
 /// The coordinator's declared stage order (not a hardware execution proof): the SMU
 /// (GFXOFF disallowed) first, VMID0 and the GART before IH and every engine,
 /// golden settings before SDMA, the SDMA0 proof and its trap before the

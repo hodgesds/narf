@@ -317,6 +317,25 @@ impl crate::drm::syncobj::DmaFence for VirtGpuFence {
     fn context(&self) -> Option<u64> {
         Some(self.context)
     }
+
+    /// The virtqueue fence id, as the sync_file face reports it: what orders
+    /// two fences of one context.
+    fn seqno(&self) -> u64 {
+        self.transport.id()
+    }
+
+    fn driver_name(&self) -> &str {
+        "virtio_gpu"
+    }
+
+    /// A sync_file of a device fence holds the fence itself.
+    fn drm_leaves(
+        self: alloc::sync::Arc<Self>,
+    ) -> Option<Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>> {
+        Some(vec![
+            self as alloc::sync::Arc<dyn narf_filesystem::DrmFence>,
+        ])
+    }
 }
 
 /// Names follow Linux `virtgpu_fence.c`: driver `"virtio_gpu"`, timeline
@@ -1905,6 +1924,8 @@ unsafe fn copy_in_bounded(uptr: usize, len: usize, limit: usize) -> Result<Vec<u
 /// # Safety
 /// As [`copy_in`].
 pub(crate) unsafe fn copy_out(uptr: usize, bytes: &[u8]) -> Result<(), FsError> {
+    #[cfg(feature = "kernel-test")]
+    kernel_test_buffers::before_write()?;
     if !access_ok(uptr as u64, bytes.len()) {
         return Err(FsError::BadAddress);
     }
@@ -2022,7 +2043,37 @@ unsafe fn guarded_copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), F
 pub(crate) mod kernel_test_buffers {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    use narf_filesystem::FsError;
     use narf_lib::percpu::{current_cpu, MAX_CPUS};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    /// What each CPU runs before a store to user memory, if a test asks.
+    type Hook = fn() -> Result<(), FsError>;
+    static BEFORE_WRITE: [IrqSafeSpinLock<Option<Hook>>; MAX_CPUS] =
+        [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
+
+    /// While alive, `hook` runs before each store to user memory on the CPU
+    /// that created it. A test sees there what the handler still holds. An
+    /// error is the store's.
+    #[cfg_attr(not(feature = "amdgpu"), allow(dead_code))]
+    pub(crate) struct BeforeWrite(usize);
+    #[cfg_attr(not(feature = "amdgpu"), allow(dead_code))]
+    impl BeforeWrite {
+        pub(crate) fn new(hook: Hook) -> Self {
+            let cpu = current_cpu();
+            *BEFORE_WRITE[cpu].lock() = Some(hook);
+            Self(cpu)
+        }
+    }
+    impl Drop for BeforeWrite {
+        fn drop(&mut self) {
+            *BEFORE_WRITE[self.0].lock() = None;
+        }
+    }
+    pub(super) fn before_write() -> Result<(), FsError> {
+        let hook = *BEFORE_WRITE[current_cpu()].lock();
+        hook.map_or(Ok(()), |hook| hook())
+    }
 
     /// Per-CPU strict window `[start, end)`: `start == 0` means no strict
     /// scope is open; otherwise only kernel ranges inside the window pass.

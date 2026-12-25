@@ -30,7 +30,8 @@
 //! (v1 policies, chosen by userspace, CAP_SYS_ADMIN to add or remove) or a
 //! 16-byte identifier the kernel derives from the key with HKDF (v2
 //! policies). A v2 key records which users (by fsuid) added it; removal
-//! by one user only drops that user's claim until no claim is left.
+//! by one user only drops that user's claim until no claim is left. Each
+//! claim counts as a key in that user's key quota (`add_master_key_user`).
 //!
 //! Removing the key wipes the secret and every key derived from it held
 //! here, then asks the filesystem to lock the inodes that were unlocked
@@ -52,7 +53,8 @@
 //!
 //! All secrets are `Zeroizing`: dropping the last reference wipes them.
 
-use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_block::blk_crypto::{self, BlkCryptoError, CryptoProfile, SW_SECRET_SIZE};
@@ -62,6 +64,7 @@ use zeroize::Zeroizing;
 
 use super::kdf::{self, Hkdf, SipKey};
 use super::policy::{KEY_DESCRIPTOR_SIZE, KEY_IDENTIFIER_SIZE};
+use crate::procfs::keys::HeldKey;
 use crate::FsError;
 
 /// `FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR`.
@@ -93,7 +96,7 @@ pub mod removal {
 }
 
 /// Which master key (`struct fscrypt_key_specifier`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeySpec {
     Descriptor([u8; KEY_DESCRIPTOR_SIZE]),
     Identifier([u8; KEY_IDENTIFIER_SIZE]),
@@ -275,8 +278,9 @@ impl ModeKey {
 struct MkState {
     /// `mk_present`: the secret, or `None` once removal started.
     secret: Option<Arc<Secret>>,
-    /// `mk_users`: fsuids holding a claim (v2 keys only).
-    users: Vec<u32>,
+    /// `mk_users`: fsuids holding a claim (v2 keys only), each with its
+    /// share of that user's quota.
+    users: BTreeMap<u32, HeldKey>,
     mode_keys: Vec<ModeKey>,
     ino_hash_key: Option<SipKey>,
     /// Unlocked inodes using this key (`mk_active_refs` less the one the
@@ -292,9 +296,23 @@ impl MkState {
     }
 }
 
+/// `add_master_key_user`: the claim of `uid` on a v2 key. The key of Linux
+/// that stands for it is named `<identifier>.uid.<uid>` and charges
+/// `FSCRYPT_MAX_RAW_KEY_SIZE` for its contents.
+fn claim(uid: u32) -> Result<HeldKey, FsError> {
+    let digits = uid.checked_ilog10().unwrap_or(0) as usize + 1;
+    let name = 2 * KEY_IDENTIFIER_SIZE + ".uid.".len() + digits;
+    HeldKey::new(uid, name + 1 + MAX_KEY_SIZE)
+}
+
+/// The keys of a superblock. This lock is taken before a key's own.
+type KeyMap = IrqSafeSpinLock<BTreeMap<KeySpec, Arc<MasterKey>>>;
+
 /// One master key (`struct fscrypt_master_key`).
 pub struct MasterKey {
     pub spec: KeySpec,
+    /// The keyring that holds this key.
+    ring: Weak<KeyMap>,
     state: IrqSafeSpinLock<MkState>,
 }
 
@@ -335,8 +353,8 @@ impl MasterKey {
     }
 
     /// Drop an inode's active reference (`fscrypt_put_master_key_activeref`).
-    /// The last one of a removed key drops what was derived from it; the
-    /// keyring forgets the key at its next lookup.
+    /// The last one of a removed key drops what was derived from it and takes
+    /// the key out of the keyring.
     pub(crate) fn release_active(&self) {
         let mut st = self.state.lock();
         st.active = st.active.saturating_sub(1);
@@ -345,7 +363,26 @@ impl MasterKey {
             if let Some(mut k) = st.ino_hash_key.take() {
                 zeroize::Zeroize::zeroize(&mut k);
             }
+            drop(st);
+            self.leave_ring();
         }
+    }
+
+    /// Take the key out of its keyring, unless it is in use (again).
+    fn leave_ring(&self) {
+        let Some(ring) = self.ring.upgrade() else {
+            return;
+        };
+        // The last reference goes after the lock.
+        let _gone = {
+            let mut keys = ring.lock();
+            match keys.get(&self.spec) {
+                Some(mk) if core::ptr::eq(&**mk, self) && !mk.state.lock().live() => {
+                    keys.remove(&self.spec)
+                }
+                _ => None,
+            }
+        };
     }
 
     /// The cached per-mode key for `(context, mode, du_bits, inline)`,
@@ -437,7 +474,7 @@ pub struct KeyStatus {
 /// A superblock's keyring (`sb->s_master_keys`), with the superblock's
 /// `SB_INLINECRYPT` state.
 pub struct Keyring {
-    keys: IrqSafeSpinLock<Vec<Arc<MasterKey>>>,
+    keys: Arc<KeyMap>,
     inline: IrqSafeSpinLock<Option<InlineCryptDev>>,
 }
 
@@ -456,25 +493,20 @@ impl Default for Keyring {
 }
 
 impl Keyring {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            keys: IrqSafeSpinLock::new(Vec::new()),
+            keys: Arc::new(IrqSafeSpinLock::new(BTreeMap::new())),
             inline: IrqSafeSpinLock::new(None),
         }
-    }
-
-    /// Forget every removed key whose last inode went
-    /// (`fscrypt_put_master_key_activeref` unlinking it).
-    fn purge(keys: &mut Vec<Arc<MasterKey>>) {
-        keys.retain(|k| k.state.lock().live());
     }
 
     /// `fscrypt_find_master_key`: a present key, or one incompletely
     /// removed.
     pub fn find(&self, spec: &KeySpec) -> Option<Arc<MasterKey>> {
-        let mut keys = self.keys.lock();
-        Self::purge(&mut keys);
-        keys.iter().find(|k| k.spec == *spec).cloned()
+        let mk = self.keys.lock().get(spec).cloned()?;
+        // One without either is on its way out (`leave_ring`).
+        let live = mk.state.lock().live();
+        live.then_some(mk)
     }
 
     /// Mount with (`Some`) or without `-o inlinecrypt`. Keys prepared
@@ -532,32 +564,37 @@ impl Keyring {
 
     /// `do_add_master_key`.
     fn insert(&self, spec: KeySpec, secret: Arc<Secret>, uid: u32) -> Result<KeySpec, FsError> {
+        let claimed = matches!(spec, KeySpec::Identifier(_));
         let mut keys = self.keys.lock();
-        Self::purge(&mut keys);
-        if let Some(mk) = keys.iter().find(|k| k.spec == spec) {
+        if let Some(mk) = keys.get(&spec) {
             // `add_existing_master_key`: a new claim, and an incompletely
             // removed key becomes present again; its busy inodes keep
             // their keys.
             let mut st = mk.state.lock();
-            if matches!(spec, KeySpec::Identifier(_)) && !st.users.contains(&uid) {
-                st.users.push(uid);
+            if st.live() {
+                if claimed && !st.users.contains_key(&uid) {
+                    st.users.insert(uid, claim(uid)?);
+                }
+                if st.secret.is_none() {
+                    st.secret = Some(secret);
+                }
+                return Ok(spec);
             }
-            if st.secret.is_none() {
-                st.secret = Some(secret);
-            }
-            return Ok(spec);
         }
-        let mut st = MkState {
-            secret: Some(secret),
-            ..MkState::default()
-        };
-        if matches!(spec, KeySpec::Identifier(_)) {
-            st.users.push(uid);
+        // `add_new_master_key`.
+        let mut st = MkState::default();
+        if claimed {
+            st.users.insert(uid, claim(uid)?);
         }
-        keys.push(Arc::new(MasterKey {
+        st.secret = Some(secret);
+        let mk = Arc::new(MasterKey {
             spec,
+            ring: Arc::downgrade(&self.keys),
             state: IrqSafeSpinLock::new(st),
-        }));
+        });
+        let replaced = keys.insert(spec, mk);
+        drop(keys);
+        drop(replaced);
         Ok(spec)
     }
 
@@ -567,7 +604,7 @@ impl Keyring {
         self.find(&KeySpec::Identifier(*identifier))
             .is_some_and(|mk| {
                 let st = mk.state.lock();
-                uid.is_some_and(|u| st.users.contains(&u))
+                uid.is_some_and(|u| st.users.contains_key(&u))
             })
     }
 
@@ -585,15 +622,15 @@ impl Keyring {
         all_users: bool,
     ) -> Result<RemoveStep, FsError> {
         let mk = self.find(spec).ok_or(FsError::NoKey)?;
+        // Many claims go after the lock.
+        let mut claims = BTreeMap::new();
         let mut st = mk.state.lock();
         if !st.users.is_empty() {
             if all_users {
-                st.users.clear();
+                core::mem::swap(&mut claims, &mut st.users);
             } else {
-                let pos = uid
-                    .and_then(|u| st.users.iter().position(|&x| x == u))
+                uid.and_then(|u| st.users.remove(&u))
                     .ok_or(FsError::NoKey)?;
-                st.users.remove(pos);
             }
             if !st.users.is_empty() {
                 return Ok(RemoveStep::OtherUsers);
@@ -619,7 +656,6 @@ impl Keyring {
     /// removed" and `FILES_BUSY` is returned. Returns
     /// `removal_status_flags`.
     pub fn finish_remove(&self, mk: &Arc<MasterKey>) -> u32 {
-        let mut keys = self.keys.lock();
         let st = mk.state.lock();
         if st.active > 0 && st.secret.is_none() {
             return removal::FILES_BUSY;
@@ -627,7 +663,7 @@ impl Keyring {
         drop(st);
         // Gone, or a re-add between the halves made it present again (it
         // then stays).
-        Self::purge(&mut keys);
+        mk.leave_ring();
         0
     }
 
@@ -655,7 +691,7 @@ impl Keyring {
             };
         }
         let mut flags = 0;
-        if uid.is_some_and(|u| st.users.contains(&u)) {
+        if uid.is_some_and(|u| st.users.contains_key(&u)) {
             flags |= status::FLAG_ADDED_BY_SELF;
         }
         KeyStatus {
@@ -668,8 +704,10 @@ impl Keyring {
     /// `fscrypt_destroy_keyring` (unmount): drop and wipe every key.
     pub fn clear(&self) {
         let keys = core::mem::take(&mut *self.keys.lock());
-        for mk in keys {
+        for mk in keys.into_values() {
+            let mut claims = BTreeMap::new();
             let mut st = mk.state.lock();
+            core::mem::swap(&mut claims, &mut st.users);
             st.secret = None;
             st.mode_keys.clear();
             st.ino_hash_key = None;
@@ -678,9 +716,7 @@ impl Keyring {
 
     /// Number of keys present or incompletely removed.
     pub fn len(&self) -> usize {
-        let mut keys = self.keys.lock();
-        Self::purge(&mut keys);
-        keys.len()
+        self.keys.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {

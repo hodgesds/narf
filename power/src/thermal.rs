@@ -8,23 +8,33 @@
 //! ROADMAP). A `ThermalZone` groups a sensor + its critical
 //! temperature + an optional hysteresis band, and emits
 //! `ThermalEvent`s when the sensor crosses those thresholds.
-//! Actuation is the inline active-cooling governor: on a band
-//! crossing `record_temp` runs the installed `CoolingPolicy`
-//! (default `StepPolicy`) and drives every registered
-//! `CoolingDevice` (the fans) without going through the event bus.
-//! The devices are driven with the registry lock released and
-//! interrupts as the caller has them: an ACPI fan evaluates AML, which
-//! sleeps (Linux calls `set_cur_state` from its thermal workqueue).
 //! `subscribe()` is the observer surface for async consumers
 //! (logging, userspace notification); it is not the actuation path
 //! (#914).
+//!
+//! What a zone does to the `CoolingDevice`s depends on how it was
+//! registered:
+//! - [`register_zone`]: on a band crossing `record_temp` runs the
+//!   installed `CoolingPolicy` (default `StepPolicy`) and drives every
+//!   device to that level. LINUX-GAP: this is for zones whose firmware
+//!   names no cooling devices or whose `cooling-maps` are not read yet;
+//!   Linux drives nothing for them.
+//! - [`register_bound_zone`]: crossings only publish the event. The zone's
+//!   owner says which devices each trip point is bound to and
+//!   [`manage_zone`] steps those, as Linux's `step_wise` governor does.
+//!   The ACPI zones are of this kind.
+//!
+//! A device gets the highest level anyone asks for (`thermal_cdev_update`),
+//! from one caller at a time ([`drive_cooling`]). It is driven with the
+//! registry lock released and interrupts as the caller has them: an ACPI fan
+//! evaluates AML, which sleeps (Linux calls `set_cur_state` from its thermal
+//! workqueue).
 //!
 //! Processors are not among those devices. Passive (ACPI 6.5 §11.3)
 //! cooling throttles the processors a zone's `_PSL` lists, so it is
 //! driven per zone by the ACPI bridge
 //! ([`crate::acpi_thermal::sample_all`]) with this registry's policy
-//! level for the zone ([`policy_level`]); a zone that lists no
-//! processor moves the fans only.
+//! level for the zone ([`policy_level`]).
 //!
 //! Stage-4 scope here:
 //! - Data types + registry. No real sensor plumbing — `arch/`
@@ -37,8 +47,9 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, NoopOp, Read, Write};
 use narf_event_bus::{
@@ -78,6 +89,12 @@ pub struct ThermalZone {
     pub warn_milli: i32,
     pub crit_milli: i32,
     temp_milli: AtomicI32,
+    /// The state the last reading left the zone in. The next one is compared
+    /// with it, not with the limits as they are then: a trip point that moved
+    /// across the temperature is crossed too.
+    band: ThermalState,
+    /// [`register_bound_zone`]: only the devices bound to it are driven.
+    bound: bool,
 }
 
 impl ThermalZone {
@@ -114,6 +131,16 @@ pub trait CoolingDevice: Send + Sync + core::fmt::Debug {
     fn name(&self) -> &'static str;
     /// Set the cooling level (0 = off, 255 = max).
     fn set_level(&self, level: u8);
+    /// `max_state`: how many steps [`manage_zone`] has from off to full. Called
+    /// with the registry locked: it only returns a value.
+    fn max_state(&self) -> u8 {
+        1
+    }
+    /// The namespace path of the ACPI device this is, if it is one. ACPI
+    /// zones bind to devices by it. Called as [`CoolingDevice::max_state`].
+    fn acpi_path(&self) -> Option<&str> {
+        None
+    }
     /// Reset any cached power state the device holds about
     /// firmware (e.g. an ACPI fan's cached on/off flag). The
     /// resume path calls this before re-asserting the level, so
@@ -134,24 +161,104 @@ pub const TOPIC: &str = "power.thermal";
 /// scale); 64 slots covers any reasonable burst at boot.
 pub const CAPACITY: usize = 64;
 
+/// Which way the temperature goes, seen from one trip point
+/// (`enum thermal_trend`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Trend {
+    Stable,
+    Raising,
+    Dropping,
+}
+
+/// One trip point of a bound zone at the last reading ([`manage_zone`]).
+#[derive(Copy, Clone, Debug)]
+pub struct TripReading<'a> {
+    /// Tells the zone's trip points apart.
+    pub trip: u8,
+    /// The ACPI paths of the devices the trip point is bound to.
+    pub devices: &'a [String],
+    /// The temperature is at or above the trip point.
+    pub throttle: bool,
+    pub trend: Trend,
+}
+
+/// `struct thermal_instance`: what one trip point asks of one device.
+#[derive(Copy, Clone, Debug)]
+struct Instance {
+    zone: u32,
+    trip: u8,
+    /// A state up to `max_state`; `None` is `THERMAL_NO_TARGET`.
+    target: Option<u8>,
+}
+
+/// `get_target_state` of the `step_wise` governor. `last` is the instance's
+/// previous target, or `None` for one that is new; `current` the device's
+/// state now.
+fn next_target(
+    last: Option<Option<u8>>,
+    current: u8,
+    max: u8,
+    trip: &TripReading<'_>,
+) -> Option<u8> {
+    let up = Some(current.saturating_add(1).min(max));
+    let Some(target) = last else {
+        return if trip.throttle { up } else { None };
+    };
+    match (trip.throttle, trip.trend) {
+        (true, Trend::Raising) => up,
+        // Lower, but still on while above the trip point.
+        (true, Trend::Dropping) => Some(current.saturating_sub(1).max(1)),
+        (false, Trend::Dropping) => None,
+        _ => target,
+    }
+}
+
+/// A registered device and what is asked of it.
+struct Cooling {
+    dev: Arc<dyn CoolingDevice>,
+    /// One for each trip point bound to it.
+    instances: Vec<Instance>,
+    /// The level it was last driven to; `None` before that, and after a
+    /// resume.
+    driven: Option<u8>,
+}
+
+impl Cooling {
+    fn max_state(&self) -> u8 {
+        self.dev.max_state().max(1)
+    }
+
+    /// The state [`Cooling::driven`] is.
+    fn state(&self) -> u8 {
+        let level = u32::from(self.driven.unwrap_or(0));
+        (level * u32::from(self.max_state())).div_ceil(255) as u8
+    }
+
+    /// `thermal_cdev_update`: the deepest level asked for, by the bound trip
+    /// points and by `last_level`. `None` if nobody ever asked: the device is
+    /// left to its hardware then.
+    fn wanted(&self, last_level: Option<u8>) -> Option<u8> {
+        let max = u32::from(self.max_state());
+        let state = self.instances.iter().map(|i| i.target.unwrap_or(0)).max();
+        last_level.max(state.map(|state| (u32::from(state) * 255 / max) as u8))
+    }
+}
+
 struct Registry {
     zones: Vec<ThermalZone>,
     /// Bus publisher; minted at `init()` time. Replaces the old
     /// `subscribers: Vec<Box<dyn Fn(&ThermalEvent)>>` callback list.
     publisher: Option<BusPublisher<ThermalEvent>>,
-    cooling_devices: Vec<alloc::sync::Arc<dyn CoolingDevice>>,
-    /// Active-cooling governor. When set, each thermal-event dispatch
-    /// computes a level via the policy, and [`drive_cooling`] brings every
-    /// cooling device there once the registry lock is released.
+    cooling_devices: Vec<Cooling>,
+    /// Somebody is in [`drive_cooling`].
+    driving: bool,
+    /// Active-cooling governor. When set, each crossing in a zone that is not
+    /// bound computes a level via the policy, and [`drive_cooling`] brings
+    /// every cooling device there once the registry lock is released.
     policy: Option<Box<dyn CoolingPolicy>>,
     /// The cooling level last asked of the devices, by either the
     /// governor (on a band crossing) or an explicit `set_cooling_level`
     /// call. `None` until the first one.
-    /// The platform suspend/resume lifecycle reads this back on
-    /// resume to re-assert the level firmware forgot across S3
-    /// (#916): the governor only drives on crossings, so without a
-    /// re-assert a level asserted before suspend is never
-    /// re-applied after resume.
     last_level: Option<u8>,
 }
 
@@ -200,20 +307,35 @@ pub fn init() {
         zones: Vec::new(),
         publisher,
         cooling_devices: Vec::new(),
+        driving: false,
         policy: Some(Box::new(StepPolicy)),
         last_level: None,
     });
 }
 
-/// Register a new cooling device.
+/// Register a new cooling device. It is driven to the level asked of all
+/// devices, if there is one; the ACPI zones look whether one of their trip
+/// points names it (`thermal_cooling_device_init_complete`). Task context: a
+/// device may sleep.
 pub fn register_cooling_device(
     cap: &Cap<Thermal, Grant>,
-    dev: alloc::sync::Arc<dyn CoolingDevice>,
+    dev: Arc<dyn CoolingDevice>,
 ) -> Result<(), ThermalError> {
     cap.invoke(NoopOp)?;
-    let mut r = REG.lock();
-    let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
-    reg.cooling_devices.push(dev);
+    let is_acpi = dev.acpi_path().is_some();
+    REG.lock()
+        .as_mut()
+        .ok_or(ThermalError::NotInitialised)?
+        .cooling_devices
+        .push(Cooling {
+            dev,
+            instances: Vec::new(),
+            driven: None,
+        });
+    drive_cooling();
+    if is_acpi {
+        crate::acpi_thermal::queue_check_all();
+    }
     Ok(())
 }
 
@@ -224,22 +346,20 @@ pub fn register_cooling_device(
 /// `dev` is left when this returns.
 pub fn unregister_cooling_device(
     cap: &Cap<Thermal, Grant>,
-    dev: &alloc::sync::Arc<dyn CoolingDevice>,
+    dev: &Arc<dyn CoolingDevice>,
 ) -> Result<bool, ThermalError> {
     cap.invoke(NoopOp)?;
     let removed = {
         let mut r = REG.lock();
         let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
         let before = reg.cooling_devices.len();
-        reg.cooling_devices
-            .retain(|d| !alloc::sync::Arc::ptr_eq(d, dev));
+        reg.cooling_devices.retain(|c| !Arc::ptr_eq(&c.dev, dev));
         reg.cooling_devices.len() != before
     };
     if removed {
-        // A drive that began before the removal may have `dev` in its list.
         narf_scheduler::responsive_spin_until(
             || {
-                let idle = DRIVES.load(Ordering::Acquire) == 0;
+                let idle = !REG.lock().as_ref().is_some_and(|reg| reg.driving);
                 if !idle && narf_arch::interrupts_enabled() && narf_scheduler::preempt_count() == 0
                 {
                     // The drive may be a task of this CPU.
@@ -260,70 +380,144 @@ pub fn set_cooling_level(level: u8) -> Result<(), ThermalError> {
         .as_mut()
         .ok_or(ThermalError::NotInitialised)?
         .last_level = Some(level);
-    drive_cooling(level);
+    drive_cooling();
     Ok(())
 }
 
-/// [`drive_cooling`] calls in progress.
-static DRIVES: AtomicU32 = AtomicU32::new(0);
-
-/// Longest wait of [`unregister_cooling_device`] for them.
+/// Longest wait of [`unregister_cooling_device`] for a drive in progress.
 const DRIVE_WAIT_MS: u64 = 5_000;
 
-/// Bring every cooling device to `level`, which the caller has recorded as
-/// [`Registry::last_level`]. The registry lock is not held meanwhile. A level
-/// recorded by someone else in between is driven too, so whoever finishes last
-/// leaves the devices at the newest one.
-fn drive_cooling(mut level: u8) {
-    DRIVES.fetch_add(1, Ordering::AcqRel);
+/// Bring every cooling device to the level it is wanted at
+/// ([`Cooling::wanted`]), with the registry lock released around each device.
+///
+/// One caller does it at a time (`cdev->lock`): two that interleave on one
+/// device would leave it at the older level. What another caller asks for in
+/// the meantime is picked up by the one that is driving, which looks again
+/// before it stops; the other returns at once.
+fn drive_cooling() {
+    let mut first = true;
     loop {
-        let devices = REG
-            .lock()
-            .as_ref()
-            .map(|reg| reg.cooling_devices.clone())
-            .unwrap_or_default();
-        for dev in &devices {
-            dev.set_level(level);
-        }
-        match current_cooling_level() {
-            Some(newest) if newest != level => level = newest,
-            _ => break,
-        }
+        let (dev, level) = {
+            let mut r = REG.lock();
+            let Some(reg) = r.as_mut() else { return };
+            if core::mem::take(&mut first) && reg.driving {
+                return;
+            }
+            let last_level = reg.last_level;
+            let next = reg.cooling_devices.iter_mut().find_map(|cooling| {
+                let level = cooling.wanted(last_level)?;
+                if cooling.driven == Some(level) {
+                    return None;
+                }
+                cooling.driven = Some(level);
+                Some((cooling.dev.clone(), level))
+            });
+            reg.driving = next.is_some();
+            match next {
+                Some(next) => next,
+                None => return,
+            }
+        };
+        dev.set_level(level);
     }
-    DRIVES.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// Reset cached power state on all registered cooling devices.
-/// The platform suspend/resume lifecycle calls this on resume
-/// before re-asserting the last driven level (#1223): firmware
-/// may have powered a device off across S3 while its driver
-/// still believes it is on, and without the reset the
-/// re-asserted `set_level` would skip the power-on edge.
-pub fn reset_cooling_devices() -> Result<(), ThermalError> {
-    let r = REG.lock();
-    let reg = r.as_ref().ok_or(ThermalError::NotInitialised)?;
-    for dev in &reg.cooling_devices {
-        dev.reset_cached_power();
+/// `step_wise_manage`: after a reading of the bound zone `zone`, step the
+/// devices each of its trip points is bound to. `trips` holds every valid trip
+/// point; one that is missing lets go of its devices. Task context: a device
+/// may sleep.
+pub fn manage_zone(zone: u32, trips: &[TripReading<'_>]) {
+    {
+        let mut r = REG.lock();
+        let Some(reg) = r.as_mut() else { return };
+        for cooling in &mut reg.cooling_devices {
+            let Some(path) = cooling.dev.acpi_path() else {
+                continue;
+            };
+            let (current, max) = (cooling.state(), cooling.max_state());
+            let mut instances: Vec<Instance> = trips
+                .iter()
+                .filter(|trip| trip.devices.iter().any(|device| device == path))
+                .map(|trip| {
+                    let last = cooling
+                        .instances
+                        .iter()
+                        .find(|i| i.zone == zone && i.trip == trip.trip);
+                    Instance {
+                        zone,
+                        trip: trip.trip,
+                        target: next_target(last.map(|i| i.target), current, max, trip),
+                    }
+                })
+                .collect();
+            let was_bound = !cooling.instances.is_empty();
+            cooling.instances.retain(|i| i.zone != zone);
+            cooling.instances.append(&mut instances);
+            if was_bound && cooling.instances.is_empty() {
+                // Its last trip point let go of it: off, then left alone.
+                cooling.instances.push(Instance {
+                    zone,
+                    trip: u8::MAX,
+                    target: None,
+                });
+            }
+        }
     }
+    drive_cooling();
+}
+
+/// Bring every cooling device back to its level after a resume (#916, #1223).
+/// The firmware may have forgotten it and may have powered a device off that
+/// its driver still believes on, so the drivers' cached state is dropped
+/// first. A device nobody ever asked anything of is left alone.
+pub fn resume_cooling() -> Result<(), ThermalError> {
+    {
+        let mut r = REG.lock();
+        let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
+        for cooling in &mut reg.cooling_devices {
+            cooling.dev.reset_cached_power();
+            cooling.driven = None;
+        }
+    }
+    drive_cooling();
     Ok(())
 }
 
-/// Last cooling level asked of the devices, or `None` if the
-/// registry is uninitialised or none has ever been.
-/// The platform suspend/resume lifecycle (#916) re-asserts this
-/// level on resume: the governor only drives on band crossings,
-/// so a level asserted before S3 would otherwise never be
-/// re-applied after resume.
+/// Last cooling level asked of all devices, or `None` if the registry is
+/// uninitialised or none has ever been. What a bound zone asks of its own
+/// devices is not in it.
 pub fn current_cooling_level() -> Option<u8> {
     REG.lock().as_ref().and_then(|reg| reg.last_level)
 }
 
-/// Register a new zone. Returns its id.
+/// Register a new zone whose crossings drive every cooling device. Returns
+/// its id.
 pub fn register_zone(
     cap: &Cap<Thermal, Grant>,
     name: &str,
     warn_milli: i32,
     crit_milli: i32,
+) -> Result<u32, ThermalError> {
+    add_zone(cap, name, warn_milli, crit_milli, false)
+}
+
+/// Register a new zone that drives only the devices its owner binds to its
+/// trip points ([`manage_zone`]). Returns its id.
+pub fn register_bound_zone(
+    cap: &Cap<Thermal, Grant>,
+    name: &str,
+    warn_milli: i32,
+    crit_milli: i32,
+) -> Result<u32, ThermalError> {
+    add_zone(cap, name, warn_milli, crit_milli, true)
+}
+
+fn add_zone(
+    cap: &Cap<Thermal, Grant>,
+    name: &str,
+    warn_milli: i32,
+    crit_milli: i32,
+    bound: bool,
 ) -> Result<u32, ThermalError> {
     cap.invoke(NoopOp)?;
     let mut r = REG.lock();
@@ -335,6 +529,8 @@ pub fn register_zone(
         warn_milli,
         crit_milli,
         temp_milli: AtomicI32::new(0),
+        band: ThermalState::Normal,
+        bound,
     });
     Ok(id)
 }
@@ -354,7 +550,8 @@ pub fn subscribe(
 }
 
 /// Change the temperature at which `zone` becomes [`ThermalState::Warm`]
-/// (Linux `thermal_zone_set_trip_temp`): firmware moved a trip point.
+/// (Linux `thermal_zone_set_trip_temp`): firmware moved a trip point. If that
+/// puts the temperature on the other side of it, the next reading crosses it.
 pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError> {
     let mut r = REG.lock();
     let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
@@ -372,26 +569,26 @@ pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError> {
 /// may sleep.
 pub fn record_temp(zone: u32, milli_c: i32) -> Result<ThermalState, ThermalError> {
     let (state, drive) = classify_temp(zone, milli_c)?;
-    if let Some(level) = drive {
-        drive_cooling(level);
+    if drive {
+        drive_cooling();
     }
     Ok(state)
 }
 
 /// [`record_temp`]'s part under the registry lock: the zone's new state, and
-/// the level the devices are to be driven to, already recorded.
-fn classify_temp(zone: u32, milli_c: i32) -> Result<(ThermalState, Option<u8>), ThermalError> {
-    let mut drive = None;
+/// whether a new level for all devices was recorded.
+fn classify_temp(zone: u32, milli_c: i32) -> Result<(ThermalState, bool), ThermalError> {
+    let mut drive = false;
     let mut r = REG.lock();
     let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
     let z = reg
         .zones
-        .get(zone as usize)
+        .get_mut(zone as usize)
         .ok_or(ThermalError::UnknownZone)?;
 
-    let prev_state = z.state();
     z.temp_milli.store(milli_c, Ordering::Relaxed);
     let new_state = z.state();
+    let prev_state = core::mem::replace(&mut z.band, new_state);
 
     if new_state != prev_state {
         let event = match new_state {
@@ -408,10 +605,9 @@ fn classify_temp(zone: u32, milli_c: i32) -> Result<(ThermalState, Option<u8>), 
             }
         }
         // The active-cooling governor.
-        if let Some(policy) = reg.policy.as_ref() {
-            let level = policy.level_for(&event);
-            reg.last_level = Some(level);
-            drive = Some(level);
+        if let Some(policy) = reg.policy.as_ref().filter(|_| !z.bound) {
+            reg.last_level = Some(policy.level_for(&event));
+            drive = true;
         }
     }
 
@@ -419,8 +615,8 @@ fn classify_temp(zone: u32, milli_c: i32) -> Result<(ThermalState, Option<u8>), 
 }
 
 /// The cooling level the installed policy asks for while `zone` is in
-/// `state` at `milli_c`: the level [`record_temp`] drives when the zone
-/// enters that state. `None` without a registry or a policy.
+/// `state` at `milli_c`: the level [`record_temp`] drives when a zone that is
+/// not bound enters that state. `None` without a registry or a policy.
 pub fn policy_level(zone: u32, state: ThermalState, milli_c: i32) -> Option<u8> {
     let event = match state {
         ThermalState::Normal => ThermalEvent::Normal { zone, milli_c },
@@ -511,8 +707,9 @@ impl CoolingPolicy for StepPolicy {
 }
 
 /// Install `policy` as the active-cooling governor. Every thermal
-/// state-crossing event runs the policy under the registry lock and then
-/// drives every registered cooling device to the resulting level.
+/// state-crossing event of a zone that is not bound runs the policy under the
+/// registry lock and then drives every registered cooling device to the
+/// resulting level.
 /// Replaces any previously-installed policy.
 pub fn install_active_cooling<P: CoolingPolicy>(
     cap: &Cap<Thermal, Grant>,

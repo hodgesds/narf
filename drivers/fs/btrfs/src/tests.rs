@@ -3949,8 +3949,8 @@ kernel_test_in!(
 /// #680; the minix/FAT smokes of the same name are the shape): the
 /// generation lives in the shared core, keyed by (fs tree, inode),
 /// so every open of one file reports the same value and a mutation
-/// through any open — or the inode's destruction, or a create that
-/// recycles its number — moves it for all of them.
+/// through any open — or the inode's destruction — moves it for all of
+/// them. A deleted file's number and generation go to no other file.
 fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     use narf_filesystem::FsInstance;
     let vol = match mount_fixture() {
@@ -4033,9 +4033,9 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     if doomed.mmap_cache_generation() != dg || read_all(&doomed, 8).as_deref() != Some(b"bye") {
         return TestResult::Fail("unlink invalidated a still-open inode's contents");
     }
-    // Inode numbers are issued max+1: the next create reuses the
-    // highest freed number, and the recycled file must not inherit
-    // its predecessor's generation.
+    // An inode number is given once while the filesystem is mounted
+    // (`btrfs_get_free_objectid`): neither while the deleted file is open nor
+    // after its eviction does another file get it.
     let victim = match poll_once(root.create("gen-last.dat")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create gen-last.dat failed"),
@@ -4053,27 +4053,28 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
         _ => return TestResult::Fail("create while victim open failed"),
     };
     if still_open.ino() == victim_ino {
-        return TestResult::Fail("still-open inode number was recycled");
+        return TestResult::Fail("the number of an open deleted file was given again");
     }
+    let highest = still_open.ino();
     drop(victim);
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
     }
-    // The victim's last handle went after its unlink, so its number is free
-    // once the delayed iputs have evicted it.
+    // The victim's last handle went after its unlink: the delayed iputs evict
+    // it.
     if poll_once(vol.run_delayed_iputs()).is_none() {
         return TestResult::Fail("the delayed iputs did not finish");
     }
-    let recycled = match poll_once(root.create("gen-recycled.dat")) {
+    let next = match poll_once(root.create("gen-next.dat")) {
         Some(Ok(f)) => f,
-        _ => return TestResult::Fail("create gen-recycled.dat failed"),
+        _ => return TestResult::Fail("create gen-next.dat failed"),
     };
-    if recycled.ino() != victim_ino {
-        return TestResult::Fail("inode number was not recycled; test premise broken");
+    if next.ino() <= highest {
+        return TestResult::Fail("the number of a deleted file was given again");
     }
-    if recycled.mmap_cache_generation() == Some(vg) {
-        return TestResult::Fail("recycled inode inherited its predecessor's generation");
+    if next.mmap_cache_generation() == Some(vg) {
+        return TestResult::Fail("a new file has the generation of a deleted one");
     }
     // A directory is not a cacheable file.
     let dir = match poll_once(root.lookup_async("subdir")) {
@@ -5220,6 +5221,55 @@ fn smoke_btrfs_create_file() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_create_file);
+
+/// `btrfs_create_new_inode` after `btrfs_new_inode_prepare`: the operation
+/// that names a new file also gives it its owner and its whole mode, and they
+/// are there after a remount.
+fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let device = vol.device.clone();
+    // The inode item that is stored in the same transaction as the name.
+    let parent = vol.root().ino();
+    let made = crate::write::create_file(&vol, parent, "item", 0o600, (1000, 1001));
+    match poll_once(made) {
+        Some(Ok((_, inode)))
+            if (inode.uid, inode.gid) == (1000, 1001) && inode.mode == 0o100600 => {}
+        _ => return TestResult::Fail("the new inode item has another owner or mode"),
+    }
+    let own = match poll_once(vol.root().create_with_attrs("own", 0o4750, 1000, 1001)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create_with_attrs failed"),
+    };
+    if own.owners() != (1000, 1001) || own.stat().mode.perms != 0o4750 {
+        return TestResult::Fail("the new file has another owner or mode");
+    }
+    // The ordinary create, for callers inside the kernel.
+    match poll_once(vol.root().create("plain")) {
+        Some(Ok(file)) if file.owners() == (0, 0) && file.stat().mode.perms == 0o644 => {}
+        _ => return TestResult::Fail("a plain create is not root's 0644 file"),
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    for (name, perms) in [("item", 0o600), ("own", 0o4750)] {
+        match poll_once(again.root().lookup_async(name)) {
+            Some(Ok(file)) if file.owners() == (1000, 1001) && file.stat().mode.perms == perms => {}
+            _ => return TestResult::Fail("the disk has another owner or mode"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_new_file_is_born_with_owner_and_mode
+);
 
 /// A `create`d empty file is then writable: the write allocates the file's first
 /// data extent (inserting a fresh `EXTENT_DATA`), and after a remount the content
@@ -10284,6 +10334,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
             gid: 0,
             nlink: 1,
             rdev,
+            flags: 0,
             atime_sec: 0,
             atime_nsec: 0,
             ctime_sec: 0,

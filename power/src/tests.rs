@@ -495,6 +495,87 @@ kernel_test_in!(
     smoke_thermal_current_cooling_level_tracks_drives
 );
 
+/// A fan whose driver writes only what changed, as `AcpiFan` does. While it
+/// is first driven to `trigger`, someone else asks for level 0.
+#[derive(Debug)]
+struct CachingFan {
+    trigger: u8,
+    cached: core::sync::atomic::AtomicU8,
+    written: core::sync::atomic::AtomicU8,
+}
+
+impl crate::thermal::CoolingDevice for CachingFan {
+    fn name(&self) -> &'static str {
+        "caching"
+    }
+    fn set_level(&self, level: u8) {
+        use core::sync::atomic::Ordering;
+        if self.cached.swap(level, Ordering::SeqCst) == level {
+            return;
+        }
+        if level == self.trigger {
+            let _ = crate::thermal::set_cooling_level(0);
+        }
+        self.written.store(level, Ordering::SeqCst);
+    }
+}
+
+/// The devices' levels in cases without a plain crossing: a trip point that
+/// moves across the temperature is crossed (`thermal_zone_set_trip_temp`), a
+/// device registered late gets the level all have, and of two overlapping
+/// requests the later one wins (`cdev->lock`).
+fn thermal_levels_follow_the_last_request() -> Result<(), &'static str> {
+    use crate::thermal::{
+        init, record_temp, register_cooling_device, register_zone, set_cooling_level, set_zone_warn,
+    };
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    init();
+    let cap = crate::bootstrap_thermal_authority();
+    let fan = |trigger| -> Result<Arc<CachingFan>, &'static str> {
+        let fan = Arc::new(CachingFan {
+            trigger,
+            cached: AtomicU8::new(0),
+            written: AtomicU8::new(0),
+        });
+        register_cooling_device(&cap, fan.clone()).map_err(|_| "device registration")?;
+        Ok(fan)
+    };
+    let early = fan(255)?;
+    let zone = register_zone(&cap, "TZ0", 80_000, 90_000).map_err(|_| "zone registration")?;
+    let reading = |warn| {
+        let _ = set_zone_warn(zone, warn);
+        let _ = record_temp(zone, 75_000);
+        early.written.load(Ordering::SeqCst)
+    };
+    if [80_000, 70_000, 80_000, 70_000].map(reading) != [0, 128, 0, 128] {
+        return Err("a trip point moved across the temperature must be crossed");
+    }
+    let late = fan(255)?;
+    if late.written.load(Ordering::SeqCst) != 128 {
+        return Err("a device registered late must be driven to the level of the others");
+    }
+    let _ = set_cooling_level(255);
+    if early.written.load(Ordering::SeqCst) != 0 || late.written.load(Ordering::SeqCst) != 0 {
+        return Err("a device was left at a level older than the last request");
+    }
+    Ok(())
+}
+
+fn smoke_thermal_levels_follow_the_last_request() -> TestResult {
+    let r = thermal_levels_follow_the_last_request();
+    crate::thermal::__test_reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/thermal",
+    smoke_thermal_levels_follow_the_last_request
+);
+
 fn smoke_thermal_cap_revocation_blocks_install() -> TestResult {
     use crate::bootstrap_thermal_authority;
     use crate::thermal::{
