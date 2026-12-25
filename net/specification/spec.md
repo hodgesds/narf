@@ -2551,7 +2551,16 @@ encapsulations).
   states and 4096 policies (`-ENOMEM`; Linux has no number). `alloc_spi`
   gives an SPI of the range that no SA of the protocol has, as long as there is
   one, else `-ENOENT`.
-  `replay.rs` is the legacy, bitmap and ESN windows.
+- **Finding an SA** (`hash.rs`, `xfrm_hash.c`). SAs are in hash chains by
+  destination, source and `reqid`; by the two addresses; by SPI; by ACQUIRE
+  sequence; by `serial`; and by device and offload handle. The number of
+  chains, which GETSADINFO reports, doubles from 8 up to 2^20 as SAs come. Of
+  several SAs that fit, a lookup gives the newest. For output `state_find`
+  takes SAs from the flow's or template's source, and only when there is none
+  of these an SA for any source (`::`, `0.0.0.0`). A tunnel template without a
+  source stands for the source of the route to its peer (`xfrm_get_saddr`).
+  `states`, GETSA and `SADB_DUMP` list the newest first.
+- **Transforms.** `replay.rs` is the legacy, bitmap and ESN windows.
   `algo.rs` maps Linux algorithm names (`xfrm_algo.c`'s table) onto
   `narf_crypto::api` transforms; keys are `Zeroizing` and freed with
   the SA.

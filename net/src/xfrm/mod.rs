@@ -51,6 +51,7 @@ pub mod dev;
 pub mod device;
 pub mod esp;
 pub mod espintcp;
+pub(crate) mod hash;
 pub mod input;
 pub mod ipcomp;
 pub mod migrate;
@@ -69,6 +70,8 @@ mod ah6_tests;
 mod dev_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod espintcp_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod hash_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -125,9 +128,9 @@ static NETS: IrqSafeSpinLock<BTreeMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// The most states, and the most policies, that a network namespace other than
-/// the initial one has. Linux has no number: it hashes both and charges their
-/// memory to nobody. Here a lookup reads the namespace's list with interrupts
-/// off, which is why this is not more.
+/// the initial one has. Linux has no number and charges their memory to nobody.
+/// Here it is the bound on that memory, and on the entries with one and the same
+/// addresses, which a lookup reads one after the other with interrupts off.
 pub(crate) const MAX_ENTRIES: usize = 4096;
 
 /// Whether namespace `net_ns_id`, with `held` states or policies, may have one
@@ -181,7 +184,7 @@ pub fn remove_namespace(net_ns_id: u64) {
     let Some(n) = NETS.lock().remove(&net_ns_id) else {
         return;
     };
-    let states = core::mem::take(&mut n.sad.lock().states);
+    let states = n.sad.lock().drain(|_| true);
     for x in &states {
         x.kill();
         device::state_release(x);

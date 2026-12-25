@@ -691,16 +691,10 @@ fn user_state_lookup(n: &NetXfrm, id: &UsersaId, a: &Attrs) -> Result<Arc<XfrmSt
             .ok_or(ESRCH);
     }
     let saddr = a.get(XFRMA_SRCADDR).map(|d| rd_addr(d, 0)).ok_or(EINVAL)?;
-    n.states()
-        .into_iter()
-        .find(|x| {
-            x.proto == id.proto
-                && x.family == id.family
-                && super::selector::addr_equal(&x.daddr, &id.daddr, id.family)
-                && super::selector::addr_equal(&x.saddr, &saddr, id.family)
-                && x.mark.matches(mark.v & mark.m)
-        })
-        .ok_or(ESRCH)
+    n.state_find_byaddr(&id.daddr, &saddr, id.family, |x| {
+        x.proto == id.proto && x.mark.matches(mark.v & mark.m)
+    })
+    .ok_or(ESRCH)
 }
 
 fn del_sa(r: &Req) -> Result<(), i32> {
@@ -1057,12 +1051,15 @@ pub(crate) fn notify_aevent(net_ns_id: u64, x: &XfrmState, event: u32) {
 }
 
 fn sadinfo(n: &NetXfrm, seq: u32, portid: u32) -> Vec<u8> {
-    let cnt = n.sad.lock().states.len() as u32;
+    let (cnt, buckets) = {
+        let sad = n.sad.lock();
+        (sad.count() as u32, sad.buckets() as u32)
+    };
     let mut m = Msg::new(XFRM_MSG_NEWSADINFO, 0, seq, portid, &0u32.to_ne_bytes());
     m.u32(XFRMA_SAD_CNT, cnt);
     let mut h = [0u8; 8];
-    wr_u32(&mut h, 0, 8);
-    wr_u32(&mut h, 4, 1 << 20);
+    wr_u32(&mut h, 0, buckets);
+    wr_u32(&mut h, 4, super::hash::MAX_BUCKETS as u32);
     m.attr(XFRMA_SAD_HINFO, &h);
     m.finish()
 }

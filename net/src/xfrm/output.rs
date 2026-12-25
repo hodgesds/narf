@@ -49,7 +49,7 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use super::device::{DevOffload, XfrmTxOffload, XFRM_DEV_OFFLOAD_OUT, XFRM_DEV_OFFLOAD_PACKET};
 use super::input::{fix_v4, fix_v6};
 use super::policy::XfrmPolicy;
-use super::selector::{addr_any, flow_of, Flow};
+use super::selector::{a4, addr_any, flow_of, v4, Flow};
 use super::state::{Found, XfrmState};
 use super::uapi::*;
 use super::{Mib, NetXfrm};
@@ -216,6 +216,23 @@ pub(crate) fn resolve_for_test(n: &NetXfrm, fl: &Flow) -> Result<Vec<Arc<XfrmSta
     bundle(n, fl, 0)
 }
 
+/// `xfrm_get_saddr`: the address that packets to `daddr` leave from.
+fn get_saddr(net_ns_id: u64, daddr: &XAddr, family: u16) -> Option<XAddr> {
+    if family == AF_INET {
+        let dst = v4(daddr);
+        if crate::iface::is_local_addr_in(net_ns_id, dst) {
+            return Some(*daddr);
+        }
+        let route = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst))?;
+        return Some(a4(route.src.0)).filter(|src| !addr_any(src, AF_INET));
+    }
+    if crate::ipv6::addrs::is_local_in(net_ns_id, daddr) {
+        return Some(*daddr);
+    }
+    let dev = super::device::route_dev(net_ns_id, family, daddr)?;
+    crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, daddr)
+}
+
 /// `xfrm_tmpl_resolve_one`: the SAs for `pol`'s templates, appended to
 /// `xs`; `Err` when a required one is missing (an ACQUIRE went out).
 fn resolve_one(
@@ -230,16 +247,15 @@ fn resolve_one(
         if matches!(t.mode, XFRM_MODE_TUNNEL | XFRM_MODE_BEET) {
             remote = t.id.daddr;
             local = t.saddr;
+            if addr_any(&local, t.encap_family) {
+                local = get_saddr(n.net_ns_id, &remote, t.encap_family).ok_or(())?;
+            }
         }
         match n.state_find(&remote, &local, fl, t, pol, fl.family, pol.if_id) {
             Found::Valid(x) => {
                 if matches!(t.mode, XFRM_MODE_TUNNEL | XFRM_MODE_BEET) {
                     daddr = x.daddr;
-                    saddr = if addr_any(&local, t.encap_family) {
-                        x.saddr
-                    } else {
-                        local
-                    };
+                    saddr = local;
                 }
                 xs.push(x);
             }
