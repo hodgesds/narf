@@ -664,3 +664,69 @@ fn masquerade_restores_answers_only() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netfilter/nat", masquerade_restores_answers_only);
+
+/// What a packet that comes in from "lan" leaves to "wan" as.
+fn masqueraded(ns: &Ns, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+    let ct = {
+        let mut ctx =
+            PktCtx::new_ipv4(HookPoint::PreRouting, "lan", "", &mut packet).with_net_ns(ns.0);
+        if super::nf_dispatch(&mut ctx) != Verdict::Accept {
+            return None;
+        }
+        ctx.ct
+    };
+    let accepted = {
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "lan", "wan", &mut packet)
+            .with_net_ns(ns.0)
+            .with_conntrack(ct);
+        super::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    accepted.then_some(packet)
+}
+
+/// `get_unique_tuple`: a masqueraded flow has its port, or ICMP identifier,
+/// towards its peer for itself as long as it lasts, and no longer.
+fn masquerade_port_ends_with_its_flow() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    const NEIGHBOUR: [u8; 4] = [10, 99, 0, 3];
+    let ns = Ns::new(0x7566_7809);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    let arrives = |packet: &mut Vec<u8>| {
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "wan", "", packet).with_net_ns(ns.0);
+        super::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    let port = |packet: Option<Vec<u8>>| {
+        packet.map_or(0, |packet| u16::from_be_bytes([packet[20], packet[21]]))
+    };
+    let syn = |from: [u8; 4], to: [u8; 4]| masqueraded(&ns, tcp((from, 5000), (to, 80), SYN));
+    kt_assert_eq!(port(syn(REMOTE, SERVER)), 5000);
+    let other = port(syn(NEIGHBOUR, SERVER));
+    kt_assert!(other >= 1024 && other != 5000);
+    // The answers of another server cannot be taken for those.
+    kt_assert_eq!(port(syn(NEIGHBOUR, [198, 51, 100, 2])), 5000);
+    kt_assert_eq!(ns.flows(), 3);
+    // The server refuses the first connection, which ends it.
+    let mut refusal = tcp((SERVER, 80), (PUBLIC, 5000), RST | ACK);
+    kt_assert!(arrives(&mut refusal));
+    kt_assert_eq!(&refusal[16..20], &REMOTE[..]);
+    kt_assert_eq!(ns.flows(), 2);
+    kt_assert_eq!(port(syn([10, 99, 0, 4], SERVER)), 5000);
+
+    // Two hosts ping with one identifier.
+    let ping = |from: [u8; 4]| masqueraded(&ns, icmp(from, SERVER, 8, 7, b"data"));
+    let (Some(first), Some(second)) = (ping(REMOTE), ping(NEIGHBOUR)) else {
+        return TestResult::Fail("a ping did not get through");
+    };
+    let id = |packet: &[u8]| u16::from_be_bytes([packet[24], packet[25]]);
+    kt_assert_eq!(id(&first), 7);
+    kt_assert!(id(&second) != 7);
+    kt_assert_eq!(crate::pkt::ip_checksum(&second[20..]), 0);
+    let mut pong = icmp(SERVER, PUBLIC, 0, id(&second), b"data");
+    kt_assert!(arrives(&mut pong));
+    kt_assert_eq!(&pong[16..20], &NEIGHBOUR[..]);
+    kt_assert_eq!(id(&pong), 7);
+    kt_assert_eq!(crate::pkt::ip_checksum(&pong[20..]), 0);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/nat", masquerade_port_ends_with_its_flow);

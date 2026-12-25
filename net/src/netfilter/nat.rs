@@ -7,25 +7,28 @@
 //! `(src_ip, src_port) → (nat_src_ip, nat_src_port)`; ingress
 //! (PRE_ROUTING) restores the original when a reply matches.
 //!
+//! There is no table of mappings: the mapping is the reply tuple of the tracked
+//! flow. A port is in use while the table has a flow whose answers come to it
+//! from the same peer, and free as soon as that flow is gone.
+//!
 //! Linux ref: `net/netfilter/nf_nat_core.c:get_unique_tuple()` and
 //! `net/netfilter/nf_nat_masquerade.c`.
 
-use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::conntrack::{self, Conntrack, CtState};
 use super::{
-    conntrack, parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Verdict, IPV4_OFF_DST, IPV4_OFF_SRC,
-    L4_OFF_DPORT, L4_OFF_SPORT,
+    HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST, IPV4_OFF_SRC, L4_OFF_DPORT,
+    L4_OFF_SPORT,
 };
 
-/// First port in the NAT ephemeral range — matches Linux's default
-/// `net.ipv4.ip_local_port_range` lower bound.
-pub const NAT_PORT_RANGE_LO: u16 = 32768;
-pub const NAT_PORT_RANGE_HI: u16 = 60999;
+/// `NF_NAT_MAX_ATTEMPTS`: how many ports in a row are tried before the search
+/// begins somewhere else, for half as many.
+const MAX_ATTEMPTS: u32 = 128;
 
 /// One masquerade rule. Stage-3: a single-source-CIDR rule per iface.
 #[derive(Clone, Debug)]
@@ -53,26 +56,12 @@ impl MasqRule {
     }
 }
 
-/// Egress-map key: `(nat_src_ip, nat_src_port, proto)`.
-type EgressKey = ([u8; 4], u16, u8);
-/// A rewritten source endpoint: `(src_ip, src_port)`.
-type Endpoint = ([u8; 4], u16);
-
-/// NAT mapping table. Keys are `(iface_ip, nat_port, proto)`; values
-/// are `(orig_src_ip, orig_src_port)`. On the way back the flow itself
-/// ([`super::conntrack::CtRef`]) says what the original was.
+/// The masquerade rules of a network namespace.
 #[derive(Debug)]
 pub struct Nat {
     rules: IrqSafeSpinLock<Vec<MasqRule>>,
-    /// Whether `rules` holds any.
+    /// Whether `rules` holds any, or did.
     has_rules: AtomicBool,
-    /// `(nat_src_ip, nat_src_port, proto) → (orig_src_ip, orig_src_port)`.
-    egress_map: IrqSafeSpinLock<BTreeMap<EgressKey, Endpoint>>,
-    /// Conntrack id → allocated `(nat_src_ip, nat_src_port)` so the
-    /// same flow always rewrites consistently.
-    by_ct: IrqSafeSpinLock<BTreeMap<u64, Endpoint>>,
-    /// Next port to try when allocating.
-    next_port: AtomicU16,
 }
 
 impl Default for Nat {
@@ -86,9 +75,6 @@ impl Nat {
         Self {
             rules: IrqSafeSpinLock::new(Vec::new()),
             has_rules: AtomicBool::new(false),
-            egress_map: IrqSafeSpinLock::new(BTreeMap::new()),
-            by_ct: IrqSafeSpinLock::new(BTreeMap::new()),
-            next_port: AtomicU16::new(NAT_PORT_RANGE_LO),
         }
     }
 
@@ -99,11 +85,10 @@ impl Nat {
         self.has_rules.store(true, Ordering::Release);
     }
 
-    /// Remove a masquerade rule by iface name.
+    /// Remove a masquerade rule by iface name. The flows it translated go on, and
+    /// so does tracking for them.
     pub fn masquerade_remove(&self, iface: &str) {
-        let mut rules = self.rules.lock();
-        rules.retain(|r| r.iface != iface);
-        self.has_rules.store(!rules.is_empty(), Ordering::Release);
+        self.rules.lock().retain(|r| r.iface != iface);
     }
 
     /// Whether any flow may need translating, which takes connection
@@ -121,61 +106,11 @@ impl Nat {
             .cloned()
     }
 
-    /// Allocate a NAT port. Walks `(iface_ip, port, proto)` from the
-    /// next-port cursor; the first slot that isn't currently mapped
-    /// wins. Returns `None` if every port in the range is in use
-    /// (catastrophic — port pressure).
-    fn allocate_port(&self, iface_ip: [u8; 4], proto: u8, original_port: u16) -> Option<u16> {
-        let map = self.egress_map.lock();
-        // First, try `original_port` itself (preserve when possible).
-        if !map.contains_key(&(iface_ip, original_port, proto)) {
-            return Some(original_port);
-        }
-        drop(map);
-        let span = (NAT_PORT_RANGE_HI - NAT_PORT_RANGE_LO + 1) as u32;
-        let start = self.next_port.load(Ordering::Acquire);
-        for i in 0..span {
-            let p =
-                NAT_PORT_RANGE_LO + ((start as u32 - NAT_PORT_RANGE_LO as u32 + i) % span) as u16;
-            let map = self.egress_map.lock();
-            if !map.contains_key(&(iface_ip, p, proto)) {
-                drop(map);
-                self.next_port.store(p.wrapping_add(1), Ordering::Release);
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    /// Install an egress mapping.
-    fn insert_mapping(
-        &self,
-        ct_id: u64,
-        iface_ip: [u8; 4],
-        nat_port: u16,
-        orig_src: [u8; 4],
-        orig_port: u16,
-        proto: u8,
-    ) {
-        self.egress_map
-            .lock()
-            .insert((iface_ip, nat_port, proto), (orig_src, orig_port));
-        self.by_ct.lock().insert(ct_id, (iface_ip, nat_port));
-    }
-
-    /// Look up the NAT mapping for an outbound conntrack id.
-    pub fn lookup_ct(&self, ct_id: u64) -> Option<([u8; 4], u16)> {
-        self.by_ct.lock().get(&ct_id).copied()
-    }
-
     /// Wipe NAT state. Test-only.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
         self.rules.lock().clear();
         self.has_rules.store(false, Ordering::Release);
-        self.egress_map.lock().clear();
-        self.by_ct.lock().clear();
-        self.next_port.store(NAT_PORT_RANGE_LO, Ordering::Relaxed);
     }
 
     /// Snapshot all rules (smoke instrumentation).
@@ -435,85 +370,104 @@ fn rewrite_dst_port(packet: &mut [u8], new_port: u16) {
     }
 }
 
+/// `icmp_manip_pkt`: update the identifier of an ICMP query and the checksum.
+fn rewrite_icmp_id(packet: &mut [u8], new_id: u16) {
+    let Some(l4_off) = l4_rewrite_offset(packet) else {
+        return;
+    };
+    let icmp = &mut packet[l4_off..];
+    if icmp.len() < 8 {
+        return;
+    }
+    let sum = u16::from_be_bytes([icmp[2], icmp[3]]);
+    let old_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+    let sum = csum_incremental(sum, old_id, new_id);
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    icmp[4..6].copy_from_slice(&new_id.to_be_bytes());
+}
+
 // ── Hooks ───────────────────────────────────────────────────────────
 
-/// Whether `proto` has ports to translate with the address.
-fn has_ports(proto: u8) -> bool {
-    matches!(L4Proto::from_u8(proto), L4Proto::Tcp | L4Proto::Udp)
+/// `get_unique_tuple` and `nf_nat_l4proto_unique_tuple`: what the answers look
+/// like to the flow that begins with a packet of `original` when that leaves
+/// from `source`. It keeps its port, or ICMP identifier, unless the answers
+/// could then not be told from those of another flow in `table`. `None` when no
+/// free one was found.
+fn unique_reply(table: &Conntrack, original: &Tuple, source: [u8; 4]) -> Option<Tuple> {
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    // Its `dst_port` is the port, or for ICMP the identifier.
+    let mut reply = original.invert();
+    reply.dst_ip = source;
+    if !table.is_taken(&reply, original, now) {
+        return Some(reply);
+    }
+    let (least, count) = match (L4Proto::from_u8(original.proto), reply.dst_port) {
+        (L4Proto::Icmp, _) => (0, 65_536),
+        // A server may go by whether a port is a privileged one.
+        (L4Proto::Tcp | L4Proto::Udp, 0..=511) => (1, 511),
+        (L4Proto::Tcp | L4Proto::Udp, 512..=1023) => (600, 424),
+        (L4Proto::Tcp | L4Proto::Udp, _) => (1024, 64_512),
+        // Only its addresses tell such a flow from others.
+        (L4Proto::Other(_), _) => return None,
+    };
+    let mut attempts = MAX_ATTEMPTS;
+    while attempts >= 8 {
+        let from = u32::from(crate::ip_output::get_random_u16());
+        for n in 0..attempts {
+            reply.dst_port = (least + (from + n) % count) as u16;
+            if !table.is_taken(&reply, original, now) {
+                return Some(reply);
+            }
+        }
+        attempts /= 2;
+    }
+    None
 }
 
 /// POST_ROUTING hook: source-NAT outgoing flows matching a masquerade
-/// rule. Allocates a NAT port if this is the first packet of the flow,
-/// rewrites `(src_ip, src_port)`, records the mapping, and updates the
-/// flow's reply tuple so tracking can find the flow on the way back.
-/// Packets of no flow, and the answers in one, stay as they are
-/// (`nf_nat_inet_fn`).
+/// rule. The first packet of a flow finds it a port that is free and notes
+/// that in the flow's reply tuple, by which tracking knows the answers; the
+/// flow keeps it as long as it lasts, whatever becomes of the rule. Packets of
+/// no flow, and the answers in one, stay as they are (`nf_nat_inet_fn`).
 pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
     let Some(ct) = ctx.ct.as_ref().filter(|ct| !ct.is_reply()) else {
         return Verdict::Accept;
     };
-    let tuple = match parse_tuple_ipv4(ctx.packet()) {
-        Some(t) => t,
-        None => return Verdict::Accept,
-    };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
-    };
-    let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
-    let rule = match nat.lookup_rule(ctx.iface_out, tuple.src_ip) {
-        Some(r) => r,
-        None => return Verdict::Accept,
-    };
-    let id = ct.id();
-
-    // Already NAT'd? Reuse mapping.
-    if let Some((nat_ip, nat_port)) = nat.lookup_ct(id) {
-        rewrite_src_ip(ctx.packet_mut(), nat_ip);
-        if has_ports(tuple.proto) {
-            rewrite_src_port(ctx.packet_mut(), nat_port);
+    let (original, _) = ct.tuples();
+    if ct.is_unconfirmed() {
+        let namespace = match ctx.net_ns_id {
+            0 => None,
+            id => match super::namespace::lookup(id) {
+                None => return Verdict::Accept,
+                namespace => namespace,
+            },
+        };
+        let nat = namespace.as_ref().map_or(&NAT, |ns| &ns.nat);
+        let table = namespace
+            .as_ref()
+            .map_or(conntrack::ct(), |ns| &ns.conntrack);
+        if let Some(rule) = nat.lookup_rule(ctx.iface_out, original.src_ip) {
+            let Some(reply) = unique_reply(table, &original, rule.iface_ip) else {
+                return Verdict::Drop; // port pressure
+            };
+            ct.set_reply(reply);
         }
+    }
+    // `nf_nat_packet`: the source is what the answers go to.
+    let (_, reply) = ct.tuples();
+    if reply == original.invert() {
         return Verdict::Accept;
     }
-    // `nf_nat_setup_info`: a flow keeps the addresses it began with.
-    if !ct.is_unconfirmed() || ct.state() != conntrack::CtState::New {
-        return Verdict::Accept;
-    }
-
-    // Allocate a NAT port for this flow.
-    let nat_port = if has_ports(tuple.proto) {
-        match nat.allocate_port(rule.iface_ip, tuple.proto, tuple.src_port) {
-            Some(p) => p,
-            None => return Verdict::Drop, // port pressure
+    let related = ct.state() == CtState::Related;
+    let packet = ctx.packet_mut();
+    rewrite_src_ip(packet, reply.dst_ip);
+    // An ICMP error about the flow has no port or identifier of its own.
+    if !related {
+        match L4Proto::from_u8(original.proto) {
+            L4Proto::Tcp | L4Proto::Udp => rewrite_src_port(packet, reply.dst_port),
+            L4Proto::Icmp => rewrite_icmp_id(packet, reply.dst_port),
+            L4Proto::Other(_) => {}
         }
-    } else {
-        tuple.src_port
-    };
-    nat.insert_mapping(
-        id,
-        rule.iface_ip,
-        nat_port,
-        tuple.src_ip,
-        tuple.src_port,
-        tuple.proto,
-    );
-
-    // Update the reply tuple before the flow gets into the table, so that
-    // the answers find it.
-    let mut reply = tuple.invert();
-    reply.dst_ip = rule.iface_ip;
-    if has_ports(tuple.proto) {
-        reply.dst_port = nat_port;
-    }
-    ct.flow().lock().set_nat_reply(reply);
-
-    // Rewrite the packet in place.
-    rewrite_src_ip(ctx.packet_mut(), rule.iface_ip);
-    if has_ports(tuple.proto) {
-        rewrite_src_port(ctx.packet_mut(), nat_port);
     }
     Verdict::Accept
 }
@@ -525,19 +479,20 @@ pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
         return Verdict::Accept;
     };
     // An error about the flow is not the flow's own packet.
-    if ct.state() == conntrack::CtState::Related {
+    if ct.state() == CtState::Related {
         return Verdict::Accept;
     }
-    let (original, reply) = {
-        let flow = ct.flow().lock();
-        (flow.original, flow.reply)
-    };
-    if reply == original.invert() {
+    let (original, reply) = ct.tuples();
+    let answer = original.invert();
+    if reply == answer {
         return Verdict::Accept;
     }
-    rewrite_dst_ip(ctx.packet_mut(), original.src_ip);
-    if has_ports(original.proto) {
-        rewrite_dst_port(ctx.packet_mut(), original.src_port);
+    let packet = ctx.packet_mut();
+    rewrite_dst_ip(packet, answer.dst_ip);
+    match L4Proto::from_u8(original.proto) {
+        L4Proto::Tcp | L4Proto::Udp => rewrite_dst_port(packet, answer.dst_port),
+        L4Proto::Icmp => rewrite_icmp_id(packet, answer.dst_port),
+        L4Proto::Other(_) => {}
     }
     Verdict::Accept
 }

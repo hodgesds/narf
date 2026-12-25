@@ -5707,18 +5707,16 @@ kernel_test_in!("net/netfilter", smoke_ct_lru_evicts_oldest_at_capacity);
 fn smoke_nat_masquerade_rewrites_egress() -> TestResult {
     use crate::netfilter::{
         __reset_all_for_test, conntrack,
-        nat::{nat, nat_masquerade_add, snat_postrouting},
-        HookPoint, PktCtx, Verdict,
+        nat::{nat_masquerade_add, snat_postrouting},
+        HookPoint, PktCtx, Tuple, Verdict,
     };
     __reset_all_for_test();
     nat_masquerade_add("eth0", [10, 0, 0, 0], 24, [203, 0, 113, 7]);
     let mut packet = nf_build_tcp([10, 0, 0, 5], [198, 51, 100, 1], 1234, 80, 0x02);
-    let ct_id;
     let v;
     {
         let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "", "eth0", &mut packet);
         v = conntrack::tracked(&mut ctx, snat_postrouting);
-        ct_id = ctx.conntrack_id();
     }
     if v != Verdict::Accept {
         return TestResult::Fail("verdict should be Accept");
@@ -5731,9 +5729,15 @@ fn smoke_nat_masquerade_rewrites_egress() -> TestResult {
     if new_sport == 0 {
         return TestResult::Fail("src port should not be 0");
     }
-    let ct_id = ct_id.expect("ct id");
-    if nat().lookup_ct(ct_id).is_none() {
-        return TestResult::Fail("NAT mapping not recorded");
+    let answer = Tuple {
+        src_ip: [198, 51, 100, 1],
+        dst_ip: new_src,
+        src_port: 80,
+        dst_port: new_sport,
+        proto: 6,
+    };
+    if conntrack::ct().lookup(&answer).is_none() {
+        return TestResult::Fail("the answers do not find the flow");
     }
     TestResult::Pass
 }

@@ -122,8 +122,16 @@ impl CtRef {
         self.unconfirmed
     }
 
-    pub(super) fn flow(&self) -> &Flow {
-        &self.flow
+    /// The tuples of the flow: of its first packet, and of the answers to it.
+    pub(super) fn tuples(&self) -> (Tuple, Tuple) {
+        let flow = self.flow.lock();
+        (flow.original, flow.reply)
+    }
+
+    /// `nf_conntrack_alter_reply`: the answers look like `reply`. Only while the
+    /// table does not have the flow yet.
+    pub(super) fn set_reply(&self, reply: Tuple) {
+        self.flow.lock().reply = reply;
     }
 }
 
@@ -179,12 +187,6 @@ impl ConntrackEntry {
             expires_at_ns: now_ns + timeout_ns(timeout),
             rests: 0,
         }
-    }
-
-    /// Rewrite `reply` after NAT has decided what the masqueraded
-    /// reply tuple looks like.
-    pub fn set_nat_reply(&mut self, reply: Tuple) {
-        self.reply = reply;
     }
 
     /// `nf_conntrack_udp_packet`: a flow is a stream when its responder has
@@ -394,6 +396,18 @@ impl Conntrack {
         if self.tracking.load(Ordering::Relaxed) && self.tracking.swap(false, Ordering::Relaxed) {
             self.rests.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// `nf_nat_used_tuple_new`: whether `reply` is already a tuple of another flow
+    /// than the one that begins with a packet of `original`. Two first packets of
+    /// that one at once are no clash: they get the same tuples, and share the
+    /// flow ([`confirm`]).
+    pub(super) fn is_taken(&self, reply: &Tuple, original: &Tuple, now_ns: u64) -> bool {
+        let Some(known) = self.find(reply, now_ns) else {
+            return false;
+        };
+        let known = known.lock().original;
+        known != *original
     }
 
     /// `nf_ct_kill`: forget flow `id`. `false` when it was gone already.

@@ -1939,8 +1939,10 @@ where it may begin no flow, and where its transport header is no good
 (`tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`), which on the way in
 includes a wrong checksum unless `nf_conntrack_checksum` is 0. A checksum summed
 up here is not summed up again. Address translation leaves packets without a flow
-alone, and translates back only answers in the flow. A UDP flow is a stream, with
-the longer timeout and assured, once it goes on two seconds after it began and an
+alone, and translates back only answers in the flow. The mapping is the flow's
+reply tuple, so a port or ICMP identifier is taken as long as the flow lasts and
+towards its peer alone (`get_unique_tuple`). A UDP flow is a stream, with the
+longer timeout and assured, once it goes on two seconds after it began and an
 answer was seen. A protocol without a tracker of its own, SCTP and GRE included,
 has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
