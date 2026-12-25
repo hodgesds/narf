@@ -772,7 +772,7 @@ fn handle_arp_input(
     let Some(arp) = parse_arp(body) else { return };
     if !matches!(arp.op, ARP_OP_REQUEST | ARP_OP_REPLY)
         || arp.tpa[0] & 0xf0 == 0xe0
-        || arp.tpa[0] == 127
+        || (arp.tpa[0] == 127 && !narf_lib::sysctl::ipv4::route_localnet(iface_name.unwrap_or("")))
     {
         return;
     }
@@ -789,7 +789,10 @@ fn handle_arp_input(
     // Two ports on the same LAN can receive each other's ARP broadcasts.
     // With accept_local off, a request carrying our own source address
     // must not create a neighbour or elicit a reply. DAD uses a zero source.
-    if arp.op == ARP_OP_REQUEST && arp.spa != [0; 4] && iface::is_local_addr_in(net_ns_id, arp.spa)
+    if arp.op == ARP_OP_REQUEST
+        && arp.spa != [0; 4]
+        && iface::is_local_addr_in(net_ns_id, arp.spa)
+        && !narf_lib::sysctl::ipv4::accept_local(&dev.name)
     {
         return;
     }
@@ -923,7 +926,8 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             // `ip_route_input_slow` → `martian_source` /
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
-            if crate::ip_local::is_loopback_martian(iface_in, ip.src_ip, ip.dst_ip) {
+            let (src, dst) = (ip.src_ip, ip.dst_ip);
+            if crate::ip_local::is_martian(net_ns_id, iface_in, src, dst, ip.protocol) {
                 return;
             }
             if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {

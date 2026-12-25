@@ -2746,6 +2746,9 @@ views and IRQ access use the authoritative locked rows; allocation failure
 disables the optional view without failing the futex operation. Retired views
 cannot retain mapped-file or device lifetimes. VMA backing/guard validation and
 private-futex keying remain independent of this optional lookup view.
+A word in System V shared memory is keyed by the segment and the offset in it,
+through every attachment: `move_pages` may give the segment's page another frame,
+and the futex stays the same one.
 
 Classic `FUTEX_WAIT` returns `EAGAIN` when the user word no longer equals the
 expected value; a stale wait is never reported as a successful wake.

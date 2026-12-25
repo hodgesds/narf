@@ -26,13 +26,17 @@ fn ethernet(own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
     frame
 }
 fn receive_packet(own: [u8; 6], peer: [u8; 6], key: u8, pn: u64, wcid: u16) -> Vec<u8> {
+    let msdu = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 0, 0, 20];
+    receive_msdu(own, peer, key, pn, wcid, &msdu)
+}
+fn receive_msdu(own: [u8; 6], peer: [u8; 6], key: u8, pn: u64, wcid: u16, msdu: &[u8]) -> Vec<u8> {
     let mut header = vec![0; 24];
     header[0] = 8;
     header[1] = 0x41;
     header[4..10].copy_from_slice(&own);
     header[10..16].copy_from_slice(&peer);
     header[16..22].copy_from_slice(&own);
-    let mut body = vec![0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 0, 0, 20];
+    let mut body = msdu.to_vec();
     let cipher = ccmp::protect(
         &super::super::ap_crypto::Ccm,
         &header,
@@ -240,6 +244,73 @@ kernel_test_in!(
     mt76_ap_goes_on_after_a_frame_its_client_does_not_acknowledge
 );
 
+/// `ieee80211_lost_packet`: 50 frames in a row without an acknowledgement
+/// are reported once, an acknowledged one starts the count again, and every
+/// failed one counts for the station.
+fn packet_loss() -> Result<(), &'static str> {
+    let (mut session, fixture, mac) = authorized()?;
+    let frame = ethernet(fixture.radio.mac(), mac);
+    let send =
+        |session: &mut NativeSession, status: u8, count: usize| -> Result<Vec<u32>, &'static str> {
+            session.backend.completion_status = status;
+            let mut reports = Vec::new();
+            for _ in 0..count {
+                let step = session
+                    .step_ap_network(Some(&frame))
+                    .map_err(|_| "AP TX of a counted frame")?;
+                if !step.transmitted {
+                    return Err("a counted frame was not sent");
+                }
+                session
+                    .step_ap_network(None)
+                    .map_err(|_| "AP retirement of a counted frame")?;
+                while let Some(event) = session
+                    .pop_ap_event()
+                    .map_err(|_| "AP events after a counted frame")?
+                {
+                    match event.event {
+                        super::super::ApEvent::PacketLoss { peer, packets } if peer == mac => {
+                            reports.push(packets);
+                        }
+                        _ => return Err("an event other than the station's packet loss"),
+                    }
+                }
+            }
+            Ok(reports)
+        };
+    if !send(&mut session, 0, 1)?.is_empty()
+        || !send(&mut session, 1, 49)?.is_empty()
+        || !send(&mut session, 0, 1)?.is_empty()
+    {
+        return Err("packet loss reported below its threshold");
+    }
+    // More than `STA_LOST_PKT_TIME` after the last acknowledged frame.
+    let later = session.backend.ticks.get() + 2_000_000_000;
+    session.backend.ticks.set(later);
+    if !send(&mut session, 1, 49)?.is_empty() {
+        return Err("an acknowledged frame did not start the count again");
+    }
+    if send(&mut session, 1, 1)? != [50] || !send(&mut session, 1, 49)?.is_empty() {
+        return Err("50 lost frames were not reported once");
+    }
+    let failed = session
+        .ap_owner
+        .as_ref()
+        .and_then(|owner| owner.peers.get(mac))
+        .map(|peer| peer.tx.failed);
+    if failed != Some(49 + 50 + 49) {
+        return Err("the station's failed frames were not counted");
+    }
+    Ok(())
+}
+fn mt76_ap_reports_a_station_that_loses_its_frames() -> TestResult {
+    packet_loss().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ap",
+    mt76_ap_reports_a_station_that_loses_its_frames
+);
+
 /// `__ieee80211_subif_start_xmit`: a frame that no station of the BSS can
 /// take is dropped, and the one behind it is sent.
 fn undeliverable() -> Result<(), &'static str> {
@@ -250,12 +321,13 @@ fn undeliverable() -> Result<(), &'static str> {
     let unknown = ethernet(own, [2, 0x99, 0, 0, 0, 1]);
     let mut group_source = good.clone();
     group_source[6] |= 1;
-    let mut llc = good.clone();
-    llc[12..14].copy_from_slice(&[0, 38]);
+    // The length of an 802.3 frame, and nothing behind it.
+    let mut empty = good[..14].to_vec();
+    empty[12..14].copy_from_slice(&[0, 0]);
     let mut eapol = good.clone();
     eapol[12..14].copy_from_slice(&[0x88, 0x8e]);
     let sent = session.backend.frames.len();
-    for frame in [&unknown, &group_source, &llc, &eapol] {
+    for frame in [&unknown, &group_source, &empty, &eapol] {
         let step = session
             .step_ap_network(Some(frame))
             .map_err(|_| "an undeliverable frame failed the AP")?;
@@ -281,6 +353,68 @@ kernel_test_in!(
     "drivers/wireless/mt7921/ap",
     mt76_ap_drops_frames_that_no_station_takes
 );
+
+/// `ieee80211_build_hdr` and `ieee80211_data_to_8023_exthdr`: an 802.3 frame
+/// goes out with its own LLC header and comes in with its length.
+fn length_framed() -> Result<(), &'static str> {
+    let (mut session, fixture, mac) = authorized()?;
+    let own = fixture.radio.mac();
+    let llc = [0x42, 0x42, 3, 0, 0, 0, 0, 0];
+    let mut stp = mac.to_vec();
+    stp.extend_from_slice(&own);
+    stp.extend_from_slice(&[0, 8]);
+    stp.extend_from_slice(&llc);
+    let mut ipx = mac.to_vec();
+    ipx.extend_from_slice(&own);
+    ipx.extend_from_slice(&[0x81, 0x37, 1, 2, 3, 4]);
+    let ipx_msdu = [0xaa, 0xaa, 3, 0, 0, 0xf8, 0x81, 0x37, 1, 2, 3, 4];
+    let mut replay = ReplayWindow::default();
+    for (frame, msdu) in [(&stp, &llc[..]), (&ipx, &ipx_msdu[..])] {
+        let step = session
+            .step_ap_network(Some(frame))
+            .map_err(|_| "AP TX of an 802.3 frame")?;
+        if !step.transmitted {
+            return Err("an 802.3 frame was not sent");
+        }
+        let wire = &session.backend.frames.last().ok_or("AP 802.3 wire")?.1;
+        let mut cipher = wire[24..].to_vec();
+        let clear = ccmp::unprotect(
+            &super::super::ap_crypto::Ccm,
+            &wire[..24],
+            &[17; 16],
+            0,
+            false,
+            &mut replay,
+            &mut cipher,
+        )
+        .map_err(|_| "AP 802.3 CCMP proof")?;
+        if clear[..] != *msdu {
+            return Err("an 802.3 frame went out with another LLC header");
+        }
+        session
+            .step_ap_network(None)
+            .map_err(|_| "AP retirement of an 802.3 frame")?;
+    }
+    session
+        .backend
+        .packets
+        .push_back(receive_msdu(own, mac, 17, 1, 1, &llc));
+    let step = session
+        .step_ap_network(None)
+        .map_err(|_| "AP RX of an 802.3 frame")?;
+    let mut expected = own.to_vec();
+    expected.extend_from_slice(&mac);
+    expected.extend_from_slice(&[0, 8]);
+    expected.extend_from_slice(&llc);
+    if step.received != vec![expected] {
+        return Err("a received 802.3 frame lost its length or LLC header");
+    }
+    Ok(())
+}
+fn mt76_ap_carries_802_3_frames() -> TestResult {
+    length_framed().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+kernel_test_in!("drivers/wireless/mt7921/ap", mt76_ap_carries_802_3_frames);
 
 fn pending_key() -> Result<(), &'static str> {
     for revoke in [false, true] {

@@ -575,6 +575,7 @@ pub fn capture() {
 // `usb-serial-pm`), Device gains `pstore` (after `psmouse-extensions`).
 // DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
 // PostCore (before `cpu-idle`), PostCore drops `syscore-ops`.
+// DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -858,6 +859,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd64-edac",
         "igen6-edac",
         "pvpanic-acpi",
+        "vmgenid",
         "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",

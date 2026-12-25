@@ -1824,6 +1824,8 @@ pub(crate) fn forget_configuration(name: &str) {
     crate::ipv6::route::remove_interface(name);
     crate::ipv6::ndp::remove_interface(name);
     crate::ipv6_stack::remove_interface(name);
+    // `inetdev_destroy`: the `conf` values go with the device.
+    narf_lib::sysctl::ipv4::forget_device_conf(name);
 }
 
 /// Take the device `name` off the interface list (`unlist_netdevice`) and end
@@ -5194,17 +5196,28 @@ pub fn get_addrs(iface_name: &str) -> alloc::vec::Vec<(crate::ipv4::Ipv4Addr, u8
 /// This is the `inet_addr_type_table() == RTN_LOCAL` test that `__inet_bind`
 /// (`net/ipv4/af_inet.c:494`) and the loopback-delivery decision need.
 pub fn is_local_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
-    if ip[0] == 127 {
+    ip[0] == 127 || is_configured_addr_in(net_ns_id, ip)
+}
+
+/// `inet_lookup_ifaddr_rcu`: `ip` is configured on an interface of
+/// `net_ns_id`. Of 127.0.0.0/8 that is only what `lo` has been given.
+pub(crate) fn is_configured_addr_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
+    // Asked of the source of every received packet: nothing is copied unless
+    // the address is somebody's.
+    let on_loopback = NAMESPACE_LOOPBACKS
+        .lock()
+        .get(&net_ns_id)
+        .is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip));
+    if on_loopback {
         return true;
     }
-    if namespace_loopback(net_ns_id).is_some_and(|lo| lo.ipv4.iter().any(|(a, _)| *a == ip)) {
-        return true;
-    }
-    snapshot_all_in(net_ns_id).iter().any(|i| {
-        i.ipv4 == ip
-            || crate::ifaddr::iface_addrs(&i.name)
-                .iter()
-                .any(|a| a.addr.0 == ip)
+    let holders = crate::ifaddr::holders(crate::ipv4::Ipv4Addr(ip));
+    let g = IFACES.lock();
+    g.as_ref().is_some_and(|ifaces| {
+        ifaces
+            .iter()
+            .filter(|e| e.net_ns_id == net_ns_id)
+            .any(|e| e.ipv4 == ip || holders.contains(&e.name))
     })
 }
 

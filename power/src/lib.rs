@@ -459,6 +459,8 @@ pub fn register_initcalls() {
     // s2idle resume. Registration only — no AML is evaluated here.
     narf_init::register(Stage::Late, "power-battery-ac-resume", || {
         resume::install_resume_hook();
+        // The random pool's, on the same occasion.
+        resume::install_random_hook();
         InitResult::Ok
     });
     // ACPI battery / thermal-zone / AC adapter discovery. These walk

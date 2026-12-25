@@ -16,8 +16,9 @@
 //! files after mapping, create a socket on a stdio fd, or
 //! split a shared group across two objects. The mapped-file
 //! seams execute for real in [`crate::mapped_exec`]; the
-//! remaining production seams (fork/stdio/signals/resume)
-//! plug in behind [`RestoreBackend`] without changing the
+//! production backend ([`crate::production`]) implements
+//! [`RestoreBackend`] for real (fork/stdio/signals/resume)
+//! without changing the
 //! contract enforced here:
 //!
 //! - the plan is re-validated before any backend call, so a

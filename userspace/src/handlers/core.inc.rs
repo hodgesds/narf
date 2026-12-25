@@ -15499,6 +15499,14 @@ pub fn __test_set_clear_child_tid_scoped(task_id_raw: u64, uaddr: u64, futex_nam
     );
 }
 
+/// Test-only: take the clear_child_tid slot of a task and return the key that its
+/// exit would have woken.
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn __test_take_clear_child_tid_key(task_id_raw: u64) -> Option<FutexKey> {
+    take_clear_child_tid(task_id_raw).map(|entry| entry.shared_key)
+}
+
 /// Test-only: the namespace a SHARED futex op on a PRIVATE mapping of the mm
 /// whose private namespace is `private_ns` is keyed under.
 #[doc(hidden)]
@@ -16606,7 +16614,15 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // clear_child_tid futex word after the slot is reaped.
     let child_ctid_space = Arc::downgrade(&child_as);
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
-    let child_ctid_shared_key = clear_child_tid_shared_key(&child_as, ca.child_tid);
+    // The child's System V attachments are recorded further down
+    // (`shm_fork_process`), so a shared word is asked for in the parent, where it
+    // is the same object.
+    let parent_ctid_key = clear_child_tid_shared_key(&parent_as, ca.child_tid);
+    let child_ctid_shared_key = if futex_ns_is_mm_scoped(parent_ctid_key.namespace) {
+        clear_child_tid_shared_key(&child_as, ca.child_tid)
+    } else {
+        parent_ctid_key
+    };
     // A new thread joins the group — bump `signal->live` BEFORE the
     // child is spawned/enqueued. Under SMP another CPU can pick up and
     // EXIT the child the instant it's runnable; a not-yet-counted first
@@ -25044,6 +25060,9 @@ struct ShmAttachment {
     /// Original address passed to `shmdt`. `SHM_REMAP` may punch this mapping
     /// into fragments, which remain one logical attachment.
     base: u64,
+    /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
+    /// an attachment that `mremap` made of the middle of another.
+    offset: u64,
     fragments: alloc::vec::Vec<(u64, u64)>,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
     /// transaction mutates page tables. The per-address-space SysV mapping
@@ -25296,9 +25315,6 @@ fn shm_mapping_transaction(as_key: u64) -> alloc::sync::Arc<narf_lib::sync::IrqS
         .clone()
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
 /// `ns->shm_rmid_forced` (`/proc/sys/kernel/shm_rmid_forced`): with it set,
 /// `shm_close` destroys a segment whose last attachment goes away even
 /// though nothing called IPC_RMID (`shm_mark_orphan` → `shm_destroy`), so a
@@ -25334,7 +25350,11 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
     }
 }
 
-/// `shm_nattch`.
+/// Mirror Linux `shm_open` across fork. A separate address space gets one
+/// additional logical attachment for every inherited mapping; `CLONE_VM`
+/// merely adds another process owner of the same mm and does not change
+/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
+/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
 fn shm_fork_process(
     parent_as: &Arc<AddressSpace>,
     child_as: &Arc<AddressSpace>,
@@ -25357,6 +25377,7 @@ fn shm_fork_process(
         return;
     }
 
+    let absent = crate::mapped_file::dont_fork_ranges(child_key);
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -25367,7 +25388,12 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .map(|entry| (*base, entry))
+                    .filter_map(|mut entry| {
+                        for &(start, len) in &absent {
+                            shm_clip_attachment_prepared(&mut entry, start, start + len);
+                        }
+                        (!entry.fragments.is_empty()).then_some((*base, entry))
+                    })
                     .collect::<alloc::vec::Vec<_>>()
             })
             .collect();
@@ -25378,11 +25404,17 @@ fn shm_fork_process(
         }
         inherited
     };
+    // `__shm_open`: the parent is the last to operate on the segment.
+    let caller = current_task_id();
+    let lpid = task_to_pid_raw(caller).unwrap_or(caller);
+    let now = shm_now_seconds();
     let mut segments = SHM_SEGMENTS.lock();
     let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
     for (_, attachment) in inherited {
         if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
             seg.nattch = seg.nattch.saturating_add(1);
+            seg.lpid = lpid;
+            seg.atime = now;
         }
     }
 }
@@ -25611,6 +25643,31 @@ fn shm_attachment_covers(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     false
 }
 
+/// What the System V attachment at `uaddr` shows: the segment, by the handle of
+/// its backing, which is given once, and the byte of it. For
+/// [`futex_shared_key_in`], where Linux has the inode of `shm_file_data::file`.
+/// An attachment that a running `mremap` is about to publish counts where there
+/// is no other.
+fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
+    let (object, offset) = {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let attachment = attachments
+            .as_ref()?
+            .as_slice(as_key)
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .filter(|attachment| shm_attachment_covers(attachment, uaddr, uaddr + 1))
+            .min_by_key(|attachment| attachment.pending_mremap.is_some())?;
+        (
+            (attachment.ipc_ns, attachment.shmid),
+            attachment.offset + (uaddr - attachment.base),
+        )
+    };
+    let segments = SHM_SEGMENTS.lock();
+    let segment = segments.as_ref()?.get(&object)?;
+    Some((segment.handle, offset))
+}
+
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
     attachment.fragments.iter().any(|&(base, len)| {
         let end = base.saturating_add(len);
@@ -25828,7 +25885,8 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                         continue;
                     }
                     let object = (attachment.ipc_ns, attachment.shmid);
-                    if source.replace(object).is_some() {
+                    let offset = attachment.offset + (old_base - attachment.base);
+                    if source.replace((object, offset)).is_some() {
                         return Err(ShmMremapPrepareError::AmbiguousSysvSource);
                     }
                 }
@@ -25840,7 +25898,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         source
     };
 
-    let Some(object) = source else {
+    let Some((object, offset)) = source else {
         return Ok(PreparedShmMremapAlias {
             as_key,
             new_base,
@@ -25889,6 +25947,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                 ipc_ns: object.0,
                 shmid: object.1,
                 base: new_base,
+                offset,
                 fragments,
                 pending_mremap: Some(token),
             },
@@ -26185,6 +26244,7 @@ mod shm_mremap_registry_tests {
             ipc_ns: object.0,
             shmid: object.1,
             base,
+            offset: 0,
             fragments,
             pending_mremap: None,
         };
@@ -26259,6 +26319,27 @@ mod shm_mremap_registry_tests {
                 .is_some_and(|segment| segment.nattch == 2 && segment.lpid == 77);
             if !committed || !accounted {
                 return Err("commit did not publish and account one destination attachment");
+            }
+            // An alias of the second page shows the second page of the segment.
+            // SAFETY: as above.
+            let middle = unsafe {
+                shm_prepare_mremap_shared_alias_locked(
+                    AS_KEY,
+                    TARGET + 0x1000,
+                    0x1000,
+                    TARGET + 0x10_0000,
+                    77,
+                )
+            }
+            .map_err(|_| "prepare rejected the second page as a source")?;
+            middle.commit(false);
+            let source = shm_object_at(AS_KEY, SOURCE + 0x1008);
+            if source.map(|(_, offset)| offset) != Some(0x1008)
+                || shm_object_at(AS_KEY, TARGET + 0x1008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_0008) != source
+                || shm_object_at(AS_KEY, TARGET + 0x10_1008).is_some()
+            {
+                return Err("an alias does not show the byte of the segment that its source does");
             }
             Ok(())
         })();

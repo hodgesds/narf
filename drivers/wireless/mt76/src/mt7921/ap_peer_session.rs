@@ -228,7 +228,7 @@ impl<B: Backend> Session<B> {
                 .await?;
             // A home station entry (GO role) is credited to the home link. An
             // AP frame is done whether or not its peer acknowledged it.
-            let _ = self.retire_ap_completion(completion);
+            self.retire_ap_completion(completion);
         }
         Ok(())
     }
