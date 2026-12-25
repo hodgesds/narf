@@ -116,7 +116,7 @@ container = ["narf-filesystem/container"]
 # of process cgroup membership into the task lifecycle. Forwards to
 # narf-filesystem, which owns the cgroupfs tree. Orthogonal to the
 # container feature.
-cgroup = ["narf-filesystem/cgroup", "narf-bpf/cgroup"]
+cgroup = ["narf-filesystem/cgroup", "narf-bpf/cgroup", "narf-net/cgroup"]
 
 [lints]
 workspace = true

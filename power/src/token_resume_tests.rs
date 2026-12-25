@@ -922,3 +922,28 @@ fn smoke_power_token_anchor_tampered_pubkey_refused() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power", smoke_power_token_anchor_tampered_pubkey_refused);
+
+/// QEMU acceptance sequence for `cargo narf smoke ctap-e2e`
+/// (#1007): the fixture-token ceremonies above, run in a booted
+/// guest under harness control. `progress` is called with a
+/// stage name after each ceremony passes; the error names the
+/// failed stage and the fixture's own failure message.
+#[cfg(feature = "ctap-e2e")]
+pub(crate) fn acceptance(
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), (&'static str, &'static str)> {
+    let stages: [(&str, fn() -> TestResult); 5] = [
+        ("token-primary-resume", smoke_token_primary_touch_pin_resume),
+        ("token-backup-resume", smoke_token_backup_resumes_same_image),
+        ("token-wrong-pin", smoke_token_wrong_pin_counts_down_retries),
+        ("token-unplugged", smoke_token_unplugged_is_unavailable),
+        ("token-forged", smoke_token_forged_assertion_refused),
+    ];
+    for (stage, run) in stages {
+        match run() {
+            TestResult::Pass => progress(stage),
+            TestResult::Fail(msg) | TestResult::Skip(msg) => return Err((stage, msg)),
+        }
+    }
+    Ok(())
+}

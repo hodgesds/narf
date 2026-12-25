@@ -568,3 +568,19 @@ kernel_test_in!(
     "drivers/fs/squashfs",
     smoke_squashfs_damaged_directory_lists_what_comes_before
 );
+
+/// Every root the volume makes is a new object, and yet the unmount finds the
+/// names below the one that was mounted (`shrink_dcache_for_umount`).
+fn smoke_squashfs_unmount_lets_go_of_the_volume() -> TestResult {
+    let Ok(volume) = mount_image(FIXTURE.to_vec()) else {
+        return TestResult::Fail("mount failed");
+    };
+    match narf_filesystem::__test_unmount_lets_go(volume, "hello.txt") {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/squashfs",
+    smoke_squashfs_unmount_lets_go_of_the_volume
+);

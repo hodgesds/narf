@@ -212,18 +212,13 @@ unsafe fn exec_simple(fd: i32, sc: &SimpleCmd) -> i32 {
 /// Try to fork and exec the command.  On fork failure (EAGAIN/ENOMEM),
 /// falls back to the in-process built-in table.
 unsafe fn try_fork_exec(fd: i32, sc: &SimpleCmd) -> i32 {
-    // Apply redirections to a saved-fd set (restored on fork failure
-    // so the parent isn't disturbed).
-    // SAFETY: Valid memory or trusted environment
-    let saved = unsafe { save_stdio() };
-
-    // Save/apply redirections in the *parent* temporarily only if
-    // we can't fork — the child will do it for real after fork.
-    // For now we fork() and check.
     // SAFETY: Valid memory or trusted environment
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
-        // fork failed (EAGAIN/ENOMEM) — run in-process with redirects.
+        // fork failed (EAGAIN/ENOMEM) — run in-process with redirects, and
+        // put the shell's own stdio back afterwards.
+        // SAFETY: Valid memory or trusted environment
+        let saved = unsafe { save_stdio() };
         // SAFETY: Valid memory or trusted environment
         if unsafe { apply_redirs(fd, sc) } {
             // SAFETY: Valid memory or trusted environment
@@ -256,7 +251,6 @@ unsafe fn try_fork_exec(fd: i32, sc: &SimpleCmd) -> i32 {
     }
 
     // ── Parent ─────────────────────────────────────────────────────────
-    let _ = saved; // parent didn't alter stdio
     let mut wstatus: i32 = 0;
     // SAFETY: Valid memory or trusted environment
     let r = unsafe { libc::waitpid(child_pid, &mut wstatus as *mut i32, 0) };

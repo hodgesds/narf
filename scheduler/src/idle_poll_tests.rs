@@ -17,9 +17,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::percpu::MAX_CPUS;
 
 use crate::{
-    idle_word_arm, idle_word_disarm, kick_word_if_polling, notify_wake_cpu, resched_remote,
-    resched_remote_force, CPU_HALTED, IDLE_EXEC, IDLE_KICKED, IDLE_POLLING, IDLE_WORD,
-    NEED_RESCHED, RESCHED_IPI_HOOK, WAKE_PENDING,
+    idle_word_arm, idle_word_disarm, kick_word_if_polling, notify_pulled_wake, notify_wake_cpu,
+    resched_remote, resched_remote_force, CPU_HALTED, IDLE_EXEC, IDLE_KICKED, IDLE_POLLING,
+    IDLE_WORD, NEED_RESCHED, RESCHED_IPI_HOOK, WAKE_PENDING,
 };
 
 /// Linux `set_nr_if_polling` on one word: only a polling idle is kicked by a
@@ -190,6 +190,56 @@ fn smoke_idle_poll_wake_batch_ipi_counts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/idle_poll", smoke_idle_poll_wake_batch_ipi_counts);
+
+/// A wake that another CPU was asked to pull leaves its owner notified. The
+/// owner may have gone idle since the waker looked at it, and a later wake of
+/// a different task there sends no IPI for a notification that is already set.
+/// So the first of the two must have kicked it, or both are slept over. An
+/// owner still awake gets no IPI.
+fn smoke_idle_poll_pulled_wake_leaves_no_silent_notification() -> TestResult {
+    let Some(ghost) = GhostCpu::install() else {
+        return TestResult::Skip("every CPU index is in use");
+    };
+    let cpu = ghost.cpu as u32;
+
+    ghost.state(true, IDLE_EXEC);
+    notify_pulled_wake(cpu);
+    if ghost.ipis() != 1 {
+        return TestResult::Fail("a CPU that went idle was notified without a kick");
+    }
+    notify_wake_cpu(cpu);
+    if ghost.ipis() != 1 {
+        return TestResult::Fail("a later wake sent a second IPI for the same notification");
+    }
+
+    ghost.state(true, IDLE_EXEC | IDLE_POLLING);
+    notify_pulled_wake(cpu);
+    if ghost.ipis() != 0 || ghost.word() & IDLE_KICKED == 0 {
+        return TestResult::Fail("a CPU that went into a polling idle was not ended by a store");
+    }
+
+    // Halted outside its executor: nothing there consumed the notification.
+    ghost.state(true, 0);
+    WAKE_PENDING[ghost.cpu].store(true, Ordering::SeqCst);
+    notify_pulled_wake(cpu);
+    if ghost.ipis() != 1 {
+        return TestResult::Fail("a bridge-halted CPU was not kicked");
+    }
+
+    ghost.state(false, 0);
+    notify_pulled_wake(cpu);
+    if ghost.ipis() != 0 {
+        return TestResult::Fail("a CPU that was still awake got an IPI");
+    }
+    if !WAKE_PENDING[ghost.cpu].load(Ordering::SeqCst) {
+        return TestResult::Fail("an awake CPU was left without its notification");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/idle_poll",
+    smoke_idle_poll_pulled_wake_leaves_no_silent_notification
+);
 
 /// No lost wakeup when a wake races the idle commit. The executor's commit is
 /// replayed step by step on the ghost CPU (arm the idle word, publish halted,

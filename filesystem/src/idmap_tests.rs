@@ -250,7 +250,7 @@ fn names_move_in_the_mount() -> Outcome {
         return Err("a rename or a link between two directories failed");
     }
     // `linkat` of an `O_TMPFILE` files the inode, not the mount's view of it.
-    let unnamed = now(root.tmpfile(0o600)).map_err(|_| "O_TMPFILE failed")?;
+    let unnamed = now(root.tmpfile(0o600, 100_001, 100_002)).map_err(|_| "O_TMPFILE failed")?;
     if now(unnamed.set_owners(100_003, 100_003)).is_err()
         || now(root.link_node("named", unnamed)).is_err()
     {
