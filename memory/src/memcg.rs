@@ -509,6 +509,7 @@ pub fn take_high_wait() -> Option<ReclaimTicket> {
         node: (wait >> WAIT_NODE_SHIFT) as usize % (1 << (WAIT_PID_SHIFT - WAIT_NODE_SHIFT)),
         sequence: (wait % (1 << WAIT_NODE_SHIFT)) as u32,
         memcg: true,
+        constraint: crate::reclaim::Constraint::None,
     })
 }
 
