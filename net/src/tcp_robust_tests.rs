@@ -5019,3 +5019,18 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_segment_long_in_its_device_queue_is_resent
 );
+
+/// How long a connect without an answer lasts. A socket without TCP_SYNCNT
+/// has 0 there and takes the sysctl, for which ip-sysctl says 131 seconds.
+fn smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls() -> TestResult {
+    const SECOND: u64 = 1_000_000_000;
+    let limits = [0, 6, 1].map(crate::tcp::recovery::syn_timeout_ns);
+    if limits != [131 * SECOND, 131 * SECOND, 3 * SECOND] {
+        return TestResult::Fail("wrong time until an unanswered connect ends");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls
+);

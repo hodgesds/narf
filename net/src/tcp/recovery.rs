@@ -2161,7 +2161,7 @@ pub(crate) fn count_prr_out(t: &mut Tcb, bytes: u32) {
 
 /// How long an unanswered active open with `syn_retries` (0: the sysctl)
 /// takes until `tcp_write_timeout` ends it.
-pub(crate) fn syn_timeout_ns(syn_retries: u8) -> u64 {
+pub fn syn_timeout_ns(syn_retries: u8) -> u64 {
     let retries = match syn_retries {
         0 => sysctl::TCP_SYN_RETRIES.load(Ordering::Relaxed),
         n => u32::from(n),
