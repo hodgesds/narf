@@ -43,9 +43,10 @@ const QUIRKS: &[(u16, u16, &[u16], u8)] = &[
         PERCENT | FEATURE,
     ),
     (BUS_BLUETOOTH, 0x056e, &[0x0061], IGNORE),
-    (BUS_USB, 0x05e0, &[0x1300], IGNORE),
+    (BUS_USB, 0x05e0, &[0x1200], IGNORE),
     (BUS_BLUETOOTH, 0x0b05, &[0x8502], IGNORE),
     (BUS_BLUETOOTH, 0x046d, &[0xb309], IGNORE),
+    (BUS_USB, 0x04f3, &[0x2706, 0x2544], IGNORE),
 ];
 
 fn quirks_of(info: &HidInfo) -> u8 {

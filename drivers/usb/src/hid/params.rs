@@ -24,6 +24,8 @@ use narf_filesystem::FsError;
 use narf_hid::quirks;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::xhci::PortSpeed;
+
 static MOUSE: AtomicU32 = AtomicU32::new(0);
 static JOYSTICK: AtomicU32 = AtomicU32::new(0);
 static KEYBOARD: AtomicU32 = AtomicU32::new(0);
@@ -103,27 +105,48 @@ pub fn register_module_params() {
 }
 
 /// The interval of an interrupt endpoint of a device whose first application
-/// is `application` (`usbhid_start`). `full_speed` is for a high-speed device
-/// whose descriptor has a full-speed interval.
-pub fn interval(declared: u8, full_speed: bool, application: Option<(u16, u16)>) -> u8 {
+/// is `application` (`usbhid_start`), always one that `speed` has.
+/// `full_speed` is for a high-speed device whose descriptor has a full-speed
+/// interval.
+pub fn interval(
+    declared: u8,
+    speed: PortSpeed,
+    full_speed: bool,
+    application: Option<(u16, u16)>,
+) -> u8 {
     let asked = match application {
-        Some((0x01, 0x02)) => &MOUSE,
-        Some((0x01, 0x04)) => &JOYSTICK,
-        Some((0x01, 0x06)) => &KEYBOARD,
-        _ => return adjusted(declared, full_speed, 0),
+        Some((0x01, 0x02)) => MOUSE.load(Ordering::Relaxed),
+        Some((0x01, 0x04)) => JOYSTICK.load(Ordering::Relaxed),
+        Some((0x01, 0x06)) => KEYBOARD.load(Ordering::Relaxed),
+        _ => 0,
     };
-    adjusted(declared, full_speed, asked.load(Ordering::Relaxed))
+    let in_frames = matches!(speed, PortSpeed::Full | PortSpeed::Low);
+    adjusted(
+        declared,
+        in_frames,
+        full_speed && speed == PortSpeed::High,
+        asked,
+    )
 }
 
-fn adjusted(declared: u8, full_speed: bool, asked: u32) -> u8 {
+/// An interval counts frames, or else it is an exponent of 2, from 1 to 16.
+fn adjusted(declared: u8, in_frames: bool, full_speed: bool, asked: u32) -> u8 {
+    let longest = if in_frames { u8::MAX } else { 16 };
     if asked > 0 {
-        return u8::try_from(asked).unwrap_or(u8::MAX);
+        return u8::try_from(asked).unwrap_or(u8::MAX).min(longest);
     }
-    if full_speed {
-        // fls(bInterval * 8)
-        return (u32::BITS - (u32::from(declared) * 8).leading_zeros()) as u8;
+    match declared {
+        // `usb_parse_endpoint`: "Use 10 or 8 ms if no proper value can be
+        // guessed", and "Many device manufacturers are using full-speed
+        // bInterval values in high-speed interrupt endpoint descriptors."
+        0 if in_frames => 10,
+        0 => 7,
+        _ if full_speed || declared > longest => {
+            // fls(bInterval * 8)
+            (u32::BITS - (u32::from(declared) * 8).leading_zeros()) as u8
+        }
+        _ => declared,
     }
-    declared
 }
 
 #[cfg(feature = "kernel-test")]
@@ -145,14 +168,20 @@ mod tests {
             return TestResult::Fail("a quirk is vendor, product and flags with 0x in front");
         }
         let cases = [
-            ((10, false, 0), 10),
-            ((10, false, 2), 2),
-            ((10, false, 1000), 255),
-            ((1, true, 0), 4),
-            ((16, true, 0), 8),
+            // Declared, in frames, a full-speed one, asked for.
+            ((10, true, false, 0), 10),
+            ((10, true, false, 2), 2),
+            ((10, true, false, 1000), 255),
+            ((0, true, false, 0), 10),
+            ((4, false, false, 0), 4),
+            ((4, false, false, 1000), 16),
+            ((32, false, false, 0), 9),
+            ((0, false, false, 0), 7),
+            ((1, false, true, 0), 4),
+            ((16, false, true, 0), 8),
         ];
-        for ((declared, full_speed, asked), want) in cases {
-            if adjusted(declared, full_speed, asked) != want {
+        for ((declared, in_frames, full_speed, asked), want) in cases {
+            if adjusted(declared, in_frames, full_speed, asked) != want {
                 return TestResult::Fail("the polling interval differs from usbhid_start's");
             }
         }

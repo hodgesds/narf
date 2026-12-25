@@ -1063,8 +1063,8 @@ pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     unbind_hub_subtree(xhci_dev, slot_id).await;
 }
 
-/// The class bindings of `(controller, slot_id)` except raw HID's, which
-/// binds per interface.
+/// The class bindings of `(controller, slot_id)` except usbhid's, which
+/// binds per interface, and the HID devices those bindings published.
 fn unbind_classes(controller: u8, slot_id: u8) {
     hid::detach_boot_keyboard(controller, slot_id);
     hid::keyboard::unregister_keyboard_evdev(controller, slot_id);
@@ -1078,6 +1078,7 @@ fn unbind_classes(controller: u8, slot_id: u8) {
     crate::serial::port::detach_serial(controller, slot_id);
     crate::xpad::detach_xpad(controller, slot_id);
     crate::class_registry::dispatch_unbind(controller, slot_id);
+    hid::raw::unpublish(controller, slot_id);
 }
 
 /// `hub_disconnect`: drop the registry entry of hub `slot_id`, then detach

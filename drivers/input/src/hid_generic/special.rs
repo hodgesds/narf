@@ -63,7 +63,9 @@ pub(super) trait Special: Send {
 
 pub(super) const MS_VENDOR: u16 = 0xff00;
 const ASUS_VENDOR: u16 = 0xff31;
-const LOGITECH_VENDOR: u16 = 0xffbc;
+pub(super) const LOGITECH_VENDOR: u16 = 0xffbc;
+/// `HID_UP_LNVENDOR`.
+const LENOVO_VENDOR: u16 = 0xffa0;
 
 /// The keys of one usage page of a device.
 struct Row {
@@ -71,6 +73,8 @@ struct Row {
     vendor: u16,
     products: &'static [u16],
     page: u16,
+    /// Only this report of them.
+    report: Option<u8>,
     keys: &'static [(u16, u16)],
     /// A usage of the page that is not in `keys` is nothing.
     only: bool,
@@ -84,6 +88,7 @@ const fn usb(vendor: u16, products: &'static [u16], page: u16, keys: &'static [(
         vendor,
         products,
         page,
+        report: None,
         keys,
         only: false,
         repeats: false,
@@ -93,6 +98,13 @@ const fn usb(vendor: u16, products: &'static [u16], page: u16, keys: &'static [(
 impl Row {
     const fn on(self, bus: u16) -> Self {
         Self { bus, ..self }
+    }
+
+    const fn in_report(self, id: u8) -> Self {
+        Self {
+            report: Some(id),
+            ..self
+        }
     }
 
     const fn only(self) -> Self {
@@ -119,6 +131,7 @@ const TOPSEED: &[(u16, u16)] = &[
     (0x05a, TEXT), (0x05b, RED), (0x05c, GREEN), (0x05d, YELLOW), (0x05e, BLUE),
 ];
 
+/// Chicony's, and what ASUS keyboards say on the same page.
 #[rustfmt::skip]
 const CHICONY: &[(u16, u16)] = &[
     (0xff01, BTN_1), (0xff02, BTN_1 + 1), (0xff03, BTN_1 + 2), (0xff04, BTN_1 + 3),
@@ -164,15 +177,11 @@ const SAMSUNG: &[(u16, u16)] = &[
 #[rustfmt::skip]
 const ASUS: &[(u16, u16)] = &[
     (0x10, BRIGHTNESSDOWN), (0x20, BRIGHTNESSUP), (0x35, DISPLAY_OFF), (0x38, PROG1),
-    (0x4e, FN_ESC), (0x5c, PROG3), (0x6b, F21), (0x6c, SLEEP), (0x7c, MICMUTE),
-    (0x7e, EMOJI_PICKER), (0x82, CAMERA), (0x88, RFKILL), (0x99, PROG4), (0xb5, CALC),
-    (0xba, PROG2), (0xc4, KBDILLUMUP), (0xc5, KBDILLUMDOWN), (0xc7, KBDILLUMTOGGLE),
-];
-
-#[rustfmt::skip]
-const ASUS_MS_VENDOR: &[(u16, u16)] = &[
-    (0xf1, WLAN), (0xf2, BRIGHTNESSDOWN), (0xf3, BRIGHTNESSUP), (0xf4, DISPLAY_OFF),
-    (0xf7, CAMERA), (0xf8, PROG1),
+    (0x4b, F14), (0x4e, FN_ESC), (0x5c, PROG3), (0x6a, F13), (0x6b, F21), (0x6c, SLEEP),
+    (0x7c, MICMUTE), (0x7e, EMOJI_PICKER), (0x82, CAMERA), (0x88, RFKILL), (0x92, CALC),
+    (0x99, PROG4), (0xa5, F15), (0xa6, F16), (0xa7, F17), (0xa8, F18), (0xae, FN_F5),
+    (0xb2, PROG2), (0xb3, PROG3), (0xb5, CALC), (0xba, PROG2), (0xc4, KBDILLUMUP),
+    (0xc5, KBDILLUMDOWN), (0xc7, KBDILLUMTOGGLE),
 ];
 
 const ASUS_KEYBOARDS: &[u16] = &[
@@ -247,7 +256,7 @@ const ROWS: &[Row] = &[
     ),
     usb(0x13ec, &[0x0006], CONSUMER, ZYDACRON),
     usb(0x0419, &[0x0600], CONSUMER, SAMSUNG),
-    usb(0x046d, &[0xc101], LOGITECH_VENDOR, ULTRA_X_REMOTE),
+    usb(0x046d, &[0xc101], LOGITECH_VENDOR, ULTRA_X_REMOTE).repeating(),
     usb(
         0x046d,
         &[0xc50c, 0xc513, 0xc517],
@@ -260,17 +269,20 @@ const ROWS: &[Row] = &[
     usb(0x0b05, ASUS_TABLETS, ASUS_VENDOR, ASUS)
         .only()
         .repeating(),
-    usb(0x0b05, ASUS_KEYBOARDS, MS_VENDOR, ASUS_MS_VENDOR).repeating(),
-    usb(0x0b05, ASUS_TABLETS, MS_VENDOR, ASUS_MS_VENDOR).repeating(),
+    usb(0x0b05, ASUS_KEYBOARDS, MS_VENDOR, CHICONY).repeating(),
+    usb(0x0b05, ASUS_TABLETS, MS_VENDOR, CHICONY).repeating(),
     usb(0x04f2, &[0x1125], ASUS_VENDOR, ASUS).only().repeating(),
-    usb(0x04f2, &[0x1125], MS_VENDOR, ASUS_MS_VENDOR).repeating(),
+    usb(0x04f2, &[0x1125], MS_VENDOR, CHICONY).repeating(),
     usb(0x0c45, &[0x5112], ASUS_VENDOR, ASUS).only().repeating(),
     usb(0x17ef, &[0x6009], BUTTON, &[(0x10, F20)]),
-    usb(0x17ef, &[0x6047], MS_VENDOR, THINKPAD_COMPACT),
-    usb(0x17ef, &[0x6048], 0x00ff, THINKPAD_COMPACT).on(BUS_BLUETOOTH),
+    usb(0x17ef, &[0x6047], LENOVO_VENDOR, THINKPAD_COMPACT),
     usb(0x17ef, &[0x6048], MS_VENDOR, THINKPAD_COMPACT).on(BUS_BLUETOOTH),
-    usb(0x17ef, &[0x60ee], 0xff0a, THINKPAD_TRACKPOINT_2),
-    usb(0x17ef, &[0x60e1], 0xff0a, THINKPAD_TRACKPOINT_2).on(BUS_BLUETOOTH),
+    usb(0x17ef, &[0x60ee], 0xff0a, THINKPAD_TRACKPOINT_2).in_report(5),
+    // "In BT mode, there are two HID_UP_MSVENDOR pages. Use only the page
+    // that contains report ID == 5."
+    usb(0x17ef, &[0x60e1], MS_VENDOR, THINKPAD_TRACKPOINT_2)
+        .on(BUS_BLUETOOTH)
+        .in_report(5),
 ];
 
 /// A device whose keys are in [`ROWS`].
@@ -286,9 +298,12 @@ impl Special for Keys {
         }
     }
 
-    fn map(&self, draft: &mut Draft, _field: &Field, hid: u32, _index: usize) -> Option<Target> {
+    fn map(&self, draft: &mut Draft, field: &Field, hid: u32, _index: usize) -> Option<Target> {
         let (page, usage) = ((hid >> 16) as u16, hid as u16);
-        for row in ROWS.iter().filter(|r| r.page == page && r.is_for(self.id)) {
+        let rows = ROWS.iter().filter(|r| {
+            r.page == page && r.is_for(self.id) && r.report.is_none_or(|id| id == field.report_id)
+        });
+        for row in rows {
             draft.repeats |= row.repeats;
             if let Some(&(_, code)) = row.keys.iter().find(|(known, _)| *known == usage) {
                 return Some(draft.key(hid, code));
@@ -372,8 +387,9 @@ impl Special for ThinkPadTablet {
             X1_TABLET_KEYS
         };
         const CONTROL: u32 = full(CONSUMER, 0x01);
-        // The keyboard says it with Fn+F12 as well.
-        const F24: u32 = full(KEYBOARD_PAGE, 0x73);
+        // "The Ultrabook Keyboard sends a spurious F23 key-press when
+        // resuming from suspend and it does not actually have a F23 key."
+        const F23: u32 = full(KEYBOARD_PAGE, 0x72);
         const SYSRQ_KEY: u32 = full(KEYBOARD_PAGE, 0x9a);
         match hid {
             CONTROL => {
@@ -382,7 +398,7 @@ impl Special for ThinkPadTablet {
                 // All of them have the one scancode.
                 Some(Target::Fixed(code))
             }
-            F24 if self.ultrabook => Some(Target::Nothing),
+            F23 if self.ultrabook => Some(Target::Nothing),
             SYSRQ_KEY if !self.ultrabook => Some(draft.key(hid, SYSRQ)),
             _ => None,
         }
@@ -414,7 +430,11 @@ pub(super) fn of(info: &HidInfo) -> Option<Box<dyn Special>> {
         (BUS_USB, 0x04b3, 0x3100 | 0x3103 | 0x3105 | 0x3108 | 0x3109)
         | (BUS_USB, 0x17ef, 0x6049) => Some(Box::new(ScrollPoint)),
         (BUS_USB, 0x046d, 0xc30a | 0xc512) => Some(Box::new(ButtonKeyboard)),
-        (BUS_USB, 0x046d, 0xc704) | (BUS_USB, 0x045e, 0x076c) => Some(Box::new(Repeating)),
+        (BUS_USB, 0x046d, 0xc704 | 0xc714) | (BUS_USB, 0x045e, 0x076c) => {
+            Some(Box::new(Repeating { media: false }))
+        }
+        // The diNovo Mini.
+        (BUS_USB, 0x046d, 0xc71f) => Some(Box::new(Repeating { media: true })),
         (BUS_USB, 0x09da, 0x0006) => Some(Box::new(TiltWheel::by_button(7))),
         (BUS_USB, 0x09da, 0x000a | 0x001a | 0x022b) => Some(Box::new(TiltWheel::by_orientation())),
         (BUS_USB, 0x04b4, 0x0001) => Some(Box::new(TiltWheel::by_button(5))),

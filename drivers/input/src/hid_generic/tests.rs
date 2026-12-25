@@ -1044,7 +1044,8 @@ fn smoke_hid_special_keys_by_table() -> TestResult {
             (0x0566, 0x3004, (0x000c, 0x15c), 128),
             (0x046d, 0xc50c, (0x000c, 0x1012), 163),
             (0x0b05, 0x1866, (0xff31, 0x007c), 248),
-            (0x17ef, 0x60ee, (0xff0a, 0x00c4), 225),
+            (0x0b05, 0x1866, (0xff00, 0xff01), 0x101),
+            (0x17ef, 0x6047, (0xffa0, 0x00f3), 225),
         ] {
             let rig = usb(vendor, product, controls(&[usage]));
             let client = rig.client(0)?;
@@ -1084,7 +1085,22 @@ fn smoke_hid_special_keys_by_table() -> TestResult {
         check(
             rig.after(&client, &[0x5a, 1, 1]).len() == 3,
             "only the known usage is a key",
-        )
+        )?;
+        drop((client, rig));
+        // Lenovo's TrackPoint Keyboard II on Bluetooth: the keys of report 5
+        // are its own.
+        for (report, bright) in [(5, true), (6, false)] {
+            let mut numbered = controls(&[(0xff00, 0x00c4), (0x000c, 0xe2)]);
+            numbered.insert(6, report);
+            numbered.insert(6, 0x85);
+            let rig = Rig::of(device(0x17ef, 0x60e1, numbered), Manner::default());
+            let client = rig.client(0)?;
+            check(
+                client.node().caps.keybit.get(225) == bright,
+                "the same usage of another report is none of its keys",
+            )?;
+        }
+        Ok(())
     })
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_keys_by_table);

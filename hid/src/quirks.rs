@@ -177,6 +177,12 @@ pub fn ignored(id: Id, details: &Details<'_>) -> bool {
         0x07c0 if (0x1500..=0x15ff).contains(&product) => true,
         // Logitech Harmony remotes.
         0x046d if (0xc110..=0xc14f).contains(&product) => true,
+        // The Keene FM transmitter, which has the ids of Logitech's AudioHub
+        // speaker: "HOLTEK  B-LINK USB Audio  ".
+        0x046d if product == 0x0a0e => details
+            .name
+            .split_whitespace()
+            .eq(["HOLTEK", "B-LINK", "USB", "Audio"]),
         // SoundGraph iMON.
         0x15c2 if (0x0034..=0x0046).contains(&product) => true,
         // Hanwang tablets.
@@ -227,7 +233,6 @@ const IGNORED: &[(u16, &[u16])] = &[
     (0x1b80, &[0xd700]),                                      // KWorld radio
     (0x0458, &[0x5003]),                                      // Genius G-Pen 560
     (0x0f11, LD_DIDACTIC),                                    // LD Didactic
-    (0x046d, &[0x0a0e]),                                      // Logitech AudioHub
     (0x09db, &[0x0076, 0x007a]),                              // Measurement Computing
     (0x04d8, &[0x0032, 0x0033, 0x0042, 0xf2f7]),              // Microchip
     (0x0400, &[0xc359]),                                      // Harmony
@@ -440,6 +445,7 @@ const QUIRKS: &[Row] = &[
     (BUS_USB, 0x062a, &[0x0201], NOGET),
     (BUS_USB, 0x5543, &[0x6001, 0x0064], MULTI_INPUT),
     (BUS_USB, 0x2179, &[0x0004], MULTI_INPUT),
+    (BUS_USB, 0x145f, &[0x0212], MULTI_INPUT | HIDINPUT_FORCE),
     (BUS_USB, 0x0483, &[0xa355], ALWAYS_POLL),
     (BUS_USB, 0x172f, &[0x0500, 0x0501, 0x0502], MULTI_INPUT),
     (BUS_USB, 0x6677, &[0x8802], NOGET | MULTI_INPUT),
@@ -513,7 +519,16 @@ mod tests {
             name: "www.masterkit.ru MA901RC",
             ..plain
         };
+        let transmitter = Details {
+            name: "HOLTEK  B-LINK USB Audio  ",
+            ..plain
+        };
+        let speaker = Details {
+            name: "HOLTEK  AudioHub Speaker",
+            ..plain
+        };
         let left_alone = [
+            (usb(0x046d, 0x0a0e), transmitter),
             (usb(0x077d, 0x0410), plain),
             (usb(0x046d, 0xc121), plain),
             (usb(0x078c, 0x1007), plain),
@@ -521,6 +536,7 @@ mod tests {
             (usb(0x16c0, 0x05df), radio),
         ];
         let taken = [
+            (usb(0x046d, 0x0a0e), speaker),
             (usb(0x046d, 0xc52b), plain),
             (usb(0x0c45, 0x1010), plain),
             (usb(0x16c0, 0x05df), plain),

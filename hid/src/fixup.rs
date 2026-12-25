@@ -518,11 +518,11 @@ const FIXUPS: &[Fixup] = &[
         Change::Write(&[(55, &[0xdd])]),
     )
     .on(BUS_I2C),
-    // Logitech: the S510 receiver, whose keys go beyond what it says; the 3D
-    // mice, whose axes are absolute; and the Wii wheel.
+    // Logitech: the S510 and MX3000 receivers, whose keys go beyond what they
+    // say; the 3D mice, whose axes are absolute; and the Wii wheel.
     usb(
         0x046d,
-        &[0xc50c],
+        &[0xc50c, 0xc513, 0xc517],
         Size::Min(91),
         &[(83, &[0x26, 0x8c, 0x02])],
         Change::Write(&[(84, &[0x4d, 0x10]), (89, &[0x4d, 0x10])]),
@@ -780,7 +780,7 @@ mod tests {
             return TestResult::Fail("a maximum before its minimum changes places with it");
         }
         for len in 0..5 {
-            let mut short = vec![0x29, 7, 0x19, 3, 0][..len].to_vec();
+            let mut short = [0x29u8, 7, 0x19, 3, 0][..len].to_vec();
             let _ = apply(scanner, None, &mut short);
             if short.len() != len {
                 return TestResult::Fail("a short descriptor keeps its length");

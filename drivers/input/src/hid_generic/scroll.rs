@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use narf_hid::descriptor::{Field, FieldFlags, FieldKind, ReportDescriptor};
+use narf_hid::quirks;
 use narf_input::hid_device::{HidDevice, ReportType};
 
 use super::usages;
@@ -110,13 +111,13 @@ impl Multiplier {
 }
 
 /// Set every multiplier to its largest value
-/// (`hidinput_change_resolution_multipliers`). `may_ask` is whether the
-/// device takes requests for reports.
+/// (`hidinput_change_resolution_multipliers`), for a device with the quirks
+/// `flags`.
 pub(super) async fn raise(
     hid: Arc<HidDevice>,
     parsed: ReportDescriptor,
     all: Arc<Vec<Multiplier>>,
-    may_ask: bool,
+    flags: u32,
 ) {
     let mut reports: Vec<u8> = Vec::new();
     for multiplier in all.iter() {
@@ -138,17 +139,18 @@ pub(super) async fn raise(
             .filter(|f| !f.flags.contains(FieldFlags::CONSTANT))
             .flat_map(usages)
             .any(|hid| hid != RESOLUTION_MULTIPLIER);
-        if shared {
-            if !may_ask {
-                continue;
-            }
-            let got = hid
+        if shared && flags & quirks::NO_INIT_REPORTS != 0 {
+            // "But if we're not allowed to read from the device, we just
+            // bail."
+            continue;
+        }
+        if shared && flags & quirks::NOGET == 0 {
+            // Without an answer the others are zero, as they are for a device
+            // that is not asked.
+            let _ = hid
                 .transport()
                 .raw_request(id, &mut report, ReportType::Feature, false)
                 .await;
-            if got.is_err() {
-                continue;
-            }
         }
         report[0] = id;
         if !mine().all(|m| m.fill(&mut report[1..])) {

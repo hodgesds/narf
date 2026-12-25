@@ -99,6 +99,20 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
         set: bool,
     ) -> Result<usize, HidIoError>;
 
+    /// `hid_ll_driver::request` of an output report that an input driver made:
+    /// `data` starts with the id only if the report has one
+    /// (`hid_output_report`). A transport without a request of its own has
+    /// [`Self::output_report`] and then [`Self::raw_request`] asked, as
+    /// `hidinput_led_worker` does.
+    async fn request_output(&self, id: u8, data: &mut [u8]) -> Result<usize, HidIoError> {
+        match self.output_report(data).await {
+            Err(HidIoError::Unsupported) => {
+                self.raw_request(id, data, ReportType::Output, true).await
+            }
+            sent => sent,
+        }
+    }
+
     /// The quirks of the device as the transport knows them, in
     /// `HID_QUIRK_*` bits (`hdev->quirks`).
     fn quirks(&self) -> u32 {

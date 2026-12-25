@@ -570,6 +570,8 @@ pub fn capture() {
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
+// DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
+// `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -794,6 +796,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "qxl-gpu-pci",
         "vmware-svga-pci",
         "nvidia-pci",
+        "hid-apple-params",
         "goodix-berlin-dt",
         "fb-intel-lnl-reset-exclusion",
         "fb-amdgpu-handoff-register",
@@ -822,7 +825,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 208
+    ], // subsys: 209
     &[
         "modules-sysfs",
         "dynamic-debug-control",

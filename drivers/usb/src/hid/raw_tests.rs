@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
     bus_name, hid_interface_offsets, hid_name, hid_phys, is_only_hid, leds_off, max_input_report,
-    name_of, parse_interface, phys_of,
+    name_of, parse_interface, phys_of, with_id_byte, BOOT_KEYBOARD,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -122,11 +122,30 @@ fn smoke_raw_boot_keyboard_starts_with_its_leds_off() -> TestResult {
     if none.is_some() {
         return TestResult::Fail("an output report without LEDs is not sent");
     }
+    // The boot protocol's reports: 8 bytes in, one byte of LEDs out.
+    let boot = narf_hid::parse(BOOT_KEYBOARD).ok();
+    if boot.and_then(|d| leds_off(&d)).as_deref() != Some(&[0, 0][..])
+        || max_input_report(BOOT_KEYBOARD) != 8
+    {
+        return TestResult::Fail("a boot keyboard's report has no id");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/usb/hid/raw",
     smoke_raw_boot_keyboard_starts_with_its_leds_off
+);
+
+/// Requests take an id first, 0 too, which reports without one don't have.
+fn smoke_raw_output_report_has_an_id_byte() -> TestResult {
+    if with_id_byte(0, &[2]) != [0, 2] || with_id_byte(3, &[3, 2]) != [3, 2] {
+        return TestResult::Fail("the id is there exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hid/raw",
+    smoke_raw_output_report_has_an_id_byte
 );
 
 fn device(manufacturer: Option<&str>, product: Option<&str>) -> usbdev::UsbDev {

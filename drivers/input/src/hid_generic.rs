@@ -56,7 +56,7 @@ use narf_input::evdev::{
     key, led, msc, prop, rel, DeviceCaps, DeviceId, DeviceNode, DeviceOutputs, EvdevEvent,
     EventType, InputId, Keymap, OutputSink, ROUTER,
 };
-use narf_input::hid_device::{self, HidDevice, HidDriver, HidInfo, HidIoError, ReportType};
+use narf_input::hid_device::{self, HidDevice, HidDriver, HidInfo, ReportType};
 use narf_input::{abs, btn, push_key, AxisInfo, KeyCode};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1076,7 +1076,7 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
             hid.clone(),
             parsed.clone(),
             multipliers.clone(),
-            may_ask,
+            flags,
         ));
     }
     if types {
@@ -1557,11 +1557,7 @@ impl Leds {
                 }
             }
             let transport = self.hid.transport();
-            if let Err(HidIoError::Unsupported) = transport.output_report(&data).await {
-                let _ = transport
-                    .raw_request(report.id, &mut data, ReportType::Output, true)
-                    .await;
-            }
+            let _ = transport.request_output(report.id, &mut data).await;
         }
     }
 }

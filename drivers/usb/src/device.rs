@@ -114,6 +114,26 @@ impl UsbError {
     }
 }
 
+/// How long a control request waits for the one before it.
+const CONTROL_TURN_MS: u64 = 1_000;
+
+/// Whether to ask again after `error`, a moment later: endpoint 0 has a
+/// request of somebody else's. Linux queues the next one, and the controllers'
+/// drivers here refuse it.
+pub(crate) async fn next_turn(error: UsbError, patience: &narf_time::Deadline) -> bool {
+    let busy = matches!(error, UsbError::HardwareError(0xF0 | 0xFE));
+    if !busy || patience.expired() {
+        return false;
+    }
+    narf_time::sleep_ms(1).await;
+    true
+}
+
+/// The time to give [`next_turn`].
+pub(crate) fn control_patience() -> narf_time::Deadline {
+    narf_time::Deadline::after_ms(CONTROL_TURN_MS)
+}
+
 /// Class-driver-facing handle to one configured USB device.
 ///
 /// Construct via [`USBDevice::new`] / [`USBDevice::new_legacy`]
@@ -270,7 +290,30 @@ impl USBDevice {
         s
     }
 
+    /// `usb_control_msg` from the device, after the requests before it.
     pub async fn control_in(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+    ) -> Result<usize, UsbError> {
+        let patience = control_patience();
+        loop {
+            let result = self
+                .control_in_now(bm_request_type, b_request, w_value, w_index, out)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn control_in_now(
         &self,
         bm_request_type: u8,
         b_request: u8,
@@ -307,7 +350,30 @@ impl USBDevice {
         }
     }
 
+    /// `usb_control_msg` to the device, after the requests before it.
     pub async fn control_out(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+    ) -> Result<usize, UsbError> {
+        let patience = control_patience();
+        loop {
+            let result = self
+                .control_out_now(bm_request_type, b_request, w_value, w_index, data)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn control_out_now(
         &self,
         bm_request_type: u8,
         b_request: u8,

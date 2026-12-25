@@ -29,6 +29,8 @@ use narf_input::evdev::{led, rel, EventType};
 use narf_input::hid_device::HidInfo;
 
 use super::codes::*;
+// The evdev module has one of this name too.
+use super::codes::BTN_1;
 use super::special::Special;
 use super::{button_code, full, Draft, Frame, Target, Usage, BUTTON, GENERIC_DESKTOP};
 

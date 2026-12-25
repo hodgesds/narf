@@ -13,7 +13,8 @@
 use narf_hid::descriptor::Field;
 use narf_input::evdev::{rel, EventType};
 
-use super::special::Special;
+use super::codes::MEDIA;
+use super::special::{Special, LOGITECH_VENDOR};
 use super::{application, full, Draft, Frame, Target, Usage, BUTTON, GD_MOUSE, GENERIC_DESKTOP};
 
 /// Mice whose Z axis is the horizontal wheel: IBM's and Lenovo's ScrollPoint.
@@ -62,12 +63,15 @@ impl Special for ButtonKeyboard {
 }
 
 /// Mice whose devices repeat a usage on purpose: both have the code.
-pub(super) struct Repeating;
+pub(super) struct Repeating {
+    /// It has a Media key on Logitech's page (`lg_dinovo_mapping`).
+    pub(super) media: bool,
+}
 
 impl Special for Repeating {
-    fn map(&self, draft: &mut Draft, _field: &Field, _hid: u32, _index: usize) -> Option<Target> {
+    fn map(&self, draft: &mut Draft, _field: &Field, hid: u32, _index: usize) -> Option<Target> {
         draft.repeated_usages = true;
-        None
+        (self.media && hid == full(LOGITECH_VENDOR, 0x00d)).then(|| draft.key(hid, MEDIA))
     }
 }
 

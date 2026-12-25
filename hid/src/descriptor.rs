@@ -54,6 +54,7 @@
 
 extern crate alloc;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Error returned by [`parse`].
@@ -232,8 +233,9 @@ pub struct AsLinux {
     pub physical: (u16, u16),
     pub logical: (u16, u16),
     /// Every Logical collection around the item, outermost first, by its
-    /// place among all collections of the descriptor.
-    pub logical_collections: Vec<u32>,
+    /// place among all collections of the descriptor. Items in the same ones
+    /// share the list, since a descriptor can have thousands of both.
+    pub logical_collections: Arc<[u32]>,
 }
 
 /// Parsed report descriptor — the output of [`parse`].
@@ -399,6 +401,15 @@ fn innermost(stack: &[OpenCollection], kind: CollectionKind) -> (u16, u16) {
         .map_or((0, 0), |open| open.declared)
 }
 
+/// See [`AsLinux::logical_collections`].
+fn logical_collections(stack: &[OpenCollection]) -> Arc<[u32]> {
+    stack
+        .iter()
+        .filter(|open| open.kind == CollectionKind::Logical)
+        .map(|open| open.number)
+        .collect()
+}
+
 /// See [`AsLinux::usage_ranges`].
 #[derive(Debug)]
 struct UsageRange {
@@ -497,6 +508,8 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
     let mut globals_stack: Vec<GlobalState> = Vec::new();
     let mut collection_stack: Vec<OpenCollection> = Vec::new();
     let mut opened = 0u32;
+    // The Logical ones on the stack, once an item asked for them.
+    let mut logical: Option<Arc<[u32]>> = None;
     // Bit offsets indexed by `report_id` — kept per (id, kind).
     // Kind is encoded as 0/1/2 for Input/Output/Feature.
     let mut bit_offsets: [Vec<(u8, u32)>; 3] = Default::default();
@@ -555,11 +568,14 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                             0x9 => FieldKind::Output,
                             _ => FieldKind::Feature,
                         };
+                        let logical: &Arc<[u32]> =
+                            logical.get_or_insert_with(|| logical_collections(&collection_stack));
                         emit_field(
                             &mut fields,
                             &global,
                             &local,
                             &collection_stack,
+                            logical,
                             kind,
                             raw_u,
                             &mut bit_offsets,
@@ -605,6 +621,7 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                             number: opened,
                         });
                         opened += 1;
+                        logical = None;
                         local = LocalState::default();
                     }
                     // End Collection
@@ -612,6 +629,7 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         if collection_stack.pop().is_none() {
                             return Err(DescriptorError::UnbalancedEndCollection);
                         }
+                        logical = None;
                         local = LocalState::default();
                     }
                     _ => {
@@ -767,6 +785,7 @@ fn emit_field(
     global: &GlobalState,
     local: &LocalState,
     collection_stack: &[OpenCollection],
+    logical_collections: &Arc<[u32]>,
     kind: FieldKind,
     flag_bits: u32,
     bit_offsets: &mut [Vec<(u8, u32)>; 3],
@@ -843,11 +862,7 @@ fn emit_field(
             application: innermost(collection_stack, CollectionKind::Application),
             physical: innermost(collection_stack, CollectionKind::Physical),
             logical: innermost(collection_stack, CollectionKind::Logical),
-            logical_collections: collection_stack
-                .iter()
-                .filter(|open| open.kind == CollectionKind::Logical)
-                .map(|open| open.number)
-                .collect(),
+            logical_collections: Arc::clone(logical_collections),
         }),
     });
     Ok(())

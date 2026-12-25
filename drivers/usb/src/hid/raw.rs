@@ -41,7 +41,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device::{USBDevice, UsbError};
 use crate::usbdev::{Owner, UsbDev};
-use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Xhci, USB_REQ_GET_DESCRIPTOR};
+use crate::xhci::{EndpointConfig, EndpointKind, Xhci, USB_REQ_GET_DESCRIPTOR};
 
 const HID_INTERFACE_CLASS: u8 = 0x03;
 const HID_DT_HID: u8 = 0x21;
@@ -162,6 +162,10 @@ impl HidInterface {
     /// mouse.
     fn is_boot_device(&self) -> bool {
         self.subclass == 1 && matches!(self.protocol, 1 | 2)
+    }
+
+    fn is_boot_keyboard(&self) -> bool {
+        self.is_boot_device() && self.protocol == super::HID_PROTOCOL_KBD
     }
 }
 
@@ -381,9 +385,33 @@ impl HidTransport for UsbHidTransport {
         Ok(if n > 0 { n + skipped } else { n })
     }
 
+    /// `usbhid_request`: on the interrupt OUT endpoint if there is one, else
+    /// by SET_REPORT.
+    async fn request_output(&self, id: u8, data: &mut [u8]) -> Result<usize, HidIoError> {
+        let mut report = with_id_byte(id, data);
+        match self.output_report(&report).await {
+            Err(HidIoError::Unsupported) => {
+                self.raw_request(id, &mut report, ReportType::Output, true)
+                    .await
+            }
+            sent => sent,
+        }
+    }
+
     fn quirks(&self) -> u32 {
         self.flags
     }
+}
+
+/// A report with the byte for its id, which [`UsbHidTransport`] leaves out on
+/// the wire when it is 0. `data` has it already unless `id` is 0.
+pub(super) fn with_id_byte(id: u8, data: &[u8]) -> Vec<u8> {
+    let mut report = Vec::with_capacity(1 + data.len());
+    if id == 0 {
+        report.push(0);
+    }
+    report.extend_from_slice(data);
+    report
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -519,6 +547,23 @@ impl Parent {
         }
     }
 
+    /// LINUX-GAP: a boot keyboard whose report descriptor cannot be used
+    /// still types, by the boot protocol, whose one report is always the same.
+    async fn boot_keyboard(&self, hi: &HidInterface) -> Option<(Vec<u8>, ReportDescriptor)> {
+        self.usb
+            .control_out(
+                RT_CLASS_IFACE_OUT,
+                super::HID_REQ_SET_PROTOCOL,
+                super::HID_BOOT_PROTOCOL,
+                u16::from(hi.number),
+                &[],
+            )
+            .await
+            .ok()?;
+        let parsed = narf_hid::parse(BOOT_KEYBOARD).ok()?;
+        Some((BOOT_KEYBOARD.to_vec(), parsed))
+    }
+
     /// `usbhid_probe` and `usbhid_start`: SET_IDLE(0), the report descriptor,
     /// the interrupt endpoints, the HID device and its input driver, and the
     /// first IN transfer.
@@ -548,19 +593,26 @@ impl Parent {
                 &[],
             )
             .await;
-        let rdesc = self.report_descriptor(hi).await?;
-        let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
-        let mut in_ep = hi.in_ep;
-        in_ep.interval = super::params::interval(
-            in_ep.interval,
-            flags & quirks::FULLSPEED_INTERVAL != 0 && usb.speed() == PortSpeed::High,
-            parsed.top_level_apps.first().copied(),
-        );
+        let described = self.report_descriptor(hi).await.and_then(|rdesc| {
+            let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
+            Ok((rdesc, parsed))
+        });
+        let (rdesc, parsed) = match described {
+            Ok(described) => described,
+            Err(e) if hi.is_boot_keyboard() => self.boot_keyboard(hi).await.ok_or(e)?,
+            Err(e) => return Err(e),
+        };
+        let full_speed = flags & quirks::FULLSPEED_INTERVAL != 0;
+        let application = parsed.top_level_apps.first().copied();
+        let polled = |mut ep: EndpointConfig| {
+            ep.interval =
+                super::params::interval(ep.interval, usb.speed(), full_speed, application);
+            ep
+        };
+        let in_ep = polled(hi.in_ep);
         let mut eps = alloc::vec![in_ep];
-        eps.extend(hi.out_ep);
-        usb.configure_endpoints(&eps)
-            .await
-            .map_err(RawError::Transfer)?;
+        eps.extend(hi.out_ep.map(polled));
+        configure(usb, &eps).await.map_err(RawError::Transfer)?;
 
         let in_len = parsed
             .max_report_len(FieldKind::Input)
@@ -585,7 +637,7 @@ impl Parent {
             hid_device::unregister(&dev);
             return Err(RawError::Transfer(e));
         }
-        if hi.is_boot_device() && hi.protocol == super::HID_PROTOCOL_KBD {
+        if hi.is_boot_keyboard() {
             if let Some(report) = leds_off(&parsed) {
                 narf_scheduler::spawn(send_output(dev.clone(), report));
             }
@@ -603,6 +655,37 @@ impl Parent {
             );
         }
         Ok(dev)
+    }
+}
+
+/// The report descriptor of a boot keyboard's report (HID 1.11, appendix B.1),
+/// with every key code there is.
+pub(super) const BOOT_KEYBOARD: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Keyboard, Application
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, // The modifiers
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, //
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x01, // A reserved byte
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, // Five LEDs
+    0x75, 0x01, 0x95, 0x05, 0x91, 0x02, //
+    0x75, 0x03, 0x95, 0x01, 0x91, 0x01, //
+    0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x26, 0xff, 0x00, // Six keys
+    0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xc0,
+];
+
+/// `configure_endpoints`, after the requests on endpoint 0 before it: another
+/// interface's input driver may be setting its LEDs or modes.
+async fn configure(usb: &USBDevice, eps: &[EndpointConfig]) -> Result<(), UsbError> {
+    let patience = crate::device::control_patience();
+    loop {
+        let result = usb.configure_endpoints(eps).await;
+        let Err(e) = result else {
+            return result;
+        };
+        // One that is there already stays refused.
+        let there = eps.iter().any(|ep| usb.endpoint_kind(ep.dci()).is_some());
+        if there || !crate::device::next_turn(e, &patience).await {
+            return result;
+        }
     }
 }
 
@@ -627,13 +710,12 @@ pub(super) fn leds_off(parsed: &ReportDescriptor) -> Option<Vec<u8>> {
 
 /// `usbhid_submit_report` of an output report, id first.
 async fn send_output(dev: Arc<HidDevice>, mut report: Vec<u8>) {
-    let transport = dev.transport();
-    if let Err(HidIoError::Unsupported) = transport.output_report(&report).await {
-        let id = report[0];
-        let _ = transport
-            .raw_request(id, &mut report, ReportType::Output, true)
-            .await;
-    }
+    let id = report[0];
+    let start = usize::from(id == 0);
+    let _ = dev
+        .transport()
+        .request_output(id, &mut report[start..])
+        .await;
 }
 
 /// Bind the HID interface at `offset` of `cfg` (the active
@@ -824,7 +906,7 @@ fn unregister(gone: &[Arc<RawBinding>]) {
 /// Unbind the interfaces of `(controller, slot)`.
 pub fn detach(controller: u8, slot: u8) {
     unregister(&take(|b| b.controller == controller && b.slot == slot));
-    withdraw(|p| (p.controller, p.slot) == (controller, slot));
+    unpublish(controller, slot);
 }
 
 /// Unbind interface `iface` alone (usbfs DISCONNECT,
@@ -885,6 +967,12 @@ fn withdraw(gone: impl Fn(&Published) -> bool) {
     drop(removed);
 }
 
+/// Remove the HID device [`publish`]ed for `(controller, slot)`: its driver
+/// has let go of it.
+pub(crate) fn unpublish(controller: u8, slot: u8) {
+    withdraw(|p| (p.controller, p.slot) == (controller, slot));
+}
+
 /// [`register_binder_interface`] for a driver that hands its reports to
 /// [`tee`]: one interface of the device in `slot`. The HID device goes when
 /// the slot is detached.
@@ -894,7 +982,7 @@ pub async fn publish(xhci: &Xhci, slot: u8, iface: u8) {
     };
     let controller = xhci.id();
     // Bound again without a detach in between.
-    withdraw(|p| (p.controller, p.slot) == (controller, slot));
+    unpublish(controller, slot);
     PUBLISHED.lock().push(Published {
         controller,
         slot,

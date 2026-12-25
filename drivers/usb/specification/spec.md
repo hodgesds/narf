@@ -1637,7 +1637,10 @@ also consult upstream Linux GPL sources.
     bcdHID, the country code, and `sysfs_parent` the interface's path.
   - `UsbHidTransport` is `usbhid_output_report` (interrupt OUT, a
     leading 0 ID not sent but counted) and `usbhid_raw_request`
-    (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted).
+    (GET/SET_REPORT, with ID 0 kept in `buf[0]` and counted). Its
+    `request_output` puts that 0 in front of a report without an ID.
+  - A boot keyboard whose report descriptor cannot be used is switched to
+    the boot protocol and has that protocol's report descriptor.
   - Raw-bound devices stay out of idle suspend.
   - The interfaces that a driver of their own takes are registered too, and
     their reports teed: the boot-protocol keyboard with
